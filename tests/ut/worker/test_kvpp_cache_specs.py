@@ -63,7 +63,6 @@ def test_dspark_worker_returns_the_specs_used_for_kvpp_budget(monkeypatch, rank,
     assert returned is not specs
     assert plan.logical_cache_spec == returned
     assert plan.layer_owner_ranks == full_plan.layer_owner_ranks
-    assert plan.tensor_sizes == full_plan.tensor_sizes
     assert plan.get_num_blocks(8192) == full_plan.get_num_blocks(8192)
     for name, spec in returned.items():
         if name in drafts:

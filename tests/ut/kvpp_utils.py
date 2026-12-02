@@ -41,7 +41,8 @@ def make_kvpp_config(tp=3, pcp=1):
             decode_context_parallel_size=1,
         ),
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(num_hidden_layers=17, num_nextn_predict_layers=1),
+            hf_config=SimpleNamespace(num_hidden_layers=17, num_nextn_predict_layers=1, model_type="glm_moe_dsa"),
+            hf_text_config=SimpleNamespace(num_hidden_layers=17, num_nextn_predict_layers=1, model_type="glm_moe_dsa"),
             enforce_eager=True,
             use_mla=True,
             is_hybrid=False,
@@ -162,7 +163,7 @@ def make_attention_cache_case(packed):
     from vllm.model_executor.layers.attention import MLAAttention
 
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 
     specs, layers = {}, {}
     for index, dims, packed_dim in ((9, (8, 4), 16), (10, (4, 4), 24), (11, (8, 4), 16)):
@@ -172,6 +173,8 @@ def make_attention_cache_case(packed):
             num_kv_heads=1,
             head_size=packed_dim if packed else sum(dims),
             dtype=torch.int8 if packed else torch.bfloat16,
+            kv_lora_rank=dims[0],
+            qk_rope_head_dim=dims[1],
             cache_sparse_sfa_c8=packed,
         )
         layer = MLAAttention.__new__(MLAAttention)
@@ -179,7 +182,7 @@ def make_attention_cache_case(packed):
         layer.kv_lora_rank, layer.qk_rope_head_dim = dims
         layer.num_heads = 1
         layer.kv_sharing_target_layer_name = None
-        layer.get_attn_backend = lambda: AscendMLABackend
+        layer.get_attn_backend = lambda: AscendSFABackend
         layers[name] = layer
     name = indexer_name(9)
     specs[name] = AscendSFAIndexerCacheSpec(
@@ -200,27 +203,6 @@ def make_attention_cache_case(packed):
     # and the packed MLA caches are int8; "auto" would fall back to the model
     # dtype and fail on this fake config.
     config.cache_config.cache_dtype = "int8"
-    config.model_config.hf_config.model_type = "deepseek_v2"
+    config.model_config.hf_config.model_type = "glm_moe_dsa"
+    config.model_config.hf_text_config.model_type = "glm_moe_dsa"
     return config, specs, layers
-
-
-def assert_attention_cache_views(caches, raw, packed):
-    expected_dims = {
-        layer_name(9): (16,) if packed else (8, 4),
-        layer_name(10): (24,) if packed else (4, 4),
-        layer_name(11): (16,) if packed else (8, 4),
-        indexer_name(9): (4, 1),
-    }
-    assert set(caches) == set(expected_dims)
-    for name, dims in expected_dims.items():
-        assert len(caches[name]) == len(dims)
-        for component, (view, raw_part, dim) in enumerate(zip(caches[name], raw[name], dims)):
-            expected_dtype = torch.int8 if packed else torch.bfloat16
-            if name == indexer_name(9):
-                expected_dtype = torch.int8 if component == 0 else torch.float16
-            assert view.dtype == expected_dtype
-            assert view.shape == (3, 2, 1, dim)
-            assert view.untyped_storage().data_ptr() == raw_part.untyped_storage().data_ptr()
-            assert view.storage_offset() * view.element_size() == raw_part.storage_offset()
-            view.view(torch.int8).reshape(-1)[-1] = 23
-            assert raw_part[-1].item() == 23

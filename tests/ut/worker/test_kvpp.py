@@ -14,11 +14,16 @@ from tests.ut.kvpp_utils import (
     make_cache_config,
     make_dspark_kvpp_case,
     make_kvpp_config,
-    make_kvpp_specs,
 )
-from vllm_ascend.core.kv_cache_placement import KVPPPhysicalCachePlan
-from vllm_ascend.worker import kvpp_cache
-from vllm_ascend.worker.v2 import kvpp
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.core.kv_cache_placement import (
+    KVPPPhysicalCachePlan,
+    apply_kvpp_kv_cache_plan,
+    create_kvpp_cache_allocation_plan,
+)
+from vllm_ascend.worker.v2 import attn_utils, kvpp
 
 
 @pytest.fixture
@@ -41,17 +46,25 @@ def scheduler_device(monkeypatch):
 
 
 @pytest.mark.parametrize("explicit_caches", [False, True])
-def test_runtime_binds_complete_layer_storage(monkeypatch, scheduler_device, explicit_caches):
+@pytest.mark.parametrize("single_tensor", [False, True])
+def test_runtime_binds_complete_layer_storage(monkeypatch, scheduler_device, explicit_caches, single_tensor):
+    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+
     main, indexer, mtp = layer_name(11), indexer_name(11), layer_name(17)
-    specs = {name: make_kvpp_specs()[name] for name in (main, indexer, mtp)}
+    specs = {
+        main: AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.int8),
+        indexer: AscendSFAIndexerCacheSpec(
+            block_size=2, num_kv_heads=1, head_size=3, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float16
+        ),
+        mtp: AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=2, dtype=torch.int8),
+    }
     plan = KVPPPhysicalCachePlan(
         logical_cache_spec=specs,
         layer_owner_ranks={main: 1, indexer: 1},
         layer_bundles={main: (main, indexer), mtp: (mtp,)},
-        tensor_sizes={main: (6, 2), indexer: (8, 2), mtp: (4,)},
         kvpp_rank=0,
     )
-    monkeypatch.setattr(kvpp, "create_kvpp_cache_allocation_plan", lambda *_args: plan)
+    worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs, 2), plan)
     monkeypatch.setattr(
         kvpp, "get_kvpp_group", lambda: SimpleNamespace(rank_in_group=0, ranks=[4, 9], device_group=object())
     )
@@ -62,11 +75,12 @@ def test_runtime_binds_complete_layer_storage(monkeypatch, scheduler_device, exp
         backing[18:34],
         backing[34:38].view(torch.float16),
     )
-    caches = {main: components[:2], indexer: components[2:], mtp: (torch.zeros(8, dtype=torch.int8),)}
+    main_binding = backing[2:18] if single_tensor else components[:2]
+    caches = {main: main_binding, indexer: components[2:], mtp: (torch.zeros(8, dtype=torch.int8),)}
     context = {name: SimpleNamespace(kv_cache=value, impl=SimpleNamespace()) for name, value in caches.items()}
     runtime = kvpp.KVPPRuntime.create_from_kv_cache(
         vllm_config=make_kvpp_config(2),
-        kv_cache_config=make_cache_config(specs, 2),
+        kv_cache_config=worker_config,
         static_forward_context=context,
         kv_caches=caches if explicit_caches else None,
     )
@@ -154,12 +168,24 @@ def test_dspark_draft_layers_are_absent_from_runtime_prefetch(monkeypatch, sched
     config, specs, drafts = make_dspark_kvpp_case(draft_names=draft_names)
     group = SimpleNamespace(rank_in_group=1, ranks=[0, 1, 2], device_group=object())
     monkeypatch.setattr(kvpp, "get_kvpp_group", lambda: group)
-    monkeypatch.setattr(kvpp_cache, "get_kvpp_group", lambda: group)
-    caches = kvpp_cache.allocate_kvpp_cache(config, make_cache_config(specs), torch.device("cpu"))
     context = config.compilation_config.static_forward_context
+    for name in specs:
+        if name in drafts:
+            backend = AscendFlashAttentionBackend
+        elif name == indexer_name(11):
+            backend = AscendSFAIndexerBackend
+        else:
+            backend = AscendSFABackend
+        context[name].get_attn_backend = lambda b=backend: b
+        context[name].num_heads = 1
+    plan = create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=group.rank_in_group)
+    worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: context)
+    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), None, [2])
     runtime = kvpp.KVPPRuntime.create_from_kv_cache(
         vllm_config=config,
-        kv_cache_config=make_cache_config(specs),
+        kv_cache_config=worker_config,
         static_forward_context=context,
         kv_caches=caches,
     )

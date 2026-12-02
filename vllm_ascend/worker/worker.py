@@ -92,6 +92,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
+    apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
@@ -1363,6 +1364,17 @@ class NPUWorker(GPUWorker):
                 reuse_layout.kv_cache_tensors[0].size,
                 reuse_layout.independent_layers,
             )
+        kvpp_plan = getattr(self, "_kvpp_cache_allocation_plan", None)
+        if kvpp_plan is not None:
+            if reuse_layout is not None:
+                raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")
+            kv_cache_config = apply_kvpp_kv_cache_plan(kv_cache_config, kvpp_plan)
+            if kv_cache_config.kv_cache_tensors:
+                logger.info(
+                    "KVPP uses one %d-byte device backing on kvpp_rank=%d.",
+                    kv_cache_config.kv_cache_tensors[0].size,
+                    kvpp_plan.kvpp_rank,
+                )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         # Restrict the discardable kv_cache pool to backing cache allocations.
         # Persistent metadata created during initialize_kv_cache must stay
