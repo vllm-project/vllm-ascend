@@ -41,7 +41,10 @@ from vllm.v1.structured_output import StructuredOutputManager
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.kv_offload.utils import create_model_runner_output, create_vllm_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    attention_transfer_window,
+    record_attention_load_kv,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -307,6 +310,9 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                     spec = specs[name]
                     group_id = layer % 2
                     worker.wait_for_layer_load(name)
+                    # This test bypasses wait_for_kv_layer_from_connector, which
+                    # normally releases the next layer's prefetch after the load.
+                    record_attention_load_kv()
                     # Validate restored bytes BEFORE simulating the next model operation.
                     if load_meta is not None:
                         stored_prefix = load_meta.load_spec.kvpool_store_skip_tokens or start
