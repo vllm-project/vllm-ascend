@@ -17,6 +17,11 @@
 
 Production caller: `AscendGatedDeltaNetAttention.forward` in
 `vllm_ascend/attention/gdn.py`, for packed, non-interleaved projections.
+The caller uses its existing split-and-zero path for a single token: each
+QKV/B/A slice is already contiguous, so materializing fresh copies would add
+work without removing a downstream copy. Multi-token packed projections use
+the fused path when supported. The public operator still returns fresh dense
+outputs for every supported token count, including one token.
 Separate projections, interleaved layouts and unsupported metadata retain their
 existing preparation. No FLA wheel update or GDN core change is needed.
 

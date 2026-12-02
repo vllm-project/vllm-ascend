@@ -564,8 +564,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 z_size = self.value_dim // self.tp_size
                 ba, _ = self.in_proj_ba(hidden_states)
                 local_v_heads = self.num_v_heads // self.tp_size
-                if mixed_qkvz.dtype == hidden_states.dtype and supports_gdn_prepare(
-                    mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
+                # A single packed row already yields contiguous QKV/B/A views.
+                # The fused copy would add allocation and writes without saving
+                # any downstream materialization in this decode-only case.
+                if (
+                    num_tokens > 1
+                    and mixed_qkvz.dtype == hidden_states.dtype
+                    and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
                 ):
                     mixed_qkv, z, b, a, core_attn_out = fused_gdn_prepare(
                         mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
