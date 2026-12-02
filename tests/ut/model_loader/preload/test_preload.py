@@ -841,7 +841,6 @@ def test_copy_release_is_not_counted_as_negative_engine_memory(monkeypatch, resi
     assert instance.init_snapshot.free_memory == 1000 + correction
 
 
-@pytest.mark.parametrize("use_upstream_tracker", [False, True])
 @pytest.mark.parametrize(
     "failure,producer_status,observed_release,correction",
     [
@@ -854,7 +853,7 @@ def test_copy_release_is_not_counted_as_negative_engine_memory(monkeypatch, resi
     ],
 )
 def test_zero_copy_fallback_reconciles_only_released_memory(
-    valid_config, monkeypatch, use_upstream_tracker, failure, producer_status, observed_release, correction
+    valid_config, monkeypatch, failure, producer_status, observed_release, correction
 ):
     from contextlib import contextmanager, nullcontext
 
@@ -868,14 +867,9 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
 
     external_bytes = 300
     socket_path = "/tmp/ascend-preload-test.sock"
-    if use_upstream_tracker and worker.ExternalWeightCharges is None:
-        pytest.skip("Installed vLLM lacks ExternalWeightCharges")
-    charges = worker.ExternalWeightCharges() if use_upstream_tracker else None
-    if charges is not None:
-        with charges.track():
-            utils.record_external_weight_charge(socket_path, False, external_bytes)
-    else:
-        monkeypatch.delattr(utils, "ExternalWeightCharges", raising=False)
+    charges = utils.ExternalWeightCharges()
+    with charges.track():
+        utils.record_external_weight_charge(socket_path, False, external_bytes)
 
     loader = _loader()
     monkeypatch.setattr(ipc_loader, "check_ipc_platform_support", lambda: None)
@@ -884,8 +878,7 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
     monkeypatch.setattr(loader, "_fetch_entries", Mock(side_effect=error(failure)))
 
     def load_model():
-        loaded = loader.load_model(valid_config, valid_config.model_config)
-        assert ("_ascend_preload_disk_fallback" in loaded.__dict__) is not use_upstream_tracker
+        assert loader.load_model(valid_config, valid_config.model_config) is model
 
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 135})
@@ -925,6 +918,8 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
     valid_config.kv_transfer_config = None
     valid_config.cache_config.kv_cache_memory_bytes = None
     valid_config.cache_config.gpu_memory_utilization = 0.45
+    valid_config.cache_config.resolved_gpu_memory_utilization = 0.45
+    valid_config.cache_config.enable_extensible_kv_cache = False
     instance.vllm_config = valid_config
     instance.parallel_config = valid_config.parallel_config
     instance.cache_config = valid_config.cache_config
@@ -961,14 +956,12 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
     assert instance.requested_memory == 150 + min(external_bytes, correction)
     assert instance.non_torch_memory == max(0, runtime_memory - observed_release + correction)
     assert kv_bytes == instance.requested_memory - private_weights - 15 - instance.non_torch_memory
-    assert "_ascend_preload_disk_fallback" not in model.__dict__
     probe.assert_not_called()
     if producer_status in ("exited", "zombie"):
         sample.assert_called_once_with(device=instance.device)
     else:
         sample.assert_not_called()
-    if charges is not None:
-        assert charges.fallback_bytes == external_bytes
+    assert charges.fallback_bytes == external_bytes
 
 
 def test_daemon_copy_release_collects_cycles_and_hooks_before_acknowledging(monkeypatch):

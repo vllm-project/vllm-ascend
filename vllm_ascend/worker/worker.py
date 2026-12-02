@@ -83,13 +83,6 @@ from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager
 
-# TODO: Import ExternalWeightCharges directly and remove its None checks once
-# the minimum supported vLLM release includes vllm-project/vllm#63488.
-try:
-    from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
-except ImportError:
-    ExternalWeightCharges = None
-
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
@@ -615,7 +608,13 @@ class NPUWorker(GPUWorker):
         # but must not be allocated or charged again by this worker.
         loader = get_model_loader(self.load_config)
         query_external_memory = getattr(loader, "get_external_weight_memory", None)
-        charges = ExternalWeightCharges() if ExternalWeightCharges is not None else None
+        charges = getattr(self, "_external_weight_charges", None)
+        if self.load_config.load_format == "ipc_cache" and charges is None:
+            # Require upstream tracking for preload while allowing older
+            # worker processes to initialize ordinary model loaders.
+            from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
+
+            charges = ExternalWeightCharges()
         with charges.track() if charges is not None else nullcontext():
             external_weight_memory = query_external_memory(self.vllm_config) if query_external_memory is not None else 0
         self._external_weight_charges = charges
@@ -1041,17 +1040,12 @@ class NPUWorker(GPUWorker):
         ):
             self.model_runner.load_model()
 
-        if external_weight_memory := getattr(self, "_preload_external_weight_memory", 0):
-            if charges is not None:
-                fallback_bytes = charges.fallback_bytes
-            else:
-                # TODO: Remove this branch and the loader's fallback marker once
-                # the minimum supported vLLM release includes vllm-project/vllm#63488.
-                disk_fallback = self.get_model().__dict__.pop("_ascend_preload_disk_fallback", False)
-                fallback_bytes = external_weight_memory if disk_fallback else 0
-            if fallback_bytes:
-                self._preload_disk_fallback = True
-                self._reconcile_preload_fallback(min(fallback_bytes, external_weight_memory), external_weight_memory)
+        external_weight_memory = getattr(self, "_preload_external_weight_memory", 0)
+        if external_weight_memory and charges is not None and charges.fallback_bytes:
+            self._preload_disk_fallback = True
+            self._reconcile_preload_fallback(
+                min(charges.fallback_bytes, external_weight_memory), external_weight_memory
+            )
 
         if copy_cache_memory := getattr(self, "_preload_copy_cache_memory", 0):
             model = self.model_runner.get_model()
