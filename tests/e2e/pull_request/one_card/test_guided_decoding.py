@@ -110,8 +110,11 @@ def test_guided_auto_routes_structured_output_backends(vllm_runner):
     }
     guidance_schema = {
         "type": "object",
-        "properties": {"count": {"type": "integer", "multipleOf": 2}},
+        # multipleOf selects Guidance. Bound the value so generation can close
+        # the object within the token budget even if the model repeats digits.
+        "properties": {"count": {"type": "integer", "multipleOf": 2, "minimum": 0, "maximum": 10}},
         "required": ["count"],
+        "additionalProperties": False,
     }
 
     xgrammar_params = SamplingParams(
@@ -131,7 +134,7 @@ def test_guided_auto_routes_structured_output_backends(vllm_runner):
         max_tokens=32,
         structured_outputs=StructuredOutputsParams(json=guidance_schema),
     )
-    prompts = [f"Give an example JSON that fits this schema: {guidance_schema}"]
+    prompts = [f"Return a JSON object with count set to 2 that fits this schema: {guidance_schema}"]
     inputs = vllm_runner.get_inputs(prompts)
     if vllm_version_is("0.34.0"):
         with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
