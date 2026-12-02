@@ -554,9 +554,13 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
 ### 5.4 Pooled Prefill-Decode Disaggregation
 
+Both examples run Prefill (P), Decode (D), and one MetaService in a single container on one host. They use `127.0.0.1` for the MemCache endpoints because all three services share a network namespace. The examples use TCP port `55037` for MetaService, TCP port `56037` for ConfigStore, and HTTP port `58037` for metrics. Use free ports in the shared network namespace.
+
+For a deployment with separate network namespaces, use a MetaService address that every P and D container can reach, for example `tcp://<META_SERVICE_IP>:55037`. Set the same MetaService and ConfigStore endpoints in `mmc-meta.conf` and every `mmc-local.conf`. If you change the metrics endpoint, use the new URL in the checks below. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for the network and transport requirements of that topology.
+
 === "A3 Series"
 
-    This example adds a shared MemCache DRAM KV cache pool to the W8A8 deployment in the [A3 PD example](https://github.com/vllm-project/vllm-ascend/pull/23959/files). Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV cache from P through `MooncakeConnectorV2`.
+    This example adds a shared MemCache DRAM KV cache pool to the W8A8 deployment in the [A3 PD deployment example](https://github.com/Jingluo-nan/vllm-ascend/blob/da9c1bf5e201cdb862e186f6f43410cd76c1e84e/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#L555). Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV cache from P through `MooncakeConnectorV2`.
 
     | Service | Physical NPUs | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
     | ------- | ------------- | -- | -- | --------- | ---------------- | --------------- |
@@ -565,7 +569,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     #### 5.4.1 Prepare the MemCache DRAM Pool
 
-    Run P, D, and one MetaService in the same A3 container and network namespace. Use the same W8A8 checkpoint and tokenizer for P and D. The container needs access to all four NPUs and enough host DRAM for both serving processes and the pool.
+    Prepare the container, W8A8 weights, service NIC and IP, and Pull proxy as described in the linked A3 PD deployment example. The container needs access to physical NPUs `4,5,6,7` and enough host DRAM for both serving processes and the pool.
 
     Check the installed MemCache and MemFabric packages:
 
@@ -575,9 +579,9 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     Use compatible `memcache-hybrid` and `memfabric-hybrid` versions, each at least 1.3.0, with the selected vLLM Ascend image. The A3 `device_sdma` protocol requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for runtime prerequisites.
 
-    Use the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that the driver is supported by MemFabric.
+    If either package is missing, follow the software installation step in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) using the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that the driver is supported by MemFabric.
 
-    Save the following as `memcache-env.sh`. Replace the first two paths with the package `Location` values from `pip show` plus `/memcache_hybrid/lib` and `/memfabric_hybrid/lib`, respectively. Keep the existing CANN and Mooncake library paths.
+    Choose an absolute configuration directory inside the container for all three files below. Save this first block as `memcache-env.sh`. Set each library path to the corresponding package's `Location` from `pip show` plus `/memcache_hybrid/lib` or `/memfabric_hybrid/lib`. The script preserves the existing CANN and Mooncake library paths.
 
     ```bash
     export MEMCACHE_LIB_DIR="<MEMCACHE_LIBRARY_DIRECTORY>"
@@ -587,7 +591,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export PYTHONHASHSEED=0
     ```
 
-    In a directory accessible from the container, save the following as `mmc-meta.conf`. Check that ports `55037`, `56037`, and `58037` are free in the container.
+    In the same directory, save the following as `mmc-meta.conf`.
 
     ```ini
     ock.mmc.meta_service_url = tcp://127.0.0.1:55037
@@ -609,7 +613,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    The colocated run used `40GB` per LocalService instance. Budget for each LocalService registered by P and D. Four instances at that setting can require `160GB` of host DRAM for the pool alone. Adjust `ock.mmc.local_service.dram.size` before startup to fit available host memory and the prefix lengths under test.
+    This example requests `40GB` per LocalService instance. If P and D register four instances in total, the pool can require `160GB` of host DRAM. Check available host memory with `free -h` and set `ock.mmc.local_service.dram.size` before startup, leaving memory for vLLM and the operating system.
 
     Start MetaService in its own terminal. Replace `<MEMCACHE_CONFIG_DIR>` with the absolute path to the configuration directory inside the container.
 
@@ -619,9 +623,16 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Confirm that MetaService starts without errors and that its metrics endpoint responds from another terminal in the container:
+    From another terminal in the container, confirm that both TCP endpoints accept connections and that the metrics endpoint responds. Run these checks before starting P and D:
 
     ```bash
+    python3 - <<'PY'
+    import socket
+
+    for port in (55037, 56037):
+        with socket.create_connection(("127.0.0.1", port), timeout=5):
+            print(f"TCP {port} is reachable")
+    PY
     curl --noproxy '*' --fail --silent --show-error --max-time 5 http://127.0.0.1:58037/metrics
     ```
 
@@ -726,7 +737,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     1. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or in the MetaService metrics at `http://127.0.0.1:58037/metrics`.
     2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, start the Pull proxy and run the proxy health check and short generation request in the A3 PD example. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
-    3. Send a long prompt through the proxy using model `qwen3.6`. After P stores the prefix in MemCache, send another request with the same long token prefix and a different suffix. Check P's external-cache lookup and load logs or metrics for the second request and confirm that it generates a valid response through D. Local prefix caching is also enabled, so a lower time to first token alone cannot establish DRAM reuse.
+    3. Send a long prompt to model `qwen3.6` through the proxy. After Prefill stores the prefix in MemCache, send another prompt with the same long token prefix and a different suffix. Confirm a valid response and look for a positive `kvpool hit tokens` count and a positive `need to load` count for that request in the Prefill logs. If the prefix is still in the local NPU KV cache, the request can complete without a DRAM load. Repeat after the local prefix has been evicted while it is still present in MemCache.
 
 === "950DT Products"
 
@@ -739,7 +750,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     #### 5.4.1 Prepare the MemCache DRAM Pool
 
-    Run P, D, and one MetaService in the same 950DT container and network namespace. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer for both services as in Section 5.2. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for both NPUs.
+    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for physical NPUs `0` and `1`.
 
     Check that the container has compatible `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0:
 
@@ -749,9 +760,9 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
 
-    Use the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that the driver is supported by MemFabric.
+    If either package is missing, follow the software installation step in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) using the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that the driver is supported by MemFabric.
 
-    Save the following as `memcache-env.sh`. Replace the first two paths with the package `Location` values from `pip show` plus `/memcache_hybrid/lib` and `/memfabric_hybrid/lib`, respectively. Keep the existing CANN and Mooncake library paths.
+    Choose an absolute configuration directory inside the container for all three files below. Save this first block as `memcache-env.sh`. Set each library path to the corresponding package's `Location` from `pip show` plus `/memcache_hybrid/lib` or `/memfabric_hybrid/lib`. The script preserves the existing CANN and Mooncake library paths.
 
     ```bash
     export MEMCACHE_LIB_DIR="<MEMCACHE_LIBRARY_DIRECTORY>"
@@ -761,7 +772,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export PYTHONHASHSEED=0
     ```
 
-    Save the following as `mmc-meta.conf` in a directory accessible from the container. Check that ports `55037`, `56037`, and `58037` are available in the container.
+    In the same directory, save the following as `mmc-meta.conf`.
 
     ```ini
     ock.mmc.meta_service_url = tcp://127.0.0.1:55037
@@ -793,9 +804,16 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Confirm that MetaService starts without errors and that its metrics endpoint responds from another terminal in the container:
+    From another terminal in the container, confirm that both TCP endpoints accept connections and that the metrics endpoint responds. Run these checks before starting P and D:
 
     ```bash
+    python3 - <<'PY'
+    import socket
+
+    for port in (55037, 56037):
+        with socket.create_connection(("127.0.0.1", port), timeout=5):
+            print(f"TCP {port} is reachable")
+    PY
     curl --noproxy '*' --fail --silent --show-error --max-time 5 http://127.0.0.1:58037/metrics
     ```
 
@@ -901,7 +919,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     1. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or in the MetaService metrics at `http://127.0.0.1:58037/metrics`.
     2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, start the Pull proxy and run the proxy health check and generation request from [Section 5.2.3](#523-proxy-and-functional-verification). Check that the proxy returns generated text and that P and D record a successful Mooncake KV transfer.
-    3. Send a long prompt to model `qwen3.6` through the proxy. After P stores the prefix in MemCache, send a second prompt with the same long token prefix and a different suffix. Confirm a valid response and correlate the second request with an external-cache hit and load in the Prefill logs or metrics. Local prefix caching is also enabled, so use the external-cache metrics to confirm DRAM reuse.
+    3. Send a long prompt to model `qwen3.6` through the proxy. After Prefill stores the prefix in MemCache, send another prompt with the same long token prefix and a different suffix. Confirm a valid response and look for a positive `kvpool hit tokens` count and a positive `need to load` count for that request in the Prefill logs. If the prefix is still in the local NPU KV cache, the request can complete without a DRAM load. Repeat after the local prefix has been evicted while it is still present in MemCache.
 
 ## 6 Functional Verification
 
