@@ -54,7 +54,9 @@ def _dcp_kv_transfer_config(connector, *, block_size=None, interleave=None, lega
             {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
         ]
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3"), enable_sleep_mode=False),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v3"), enable_sleep_mode=False, is_hybrid=False
+        ),
         cache_config=CacheConfig(block_size=block_size),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
