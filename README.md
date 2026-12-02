@@ -26,7 +26,7 @@ vLLM Ascend Plugin
 ---
 *Latest News* 🔥
 
-- [2026/11] We released the new release candidate [v0.34.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/) to start using vLLM Ascend Plugin on Ascend.
+- [2026/12] We released the new release candidate [v0.34.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/11] We released the new release candidate [v0.32.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.32.0rc1)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/10] We released the new official version [v0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/08] We released the new official version [v0.23.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.23.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.23.0/) to start using vLLM Ascend Plugin on Ascend.

@@ -26,7 +26,7 @@ vLLM Ascend Plugin
 ---
 *最新消息* 🔥
 
-- [2026/11] 我们发布了新的候选版本 [v0.34.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.34.0rc/)开始在 Ascend 上部署 vLLM Ascend Plugin。
+- [2026/12] 我们发布了新的候选版本 [v0.34.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.34.0rc/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/11] 我们发布了新的候选版本 [v0.32.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.32.0rc1)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.32.0rc/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/10] 我们发布了新的正式版本 [v0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/08] 我们发布了新的正式版本 [v0.23.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.23.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。

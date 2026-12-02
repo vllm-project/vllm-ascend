@@ -95,7 +95,7 @@ Using `--no-build-isolation` can bypass build-environment resolution, so run
 
 | Date       | Event                                     |
 |------------|-------------------------------------------|
-| 2026.11.30 | Release candidates, v0.34.0rc1            |
+| 2026.12.03 | Release candidates, v0.34.0rc1            |
 | 2026.11.10 | Release candidates, v0.32.0rc1            |
 | 2026.10.29 | v0.30.0 Final release, v0.30.0            |
 | 2026.10.13 | Release candidates, v0.30.0rc2            |
