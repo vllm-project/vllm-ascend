@@ -296,10 +296,14 @@ class CaMemAllocator(CuMemAllocator):
 
         old_tag = self.current_tag
         original_npu_empty_cache = torch.npu.empty_cache
+        original_cuda_empty_cache = torch.cuda.empty_cache
+        original_npu_memory_empty_cache = torch.npu.memory.empty_cache
         self.current_tag = tag
-        # empty_cache invalidates the pluggable allocator's bookkeeping while
-        # its pool is active. transfer_to_npu also routes CUDA calls here.
+        # transfer_to_npu copies function objects onto compatibility aliases;
+        # replacing one attribute does not update the other bound references.
         torch.npu.empty_cache = lambda *args, **kwargs: None
+        torch.cuda.empty_cache = lambda *args, **kwargs: None
+        torch.npu.memory.empty_cache = lambda *args, **kwargs: None
         try:
             with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
                 # Keep the pool alive for tensors whose lifetimes outlast this
@@ -308,4 +312,6 @@ class CaMemAllocator(CuMemAllocator):
                 yield
         finally:
             torch.npu.empty_cache = original_npu_empty_cache
+            torch.cuda.empty_cache = original_cuda_empty_cache
+            torch.npu.memory.empty_cache = original_npu_memory_empty_cache
             self.current_tag = old_tag
