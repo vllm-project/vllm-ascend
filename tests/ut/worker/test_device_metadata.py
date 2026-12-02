@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -404,7 +405,8 @@ class Executor:
 
 class Builder:
     enabled = False
-    tasks = ()
+    tasks: tuple[DeviceMetadataTask, ...] = ()
+    prepare_device_metadata_replay: Callable[[], AbstractContextManager[None]]
 
     @contextmanager
     def defer_device_metadata(self, *, in_graph=False):

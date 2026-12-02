@@ -238,7 +238,7 @@ class TestDSAMetadataBuilders(TestCase):
         self.sas_op.side_effect = lambda **kw: kw["seqused_kv"].expand(dsa_v1.SAS_METADATA_BUFFER_SIZE)
 
         def build(**kwargs):
-            cache = {}
+            cache: dict[tuple[object, ...], torch.Tensor] = {}
             metadata = {}
             for ratio, builder in builders.items():
                 sas = builder._build_sas_metadata(
