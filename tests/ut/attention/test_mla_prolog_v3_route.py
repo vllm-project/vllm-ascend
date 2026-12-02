@@ -33,6 +33,72 @@ FUSED_DIM = NOPE_DIM + ROPE_DIM
 BLOCK_SIZE = 128
 
 
+@pytest.mark.parametrize(
+    "actual,decode,prolog_rows",
+    [(3, 3, 4), (0, 0, 4), (3, 1, 1), (3, 0, 0), (0, 0, 0)],
+)
+def test_pcp_decode_and_prompt_rows_share_one_history_publication(monkeypatch, actual, decode, prolog_rows):
+    impl = _make_impl()
+    rows = 4
+    values = torch.arange(1.0, rows + 1)
+    hidden = values[:, None]
+    history = tuple(torch.empty(1, BLOCK_SIZE, 1, dim) for dim in (NOPE_DIM, ROPE_DIM))
+    impl._pcp_decode_workspace = (*[torch.zeros_like(t) for t in history], torch.arange(rows))
+    metadata = SimpleNamespace(
+        num_actual_tokens=actual,
+        num_decode_tokens=decode,
+        pcp_prolog_decode_rows=prolog_rows,
+        slot_mapping=torch.tensor([3, -1, 7, -1, 4, 6, -1, -1]),
+        pcp_cos=hidden,
+        pcp_sin=hidden,
+    )
+
+    def write(cache, indices, data):
+        for component in cache:
+            component[0, indices] = data.view(-1, 1, 1)
+
+    def prolog(tokens, cos, sin, cache, indices, **kwargs):
+        torch.testing.assert_close(tokens, hidden[:prolog_rows])
+        write(cache, indices, tokens + 10)
+        return tuple(torch.zeros(len(tokens), impl.num_heads, dim) for dim in (NOPE_DIM, ROPE_DIM))
+
+    def native(kv, cos, sin, cache, indices):
+        torch.testing.assert_close(kv, hidden[prolog_rows:])
+        write(cache, indices, kv + 20)
+
+    impl._run_prolog_v3 = MagicMock(side_effect=prolog)
+    impl.fused_qkv_a_proj = MagicMock(side_effect=lambda tokens: (tokens,))
+    impl._split_fused_qkv_lora = lambda qkv: (qkv, qkv, None)
+    impl.exec_kv_decode = MagicMock(side_effect=native)
+    impl.q_a_layernorm = lambda q: q
+    impl.mla_preprocess_prefill = MagicMock(return_value="prefill")
+    group = SimpleNamespace(world_size=2, all_gather=MagicMock(side_effect=lambda t, dim: torch.cat((t, t + 30), dim)))
+    monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(mla_v1, "wait_for_kv_layer_from_connector", MagicMock())
+    monkeypatch.setattr(mla_v1, "notify_kv_cache_written", MagicMock())
+    scatter = MagicMock()
+    monkeypatch.setattr(mla_v1.DeviceOperator, "reshape_and_cache", scatter)
+
+    decoded, prefilled = impl._pcp_preprocess_decode_prolog(impl.layer_name, hidden, history, metadata)
+    assert impl._run_prolog_v3.call_count == int(prolog_rows > 0)
+    assert impl.exec_kv_decode.call_count == int(prolog_rows < rows)
+    assert (decoded is not None) == (decode > 0)
+    if decoded is not None:
+        assert decoded.ql_nope.shape == (decode, impl.num_heads, NOPE_DIM)
+    if actual > decode:
+        assert prefilled == "prefill"
+        assert impl.mla_preprocess_prefill.call_args.kwargs["row_offset"] == decode
+    else:
+        assert prefilled is None
+    group.all_gather.assert_called_once()
+    scatter.assert_called_once()
+    local_kv = values + torch.tensor([10 if i < prolog_rows else 20 for i in range(rows)])
+    kwargs = scatter.call_args.kwargs
+    for key in ("key", "value"):
+        torch.testing.assert_close(kwargs[key][:, 0, 0], torch.cat((local_kv, local_kv + 30)))
+    assert kwargs["slot_mapping"] is metadata.slot_mapping
+
+
 def _make_impl() -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.layer_name = "model.layers.0.self_attn.attn"
@@ -239,6 +305,22 @@ def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
     impl.process_weights_after_loading(torch.bfloat16)
 
     assert impl._prolog_v3_weights is not None
+
+
+def test_pcp_static_w8a8_prepares_decode_writer_without_additional_config(monkeypatch):
+    impl = _make_post_load_impl(monkeypatch)
+    impl.use_pcp = impl.is_pcp_decode_sharded = impl.support_fp8_attention = True
+    impl.use_dcp = impl.is_draft_model = False
+    impl._pcp_decode_workspace = None
+    impl.W_UV = torch.empty(1)
+    impl.vllm_config.compilation_config.cudagraph_capture_sizes = [8]
+    impl.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    impl.vllm_config.parallel_config.decode_context_parallel_size = 1
+
+    impl._prepare_prolog_v3_weights_after_loading()
+
+    assert impl._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod
+    assert impl._pcp_decode_workspace is not None
 
 
 @pytest.mark.parametrize("free_source_weights", [False, True])
