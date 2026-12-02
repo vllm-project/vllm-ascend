@@ -18,13 +18,14 @@
 #
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pcp_group, get_pp_group
 
 # vLLM main (#56888) replaced buffer_utils.async_copy_to_gpu with
 # torch_utils.async_tensor_h2d (gaining out=/device=None support).
@@ -136,6 +137,7 @@ class AscendPCPManager(PCPManager):
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
+    compact_sampling_active = False
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
@@ -684,6 +686,39 @@ class AscendPCPManager(PCPManager):
             query_start_loc_np=global_batch.query_start_loc_np[: global_batch.num_reqs + 1],
         )
 
+    def can_compact_sampling(self, local_hidden_states: torch.Tensor) -> bool:
+        batch = self._global_batch
+        return (
+            batch is not None
+            and self._hidden_restore_idx is not None
+            and not batch.is_dummy
+            and batch.has_prefill
+            and batch.num_draft_tokens == 0
+            and 0 < batch.logits_indices.numel() < local_hidden_states.shape[0]
+        )
+
+    @contextmanager
+    def compact_sampling(self) -> Iterator[None]:
+        previous = self.compact_sampling_active
+        self.compact_sampling_active = True
+        try:
+            yield
+        finally:
+            self.compact_sampling_active = previous
+
+    def _restore_sampling_rows(self, hidden_states: torch.Tensor, logits_indices: torch.Tensor) -> torch.Tensor:
+        assert self._hidden_restore_idx is not None
+        # Restore indices already identify the canonical owner of each global
+        # token, including replicated short queries. Gather one candidate per
+        # logit row on each rank and select the owner's value without reduction.
+        width = hidden_states.shape[0]
+        sources = self._hidden_restore_idx.index_select(0, logits_indices)
+        local_rows = hidden_states.index_select(0, sources.remainder(width))
+        gathered = get_pcp_group().all_gather(local_rows, dim=0)
+        owners = torch.div(sources, width, rounding_mode="floor")
+        packed_rows = torch.arange(logits_indices.numel(), device=sources.device)
+        return gathered.index_select(0, owners * logits_indices.numel() + packed_rows)
+
     def restore_for_sampling(
         self,
         hidden_states: torch.Tensor,
@@ -696,7 +731,12 @@ class AscendPCPManager(PCPManager):
         last hidden states; replicated drafts (DSpark) consume them globally.
         """
         assert self._global_batch is not None
-        if self._is_draft_prefill_sharded:
+        if self.compact_sampling_active:
+            global_batch = self._global_batch
+            hidden_states = self._restore_sampling_rows(hidden_states, global_batch.logits_indices)
+            if not self._is_draft_prefill_sharded and aux_hidden_states is not None:
+                aux_hidden_states = [self.restore_hidden_states(states) for states in aux_hidden_states]
+        elif self._is_draft_prefill_sharded:
             # Keep local aux states for the sharded draft; only sampling needs
             # the main hidden states restored to the global layout.
             hidden_states, _, global_batch = super().restore_for_sampling(hidden_states, None)
@@ -707,7 +747,8 @@ class AscendPCPManager(PCPManager):
         if self._restore_unpadded_global_batch():
             global_batch = self._expose_unpadded_global_batch(global_batch)
             num_tokens = global_batch.num_tokens
-            hidden_states = hidden_states[:num_tokens]
+            if not self.compact_sampling_active:
+                hidden_states = hidden_states[:num_tokens]
             if not self._is_draft_prefill_sharded and aux_hidden_states is not None:
                 aux_hidden_states = [states[:num_tokens] for states in aux_hidden_states]
         self._sampling_global_batch = global_batch

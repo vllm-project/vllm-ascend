@@ -78,6 +78,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -164,6 +165,7 @@ class NPUModelRunner(GPUModelRunner):
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
+    _pcp_compact_sampling_supported = False
 
     # vLLM #51718 overlays hybrid Attention/Mamba groups in one standardized
     # backing allocation. Ascend MRV2 preserves that allocation and exposes
@@ -249,6 +251,19 @@ class NPUModelRunner(GPUModelRunner):
         # Only a real split (size > 1) exchanges across ranks, and graph dispatch keeps it aligned.
         ftpc = self.ascend_config.finegrained_tp_config
         self._finegrained_tp_requires_graph = ftpc.requires_graph(vllm_config) and self.dp_size > 1
+        kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
+        self._pcp_compact_sampling_supported = (
+            parallel_config.prefill_context_parallel_size > 1
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and ftpc.lmhead_tensor_parallel_size == 1
+            and self.model_config.enforce_eager
+            and kv_transfer is not None
+            and kv_transfer.kv_role == "kv_producer"
+            and is_deepseek_v41(self.model_config.hf_config)
+            and get_current_hardware_profile().supports(HardwareCapability.DSV41_PCP_COMPACT_SAMPLING)
+        )
 
         self.use_aclgraph = (
             self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
@@ -425,7 +440,8 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        with self._compact_pcp_sampling_context(state):
+            output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -434,6 +450,29 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
         return output
+
+    def _compact_pcp_sampling_context(self, state: ExecuteModelState | None) -> AbstractContextManager[None]:
+        if not self._pcp_compact_sampling_supported or state is None or state.hidden_states is None:
+            return nullcontext()
+        pcp = self.pcp_manager
+        prompt_scores = self.prompt_logprobs_worker
+        if (
+            pcp is None
+            or prompt_scores is None
+            or self.batch_sharder is not None
+            or lmhead_tp_enable()
+            or not pcp.can_compact_sampling(state.hidden_states)
+        ):
+            return nullcontext()
+        # Use the replicated global batch so all PCP ranks make the same
+        # collective decision and prompt scoring can still consume full rows.
+        batch = pcp.global_batch
+        token_id_scores = getattr(prompt_scores, "token_id_scores", {})
+        if prompt_scores.uses_prompt_logprobs[batch.idx_mapping_np].any() or any(
+            req_id in token_id_scores for req_id in batch.req_ids
+        ):
+            return nullcontext()
+        return pcp.compact_sampling()
 
     def pool(self):
         output = super().pool()
@@ -1293,24 +1332,29 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
-        and trim back; prompt_logprobs stays unsupported (same as V1)."""
-        if not lmhead_tp_enable():
+        """Project compact PCP rows or pad LM-head TP rows before sampling."""
+        if (
+            self._pcp_compact_sampling_supported
+            and self.pcp_manager is not None
+            and self.pcp_manager.compact_sampling_active
+        ):
+            # Keep the original logits indices for sampler positions and token IDs.
+            logits = self.model_state.compute_sample_logits(hidden_states)
+            masked_token_ids = getattr(self, "masked_token_ids", None)
+            if masked_token_ids is not None:
+                logits.index_fill_(-1, masked_token_ids, float("-inf"))
+        elif not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)
-
-        num_logits = input_batch.logits_indices.shape[0]
-        capacity = getattr(self, "_lmhead_pad_size", None) or self._lmhead_tp_max_num_logits()
-        # V1-style index pad: pad a private copy of the indices (input_batch keeps
-        # the real ones; the V2 sampler gathers penalties by them) so one gather
-        # feeds compute_logits the capacity rows; zero entries gather row 0.
-        sample_indices = lmhead_tp_pad_rows(
-            input_batch.logits_indices,
-            capacity,
-            "max_num_reqs * decode_query_len",
-        )
-        logits = self.model.compute_logits(hidden_states[sample_indices])
-        logits = logits[:num_logits]
+        else:
+            num_logits = input_batch.logits_indices.shape[0]
+            capacity = getattr(self, "_lmhead_pad_size", None) or self._lmhead_tp_max_num_logits()
+            # Pad a private copy to keep the same collective shape on every rank.
+            sample_indices = lmhead_tp_pad_rows(
+                input_batch.logits_indices,
+                capacity,
+                "max_num_reqs * decode_query_len",
+            )
+            logits = self.model.compute_logits(hidden_states[sample_indices])[:num_logits]
 
         # A diffusion prefill has no logit rows even when a bitmask row arrived.
         if grammar_output is not None and logits.shape[0] > 0:

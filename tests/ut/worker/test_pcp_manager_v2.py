@@ -1516,6 +1516,119 @@ def test_sampling_restore_exposes_unpadded_global_view(is_draft_prefill_sharded:
     assert batch.query_start_loc.tolist() == [0, 12, 16]
 
 
+@pytest.mark.parametrize("pcp_size", [2, 4])
+@pytest.mark.parametrize("sharded_draft", [False, True])
+def test_compact_sampling_restores_canonical_rows(pcp_size: int, sharded_draft: bool) -> None:
+    width = 8
+    per_rank_hidden = torch.arange(pcp_size * 3 * width, dtype=torch.bfloat16).reshape(-1, 3, width).transpose(1, 2)
+    restore_idx = torch.tensor([0, width + 3, 4, (pcp_size - 1) * width + 1, 6, 2])
+    batch = SimpleNamespace(logits_indices=torch.tensor([3, 0, 1]))
+    sources = restore_idx[batch.logits_indices]
+    expected = per_rank_hidden.reshape(-1, 3)[sources]
+    gathered = per_rank_hidden[:, sources.remainder(width)].reshape(-1, 3)
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager._global_batch = batch
+    manager._hidden_restore_idx = restore_idx
+    manager._is_draft_prefill_sharded = sharded_draft
+    local_aux = [torch.ones(width, 3)]
+    global_aux = torch.full((restore_idx.numel(), 3), 2.0)
+
+    for hidden in per_rank_hidden:
+        group = MagicMock()
+        group.all_gather.return_value = gathered
+        with (
+            patch("vllm_ascend.worker.v2.pcp_manager.get_pcp_group", return_value=group),
+            patch.object(manager, "_restore_unpadded_global_batch", return_value=False),
+            patch.object(manager, "restore_hidden_states", return_value=global_aux) as restore_aux,
+            manager.compact_sampling(),
+        ):
+            compact, aux, restored_batch = manager.restore_for_sampling(hidden, local_aux)
+
+        sent = group.all_gather.call_args.args[0]
+        assert sent.shape == (batch.logits_indices.numel(), hidden.shape[1])
+        assert sent.is_contiguous()
+        group.all_gather.assert_called_once()
+        assert group.all_gather.call_args.kwargs == {"dim": 0}
+        torch.testing.assert_close(sent, hidden[sources.remainder(width)], rtol=0, atol=0)
+        torch.testing.assert_close(compact, expected, rtol=0, atol=0)
+        assert restored_batch is batch
+        assert manager._sampling_global_batch is batch
+        assert not manager.compact_sampling_active
+        if sharded_draft:
+            assert aux is local_aux
+            restore_aux.assert_not_called()
+        else:
+            assert aux[0] is global_aux
+            restore_aux.assert_called_once_with(local_aux[0])
+
+
+@pytest.mark.parametrize(
+    ("scoring", "num_drafts", "width", "has_prefill", "is_dummy", "active"),
+    [
+        (None, 0, 8, True, False, True),
+        ("prompt_logprobs", 0, 8, True, False, False),
+        ("token_id_scores", 0, 8, True, False, False),
+        ("other_request", 0, 8, True, False, True),
+        (None, 1, 8, True, False, False),
+        (None, 0, 1, True, False, False),
+        (None, 0, 8, False, False, False),
+        (None, 0, 8, True, True, False),
+    ],
+)
+def test_compact_sampling_gate_preserves_full_output_consumers(
+    scoring, num_drafts, width, has_prefill, is_dummy, active
+):
+    batch = _make_global_pcp_batch()
+    batch.has_prefill = has_prefill
+    batch.is_dummy = is_dummy
+    batch.num_draft_tokens = num_drafts
+    batch.logits_indices = torch.tensor([7])
+    pcp = AscendPCPManager.__new__(AscendPCPManager)
+    pcp._global_batch = batch
+    pcp._hidden_restore_idx = torch.arange(8)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner._pcp_compact_sampling_supported = True
+    runner.pcp_manager = pcp
+    runner.batch_sharder = None
+    prompt_logprobs = np.zeros(int(batch.idx_mapping_np.max()) + 1, dtype=np.bool_)
+    if scoring == "prompt_logprobs":
+        prompt_logprobs[batch.idx_mapping_np[0]] = True
+    scored_id = batch.req_ids[0] if scoring == "token_id_scores" else "unscheduled"
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        uses_prompt_logprobs=prompt_logprobs,
+        token_id_scores={scored_id: object()} if scoring in ("token_id_scores", "other_request") else {},
+    )
+
+    state = SimpleNamespace(hidden_states=torch.zeros(width, 3))
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        runner._compact_pcp_sampling_context(state),
+    ):
+        assert pcp.compact_sampling_active is active
+    assert not pcp.compact_sampling_active
+
+
+def test_compact_pcp_sampling_keeps_original_batch_indices() -> None:
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner._pcp_compact_sampling_supported = True
+    runner.pcp_manager = AscendPCPManager.__new__(AscendPCPManager)
+    runner.masked_token_ids = torch.tensor([0])
+    hidden = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    logits = hidden.clone()
+    runner.model_state = SimpleNamespace(compute_sample_logits=MagicMock(return_value=logits))
+    output = SimpleNamespace(num_sampled=torch.ones(2), num_rejected=torch.zeros(2))
+    runner.sampler = MagicMock(return_value=output)
+    batch = SimpleNamespace(logits_indices=torch.tensor([7, 16]), num_draft_tokens=0)
+
+    with runner.pcp_manager.compact_sampling():
+        assert runner.sample(hidden, batch, None) == (output, output.num_sampled, output.num_rejected)
+
+    runner.model_state.compute_sample_logits.assert_called_once_with(hidden)
+    runner.sampler.assert_called_once_with(logits, batch)
+    assert batch.logits_indices.tolist() == [7, 16]
+    assert torch.isneginf(logits[:, 0]).all()
+
+
 def test_pcp_manager_preserves_unpadded_restored_hidden_states() -> None:
     manager = AscendPCPManager.__new__(AscendPCPManager)
     manager._global_batch = SimpleNamespace(num_tokens=6, num_tokens_after_padding=6)
