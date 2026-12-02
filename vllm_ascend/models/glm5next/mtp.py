@@ -327,6 +327,18 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         own_head_weight = f"model.layers.{self.model.mtp_start_layer_idx}.shared_head.head.weight"
         self.has_own_lm_head = own_head_weight in loaded_weights
 
+    def begin_incremental_checkpoint_load(self) -> None:
+        # An interrupted update can leave partial metadata on the draft.
+        # A new transfer must account for its own checkpoint from scratch.
+        self._incrementally_loaded_weights: set[str] = set()
+        self._pending_indexer_wk_fp8 = {}
+
+    def process_weights_after_loading(self) -> None:
+        # vLLM calls this once all buckets have been applied, for both direct
+        # and layerwise reload. Startup has already validated its full load.
+        if (loaded := self.__dict__.pop("_incrementally_loaded_weights", None)) is not None:
+            self._validate_checkpoint(loaded)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if (quant_config := getattr(self, "quant_config", None)) is not None:
             weights = quant_config.get_cache_scale_mapper().apply(weights)
@@ -355,6 +367,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        previous = getattr(self, "_incrementally_loaded_weights", None)
         # Reordering loaders can split an FP8 indexer wk weight/scale pair
         # across load_weights() calls; keep the pending buffer on the model.
         _pending_wk_fp8 = getattr(self, "_pending_indexer_wk_fp8", {})
@@ -379,7 +392,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             # local copy before filtering for MTP layers, while allowing an
             # MTP-specific embedding to take precedence in either file order.
             if name == "model.embed_tokens.weight":
-                if name not in loaded_params:
+                if name not in loaded_params and (previous is None or name not in previous):
                     param = params_dict[name]
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight)
@@ -451,6 +464,17 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
 
+        if previous is None:
+            self._validate_checkpoint(loaded_params)
+            self.has_own_embed_tokens = "model.embed_tokens.weight" in loaded_params
+            self._maybe_set_own_lm_head(loaded_params)
+        else:
+            # Embedding and head ownership were resolved at startup. Changing
+            # their flags per bucket would disagree with the allocated model.
+            previous.update(loaded_params)
+        return loaded_params
+
+    def _validate_checkpoint(self, loaded_params: set[str]) -> None:
         loaded_layers: set[int] = set()
         for param_name in loaded_params:
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, param_name)
@@ -464,6 +488,3 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 raise ValueError(f"MTP speculative decoding layer {layer_idx} weights missing from checkpoint.")
         if self.is_rot_weight_used and "rot.weight" not in loaded_params:
             raise ValueError("GLM5-Next MTP requires rot.weight when the quantization config sets is_rot_used.")
-        self.has_own_embed_tokens = "model.embed_tokens.weight" in loaded_params
-        self._maybe_set_own_lm_head(loaded_params)
-        return loaded_params

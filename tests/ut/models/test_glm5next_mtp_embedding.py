@@ -90,3 +90,32 @@ def test_mtp_specific_embedding_takes_precedence(mtp, shared_first):
 def test_embedding_does_not_hide_missing_mtp_layer(mtp):
     with pytest.raises(ValueError, match="layer 45 weights missing"):
         mtp.load_weights([("model.embed_tokens.weight", torch.ones(8, 4))])
+
+
+@pytest.mark.parametrize("shared_first", [False, True])
+def test_incremental_reload_validates_at_finish(mtp, shared_first):
+    shared = "model.embed_tokens.weight", torch.ones(8, 4)
+    own = "model.layers.45.embed_tokens.weight", torch.full((8, 4), 2.0)
+    mtp.load_weights([own, _mtp_weight()])
+    first, second = (shared, own) if shared_first else (own, shared)
+
+    mtp.begin_incremental_checkpoint_load()
+    mtp.load_weights([first])
+    mtp.load_weights([second])
+    mtp.load_weights([_mtp_weight()])
+    mtp.process_weights_after_loading()
+
+    assert mtp.has_own_embed_tokens
+    torch.testing.assert_close(mtp.model.embed_tokens.weight, own[1])
+
+
+def test_incomplete_retry_does_not_reuse_previous_update(mtp):
+    mtp.load_weights([_mtp_weight()])
+    mtp.begin_incremental_checkpoint_load()
+    mtp.load_weights([_mtp_weight()])
+
+    mtp.begin_incremental_checkpoint_load()
+    mtp.load_weights([("model.embed_tokens.weight", torch.ones(8, 4))])
+    with pytest.raises(ValueError, match="layer 45 weights missing"):
+        mtp.process_weights_after_loading()
+    assert not mtp.has_own_embed_tokens

@@ -467,6 +467,11 @@ class NPUWorker(GPUWorker):
         self._check_nz_disabled()
         super()._start_weight_update(is_draft=is_draft)
 
+        if is_draft:
+            begin_checkpoint = getattr(self.get_draft_model(), "begin_incremental_checkpoint_load", None)
+            if begin_checkpoint is not None:
+                begin_checkpoint()
+
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_recurrent_gate_biases()
