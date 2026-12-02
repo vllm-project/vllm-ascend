@@ -235,6 +235,7 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
 @pytest.mark.parametrize("use_c8", [False, True])
 @pytest.mark.parametrize("is_leader", [False, True])
 def test_mla_owner_populates_hisparse_source_spec(monkeypatch, use_c8, is_leader):
+    from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
     source = MLAAttentionSpec(
@@ -257,6 +258,6 @@ def test_mla_owner_populates_hisparse_source_spec(monkeypatch, use_c8, is_leader
     actual = layer.get_kv_cache_spec(config)
     assert type(actual) is MLAAttentionSpec
     assert actual.is_index_group_leader is is_leader
-    assert actual.block_stride_alignment == 1
+    assert actual.block_stride_alignment == (MultipleOf(PA_BLOCK_ALIGNMENT) if use_c8 else 1)
     assert actual.head_size == (C8_ROW_BYTES if use_c8 else 576)
     assert actual.dtype == (torch.int8 if use_c8 else torch.bfloat16)

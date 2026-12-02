@@ -3869,6 +3869,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
 
     from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+    from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
@@ -3937,7 +3938,13 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     assert src.head_size == (C8_ROW_BYTES if use_c8 else 576)
     assert src.dtype == (torch.int8 if use_c8 else torch.bfloat16)
     assert src.is_index_group_leader is is_leader
-    assert src.get_block_stride_alignment() == 1
+    if use_c8:
+        from vllm.v1.attention.backend import MultipleOf
+
+        assert src.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
+        assert src.get_block_stride_alignment() == PA_BLOCK_ALIGNMENT * C8_ROW_BYTES
+    else:
+        assert src.get_block_stride_alignment() == 1
 
     idx = specs["layer_0.indexer"]
     assert isinstance(idx, AscendSFAIndexerCacheSpec)
