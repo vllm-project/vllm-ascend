@@ -9,7 +9,8 @@ import pytest
 import torch
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVQuantMode, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import KVQuantMode, MLAAttentionSpec, SparseCacheRole, compute_layout_strides
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -99,7 +100,7 @@ def _make_owner(impl, backend, rope_dim=64):
     return layer
 
 
-def _get_owner_spec(monkeypatch, layer):
+def _get_owner_spec(monkeypatch, layer, text_config=None):
     source = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -108,9 +109,25 @@ def _get_owner_spec(monkeypatch, layer):
     )
     monkeypatch.setattr(MLAAttention, "get_kv_cache_spec", lambda *_: source)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        model_config=SimpleNamespace(hf_text_config=text_config or SimpleNamespace(model_type="glm_moe_dsa")),
     )
     return layer.get_kv_cache_spec(config)
+
+
+def test_bailing_mla_planner_uses_one_latent_head_per_page(monkeypatch):
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.fa_quant_layer = False
+    layer = _make_owner(impl, AscendMLABackend)
+    text_config = SimpleNamespace(model_type="bailing_hybrid", architectures=["BailingMoeV3ForCausalLM"])
+    spec = _get_owner_spec(monkeypatch, layer, text_config)
+
+    num_blocks = 7
+    layer_stride, block_stride, *_ = compute_layout_strides(spec, num_blocks, 2, KVCacheLayout.LBNHC)
+    assert block_stride == spec.page_size_bytes
+    assert layer_stride == num_blocks * block_stride
+    assert spec.num_heads == 1
+    assert spec.num_query_heads == 12
+    assert layer.num_heads == 12
 
 
 @pytest.mark.parametrize(
