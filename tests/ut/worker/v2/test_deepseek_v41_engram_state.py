@@ -183,46 +183,75 @@ def test_replay_metadata_follows_local_segments_and_preserves_global_history(sta
     assert state.lookback_token_ids.shape == (4, 3)
 
 
-def test_full_graph_replay_metadata_is_padded_and_inactive_without_replay(monkeypatch):
-    """FULL graph metadata must cover padded rows and skip inactive replay."""
-
-    class Buffer:
-        def __init__(self, size):
-            self.np = np.zeros(size, dtype=np.int32)
-            self.gpu = torch.zeros(size, dtype=torch.int32)
-
-        def copy_to_gpu(self, count):
-            self.gpu[:count].copy_(torch.from_numpy(self.np[:count]))
-
-    captured = {}
-
-    def fake_prepare_attn(self, *args, **kwargs):
-        captured["model_specific_attn_metadata"] = kwargs.get("model_specific_attn_metadata")
-        return {}
-
-    monkeypatch.setattr(AscendModelState, "prepare_attn", fake_prepare_attn)
-    state = object.__new__(deepseek_v41.EngramModelState)
-    state.decoder_replay = None
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_no_replay_reuses_device_zeros_across_prefix_hits(state, mode, monkeypatch):
+    prepare_attn = Mock(return_value={})
+    monkeypatch.setattr(AscendModelState, "prepare_attn", prepare_attn)
     state._replay_groups = (128, torch.empty(0, dtype=torch.int32))
-    state._replay_start_np = np.zeros(4, dtype=np.int32)
-    state._replay_start = Buffer(8)
-    state.decoder_replay_state = None
+    state.decoder_replay_state = Mock()
+    copy = Mock(wraps=state._replay_start.copy_to_gpu)
+    monkeypatch.setattr(state._replay_start, "copy_to_gpu", copy)
+    state._replay_start.np.fill(-1)
 
     batch = SimpleNamespace(
         num_reqs=1,
-        num_reqs_after_padding=8,
+        num_reqs_after_padding=4,
         is_prefilling_np=np.array([True]),
         idx_mapping_np=np.array([0], dtype=np.int32),
     )
-    state.prepare_attn(
-        batch,
-        CUDAGraphMode.FULL,
-        (),
-        torch.empty((0, 1), dtype=torch.int32),
-        [],
-        None,
-    )
+    slots = torch.empty((0, 1), dtype=torch.int32)
+    count = batch.num_reqs_after_padding if mode == CUDAGraphMode.FULL else batch.num_reqs
+    for replay_floor in (0, 31, 0):
+        state._replay_start_np[0] = replay_floor
+        state.prepare_attn(batch, mode, (), slots, [], None)
+        metadata = prepare_attn.call_args.kwargs["model_specific_attn_metadata"]
+        device_floor = state.decoder_replay_state.prepare.call_args.args[0].encoder_replay_start
+        assert device_floor.tolist() == [replay_floor] + [0] * (count - 1)
+        if replay_floor:
+            assert metadata.replay_start is device_floor
+        else:
+            assert metadata is None
+            assert device_floor.data_ptr() == state._zero_replay_start.data_ptr()
 
-    assert state._replay_start.gpu.shape == (8,)
-    assert torch.count_nonzero(state._replay_start.gpu) == 0
-    assert captured["model_specific_attn_metadata"] is None
+    copy.assert_called_once_with(count)
+    assert state._replay_start.gpu[0] == 31
+
+
+@pytest.mark.parametrize("state", [2], indirect=True)
+def test_pcp_uploads_global_replay_start_only_for_slot_masking(state, monkeypatch):
+    monkeypatch.setattr(AscendModelState, "prepare_attn", Mock(return_value={}))
+    state._replay_groups = (128, torch.tensor([0], dtype=torch.int32))
+    state._replay_start_np[0] = 31
+    local_copy = Mock(wraps=state._replay_start.copy_to_gpu)
+    global_copy = Mock(wraps=state._global_replay_start.copy_to_gpu)
+    monkeypatch.setattr(state._replay_start, "copy_to_gpu", local_copy)
+    monkeypatch.setattr(state._global_replay_start, "copy_to_gpu", global_copy)
+    kernel = Mock()
+    kernel.__getitem__ = Mock(return_value=Mock())
+    monkeypatch.setattr(deepseek_v41, "_pad_v2_replayed_slots_kernel", kernel)
+
+    batch = SimpleNamespace(
+        num_reqs=1,
+        is_dummy=False,
+        is_prefilling_np=np.array([False]),
+        idx_mapping_np=np.array([0], dtype=np.int32),
+    )
+    global_batch = SimpleNamespace(
+        **vars(batch),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        positions=torch.tensor([31]),
+    )
+    slots = torch.zeros((1, 1), dtype=torch.int32)
+    context = SimpleNamespace(global_batch=global_batch, global_slot_mappings=slots)
+    state.pcp_manager = Mock()
+    state.pcp_manager.build_attention_context.return_value = context
+
+    for is_prefilling in (False, True, False):
+        global_batch.is_prefilling_np = np.array([is_prefilling])
+        state.prepare_attn(batch, CUDAGraphMode.NONE, (), slots, [], None)
+
+    local_copy.assert_not_called()
+    global_copy.assert_called_once_with(1)
+    kernel.__getitem__.assert_called_once_with((1,))
+    assert kernel.__getitem__.return_value.call_args.args[5].tolist() == [31]
+    state.pcp_manager.refresh_gathered_slot_mappings.assert_called_once_with(slots)
