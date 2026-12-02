@@ -51,35 +51,35 @@ def operator(kda):
 
 
 @pytest.mark.parametrize(
-    ("batch", "tokens", "atlas_850e", "tile_rows", "simd", "paired", "diagonal", "strided"),
+    ("batch", "tokens", "atlas_850e", "tile_rows", "simd", "paired", "diagonal", "strided", "output_k_group"),
     [
-        (1, 1, True, 16, False, False, False, False),
-        (2, 1, False, 16, False, False, True, False),
-        (10, 1, True, 16, True, False, True, False),
-        (1, 6, True, 16, False, False, False, False),
-        (6, 6, True, 48, False, False, False, True),
-        (7, 6, True, 64, True, True, True, False),
-        (9, 6, True, 64, True, True, True, False),
-        (10, 6, True, 64, True, True, True, False),
-        (10, 6, False, 64, True, False, True, True),
-        (11, 6, True, 80, True, False, False, False),
-        (50, 6, True, 304, True, False, False, False),
-        (51, 6, True, 320, True, False, False, False),
-        (2, 8, False, 16, False, False, False, False),
-        (2, 9, False, 32, True, False, True, False),
-        (9, 11, True, 112, True, False, True, False),
-        (9, 12, True, 112, False, False, False, False),
-        (31, 10, False, 320, True, False, False, False),
-        (32, 16, False, 512, True, False, False, False),
-        (57, 9, False, 288, True, False, False, False),
-        (60, 10, False, 320, True, False, False, False),
-        (1, 16, True, 16, False, False, False, False),
-        (50, 16, True, 416, True, False, False, False),
+        (1, 1, True, 16, False, False, False, False, 4),
+        (2, 1, False, 16, False, False, True, False, 0),
+        (10, 1, True, 16, True, False, True, False, 4),
+        (1, 6, True, 16, False, False, False, False, 4),
+        (6, 6, True, 48, False, False, False, True, 4),
+        (7, 6, True, 64, True, True, True, False, 1),
+        (9, 6, True, 64, True, True, True, False, 1),
+        (10, 6, True, 64, True, True, True, False, 1),
+        (10, 6, False, 64, True, False, True, True, 0),
+        (11, 6, True, 80, True, False, False, False, 0),
+        (50, 6, True, 304, True, False, False, False, 0),
+        (51, 6, True, 320, True, False, False, False, 0),
+        (2, 8, False, 16, False, False, False, False, 0),
+        (2, 9, False, 32, True, False, True, False, 0),
+        (9, 11, True, 112, True, False, True, False, 0),
+        (9, 12, True, 112, False, False, False, False, 0),
+        (31, 10, False, 320, True, False, False, False, 0),
+        (32, 16, False, 512, True, False, False, False, 0),
+        (57, 9, False, 288, True, False, False, False, 0),
+        (60, 10, False, 320, True, False, False, False, 0),
+        (1, 16, True, 16, False, False, False, False, 0),
+        (50, 16, True, 416, True, False, False, False, 0),
     ],
 )
 @pytest.mark.parametrize("workspace_size", [None, 3, 5])
 def test_whole_kda_dispatch(
-    kda, operator, batch, tokens, atlas_850e, tile_rows, simd, paired, diagonal, strided, workspace_size
+    kda, operator, batch, tokens, atlas_850e, tile_rows, simd, paired, diagonal, strided, output_k_group, workspace_size
 ):
     # Meta tensors exercise shapes, dtype and view semantics without allocating the model.
     rows = batch * tokens
@@ -90,7 +90,9 @@ def test_whole_kda_dispatch(
     workspace = None if workspace_size is None else op.allocate(x)[:workspace_size]
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         result = op(x, metadata, workspace)
-    compile_kernel.assert_called_once_with(*op.config, tile_rows, batch == 1, simd, paired, diagonal, strided, tokens)
+    compile_kernel.assert_called_once_with(
+        *op.config, tile_rows, batch == 1, simd, paired, diagonal, strided, tokens, output_k_group
+    )
     compile_kernel.return_value.assert_called_once()
     args = compile_kernel.return_value.call_args.args
     assert args[0] is x and args[10] is metadata
@@ -114,7 +116,15 @@ def test_each_window_length_launches_one_kernel(kda, operator, tokens):
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         assert operator(x, metadata).shape == x.shape
     compile_kernel.assert_called_once_with(
-        *operator.config, ((rows + 15) // 16) * 16, False, True, tokens == 6, tokens in (1, 6, 9, 10, 11), False, tokens
+        *operator.config,
+        ((rows + 15) // 16) * 16,
+        False,
+        True,
+        tokens == 6,
+        tokens in (1, 6, 9, 10, 11),
+        False,
+        tokens,
+        {1: 4, 6: 1, 10: 4}.get(tokens, 0),
     )
     compile_kernel.return_value.assert_called_once()
 
@@ -122,7 +132,14 @@ def test_each_window_length_launches_one_kernel(kda, operator, tokens):
 @pytest.mark.parametrize(("tokens", "separate_gates"), [(8, False), (9, True), (16, True)])
 def test_single_request_gate_schedule(kda, tokens, separate_gates):
     config = SimpleNamespace(
-        batch=1, tokens=tokens, tile_rows=16, simd=False, paired=False, diagonal=False, strided_history=False
+        batch=1,
+        tokens=tokens,
+        tile_rows=16,
+        simd=False,
+        paired=False,
+        diagonal=False,
+        strided_history=False,
+        output_k_group=0,
     )
     phase = SimpleNamespace(
         kernel_source='extern "C" __global__ void main_kernel(int32_t B) {\n}',
@@ -150,12 +167,21 @@ def test_long_window_with_padded_history(kda, operator, conv_row, atlas_850e, st
     metadata = torch.empty(3, batch, dtype=torch.int32, device="meta")
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         operator(x, metadata)
-    compile_kernel.assert_called_once_with(*operator.config, 80, False, True, False, True, strided, tokens)
+    compile_kernel.assert_called_once_with(
+        *operator.config, 80, False, True, False, True, strided, tokens, 4 if atlas_850e else 0
+    )
 
 
 def test_strided_history_keeps_flat_launch_abi(kda):
     config = SimpleNamespace(
-        batch=2, tokens=6, tile_rows=32, simd=False, paired=False, diagonal=False, strided_history=True
+        batch=2,
+        tokens=6,
+        tile_rows=32,
+        simd=False,
+        paired=False,
+        diagonal=False,
+        strided_history=True,
+        output_k_group=0,
     )
     signatures = ("int32_t B", "int32_t B", "int32_t conv_blocks", "int32_t B")
     phases = iter(
@@ -175,7 +201,8 @@ def test_strided_history_keeps_flat_launch_abi(kda):
     assert "piece_mid((conv_rows / 193 + (conv_rows % 193 != 0)));" in source
 
 
-def test_batch10_same_iteration_cube_drain(kda):
+@pytest.mark.parametrize("output_k_group", [0, 1])
+def test_batch10_same_iteration_cube_drain(kda, output_k_group):
     # Retain the instruction boundaries the scheduler consumes from the Ascend lowering.
     # The final Cube-to-Vector copy occurs at it == B. WF and WG have different read windows.
     drain = """      if (1 <= it) {
@@ -231,15 +258,24 @@ def test_batch10_same_iteration_cube_drain(kda):
     package.__path__ = [str(Path(kda.__file__).parent)]
     with (
         patch.dict(sys.modules, {package.__name__: package}),
-        patch.object(kda, "program"),
+        patch.object(kda, "program") as projection,
         patch.object(kda, "gate_projection_program"),
         patch.object(kda, "simd_middle_program"),
     ):
         config = SimpleNamespace(
-            batch=2, tokens=6, tile_rows=64, simd=True, paired=True, diagonal=True, strided_history=False
+            batch=2,
+            tokens=6,
+            tile_rows=64,
+            simd=True,
+            paired=True,
+            diagonal=True,
+            strided_history=False,
+            output_k_group=output_k_group,
         )
         source, _, _ = kda.compose(config, (0, 0, 8192), lambda _: next(phases))
 
+    assert projection.call_args.kwargs["k_group"] == output_k_group
+    assert ("k = (k + ((int)block_idx / 1) * 1) & 31;" in source) == bool(output_k_group)
     assert "limited_q<832>(Wi,X,P,rows" in source
     assert drain in source and gate_reads in source
     vector = source.split("inline int fused_tilelang_body_v(", 1)[1]

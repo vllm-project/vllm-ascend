@@ -67,9 +67,10 @@ def pack_weight(weight, n, k, layout="global"):
     )
 
 
-def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_hint=0, *, tokens):
+def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_hint=0, *, tokens, k_group=0):
     B = T.dynamic("B")
     tiles = (output_size + n - 1) // n
+    group_width = max(1, k_group)
     prelude = PRELUDE.replace(
         "false, mode, src_stride", f"false, static_cast<asc_load_l2_cache_mode>({cache_hint}), src_stride"
     )
@@ -93,11 +94,13 @@ def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_h
                 rows = T.min(m, B * tokens - r)
                 cols = T.min(n, output_size - j * n)
                 for kk in T.Pipelined(input_size // k, num_stages=2, annotations={"enable_offset": True}):
-                    T.copy(X[r : r + rows, kk * k : (kk + 1) * k], a[:rows, :])
+                    # Stagger each core group's first K panel while covering the complete reduction.
+                    panel = (kk + (bx // group_width) * group_width) % (input_size // k) if k_group else kk
+                    T.copy(X[r : r + rows, panel * k : (panel + 1) * k], a[:rows, :])
                     if layout == "global":
-                        load_global(b[0, 0], W[kk * (k // 16), j * n, 0], output_size, n, k, cols)
+                        load_global(b[0, 0], W[panel * (k // 16), j * n, 0], output_size, n, k, cols)
                     else:
-                        load_compact(b[0, 0], W[kk, j, 0, 0], n, k)
+                        load_compact(b[0, 0], W[panel, j, 0, 0], n, k)
                     T.gemm(a, b, acc, transpose_B=True, clear_accum=(kk == 0))
                 T.copy(acc[:, :cols], Y[r : r + m, j * n : j * n + cols])
 

@@ -96,7 +96,7 @@ __aicore__ inline void queue_state(__gm__ float* state,__gm__ int32_t* meta,int 
 }
 
 __aicore__ inline void queue_output(__gm__ bfloat16_t* w,int k,int offset) {
-    asc_copy_gm2l1_align((__cbuf__ uint8_t*)0+offset,(__gm__ uint8_t*)(w+k*1048576+(int)block_idx*2048),16,4096,0,0,false,static_cast<asc_load_l2_cache_mode>(0),131072,4096);
+OUTPUT_K_ROTATION    asc_copy_gm2l1_align((__cbuf__ uint8_t*)0+offset,(__gm__ uint8_t*)(w+k*1048576+(int)block_idx*2048),16,4096,0,0,false,static_cast<asc_load_l2_cache_mode>(0),131072,4096);
 }
 """  # noqa: E501 - Preserve the embedded Ascend C source.
 
@@ -133,12 +133,17 @@ def _line(source, *parts):
     return line
 
 
-def schedule_batch10(helpers, calls, layout):
+def schedule_batch10(helpers, calls, layout, *, output_k_group=0):
     """Return rewritten phases and entry bodies, retaining the lowered Vector arithmetic."""
     projection, _, middle, output = helpers
     projection = projection[: projection.index("__aicore__ inline void piece_q(")] + PROJECTION
     pos = middle.index("__aicore__ inline void piece_mid(")
-    middle = middle[:pos] + DMA.replace("STATE_STRIDE", str(layout[2])) + middle[pos:]
+    # Preload the same physical K panels that the output GEMM will consume.
+    rotation = ""
+    if output_k_group:
+        rotation = f"    k = (k + ((int)block_idx / {output_k_group}) * {output_k_group}) & 31;\n"
+    dma = DMA.replace("STATE_STRIDE", str(layout[2])).replace("OUTPUT_K_ROTATION", rotation)
+    middle = middle[:pos] + dma + middle[pos:]
     middle = _replace_once(middle, "int32_t state_rows) {", "int32_t state_rows, __gm__ bfloat16_t* Wo) {")
     a = middle.index("    asc_sync_notify(PIPE_MTE1, PIPE_MTE2", pos)
     z = middle.index("    asc_disable_hf32();", a)

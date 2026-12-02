@@ -105,7 +105,7 @@ def compose(c, layout, lower):
         lambda c, layout: mid_program(
             c, page_layout=layout, batch_gates=not inline_gates, fast_math=True, strided_history=c.strided_history
         ),
-        lambda c, layout: program(8192, 4096, m, 128, out_k, tokens=c.tokens),
+        lambda c, layout: program(8192, 4096, m, 128, out_k, tokens=c.tokens, k_group=c.output_k_group),
     )
     helpers = []
     calls = {}
@@ -182,7 +182,7 @@ def compose(c, layout, lower):
 
         # A different TileLang lowering can use the generic phase schedule.
         with suppress(ValueError):
-            helpers, cb, vb = schedule_batch10(helpers, calls, layout)
+            helpers, cb, vb = schedule_batch10(helpers, calls, layout, output_k_group=c.output_k_group)
     if c.diagonal:
         # The recurrent phase immediately precedes the output projection in both schedules.
         helpers[-2] = diagonal_replay(helpers[-2], 16 if c.tokens <= 8 else 32)
@@ -194,7 +194,9 @@ def compose(c, layout, lower):
 
 
 @lru_cache(maxsize=128)
-def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired, diagonal, strided_history, tokens):
+def compile_hybrid(
+    eps, lower_bound, layout, m, single, simd, paired, diagonal, strided_history, tokens, output_k_group=0
+):
     from tilelang.jit.kernel import JITKernel
 
     cfg = SimpleNamespace(
@@ -206,6 +208,7 @@ def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired, diagonal, 
         paired=paired,
         diagonal=diagonal,
         strided_history=strided_history,
+        output_k_group=output_k_group,
         tokens=tokens,
         heads=64,
         hidden=4096,
@@ -354,7 +357,12 @@ class WholeKDA:
         # Padding between successive Q/K/V history rows makes individual row transfers expensive.
         if small_long_window and conv_row > 3 * 64:
             strided_history = True
-        kernel = compile_hybrid(*self.config, m, batch == 1, simd, paired, diagonal, strided_history, tokens)
+        output_k_group = 0
+        if self.atlas_850e and 1 <= batch <= 10 and tokens in (1, 6, 10):
+            output_k_group = 1 if paired else 4
+        kernel = compile_hybrid(
+            *self.config, m, batch == 1, simd, paired, diagonal, strided_history, tokens, output_k_group
+        )
         kernel(
             x,
             self.win,
