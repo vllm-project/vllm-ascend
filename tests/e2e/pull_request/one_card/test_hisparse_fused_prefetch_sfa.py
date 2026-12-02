@@ -72,6 +72,7 @@ def replay_cases(batch, topk, mtp):
     cases = [(batch, "empty"), (batch, "mixed"), (batch, str(topk))]
     if batch > 1:
         cases.append((1, str(topk)))
+        cases.append((batch, "short-kv"))
     if batch > 2:
         cases.append((batch - 1, str(topk)))
     if mtp:
@@ -247,9 +248,11 @@ def check_graph(host, device, batch, record_property, *, mtp):
 
         for step, (active, case) in enumerate(replay_cases(batch, topk, mtp)):
             label = f"B{batch} active={active} {case}"
-            plan = replay_plan(rng, batch, active, topk, len(pool), case)
+            short_kv = case == "short-kv"
+            plan = replay_plan(rng, batch, active, topk, len(pool), "empty" if short_kv else case)
             upload(plan)
             seq_q.fill_(active)
+            seq_kv.fill_(1 if short_kv else kv.shape[0])
             q.neg_()
             slots = np.roll(physical, step, axis=0)
             if active < batch:
@@ -257,6 +260,11 @@ def check_graph(host, device, batch, record_property, *, mtp):
                 # full endpoint leaked into replay. Leave a valid live row too.
                 slots[0] = physical[0]
                 slots[active:] = physical[0]
+            if short_kv:
+                # A short KV segment triggers full output initialization.
+                # Keep a live row to check that QSFA still writes after the clear.
+                slots.fill(-1)
+                slots[0, 0] = 0
             indices.copy_(torch.from_numpy(slots[:, None, :]))
             # Make stale physical addresses/contents detectable even when the graph is re-used.
             pool[:, 0] ^= np.uint8(0x80)
@@ -272,6 +280,8 @@ def check_graph(host, device, batch, record_property, *, mtp):
                 for name, value in zip(("current", "next"), pair):
                     tag = f"{label} {mode} {name} QSFA"
                     raw = attention_bytes(value, batch, active, heads, tag)
+                    if short_kv:
+                        assert raw[0].any() and not raw[1:].any(), f"{tag}: expected one live output row"
                     if mode == "original":
                         reference[name] = raw
                     elif not np.array_equal(reference[name], raw):
@@ -281,6 +291,7 @@ def check_graph(host, device, batch, record_property, *, mtp):
                         )
                 check_bytes(f"{label} {mode} slab+guards", slab, expected)
         seq_q.fill_(batch)
+        seq_kv.fill_(kv.shape[0])
         indices.copy_(torch.from_numpy(physical[:, None, :]))
         for case, metric in ((str(topk), "mean_replay_us"), ("empty", "zero_miss_mean_replay_us")):
             upload(make_plan(rng, batch, topk, len(pool), case))

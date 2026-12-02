@@ -34,7 +34,7 @@ using namespace AscendC;
         templateClass<CubeBlockType, VecBlockType> op;                                                    \
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,                       \
             actualSeqLengthsQuery, actualSeqLengthsKV,                                                    \
-	    attentionOut, softmaxMax, softmaxSum, user, static_cast<const tilingdataClass *>(nullptr), &tPipe); \
+	    attentionOut, softmaxMax, softmaxSum, user, nullptr, &tPipe);                                                             \
         op.Process();                                                                                     \
     } while (0)
 #else

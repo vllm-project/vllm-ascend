@@ -24,7 +24,6 @@
 #include "register/op_def_registry.h"
 #include "../op_kernel/kv_quant_sparse_flash_attention_vllm_template_tiling_key.h"
 #include "kv_quant_sparse_flash_attention_vllm_tiling.h"
-#include "qsfa_packed_decode.h"
 
 using std::map;
 using std::string;
@@ -644,30 +643,6 @@ ge::graphStatus QSFAMlaTiling::DoOpTiling(QSFATilingInfo *qsfaInfo)
         return ge::GRAPH_FAILED;
     }
 
-    return ge::GRAPH_SUCCESS;
-}
-
-ge::graphStatus ParsePackedQsfa(const gert::TilingContext* context, PackedQsfaGeometry& geometry)
-{
-    QSFATilingInfo q;
-    if (QSFAInfoParser(context).Parse(q) != ge::GRAPH_SUCCESS ||
-        QSFATilingCheck(q).Process() != ge::GRAPH_SUCCESS) {
-        return ge::GRAPH_FAILED;
-    }
-    if (!q.isA5 || q.qLayout != QSFALayout::TND || q.kvLayout != QSFALayout::TND ||
-        q.inputQType != ge::DT_BF16 || q.inputKvType != ge::DT_FLOAT8_E4M3FN || q.outputType != ge::DT_BF16 ||
-        q.qHeadDim != 576 || q.dSizeVInput != 656 || q.n2Size != 1 || q.bSize != 1 ||
-        q.gSize == 0 || q.gSize > 64 || q.qTSize == 0 || q.qTSize > 1024 ||
-        q.s2Size <= 0 || q.s2Size >= INT32_MAX || q.sparseBlockCount <= 0 || q.sparseBlockCount > INT32_MAX ||
-        q.sparseBlockCount % 128 || q.sparseBlockSize != 1 || q.sparseMode != 0 ||
-        q.attentionMode != 2 || q.keyQuantMode != 2 || q.valueQuantMode != 2 ||
-        q.quantScaleRepoMode != 1 || q.tileSize != 128 || q.ropeHeadDim != 64 || q.returnSoftmaxLse ||
-        !q.actualQSeqLenFlag || !q.actualSeqLenFlag || q.actualLenDimsQ != 1 || q.actualLenDimsKV != 1) {
-        OP_LOGE(context->GetNodeName(), "Expected a packed A5 BF16/C8 single-segment decode.");
-        return ge::GRAPH_FAILED;
-    }
-    geometry = {q.qTSize, static_cast<uint32_t>(q.s2Size), q.gSize,
-                static_cast<uint32_t>(q.sparseBlockCount), q.scaleValue};
     return ge::GRAPH_SUCCESS;
 }
 

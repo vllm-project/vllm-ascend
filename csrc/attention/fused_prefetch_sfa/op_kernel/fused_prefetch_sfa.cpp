@@ -8,18 +8,9 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include "kernel_operator.h"
-#include "fused_prefetch_sfa_template_tiling_key.h"
+#include "fused_prefetch_sfa_decode.h"
 #if !defined(__DAV_C310_CUBE__)
 #include "compact_prefetch.h"
-#endif
-// Support the flattened AscendC installation and the source-tree layout.
-#if __has_include("../kv_quant_sparse_flash_attention_vllm/arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h")
-#include "../kv_quant_sparse_flash_attention_vllm/arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
-#elif __has_include("../kv_quant_sparse_flash_attention_vllm/op_kernel/arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h")
-#include "../kv_quant_sparse_flash_attention_vllm/op_kernel/arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
-#else
-#include "../../kv_quant_sparse_flash_attention_vllm/op_kernel/arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
 #endif
 
 using namespace AscendC;
@@ -45,29 +36,30 @@ __global__ __aicore__ void fused_prefetch_sfa(GM_ADDR query, GM_ADDR key, GM_ADD
         false, false, layout, layout, mode, false, false, false>;
     using Vec = BaseApi::QSFAVectorServiceDummy<bfloat16_t, fp8_e4m3fn_t, float, bfloat16_t,
         false, false, layout, layout, mode, false, false, false>;
-    const FusedPrefetchSFATilingDataMla *meta = nullptr;
+    const KvQuantSparseFlashAttentionVllmTilingDataMla *attention = nullptr;
 #else
     using Cube = BaseApi::QSFAMatmulServiceDummy<bfloat16_t, fp8_e4m3fn_t, float, bfloat16_t,
         false, false, layout, layout, mode, false, false, false>;
     using Vec = BaseApi::QSFAVectorService<bfloat16_t, fp8_e4m3fn_t, float, bfloat16_t,
         false, false, layout, layout, mode, false, false, false>;
     GET_TILING_DATA_WITH_STRUCT(FusedPrefetchSFATilingDataMla, tilingData, tiling);
-    const FusedPrefetchSFATilingDataMla *meta = &tilingData;
+    const auto *attention = &tilingData.attention;
 #endif
     TPipe pipe;
-    BaseApi::KvQuantSparseFlashAttentionVllmMla<Cube, Vec, true> op;
-    op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,
-        actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum,
-        GetUserWorkspace(workspace), meta, &pipe);
+    fused_prefetch::PackedQsfaDecode<Cube, Vec> op;
+    op.Init(query, key, value, sparseIndices, blocktable, actualSeqLengthsQuery, actualSeqLengthsKV,
+        attentionOut, attention, &pipe);
+#if defined(__DAV_C310_CUBE__)
+    op.Process();
+#else
     if (op.Process()) {
-#if !defined(__DAV_C310_CUBE__)
-        const auto &params = meta->baseParams;
-        const uint32_t worker = GetBlockIdx() - fused_prefetch::kAivsPerPair * meta->singleCoreParams.usedCoreNum;
+        const auto &params = tilingData.prefetch;
+        const uint32_t worker = GetBlockIdx() - fused_prefetch::kAivsPerPair * attention->singleCoreParams.usedCoreNum;
         constexpr uint32_t workers = fused_prefetch::kCopyPairs * fused_prefetch::kAivsPerPair;
-        hisparse_compact::RunPrefetch(pipe, reinterpret_cast<GM_ADDR>(params.prefetchHostAddress),
-            prefetchHotOut, srcPlan, dstPlan, counts, params.qSeqSize, params.sparseBlockCount,
-            params.prefetchHostRows, params.prefetchHotRows, params.prefetchBlockRows,
-            params.prefetchStrideBytes, worker, workers);
-#endif
+        hisparse_compact::RunPrefetch(pipe, reinterpret_cast<GM_ADDR>(params.hostAddress),
+            prefetchHotOut, srcPlan, dstPlan, counts, attention->baseParams.qSeqSize,
+            attention->baseParams.sparseBlockCount, params.hostRows, params.hotRows, params.hotBlockRows,
+            params.hotStrideBytes, worker, workers);
     }
+#endif
 }

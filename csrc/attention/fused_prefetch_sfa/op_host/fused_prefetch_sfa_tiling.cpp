@@ -11,7 +11,6 @@
 #include <array>
 #include <cstdint>
 #include "fused_prefetch_sfa_tiling.h"
-#include "../../kv_quant_sparse_flash_attention_vllm/op_host/qsfa_packed_decode.h"
 #include "../op_kernel/fused_prefetch_sfa_template_tiling_key.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -23,8 +22,40 @@ namespace {
 constexpr size_t kFirstPrefetchAttr = 14;  // The QSFA attributes come first.
 constexpr uint32_t kPackedBytes = 656;
 
+struct PackedQsfaGeometry {
+    uint32_t rows;
+    uint32_t kvRows;
+    uint32_t heads;
+    uint32_t topk;
+    float scale;
+};
+
+ge::graphStatus ParsePackedQsfa(const gert::TilingContext* context, PackedQsfaGeometry& geometry)
+{
+    QSFATilingInfo q;
+    if (QSFAInfoParser(context).Parse(q) != ge::GRAPH_SUCCESS ||
+        QSFATilingCheck(q).Process() != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    if (!q.isA5 || q.qLayout != QSFALayout::TND || q.kvLayout != QSFALayout::TND ||
+        q.inputQType != ge::DT_BF16 || q.inputKvType != ge::DT_FLOAT8_E4M3FN || q.outputType != ge::DT_BF16 ||
+        q.qHeadDim != 576 || q.dSizeVInput != kPackedBytes || q.n2Size != 1 || q.bSize != 1 ||
+        q.gSize == 0 || q.gSize > 64 || q.qTSize == 0 || q.qTSize > 1024 ||
+        q.s2Size <= 0 || q.s2Size >= INT32_MAX || q.sparseBlockCount <= 0 || q.sparseBlockCount > INT32_MAX ||
+        q.sparseBlockCount % 128 || q.sparseBlockSize != 1 || q.sparseMode != 0 ||
+        q.attentionMode != 2 || q.keyQuantMode != 2 || q.valueQuantMode != 2 ||
+        q.quantScaleRepoMode != 1 || q.tileSize != 128 || q.ropeHeadDim != 64 || q.returnSoftmaxLse ||
+        !q.actualQSeqLenFlag || !q.actualSeqLenFlag || q.actualLenDimsQ != 1 || q.actualLenDimsKV != 1) {
+        OP_LOGE(context->GetNodeName(), "Expected a packed A5 BF16/C8 single-segment decode.");
+        return ge::GRAPH_FAILED;
+    }
+    geometry = {q.qTSize, static_cast<uint32_t>(q.s2Size), q.gSize,
+                static_cast<uint32_t>(q.sparseBlockCount), q.scaleValue};
+    return ge::GRAPH_SUCCESS;
+}
+
 ge::graphStatus SetPrefetchFields(gert::TilingContext* context, const PackedQsfaGeometry& q,
-                                  FusedPrefetchSFABaseParamsMla& params)
+                                  FusedPrefetchSFAParams& params)
 {
     auto* attrs = context->GetAttrs();
     if (!attrs || !context->GetComputeNodeInfo()) return ge::GRAPH_FAILED;
@@ -67,11 +98,11 @@ ge::graphStatus SetPrefetchFields(gert::TilingContext* context, const PackedQsfa
         hotRows / blockRows - 1 > (capacity - blockRows * kPackedBytes) / stride) {
         return ge::GRAPH_FAILED;
     }
-    params.set_prefetchHostAddress(address);
-    params.set_prefetchHostRows(static_cast<uint32_t>(hostRows));
-    params.set_prefetchHotRows(static_cast<uint32_t>(hotRows));
-    params.set_prefetchBlockRows(static_cast<uint32_t>(blockRows));
-    params.set_prefetchStrideBytes(stride);
+    params.set_hostAddress(address);
+    params.set_hostRows(static_cast<uint32_t>(hostRows));
+    params.set_hotRows(static_cast<uint32_t>(hotRows));
+    params.set_hotBlockRows(static_cast<uint32_t>(blockRows));
+    params.set_hotStrideBytes(stride);
     return ge::GRAPH_SUCCESS;
 }
 
@@ -82,10 +113,10 @@ ge::graphStatus Tile(gert::TilingContext* context)
     if (ParsePackedQsfa(context, q) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
 
     FusedPrefetchSFATilingDataMla tile;
-    auto& params = tile.baseParams;
-    OP_CHECK_IF(SetPrefetchFields(context, q, params) != ge::GRAPH_SUCCESS,
+    OP_CHECK_IF(SetPrefetchFields(context, q, tile.prefetch) != ge::GRAPH_SUCCESS,
                 OP_LOGE(context->GetNodeName(), "Invalid source plans or mapped KV storage."),
                 return ge::GRAPH_FAILED);
+    auto& params = tile.attention.baseParams;
     params.set_batchSize(1);
     params.set_seqSize(q.kvRows);
     params.set_qSeqSize(q.rows);
@@ -94,9 +125,12 @@ ge::graphStatus Tile(gert::TilingContext* context)
     params.set_outputLayout(QSFA_LAYOUT_TND);
     params.set_sparseMode(0);
     params.set_sparseBlockCount(q.topk);
+    params.set_sparseBlockSize(1);
     params.set_dSizeVInput(kPackedBytes);
     params.set_isActualLenDimsNull(0);
     params.set_isActualLenDimsKVNull(0);
+    params.set_actualLenDimsQ(1);
+    params.set_actualLenDimsKV(1);
     params.set_returnSoftmaxLse(0);
     params.set_blockSize(0);
     params.set_maxBlockNumPerBatch(0);
@@ -107,7 +141,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     OP_CHECK_IF(pairs <= fused_prefetch::kCopyPairs || platform.GetCoreNumAiv() < aivs,
                 OP_LOGE(context->GetNodeName(), "Insufficient MIX pairs for attention and prefetch."),
                 return ge::GRAPH_FAILED);
-    tile.singleCoreParams.set_usedCoreNum(pairs - fused_prefetch::kCopyPairs);
+    tile.attention.singleCoreParams.set_usedCoreNum(pairs - fused_prefetch::kCopyPairs);
     auto* workspace = context->GetWorkspaceSizes(1);
     auto* raw = context->GetRawTilingData();
     if (!workspace || !raw || raw->GetCapacity() < tile.GetDataSize()) return ge::GRAPH_FAILED;

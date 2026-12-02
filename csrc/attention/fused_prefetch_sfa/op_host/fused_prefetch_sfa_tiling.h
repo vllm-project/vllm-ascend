@@ -9,42 +9,26 @@
  */
 
 #pragma once
+
+#include "../../kv_quant_sparse_flash_attention_vllm/op_host/kv_quant_sparse_flash_attention_vllm_tiling.h"
 #include "register/tilingdata_base.h"
 
 namespace optiling {
-BEGIN_TILING_DATA_DEF(FusedPrefetchSFABaseParamsMla)
-TILING_DATA_FIELD_DEF(uint32_t, batchSize)
-TILING_DATA_FIELD_DEF(uint32_t, seqSize)
-TILING_DATA_FIELD_DEF(uint32_t, qSeqSize)
-TILING_DATA_FIELD_DEF(int64_t, blockSize)
-TILING_DATA_FIELD_DEF(uint32_t, maxBlockNumPerBatch)
-TILING_DATA_FIELD_DEF(float, scaleValue)
-TILING_DATA_FIELD_DEF(uint32_t, nNumOfQInOneGroup)
-TILING_DATA_FIELD_DEF(uint32_t, outputLayout)
-TILING_DATA_FIELD_DEF(uint32_t, sparseMode)
-TILING_DATA_FIELD_DEF(uint32_t, sparseBlockCount)
-TILING_DATA_FIELD_DEF(int64_t, dSizeVInput)
-TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsNull)
-TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsKVNull)
-TILING_DATA_FIELD_DEF(uint32_t, returnSoftmaxLse)
-TILING_DATA_FIELD_DEF(uint64_t, prefetchHostAddress)
-TILING_DATA_FIELD_DEF(uint64_t, prefetchStrideBytes)
-TILING_DATA_FIELD_DEF(uint32_t, prefetchHostRows)
-TILING_DATA_FIELD_DEF(uint32_t, prefetchHotRows)
-TILING_DATA_FIELD_DEF(uint32_t, prefetchBlockRows)
+BEGIN_TILING_DATA_DEF(FusedPrefetchSFAParams)
+TILING_DATA_FIELD_DEF(uint64_t, hostAddress)
+TILING_DATA_FIELD_DEF(uint64_t, hotStrideBytes)
+TILING_DATA_FIELD_DEF(uint32_t, hostRows)
+TILING_DATA_FIELD_DEF(uint32_t, hotRows)
+TILING_DATA_FIELD_DEF(uint32_t, hotBlockRows)
 END_TILING_DATA_DEF
+REGISTER_TILING_DATA_CLASS(FusedPrefetchSFAParamsOp, FusedPrefetchSFAParams)
 
-REGISTER_TILING_DATA_CLASS(FusedPrefetchSFABaseParamsMlaOp, FusedPrefetchSFABaseParamsMla)
-
-BEGIN_TILING_DATA_DEF(FusedPrefetchSFASingleCoreParamsMla)
-TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum);
-END_TILING_DATA_DEF
-REGISTER_TILING_DATA_CLASS(FusedPrefetchSFASingleCoreParamsMlaOp,
-    FusedPrefetchSFASingleCoreParamsMla)
+// The vector service consumes the existing QSFA tiling type.
+REGISTER_TILING_DATA_CLASS(KvQuantSparseFlashAttentionVllmTilingDataMlaOp, KvQuantSparseFlashAttentionVllmTilingDataMla)
 
 BEGIN_TILING_DATA_DEF(FusedPrefetchSFATilingDataMla)
-TILING_DATA_FIELD_DEF_STRUCT(FusedPrefetchSFABaseParamsMla, baseParams);
-TILING_DATA_FIELD_DEF_STRUCT(FusedPrefetchSFASingleCoreParamsMla, singleCoreParams);
+TILING_DATA_FIELD_DEF_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, attention);
+TILING_DATA_FIELD_DEF_STRUCT(FusedPrefetchSFAParams, prefetch);
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(FusedPrefetchSFA, FusedPrefetchSFATilingDataMla)
 }  // namespace optiling
