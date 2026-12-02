@@ -151,7 +151,8 @@ def test_try_allocate_huge1g_checks_size_device_and_fallback(monkeypatch):
     fake_alloc.assert_called_once_with(huge1g_kv_allocator.HUGE1G_PAGE_BYTES, 2)
 
 
-def test_slab_pool_partial_fallback_on_ceil_oom(monkeypatch):
+@pytest.mark.parametrize("query_fails", [False, True])
+def test_slab_pool_partial_fallback_on_ceil_oom(monkeypatch, query_fails):
     cfg = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
     calls: list[int] = []
     fake_slab = torch.zeros(1024, dtype=torch.int8, device="cpu")
@@ -163,6 +164,9 @@ def test_slab_pool_partial_fallback_on_ceil_oom(monkeypatch):
         return fake_slab
 
     monkeypatch.setattr(huge1g_kv_allocator, "try_allocate_huge1g_int8_tensor", fake_try_alloc)
+    if query_fails:
+        query = MagicMock(side_effect=RuntimeError("memory query unavailable"))
+        monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(get_free_huge1g_memory=query), raising=False)
 
     pool = huge1g_kv_allocator.Huge1GKVCacheSlabPool.try_create(
         2 * huge1g_kv_allocator.HUGE1G_PAGE_BYTES + 512,
@@ -175,6 +179,29 @@ def test_slab_pool_partial_fallback_on_ceil_oom(monkeypatch):
         2 * huge1g_kv_allocator.HUGE1G_PAGE_BYTES + 512,
         2 * huge1g_kv_allocator.HUGE1G_PAGE_BYTES,
     ]
+
+
+def test_slab_pool_recovers_available_pages_after_aligned_allocation_fails(monkeypatch):
+    page = 1024
+    monkeypatch.setattr(huge1g_kv_allocator, "HUGE1G_PAGE_BYTES", page)
+    config = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
+    monkeypatch.setattr(
+        torch.ops, "_C_ascend", SimpleNamespace(get_free_huge1g_memory=lambda _: 4 * page), raising=False
+    )
+
+    def try_allocate(num_bytes, device, *, vllm_config=None, zero_init=True):
+        if num_bytes > 4 * page:
+            return None
+        return torch.zeros(num_bytes, dtype=torch.int8)
+
+    monkeypatch.setattr(huge1g_kv_allocator, "try_allocate_huge1g_int8_tensor", try_allocate)
+
+    pool = huge1g_kv_allocator.Huge1GKVCacheSlabPool.try_create(6 * page, "npu:0", vllm_config=config)
+
+    assert pool is not None
+    assert pool.capacity_bytes == 4 * page
+    assert pool.allocate(4 * page) is not None
+    assert pool.allocate(page) is None
 
 
 def test_allocate_int8_cache_tensor_uses_active_slab_pool_and_falls_back_on_overflow(monkeypatch):

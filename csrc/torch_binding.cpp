@@ -76,6 +76,7 @@
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -177,6 +178,35 @@ bool supports_huge1g_malloc()
 #endif
 }
 
+#if defined(CANN_MEM_MALLOC_HUGE1G) || defined(CANN_MEM_INFO_HUGE1G)
+static c10::optional<size_t> get_free_device_memory(aclrtMemAttr attr)
+{
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    if (aclrtGetMemInfo(attr, &free_bytes, &total_bytes) != ACL_SUCCESS) {
+        return c10::nullopt;
+    }
+    return free_bytes;
+}
+#endif
+
+c10::optional<int64_t> get_free_huge1g_memory(int64_t device_index)
+{
+#if defined(CANN_MEM_INFO_HUGE1G)
+    TORCH_CHECK(device_index >= 0 && device_index <= std::numeric_limits<c10::DeviceIndex>::max(),
+                "Invalid NPU device index: ", device_index);
+    const c10::Device device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(device_index));
+    const c10_npu::NPUGuard guard(device);
+    const auto free_bytes = get_free_device_memory(ACL_HBM_MEM_HUGE1G);
+    if (free_bytes.has_value()) {
+        return static_cast<int64_t>(*free_bytes);
+    }
+#else
+    (void)device_index;
+#endif
+    return c10::nullopt;
+}
+
 c10::optional<at::Tensor> allocate_huge1g_int8_tensor(int64_t num_bytes, int64_t device_index)
 {
     TORCH_CHECK(num_bytes > 0, "allocate_huge1g_int8_tensor requires num_bytes > 0, got ", num_bytes);
@@ -196,6 +226,17 @@ c10::optional<at::Tensor> allocate_huge1g_int8_tensor(int64_t num_bytes, int64_t
     void* ptr = nullptr;
     const aclError ret = aclrtMalloc(&ptr, aligned_bytes, ACL_MEM_MALLOC_HUGE1G_ONLY);
     if (ret != ACL_SUCCESS || ptr == nullptr) {
+        // Copy the CANN message before querying memory, which can update it.
+        const char* error = aclGetRecentErrMsg();
+        const std::string detail = error != nullptr ? error : "";
+        const auto free_hbm = get_free_device_memory(ACL_HBM_MEM);
+        const auto free_huge1g = get_free_huge1g_memory(device_index);
+        TORCH_WARN(
+            "aclrtMalloc(ACL_MEM_MALLOC_HUGE1G_ONLY) failed on ", npu_device, " for ", aligned_bytes,
+            " bytes, aclError=", ret,
+            ", free HBM bytes=", free_hbm ? std::to_string(*free_hbm) : "unavailable",
+            ", free 1 GiB page bytes=", free_huge1g ? std::to_string(*free_huge1g) : "unavailable",
+            ". ", detail);
         return c10::nullopt;
     }
 
@@ -2931,6 +2972,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("supports_huge1g_malloc() -> bool");
     ops.impl("supports_huge1g_malloc", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::supports_huge1g_malloc);
+    ops.def("get_free_huge1g_memory(int device_index) -> int?");
+    ops.impl("get_free_huge1g_memory", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::get_free_huge1g_memory);
     ops.def("allocate_huge1g_int8_tensor(int num_bytes, int device_index) -> Tensor?");
     ops.impl("allocate_huge1g_int8_tensor", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::allocate_huge1g_int8_tensor);
@@ -2998,6 +3042,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("supports_huge1g_malloc() -> bool");
     ops.impl("supports_huge1g_malloc", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::supports_huge1g_malloc);
+    ops.def("get_free_huge1g_memory(int device_index) -> int?");
+    ops.impl("get_free_huge1g_memory", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::get_free_huge1g_memory);
     ops.def("allocate_huge1g_int8_tensor(int num_bytes, int device_index) -> Tensor?");
     ops.impl("allocate_huge1g_int8_tensor", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::allocate_huge1g_int8_tensor);

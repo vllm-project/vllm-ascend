@@ -199,6 +199,18 @@ else()
   message(STATUS "aclrtMalloc: ACL_MEM_MALLOC_HUGE1G_ONLY unavailable; 1 GiB hugepage KV cache disabled")
 endif()
 
+check_cxx_source_compiles("
+  #include <acl/acl_rt.h>
+  int main() {
+    size_t free_bytes = 0, total_bytes = 0;
+    (void)aclrtGetMemInfo(ACL_HBM_MEM_HUGE1G, &free_bytes, &total_bytes);
+    return 0;
+  }
+" HAVE_ACLRT_GET_MEM_INFO_HUGE1G)
+if(HAVE_ACLRT_GET_MEM_INFO_HUGE1G)
+  target_compile_definitions(vllm_ascend_C PRIVATE CANN_MEM_INFO_HUGE1G)
+endif()
+
 if(SOC_VERSION MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P)
 endif()
