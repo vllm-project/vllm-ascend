@@ -1,0 +1,7 @@
+pr: 24164
+entries:
+  - category: bugfix
+    text: >-
+      ModelSlim accepts Gemma4 quantization descriptions with or without `.weight`
+      on Q and K when the layer reuses K as V. Packed attention layers with
+      independent V weights report missing V metadata.
