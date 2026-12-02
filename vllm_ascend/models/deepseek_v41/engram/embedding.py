@@ -66,6 +66,10 @@ _HOST_OFFLOAD_PARAMS = (
     ("weight_scale_inv", "_scales_uva"),
 )
 
+# Rows per copy when a weight update installs a table, same bound as the
+# startup stream so a full-size table never has to fit in one temporary.
+_UPDATE_CHUNK_ROWS = 65536
+
 
 def register_host_offload_storage(module: nn.Module) -> None:
     """Expose a host-offloaded table's storage to reload and weight updates.
@@ -142,6 +146,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError(f"Unsupported Engram storage dtype: {storage_dtype}")
         self.scale_dtype = torch.uint8 if storage_dtype == torch.float8_e4m3fn else torch.float32
         self.cpu_offload = cpu_offload
+        # An offloaded table is host memory aliased by `weight`: parking it on
+        # meta and materializing it per layer would allocate a full device copy
+        # of every rank's rows (upstream `ParallelEngramEmbedding` sets the same
+        # flag for `cpu_offload`). Keep it out of the layerwise round trip; the
+        # lookup kernel reads the host range directly.
+        self._skip_layerwise_reload = cpu_offload
         self.local_vmm = local_vmm
         if local_vmm and (not cpu_offload or not dp_shared_memory or storage_dtype != torch.int8):
             raise ValueError("Local Engram VMM requires shared CPU offload with INT8/FP32 storage")
@@ -406,8 +416,60 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
     def _weight_loader(self, param, loaded_weight) -> None:
         if getattr(self, "_remote_reader", None) is not None:
             return
+        if getattr(self, "_shared_pool_client", None) is not None:
+            return
+        # A weight update hands the loader the transferred tensor; consume it
+        # instead of re-reading the shard bound at startup. The window is the
+        # one vLLM opens around a reload (direct and layerwise alike), and a
+        # direct reload calls every loader exactly once - so no collective.
+        from vllm.model_executor.model_loader.reload import weight_update_active
+
+        if weight_update_active():
+            self._install_rows(param, loaded_weight)
+            return
         if param is self.weight:
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
+
+    def _install_rows(self, param, loaded_weight) -> None:
+        """Copy the rows a weight update transfers into the live table.
+
+        `loaded_weight` is either the whole table in checkpoint layout, narrowed
+        here to this rank, or already this rank's rows (a rank-sharded wire
+        format). Codes and scales are separate parameters and separate calls.
+        The parameters alias the host range the gather kernel reads, so writing
+        through `_store_rows` needs no second buffer or device copy.
+        """
+        if param is self.weight:
+            buffer = getattr(self, "_codes_uva", None)
+        elif param is self.weight_scale_inv:
+            buffer = getattr(self, "_scales_uva", None)
+        else:
+            return
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0 is not None and loaded_weight.dtype == e8m0:
+            # The parameter stores the E8M0 exponent byte, not a cast value.
+            loaded_weight = loaded_weight.view(torch.uint8)
+        if loaded_weight.dtype != param.dtype:
+            raise ValueError(
+                f"Engram update for {getattr(self, '_checkpoint_key', '?')!r} delivers "
+                f"{loaded_weight.dtype} for a {param.dtype} table; a re-quantized "
+                "update must go through the startup streaming path"
+            )
+        rows = param.shape[0]
+        if loaded_weight.shape[0] == rows:
+            shard = loaded_weight
+        elif loaded_weight.shape[0] >= self.vocab_end_idx:
+            shard = loaded_weight.narrow(0, self.vocab_start_idx, rows)
+        else:
+            raise ValueError(
+                f"Engram update rows {loaded_weight.shape[0]} do not cover this rank's "
+                f"vocabulary [{self.vocab_start_idx}, {self.vocab_end_idx})"
+            )
+        if shard.shape != param.shape:
+            raise ValueError(f"Engram update shard {tuple(shard.shape)} does not fit {tuple(param.shape)}")
+        for offset in range(0, rows, _UPDATE_CHUNK_ROWS):
+            stop = min(offset + _UPDATE_CHUNK_ROWS, rows)
+            self._store_rows(param, buffer, offset, shard[offset:stop])
 
     def load_checkpoint(self, model_path, key, chunk_rows=65536):
         """Stream assigned rows, preserving BF16 in non-quantized models.

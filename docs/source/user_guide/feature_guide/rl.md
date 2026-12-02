@@ -218,6 +218,14 @@ to fit the largest checkpoint tensor. Leave additional NPU memory for the
 trainer to stage an input tensor. If memory is tight, use unpacked IPC or move
 the trainer to a separate NPU and use HCCL.
 
+**DeepSeek-V4.1.** Use an unquantized BF16 checkpoint and keep the rollout
+weights in ND format (`weight_nz_mode=0`). Direct reload writes the grouped
+attention output projection (`wo_a`) back into the storage the decode graph
+reads. An Engram weight update installs the transferred rows into the host range
+the lookup kernel uses, so a table offloaded with
+`--engram-config '{"cpu_offload": true}'` is updated in place instead of being
+streamed again from the startup checkpoint.
+
 #### Sparse HCCL
 
 For sparse checkpoint updates, follow the upstream [Sparse NCCL guide](https://docs.vllm.ai/en/latest/training/weight_transfer/nccl/#sparse-nccl) for patch semantics and the update lifecycle. On Ascend, select `sparse_hccl` and enable RL mode:
@@ -915,7 +923,7 @@ The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect th
 | `rl_config.sleep_mode_extra_cleanup=true` | Optional for sleep mode | Release HCCL and ACL graph resources at the cost of slower wake-up |
 | `rl_config.enable_training_consistency=true` | Training-inference consistency | Select FA3; requires the `flash_attn_npu_v3` package |
 | `rl_config.enable_batch_invariant=true` | Reproducible rollouts | Enable batch-invariant kernels and deterministic communication settings |
-| `VLLM_RELOAD_MODE=direct` | Full-checkpoint reload of unquantized BF16 Qwen weights | Refill weights in place and preserve captured decode graphs |
+| `VLLM_RELOAD_MODE=direct` | Full-checkpoint reload of unquantized BF16 Qwen or DeepSeek-V4.1 weights | Refill weights in place and preserve captured decode graphs |
 | `--weight-transfer-config '{"backend": "hccl"}'` | Cross-NPU weight transfer | Register the Ascend HCCL transfer engine |
 | `--weight-transfer-config '{"backend": "ipc"}'` | Same-NPU weight transfer | Select the Ascend NPU IPC transfer engine |
 | `--enable-return-routed-experts` | MoE router replay | Return encoded expert routing decisions |

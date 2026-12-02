@@ -66,6 +66,11 @@ class WeightUpdateModelCase:
     the case so the report says which prerequisite is missing.
     """
 
+    # Optional model-specific measurements for direct reload: called as
+    # ``observe_reload(server, case, tp_size)`` and expected to return a
+    # ``ServerSignature``. Cases without it fall back to generation only.
+    observe_reload: Callable | None = None
+
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
         # worker shares the engine core's ``VllmConfig``, and ``EngineCoreProc``

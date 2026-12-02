@@ -1,0 +1,14 @@
+pr: 24047
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V4.1 can reload unquantized BF16 weights in place on Ascend with
+      VLLM_RELOAD_MODE=direct and keep replaying captured decode graphs,
+      including the grouped attention output projection.
+    model: DeepSeek-V4.1
+  - category: bugfix
+    text: >-
+      An Engram weight update now installs the transferred table rows instead of
+      leaving the startup checkpoint's rows in place; a CPU-offloaded table is
+      updated in place instead of being streamed again.
+    model: DeepSeek-V4.1
