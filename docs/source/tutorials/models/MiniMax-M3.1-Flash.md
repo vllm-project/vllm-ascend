@@ -35,7 +35,7 @@ Download the weight variant used by the serving commands to the same model direc
 
 The Ascend-adapted weights above are available through the ModelScope links; the Hugging Face repository contains the original NVFP4 checkpoint, which cannot be loaded on Ascend.
 
-Record the downloaded model directories, for example `/models/MiniMax-M3.1-Flash-W8A8` and `/models/MiniMax-M3.1-Flash-W8A8-MXFP8`, and ensure they are accessible inside the container. The commands in this guide use the placeholders `<MINIMAX_M31_FLASH_W8A8_PATH>` and `<MINIMAX_M31_FLASH_W8A8_MXFP8_PATH>` in Section 4.1, and the `MODEL_PATH` variable in Section 5. Replace them with the paths you recorded.
+Record the downloaded model directories, for example `/models/MiniMax-M3.1-Flash-W4A8` and `/models/MiniMax-M3.1-Flash-W8A8-MXFP8`, and ensure they are accessible inside the container. The commands in this guide use the placeholders `<MINIMAX_M31_FLASH_W4A8_PATH>` and `<MINIMAX_M31_FLASH_W8A8_MXFP8_PATH>` in Section 4.1, and the `MODEL_PATH` variable in Section 5. Replace them with the paths you recorded.
 
 ### 3.2 Verify Multi-node Communication {: #32-verify-multi-node-communication }
 
@@ -54,14 +54,14 @@ Choose the tab for your hardware and run the commands on each participating host
 
 The image tags below are fixed to the release that matches this guide. If your vLLM-Ascend version differs, replace the tag with the one for your release; see [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
-=== "A2 series (W8A8)"
+=== "A2 series (W4A8)"
 
-    Run the following on each A2 host. Set the model path to the W8A8 checkpoint.
+    Run the following on each A2 host. Set the model path to the W4A8 checkpoint.
 
     ```bash
     export IMAGE="quay.io/ascend/vllm-ascend:minimax-m3.1-flash"
     export CONTAINER_NAME=minimax_m31_flash
-    export MODEL_DIR="<MINIMAX_M31_FLASH_W8A8_PATH>"
+    export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
     mkdir -p "$WORK_DIR"
 
@@ -72,19 +72,19 @@ The image tags below are fixed to the release that matches this guide. If your v
         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
-        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W8A8:ro \
+        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W4A8:ro \
         -v "$WORK_DIR":/workspace \
         -w /workspace "$IMAGE" bash
     ```
 
-=== "A3 series (W8A8)"
+=== "A3 series (W4A8)"
 
-    Run the following on each A3 host. Set the model path to the W8A8 checkpoint.
+    Run the following on each A3 host. Set the model path to the W4A8 checkpoint.
 
     ```bash
     export IMAGE="quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a3-openeuler"
     export CONTAINER_NAME=minimax_m31_flash
-    export MODEL_DIR="<MINIMAX_M31_FLASH_W8A8_PATH>"
+    export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
     mkdir -p "$WORK_DIR"
 
@@ -95,7 +95,7 @@ The image tags below are fixed to the release that matches this guide. If your v
         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
-        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W8A8:ro \
+        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W4A8:ro \
         -v "$WORK_DIR":/workspace \
         -w /workspace "$IMAGE" bash
     ```
@@ -188,20 +188,20 @@ For text-only deployment, `--limit-mm-per-prompt` can be omitted. For multimodal
 
 ### 5.1 Single-Node Online Deployment
 
-Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W8A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#dspark), which generates draft tokens and verifies them with the target model.
+Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W4A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#dspark), which generates draft tokens and verifies them with the target model.
 
 The examples enable graph execution for the target model on both platforms. A3 also enables DSpark draft graphs; 950DT products keep the draft eager. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration) for the platform-specific settings.
 
-=== "A3 series (W8A8)"
+=== "A3 series (W4A8)"
 
     **Start the Service**
 
-    Run the following inside the A3 container. It starts one API service with DP4 × TP4 / EP16 across all 16 NPUs, using W8A8 weights and DSpark speculative decoding with seven draft tokens.
+    Run the following inside the A3 container. It starts one API service with DP4 × TP4 / EP16 across all 16 NPUs, using W4A8 weights and DSpark speculative decoding with seven draft tokens.
 
     Set `MODEL_PATH` to your model weight directory; the following example uses the container mount path configured in [Section 4](#4-installation). Set `HCCL_IF_IP` to the communication IP of the current host, that is, the IP used as `LOCAL_IP` in [Section 3.2](#32-verify-multi-node-communication).
 
     ```bash
-    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     export MAX_MODEL_LEN=133000
     export HCCL_IF_IP="<CURRENT_NODE_IP>"
 
@@ -343,7 +343,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 | Tool-call parsing | Enabled | — |
 | max-num-seqs | 32 | 32 |
 
-=== "A2 series (W8A8)"
+=== "A2 series (W4A8)"
 
     **Node 0**
 
@@ -354,7 +354,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     SERVICE_PORT=11223
@@ -428,7 +428,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     HEAD_NODE_IP="<NODE0_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
@@ -523,9 +523,9 @@ Start Prefill, D1, and D2 within a few seconds of each other, and start the prox
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy.
 
-**A3 series (W8A8) deployment configuration**
+**A3 series (W4A8) deployment configuration**
 
-Use one Prefill host and two hosts for the distributed Decode service (1P1D), each with all 16 NPUs and the W8A8 weights. Prefill uses DP1 × TP4 × PP4. Decode uses one global DP8 × TP4 × PP1 group across the two hosts: D1 runs global DP ranks 0–3 and D2 runs ranks 4–7, and each rank starts one TP4 replica on four local NPUs. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints. Use the same image and weights on all three hosts.
+Use one Prefill host and two hosts for the distributed Decode service (1P1D), each with all 16 NPUs and the W4A8 weights. Prefill uses DP1 × TP4 × PP4. Decode uses one global DP8 × TP4 × PP1 group across the two hosts: D1 runs global DP ranks 0–3 and D2 runs ranks 4–7, and each rank starts one TP4 replica on four local NPUs. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints. Use the same image and weights on all three hosts.
 
 The following values match the configurations in the Prefill and Decode scripts below and summarize the differences between the two roles.
 
@@ -576,13 +576,13 @@ All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K
 
 **950DT Decode graph capture sizing**
 
-The 950DT Decode scripts also leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
+As with the A3 Decode scripts, the 950DT Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
 
 If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT hardware.
 
 **Deployment scripts**
 
-=== "A3 series (W8A8)"
+=== "A3 series (W4A8)"
 
     **Prefill Node (P)**
 
@@ -593,7 +593,7 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     SERVICE_PORT=19100
@@ -696,7 +696,7 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DP_RANK=${1:-0}
@@ -789,7 +789,7 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
@@ -1448,9 +1448,9 @@ Reuse the Section 5.3 role scripts and launch commands. Replace each role script
 
 The Decode graph capture sizing guidance in [Section 5.3](#53-pd-disaggregation-1p1d) also applies to the pooled launchers below. Keep `max_cudagraph_capture_size` unset unless observed decode batches need a larger capture cap.
 
-**A3 series (W8A8) deployment configuration**
+**A3 series (W4A8) deployment configuration**
 
-Prefill-Decode disaggregation with KV Cache Pool on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3.1-Flash-W8A8` with DSpark speculative decoding.
+Prefill-Decode disaggregation with KV Cache Pool on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3.1-Flash-W4A8` with DSpark speculative decoding.
 
 The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP4` on one host and one distributed Decode service with a global `DP8 × TP4 × PP1` group spanning two hosts, with four local ranks per Decode host. Service settings match Section 5.3; `MultiConnector` adds the KV pool.
 
@@ -1462,7 +1462,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
 
 **Deployment scripts**
 
-=== "A3 series (W8A8)"
+=== "A3 series (W4A8)"
 
     **1. Prefill node**
 
@@ -1473,7 +1473,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     SERVICE_PORT=19100
@@ -1591,7 +1591,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DP_RANK=${1:-0}
@@ -1709,7 +1709,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
@@ -2306,7 +2306,7 @@ Proxy (:19080)
 
 Both platforms use a text-only 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. Here, 1M means **1,048,576 input tokens**. Both profiles set `--max-model-len 1050624`, reserving 2048 positions for generation, and disable local prefix caching on all roles. Select the hardware tab for its topology, scripts, launch commands, and verification workload.
 
-=== "Atlas 800I A3 (W8A8)"
+=== "Atlas 800I A3 (W4A8)"
 
     ```text
     Client → Proxy (:19080) → Prefill (DP1 × TP8 × PP2, :31050)
@@ -2317,7 +2317,9 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
                          └─ D2: ranks 2–3 (:31260, :31261)
     ```
 
-    This text-only W8A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64 GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and W8A8 checkpoint from Sections 3 and 4 on every node. The validated runtime uses vLLM 0.32.0, torch_npu 2.10.0.post7, and CANN 9.2.0, with the M3.1 operators and selected-parameter prefetch options shown below available in the image.
+    This text-only W4A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64 GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every node.
+
+    The original 1M validation used W8A8 weights with vLLM 0.32.0, torch_npu 2.10.0.post7, and CANN 9.2.0, with the M3.1 operators and selected-parameter prefetch options shown below available in the image. The templates below now reference W4A8 weights; the W4A8 checkpoint has not been revalidated for this 1M profile.
 
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
@@ -2325,9 +2327,9 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
     | Decode host 1 | 4 / 8 / 1 | 0–1 | 31260, 31261 | 1 |
     | Decode host 2 | 4 / 8 / 1 | 2–3 | 31260, 31261 | 1 |
 
-    This is a functional long-context configuration with one sequence per Decode replica. Both roles use eager execution, Model Runner V2, BF16 KV caches, and chunked prefill. Speculative decoding, prefix caching, asynchronous scheduling, and static kernels are disabled. The batched-token budget limits each iteration; it does not limit the total input length.
+    The scripts configure one sequence per Decode replica. Both roles use eager execution, Model Runner V2, BF16 KV caches, and chunked prefill. Speculative decoding, prefix caching, asynchronous scheduling, and static kernels are disabled. The batched-token budget limits each iteration; it does not limit the total input length.
 
-    Decode reserves about 45.1 GiB of KV cache per worker. To retain workspace for the attention operators, it prefetches router and attention-projection weights from CPU using `gate.weight`, `qkv_proj.weight`, and `o_proj.weight`. Other weights remain on NPU. Decode uses `weight_nz_mode=0` so the selected projection weights use ordinary layouts for prefetching. Allow for these CPU-to-NPU transfers when evaluating latency; tune performance separately.
+    The recorded W8A8 run reserved about 45.1 GiB of KV cache per worker. Recheck capacity and operator workspace with W4A8 weights before sending a 1M request. The Decode template retains CPU prefetching of router and attention-projection weights using `gate.weight`, `qkv_proj.weight`, and `o_proj.weight`. Other weights remain on NPU. Decode uses `weight_nz_mode=0` so the selected projection weights use ordinary layouts for prefetching. Allow for these CPU-to-NPU transfers when evaluating latency; tune performance separately.
 
 === "950DT products"
 
@@ -2348,7 +2350,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
     | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
     | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
 
-    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. The draft graph settings in Section 5.3 were validated separately on shorter contexts.
+    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. The draft graph settings in [Section 5.3](#53-pd-disaggregation-1p1d) were validated separately on shorter contexts.
 
     Prefill uses `gpu-memory-utilization=0.85` and `HCCL_BUFFSIZE=512`; both Decode hosts use `0.92` and `1024`, respectively. KV memory is allocated from that budget, without an explicit `--kv-cache-memory-bytes` or CPU weight offload. The recorded run reported at least 1,306,880 KV tokens on Prefill and 1,957,760 on each Decode replica, enough for one `1050624`-token context per replica. Recheck capacity and operator workspace on a different build before sending a 1M request.
 
@@ -2358,9 +2360,9 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
 
 Complete the communication checks in [Section 3.2](#32-verify-multi-node-communication), and prepare the containers, platform-specific weights, and Mooncake dependencies from Sections 4 and 5.3. Replace the IP/NIC placeholders with each host's communication-network IP and matching interface. Adjust the CANN environment-script path if needed. Both profiles use `MooncakeConnectorV2` for direct P→D KV transfer, without a KV cache pool.
 
-=== "Atlas 800I A3 (W8A8)"
+=== "Atlas 800I A3 (W4A8)"
 
-    Use W8A8 weights. The templates set `VLLM_HOST_IP` as well as the HCCL/GLOO interfaces so KV-transfer endpoints advertise the intended network.
+    Use W4A8 weights. The templates set `VLLM_HOST_IP` as well as the HCCL/GLOO interfaces so KV-transfer endpoints advertise the intended network.
 
     Use the same `launch_online_dp.py` as [MiniMax-M3 Section 5.3.1](MiniMax-M3.md#531-prefill-decode-disaggregation): copy that section's complete Python launcher, including its `--pp-size` option. Create separate role directories inside the containers:
 
@@ -2385,7 +2387,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
 #### 5.5.2 Service Scripts
 
-=== "Atlas 800I A3 (W8A8)"
+=== "Atlas 800I A3 (W4A8)"
 
     **1. Prefill node: `prefill/run_dp_template.sh`**
 
@@ -2396,10 +2398,10 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-    # Set this host's communication IP, NIC and W8A8 weight path.
+    # Set this host's communication IP, NIC and W4A8 weight path.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
-    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W8A8}"
+    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W4A8}"
 
     # The launcher supplies these values for the Prefill engine.
     export DP_SIZE=${DP_SIZE:-1}
@@ -2498,10 +2500,10 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-    # Set this host's communication IP, NIC and W8A8 weight path.
+    # Set this host's communication IP, NIC and W4A8 weight path.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
-    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W8A8}"
+    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W4A8}"
 
     # Both D hosts use the first D host's IP as the global DP coordinator.
     export DP_SIZE=${DP_SIZE:-4}
@@ -2924,7 +2926,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
 #### 5.5.3 Start the Services
 
-=== "Atlas 800I A3 (W8A8)"
+=== "Atlas 800I A3 (W4A8)"
 
     **1. Prefill node**
 
@@ -2933,7 +2935,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
     export LOCAL_IP="<PREFILL_NODE_IP>"
     export NIC_NAME="<PREFILL_NODE_NIC>"
-    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     export DP_SIZE=1
     export TP_SIZE=8
     export PP_SIZE=2
@@ -2957,7 +2959,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
     export LOCAL_IP="<FIRST_DECODE_NODE_IP>"
     export NIC_NAME="<FIRST_DECODE_NODE_NIC>"
-    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     export DP_SIZE=4
     export TP_SIZE=8
     export PP_SIZE=1
@@ -2983,7 +2985,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
     export LOCAL_IP="<SECOND_DECODE_NODE_IP>"
     export NIC_NAME="<SECOND_DECODE_NODE_NIC>"
-    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     export DP_SIZE=4
     export TP_SIZE=8
     export PP_SIZE=1
@@ -3074,12 +3076,12 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
 #### 5.5.4 Verify the 1M Input
 
-=== "Atlas 800I A3 (W8A8)"
+=== "Atlas 800I A3 (W4A8)"
 
     Send requests to the proxy so that the test exercises KV transfer. First run the text request in Section 6.1 and check that the response is coherent. Then generate an exact 1M-token input with three distinct records near 5%, 50%, and 95% of the context. Run the following from `/workspace/m31-1m` in a container with the checkpoint tokenizer:
 
     ```bash
-    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     export SERVED_MODEL_NAME=minimax-m3.1-flash
     python3 - <<'PYCODE'
     import json
