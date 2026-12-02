@@ -2285,6 +2285,56 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         mock_check.assert_called_once()
 
     @_clean_up
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A2),
+    )
+    def test_fused_mc2_mode_1_rejects_w4a8_on_a2(self, _mock_profile):
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_fused_mc2=1,
+        )
+        vllm_config = SimpleNamespace(
+            quant_config=SimpleNamespace(quant_description={"model.layers.0.mlp.experts.w13_weight": "W4A8_DYNAMIC"}),
+            model_config=SimpleNamespace(quantization="ascend"),
+        )
+        with self.assertRaisesRegex(NotImplementedError, "DispatchFFNCombineW4A8"):
+            config._validate_fused_mc2_w4a8(vllm_config)
+
+    @_clean_up
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    def test_fused_mc2_mode_1_allows_w4a8_on_a3(self, _mock_profile):
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_fused_mc2=1,
+        )
+        vllm_config = SimpleNamespace(
+            quant_config=SimpleNamespace(quant_description={"model.layers.0.mlp.experts.w13_weight": "W4A8_DYNAMIC"}),
+            model_config=SimpleNamespace(quantization="ascend"),
+        )
+        config._validate_fused_mc2_w4a8(vllm_config)
+
+    @_clean_up
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A2),
+    )
+    def test_fused_mc2_mode_2_bypasses_plain_mc2_w4a8_check_on_a2(self, _mock_profile):
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_fused_mc2=2,
+        )
+        config._megamoe_supported = True
+        vllm_config = SimpleNamespace(
+            quant_config=SimpleNamespace(quant_description={"model.layers.0.mlp.experts.w13_weight": "W4A8_DYNAMIC"}),
+            model_config=SimpleNamespace(quantization="ascend"),
+        )
+        config._validate_fused_mc2_w4a8(vllm_config)
+
+    @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_converged_bypass_fields_are_validated(self, mock_fix):
         vc = VllmConfig()

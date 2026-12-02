@@ -934,6 +934,7 @@ class AscendConfig:
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
             )
+        self._validate_fused_mc2_w4a8(vc)
 
         # mlapo_keep_prefill_weights preconditions: the prefill weights are only
         # freed by MLAPO in the MLA attention path, so the keep switch is only
@@ -1116,6 +1117,35 @@ class AscendConfig:
             raise ValueError(
                 "fused mc2 op cannot be used with hierarchy communication. "
                 "Please set additional_config.enable_fused_mc2 to 0."
+            )
+
+    @staticmethod
+    def _has_w4a8_moe_quant(vllm_config: VllmConfig) -> bool:
+        quant_config = getattr(vllm_config, "quant_config", None)
+        quant_description = getattr(quant_config, "quant_description", None)
+        if isinstance(quant_description, dict) and any(
+            isinstance(value, str) and "W4A8" in value.upper() for value in quant_description.values()
+        ):
+            return True
+        if quant_config is not None and "W4A8" in type(quant_config).__name__.upper():
+            return True
+        model_config = getattr(vllm_config, "model_config", None)
+        quant_name = getattr(model_config, "quantization", None)
+        return isinstance(quant_name, str) and "W4A8" in quant_name.upper()
+
+    def _validate_fused_mc2_w4a8(self, vllm_config: VllmConfig) -> None:
+        """Reject ``enable_fused_mc2=1`` (plain MC2) on W4A8 models when
+        ``DispatchFFNCombineW4A8`` is unavailable on the current hardware.
+        """
+        if self.enable_fused_mc2 != 1 or self._megamoe_supported:
+            return
+        if get_current_hardware_profile().supports(HardwareCapability.DISPATCH_FFN_COMBINE_W4A8):
+            return
+        if self._has_w4a8_moe_quant(vllm_config):
+            raise NotImplementedError(
+                "enable_fused_mc2=1 (dispatch_ffn_combine_w4_a8) is not supported on this hardware "
+                "for W4A8 MoE models (DispatchFFNCombineW4A8 is only built for A3 / ascend910_93; see #15043). "
+                "Set additional_config.enable_fused_mc2 to 0 (or 2 for MegaMoe where supported)."
             )
 
     def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:
