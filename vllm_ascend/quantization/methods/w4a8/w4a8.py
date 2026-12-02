@@ -304,9 +304,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def _pack_to_int32(self, weight: torch.Tensor):
         # pack 4 int8(int4*2) to int32, because in pytorch, we need to use int32 to represent int4
         packed_bytes_per_int32 = _INT4_VALUES_PER_INT32 // _INT4_VALUES_PER_BYTE
-        assert (
-            weight.shape[-1] % packed_bytes_per_int32 == 0
-        ), f"the last dim of weight needs to be divided by {packed_bytes_per_int32} but got shape {weight.shape}"
+        assert weight.shape[-1] % packed_bytes_per_int32 == 0, (
+            f"the last dim of weight needs to be divided by {packed_bytes_per_int32} but got shape {weight.shape}"
+        )
         return weight.view(torch.int32).contiguous()
 
 

@@ -11,7 +11,6 @@ import argparse
 import importlib
 import importlib.util
 import math
-import re
 import sys
 import types
 import typing
@@ -21,6 +20,7 @@ from enum import Enum
 from pathlib import Path
 from unittest.mock import patch
 
+import regex as re
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
