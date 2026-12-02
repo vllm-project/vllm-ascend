@@ -282,7 +282,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
-        if uses_kimi_k31_sparse_fp8_pd(config):
+        sparse_fp8_pd = uses_kimi_k31_sparse_fp8_pd(config)
+        if sparse_fp8_pd:
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4 or self.c8_k_cache_dtype != torch.float8_e4m3fn:
                 raise ValueError(
                     f"Kimi K3.1 sparse FP8 P/D requires an FP8 E4M3 indexer cache in {self.k_cache.prefix}."
@@ -309,6 +310,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and self.head_dim & (self.head_dim - 1) == 0  # Full-row tl.arange requires a power-of-two width.
         )
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
+        self._use_fp8_causal_qli = sparse_fp8_pd and not self._sharded_dcp and is_950()
         self._sharded_bf16 = self._sharded_dcp and _uses_kimi_k31_bf16_indexer(config)
         self._is_kimi_k31 = model_type == "kimi_k31" or getattr(
             type(config.model_config.hf_config), "is_kimi_k31", False
@@ -324,12 +326,20 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self._li_v2_padding_disabled = get_lightning_indexer_v2_unavailable_reason(require_seqused_q=True)
         self._li_v2_logged: set[tuple[str, str | None, bool]] = set()
         if self._is_kimi_k31:
+            reason = self._li_v2_disabled
+            planned_route = None
+            if self._use_fp8_causal_qli:
+                planned_route, reason = "fp8_causal", None
+            elif sparse_fp8_pd and self._sharded_dcp:
+                planned_route, reason = "quantized_dcp", None
+            elif reason is None:
+                planned_route = "dcp_windows" if self._sharded_bf16 else "causal"
             logger.info_once(
                 "Kimi K3.1 LightningIndexerV2 stage=init status=%s reason=%s dcp=%s pcp=%s "
                 "model_dtype=%s indexer_kv_dtype=%s heads=%s head_dim=%s topk=%s padding_abi_issue=%s "
                 "planned_route=%s metadata_elements=%s",
-                "disabled" if self._li_v2_disabled else "eligible",
-                self._li_v2_disabled,
+                "disabled" if reason else "eligible",
+                reason,
                 parallel_config.decode_context_parallel_size,
                 parallel_config.prefill_context_parallel_size,
                 config.model_config.dtype,
@@ -338,7 +348,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.head_dim,
                 self.topk_tokens,
                 self._li_v2_padding_disabled,
-                ("dcp_windows" if self._sharded_bf16 else "causal") if self._li_v2_disabled is None else None,
+                planned_route,
                 self._li_v2_metadata_size,
                 scope="process",
             )
@@ -728,33 +738,43 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         return k_li, k_li_scale, slot_mapping
 
     @staticmethod
-    def _get_bf16_li_v2_cache() -> dict:
+    def _get_li_v2_cache() -> dict:
         context = get_forward_context()
-        cache = getattr(context, "bf16_li_v2_plans", None)
+        cache = getattr(context, "sfa_li_v2_plans", None)
         if cache is None:
-            cache = context.bf16_li_v2_plans = {}
+            cache = context.sfa_li_v2_plans = {}
         return cache
 
-    def _get_bf16_li_v2_causal_inputs(
+    def _get_causal_li_v2_inputs(
         self, indexer_metadata: AscendSFAIndexerMetadata, num_rows: int, padded: bool
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        cu_query = indexer_metadata.query_start_loc
+        query_offsets = (
+            indexer_metadata.actual_seq_lengths_query if self._use_fp8_causal_qli else indexer_metadata.query_start_loc
+        )
         lengths = indexer_metadata.actual_seq_lengths_key
-        assert cu_query is not None and lengths is not None and lengths.numel() > 0
-        cache = AscendSFAIndexerBackend._get_bf16_li_v2_cache()
+        assert query_offsets is not None and lengths is not None and lengths.numel() > 0
+        cache = AscendSFAIndexerBackend._get_li_v2_cache()
         key = (
             "causal",
             id(indexer_metadata),
-            id(cu_query),
+            id(query_offsets),
             id(lengths),
             self.n_head,
             self.topk_tokens,
+            self._use_fp8_causal_qli,
             num_rows,
             padded,
         )
         owner = self.k_cache.prefix
         cached = cache.get(key)
         if cached is None or cached[0] == owner:
+            # The FP8 indexer consumes the effective cumulative ends, which
+            # can differ from the global query offsets under context parallelism.
+            if self._use_fp8_causal_qli:
+                cu_query = torch.nn.functional.pad(query_offsets.to(torch.int32), (1, 0))
+                lengths = lengths.to(torch.int32)
+            else:
+                cu_query = query_offsets
             used_query = None
             if padded:
                 # Live requests have KV length >= their query length. RunnerV2
@@ -763,18 +783,30 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 # Earlier producers describe only the live prefix. Assign the
                 # trailing storage to the last request while keeping its valid
                 # length and right-aligned causal positions from the original.
-                cu_query = cu_query.clone()
+                if not self._use_fp8_causal_qli:
+                    cu_query = cu_query.clone()
                 cu_query[-1] = num_rows
-            kwargs = {"seqused_q": used_query} if padded else {}
-            metadata = torch.ops._C_ascend.npu_lightning_indexer_v2_metadata(
-                cu_query,
-                lengths,
-                self.n_head,
-                self.topk_tokens,
-                True,
-                metadata_size=self._li_v2_metadata_size,
-                **kwargs,
-            )
+            if self._use_fp8_causal_qli:
+                metadata = DeviceOperator.build_indexer_local_metadata(
+                    cu_query,
+                    lengths,
+                    num_heads_q=self.n_head,
+                    head_dim=self.head_dim,
+                    topk=self.topk_tokens,
+                    causal=True,
+                    seqused_q=used_query,
+                )
+            else:
+                kwargs = {"seqused_q": used_query} if padded else {}
+                metadata = torch.ops._C_ascend.npu_lightning_indexer_v2_metadata(
+                    cu_query,
+                    lengths,
+                    self.n_head,
+                    self.topk_tokens,
+                    True,
+                    metadata_size=self._li_v2_metadata_size,
+                    **kwargs,
+                )
             cached = (owner, (cu_query, lengths, used_query, metadata))
             cache[key] = cached
         return cached[1]
@@ -787,7 +819,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         assert request_rows is not None and lengths is not None
         table = indexer_metadata.block_table
         num_pages, page_size = key_cache.shape[:2]
-        cache = AscendSFAIndexerBackend._get_bf16_li_v2_cache()
+        cache = AscendSFAIndexerBackend._get_li_v2_cache()
         key = (
             id(indexer_metadata),
             id(table),
@@ -1222,17 +1254,38 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self._dcp_interleave,
                 return_local=self._local_topk,
             )
-        padded = reason is None and (
+        if self._use_fp8_causal_qli:
+            assert q_li_shape_ori is not None and q_li_scale is not None
+            q_li = q_li.view(q_li_shape_ori)
+        padded = (self._use_fp8_causal_qli or reason is None) and (
             q_li.shape[0] != indexer_metadata.num_actual_tokens
             or indexer_metadata.full_graph_mode
             or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
         )
+        if self._use_fp8_causal_qli:
+            self._log_li_v2_route("fp8_causal", None, indexer_metadata, q_li, key_cache)
+            cu_query, lengths, used_query, tiling = self._get_causal_li_v2_inputs(
+                indexer_metadata, q_li.shape[0], padded
+            )
+            return DeviceOperator.indexer_select_fp8_causal(
+                q_li,
+                weights,
+                key_cache,
+                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                indexer_metadata.block_table,
+                cu_query,
+                lengths,
+                q_li_scale,
+                seqused_q=used_query,
+                qli_metadata=tiling,
+                topk=self.topk_tokens,
+            )
         if padded:
             reason = self._li_v2_padding_disabled
         if reason is None:
             route = "causal_padded" if padded else "causal"
             self._log_li_v2_route("enter_" + route, None, indexer_metadata, q_li, key_cache)
-            cu_query, lengths, used_query, tiling = self._get_bf16_li_v2_causal_inputs(
+            cu_query, lengths, used_query, tiling = self._get_causal_li_v2_inputs(
                 indexer_metadata, q_li.shape[0], padded
             )
             indices, _ = torch.ops._C_ascend.npu_lightning_indexer_v2(

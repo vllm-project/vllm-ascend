@@ -67,6 +67,116 @@ def test_a5_dcp_indexer_checks_both_operator_schemas(
         assert A5DeviceAdaptor.supports_native_dcp_indexer() is expected
 
 
+@pytest.mark.parametrize(("route", "mask_mode"), [("prefill", 3), ("dcp", 3), ("local", 0)])
+def test_a5_fp8_indexer_metadata_causal_modes(route, mask_mode):
+    cu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    used = torch.tensor([3, 1], dtype=torch.int32)
+    key_lens = torch.tensor([33, 129], dtype=torch.int32)
+    global_lens = key_lens * 8
+    options = {
+        "prefill": dict(causal=True, seqused_q=used),
+        "dcp": dict(global_seq_lens=global_lens, cp_world=8, cp_rank=2, cp_interleave=16),
+        "local": {},
+    }
+    with mock.patch.object(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", create=True) as op:
+        result = A5DeviceAdaptor.build_indexer_local_metadata(
+            cu,
+            key_lens,
+            num_heads_q=32,
+            head_dim=128,
+            topk=2048,
+            **options[route],
+        )
+    assert result is op.return_value
+    assert op.call_args.args == (32, 1, 128, 2048, 1)
+    kwargs = op.call_args.kwargs
+    assert kwargs["cu_seqlens_q"] is cu
+    assert kwargs["seqused_k"] is key_lens
+    assert kwargs["seqused_q"] is (used if route == "prefill" else None)
+    assert kwargs["batch_size"] == 2
+    assert kwargs["mask_mode"] == mask_mode
+    if route == "dcp":
+        assert kwargs["causal_seqlens_kv_global"] is global_lens
+        assert (kwargs["enable_dcp"], kwargs["cp_world"], kwargs["cp_rank"], kwargs["cp_kv_cache_interleave_size"]) == (
+            True,
+            8,
+            2,
+            16,
+        )
+    else:
+        assert "enable_dcp" not in kwargs
+
+
+@pytest.mark.parametrize("route", ["full", "dcp", "local"])
+@pytest.mark.parametrize(
+    ("query_lens", "num_heads", "block_size"), [([90], 32, 128), ([4, 8, 1], 16, 16), ([1], 64, 128)]
+)
+def test_a5_fp8_qli_preserves_paged_inputs(route, query_lens, num_heads, block_size):
+    head_dim, num_pages, topk = 128, 16, 2048
+    rows = sum(query_lens)
+    query = torch.zeros(rows, num_heads, head_dim, 2, dtype=torch.float8_e4m3fn)[..., 0]
+    weights = torch.rand(rows, head_dim + num_heads, dtype=torch.bfloat16)[:, head_dim:]
+    query_scale = torch.rand(rows * num_heads, dtype=torch.float16)
+    page_size = block_size * (head_dim + 4)
+    storage = torch.zeros(num_pages, page_size, dtype=torch.uint8)
+    key = storage[:, : block_size * head_dim].view(torch.float8_e4m3fn).view(num_pages, block_size, 1, head_dim)
+    scales = storage[:, block_size * head_dim :].view(torch.float32).view(num_pages, block_size, 1, 1)
+    cu = torch.tensor([0, *query_lens]).cumsum(0, dtype=torch.int32)
+    used = torch.tensor(query_lens, dtype=torch.int32)
+    key_lens = used + 1
+    block_table = torch.zeros(len(query_lens), num_pages, dtype=torch.int32)
+    metadata = torch.zeros(16, dtype=torch.int32)
+    indices = torch.empty(rows, 1, topk, dtype=torch.int32)
+    scores = torch.empty(rows, 1, topk, dtype=torch.bfloat16)
+    inputs = (query, weights, key, scales, block_table, cu, key_lens, query_scale)
+    native_op = "npu_quant_lightning_indexer_local_candidates" if route == "local" else "npu_quant_lightning_indexer_v2"
+    with mock.patch.object(torch.ops._C_ascend, native_op, create=True, return_value=(indices, scores)) as op:
+        if route == "full":
+            result = A5DeviceAdaptor.indexer_select_fp8_causal(*inputs, seqused_q=used, qli_metadata=metadata)
+            assert result is indices
+        elif route == "dcp":
+            global_lens = key_lens * 8
+            result = A5DeviceAdaptor.indexer_select_dcp_candidates(
+                *inputs, global_seq_lens=global_lens, cp_world=8, cp_rank=2, cp_interleave=16, qli_metadata=metadata
+            )
+            assert result is op.return_value
+        else:
+            visible = torch.arange(1, rows + 1, dtype=torch.int64)
+            result = A5DeviceAdaptor.indexer_select_local_candidates(*inputs, visible, qli_metadata=metadata)
+            assert result is op.return_value
+
+    actual_q, actual_k, actual_weights, actual_q_scale, actual_k_scale = op.call_args.args[:5]
+    assert actual_q.shape == (rows, num_heads, head_dim)
+    assert actual_q.dtype == torch.float8_e4m3fn and actual_q.is_contiguous()
+    assert actual_k is key
+    torch.testing.assert_close(actual_weights, weights.float())
+    torch.testing.assert_close(actual_q_scale, query_scale.float().reshape(rows, num_heads))
+    assert actual_weights.is_contiguous() and actual_q_scale.is_contiguous()
+    assert actual_k_scale.shape == (num_pages, block_size, 1)
+    assert actual_k_scale.stride() == (page_size // 4, 1, 1)
+    assert actual_k_scale.data_ptr() == scales.data_ptr()
+    kwargs = op.call_args.kwargs
+    if route == "local":
+        lengths = op.call_args.args[8]
+        torch.testing.assert_close(lengths, visible.to(torch.int32).view(rows, 1))
+        assert op.call_args.args[9] is metadata
+    else:
+        assert op.call_args.args[5:] == (topk, 1)
+        assert kwargs["block_table"] is block_table and kwargs["metadata"] is metadata
+        assert kwargs["cu_seqlens_q"] is cu and kwargs["seqused_k"] is key_lens
+        assert (kwargs["layout_q"], kwargs["layout_k"], kwargs["mask_mode"], kwargs["cmp_ratio"]) == (
+            "TND",
+            "PA_BBND",
+            3,
+            1,
+        )
+        if route == "full":
+            assert kwargs["seqused_q"] is used and kwargs["return_value"] == 0 and "enable_dcp" not in kwargs
+        else:
+            assert kwargs["enable_dcp"] and kwargs["causal_seqlens_kv_global"] is global_lens
+            assert kwargs["return_value"] == 1
+
+
 @pytest.mark.parametrize("norm_type", [0, 1])
 @pytest.mark.parametrize("renorm", [0, 1])
 def test_a5_moe_gating_top_k_ignores_overridden_torch_npu_alias(norm_type, renorm):

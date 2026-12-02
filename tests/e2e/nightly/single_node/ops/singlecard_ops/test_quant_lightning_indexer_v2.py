@@ -560,6 +560,82 @@ def test_quant_lightning_indexer_v2_accuracy(arch, enable_dcp):
         torch.testing.assert_close(values_cpu[row], scores[row, selected], rtol=2e-2, atol=2e-3)
 
 
+@pytest.mark.parametrize(
+    ("query_lengths", "key_lengths", "used_query_lengths"),
+    [
+        pytest.param([90], [90], None, id="prefill-90"),
+        pytest.param([1], [2049], None, id="decode-over-topk"),
+        pytest.param([1, 4, 129], [127, 2081, 259], None, id="ragged-chunked-prefill"),
+        pytest.param([4, 4, 4], [2056, 129, 0], [1, 4, 0], id="padded-speculative-decode"),
+    ],
+)
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="requires A5 FP8 QLI")
+@torch.inference_mode()
+def test_kimi_fp8_indexer_packed_pages_causal(query_lengths, key_lengths, used_query_lengths):
+    heads, width, page, topk = 32, 128, 128, 2048
+    rows = sum(query_lengths)
+    pages = [(length + page - 1) // page for length in key_lengths]
+    # Reserve page zero for unused table entries and permute the resident pages.
+    generator = torch.Generator().manual_seed(42)
+    blocks = 1 + sum(pages)
+    ids = (1 + torch.randperm(blocks - 1, generator=generator)).split(pages)
+    table = torch.zeros(len(pages), max(pages), dtype=torch.int32)
+    for batch, block_ids in enumerate(ids):
+        table[batch, : len(block_ids)] = block_ids
+
+    storage = torch.zeros(blocks, page * (width + 4), dtype=torch.uint8, device="npu")
+    key = storage[:, : page * width].view(torch.float8_e4m3fn).reshape(blocks, page, 1, width)
+    scales = storage[:, page * width :].view(torch.float32).reshape(blocks, page, 1, 1)
+    # Exactly representable scores let the oracle accept any mathematically tied IDs.
+    key_values = torch.randint(-7, 8, (blocks, page), generator=generator).float()
+    key_scales = torch.randint(1, 4, (blocks, page), generator=generator).float()
+    key.copy_(key_values[..., None, None].expand_as(key).to(key.dtype).contiguous().npu())
+    scales.copy_(key_scales.reshape(scales.shape).npu())
+    query_sign = (torch.arange(rows) % 2 * 2 - 1).float()
+    query = query_sign[:, None, None].expand(rows, heads, width).to(key.dtype).contiguous().npu()
+    # Match the BF16 tail view returned by the fused K/weight projection.
+    fused = torch.ones(rows, width + heads, device="npu", dtype=torch.bfloat16)
+    weights = fused[:, width:]
+    query_starts = torch.tensor([0, *query_lengths], dtype=torch.int32).cumsum(0, dtype=torch.int32).npu()
+    key_lengths_device = torch.tensor(key_lengths, dtype=torch.int32, device="npu")
+    seqused_q = (
+        None if used_query_lengths is None else torch.tensor(used_query_lengths, dtype=torch.int32, device="npu")
+    )
+    metadata = A5DeviceAdaptor.build_indexer_local_metadata(
+        query_starts, key_lengths_device, num_heads_q=heads, head_dim=width, topk=topk, causal=True, seqused_q=seqused_q
+    )
+    indices = A5DeviceAdaptor.indexer_select_fp8_causal(
+        query,
+        weights,
+        key,
+        scales,
+        table.npu(),
+        query_starts,
+        key_lengths_device,
+        torch.ones(rows * heads, device="npu"),
+        seqused_q=seqused_q,
+        qli_metadata=metadata,
+        topk=topk,
+    ).cpu()
+    assert indices.shape == (rows, 1, topk) and indices.dtype == torch.int32
+    row = 0
+    for q_len, active, k_len, block_ids in zip(query_lengths, used_query_lengths or query_lengths, key_lengths, ids):
+        logical_keys = key_values[block_ids].flatten()[:k_len]
+        logical_scales = key_scales[block_ids].flatten()[:k_len]
+        for visible in range(k_len - active + 1, k_len + 1):
+            result = indices[row, 0]
+            selected = result[result != -1].long()
+            count = min(topk, visible)
+            assert selected.numel() == selected.unique().numel() == count
+            assert ((selected >= 0) & (selected < visible)).all()
+            scores = (query_sign[row] * logical_keys[:visible]).relu() * logical_scales[:visible] * (width * heads)
+            torch.testing.assert_close(scores[selected].sort(descending=True).values, scores.topk(count).values)
+            row += 1
+        padded = q_len - active
+        assert (indices[row : row + padded] == -1).all()
+        row += padded
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() != AscendDeviceType.A5,
     reason="FP8 QLI DCP requires Ascend A5",
@@ -677,7 +753,9 @@ def test_quant_lightning_indexer_v2_dcp_matches_local_candidates_and_cpu_scores(
     key.copy_(key_values[:, None].expand(-1, dim).reshape(key.shape))
     scales.copy_(key_scales.reshape(scales.shape))
     query = torch.ones(rows, heads, dim).to(key.dtype).npu()
-    weights = torch.ones(rows, heads, device="npu")
+    fused = torch.ones(rows, dim + heads, device="npu", dtype=torch.bfloat16)
+    weights = fused[:, dim:]
+    query_scale = torch.ones(rows, heads, device="npu")
     starts = torch.tensor([0, active], dtype=torch.int32, device="npu")
     local = torch.tensor([local_length], dtype=torch.int32, device="npu")
     causal_end = (4 if local_length < 10000 else 31) * world * interleave + 11
@@ -688,7 +766,7 @@ def test_quant_lightning_indexer_v2_dcp_matches_local_candidates_and_cpu_scores(
         starts, local, num_heads_q=heads, head_dim=dim, topk=topk, **dcp
     )
     outputs = A5DeviceAdaptor.indexer_select_dcp_candidates(
-        query, weights, key, scales, table, starts, local, weights, qli_metadata=metadata, topk=topk, **dcp
+        query, weights, key, scales, table, starts, local, query_scale, qli_metadata=metadata, topk=topk, **dcp
     )
     local_ids = torch.arange(local_length)
     global_ids = (local_ids // interleave * world + rank) * interleave + local_ids % interleave
@@ -698,7 +776,7 @@ def test_quant_lightning_indexer_v2_dcp_matches_local_candidates_and_cpu_scores(
         starts, local, num_heads_q=heads, head_dim=dim, topk=topk
     )
     old = A5DeviceAdaptor.indexer_select_local_candidates(
-        query, weights, key, scales, table, starts, local, weights, lengths, qli_metadata=old_metadata, topk=topk
+        query, weights, key, scales, table, starts, local, query_scale, lengths, qli_metadata=old_metadata, topk=topk
     )
     indices, scores = [tensor.cpu() for tensor in outputs]
     old_indices, old_scores = [tensor.cpu() for tensor in old]

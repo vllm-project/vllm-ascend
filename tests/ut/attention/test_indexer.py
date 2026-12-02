@@ -25,27 +25,41 @@ from vllm_ascend.device.device_op import A5DeviceAdaptor
 _KERNEL_BLOCK_SIZE = 128
 
 
-def test_bf16_li_v2_causal_metadata_uses_request_prefix_and_shares_across_layers(monkeypatch):
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_causal_li_v2_metadata_uses_request_prefix_and_shares_across_layers(monkeypatch, fp8):
     context = SimpleNamespace()
     monkeypatch.setattr("vllm_ascend.attention.indexer.get_forward_context", lambda: context)
-    op = Mock(side_effect=lambda cu_q, lengths, heads, k, causal, metadata_size: lengths.clone())
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata", op, raising=False)
-    first = SimpleNamespace(
-        k_cache=SimpleNamespace(prefix="first"), n_head=32, topk_tokens=2048, _li_v2_metadata_size=1024
-    )
-    other = SimpleNamespace(
-        k_cache=SimpleNamespace(prefix="other"), n_head=32, topk_tokens=2048, _li_v2_metadata_size=1024
-    )
+    op = Mock(side_effect=lambda cu_q, lengths, *args, **kwargs: lengths.clone())
+    if fp8:
+        monkeypatch.setattr("vllm_ascend.attention.indexer.DeviceOperator.build_indexer_local_metadata", op)
+    else:
+        monkeypatch.setattr(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata", op, raising=False)
+    layer_args = dict(n_head=32, head_dim=128, topk_tokens=2048, _li_v2_metadata_size=1024, _use_fp8_causal_qli=fp8)
+    first = SimpleNamespace(k_cache=SimpleNamespace(prefix="first"), **layer_args)
+    other = SimpleNamespace(k_cache=SimpleNamespace(prefix="other"), **layer_args)
     cu_query = torch.tensor([0, 2, 6], dtype=torch.int32)
     lengths = torch.tensor([10, 14], dtype=torch.int32)
-    meta = SimpleNamespace(query_start_loc=cu_query, actual_seq_lengths_key=lengths)
-    get_inputs = AscendSFAIndexerBackend._get_bf16_li_v2_causal_inputs
+    meta = SimpleNamespace(
+        query_start_loc=cu_query, actual_seq_lengths_query=cu_query[1:], actual_seq_lengths_key=lengths
+    )
+    if fp8:
+        # DSA-CP keeps global request offsets while the indexer consumes rank-local cumulative ends.
+        meta.query_start_loc = torch.tensor([0, 8, 20], dtype=torch.int32)
+    get_inputs = AscendSFAIndexerBackend._get_causal_li_v2_inputs
     result = get_inputs(first, meta, 6, False)
     assert get_inputs(other, meta, 6, False) is result
-    op.assert_called_once_with(cu_query, lengths, 32, 2048, True, metadata_size=1024)
-    assert result[0] is cu_query and result[1] is lengths and result[2] is None
+    if fp8:
+        op.assert_called_once_with(
+            result[0], lengths, num_heads_q=32, head_dim=128, topk=2048, causal=True, seqused_q=None
+        )
+    else:
+        op.assert_called_once_with(cu_query, lengths, 32, 2048, True, metadata_size=1024)
+    torch.testing.assert_close(result[0], cu_query)
+    assert result[1] is lengths and result[2] is None
     lengths.fill_(17)
-    torch.testing.assert_close(get_inputs(first, meta, 6, False)[3], lengths)
+    rebuilt = get_inputs(first, meta, 6, False)
+    torch.testing.assert_close(rebuilt[3], lengths)
+    assert get_inputs(other, meta, 6, False) is rebuilt
     assert op.call_count == 2
 
 
@@ -63,10 +77,15 @@ def test_bf16_li_v2_causal_tnd_padding(monkeypatch, starts, kv_lengths, storage_
     op = Mock()
     monkeypatch.setattr(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata", op, raising=False)
     layer = SimpleNamespace(
-        k_cache=SimpleNamespace(prefix="first"), n_head=32, topk_tokens=2048, _li_v2_metadata_size=2048
+        k_cache=SimpleNamespace(prefix="first"),
+        n_head=32,
+        head_dim=128,
+        topk_tokens=2048,
+        _li_v2_metadata_size=2048,
+        _use_fp8_causal_qli=False,
     )
     meta = SimpleNamespace(query_start_loc=torch.IntTensor(starts), actual_seq_lengths_key=torch.IntTensor(kv_lengths))
-    get_inputs = AscendSFAIndexerBackend._get_bf16_li_v2_causal_inputs
+    get_inputs = AscendSFAIndexerBackend._get_causal_li_v2_inputs
     cu, lengths, used_q, tiling = get_inputs(layer, meta, 8, True)
     torch.testing.assert_close(cu, torch.IntTensor(storage_starts))
     torch.testing.assert_close(used_q, torch.IntTensor(used))

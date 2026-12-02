@@ -720,6 +720,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer._dsa_cp_active = False
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
+        indexer._use_fp8_causal_qli = False
         indexer._li_v2_disabled = "model"
         indexer._is_kimi_k31 = False
         indexer._local_topk = False

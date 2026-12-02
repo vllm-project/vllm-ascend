@@ -133,6 +133,7 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.use_torch_npu_lightning_indexer = False
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
+        indexer._use_fp8_causal_qli = False
         indexer._li_v2_disabled = "model"
         indexer._is_kimi_k31 = False
         indexer._local_topk = False
@@ -480,6 +481,113 @@ def test_kimi_lightning_indexer_v2_forward_dispatch(monkeypatch, dcp, scenario, 
     if merge.called:
         assert merge.call_args.args[:2] == (ids, scores)
         assert merge.call_args.kwargs["input_sorted"]
+
+
+@pytest.mark.parametrize(
+    "dcp,query_ends,key_lengths,rows,used_q",
+    [
+        (1, [30, 90], [48, 60], 90, None),
+        (1, [2, 5, 7], [14, 21, 0], 8, [2, 3, 0]),
+        (8, [1, 2], [4, 5], 2, None),
+    ],
+)
+def test_kimi_fp8_pd_indexer_dispatch(monkeypatch, dcp, query_ends, key_lengths, rows, used_q):
+    from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+
+    from vllm_ascend.attention import indexer as module
+    from vllm_ascend.attention.context_parallel import sharded_indexer
+
+    cfg = MagicMock()
+    cfg.model_config.hf_config = SimpleNamespace(model_type="kimi_k31")
+    cfg.model_config.hf_text_config = SimpleNamespace(index_n_heads=32, index_topk=2048)
+    cfg.model_config.dtype = torch.bfloat16
+    cfg.model_config.max_model_len = 131072
+    cfg.parallel_config.decode_context_parallel_size = dcp
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    cfg.parallel_config.cp_kv_cache_interleave_size = 1664
+    cfg.cache_config.cache_dtype = cfg.attention_config.indexer_kv_dtype = "fp8"
+    cfg.kv_transfer_config.kv_connector = "MooncakeConnectorV2"
+    cfg.kv_transfer_config.kv_role = "kv_producer" if dcp == 1 else "kv_consumer"
+    ascend = MagicMock()
+    ascend.is_sparse_li_c8_layer.return_value = True
+    ascend.is_sparse_li_c4_layer.return_value = False
+    monkeypatch.setattr(module, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(module, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(module, "is_950", lambda: True)
+    monkeypatch.setattr(module, "enable_sfa_dcp_sharded_indexer", lambda: dcp > 1)
+    monkeypatch.setattr(module, "enable_dsa_cp", lambda: False)
+    monkeypatch.setattr(module, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(module, "get_dcp_group", lambda: SimpleNamespace(world_size=dcp))
+    monkeypatch.setitem(STR_DTYPE_TO_TORCH_DTYPE, "fp8", torch.float8_e4m3fn)
+    graph = dcp > 1 or used_q is not None
+    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL if graph else CUDAGraphMode.NONE)
+    monkeypatch.setattr(module, "get_forward_context", lambda: context)
+    indexer = TestAscendSFAIndexerBackend._make_vllm_indexer()
+    indexer.n_head = 32
+    layer = AscendSFAIndexerBackend(indexer, qk_rope_head_dim=0)
+    key = torch.empty((3, 128, 1, 128), dtype=torch.float8_e4m3fn)
+    key_scale = torch.empty((3, 128, 1, 1))
+    layer.k_cache.kv_cache = (key, key_scale)
+    query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn)
+    q_scale = torch.ones(rows * 32)
+    weights = torch.ones(rows, 160, dtype=torch.bfloat16)[:, 128:]
+    monkeypatch.setattr(layer, "forward_k", lambda *args: (query[:, 0], None, weights))
+    monkeypatch.setattr(layer, "_forward_q", lambda *args: (query.flatten(0, 1), q_scale, query.shape))
+    monkeypatch.setattr(layer, "write_cache", MagicMock())
+
+    meta = TestAscendSFAIndexerBackend._make_indexer_metadata()
+    meta.query_start_loc = torch.tensor([0, *query_ends], dtype=torch.int32)
+    meta.actual_seq_lengths_query = meta.query_start_loc[1:]
+    meta.actual_seq_lengths_key = torch.tensor(key_lengths, dtype=torch.int32)
+    meta.block_table = torch.arange(len(query_ends), dtype=torch.int32).view(-1, 1)
+    meta.num_actual_tokens = sum(used_q) if used_q is not None else rows
+    meta.full_graph_mode = graph
+    meta.qli_dcp_args = None
+    if dcp > 1:
+        meta.qli_dcp_args = dict(
+            cp_world=dcp, cp_rank=0, cp_interleave=1664, global_seq_lens=meta.actual_seq_lengths_key
+        )
+    meta.qli_metadata_group_id = None
+    meta.seq_lens = meta.actual_seq_lengths_key
+
+    indices = torch.empty((rows, 1, 2048), dtype=torch.int32)
+    build = MagicMock()
+    single = MagicMock(return_value=indices)
+    sharded = MagicMock(return_value=(indices, torch.empty_like(indices, dtype=torch.bfloat16)))
+    merge = MagicMock(return_value=indices)
+    monkeypatch.setattr(module.DeviceOperator, "build_indexer_local_metadata", build)
+    monkeypatch.setattr(module.DeviceOperator, "indexer_select_fp8_causal", single, raising=False)
+    monkeypatch.setattr(module.DeviceOperator, "indexer_select_dcp_candidates", sharded)
+    monkeypatch.setattr(sharded_indexer, "distributed_topk", merge)
+    route = MagicMock()
+    monkeypatch.setattr(module.logger, "info", route)
+
+    assert layer(query, query, query, meta) is indices
+    if dcp > 1:
+        single.assert_not_called()
+        sharded.assert_called_once()
+        assert sharded.call_args.kwargs["cp_world"] == dcp
+        merge.assert_called_once()
+        assert route.call_args.args[1] == "quantized_dcp"
+        return
+
+    sharded.assert_not_called()
+    merge.assert_not_called()
+    single.assert_called_once()
+    assert route.call_args.args[1] == "fp8_causal"
+    args = single.call_args.args
+    assert args[0].shape == query.shape and args[0].data_ptr() == query.data_ptr()
+    assert args[2] is key and args[3] is key_scale and args[4] is meta.block_table
+    torch.testing.assert_close(args[5], torch.tensor([0, *query_ends[:-1], rows], dtype=torch.int32))
+    torch.testing.assert_close(args[6], meta.actual_seq_lengths_key)
+    call_used_q = single.call_args.kwargs.get("seqused_q")
+    if used_q is None:
+        assert call_used_q is None
+    else:
+        torch.testing.assert_close(call_used_q, torch.tensor(used_q, dtype=torch.int32))
+    assert single.call_args.kwargs["qli_metadata"] is build.return_value
+    assert build.call_args.kwargs["causal"] is True
+    assert build.call_args.kwargs.get("seqused_q") is call_used_q
 
 
 class TestIndexerWrapper(TestBase):

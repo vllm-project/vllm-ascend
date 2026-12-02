@@ -1959,6 +1959,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cp_world: int = 1,
         cp_rank: int = 0,
         cp_interleave: int = 1,
+        causal: bool = False,
+        seqused_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dcp_args = {}
         if global_seq_lens is not None:
@@ -1977,15 +1979,61 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             1,
             cu_seqlens_q=query_start_loc,
             seqused_k=seq_lens,
+            seqused_q=seqused_q,
             batch_size=seq_lens.shape[0],
             max_seqlen_q=-1,
             max_seqlen_k=-1,
             layout_q="TND",
             layout_k="PA_BBND",
-            mask_mode=3 if dcp_args else 0,
+            mask_mode=3 if causal or dcp_args else 0,
             cmp_ratio=1,
             **dcp_args,
         )
+
+    @staticmethod
+    def _fp8_qli_inputs(query, weights, key, scales, query_scale):
+        # Only Q and its projection outputs need dense storage. K and its scales
+        # share each physical page; their strides and storage offsets are part of the ABI.
+        return (
+            query.contiguous(),
+            key,
+            weights.to(torch.float32).contiguous(),
+            query_scale.reshape(query.shape[:-1]).to(torch.float32).contiguous(),
+            scales.squeeze(2),
+        )
+
+    @staticmethod
+    def indexer_select_fp8_causal(
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        key: torch.Tensor,
+        scales: torch.Tensor,
+        block_table: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        seqused_k: torch.Tensor,
+        query_scale: torch.Tensor,
+        *,
+        seqused_q: torch.Tensor | None = None,
+        qli_metadata: torch.Tensor,
+        topk: int = 2048,
+    ) -> torch.Tensor:
+        """Select causal Top-K across a complete FP8 indexer cache."""
+        indices, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+            *A5DeviceAdaptor._fp8_qli_inputs(query, weights, key, scales, query_scale),
+            topk,
+            1,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            block_table=block_table,
+            metadata=qli_metadata,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=0,
+        )
+        return indices
 
     @staticmethod
     def indexer_select_dcp_candidates(
@@ -2007,11 +2055,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
-            q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float32).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
-            kv_scale_cache.squeeze(2),
+            *A5DeviceAdaptor._fp8_qli_inputs(q_li, weights, kv_cache, kv_scale_cache, quant_scale_query),
             topk,
             1,
             cu_seqlens_q=query_start_loc,
@@ -2055,11 +2099,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         losslessly as FP32. Empty prefixes return (-1, -inf), fixed shape K.
         """
         return torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates(
-            q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float32).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
-            kv_scale_cache.squeeze(2),
+            *A5DeviceAdaptor._fp8_qli_inputs(q_li, weights, kv_cache, kv_scale_cache, quant_scale_query),
             query_start_loc,
             seq_lens,
             block_table,
