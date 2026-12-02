@@ -321,11 +321,14 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     ],
 )
 def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, expected):
+    _assert_qwen_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, expected)
+
+
+def _assert_qwen_fa3_routing(monkeypatch, config, target, draft, tag, expected):
     from vllm_ascend import platform
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
-    config = dflash2_config
     config.model_config.hf_config.architectures = [target]
     config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
     config.speculative_config.target_model_config = config.model_config
@@ -337,6 +340,32 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
     monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
     assert platform.NPUPlatform._select_attn_backend_cls(selector) == expected
+
+
+@pytest.mark.parametrize(
+    "target,draft,tag,num_tokens,target_pp,target_dcp,expected",
+    [
+        ("Qwen3NextForCausalLM", "Qwen3NextMTP", "backbone", 1, 1, 1, FA3),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP", "eagle_head", 1, 1, 1, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeMTP", "eagle_head", 1, 1, 1, FA3),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP", "backbone", 3, 1, 1, FIA),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP", "eagle_head", 3, 1, 1, FIA),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP", "eagle_head", 1, 2, 1, FIA),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP", "eagle_head", 1, 1, 2, FIA),
+        ("Qwen4ExpForCausalLM", "Qwen4ExpMTP", "eagle_head", 1, 1, 1, FIA),
+    ],
+)
+def test_qwen_mtp_fa3_routing(
+    monkeypatch, dflash2_config, target, draft, tag, num_tokens, target_pp, target_dcp, expected
+):
+    spec = dflash2_config.speculative_config
+    spec.method = "mtp"
+    spec.num_speculative_tokens = num_tokens
+    # The loader exposes draft-local PP/DCP sizes even for a distributed target.
+    spec.target_parallel_config = SimpleNamespace(
+        pipeline_parallel_size=target_pp, decode_context_parallel_size=target_dcp
+    )
+    _assert_qwen_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, expected)
 
 
 @pytest.mark.parametrize(

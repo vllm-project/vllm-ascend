@@ -2258,12 +2258,23 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         or QWEN_FA3_TARGETS.isdisjoint(architectures)
     ):
         return False
-    # DFlash keeps the target model config while loading the draft.
+    # Both draft loaders keep the target model config while constructing the draft.
     spec = config.speculative_config
+    draft_architectures = spec.draft_model_config.architectures or ()
+    if spec.method == "mtp":
+        # The draft loader uses a local parallel config, so check the target's
+        # PP and DCP sizes before selecting the same backend in both roles.
+        return (
+            spec.num_speculative_tokens == 1
+            and backends.model_tag in ("backbone", "eagle_head")
+            and spec.target_parallel_config.pipeline_parallel_size == 1
+            and spec.target_parallel_config.decode_context_parallel_size == 1
+            and bool({"Qwen3NextMTP", "Qwen3_5MTP", "Qwen3_5MoeMTP"}.intersection(draft_architectures))
+        )
     return (
         backends.model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
-        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+        and "DFlash2DraftModel" in draft_architectures
     )
 
 

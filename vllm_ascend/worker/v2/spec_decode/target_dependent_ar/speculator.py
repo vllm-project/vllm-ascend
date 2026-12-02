@@ -388,7 +388,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_architecture = "SFA"
         elif issubclass(self.attn_backend, AscendQSABackend):
             self.attn_architecture = "QSA"
-        elif issubclass(self.attn_backend, AscendAttentionBackend):
+        elif issubclass(self.attn_backend, AscendAttentionBackend) or self.attn_backend.full_cls_name() == (
+            "vllm_ascend.attention.flash_attention_v3",
+            "AscendFlashAttentionBackend",
+        ):
             self.attn_architecture = "GQA"
         else:
             raise ValueError(f"Unsupported attention backend: {self.attn_backend}")
