@@ -9,11 +9,10 @@ import time
 import catlass.tla as tla
 from catlass.execution import compile_option_for_launch, compile_option_from_kwargs
 from filelock import FileLock
-from vllm.logger import init_logger
+from vllm.logger import logger
 
 
 def compile_kernel(kernel, *args, options):
-    logger = init_logger(__name__)
     name = getattr(kernel, "__name__", type(kernel).__name__)
     started = time.perf_counter()
     logger.info("CATLASS_QLI_COMPILE_START pid=%d kernel=%s", os.getpid(), name)
