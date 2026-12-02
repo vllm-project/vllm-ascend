@@ -3071,12 +3071,12 @@ def test_mixed_mxfp_and_plain_skip_layers_in_one_config_stay_isolated(monkeypatc
     vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     mxfp_layer = SimpleNamespace(
         is_draft_layer=False,
-        get_kv_cache_spec=lambda _cfg: replace(_plain_full_attention_spec(64), dtype=torch.float8_e4m3fn),
+        **_mock_full_cache(replace(_plain_full_attention_spec(64), dtype=torch.float8_e4m3fn)),
         get_attn_backend=lambda: AscendC8MXFPAttentionBackend,
     )
     skip_layer = SimpleNamespace(
         is_draft_layer=False,
-        get_kv_cache_spec=lambda _cfg: _plain_full_attention_spec(64),
+        **_mock_full_cache(_plain_full_attention_spec(64)),
         get_attn_backend=lambda: AscendAttentionBackend,
     )
     layers = {"mxfp_attn": mxfp_layer, "skip_attn": skip_layer}
@@ -3201,6 +3201,8 @@ def test_mixed_mxfp_bf16_and_mamba_hybrid_specs_alloc_and_reshape(monkeypatch):
     vllm_config = _c8_mxfp_vllm_config(cache_dtype="mxfp8")
     vllm_config.additional_config = {}
     vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
     mxfp_input = FullAttentionSpec(
         block_size=512, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn
     )
@@ -3208,17 +3210,18 @@ def test_mixed_mxfp_bf16_and_mamba_hybrid_specs_alloc_and_reshape(monkeypatch):
     mamba_input = MambaSpec(block_size=512, shapes=((128, 1024),), dtypes=(torch.bfloat16,))
     mxfp_layer = SimpleNamespace(
         is_draft_layer=False,
-        get_kv_cache_spec=lambda _cfg: mxfp_input,
+        **_mock_full_cache(mxfp_input),
         get_attn_backend=lambda: AscendC8MXFPAttentionBackend,
     )
     skip_layer = SimpleNamespace(
         is_draft_layer=False,
-        get_kv_cache_spec=lambda _cfg: bf16_input,
+        **_mock_full_cache(bf16_input),
         get_attn_backend=lambda: AscendAttentionBackend,
     )
     mamba_layer = SimpleNamespace(
         is_draft_layer=False,
         get_kv_cache_spec=lambda _cfg: mamba_input,
+        get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"linear_attn": mamba_input})["linear_attn"],
         get_attn_backend=lambda: AscendAttentionBackend,
     )
     layers = {"mxfp_attn": mxfp_layer, "skip_attn": skip_layer, "linear_attn": mamba_layer}
@@ -3292,7 +3295,7 @@ def test_c8_mxfp_dense_end_to_end_spec_and_views_characterization(monkeypatch, h
     vllm_config = _c8_mxfp_vllm_config()
     attn_module = SimpleNamespace(
         is_draft_layer=False,
-        get_kv_cache_spec=lambda _cfg: replace(_plain_full_attention_spec(head_size_v), dtype=torch.float8_e4m3fn),
+        **_mock_full_cache(replace(_plain_full_attention_spec(head_size_v), dtype=torch.float8_e4m3fn)),
         get_attn_backend=lambda: AscendC8MXFPAttentionBackend,
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: {"attn": attn_module})

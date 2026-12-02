@@ -131,7 +131,7 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
     from vllm.v1.worker.utils import customize_layer_config
 
@@ -1649,7 +1649,9 @@ def _can_use_glm_unified_kv_cache(
     """Gate GLM's unified-pool path while legacy specialized modes remain active."""
     if _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups):
         return False
-    if is_c8_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
+    if any(is_mxfp_cache_spec(spec) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()) or enable_fa_quant(
+        vllm_config
+    ):
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(

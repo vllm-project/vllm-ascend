@@ -2286,10 +2286,9 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids):
 
 
 def test_init_kv_zero_meta_wraps_tuple_aware_zeroer_for_mxfp8():
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
-
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
     from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
     mxfp_spec = mxfp_cache_spec(
         FullAttentionSpec(block_size=512, num_kv_heads=2, head_size=64, head_size_v=64, dtype=torch.bfloat16)
@@ -2322,9 +2321,8 @@ def test_init_kv_zero_meta_wraps_tuple_aware_zeroer_for_mxfp8():
 
 @pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8"])
 def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp_spec(cache_dtype):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
-
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
     plain_spec = FullAttentionSpec(block_size=512, num_kv_heads=2, head_size=64, head_size_v=64, dtype=torch.bfloat16)
     runner = NPUModelRunner.__new__(NPUModelRunner)

@@ -49,8 +49,9 @@ from vllm_ascend.attention.utils import (
     notify_kv_cache_written,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
+
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
 # reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
 # Kscale=[Bn,N,Bs//16,D//64,16,2], Vscale=[Bn,N,D//16,Bs//64,16,2]"). The
@@ -183,6 +184,8 @@ def _mxfp_state_content_bytes(k_dim: int, v_dim: int) -> int:
 
 def is_mxfp_cache_spec(spec: KVCacheSpec) -> bool:
     """Whether ``spec`` carries the C8-MXFP packet layout (FP8 K/V + E8M0 scales)."""
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return any(is_mxfp_cache_spec(s) for s in spec.kv_cache_specs.values())
     if type(spec) not in (AttentionSpec, FullAttentionSpec):
         return False
     return (

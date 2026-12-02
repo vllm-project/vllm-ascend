@@ -159,6 +159,21 @@ def test_mxfp_backend_customize_spec_supports_real_and_per_token_probe(block_siz
     assert AscendC8MXFPAttentionBackend.customize_spec(swa) is swa
     assert not is_mxfp_cache_spec(swa)
 
+    from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+
+    assert is_mxfp_cache_spec(
+        UniformTypeKVCacheSpecs(
+            block_size=block_size,
+            kv_cache_specs={"mxfp": customized, "bf16": bf16_skip},
+        )
+    )
+    assert not is_mxfp_cache_spec(
+        UniformTypeKVCacheSpecs(
+            block_size=block_size,
+            kv_cache_specs={"bf16": bf16_skip},
+        )
+    )
+
 
 def test_modelslim_skips_mxfp_quant_for_kv_cache_dtype_skip_layers(monkeypatch):
     from types import SimpleNamespace
