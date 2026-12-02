@@ -1,0 +1,10 @@
+pr: 23845
+entries:
+  - category: breaking
+    text: >-
+      Embedding and LM head TP now use only upstream vLLM options
+      --embedding-tensor-parallel-size and --lmhead-tensor-parallel-size
+      (offline: direct LLM keyword arguments). Remove embedding_tensor_parallel_size
+      and lmhead_tensor_parallel_size from additional_config.finegrained_tp_config;
+      specifying either old key now fails with migration instructions, even at 0
+      or 1. A vLLM build with vocabulary TP support is required to enable them.

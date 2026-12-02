@@ -50,9 +50,20 @@ class AscendVocabParallelEmbedding310(AscendVocabParallelEmbedding):
         padding_size: int = DEFAULT_VOCAB_PADDING_SIZE,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        disable_tp: bool = False,
+        is_token_embedding: bool = False,
     ):
         super().__init__(
-            num_embeddings, embedding_dim, params_dtype, org_num_embeddings, padding_size, quant_config, prefix
+            num_embeddings,
+            embedding_dim,
+            params_dtype,
+            org_num_embeddings,
+            padding_size,
+            quant_config,
+            prefix,
+            disable_tp=disable_tp,
+            is_token_embedding=is_token_embedding,
         )
         if quant_config is None:
             self.quant_method = AscendUnquantizedEmbeddingMethod310()
