@@ -1130,7 +1130,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         norm = self.post_attention_layernorm
         if (
             self.use_fused_hc
-            and 16 <= x.shape[0] <= 4096
+            and 1 <= x.shape[0] <= 4096
             and x.dtype == torch.bfloat16
             and residual.dtype == x.dtype
             and norm.weight.dtype == x.dtype
