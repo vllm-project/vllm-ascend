@@ -114,10 +114,14 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
         assert caches[2].dtype == torch.float32
         assert caches[2].shape == (4, 1, 16, 1)
         block_shapes, block_lens = [(1, 16, 8), (1, 16, 8), (1, 16, 1)], [128, 128, 64]
+        assert [cache.data_ptr() - raw.data_ptr() for cache in caches] == [0, 128, 256]
+        assert all(not cache.is_contiguous() for cache in caches)
+        block_strides = [320, 320, 320]
     else:
         spec = spec_factory()
         caches = (torch.empty(shape, dtype=torch.float16), torch.empty(shape, dtype=torch.float16))
         block_shapes, block_lens = [(1, 16, 8), (1, 16, 8)], [256, 256]
+        block_strides = block_lens
     size = sum(cache.nbytes for cache in caches)
     config = KVCacheConfig(
         num_blocks=2,
@@ -162,7 +166,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     assert metadata.kv_caches_base_addr == [[cache.data_ptr() for cache in caches]]
     assert metadata.block_shapes == [block_shapes]
     assert metadata.block_size_scales == [[2] * len(caches)]
-    assert metadata.block_strides == [block_lens]
+    assert metadata.block_strides == [block_strides]
     assert metadata.block_lens == [block_lens]
     assert caches[0].shape == shape
     transfer_engine.register_buffer.assert_called_once()

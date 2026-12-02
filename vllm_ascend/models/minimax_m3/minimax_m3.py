@@ -379,12 +379,15 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         key_int8, scale = torch_npu.npu_dynamic_quant(key.reshape(-1, self.head_dim).contiguous())
         # GBSA stores scales in [block, head, token] order.
         block_size = k_scale_cache.shape[2]
+        page_stride = k_scale_cache.stride(0)
         head_offsets = torch.arange(self.num_kv_heads, device=slots.device) * block_size
-        scale_slots = slots[:, None] + (
-            slots[:, None] // block_size * (self.num_kv_heads - 1) * block_size + head_offsets
-        )
+        scale_slots = slots[:, None] + (slots[:, None] // block_size * (page_stride - block_size) + head_offsets)
+        # Index a flat alias of the physical storage without writing the gaps between scale pages.
+        scale_span = (k_scale_cache.shape[0] - 1) * page_stride + self.num_kv_heads * block_size
         torch.ops._C_ascend.npu_scatter_nd_update_sk(
-            k_scale_cache.view(-1, 1), scale_slots.reshape(-1, 1), scale.reshape(-1, 1)
+            k_scale_cache.as_strided((scale_span, 1), (1, 1)),
+            scale_slots.reshape(-1, 1),
+            scale.reshape(-1, 1),
         )
         value_int8 = (value / self.int8_v_scale.to(value.dtype)).round().clamp(-127, 127).to(torch.int8)
         return key_int8.view_as(key), value_int8
