@@ -3,6 +3,7 @@
 
 import json
 import os
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -20,6 +21,11 @@ def all_dp_results(result):
 
 class FlashPDWorker:
     """Read actual parallel groups and observe Mamba copies in test workers."""
+
+    if TYPE_CHECKING:
+        # Supplied by the real worker when this RPC extension is composed.
+        model_runner: Any
+        vllm_config: Any
 
     def flash_pd_inspect(self):
         from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group, get_tp_group

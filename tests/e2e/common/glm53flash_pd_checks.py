@@ -4,6 +4,13 @@
 import json
 import math
 from collections import defaultdict
+from typing import TypedDict, cast
+
+
+class StateCopyGroup(TypedDict):
+    spans: list[tuple[int, int]]
+    remote_ranks: set[int]
+    bytes: int | None
 
 
 def check_checkpoint(model):
@@ -84,7 +91,9 @@ def check_state_pulls(workers):
     assert len(workers) == 2 and all(w["copies"] for w in workers), "Both DP workers must have copy records"
     summary = []
     for worker in workers:
-        groups = defaultdict(lambda: {"spans": [], "remote_ranks": set(), "bytes": None})
+        groups: defaultdict[tuple[str, str, int, int], StateCopyGroup] = defaultdict(
+            lambda: {"spans": [], "remote_ranks": set(), "bytes": None}
+        )
         for record in worker["copies"]:
             assert record["local_size"] == 1 and record["remote_size"] == 2
             assert not record["replicated"], "KDA states must be head-sharded"
@@ -129,7 +138,7 @@ def check_state_pulls(workers):
             {
                 "state_blocks_checked": len(groups),
                 "requests": len({k[0] for k in groups}),
-                "bytes_checked": sum(g["bytes"] for g in groups.values()),
+                "bytes_checked": sum(cast(int, g["bytes"]) for g in groups.values()),
             }
         )
     return summary
