@@ -244,6 +244,7 @@ def make_worker(
     use_sparse=False,
     enable_kv_events=False,
     num_hidden_layers=None,
+    model_type=None,
     use_kvpp=False,
     pcp_size=1,
     pcp_rank=0,
@@ -283,6 +284,8 @@ def make_worker(
     config.model_config.hf_text_config = MagicMock(spec=[])
     if use_sparse:
         config.model_config.hf_text_config.index_topk = 32
+    if model_type is not None:
+        config.model_config.hf_text_config.model_type = model_type
     if num_hidden_layers is not None:
         config.model_config.hf_text_config.num_hidden_layers = num_hidden_layers
     config.model_config.get_num_layers.return_value = num_layers
@@ -1296,7 +1299,8 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         receiver.sync_save_events[0].synchronize.side_effect = lambda: calls.append("layer_end")
         receiver.external_slot_release_waiter = lambda _source: calls.append("release")
         receiver.save_failure_checker = None
-        receiver._wait_for_event = MagicMock(side_effect=lambda event, *_: event.wait(0))
+        receiver._load_abort_event = threading.Event()
+        receiver._wait_for_event = MagicMock(side_effect=lambda event, *_args, **_kwargs: event.wait(0))
         load = LayerLoadTask((0,), [], 1)
 
         self.assertFalse(receiver._wait_for_reuse_saves(load))

@@ -8,6 +8,10 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_STORE_ONLY_PREFIX,
+)
+
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
@@ -41,11 +45,16 @@ def get_kv_cache_coordinator(
 ):
     # Bounded-replay SWA can allocate private pages without caching a prefix.
     has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
+    # A resident block ID cannot prove that its shared Main layers are in HBM.
+    transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
+    store_only_prefix = transfer_config is not None and transfer_config.kv_connector_extra_config.get(
+        LAYERWISE_REUSE_STORE_ONLY_PREFIX
+    )
     return _native_factory(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,
-        enable_caching and has_cacheable_groups,
+        enable_caching and has_cacheable_groups and not store_only_prefix,
         enable_kv_cache_events,
         dcp_world_size,
         scheduler_block_size,

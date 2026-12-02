@@ -60,14 +60,27 @@ def test_cancel_releases_load(fake_npu):
     assert len(fake_npu) == 1
 
 
-def test_reset_keeps_previous_prefetch_gate(fake_npu):
+def test_record_releases_previous_and_current_prefetch_gates(fake_npu):
     previous_gate = attention_fence.reset_attention_load_gate()
     current_gate = attention_fence.reset_attention_load_gate()
 
-    previous_gate.record()
+    attention_fence.record_attention_load_kv()
 
     assert previous_gate.wait(timeout=0)
-    assert not current_gate.wait(timeout=0)
+    assert current_gate.wait(timeout=0)
+    assert len(fake_npu) == 2
+
+
+def test_reset_releases_previous_gate_without_releasing_new_gate(fake_npu):
+    previous_gate = attention_fence.reset_attention_load_gate()
+    current_gate = attention_fence.reset_attention_load_gate()
+    try:
+        assert previous_gate.wait(timeout=0)
+        assert not current_gate.wait(timeout=0)
+        assert len(fake_npu) == 1
+    finally:
+        previous_gate.cancel()
+        current_gate.cancel()
 
 
 @pytest.mark.parametrize("route", ["unrelated", "direct", "multi_connector"])
