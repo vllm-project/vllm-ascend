@@ -20,6 +20,8 @@ def test_standard_gdn_constructor_registers_packed_weight_after_base_init(checkp
         del args, kwargs
         torch.nn.Module.__init__(layer)
         layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+        # Match the packed Qwen3.5 layout set by the real base constructor.
+        layer.gqa_interleaved_layout = False
         # The real base constructor sets this before checkpoint initialization.
         # This packed-weight test uses the non-checkpoint cache mode.
         layer.vllm_config = SimpleNamespace(

@@ -155,11 +155,15 @@ and initialization require bit-exact equality (`rtol=0`, `atol=0`).
 # CPU dispatch/metadata/model-branch checks; the launch is simulated.
 python -m pytest --confcutdir=tests/ut/ops tests/ut/ops/test_fused_gdn_prepare.py -q
 
+# Existing worker constructor regression, using the standard UT setup.
+# Both checkpoint_enabled=False and True must pass.
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/patch/worker/test_patch_qwen3_5_mtp.py::test_standard_gdn_constructor_registers_packed_weight_after_base_init
+
 # Real NPU tests. Select the authorized physical device before starting Python.
 ASCEND_RT_VISIBLE_DEVICES=0 python -m pytest \
   --confcutdir=tests/e2e/nightly/single_node/ops/singlecard_ops/triton \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_prepare.py \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_prepare_unified.py -q
+  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_prepare.py -q
 ```
 
 Hardware tests cover TP1/2/4/8/16, row-tile dispatch thresholds, partial row
@@ -172,7 +176,19 @@ token counts, checks compiled-artifact reuse, and validates outputs. AOT tests
 check exact outputs, absence of fresh-output clones after compilation, and
 downstream mutations of fresh outputs without changing input storage.
 
+The nightly cases are consolidated in this single operator test file. The
+representative matrix covers both sides of the actual token thresholds
+(15/16/17, 1023/1024/1025 and 8191/8192/8193), rather than repeating unrelated
+token triplets at every TP setting. CPU launcher mocks record only launch
+metadata; copy and zero correctness is checked against the real kernel on NPU.
+
 ## Compliance validation (2026-12-01)
+
+The following results describe revision `1a470bb9a` before the test-only
+consolidation. They are historical hardware evidence, not a run of the revised
+nightly test matrix. The requested production-path small/mixed-batch comparison,
+alternating eager model runs, and forced-row tile ablation remain pending; the
+earlier two-kernel comparison below does not substitute for those experiments.
 
 The supplemented revision was tested on Ascend 910_9382 (A3), physical
 devices 8/9 (NPU-smi card 4), with CANN 9.2.1, torch 2.10.0,
