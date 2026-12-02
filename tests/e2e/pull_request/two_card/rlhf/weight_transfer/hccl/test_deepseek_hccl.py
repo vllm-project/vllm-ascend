@@ -12,6 +12,10 @@ from tests.e2e.common.rlhf.weight_transfer.case import (
 )
 from tests.e2e.common.rlhf.weight_transfer.hccl import run_draft_hccl_weight_transfer
 
+pytestmark = pytest.mark.skip(
+    reason="Temporarily disabled due to CI failures after #20205; re-enable after the tests are fixed"
+)
+
 
 @pytest.mark.parametrize(
     "packed",

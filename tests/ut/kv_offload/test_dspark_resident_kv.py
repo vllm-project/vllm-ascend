@@ -213,8 +213,9 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
 
     worker = module.NPUWorker.__new__(module.NPUWorker)
     transfer = (
-        SimpleNamespace(
+        KVTransferConfig(
             kv_connector=connector,
+            kv_role="kv_producer",
             kv_connector_extra_config=(
                 {
                     "connectors": [
@@ -227,14 +228,13 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
                 if connector == "MultiConnector"
                 else {"backend": backend, "use_layerwise": layerwise}
             ),
-            is_kv_producer=True,
-            is_kv_consumer=False,
         )
         if connector is not None
         else None
     )
     worker.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(method=method),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         kv_transfer_config=transfer,
         model_config=SimpleNamespace(enable_sleep_mode=False, hf_config=SimpleNamespace()),
     )
