@@ -302,6 +302,9 @@ def test_note_stream_gap_clears_decoder_hold():
         det._session.corpus_key = key
         det._session.mark_ready()
         det._ensure_engine_locked()
+        # S2 contract: every legal feed pins the request in the Store first.
+        store = RequestGuardStore.get()
+        store.get_or_create("r0")
         # Seed a row with non-zero decoder / hold state.
         alerts = det.feed_precomputed(
             req_ids=["r0"],
@@ -611,8 +614,15 @@ def test_warmup_builds_table_outside_feed_lock():
         det = RareCharsDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
         locked_during_build: list[bool] = []
 
+        def _probe_locked() -> bool:
+            acquired = det._lock.acquire(blocking=False)
+            if acquired:
+                det._lock.release()
+                return False
+            return True
+
         def _fake_build(tokenizer=None):
-            locked_during_build.append(det._lock.locked())
+            locked_during_build.append(_probe_locked())
             raise RuntimeError("stop after recording")
 
         det._build_table_unlocked = _fake_build  # type: ignore[method-assign]
@@ -631,6 +641,7 @@ def test_finish_incident_req_idx_matches_batch_position():
 
     from vllm_ascend.observability.runtime_guard.detector.rare.result import Result
     from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsReqState,
         RareCharsSession,
     )
 
@@ -743,12 +754,13 @@ def test_native_oob_skip_notes_stream_gap():
         store = RequestGuardStore.get()
         store.get_or_create("r0")
 
-        # Seed a pending partial UTF-8 sequence (token 1 = lone continuation byte).
+        # Allocate the row with a legal token first (a lone  decodes to an
+        # immediate U+FFFD, so it does not seed a pending sequence by itself).
         det.feed_precomputed(
-            req_ids=["r0"], token_ids=[1], top1_logprobs=[0.0], chosen_logprobs=[0.0]
+            req_ids=["r0"], token_ids=[0], top1_logprobs=[0.0], chosen_logprobs=[0.0]
         )
         row = det._row_by_req["r0"]
-        assert int(det._row_batch._dec_n[row]) > 0  # decoder holds the partial byte
+        det._row_batch._dec_n[row] = 2  # manual pending partial sequence
 
         # An OOB id (V=3 here, 99 is outside) is skipped by native apply_token.
         det.feed_precomputed(
@@ -860,6 +872,7 @@ def test_run_sample_phase_submits_sync_feed_before_mark_finished():
         sampler_output=SimpleNamespace(sampled_token_ids=None),
         input_batch=None,
         req_ids_output_copy=[],
+        valid_sampled_token_ids=None,
         num_sampled=None,
     )
     p.run_sample_phase(sample_fn=lambda: result, speculative_config=None, use_async=False)

@@ -508,13 +508,14 @@ class RequestGuardStore:
                 if not raw:
                     continue
                 rid = str(raw)
-                if rid in self._reaped_set:
+                if rid in self._reaped_set or rid in self._force_cleared:
                     continue
                 state = self._by_req.get(rid)
                 if state is None:
-                    self._discard_reaped_locked(rid)
-                    state = RequestGuardState(req_id=rid)
-                    self._by_req[rid] = state
+                    # Unknown late pin (S2): never seen live and not finished.
+                    # Creating state here would orphan it — ``list_reapable``
+                    # only scans ``_finished``.
+                    continue
                 if state.rare_feed_force_cleared:
                     continue
                 state.rare_feed_jobs += 1

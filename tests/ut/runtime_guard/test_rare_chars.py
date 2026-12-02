@@ -118,6 +118,11 @@ def test_rare_chars_feed_precomputed_bad_utf8(tmp_path: Path):
     det._alert_monitor = False
     det._warmed = True
     det._ensure_engine_locked()
+    # S2 contract: feeds need the request pinned in the Store (unknown ids
+    # are rejected as late feeds for cleared requests).
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore as _RGS
+    _RGS.reset_for_tests()
+    _RGS.get().get_or_create("r1")
 
     t1 = float(top1.reshape(-1)[0])
     ch = float(chosen.reshape(-1)[0])

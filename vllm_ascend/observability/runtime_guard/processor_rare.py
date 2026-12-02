@@ -221,7 +221,7 @@ class RuntimeGuardRareMixin:
             take_rare_batch_for_async,
         )
 
-        batch = take_rare_batch_for_async(self._runner)
+        batch = take_rare_batch_for_async(self.runner)
         if batch is None:
             return
         output = getattr(result, "model_runner_output", None)
