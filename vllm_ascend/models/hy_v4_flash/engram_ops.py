@@ -457,8 +457,46 @@ class _RowWorkspace:
         self.pending = False
 
 
-def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
-    """Return True only when all existing graph output buffers were filled."""
+def _lookup_engram_rows(fn, args):
+    """CPU-only task: CDLL releases the GIL; pointers are owned by the ticket."""
+    result = fn(*args)
+    if result:
+        raise RuntimeError(f"Engram native row lookup contract failed: {result}")
+
+
+def _lookup_engram_rows_after_download(download, fn, args):
+    # Wait for this batch's D2H on the worker, while the caller builds CPU
+    # metadata. The ticket retains pinned buffers until this task is joined.
+    # All copies, kernels, and consumed-event recording stay on the caller.
+    download.synchronize()
+    _lookup_engram_rows(fn, args)
+
+
+class _PendingEngramRows:
+    def __init__(self, future, workspace, rows, row_count, shape):
+        self.future = future
+        self.workspace = workspace
+        self.rows = rows
+        self.row_count = row_count
+        self.shape = shape
+
+    def wait(self):
+        self.future.result()
+
+    def finish(self):
+        self.wait()
+        workspace = self.workspace
+        host_rows = workspace.row_host[: self.row_count]
+        device_rows = workspace.row_device[: self.row_count].view(NUM_LAYERS, *self.shape)
+        device_rows.copy_(host_rows.view(NUM_LAYERS, *self.shape), non_blocking=True)
+        if not scatter_engram_rows(device_rows, self.rows):
+            raise RuntimeError("Validated Engram row scatter unexpectedly declined")
+        workspace.consumed.record(torch.npu.current_stream(device_rows.device))
+        workspace.pending = True
+
+
+def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor=None):
+    """Return False on fallback, True when complete, or a task to finish on the caller stream."""
     embeddings = state._engram_embeddings
     if (
         len(rows) != NUM_LAYERS
@@ -544,10 +582,9 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
         )
     host_hashes.copy_(source, non_blocking=True)
     workspace.download.record(stream)
-    workspace.download.synchronize()  # CPU lookup consumes downloaded hashes.
     row_count = NUM_LAYERS * tokens * shape[1] * shape[2]
     host_rows = workspace.row_host[:row_count]
-    result = fn(
+    args = (
         host_hashes.data_ptr(),
         workspace.pointers,
         workspace.metadata,
@@ -558,8 +595,11 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
         shape[1],
         shape[2],
     )
-    if result:
-        raise RuntimeError(f"Engram native row lookup contract failed: {result}")
+    if executor is not None:
+        future = executor.submit(_lookup_engram_rows_after_download, workspace.download, fn, args)
+        return _PendingEngramRows(future, workspace, rows, row_count, shape)
+    workspace.download.synchronize()  # Synchronous fallback retains its original dependency.
+    _lookup_engram_rows(fn, args)
     device_rows = workspace.row_device[:row_count].view(NUM_LAYERS, *shape)
     device_rows.copy_(host_rows.view(NUM_LAYERS, *shape), non_blocking=True)
     if not scatter_engram_rows(device_rows, rows):
