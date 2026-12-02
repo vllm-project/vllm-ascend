@@ -285,8 +285,21 @@ Add these flags to the GLM-5.3-Flash serving command:
 ```
 
 Use a single tensor-parallel group and the same tensor-parallel size for the
-target and the draft. The Ascend draft runs in eager mode and requires BF16
-KV cache.
+target and the draft, with BF16 KV cache.
+
+To capture the DFly2 draft forward on Ascend 950DT, use full decode ACL Graph
+mode for the target and leave the draft's `enforce_eager` disabled:
+
+```bash
+--kv-cache-dtype bfloat16 \
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--speculative-config '{"method":"dfly","model":"/path/to/GLM-5.3-Flash-DFly2-B6","num_speculative_tokens":5,"enforce_eager":false}'
+```
+
+The target's `FULL` mode also enables the draft graph. The draft falls back to
+eager execution for unsupported graph modes or batch shapes. Set
+`"enforce_eager":true` in the speculative configuration to run the draft
+eagerly while keeping the target graph enabled.
 
 ## Speculating using DFlash2
 

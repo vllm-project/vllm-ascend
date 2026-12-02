@@ -3,7 +3,7 @@ entries:
   - category: feature
     text: >
       Added support for the standalone GLM-5.3-Flash DFly2 drafter on Ascend
-      950DT with eager decoding and BF16 KV cache. Select the draft checkpoint
-      in --speculative-config with method set to dfly.
+      950DT with BF16 KV cache and full decode ACL Graph support. Select the
+      draft checkpoint in --speculative-config with method set to dfly.
     model: GLM-5.3-Flash
     hardware: [A5]

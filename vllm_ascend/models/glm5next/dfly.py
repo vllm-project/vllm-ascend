@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.models.glm5next.common.dfly import (
     Glm5NextDFlyAttentiveCorrection,
     Glm5NextDFlyForCausalLM,
@@ -18,15 +20,17 @@ from vllm.models.glm5next.common.dfly_speculator import (
     Glm5NextDFlySpeculator,
     Glm5NextDFlyTargetReuse,
 )
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
 from vllm_ascend.ascend_config import draft_config_context
-from vllm_ascend.ascend_forward_context import set_ascend_forward_context
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, set_ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.models.glm5next.attention import Glm5NextMLAAttention
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.utils import communicator_switch
 
 
 class AscendDFlyCorrectionMLA(AscendMLAAttention):
@@ -118,6 +122,23 @@ class AscendDFlyTargetReuse(Glm5NextDFlyTargetReuse):
         self._set_backbone_storage_aliases(False)
 
 
+class AscendDFlyAclGraphManager(CudaGraphManager):
+    def capture(
+        self,
+        create_forward_fn: Callable[[BatchExecutionDescriptor, bool], Callable[[CUDAGraphMode], None]],
+        progress_bar_desc: str = "Capturing GLM-5.3 DFly ACL graphs",
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        with communicator_switch():
+            super().capture(create_forward_fn, "Capturing GLM-5.3 DFly ACL graphs", stream)
+
+    def run_fullgraph(self, desc: BatchExecutionDescriptor) -> None:
+        # SFA reads metadata through persistent device buffers refreshed
+        # by the builders before replay.
+        super().run_fullgraph(desc)
+        logger.info_once("FULL ACL graph replay is active for the GLM-5.3 DFly draft model.")
+
+
 class AscendGlm5NextDFlySpeculator(Glm5NextDFlySpeculator):
     target_reuse_cls = AscendDFlyTargetReuse
 
@@ -143,6 +164,21 @@ class AscendGlm5NextDFlySpeculator(Glm5NextDFlySpeculator):
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.cudagraph_manager = None
+        if self.speculative_config.enforce_eager or cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
+            return
+
+        if self.attn_cg_support.min_cg_support.value < AttentionCGSupport.UNIFORM_BATCH.value:
+            logger.warning("GLM-5.3 DFly draft attention does not support FULL ACL graphs. Running the draft eagerly.")
+            return
+
+        query_width = self.num_query_per_req
+        max_reqs = min(self.max_num_reqs, self.max_num_tokens // query_width)
+        self.cudagraph_manager = AscendDFlyAclGraphManager(
+            self.attn_vllm_config,
+            self.device,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            decode_query_lens={query_width: max_reqs},
+        )
 
     def _query_attention_state(self, desc: BatchExecutionDescriptor, seq_lens_cpu_upper_bound: torch.Tensor):
         count = desc.num_tokens
@@ -196,7 +232,9 @@ class AscendGlm5NextDFlySpeculator(Glm5NextDFlySpeculator):
             num_tokens=count,
             model_instance=self.model,
             is_draft_model=True,
+            aclgraph_runtime_mode=cg_mode,
         ):
+            _EXTRA_CTX.capturing = torch.npu.is_current_stream_capturing()
             context = get_forward_context()
             context.slot_mapping = slots or {}
             context.is_padding = self.input_buffers.is_padding[:count]
