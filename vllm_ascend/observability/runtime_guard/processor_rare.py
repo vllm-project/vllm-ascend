@@ -250,6 +250,9 @@ class RuntimeGuardRareMixin:
                 leaked.ready_event.synchronize()
             del leaked
             logger.warning("[runtime_guard: rare_chars] dropped unconsumed step rare batch")
+            # The dropped step leaves a UTF-8 stream hole: reset decoder state
+            # so a pending partial sequence cannot false-alert bad_utf8 later.
+            self._note_rare_stream_gap()
         main_stream = getattr(self.runner, "main_stream", None)
         ready_event = torch.cuda.Event(blocking=True)
         if main_stream is not None:

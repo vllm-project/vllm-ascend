@@ -17,6 +17,10 @@
 
 Kept out of ``worker/v2/sample/logprob.py`` so the sampler logprob path stays
 untouched by observability-only kernels.
+
+Threading contract (P4): ``compute_top1_and_chosen_logprobs`` is single-thread
+(inference thread) per device; the module-level workspace is unsynchronized.
+Callers needing cross-thread use must serialize externally.
 """
 
 from __future__ import annotations
@@ -29,7 +33,16 @@ _NARROW_COLLECT_UNAVAILABLE_LOGGED = False
 
 # rare_chars narrow collect: top1 = -log S, chosen = (x_c - M) - log S.
 _NARROW_COLLECT_BLOCK = 4096
+# P4: cap for the persistent (monotonically growing) workspace. Batches above
+# this allocate transiently so a one-off huge step cannot pin device memory
+# for the rest of the process.
+_WS_MAX_BATCH = 8192
 _narrow_collect_workspace: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def release_narrow_collect_workspace() -> None:
+    """Drop persistent workspace tensors (teardown / tests)."""
+    _narrow_collect_workspace.clear()
 
 
 @triton.jit
