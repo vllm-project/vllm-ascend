@@ -20,9 +20,9 @@ together before evicting Hot rows.
 
 ### Fused cross-layer refill on Ascend 950
 
-To enable cross-layer KV prefetch for compatible HiSparse index-sharing groups
-on Ascend 950, set `enable_hisparse_fused_prefetch_sfa` to `true` in
-`--additional-config`. The default is `false`.
+When HiSparse is enabled on Ascend 950, compatible index-sharing groups use
+fused cross-layer KV prefetch automatically for eligible decode batches if
+the fused operator is registered.
 
 An eligible group has an index-producing leader and at least one follower
 that reuses its TopK indices. The current layer's read pages and the next
@@ -41,10 +41,11 @@ packed KV including RoPE, TopK 2048 and up to 32 requests. With MTP, it also
 supports target-model verification and consumes HiSparse's existing
 deduplicated refill plan for the selected KV rows of all query tokens in
 each request. It preserves the separate sparse indices for each query token.
+When the fused operator is unavailable, HiSparse uses its existing path.
 Draft layers, other speculative methods, prefill, mixed batches and
-unsupported group or cache layouts follow the existing HiSparse path.
-To measure performance, compare the two flag values on the same software
-build with identical requests, MTP settings and graph settings.
+unsupported group or cache layouts also follow that path. For performance
+comparison, use a baseline build with the original gather and QSFA path
+and keep the model, requests, MTP settings and graph settings identical.
 
 ### Usage Scenarios
 

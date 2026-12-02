@@ -18,7 +18,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 
 @pytest.mark.parametrize(
-    "case", ["eligible", "off", "mtp", "other-spec", "pcp", "int8", "other-model", "no-kernel"]
+    "case", ["eligible", "mtp", "other-spec", "pcp", "int8", "other-model", "no-kernel"]
 )
 def test_constructor_selects_registered_operator_only_on_supported_configuration(case, monkeypatch):
     cfg = (
@@ -50,9 +50,6 @@ def test_constructor_selects_registered_operator_only_on_supported_configuration
         impl.pcp_enabled = case == "pcp"
 
     monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "__init__", init_sfa)
-    monkeypatch.setattr(
-        sfa_hisparse, "get_ascend_config", lambda: SimpleNamespace(enable_hisparse_fused_prefetch_sfa=case != "off")
-    )
     group = Mock(spec=sfa_hisparse.HiSparseMLAIndexGroup)
     group.logical_topk_indices = torch.empty((1, 2048), dtype=torch.int32)
     # The stripped group interface also works with versioned Core class mocks.

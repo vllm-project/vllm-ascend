@@ -537,7 +537,6 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
-            "enable_hisparse_fused_prefetch_sfa": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
@@ -673,8 +672,6 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    # Fuse the next HiSparse follower's local KV refill with decode QSFA.
-    enable_hisparse_fused_prefetch_sfa: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)

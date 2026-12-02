@@ -19,7 +19,6 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -342,8 +341,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         spec = self.vllm_config.speculative_config
         self._fused_decode_query_len = 1 if spec is None else 1 + (spec.num_speculative_tokens or 0)
         self._enable_fused_prefetch = (
-            get_ascend_config().enable_hisparse_fused_prefetch_sfa
-            and self.enable_sparse_sfa_c8
+            self.enable_sparse_sfa_c8
             and self.c8_cache_dtype == torch.float8_e4m3fn
             and (spec is None or spec.method == "mtp")
             and not self.pcp_enabled
