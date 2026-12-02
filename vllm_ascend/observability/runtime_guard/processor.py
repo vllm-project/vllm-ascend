@@ -167,6 +167,7 @@ class RuntimeGuardProcessor(
             runtime_config=runtime_config,
             report_writer=self.report_writer,
             quota=self.quota,
+            wave_tracker=self.wave_tracker,
         )
         self.action_executor.start()
         # Merged due-bit AR (+ rare due bcasts) overlaps forward on this thread.
@@ -688,12 +689,7 @@ class RuntimeGuardProcessor(
                     arm_wave=arm_wave,
                 )
             if snap is not None:
-                # Chunked-prefill discard clears sampled rows: skip empty CPU
-                # jobs so ActionQueue is not flooded (W1-3 / R-06 long ctx).
-                # Store-only token_repeat fold needs a job only when this step
-                # produced at least one non-empty row (append already ran).
-                if snap.has_nonempty_sampled:
-                    self._enqueue_after_sample_cpu(snap, wave_by_req)
+                self._enqueue_after_sample_cpu(snap, wave_by_req)
             self._reap_finished_requests()
 
         self._soft_fail("check_after_sample", _run)
