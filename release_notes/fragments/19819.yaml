@@ -11,3 +11,8 @@ entries:
       Requires a vLLM build that ships the upstream model package; nothing is registered on
       builds without it.
     model: Muse-Spark-Open
+  - category: performance
+    text: >-
+      Fused Muse Spark sigmoid expert routing with the Ascend MoeGatingTopK
+      operator, preserving expert selection bias and route normalization.
+    model: Muse-Spark-Open
