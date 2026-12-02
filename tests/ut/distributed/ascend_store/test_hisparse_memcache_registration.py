@@ -936,8 +936,14 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
 def test_pcp_sharding_uses_cacheable_groups():
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.pcp_size, worker.tp_size = 2, 4
-    roles = (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER, KVCacheGroupRole.DEFAULT)
-    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role=role) for role in roles])
+    source_role = KVCacheGroupRole.HISPARSE_SOURCE if vllm_version_is("0.34.0") else KVCacheGroupRole.DEFAULT
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(role=source_role, host_resident=True),
+            SimpleNamespace(role=KVCacheGroupRole.HISPARSE_INDEXER, host_resident=False),
+            SimpleNamespace(role=KVCacheGroupRole.DEFAULT, host_resident=False),
+        ],
+    )
     worker.cacheable_group_ids = [1, 0]
     with patch.object(worker, "get_group_tp_size", side_effect={0: 1, 1: 2}.__getitem__):
         assert set(worker._hisparse_pcp_group_sharding()) == {(0, 1), (1, 2)}
