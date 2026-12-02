@@ -10,18 +10,152 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
+import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from statistics import fmean
 from typing import Any
 
+import pytest
 import regex as re
 
 HITS_METRIC = "vllm:external_prefix_cache_hits"
 QUERIES_METRIC = "vllm:external_prefix_cache_queries"
 LOAD_KEYS_METRIC = "vllm:ascend_store_load_get_keys"
 DELAYED_BLOCKS_METRIC = "vllm:ascend_store_delayed_release_blocks"
+MEMCACHE_TRANSFER_GATE_TIMEOUT_S = 120
+MEMCACHE_TRANSFER_GATE_ATTEMPTS = 3
+MEMCACHE_TRANSFER_GATE_RETRY_DELAY_S = 5
+HIXL_TOPOLOGY_GATE_TIMEOUT_S = 30
+GATE_ERROR_LINE_LIMIT = 12
+URMA_TOPOLOGY_FAILURES = (
+    "Failed to recv netlink msg",
+    "Failed to get topo info",
+    "Failed to get ubagg topo",
+)
+
+
+def _memlock_mb() -> str:
+    try:
+        import resource
+
+        soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        return "unlimited" if soft == resource.RLIM_INFINITY else str(soft // (1024 * 1024))
+    except (ImportError, OSError, ValueError):
+        return "?"
+
+
+def _hugepages_total() -> str:
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("HugePages_Total:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return "?"
+
+
+def _shm_size_mb() -> str:
+    try:
+        stat = os.statvfs("/dev/shm")
+    except OSError:
+        return "?"
+    return str(stat.f_blocks * stat.f_frsize // (1024 * 1024))
+
+
+def _gate_error_tail(output: str, limit: int = GATE_ERROR_LINE_LIMIT) -> str:
+    return " / ".join(output.strip().splitlines()[-limit:])
+
+
+def _skip_gate(gate: str, reason: str) -> None:
+    print(f"[{gate}] {reason}", flush=True)
+    pytest.skip(reason)
+
+
+def ensure_hixl_topology() -> None:
+    """Skip when HIXL's required UB fabric topology is unavailable.
+
+    Active URMA endpoints alone are insufficient: without the CLOS topology,
+    Mooncake can fail during store initialization or be killed.
+    """
+    gate = "hixl_topology_gate"
+    if shutil.which("urma_admin") is None:
+        _skip_gate(gate, "mooncake gate: urma_admin is not installed in the image")
+    try:
+        completed = subprocess.run(
+            ["urma_admin", "show", "topo"],
+            capture_output=True,
+            text=True,
+            timeout=HIXL_TOPOLOGY_GATE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        _skip_gate(gate, f"mooncake gate: urma_admin show topo exceeded {HIXL_TOPOLOGY_GATE_TIMEOUT_S}s")
+    output = completed.stdout + completed.stderr
+    if completed.returncode != 0 or any(sig in output for sig in URMA_TOPOLOGY_FAILURES):
+        reason = f"mooncake gate: UB topology is not ready (rc={completed.returncode})"
+        _skip_gate(gate, f"{reason}: {_gate_error_tail(output, 4)}")
+
+
+def ensure_memcache_transfer(protocol: str, local_rank_size: int) -> None:
+    """Probe the A5 data plane before starting the pool to avoid DP hangs."""
+    gate = "memcache_transfer_gate"
+    if shutil.which("mfcli") is None:
+        _skip_gate(gate, "memcache transfer gate: mfcli is not installed in the image")
+    env = dict(os.environ)
+    env.setdefault("MF_HYBM_ENABLE_4K_PAGE", "1")
+    command = [
+        "mfcli",
+        "benchmark",
+        "--protocol",
+        protocol,
+        "--device",
+        "0",
+        "--local-rank-size",
+        str(local_rank_size),
+        "--copysize",
+        "2097152",
+        "--copy-count",
+        "10",
+        "read",
+    ]
+    print(
+        f"[{gate}] probe: cmd={' '.join(command)} "
+        f"full_mesh={env.get('TEST_MF_TRANSPORT_FULL_MESH', '<unset>')} "
+        f"4k_page={env['MF_HYBM_ENABLE_4K_PAGE']} "
+        f"memlock={_memlock_mb()}MB hugepages={_hugepages_total()} shm={_shm_size_mb()}MB",
+        flush=True,
+    )
+    # Full-mesh init/copy can fail intermittently, so retry before skipping.
+    last_failure = ""
+    for attempt in range(1, MEMCACHE_TRANSFER_GATE_ATTEMPTS + 1):
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=MEMCACHE_TRANSFER_GATE_TIMEOUT_S,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            last_failure = f"{protocol} did not finish in {MEMCACHE_TRANSFER_GATE_TIMEOUT_S}s"
+            print(f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} timed out", flush=True)
+        else:
+            elapsed = time.monotonic() - started
+            if completed.returncode == 0:
+                print(f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} passed in {elapsed:.1f}s", flush=True)
+                return
+            last_failure = (
+                f"rc={completed.returncode} after {elapsed:.1f}s: "
+                f"{_gate_error_tail(completed.stdout + completed.stderr)}"
+            )
+            print(f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} failed {last_failure}", flush=True)
+        if attempt < MEMCACHE_TRANSFER_GATE_ATTEMPTS:
+            time.sleep(MEMCACHE_TRANSFER_GATE_RETRY_DELAY_S)
+    _skip_gate(gate, f"memcache transfer gate failed {MEMCACHE_TRANSFER_GATE_ATTEMPTS} attempts: {last_failure}")
 
 
 @dataclass(frozen=True)
@@ -282,8 +416,10 @@ def run_pool_hit_sequence(
     ``prompt_ids`` supplies a measured long natural-language prompt;
     ``answer_secret`` asserts the cold and hit answers. ``replicas`` scales with
     DP size. ``lcm_block_size`` / ``expected_hit_tokens`` enable exact hit-token
-    checks. ``reset_local_cache`` is for hybrid cases. ``check_output=False``
-    skips H3 (DSpark and dummy-weight cases).
+    checks. ``reset_local_cache`` is for hybrid cases. ``check_output`` only
+    controls the H3 exact token comparison; the ``answer_secret`` semantic check
+    always runs for the cold and both hit rounds, so ``check_output=False``
+    still guards the restored-prefix content.
     """
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
@@ -568,12 +704,17 @@ def _control_hit_outputs(
     prompt_tokens: int,
     max_tokens: int,
     prompt_ids: list[int] | None = None,
+    replicas: int = 1,
 ) -> tuple[list[list[int]], float]:
-    """B leg: cold write + one local-hit round; no local hit is CONTROL_DEFECT."""
+    """B leg: cold write + one local-hit round; no local hit is CONTROL_DEFECT.
+
+    ``replicas`` matches the DP width so the control outputs line up with the
+    pool leg's per-rank outputs for the H3 token comparison.
+    """
     prompt = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
-    runner.generate_greedy([prompt], max_tokens)
+    runner.generate_greedy([prompt] * replicas, max_tokens)
     before = _prefix_cache_hits(runner)
-    outputs = [list(ids) for ids, _ in runner.generate_greedy([prompt], max_tokens)]
+    outputs = [list(ids) for ids, _ in runner.generate_greedy([prompt] * replicas, max_tokens)]
     after = _prefix_cache_hits(runner)
     local_hits = after - before
     assert local_hits > 0, f"CONTROL_DEFECT: B leg got no local prefix-cache hit (prefix_cache_hits Δ{local_hits:.0f})"
@@ -653,6 +794,7 @@ def run_pool_ab(
     perf_prompt_tokens: int | None = None,
     max_tokens: int = POOL_MAX_TOKENS,
     token_identity: bool = True,
+    replicas: int = 1,
     perf_reset_local: bool = False,
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
@@ -683,7 +825,7 @@ def run_pool_ab(
                     hits = float(summary.get("r3", 0.0))
                     local_hits = 0.0
                 else:
-                    outputs, local_hits = _control_hit_outputs(runner, prompt_tokens, max_tokens, prompt_ids)
+                    outputs, local_hits = _control_hit_outputs(runner, prompt_tokens, max_tokens, prompt_ids, replicas)
                     # B leg records local-hit output, not pool hits.
                     hits = 0.0
                 phase = "perf"
