@@ -45,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.models import glm_moe_dsa_dflash_hnd
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -93,10 +94,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> list[KVCacheGroupSpec]:
         """Group layers, preferring the Ascend layout when one applies.
 
-        Precedence: Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
-        mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
-        then vLLM's generic grouping.
+        Precedence: GLM-MoE-DSA DFlash HND, Kimi-K3.1, GLM-Next,
+        Qwen4-Exp MTP, then DSV4.1 / mixed-page-size shared slots, then the
+        Kimi-K3 DSpark mixed grouping, then vLLM's generic grouping.
         """
+        if glm_moe_dsa_dflash_hnd.applies_to(vllm_config):
+            return glm_moe_dsa_dflash_hnd.build_groups(vllm_config, kv_cache_spec)
         groups: list[KVCacheGroupSpec] | None
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, kv_cache_spec)
@@ -158,6 +161,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         num_blocks: int,
     ) -> KVCacheConfig:
         """Materialize Core's block count before planning layerwise reuse."""
+        if glm_moe_dsa_dflash_hnd.applies_to(vllm_config):
+            placement = glm_moe_dsa_dflash_hnd.build_cache_config(vllm_config, kv_cache_groups, num_blocks)
+            return _attach_transfer_and_speculation_metadata(vllm_config, placement)
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         if vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
@@ -192,6 +198,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if glm_moe_dsa_dflash_hnd.applies_to(vllm_config):
+            regions = glm_moe_dsa_dflash_hnd.layers_by_spec(kv_cache_groups)
+            return glm_moe_dsa_dflash_hnd.bytes_per_block(regions)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
         pools = _get_replicated_draft_pools(kv_cache_groups)
