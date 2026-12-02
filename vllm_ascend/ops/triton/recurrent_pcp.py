@@ -48,7 +48,10 @@ def pcp_index_mask(input_: torch.Tensor, indices: torch.Tensor, valid: torch.Ten
     )
     if output.numel() == 0:
         return output
-    block_size = 256
+    # Keep each row in a small number of contiguous programs.  The recurrent
+    # PCP widths are large enough that a 256-element tile otherwise launches
+    # thousands of tiny programs and reloads the same row metadata per tile.
+    block_size = 8192
     grid = (indices.numel(), triton.cdiv(input_.shape[1], block_size))
     _pcp_index_mask_kernel[grid](
         input_,
