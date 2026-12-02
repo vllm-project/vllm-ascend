@@ -71,8 +71,11 @@ def _build_qsa_metadata_kernel(
     for _ in tl.range(0, num_search_steps):
         candidate = request + stride
         valid_candidate = candidate < num_reqs
+        # query_start_loc has num_reqs + 1 entries; clamp the masked lane to the
+        # terminal offset so Triton-Ascend never sees an out-of-range address.
+        safe_candidate = tl.minimum(candidate, num_reqs)
         candidate_start = tl.load(
-            query_start_loc_ptr + candidate,
+            query_start_loc_ptr + safe_candidate,
             mask=valid_candidate,
             other=num_mapped_tokens + 1,
         ).to(tl.int32)
@@ -110,53 +113,67 @@ def _build_qsa_metadata_kernel(
     tl.store(visible_blocks_ptr + token_slot, visible_blocks, mask=store_mask)
 
     # circular_buffer_size is constexpr, so each cache owner compiles out the
-    # other owner's slot-mapping rule.
+    # other owner's slot-mapping rule. A zero-width block table has no physical
+    # block to load; skip the load entirely and emit PAD slots.
     if circular_buffer_size > 0:
-        clamped_position = tl.maximum(logical_position, 0)
-        valid = (
-            mapped
-            & (logical_position >= 0)
-            & (token_idx + circular_buffer_size >= query_end)
-            & (num_block_table_columns > 0)
-        )
-        physical_block = tl.load(
-            block_table_ptr + request * block_table_stride_0,
-            mask=valid,
-            other=-1,
-        ).to(tl.int32)
-        # Dummy and padding requests own no ring and sit on the null block,
-        # which must never be written.
-        valid &= physical_block > 0
-        slot = physical_block * circular_buffer_size + clamped_position % circular_buffer_size
-        tl.store(
-            slot_mapping_ptr + token_slot,
-            tl.where(valid, slot, -1).to(tl.int64),
-            mask=store_mask,
-        )
+        if num_block_table_columns > 0:
+            clamped_position = tl.maximum(logical_position, 0)
+            valid = (
+                mapped
+                & (logical_position >= 0)
+                & (token_idx + circular_buffer_size >= query_end)
+            )
+            physical_block = tl.load(
+                block_table_ptr + request * block_table_stride_0,
+                mask=valid,
+                other=-1,
+            ).to(tl.int32)
+            # Dummy and padding requests own no ring and sit on the null block,
+            # which must never be written.
+            valid &= physical_block > 0
+            slot = physical_block * circular_buffer_size + clamped_position % circular_buffer_size
+            tl.store(
+                slot_mapping_ptr + token_slot,
+                tl.where(valid, slot, -1).to(tl.int64),
+                mask=store_mask,
+            )
+        else:
+            tl.store(
+                slot_mapping_ptr + token_slot,
+                tl.full((TOKEN_BLOCK_SIZE,), -1, tl.int64),
+                mask=store_mask,
+            )
     elif compress_ratio != 1:
-        compressed_position = tl.maximum(logical_position, 0) // compress_ratio
-        logical_block = compressed_position // storage_block_size
-        valid = (
-            mapped
-            & (logical_position >= 0)
-            & ((logical_position + 1) % compress_ratio == 0)
-            & (logical_block < num_block_table_columns)
-        )
-        safe_block = tl.minimum(logical_block, tl.maximum(num_block_table_columns - 1, 0))
-        physical_block = tl.load(
-            block_table_ptr + request * block_table_stride_0 + safe_block * block_table_stride_1,
-            mask=valid,
-            other=-1,
-        ).to(tl.int32)
-        valid &= physical_block >= 0
-        # The main cache writes a token only when its own slot is live.
-        valid &= tl.load(common_slot_mapping_ptr + token_slot, mask=mapped, other=-1) >= 0
-        slot = physical_block * storage_block_size + compressed_position % storage_block_size
-        tl.store(
-            slot_mapping_ptr + token_slot,
-            tl.where(valid, slot, -1).to(tl.int64),
-            mask=store_mask,
-        )
+        if num_block_table_columns > 0:
+            compressed_position = tl.maximum(logical_position, 0) // compress_ratio
+            logical_block = compressed_position // storage_block_size
+            valid = (
+                mapped
+                & (logical_position >= 0)
+                & ((logical_position + 1) % compress_ratio == 0)
+                & (logical_block < num_block_table_columns)
+            )
+            safe_block = tl.minimum(logical_block, num_block_table_columns - 1)
+            physical_block = tl.load(
+                block_table_ptr + request * block_table_stride_0 + safe_block * block_table_stride_1,
+                mask=valid,
+                other=-1,
+            ).to(tl.int32)
+            valid &= physical_block >= 0
+            # The main cache writes a token only when its own slot is live.
+            valid &= tl.load(common_slot_mapping_ptr + token_slot, mask=mapped, other=-1) >= 0
+            slot = physical_block * storage_block_size + compressed_position % storage_block_size
+            tl.store(
+                slot_mapping_ptr + token_slot,
+                tl.where(valid, slot, -1).to(tl.int64),
+                mask=store_mask,
+            )
+        else:
+            tl.store(
+                slot_mapping_ptr + token_slot,
+                tl.full((TOKEN_BLOCK_SIZE,), -1, tl.int64),
+                mask=store_mask,
+            )
 
 
 def build_qsa_metadata_npu(
@@ -174,11 +191,13 @@ def build_qsa_metadata_npu(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build the per-token QSA indexer metadata with one NPU kernel launch.
 
-    Drop-in replacement for ``vllm.models.qwen4_exp.common.qsa_indexer``'s
+    Replacement for ``vllm.models.qwen4_exp.common.qsa_indexer``'s
     ``build_qsa_metadata``. The four returned tensors are views of the caller's
-    buffers. ``k_work_metadata_buffer`` belongs to the AMD pre-compression
-    path, which Ascend replaces with ``qsa_compress_groups_with_ratio``, so it
-    is left untouched. Falls back to the upstream Torch builder off NPU.
+    buffers. ``k_work_metadata_buffer`` is accepted for signature compatibility
+    with the upstream builder, but it is intentionally not written: the AMD
+    pre-compression work list has no Ascend consumer, and Ascend compresses
+    groups from the per-token tensors in ``qsa_compress_groups_with_ratio``.
+    Falls back to the upstream Torch builder off NPU.
     """
     num_tokens = common_attn_metadata.num_actual_tokens
     num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
@@ -189,6 +208,8 @@ def build_qsa_metadata_npu(
     if compress_ratio == 1 and circular_buffer_size == 0:
         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
     if num_tokens == 0:
+        if common_attn_metadata._token_to_req_indices_cache is None:
+            common_attn_metadata._token_to_req_indices_cache = token_to_req
         return token_to_req, logical_positions, visible_blocks, slot_mapping
     if not HAS_TRITON or token_to_req.device.type != "npu":
         from vllm.models.qwen4_exp.common.qsa_indexer import _build_qsa_metadata_torch
@@ -210,8 +231,6 @@ def build_qsa_metadata_npu(
     num_reqs = query_start_loc.shape[0] - 1
     if num_reqs <= 0:
         raise ValueError("QSA metadata requires at least one request")
-    if num_mapped_tokens > num_tokens:
-        raise ValueError("QSA mapped token count exceeds the scheduled tokens")
     block_table = common_attn_metadata.block_table_tensor
     # ceil(log2(num_reqs)) descending search steps, starting at the largest
     # power of two below that count.
@@ -240,4 +259,9 @@ def build_qsa_metadata_npu(
         TOKEN_BLOCK_SIZE=_TOKEN_BLOCK_SIZE,
         num_warps=1,
     )
+    # The Torch builder populated this cache as a side effect of
+    # ``token_to_req_indices``. Keep the same contract so a later consumer does
+    # not launch the separate request-mapping kernel this builder replaced.
+    if common_attn_metadata._token_to_req_indices_cache is None:
+        common_attn_metadata._token_to_req_indices_cache = token_to_req
     return token_to_req, logical_positions, visible_blocks, slot_mapping

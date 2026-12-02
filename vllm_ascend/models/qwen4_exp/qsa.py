@@ -49,7 +49,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
-from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import build_qsa_metadata_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import build_qsa_metadata_npu
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
