@@ -74,7 +74,7 @@ def _check_stepwise_plan(rank, device, groups):
     communicator = eplb_communicator.TorchDistNcclEplbCommunicator(groups.device_group)
     model_state = SimpleNamespace(
         model=model,
-        expert_load_window=local_load.to(device),
+        expert_load_window=local_load.roll(rank + 1, dims=0).to(device),
         physical_to_logical_map=old.to(device),
         communicator=communicator,
     )
@@ -82,7 +82,8 @@ def _check_stepwise_plan(rank, device, groups):
     state._initialize_load_stats_state(model_state)
     state._num_recorded_load_steps = _WINDOW
     state._local_load_collection_mask.fill_(1)
-    state._physical_load_sample_slots.copy_(torch.arange(_WINDOW))
+    # Ranks store the same logical steps at different physical ring offsets.
+    state._physical_load_sample_slots.copy_((torch.arange(_WINDOW) + rank + 1) % _WINDOW)
     try:
         stats = state.collect_global_load_stats()
         state.publish_async_load_stats(stats)
