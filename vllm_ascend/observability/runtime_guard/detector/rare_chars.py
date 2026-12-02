@@ -776,11 +776,23 @@ class RareCharsDetector(ConfigBackedDetector):
             rows[i] = np.int32(row)
             if req_id not in self._states:
                 self._states[req_id] = RareCharsReqState()
+        tok_arr = np.ascontiguousarray(token_ids, np.int64)
+        # F3 (finding 3): rows whose token id is outside [0, V) are skipped by
+        # native apply_token — a skipped feed step leaves a UTF-8 stream hole,
+        # so the affected rows' decoder state must be reset after the feed.
+        V = int(getattr(native, "_V", 0) or 0)
+        oob_reqs: list[str] = []
+        if V > 0:
+            oob = np.flatnonzero((tok_arr < 0) | (tok_arr >= V))
+            if oob.size:
+                oob_reqs = list(
+                    dict.fromkeys(req_ids[i] for i in oob.tolist() if 0 <= i < len(req_ids))
+                )
         try:
             hit_rows = native.feed(
                 batch,
                 rows.astype(np.int64, copy=False),
-                np.ascontiguousarray(token_ids, np.int64),
+                tok_arr,
                 np.ascontiguousarray(top1, np.float64),
                 np.ascontiguousarray(chosen, np.float64),
             )
@@ -789,6 +801,8 @@ class RareCharsDetector(ConfigBackedDetector):
             return []
         # G7: any successful call clears the consecutive-failure latch counter.
         self._feed_fail = 0
+        if oob_reqs:
+            self.note_stream_gap(oob_reqs)
         hit_rows = hit_rows or []
         idx_of: dict[str, int] = {}
         for i in range(n):

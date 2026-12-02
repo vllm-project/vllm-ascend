@@ -677,3 +677,83 @@ def test_persistent_feed_failure_latches_off():
     det._feed_fail = 0  # a later success resets the streak
     det._note_feed_failure(RuntimeError("boom"))
     assert det._session.warmup_failed is True  # latch sticks until off/on
+
+
+def test_idle_engine_finish_feed_flushes_reap():
+    """F7/finding 7: the feed worker's finally must trigger reap on idle engines."""
+    import vllm_ascend.observability.runtime_guard.rare_logprob_feed as feed_mod
+    from vllm_ascend.observability.runtime_guard.rare_logprob_feed import RareLogprobBatch
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        p = object.__new__(RuntimeGuardProcessor)
+        p.runner = SimpleNamespace()
+        p.detectors = MagicMock()
+        reap_calls: list[int] = []
+        p._reap_finished_requests = lambda: reap_calls.append(1)  # type: ignore[method-assign]
+        p._copy_rare_batch_to_host = lambda batch: None  # copied=None skips pack/feed
+        store = RequestGuardStore.get()
+        store.get_or_create("a")
+        store.mark_finished(["a"], wave=1)
+
+        class SyncQ:
+            def submit(self, job):
+                job()
+                return True
+
+        real_get = feed_mod.get_rare_logprob_feed_queue
+        feed_mod.get_rare_logprob_feed_queue = lambda: SyncQ()  # type: ignore
+        try:
+            batch = RareLogprobBatch(device_logprobs=object(), ready_event=MagicMock())
+            out = SimpleNamespace(req_ids=["a"], sampled_token_ids=None)
+            p.feed_rare_logprobs(out, batch=batch)
+        finally:
+            feed_mod.get_rare_logprob_feed_queue = real_get  # type: ignore
+
+        assert reap_calls, "finish-feed finally must schedule reap after the last pin drops"
+        assert store.get_state("a").rare_feed_jobs == 0  # pin drained before reap
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_native_oob_skip_notes_stream_gap():
+    """F3: OOB token ids skipped by native apply_token must reset the decoder."""
+    _require_native()
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        cfg = RuntimeConfig(
+            config_path=Path("/tmp/rg-rare-oob.json"),
+            report_dir=Path("/tmp/rg-rare-oob-r"),
+            ensure_file=False,
+            hot_reload=False,
+        )
+        cfg._data.setdefault("detector", {})["rare_chars"] = {"enabled": True}
+        cfg._invalidate_hot_path_gates()
+        key = register_rare_table("ut_oob", build_from_token_bytes([b"a", b"\x80", b"hi"]))
+        det = RareCharsDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0, input_batch=None))
+        det._corpus_key = key
+        det._think_end_cfg = "none"
+        det._think_end_id = None
+        det._alert_monitor = False
+        det._session.corpus_key = key
+        det._session.mark_ready()
+        det._ensure_engine_locked()
+        store = RequestGuardStore.get()
+        store.get_or_create("r0")
+
+        # Seed a pending partial UTF-8 sequence (token 1 = lone continuation byte).
+        det.feed_precomputed(
+            req_ids=["r0"], token_ids=[1], top1_logprobs=[0.0], chosen_logprobs=[0.0]
+        )
+        row = det._row_by_req["r0"]
+        assert int(det._row_batch._dec_n[row]) > 0  # decoder holds the partial byte
+
+        # An OOB id (V=3 here, 99 is outside) is skipped by native apply_token.
+        det.feed_precomputed(
+            req_ids=["r0"], token_ids=[99], top1_logprobs=[0.0], chosen_logprobs=[0.0]
+        )
+        assert int(det._row_batch._dec_n[row]) == 0  # F3: skipped feed resets decoder
+    finally:
+        RequestGuardStore.reset_for_tests()
