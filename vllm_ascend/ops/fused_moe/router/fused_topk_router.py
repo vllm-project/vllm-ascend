@@ -15,14 +15,21 @@
 # limitations under the License.
 #
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
+import torch_npu
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.utils import enable_custom_op
+
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.expert_transfer.expert_offload_manager import LayerOffloadBinding
 
 DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
@@ -117,6 +124,35 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.tid2eid = tid2eid
         self.bias_vl = bias_vl
         self.image_sentinel_lo = image_sentinel_lo
+        self._expert_pool_binding: LayerOffloadBinding | None = None
+        # Model routing configuration (including capture) must be finalized before the first call.
+        self._use_gating_top_k_with_map: bool | None = None
+        self.routing_input_ids_buffer: torch.Tensor | None = None
+        self.is_routing_input_ids_producer = False
+
+    def _prepare_routing_input_ids(self, input_ids: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        comm_type = _EXTRA_CTX.moe_comm_type
+        buffer = self.routing_input_ids_buffer if comm_type == MoECommType.ALLGATHER else None
+        if buffer is not None:
+            # Both supported ID widths share one graph-stable allocation.
+            buffer = buffer.view(input_ids.dtype)[:num_tokens]
+            if not self.is_routing_input_ids_producer:
+                return buffer
+
+        if comm_type == MoECommType.ALLGATHER:
+            prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
+            input_ids = prepare_finalize.all_gather_input_ids(input_ids)
+        else:
+            input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
+            if input_ids.numel() != num_tokens:
+                # Match the TP chunk when communication has not already
+                # aligned the IDs with the local router rows.
+                input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
+        if buffer is not None:
+            # The first consuming layer overwrites these rows on every call.
+            buffer.copy_(input_ids)
+            return buffer
+        return input_ids
 
     def is_fused_supported(
         self,
@@ -136,6 +172,34 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             return False
         return True
 
+    def _can_fuse_gating_map(self) -> bool:
+        if self.eplb_state is None or self.capture_fn is not None:
+            return False
+        if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "moe_gating_top_k_hash"):
+            return False
+        if self.scoring_func == "sqrtsoftplus":
+            return (
+                self.num_expert_group in (None, 1)
+                and self.topk_group in (None, 1)
+                and (
+                    self.bias_vl is None
+                    or get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_VISION)
+                )
+            )
+        return True
+
+    def _get_gating_map_table(self) -> torch.Tensor | None:
+        if not self._use_gating_top_k_with_map:
+            return None
+        table = (
+            self.eplb_state.allgather_expert_replica_routing_table
+            if use_allgather_eplb()
+            else self.eplb_state.expert_replica_routing_table
+        )
+        if table is None:
+            raise RuntimeError("Fused EPLB mapping requires an initialized expert replica routing table.")
+        return table
+
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,
@@ -144,7 +208,31 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         *,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.bias_vl is None and not self.is_fused_supported(hidden_states):
+        binding = self._expert_pool_binding
+        pool = binding.dspark_expert_pool if binding is not None else None
+        if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (not _EXTRA_CTX.is_draft_model):
+            routed = pool.route(self, router_logits)
+            if not pool.has_native_rows:
+                return routed
+            native = self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+            return pool.merge_native(routed, native)
+        return self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+
+    def _compute_native_routing(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+        *,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        fused_supported = self.is_fused_supported(hidden_states)
+        # TODO: Revisit this one-time cache if hidden_states.shape[-1] changes
+        # across calls: fused_supported is shape-dependent, but the cached
+        # gating-map decision is not recomputed after the first call.
+        if self._use_gating_top_k_with_map is None:
+            self._use_gating_top_k_with_map = fused_supported and self._can_fuse_gating_map()
+        if self.bias_vl is None and not fused_supported:
             return super()._compute_routing(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -159,24 +247,19 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
-                input_ids = input_ids.to(torch.int64)
+                input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
-                if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
-                    prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
-                    input_ids = prepare_finalize.all_gather_input_id_with_dp_group(input_ids)
-                else:
-                    input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
-                if _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER and input_ids.numel() != router_logits.shape[0]:
-                    # Native MoE SP chunks hidden states before MC2/All2All,
-                    # while their replace-allreduce paths retain full token
-                    # ids. Apply the identical TP chunk only when communication
-                    # has not already aligned ids with local router rows.
-                    input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
-                input_ids = torch.where(input_ids == -1, 0, input_ids)
             else:
                 input_ids = None
                 tid2eid_ones = None
-            if self.bias_vl is not None and input_ids is not None:
+            fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
+                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+            )
+            if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
+                # The PyTorch vision route indexes the table itself. The fused
+                # kernel accepts INT32/INT64 IDs and maps -1 to zero on load.
+                input_ids = input_ids.to(torch.int64)
+                input_ids = torch.where(input_ids == -1, 0, input_ids)
                 topk_weights, topk_ids = select_deepseek_v4_vision_experts(
                     router_logits=router_logits,
                     input_ids=input_ids,
@@ -191,10 +274,17 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 return topk_weights.to(torch.float32), topk_ids.to(
                     torch.int32 if indices_type is None else indices_type
                 )
+            bias_vl = self.bias_vl
+            if bias_vl is not None and bias_vl.dtype != router_logits.dtype:
+                bias_vl = bias_vl.to(router_logits.dtype)
+            text_bias = self.e_score_correction_bias
+            if text_bias is not None and text_bias.dtype != router_logits.dtype:
+                text_bias = text_bias.to(router_logits.dtype)
+            expert_replica_routing_table = self._get_gating_map_table()
             topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
                 x=router_logits,
                 k=self.top_k,
-                bias=self.e_score_correction_bias,
+                bias=text_bias,
                 input_ids=input_ids,
                 tid2eid=tid2eid_ones,
                 k_group=topk_group,
@@ -202,17 +292,36 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 routed_scaling_factor=self.routed_scaling_factor,
                 eps=1e-20,
                 group_select_mode=1,
-                # The hash custom op currently rejects renorm != 0. Apply
-                # norm_topk_prob in Python below before returning to MoE compute.
+                # Keep the legacy sqrtsoftplus normalization contract.
                 renorm=0,
                 norm_type=2,
                 out_flag=False,
+                bias_vl=bias_vl,
+                image_sentinel_lo=self.image_sentinel_lo,
+                image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
+                expert_replica_routing_table=expert_replica_routing_table,
             )
-            return topk_weights, topk_ids
+            return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
         if self.e_score_correction_bias is not None and self.e_score_correction_bias.dtype != router_logits.dtype:
             self.e_score_correction_bias = self.e_score_correction_bias.to(router_logits.dtype)
-        topk_weights, topk_ids, _ = DeviceOperator.moe_gating_top_k(
+        if self._use_gating_top_k_with_map:
+            topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+                x=router_logits,
+                k=self.top_k,
+                k_group=topk_group,
+                group_count=num_expert_group,
+                group_select_mode=1,
+                renorm=renorm,
+                norm_type=norm_type,
+                out_flag=False,
+                routed_scaling_factor=self.routed_scaling_factor,
+                eps=1e-20,
+                bias=self.e_score_correction_bias,
+                expert_replica_routing_table=self._get_gating_map_table(),
+            )
+            return topk_weights, topk_ids
+        topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(
             router_logits,
             k=self.top_k,
             k_group=topk_group,
@@ -223,7 +332,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             out_flag=False,
             routed_scaling_factor=self.routed_scaling_factor,
             eps=1e-20,
-            bias_opt=self.e_score_correction_bias,
+            bias=self.e_score_correction_bias,
         )
 
         return topk_weights, topk_ids

@@ -23,11 +23,11 @@ Batch invariance is crucial for several use cases:
 
 ## Hardware Requirements
 
-Batch invariance supports Atlas A2, A3, and Ascend 950 products.
+Batch invariance supports Atlas A2, A3, and 950PR&950DT Products.
 
 ## Software Requirements
 
-Batch invariance requires custom operators for Atlas A2, A3, and Ascend 950 products. Set `VLLM_BATCH_INVARIANT=1` before building vllm-ascend from source to build and install the required operator packages.
+Batch invariance requires custom operators for Atlas A2, A3, and 950PR&950DT Products. Set `VLLM_BATCH_INVARIANT=1` before building vllm-ascend from source to build and install the required operator packages.
 
 The `batch_invariant_ops` build and installation process consists of two stages as in the [build_batch_invariant_ops.sh](https://github.com/vllm-project/vllm-ascend/blob/main/csrc/build_batch_invariant_ops.sh), which must run in order:
 
@@ -74,7 +74,7 @@ cd <vllm-ascend-source-dir>
 bash csrc/build_batch_invariant_ops.sh ascend910_93
 ```
 
-**Ascend 950:**
+**950PR&950DT Products:**
 
 ```bash
 cd <vllm-ascend-source-dir>
@@ -83,7 +83,7 @@ bash csrc/build_batch_invariant_ops.sh ascend950
 
 ### Use Docker images
 
-The A2, A3, and Ascend 950 Docker images for Ubuntu and openEuler build vllm-ascend from source with `VLLM_BATCH_INVARIANT=1`, so the image build installs both the AscendC operator run package and the `batch_invariant_ops` wheel. This build-time environment variable is not retained as a runtime setting. Set `VLLM_BATCH_INVARIANT=1` when starting the server or running offline inference to enable batch invariance.
+The A2, A3, and 950PR&950DT Products Docker images for Ubuntu and openEuler build vllm-ascend from source with `VLLM_BATCH_INVARIANT=1`, so the image build installs both the AscendC operator run package and the `batch_invariant_ops` wheel. This build-time environment variable is not retained as a runtime setting. Set `VLLM_BATCH_INVARIANT=1` when starting the server or running offline inference to enable batch invariance.
 
 ### Quick Check
 
@@ -193,14 +193,19 @@ Request preemption is triggered when the KV cache runs out: the preempted reques
 - Set `--max-model-len` to the smallest value your workload needs, and cap the per-request output length (`max_tokens`).
 - Increase `--gpu-memory-utilization` to leave more memory for the KV cache.
 
-Use the startup logs (`GPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `GPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
+Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `NPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
 
 ## Tested Models
 
 Batch invariance has been tested and verified on the following models:
 
-- **Qwen3 (Dense)**: `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-8B`
-- **Qwen3 (MoE)**: `Qwen/Qwen3-30B-A3B`, `Qwen/Qwen3-235B-A22B`
+| Model | Atlas A2 | Atlas A3 | 950PR&950DT Products |
+| --- | :---: | :---: | :---: |
+| `Qwen/Qwen3-1.7B` | ✅ | ✅ | ✅ |
+| `Qwen/Qwen3-8B` | ✅ | ✅ | ✅ |
+| `Qwen/Qwen3-30B-A3B` | ✅ | ✅ | ✅ |
+| `Qwen/Qwen3-235B-A22B` | ✅ | ✅ | ✅ |
+| `Qwen/Qwen3.5-35B-A3B` | ✅ | ✅ | ❌ |
 
 Other models may also work, but these have been explicitly validated. If you encounter issues with a specific model, please report them on the [GitHub issue tracker](https://github.com/vllm-project/vllm-ascend/issues/new/choose).
 
@@ -225,4 +230,4 @@ The batch invariance feature is under active development. Planned improvements i
 - Performance optimizations
 - Additional testing and validation
 
-For the latest status and to contribute ideas, see the [tracking issue](https://github.com/vllm-project/vllm-ascend/issues/5487).
+For the latest status and to contribute ideas, see the [tracking issue #5487](https://github.com/vllm-project/vllm-ascend/issues/5487).

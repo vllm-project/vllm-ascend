@@ -21,16 +21,20 @@ from types import ModuleType
 
 _triton_available = importlib.util.find_spec("triton") is not None
 
-if "triton.experimental" not in sys.modules:
-    _experimental = ModuleType("triton.experimental")
-    _experimental.__path__ = []
-    sys.modules["triton.experimental"] = _experimental
-for _gluon_stub in (
-    "triton.experimental.gluon",
-    "triton.experimental.gluon.language",
-):
-    if _gluon_stub not in sys.modules:
-        sys.modules[_gluon_stub] = ModuleType(_gluon_stub)
+try:
+    import triton.experimental.gluon  # type: ignore[import-untyped]  # noqa: F401
+except (ImportError, ModuleNotFoundError):
+    # fallback: create stubs for old triton-ascend
+    if "triton.experimental" not in sys.modules:
+        _experimental = ModuleType("triton.experimental")
+        _experimental.__path__ = []
+        sys.modules["triton.experimental"] = _experimental
+    for _gluon_stub in (
+        "triton.experimental.gluon",
+        "triton.experimental.gluon.language",
+    ):
+        if _gluon_stub not in sys.modules:
+            sys.modules[_gluon_stub] = ModuleType(_gluon_stub)
 
 # main2main compat: `_aggregate` was added to triton.language.core in
 # vllm main post-0.26.0. Stub it here so vllm.triton_utils can import it
@@ -74,19 +78,27 @@ def register():
 def register_connector():
     _ensure_global_patch()
 
-    from vllm_ascend.distributed.kv_transfer import register_connector
+    from vllm_ascend.distributed.ec_transfer import (
+        register_connector as register_ec_connector,
+    )
+    from vllm_ascend.distributed.kv_transfer import (
+        register_connector as register_kv_connector,
+    )
     from vllm_ascend.distributed.weight_transfer import register_engine
 
-    register_connector()
+    register_kv_connector()
+    register_ec_connector()
     register_engine()
 
 
 def register_model_loader():
     _ensure_global_patch()
 
+    from .model_loader.bigtensorloader import register_bigtensor_loader
     from .model_loader.netloader import register_netloader
     from .model_loader.rfork import register_rforkloader
 
+    register_bigtensor_loader()
     register_netloader()
     register_rforkloader()
 

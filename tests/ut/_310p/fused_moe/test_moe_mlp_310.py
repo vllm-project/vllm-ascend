@@ -60,7 +60,6 @@ def build_mlp_compute_input_fixture(
         layer=layer,
         activation=activation,
         need_trans=False,
-        dynamic_eplb=False,
         lora_context=lora_context,
     )
 
@@ -471,7 +470,6 @@ class TestAllGatherCommImpl310FusedExperts(TestBase):
             topk_ids=topk_ids,
             layer=SimpleNamespace(),
             quant_type=QuantType.NONE,
-            dynamic_eplb=False,
         )
         dispatch_output = SimpleNamespace(
             hidden_states=hidden_states,
@@ -509,6 +507,7 @@ class TestAllGatherCommImpl310FusedExperts(TestBase):
 
         self.assertIs(result.routed_out, hidden_states)
         self.assertIs(result.before_gmm2_evt, before_gmm2_evt)
+        self.assertIs(result.shared_activation_overlap_start_evt, before_gmm2_evt)
         mock_apply_mlp.assert_called_once()
         self.assertIs(mock_apply_mlp.call_args.args[1], quant_method)
         # The MLP compute input must carry the routed-expert layer so hooks can

@@ -53,8 +53,19 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    as_kv_cache_tensors,
+    collect_configured_register_regions,
+    split_if_not_byte_contiguous,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
-from vllm_ascend.distributed.kv_transfer.utils.utils import PD_QOS_DEFAULT, get_transfer_timeout_value, inject_qos
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    get_transfer_timeout_value,
+    inject_qos,
+    truncate_block_hashes_fallback,
+    validate_register_region_count,
+)
 from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model
 
 # isort: off
@@ -88,7 +99,92 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     num_blocks: int
     block_lens: list[int]
     ssm_sizes: tuple[int, int]
+    block_strides: list[int]
     local_ip: str = ""
+
+
+@dataclass(frozen=True)
+class _SharedPage:
+    placements: tuple[tuple[str, int], ...]
+    block_stride: int
+
+
+def _reconstruct_shared_pages(
+    kv_cache_config: KVCacheConfig,
+    kv_caches: dict[str, Any],
+) -> list[_SharedPage]:
+    """Rebuild shared physical pages from descriptors and runtime views.
+
+    ``layer_stride == 0`` retains the legacy ``shared_by`` contract: all
+    descriptor layers alias one standalone tensor. For nonzero layer strides,
+    a layer's physical start is ``base + offset + index * layer_stride`` and
+    component placements within the first block of a slot share one page.
+    Runtime view addresses can differ from descriptor placements when the
+    backend exposes an inner-page component.
+    """
+    pages_by_key: dict[tuple[str, int, int], list[tuple[str, int]]] = {}
+    page_strides: dict[tuple[str, int, int], int] = {}
+    strided_placements: list[tuple[str, int, int, int]] = []
+    for descriptor_idx, descriptor in enumerate(kv_cache_config.kv_cache_tensors):
+        descriptor_layers: list[tuple[str, int, tuple[torch.Tensor, ...]]] = []
+        for layer_idx, layer_name in enumerate(get_kv_cache_tensor_layers(descriptor)):
+            placement_start = descriptor.offset + layer_idx * descriptor.layer_stride
+            descriptor_layers.append(
+                (
+                    layer_name,
+                    placement_start,
+                    as_kv_cache_tensors(kv_caches[layer_name]),
+                )
+            )
+
+        if descriptor.layer_stride == 0:
+            page_base = min(tensor.data_ptr() for _, _, layer_tensors in descriptor_layers for tensor in layer_tensors)
+            page_key = ("shared_by", descriptor_idx, 0)
+            pages_by_key[page_key] = [
+                (
+                    layer_name,
+                    min(tensor.data_ptr() for tensor in layer_tensors) - page_base,
+                )
+                for layer_name, _, layer_tensors in descriptor_layers
+            ]
+            page_strides[page_key] = descriptor.block_stride
+            continue
+
+        descriptor_base = min(
+            min(tensor.data_ptr() for tensor in layer_tensors) - placement_start
+            for _, placement_start, layer_tensors in descriptor_layers
+        )
+        for layer_name, placement_start, layer_tensors in descriptor_layers:
+            layer_start = descriptor_base + placement_start
+            strided_placements.append(
+                (layer_name, descriptor.block_stride, layer_start, min(t.data_ptr() for t in layer_tensors))
+            )
+
+    # Singleton descriptors can place K, indexer and scale at different offsets
+    # in one slot. Recover the slot's first-block base before registering full
+    # pages; an inner component must not become an independent page transfer.
+    page_bases: dict[tuple[int, int], int] = {}
+    last_base_by_stride: dict[int, int] = {}
+    for stride, start in sorted({(stride, start) for _, stride, start, _ in strided_placements}):
+        base = last_base_by_stride.get(stride)
+        if base is None or start >= base + stride:
+            base = start
+            last_base_by_stride[stride] = base
+        page_bases[stride, start] = base
+
+    for layer_name, stride, start, pointer in strided_placements:
+        base = page_bases[stride, start]
+        page_key = ("strided", stride, base)
+        pages_by_key.setdefault(page_key, []).append((layer_name, pointer - base))
+        page_strides[page_key] = stride
+
+    return [
+        _SharedPage(
+            placements=tuple(placements),
+            block_stride=page_strides[page_key],
+        )
+        for page_key, placements in pages_by_key.items()
+    ]
 
 
 @dataclass
@@ -287,7 +383,7 @@ class KVCacheSendingThread(threading.Thread):
         size_in_bytes = len(encoded_data)
         logger.debug("Size of encoded MooncakeAgentMetadata: %s bytes", str(size_in_bytes))
 
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while True:
             try:
                 frames = sock.recv_multipart()
@@ -410,6 +506,8 @@ class KVCacheRecvingThread(threading.Thread):
         self.hma_group_size = hma_group_size
         self.mamba_ssm_size = mamba_ssm_size
         self.remote_te_port: dict[str, dict[int, int]] = SizedDict()
+        self.remote_block_lens: dict[str, dict[int, list[int]]] = SizedDict()
+        self.remote_block_strides: dict[str, dict[int, list[int]]] = SizedDict()
         self.remote_metadata_lock = threading.Lock()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
@@ -433,7 +531,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.task_tracker = KVCacheTaskTracker()
 
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.remote_sockets_lock = threading.Lock()
         self.remote_sockets: dict[  # type: ignore
             str, deque[zmq.Socket]
@@ -807,6 +905,8 @@ class KVCacheRecvingThread(threading.Thread):
             remote_kv_caches_base_addrs = self.kv_caches_base_addr[remote_engine_id][remote_handshake_port]
             local_kv_caches_base_addrs_all = self.kv_caches_base_addr[self.local_engine_id][self.local_handshake_port]
             remote_transfer_port = self.remote_te_port[remote_engine_id][remote_handshake_port]
+            remote_block_lens = self.remote_block_lens[remote_engine_id][remote_handshake_port]
+            remote_block_strides = self.remote_block_strides[remote_engine_id][remote_handshake_port]
         first_layer_index, end_layer_index = self.pp_layer_indices[prefill_pp_rank]
         # support MTP layer kv transfer
         if self.vllm_config.speculative_config is not None:
@@ -817,6 +917,19 @@ class KVCacheRecvingThread(threading.Thread):
         local_kv_caches_base_addrs = local_kv_caches_base_addrs_all[
             first_layer_index * num_cache_per_layer : end_layer_index * num_cache_per_layer
         ]
+        local_start = first_layer_index * num_cache_per_layer
+        local_end = end_layer_index * num_cache_per_layer
+        local_block_lens = self.block_len_per_addr[local_start:local_end]
+        local_block_strides = self.block_stride_per_addr[local_start:local_end]
+        if not (
+            len(local_kv_caches_base_addrs)
+            == len(remote_kv_caches_base_addrs)
+            == len(local_block_lens)
+            == len(local_block_strides)
+            == len(remote_block_lens)
+            == len(remote_block_strides)
+        ):
+            raise ValueError("Dense Mooncake P/D cache geometry is incomplete.")
         logger.debug("transfer kv cache first_layer_index:%s , end_layer_index:%s", first_layer_index, end_layer_index)
         num_blocks = len(local_block_ids)
         session_id = f"{remote_host}:{remote_transfer_port}"
@@ -826,11 +939,28 @@ class KVCacheRecvingThread(threading.Thread):
         for k, (src_layer_base_addr, dst_layer_base_addr) in enumerate(
             zip(local_kv_caches_base_addrs, remote_kv_caches_base_addrs)
         ):
-            block_len = self.block_len_per_addr[k]
-            inner_block_len = block_len // tp_num_need_pulls
-            for remote_block_id, local_block_id in zip(grouped_remote_block_ids, grouped_local_block_ids):
-                src = src_layer_base_addr + local_block_id[0] * block_len + inner_offset * inner_block_len
-                dst = dst_layer_base_addr + remote_block_id[0] * inner_block_len
+            block_len = local_block_lens[k]
+            block_stride = local_block_strides[k]
+            remote_block_stride = remote_block_strides[k]
+            inner_block_len, remainder = divmod(block_len, tp_num_need_pulls)
+            if (
+                remainder
+                or inner_block_len <= 0
+                or remote_block_lens[k] != inner_block_len
+                or block_stride < block_len
+                or remote_block_stride < inner_block_len
+            ):
+                raise ValueError("Dense Mooncake P/D cache geometry is incompatible.")
+            transfer_remote_ids, transfer_local_ids = split_if_not_byte_contiguous(
+                grouped_remote_block_ids,
+                grouped_local_block_ids,
+                src_block_stride=remote_block_stride,
+                dst_block_stride=block_stride,
+                block_len=inner_block_len,
+            )
+            for remote_block_id, local_block_id in zip(transfer_remote_ids, transfer_local_ids):
+                src = src_layer_base_addr + local_block_id[0] * block_stride + inner_offset * inner_block_len
+                dst = dst_layer_base_addr + remote_block_id[0] * remote_block_stride
                 length = inner_block_len * len(local_block_id)
                 src_list.append(src)
                 dst_list.append(dst)
@@ -1010,6 +1140,8 @@ class KVCacheRecvingThread(threading.Thread):
             with self.remote_metadata_lock:
                 self.kv_caches_base_addr[engine_id][remote_handshake_port] = agent_meta.kv_caches_base_addr
                 self.remote_te_port[engine_id][remote_handshake_port] = agent_meta.te_rpc_port
+                self.remote_block_lens[engine_id][remote_handshake_port] = agent_meta.block_lens
+                self.remote_block_strides[engine_id][remote_handshake_port] = agent_meta.block_strides
         except Exception:
             if isinstance(sock, zmq.Socket):  # type: ignore
                 sock.close()
@@ -1120,11 +1252,15 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
-    def __init__(  # type: ignore[misc]
-        self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None
-    ):
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        return True
+
+    def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
         assert vllm_config.kv_transfer_config is not None
-        self._kv_transfer_config = vllm_config.kv_transfer_config
+        # vLLM main's KVConnectorBase_V1.__init__ tracks `_kv_cache_config`
+        # (and `_role`), which `get_loaded_kv_cache_group_ids` reads.
+        super().__init__(vllm_config, role, kv_cache_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
         self._connector_metadata = MooncakeConnectorMetadata()
 
@@ -1137,9 +1273,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler = None
             self.connector_worker = MooncakeConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
-    ############################################################
-    # Scheduler Side Methods
-    ############################################################
+    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        # vLLM main's scheduler uses this for skip_zeroing_group_ids.
+        # Mooncake restores the request's own transfer blocks.
+        return self._kv_cache_config.transfer_group_ids
+
+    def on_new_request(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
@@ -1357,11 +1498,23 @@ class MooncakeConnectorScheduler:
             request._all_token_ids.pop()
             request.num_prompt_tokens -= 1
             request.max_tokens = 1
+            hash_block_size = self.kv_cache_config.hash_block_size
+            assert hash_block_size is not None
+            lookahead = self.vllm_config.num_hash_lookahead_tokens
+            truncate_hashes = getattr(request, "truncate_block_hashes", None)
+            if callable(truncate_hashes):
+                truncate_hashes(hash_block_size, lookahead)
+            else:
+                truncate_block_hashes_fallback(request, hash_block_size, lookahead)
             params["_p_side_truncated"] = True
 
     def _compute_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
         transfer_block_ids = []
+        kv_cache_specs = getattr(self, "kv_cache_specs", ())
         for i, blocks in enumerate(block_ids):
+            if i < len(kv_cache_specs) and all(is_circular_kv_cache_spec(spec) for spec in kv_cache_specs[i]):
+                transfer_block_ids.append(blocks)
+                continue
             group_token_len = prompt_len
             group_block_len = math.ceil(group_token_len / self.group_block_size[i])
             if group_block_len > 0:
@@ -1369,6 +1522,13 @@ class MooncakeConnectorScheduler:
             else:
                 transfer_block_ids.append([])
         return tuple(transfer_block_ids)
+
+    def on_new_request(self, request: "Request") -> None:
+        # The scheduler looks up local KV before asking connectors for hits.
+        # Truncate first so both lookups use the same prompt length.
+        params = request.kv_transfer_params
+        if params is not None and params.get("do_remote_decode") and self.need_truncate:
+            self._truncate_request_for_prefill(request)
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
@@ -1400,9 +1560,6 @@ class MooncakeConnectorScheduler:
             count = actual - num_computed_tokens
             if count > 0:
                 return count, True
-
-        if params is not None and params.get("do_remote_decode") and self.need_truncate:
-            self._truncate_request_for_prefill(request)
 
         # No remote prefill for this request.
         return 0, False
@@ -1635,7 +1792,7 @@ class MooncakeConnectorWorker:
         device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
         self.handshake_port = self.side_channel_port + device_index
         self.sockets: dict = {}
-        inject_qos(vllm_config.kv_transfer_config.get_from_extra_config("qos_priority", PD_QOS_DEFAULT))
+        inject_qos(vllm_config.kv_transfer_config.kv_connector_extra_config)
         self.engine = global_te.get_transfer_engine(self.side_channel_host, device_name=None)
         self.te_rpc_port = self.engine.get_rpc_port()
 
@@ -1692,8 +1849,6 @@ class MooncakeConnectorWorker:
         self.block_len_per_addr: list[int] = []
         self.block_stride_per_addr: list[int] = []
         self.addr_group_idx: list[list[int]] = []
-        ptrs = []
-        lengths = []
         if not self.use_hybrid:
             for layer_name, kv_cache_tuple in kv_caches.items():
                 if isinstance(kv_cache_tuple, (list, tuple)) is False:
@@ -1702,12 +1857,18 @@ class MooncakeConnectorWorker:
                     tensor_num_blocks = single_kv_cache.shape[0]
                     block_size_scale = tensor_num_blocks // self.num_blocks
                     block_shape = single_kv_cache.shape[1:]
+                    element_size = single_kv_cache.element_size()
+                    physical_block_len = element_size * math.prod(block_shape)
+                    physical_block_stride = single_kv_cache.stride(0) * element_size
+                    if not single_kv_cache[0].is_contiguous() or (
+                        block_size_scale > 1 and physical_block_stride != physical_block_len
+                    ):
+                        raise ValueError("Dense Mooncake requires contiguous data within each logical block.")
+                    self.block_stride_per_addr.append(physical_block_stride * block_size_scale)
                     self.block_len_per_addr.append(
                         single_kv_cache.element_size() * math.prod(block_shape) * block_size_scale
                     )
                     self.kv_caches_base_addr.append(single_kv_cache.data_ptr())
-                    ptrs.append(single_kv_cache.data_ptr())
-                    lengths.append(single_kv_cache.element_size() * math.prod(single_kv_cache.shape))
         elif self.use_mamba:
             for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
                 for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
@@ -1730,102 +1891,43 @@ class MooncakeConnectorWorker:
             for i, group in enumerate(self.kv_cache_config.kv_cache_groups):
                 for layer_name in group.layer_names:
                     layer_group_idx[layer_name] = i
-            # Hybrid attention overlays several kv_cache_groups (full-attn /
-            # sparse / SWA / state-cache) onto the same physical per-layer
-            # pools: one tensor is registered in kv_caches under multiple
-            # layer names that belong to different groups. Registering each
-            # pool only under the first group that touched it left the
-            # overlay groups (e.g. odd-layer full attention, SWA, state
-            # cache) with zero registered addresses, and the transfer loop
-            # (`if i not in addr_group_arr[k]: continue`) never applied their
-            # block-id mappings. Decode then read those pools through the
-            # overlay groups' own block-id spaces, i.e. misaligned or stale
-            # KV, corrupting the output. Collect every unique address once
-            # together with the FULL set of groups that reference it, so each
-            # group's block-id mapping is transferred for every pool it
-            # overlays. Walking every tensor's every layer's every
-            # single_tensor also keeps per-layer pools all registered:
-            # registering only the minimum address of a descriptor used to
-            # transfer just one layer per descriptor and leave the other
-            # layers zero-filled on the decode side.
-            _addr_groups: dict[int, set[int]] = {}
-            _addr_stride: dict[int, int] = {}
-            for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-                if not get_kv_cache_tensor_layers(kv_cache_tensor):
-                    continue
-                for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
-                    kv_cache_tuple = kv_caches[layer_name]
-                    if not isinstance(kv_cache_tuple, (tuple, list)):
-                        kv_cache_tuple = [kv_cache_tuple]
-                    for single_tensor in kv_cache_tuple:
-                        tensor_addr = single_tensor.data_ptr()
-                        _stride = single_tensor.stride(0) * single_tensor.element_size()
-                        _addr_groups.setdefault(tensor_addr, set()).add(layer_group_idx[layer_name])
-                        if tensor_addr in _addr_stride and _addr_stride[tensor_addr] != _stride:
-                            logger.warning(
-                                "Hybrid KV cache address 0x%x is shared by layers with conflicting strides %d vs %d.",
-                                tensor_addr,
-                                _addr_stride[tensor_addr],
-                                _stride,
-                            )
-                        _addr_stride.setdefault(tensor_addr, _stride)
-            for tensor_addr, _groups in _addr_groups.items():
-                self.kv_caches_base_addr.append(tensor_addr)
-                self.addr_group_idx.append(sorted(_groups))
-                self.block_stride_per_addr.append(_addr_stride[tensor_addr])
-                self.block_len_per_addr.append(_addr_stride[tensor_addr])
+            # Rebuild physical pages from the descriptor sharing relation and
+            # runtime views. One entry is one complete padded page, so inner
+            # views such as indexer K and scale must not become independent
+            # full-page transfers.
+            for shared_page in _reconstruct_shared_pages(self.kv_cache_config, kv_caches):
+                page_base_addr: int | None = None
+                page_groups: set[int] = set()
+                shared_by = [layer_name for layer_name, _ in shared_page.placements]
+                for layer_name, placement_offset in shared_page.placements:
+                    page_groups.add(layer_group_idx[layer_name])
+                    layer_tensors = as_kv_cache_tensors(kv_caches[layer_name])
+                    if not layer_tensors:
+                        raise ValueError(f"DeepSeek-V4 shared KV cache layer has no materialized tensor: {layer_name}.")
+
+                    layer_page_base = min(tensor.data_ptr() for tensor in layer_tensors) - placement_offset
+                    if page_base_addr is not None and layer_page_base != page_base_addr:
+                        raise ValueError(
+                            "DeepSeek-V4 layers with the same placement and block stride "
+                            "do not resolve to the same page base: "
+                            f"layers={shared_by}, layer={layer_name}, "
+                            f"placement_offset={placement_offset}."
+                        )
+                    page_base_addr = layer_page_base
+                assert page_base_addr is not None
+                self.kv_caches_base_addr.append(page_base_addr)
+                self.addr_group_idx.append(sorted(page_groups))
+                self.block_stride_per_addr.append(shared_page.block_stride)
+                self.block_len_per_addr.append(shared_page.block_stride)
         else:
             raise TypeError("Mooncake connector does not support this type kv_cache now.")
 
-        if self.use_hybrid:
-            # KVCacheTensor.size is the size of the shared backing pool, not
-            # the byte length of every logical tensor group described by it.
-            ptrs = []
-            lengths = []
-            for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-                tensor_addrs = []
-                tensor_ends = []
-                for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
-                    kv_cache_tuple = kv_caches[layer_name]
-                    if not isinstance(kv_cache_tuple, (tuple, list)):
-                        kv_cache_tuple = [kv_cache_tuple]
-                    for tensor in kv_cache_tuple:
-                        tensor_nbytes = tensor.element_size() * math.prod(tensor.shape)
-                        if tensor_nbytes == 0:
-                            continue
-                        tensor_addrs.append(tensor.data_ptr())
-                        tensor_ends.append(tensor.data_ptr() + tensor_nbytes)
-                if tensor_addrs:
-                    start = min(tensor_addrs)
-                    ptrs.append(start)
-                    lengths.append(max(tensor_ends) - start)
-
-            # Overlaid hybrid groups may still cover the same physical bytes.
-            # devmm IPC export (rtsIpcMemGetExportKey) requires a 2MB-aligned
-            # base address and a page-multiple length; unaligned regions make
-            # the kernel reject the registration with Invalid para (-22) and
-            # cross-node KV transfer fail. Align each region down/up to 2MB
-            # page boundaries before merging.
-            ipc_page_size = 2 * 1024 * 1024
-
-            def _align_down(addr: int) -> int:
-                return addr & ~(ipc_page_size - 1)
-
-            def _align_up(addr: int) -> int:
-                return (addr + ipc_page_size - 1) & ~(ipc_page_size - 1)
-
-            regions = sorted((_align_down(ptr), _align_up(ptr + length)) for ptr, length in zip(ptrs, lengths))
-            merged_regions: list[tuple[int, int]] = []
-            for start, end in regions:
-                if merged_regions and start < merged_regions[-1][1]:
-                    previous_start, previous_end = merged_regions[-1]
-                    merged_regions[-1] = (previous_start, max(previous_end, end))
-                else:
-                    merged_regions.append((start, end))
-            ptrs = [start for start, _ in merged_regions]
-            lengths = [end - start for start, end in merged_regions]
-
-        global_te.register_buffer(ptrs, lengths)
+        # Dense K/V views can share an interleaved backing allocation too.
+        # Keep logical addresses above for transfer metadata, but register each
+        # configured storage once, including the full physical stride span.
+        register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
+        validate_register_region_count(register_regions)
+        global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
         # After KV Caches registered, start the sending or receiving thread.
         metadata = MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -1834,6 +1936,7 @@ class MooncakeConnectorWorker:
             kv_caches_base_addr=self.kv_caches_base_addr,
             num_blocks=self.num_blocks,
             block_lens=self.block_len_per_addr,
+            block_strides=self.block_stride_per_addr,
             ssm_sizes=self._mamba_ssm_size,
             local_ip=get_ip(),
         )

@@ -1,0 +1,324 @@
+# Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/deepseek-ai/DeepSeek-V4-Flash.yaml
+# Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
+variants:
+  ascend_w8a8:
+    model_id: Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
+    label: W8A8 (Ascend A3)
+    precision: int8
+    vram_minimum_gb: 341
+    description: ModelSlim INT8 W8A8 checkpoint for one Atlas 800 A3 node (16× Ascend 910C), using DP2+TP8. Requires --quantization ascend.
+    supported_hardware:
+      - ascend_910c
+    tp:
+      ascend_910c: 8
+    min_vllm_version: 0.23.0
+    extra_args:
+      - '--data-parallel-size'
+      - '2'
+      - '--quantization'
+      - ascend
+      - '--max-num-seqs'
+      - '32'
+      - '--max-num-batched-tokens'
+      - '10240'
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--block-size'
+      - '128'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--async-scheduling'
+      - '--api-server-count'
+      - '1'
+      - '--safetensors-load-strategy'
+      - prefetch
+      - '--additional-config'
+      - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
+    extra_env:
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_BUFFSIZE: '2560'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      TASK_QUEUE_ENABLE: '1'
+      LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+      VLLM_USE_MODELSCOPE: 'True'
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0-a3
+        install:
+          pip: false
+  ascend_w8a8_0731:
+    model_id: Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
+    label: W8A8 0731 (Ascend A2)
+    precision: int8
+    vram_minimum_gb: 341
+    description: >-
+      ModelSlim INT8 W8A8 quantization of the official DeepSeek-V4-Flash-0731
+      release for one Atlas 800I A2 node (8x Ascend 910B4, 64 GB each), using
+      TP8 with expert parallelism. Requires --quantization ascend.
+    supported_hardware:
+      - ascend_910b
+    supported_frontends:
+      - python
+    # The base recipe owns the spec-decoding mode allowlists, so no mode is
+    # selectable for this checkpoint yet; DSpark is fixed in the variant and
+    # the feature toggle is hidden until the core recipe lists the variant.
+    supported_features:
+      - tool_calling
+      - reasoning
+    tp:
+      ascend_910b: 8
+    min_vllm_version: '0.32.0'
+    # DSpark k=7 is carried on the variant because the base recipe's
+    # modes.dspark.variants does not list this checkpoint yet, and an overlay
+    # cannot extend that list. Move it back to the dspark mode once the core
+    # recipe lists ascend_w8a8_0731.
+    extra_args:
+      - '--quantization'
+      - ascend
+      - '--kv-cache-dtype'
+      - auto
+      - '--max-model-len'
+      - '800000'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--max-num-seqs'
+      - '32'
+      - '--gpu-memory-utilization'
+      - '0.95'
+      - '--block-size'
+      - '128'
+      - '--attention_config.indexer_kv_dtype'
+      - int8
+      - '--no-disable-hybrid-kv-cache-manager'
+      - '--model-loader-extra-config'
+      - '{"enable_multithread_load": true, "num_threads": 128}'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--speculative-config'
+      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
+    extra_env:
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_BUFFSIZE: '1024'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      OMP_NUM_THREADS: '10'
+      TASK_QUEUE_ENABLE: '1'
+      VLLM_USE_MODELSCOPE: 'True'
+    hardware_overrides:
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
+        docker_shm_size: '512g'
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+  default:
+    hardware_overrides:
+      ascend_950pr_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0-a5
+        install:
+          pip: false
+      ascend_950dt_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0-a5
+        install:
+          pip: false
+    supported_hardware:
+      - ascend_950pr_8x
+      - ascend_950dt_8x
+  fp8:
+    hardware_overrides:
+      ascend_950dt_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0-a5
+        install:
+          pip: false
+      ascend_950pr_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0-a5
+        install:
+          pip: false
+meta:
+  hardware:
+    ascend_950dt_8x: verified
+    ascend_950pr_8x: verified
+    ascend_910c: verified
+    ascend_910b: verified
+hardware_overrides:
+  npu:
+    extra_env:
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      HCCL_BUFFSIZE: '1024'
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3
+hardware_notes:
+  ascend_950dt_8x:
+    title: vLLM Ascend A5 image required
+    body: Mixed serving on one 8-card 950DT node uses 4 of 8 NPUs (DP4+EP). FP8 (Preview) runs MTP k=1; FP8 (0731) runs DSpark k=5, verified on 950PR and offered here on the same A5 command. Pin quay.io/ascend/vllm-ascend:v0.23.0-a5 — the NVIDIA pip wheel cannot run here. Set HCCL_BUFFSIZE=1024 before launch. DeepSeek-V4 on 950 also needs the indexer quant_mode fix in vllm-project/vllm-ascend#16104 — without it the image the tag currently ships aborts during warmup with QuantLightningIndexerV2 EZ0021.
+    link:
+      label: Ascend 950DT 8x mixed
+      href: '#huawei-ascend-950dt-8x'
+  ascend_950pr_8x:
+    title: vLLM Ascend A5 image required
+    body: Mixed serving on one 8-card 950PR node uses 4 of 8 NPUs (DP4+EP). FP8 (Preview) runs MTP k=1, same command as 950DT; FP8 (0731) runs DSpark k=5. Pin quay.io/ascend/vllm-ascend:v0.23.0-a5 and set HCCL_BUFFSIZE=1024 before launch. DeepSeek-V4 on 950 also needs the indexer quant_mode fix in vllm-project/vllm-ascend#16104 — without it the image the tag currently ships aborts during warmup with QuantLightningIndexerV2 EZ0021.
+    link:
+      label: Ascend 950PR 8x mixed
+      href: '#huawei-ascend-950pr-8x'
+  ascend_910c:
+    title: vLLM Ascend A3 image required
+    body: Single-node DP2+TP8 on all 16 NPUs using the W8A8 quantized checkpoint from Eco-Tech. TP8 shards the 284B weights to 35.5 GB per NPU (within the 64 GB limit). Pin quay.io/ascend/vllm-ascend:v0.23.0-a3 — the NVIDIA pip wheel cannot run here. Set HCCL_BUFFSIZE=2560 before launch. The A3 path uses ModelScope to download the W8A8 weights (pip install modelscope). Multi-node PD separation is also available; see the vllm-ascend tutorial.
+    link:
+      label: Ascend 910C A3 reference
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html
+  ascend_910b:
+    title: W8A8 0731 on one Atlas 800I A2 node
+    body: >-
+      Single-node TP8 with expert parallelism on eight Ascend 910B4 (64 GB
+      each), serving the ModelSlim W8A8 quantization of the 0731 release.
+      Validated on vLLM 0.32.0 with vLLM Ascend 0.32.0rc1 (CANN 9.2.1, driver
+      26.0.rc1): weights load at 39.01 GiB per rank, leaving a 16.93 GiB KV
+      pool (887,046 tokens at the 800k context cap), and engine init takes
+      about 59 s. Pin quay.io/ascend/vllm-ascend:v0.32.0rc1, run the container
+      with --ipc=host --shm-size=512g, and export HCCL_IF_IP, VLLM_HOST_IP,
+      HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME and TP_SOCKET_IFNAME per host.
+      Set HCCL_BUFFSIZE=1024, HCCL_OP_EXPANSION_MODE=AIV, OMP_NUM_THREADS=10,
+      TASK_QUEUE_ENABLE=1 and PYTORCH_NPU_ALLOC_CONF=expandable_segments:True.
+      DSpark k=7 is carried on the variant and its spec-decoding toggle is
+      hidden because the core recipe's modes.dspark.variants does not list this
+      checkpoint yet; move it back to the dspark mode once the core recipe does.
+    link:
+      label: vLLM Ascend DeepSeek-V4-Flash tutorial
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html
+strategy_hardware:
+  single_node_tp:
+    npu: unsupported
+  single_node_tep:
+    npu: unsupported
+    ascend_910b: supported
+  # The validated A2 lane is one TP8+EP process, so the DEP shape (and its
+  # vLLM Router companion) is not offered there.
+  single_node_dep:
+    ascend_910b: unsupported
+  multi_node_dep:
+    npu: unsupported
+  pd_cluster:
+    npu: unsupported
+    ascend_910c: supported
+strategy_overrides:
+  single_node_tep:
+    hardware_overrides:
+      ascend_910b:
+        # TEP derives TP from the card count; pin the measured TP8 and replace
+        # the generation-level four-device ASCEND_RT_VISIBLE_DEVICES from npu.
+        extra_args:
+          - '--tensor-parallel-size'
+          - '8'
+        extra_env:
+          ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+  single_node_dep:
+    hardware_overrides:
+      npu:
+        extra_env:
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+          OMP_PROC_BIND: 'false'
+          OMP_NUM_THREADS: '10'
+          HCCL_BUFFSIZE: '1024'
+          ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3
+        extra_args:
+          - '--block-size'
+          - '32'
+          - '--kv-cache-dtype'
+          - auto
+          - '--safetensors-load-strategy'
+          - prefetch
+          - '--async-scheduling'
+          - '--max-num-seqs'
+          - '64'
+          - '--max-num-batched-tokens'
+          - '4096'
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--api-server-count'
+          - '1'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - '--additional-config'
+          - '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_shared_expert_dp": true}'
+      # DEP does not read variant.tp. Keep the A3 topology and memory settings
+      # after the generic DEP and NPU layers, which otherwise select DP4 on
+      # four devices and replace the W8A8 variant's A3 settings with A5 values.
+      ascend_910c:
+        extra_env:
+          HCCL_BUFFSIZE: '2560'
+          ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        extra_args:
+          - '--tensor-parallel-size'
+          - '8'
+          - '--data-parallel-size'
+          - '2'
+          - '--block-size'
+          - '128'
+          - '--max-num-seqs'
+          - '32'
+          - '--max-num-batched-tokens'
+          - '10240'
+          - '--gpu-memory-utilization'
+          - '0.90'
+          - '--additional-config'
+          - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
+features:
+  spec_decoding:
+    modes:
+      mtp:
+        hardware_overrides:
+          npu:
+            args:
+              - '--speculative-config'
+              - '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true}'
+      dspark:
+        hardware_overrides:
+          npu:
+            args:
+              - '--speculative-config'
+              - '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}'
+          ascend_910b:
+            # The exact-GPU key wins over the generation-level `npu` value.
+            # Takes effect once the core recipe lists ascend_w8a8_0731 here.
+            args:
+              - '--speculative-config'
+              - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
+
+# Measured A2 lane as an opt-in preset. It is an empty delta on the baseline
+# command: every tunable stays on variants.ascend_w8a8_0731 and
+# strategy_overrides.single_node_tep, so the rendered argv is unchanged. The
+# preset exists to carry the evidence, the pinned image and the tested scope
+# on the page, in `?preset=`, and under /<hf_id>/presets/<key>.json.
+presets:
+  ascend_910b_w8a8_0731:
+    label: "A2 W8A8 0731 (TP8+EP, measured)"
+    hardware: ascend_910b
+    strategy: single_node_tep
+    variants: [ascend_w8a8_0731]
+    default: false
+    description: "Measured single-node lane on 8x Ascend 910B4: 800k context, block 128, int8 indexer KV, DSpark k=7, GMU 0.95."
+    source:
+      label: "vllm-ascend#22746 measured run"
+      href: "https://github.com/vllm-project/vllm-ascend/pull/22746"
+    image:
+      vllm: "quay.io/ascend/vllm-ascend:v0.32.0rc1"
+    runbook: |
+      ## Evidence
+
+      - Hardware: one Atlas 800I A2 node, 8x Ascend 910B4 (64 GB HBM each).
+      - Runtime: vLLM 0.32.0 with vLLM Ascend 0.32.0rc1 (CANN 9.2.1, driver 26.0.rc1).
+      - Checkpoint: `Eco-Tech/DeepSeek-V4-Flash-0731-w8a8` (ModelSlim INT8 W8A8),
+        downloaded through ModelScope.
+      - Weights load at 39.01 GiB per rank, leaving a 16.93 GiB KV pool
+        (887,046 tokens at the 800k context cap); engine init takes about 59 s.
+      - `/v1/models` reports `max_model_len=800000`; `/v1/chat/completions`
+        returns `finish_reason: stop`.
+
+      ## Scope
+
+      This preset records the lane that was actually run for this variant on
+      `ascend_910b`. It is not evidence for FP8 (Preview), NVFP4 (RedHat),
+      single-node DEP, PD, or any multi-node shape.
