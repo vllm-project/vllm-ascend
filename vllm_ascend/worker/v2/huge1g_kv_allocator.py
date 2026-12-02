@@ -69,9 +69,7 @@ def is_huge1g_kv_cache_enabled(vllm_config: VllmConfig | None) -> bool:
     """Return whether 1 GiB hugepage KV-cache allocation should be attempted."""
     model_config = getattr(vllm_config, "model_config", None)
     if getattr(model_config, "enable_sleep_mode", False):
-        logger.info_once(
-            "Skipping 1 GiB hugepage KV cache allocation because sleep mode requires CaMemAllocator."
-        )
+        logger.info_once("Skipping 1 GiB hugepage KV cache allocation because sleep mode requires CaMemAllocator.")
         return False
 
     env_override = _parse_optional_bool_env(
@@ -152,8 +150,7 @@ def try_allocate_huge1g_int8_tensor(
         slab = alloc_fn(int(num_bytes), device_index)
     except Exception as exc:
         logger.warning(
-            "1 GiB hugepage KV cache allocation raised %s for %.2f GiB on %s; "
-            "falling back to default NPU allocator.",
+            "1 GiB hugepage KV cache allocation raised %s for %.2f GiB on %s; falling back to default NPU allocator.",
             exc,
             num_bytes / GiB_bytes,
             resolved_device,

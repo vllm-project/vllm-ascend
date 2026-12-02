@@ -127,7 +127,7 @@ c10::optional<at::Tensor> allocate_huge1g_int8_tensor_meta(int64_t num_bytes, in
 {
     (void)device_index;
     TORCH_CHECK(num_bytes > 0, "allocate_huge1g_int8_tensor requires num_bytes > 0, got ", num_bytes);
-    return at::empty({num_bytes}, at::TensorOptions().dtype(at::kChar).device(at::kMeta));
+    return at::empty_symint(c10::SymDimVector{num_bytes}, at::TensorOptions().dtype(at::kChar).device(at::kMeta));
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_meta(
