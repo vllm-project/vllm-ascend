@@ -12,11 +12,19 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization import AscendCompressedTensorsConfig
 from vllm_ascend.quantization.configs.modelslim_config import MODELSLIM_CONFIG_FILENAME, AscendModelSlimConfig
+from vllm_ascend.quantization.mx_scale_policy import (
+    bind_model_mx_quant_scale_policy,
+    patch_initialize_model_mx_quant_policy,
+)
 from vllm_ascend.quantization.utils import (
+    DEFAULT_MX_QUANT_SCALE_POLICY,
+    DynamicMXQuantScaleAlg,
+    MXQuantScalePolicy,
     detect_quantization_method,
     enable_fa_quant,
     get_dynamic_mx_quant_scale_alg,
     get_mc2_dynamic_mx_quant_scale_alg,
+    get_mx_quant_scale_policy,
     maybe_auto_detect_quantization,
 )
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_METHOD
@@ -24,41 +32,155 @@ from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_MET
 
 class TestDynamicMxQuantScaleAlg(TestBase):
     @staticmethod
-    def _config(architecture, model_type=None):
+    def _config(policy: MXQuantScalePolicy | None = None, *, quant_config=None):
+        if quant_config is None:
+            quant_config = SimpleNamespace(mx_quant_scale_policy=policy) if policy is not None else SimpleNamespace()
         return SimpleNamespace(
-            model_config=SimpleNamespace(
-                architectures=[architecture] if architecture else [],
-                hf_text_config=SimpleNamespace(model_type=model_type),
-            )
+            model_config=SimpleNamespace(),
+            quant_config=quant_config,
         )
 
     @patch("vllm_ascend.quantization.utils.get_current_hardware_profile")
-    def test_uses_ceil_for_supported_models_on_a5(self, mock_profile):
-        minimax_config = self._config("MiniMaxM3SparseForCausalLM")
-        qwen35_moe_config = self._config("Qwen3_5MoeForConditionalGeneration")
-        qwen35_dense_config = self._config("Qwen3_5ForConditionalGeneration")
-        other_config = self._config("DeepseekV3ForCausalLM")
+    def test_initialize_model_isolates_shared_quant_config_and_honors_overrides(self, mock_profile):
+        from dataclasses import dataclass
+
+        import torch.nn as nn
+        import vllm.model_executor.model_loader.utils as loader_utils
+
+        patch_initialize_model_mx_quant_policy()
+
+        qwen_policy = MXQuantScalePolicy(
+            fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+            mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        )
+        minimax_policy = MXQuantScalePolicy(
+            fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+            mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        )
+
+        class _RecordingModel(nn.Module):
+            def __init__(self, *, vllm_config, prefix=""):
+                super().__init__()
+                self.seen_during_init = (
+                    get_dynamic_mx_quant_scale_alg(vllm_config),
+                    get_mc2_dynamic_mx_quant_scale_alg(vllm_config),
+                )
+
+        class _QwenTarget(_RecordingModel):
+            mx_quant_scale_policy = qwen_policy
+
+        class _MiniMaxDraft(_RecordingModel):
+            mx_quant_scale_policy = minimax_policy
+
+        class _PlainDraft(_RecordingModel):
+            pass
+
+        class _QwenMTPWrapper(_RecordingModel):
+            mx_quant_scale_policy = qwen_policy
+
+        @dataclass(frozen=True)
+        class _FrozenQuantConfig:
+            packed_modules_mapping: dict | None = None
 
         mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_config), 1)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(qwen35_moe_config), 1)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(qwen35_dense_config), 1)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(other_config), 0)
 
+        with (
+            patch.object(loader_utils, "configure_quant_config", lambda *_a, **_kw: None),
+            patch.object(loader_utils, "set_current_vllm_config", lambda *_a, **_kw: MagicMock()),
+            patch.object(loader_utils, "record_metadata_for_reloading", lambda *_a, **_kw: None),
+            patch.object(loader_utils, "get_model_architecture", side_effect=lambda mc: (mc.cls, mc.cls.__name__)),
+        ):
+            # 1. Target Qwen3.5 load with a frozen quant_config (no setattr crash).
+            frozen_quant = _FrozenQuantConfig()
+            target_mc = SimpleNamespace(cls=_QwenTarget)
+            target_cfg = SimpleNamespace(model_config=target_mc, quant_config=frozen_quant)
+            target_model = loader_utils.initialize_model(target_cfg)
+            self.assertEqual(target_model.seen_during_init, (1, 0))
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(target_cfg), 1)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(target_cfg), 0)
+
+            # 2. Second model sharing the exact same quant_config (Eagle/MTP pattern)
+            #    observes its OWN policy without mutating target_cfg's policy.
+            minimax_draft = loader_utils.initialize_model(target_cfg, model_config=SimpleNamespace(cls=_MiniMaxDraft))
+            self.assertEqual(minimax_draft.seen_during_init, (1, 1))
+            plain_draft = loader_utils.initialize_model(target_cfg, model_config=SimpleNamespace(cls=_PlainDraft))
+            self.assertEqual(plain_draft.seen_during_init, (0, 0))
+            # Target config's bound policy remains intact after draft loads.
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(target_cfg), 1)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(target_cfg), 0)
+
+            # 3. Fresh quant_config with Qwen MTP outer wrapper gets (1, 0).
+            mtp_cfg = SimpleNamespace(model_config=SimpleNamespace(cls=_QwenMTPWrapper), quant_config=SimpleNamespace())
+            mtp_model = loader_utils.initialize_model(mtp_cfg)
+            self.assertEqual(mtp_model.seen_during_init, (1, 0))
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(mtp_cfg), 1)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(mtp_cfg), 0)
+
+            # 4. Mutating model class policy changes resolved scale choices directly.
+            _QwenTarget.mx_quant_scale_policy = MXQuantScalePolicy(
+                fp8_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+                mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+            )
+            rebound_cfg = SimpleNamespace(model_config=SimpleNamespace(cls=_QwenTarget), quant_config=SimpleNamespace())
+            rebound_model = loader_utils.initialize_model(rebound_cfg)
+            self.assertEqual(rebound_model.seen_during_init, (0, 1))
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(rebound_cfg), 0)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(rebound_cfg), 1)
+
+            # 5. Explicit checkpoint quant_config override wins over model class policy.
+            checkpoint_override = MXQuantScalePolicy(
+                fp8_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+                mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+            )
+            override_cfg = SimpleNamespace(
+                model_config=SimpleNamespace(cls=_MiniMaxDraft),
+                quant_config=SimpleNamespace(mx_quant_scale_policy=checkpoint_override),
+            )
+            override_model = loader_utils.initialize_model(override_cfg)
+            self.assertEqual(override_model.seen_during_init, (0, 0))
+            self.assertEqual(get_mx_quant_scale_policy(override_cfg), checkpoint_override)
+
+            # 6. quant_config=None stays on default (0, 0) without error.
+            no_quant_cfg = SimpleNamespace(model_config=SimpleNamespace(cls=_MiniMaxDraft), quant_config=None)
+            no_quant_model = loader_utils.initialize_model(no_quant_cfg)
+            self.assertEqual(no_quant_model.seen_during_init, (0, 0))
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(no_quant_cfg), 0)
+
+        # A3 hardware capability guard overrides any CEIL policy to 0.
         mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_config), 0)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(qwen35_moe_config), 0)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(qwen35_dense_config), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(target_cfg), 0)
+        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(target_cfg), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(rebound_cfg), 0)
+        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(rebound_cfg), 0)
 
+        # MagicMock quant_config does not supply a false policy.
+        mock_quant_cfg = self._config(quant_config=MagicMock())
+        self.assertEqual(get_mx_quant_scale_policy(mock_quant_cfg), DEFAULT_MX_QUANT_SCALE_POLICY)
+        self.assertEqual(bind_model_mx_quant_scale_policy(None, _MiniMaxDraft), minimax_policy)
+
+    @patch("vllm.forward_context.get_forward_context")
+    @patch("vllm.forward_context.is_forward_context_available", return_value=True)
     @patch("vllm_ascend.quantization.utils.get_current_hardware_profile")
-    def test_uses_ceil_for_qwen3_5_text_model_types_only_on_a5(self, mock_profile):
-        for model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
-            with self.subTest(model_type=model_type):
-                config = self._config(None, model_type=model_type)
-                mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
-                self.assertEqual(get_dynamic_mx_quant_scale_alg(config), 1)
-                mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
-                self.assertEqual(get_dynamic_mx_quant_scale_alg(config), 0)
+    def test_invalid_policy_and_forward_context_values(
+        self,
+        mock_profile,
+        _mock_forward_context_available,
+        mock_forward_context,
+    ):
+        with self.assertRaises(ValueError):
+            MXQuantScalePolicy(fp8_scale_alg=99)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            MXQuantScalePolicy(mc2_scale_alg=99)  # type: ignore[arg-type]
+
+        mock_forward_context.return_value.additional_kwargs = {"dynamic_mx_quant_scale_alg": 99}
+        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
+        with self.assertRaises(ValueError):
+            get_dynamic_mx_quant_scale_alg()
+
+        # On A3, hardware capability guard returns 0 even when forward_context caches 1 or invalid.
+        mock_forward_context.return_value.additional_kwargs = {"dynamic_mx_quant_scale_alg": 1}
+        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(), 0)
 
     @patch("vllm.forward_context.get_forward_context")
     @patch("vllm.forward_context.is_forward_context_available", return_value=True)
@@ -72,24 +194,20 @@ class TestDynamicMxQuantScaleAlg(TestBase):
         _mock_forward_context_available,
         mock_forward_context,
     ):
-        qwen35_moe_config = self._config("Qwen3_5MoeForConditionalGeneration")
+        import torch
+
+        ceil_cfg = self._config(
+            MXQuantScalePolicy(
+                fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+                mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+            )
+        )
         mock_forward_context.return_value.additional_kwargs = {"dynamic_mx_quant_scale_alg": 1}
-        fp4_dtype = getattr(__import__("torch"), "float4_e2m1fn_x2", object())
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", object())
 
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(qwen35_moe_config, dst_type=fp4_dtype), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(ceil_cfg, dst_type=torch.float8_e4m3fn), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(ceil_cfg, dst_type=fp4_dtype), 0)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(dst_type=fp4_dtype), 0)
-
-    @patch("vllm_ascend.quantization.utils.get_current_hardware_profile")
-    def test_mc2_scale_alg_keeps_qwen3_5_on_default_comm_path(self, mock_profile):
-        minimax_config = self._config("MiniMaxM3SparseForCausalLM")
-        qwen35_moe_config = self._config("Qwen3_5MoeForConditionalGeneration")
-
-        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
-        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(minimax_config), 1)
-        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(qwen35_moe_config), 0)
-
-        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
-        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(minimax_config), 0)
 
     @patch(
         "vllm_ascend.quantization.utils.get_current_hardware_profile",
@@ -97,10 +215,9 @@ class TestDynamicMxQuantScaleAlg(TestBase):
     )
     @patch("vllm.config.get_current_vllm_config")
     def test_uses_current_vllm_config_when_config_is_omitted(self, mock_current_config, _mock_profile):
-        minimax_config = self._config(None, model_type="minimax_m3")
-        mock_current_config.return_value = minimax_config
-
+        mock_current_config.return_value = self._config(MXQuantScalePolicy(fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL))
         self.assertEqual(get_dynamic_mx_quant_scale_alg(), 1)
+        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(), 0)
 
     @patch("vllm.forward_context.get_forward_context")
     @patch("vllm.forward_context.is_forward_context_available", return_value=True)
@@ -108,15 +225,16 @@ class TestDynamicMxQuantScaleAlg(TestBase):
         "vllm_ascend.quantization.utils.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
-    def test_uses_forward_vllm_config_when_available(
+    def test_uses_forward_context_cache_for_zero_and_one(
         self,
         _mock_profile,
         _mock_forward_context_available,
         mock_forward_context,
     ):
         mock_forward_context.return_value.additional_kwargs = {"dynamic_mx_quant_scale_alg": 1}
-
         self.assertEqual(get_dynamic_mx_quant_scale_alg(), 1)
+        mock_forward_context.return_value.additional_kwargs = {"dynamic_mx_quant_scale_alg": 0}
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(), 0)
 
     @patch("vllm.config.get_current_vllm_config")
     @patch("vllm.forward_context.get_forward_context")
@@ -132,11 +250,55 @@ class TestDynamicMxQuantScaleAlg(TestBase):
         mock_forward_context,
         mock_current_config,
     ):
-        minimax_config = self._config(None, model_type="minimax_m3")
         mock_forward_context.return_value.additional_kwargs = {}
-        mock_current_config.return_value = minimax_config
-
+        mock_current_config.return_value = self._config(MXQuantScalePolicy(fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL))
         self.assertEqual(get_dynamic_mx_quant_scale_alg(), 1)
+
+    @patch(
+        "vllm_ascend.quantization.utils.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_base_moe_quant_hidden_states_respects_fp8_policy_and_fp4_guard(self, _mock_profile):
+        import torch
+        import torch_npu
+
+        from vllm_ascend.quantization.methods.base import AscendMoEScheme
+        from vllm_ascend.quantization.quant_type import QuantType
+
+        class _DummyMoEScheme(AscendMoEScheme):
+            def __init__(self, quant_type, act_quant_type):
+                self.quant_type = quant_type
+                self.act_quant_type = act_quant_type
+
+            def get_weight(self, num_experts, intermediate_size_per_partition, hidden_sizes, params_dtype):
+                return {}
+
+            def get_dynamic_quant_param(self, num_experts, intermediate_size_per_partition, hidden_sizes, params_dtype):
+                return {}
+
+            def apply(self, **kwargs):
+                return kwargs
+
+        ceil_cfg = self._config(MXQuantScalePolicy(fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL))
+        x = torch.randn(4, 32, dtype=torch.bfloat16)
+        q_out = torch.zeros(4, 32, dtype=torch.uint8)
+        s_out = torch.ones(4, 1, 2, dtype=torch.uint8)
+
+        with (
+            patch("vllm.config.get_current_vllm_config", return_value=ceil_cfg),
+            patch("vllm.forward_context.is_forward_context_available", return_value=False),
+            patch("torch_npu.npu_dynamic_mx_quant", return_value=(q_out, s_out), create=True) as mock_quant,
+        ):
+            fp8_scheme = _DummyMoEScheme(QuantType.W8A8MXFP, torch.float8_e4m3fn)
+            fp8_scheme._quant_hidden_states(x, None)
+            self.assertEqual(mock_quant.call_args.kwargs["dst_type"], torch.float8_e4m3fn)
+            self.assertEqual(mock_quant.call_args.kwargs["scale_alg"], 1)
+
+            mock_quant.reset_mock()
+            fp4_scheme = _DummyMoEScheme(QuantType.W4A4MXFP, torch_npu.float4_e2m1fn_x2)
+            fp4_scheme._quant_hidden_states(x, None)
+            self.assertEqual(mock_quant.call_args.kwargs["dst_type"], torch_npu.float4_e2m1fn_x2)
+            self.assertEqual(mock_quant.call_args.kwargs["scale_alg"], 0)
 
 
 class TestDetectQuantizationMethod(TestBase):

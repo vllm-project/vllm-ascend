@@ -620,26 +620,95 @@ class TestTokenDispatcherWithMC2(TestBase):
                 self.assertEqual(kwargs["comm_quant_mode"], expected)
                 self.assertIs(kwargs["expand_x"], hidden_states)
 
-    def test_mc2_init_keeps_qwen3_5_on_quant_mode_four(self):
-        qwen_config = SimpleNamespace(
-            model_config=SimpleNamespace(
-                architectures=["Qwen3_5MoeForConditionalGeneration"],
-                hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text"),
-            ),
-            parallel_config=SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1),
+    def test_mc2_policy_controls_dispatch_and_combine_quant_modes_on_a5(self):
+        from vllm_ascend.quantization.mx_scale_policy import (
+            DynamicMXQuantScaleAlg,
+            MXQuantScalePolicy,
+            bind_model_mx_quant_scale_policy,
         )
+
+        class _QwenLikeModel:
+            mx_quant_scale_policy = MXQuantScalePolicy(
+                fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+                mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+            )
+
+        class _MiniMaxLikeModel:
+            mx_quant_scale_policy = MXQuantScalePolicy(
+                fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+                mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+            )
+
+        parallel_cfg = SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1)
+        shared_quant = SimpleNamespace()
+        qwen_mc = SimpleNamespace()
+        minimax_mc = SimpleNamespace()
+        bind_model_mx_quant_scale_policy(qwen_mc, _QwenLikeModel)
+        bind_model_mx_quant_scale_policy(minimax_mc, _MiniMaxLikeModel)
+
+        qwen_config = SimpleNamespace(model_config=qwen_mc, parallel_config=parallel_cfg, quant_config=shared_quant)
+        minimax_config = SimpleNamespace(
+            model_config=minimax_mc, parallel_config=parallel_cfg, quant_config=shared_quant
+        )
+
+        hidden_states = torch.randn(4, 16, dtype=torch.bfloat16)
+        topk_ids = torch.randint(0, 8, (4, 2), dtype=torch.int32)
+        topk_weights = torch.randn(4, 2, dtype=torch.float32)
+        dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=torch.arange(8),
+            quant_type=QuantType.W8A8MXFP,
+        )
+        combine_meta = MoEMC2CombineMetadata(
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            expert_map=torch.arange(8),
+            ep_recv_counts=torch.ones(8, dtype=torch.int32),
+            tp_recv_counts=torch.ones(1, dtype=torch.int32),
+            assist_info_for_combine=torch.arange(4, dtype=torch.int32),
+            expand_scales=None,
+            quant=MoEQuantParams(quant_type=QuantType.W8A8MXFP),
+        )
+        a5_profile = get_hardware_profile(AscendDeviceType.A5)
+        self.mock_ascend_config.combine_quant_mode = 0
+
         with (
-            patch(
-                "vllm_ascend.quantization.utils.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType.A5),
-            ),
+            patch("vllm_ascend.quantization.utils.get_current_hardware_profile", return_value=a5_profile),
+            patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_current_hardware_profile", return_value=a5_profile),
             patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_current_vllm_config", return_value=qwen_config),
             patch(
                 "vllm_ascend.ops.fused_moe.token_dispatcher.should_skip_allreduce_across_dp_group", return_value=False
             ),
+            patch("torch_npu.npu_dynamic_mx_quant", create=True) as mock_quant,
         ):
             qwen_mc2 = TokenDispatcherWithMC2(top_k=2, num_experts=8, num_local_experts=4)
-        self.assertEqual(qwen_mc2.dynamic_mx_quant_scale_alg, 0)
+            self.assertEqual(qwen_mc2.dynamic_mx_quant_scale_alg, 0)
+            qwen_dispatch_kwargs = qwen_mc2.get_dispatch_mc2_kwargs(dispatch_input)
+            qwen_combine_kwargs = qwen_mc2.get_combine_mc_kwargs(hidden_states, combine_meta)
+            mock_quant.assert_not_called()
+        self.assertEqual(qwen_dispatch_kwargs["quant_mode"], 4)
+        self.assertEqual(qwen_combine_kwargs["comm_quant_mode"], 4)
+
+        quantized = torch.zeros(4, 16, dtype=torch.float8_e4m3fn)
+        scales = torch.ones(4, 1, 2, dtype=torch.uint8)
+        with (
+            patch("vllm_ascend.quantization.utils.get_current_hardware_profile", return_value=a5_profile),
+            patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_current_hardware_profile", return_value=a5_profile),
+            patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_current_vllm_config", return_value=minimax_config),
+            patch(
+                "vllm_ascend.ops.fused_moe.token_dispatcher.should_skip_allreduce_across_dp_group", return_value=False
+            ),
+            patch("torch_npu.npu_dynamic_mx_quant", return_value=(quantized, scales), create=True) as mock_quant,
+        ):
+            minimax_mc2 = TokenDispatcherWithMC2(top_k=2, num_experts=8, num_local_experts=4)
+            self.assertEqual(minimax_mc2.dynamic_mx_quant_scale_alg, 1)
+            minimax_dispatch_kwargs = minimax_mc2.get_dispatch_mc2_kwargs(dispatch_input)
+            minimax_combine_kwargs = minimax_mc2.get_combine_mc_kwargs(hidden_states, combine_meta)
+            mock_quant.assert_called_once_with(hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=1)
+        self.assertEqual(minimax_dispatch_kwargs["quant_mode"], 0)
+        self.assertEqual(minimax_combine_kwargs["comm_quant_mode"], 0)
 
 
 @pytest.mark.parametrize("prequantized", [False, True])
@@ -1054,12 +1123,10 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.mock_current_device.return_value = "cpu"
 
         # Mock torch_npu.npu_dynamic_quant via DeviceOperator (production call site)
-        from vllm_ascend.device.device_op import A5DeviceAdaptor
-
-        self._orig_a5_npu_dynamic_quant = A5DeviceAdaptor.npu_dynamic_quant
         patcher10 = patch(
             "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_dynamic_quant",
         )
+        self._npu_dynamic_quant_patcher = patcher10
         self.mock_npu_dynamic_quant = patcher10.start()
         self.addCleanup(patcher10.stop)
         self.mock_npu_dynamic_quant.return_value = (torch.randn(16, 16), torch.randn(16))
@@ -1293,7 +1360,13 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         np.testing.assert_array_equal(output_splits, [4])
         self.mock_repeat_interleave.assert_not_called()
 
-    def test_w4a4_mxfp4_all2all_on_qwen3_5_a5_uses_scale_alg_zero(self):
+    def test_w4a4_mxfp4_all2all_ignores_fp8_ceil_policy(self):
+        import torch_npu
+
+        from vllm_ascend.device.device_op import A5DeviceAdaptor
+        from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
+        from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
+
         hidden_states = torch.randn(8, 32, dtype=torch.bfloat16)
         topk_weights = torch.rand(8, 4)
         topk_ids = torch.randint(0, 4, (8, 2)).long()
@@ -1302,14 +1375,15 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.dispatcher.local_expert_indices = [0, 1]
         self.mock_npu_moe_token_permute.return_value = (torch.randn(16, 32, dtype=torch.bfloat16), torch.arange(16))
 
-        qwen_config = SimpleNamespace(
-            model_config=SimpleNamespace(
-                architectures=["Qwen3_5MoeForConditionalGeneration"],
-                hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text"),
-            )
+        ceil_config = SimpleNamespace(
+            model_config=SimpleNamespace(),
+            quant_config=SimpleNamespace(
+                mx_quant_scale_policy=MXQuantScalePolicy(
+                    fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+                    mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+                )
+            ),
         )
-        import torch_npu
-
         mxfp4_dtype = torch_npu.float4_e2m1fn_x2
         quantized = torch.zeros(16, 16, dtype=torch.uint8)
         scales = torch.ones(16, 1, 2, dtype=torch.uint8)
@@ -1321,14 +1395,23 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
             quant_type=QuantType.W4A4MXFP,
             act_quant_type=mxfp4_dtype,
         )
-        self.mock_npu_dynamic_quant.side_effect = self._orig_a5_npu_dynamic_quant
+        orig_a5_quant = (
+            self._npu_dynamic_quant_patcher.temp_original
+            if A5DeviceAdaptor.npu_dynamic_quant is self.mock_npu_dynamic_quant
+            else A5DeviceAdaptor.npu_dynamic_quant
+        )
         with (
             self._mock_split_copy_state(self.dispatcher),
+            patch.object(
+                self.mock_npu_dynamic_quant,
+                "side_effect",
+                orig_a5_quant,
+            ),
             patch(
                 "vllm_ascend.quantization.utils.get_current_hardware_profile",
                 return_value=get_hardware_profile(AscendDeviceType.A5),
             ),
-            patch("vllm.config.get_current_vllm_config", return_value=qwen_config),
+            patch("vllm.config.get_current_vllm_config", return_value=ceil_config),
             patch("vllm.forward_context.is_forward_context_available", return_value=True),
             patch(
                 "vllm.forward_context.get_forward_context",
@@ -1336,6 +1419,8 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
             ),
             patch("torch_npu.npu_dynamic_mx_quant", return_value=(quantized, scales), create=True) as mock_mx_quant,
         ):
+            # Positive control: FP8 destination still resolves CEIL under the same config.
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(ceil_config, dst_type=torch.float8_e4m3fn), 1)
             self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
         mock_mx_quant.assert_called_once()
