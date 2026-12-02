@@ -70,35 +70,6 @@ def _kda_gate(
 
 
 @triton.jit
-def _kda_recurrent_step(
-    state,
-    k,
-    v,
-    raw_g,
-    raw_beta,
-    dt_bias,
-    A,
-    lower_bound,
-    USE_LOWER_BOUND: tl.constexpr,
-):
-    normalized_k = _kda_l2_normalize(k)
-    gate = _kda_gate(
-        raw_g,
-        dt_bias,
-        A,
-        lower_bound,
-        USE_LOWER_BOUND,
-    )
-
-    tl.static_assert(gate.dtype == tl.float32)
-    state *= tl.exp(gate)[None, :]
-    correction = v - tl.sum(state * normalized_k[None, :], axis=1)
-    tl.static_assert(raw_beta.dtype == tl.float32)
-    correction *= tl.sigmoid(raw_beta)
-    return state + correction[:, None] * normalized_k[None, :], correction
-
-
-@triton.jit
 def _kda_recoverssm_verify_kernel(
     q_ptr,
     k_ptr,
@@ -140,8 +111,8 @@ def _kda_recoverssm_verify_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    decay_cache_ptr=None,
-    normalized_key_cache_ptr=None,
+    decay_cache_ptr,
+    normalized_key_cache_ptr,
     SPEC_QUERY_LEN: tl.constexpr = 0,
 ):
     # Advance a register-held checkpoint and record each token's compact
@@ -259,11 +230,9 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
-            if decay_cache_ptr is not None:
-                record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
-                tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
-                if normalized_key_cache_ptr is not None:
-                    tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
+            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
+            tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
             kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
             tl.store(
                 kg_ptr + offs_k * stride_kg_dim,
@@ -325,11 +294,9 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
-            if decay_cache_ptr is not None:
-                record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
-                tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
-                if normalized_key_cache_ptr is not None:
-                    tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
+            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
+            tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
             kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
             tl.store(
                 kg_ptr + offs_k * stride_kg_dim,
@@ -581,9 +548,10 @@ def kda_recoverssm_verify(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     spec_query_len: int,
+    *,
     out: torch.Tensor | None = None,
-    decay_cache: torch.Tensor | None = None,
-    normalized_key_cache: torch.Tensor | None = None,
+    decay_cache: torch.Tensor,
+    normalized_key_cache: torch.Tensor,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
