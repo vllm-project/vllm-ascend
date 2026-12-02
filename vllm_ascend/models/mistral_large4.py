@@ -49,6 +49,7 @@ vLLM-Ascend already ships. Backend selection needs no patch: a config with
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from importlib.util import find_spec
 from typing import Any, cast
 
 import torch
@@ -88,7 +89,8 @@ from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilde
 
 from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
@@ -487,6 +489,35 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             and get_current_vllm_config().parallel_config.decode_context_parallel_size == 1
             and get_ascend_device_type() == AscendDeviceType.A5
         )
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        config = get_current_vllm_config()
+        if (
+            self.enable_sparse_li_c8
+            and self.c8_k_cache_dtype == torch.float8_e4m3fn
+            and self.head_dim == 128
+            and not self.use_pcp
+            and config.parallel_config.decode_context_parallel_size == 1
+            and config.lora_config is None
+            and get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
+            and find_spec("cann_ops_transformer") is not None
+        ):
+            from cann_ops_transformer import ops
+
+            self._fused_k_cache = getattr(ops, "indexer_quant_cache", None)
+
+    def _select_execution_paths(
+        self,
+        k_hidden_states: torch.Tensor,
+        indexer_metadata: AscendSFAIndexerMetadata,
+        compute_topk: bool,
+    ) -> tuple[torch.npu.Stream | None, bool, bool]:
+        q_stream, fuse_cache, fuse_store = super()._select_execution_paths(
+            k_hidden_states, indexer_metadata, compute_topk
+        )
+        decode_only = 0 < indexer_metadata.num_decode_tokens == indexer_metadata.num_actual_tokens
+        return q_stream, fuse_cache and decode_only, fuse_store
 
     def mistral_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``q_input_norm``, then ``wq_b``, then SSMax — upstream's order."""

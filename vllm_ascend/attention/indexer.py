@@ -1253,6 +1253,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
+        self._track_fp8_decode_tokens = (
+            not self.use_pcp
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and getattr(kv_cache_spec, "cache_sparse_li_c8", False)
+            and kv_cache_spec.dtype == torch.float8_e4m3fn
+        )
         self._group_metadata_buffers: dict[
             object,
             tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -1839,6 +1845,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
                 ),
             )
+        elif self._track_fp8_decode_tokens and common_attn_metadata.max_query_len <= self.decode_threshold:
+            # Match the single-node SFA backend's classification of short extends.
+            num_decode_tokens = common_attn_metadata.num_actual_tokens
 
         metadata = AscendSFAIndexerMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
