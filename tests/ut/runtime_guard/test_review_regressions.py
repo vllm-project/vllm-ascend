@@ -799,6 +799,21 @@ def test_v14b_quota_cooldown_block_must_not_burn():
     assert q.total_count == 1
 
 
+def test_v14d_quota_try_consume_reason_is_atomic():
+    """Consume + reject cause must come from one lock window."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=1, cooldown=0.0))
+    assert q.try_consume_reason() == (True, None)
+    assert q.try_consume_reason() == (False, "quota_exceeded")
+
+    q2 = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
+    assert q2.try_consume_reason() == (True, None)
+    assert q2.try_consume_reason() == (False, "cooldown_active")
+    # try_consume keeps its plain-bool contract for existing callers.
+    assert q2.try_consume() is False
+
+
 def test_v14c_refund_clears_cooldown_without_prior_count():
     """Defensive: refund with total_count==0 still drops a stale last_ts."""
     from vllm_ascend.observability.runtime_guard.state import DumpQuota
@@ -1605,6 +1620,7 @@ def _dump_ctx(incident, runtime_config, kv_reader, quota, *, req_ids=None) -> Si
 def _quota_stub(ok: bool = True):
     q = MagicMock()
     q.try_consume.return_value = ok
+    q.try_consume_reason.return_value = (ok, None if ok else "quota_exceeded")
     return q
 
 
@@ -1800,7 +1816,7 @@ def test_v19c_empty_block_ids_manual_still_queues(monkeypatch):
     )
     DumpKvAction().run(ctx)
     assert rc.consume_calls == 0  # manual count consumed in processor, not here
-    quota.try_consume.assert_called_once_with(consume_quota=False)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=False)
     assert ctx.runner.runtime_guard.queue_kv_dump.call_count == 1
 
 
@@ -1860,7 +1876,7 @@ def test_v19e_queue_fail_refunds_quota():
         return_value=0,
     ):
         DumpKvAction().run(ctx)
-    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=True)
     quota.refund.assert_called_once_with(consume_quota=True)
 
 
@@ -2385,7 +2401,7 @@ def test_v27b_dump_prepare_exception_refunds_quota():
         pytest.raises(RuntimeError, match="boom"),
     ):
         DumpKvAction().prepare(ctx)
-    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=True)
     quota.refund.assert_called_once_with(consume_quota=True)
 
 

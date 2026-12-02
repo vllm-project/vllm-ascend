@@ -491,14 +491,17 @@ def _layer_name_aliases(layer_name: str) -> tuple[str, ...]:
 
 
 def _names_compatible(a: str, b: str) -> bool:
-    """True when ``a`` and ``b`` refer to the same attention module path."""
-    if a == b:
-        return True
-    if a.endswith("." + b) or b.endswith("." + a):
-        return True
+    """True when ``a`` and ``b`` refer to the same attention module path.
+
+    Only exact and ``.attn``-wrapper alias equality counts. Free-form suffix
+    matching is deliberately rejected: a draft/speculator layer such as
+    ``model.layers.0.self_attn`` is a strict suffix of a target key like
+    ``language_model.model.layers.0.self_attn`` and must stay distinct —
+    suffix matching silently expands the wrong ``kv_cache_group``'s pages.
+    """
     for x in _layer_name_aliases(a):
         for y in _layer_name_aliases(b):
-            if x == y or x.endswith("." + y) or y.endswith("." + x):
+            if x == y:
                 return True
     return False
 
@@ -509,22 +512,18 @@ def _group_for_layer(layer_name: str, layer_to_group: dict[str, int]) -> int | N
     Distinguishes ``group 0`` from ``not in map`` so dump never silently
     reuses group-0 page lists for unresolved layers.
 
-    Matching order: exact → ``.attn`` strip/add → longest suffix/prefix alias
-    (covers ``language_model.model.layers.N.self_attn.attn`` ↔ config
-    ``…self_attn``, and MTP ``mtp.N.self_attn.attn``).
+    Matching order: exact → ``.attn`` strip/add (covers
+    ``language_model.model.layers.N.self_attn.attn`` ↔ config ``…self_attn``,
+    and MTP ``mtp.N.self_attn.attn``). No suffix fallback: a draft layer that
+    is a strict suffix of a target-layer key stays unresolved (surfaced by the
+    aggregated unresolved warning) instead of silently mapping to the target
+    group's page list.
     """
     logical = _logical_layer_name(layer_name)
     for cand in _layer_name_aliases(logical):
         if cand in layer_to_group:
             return int(layer_to_group[cand])
-    best: tuple[int, int] | None = None  # (key_len, gid)
-    for key, gid in layer_to_group.items():
-        if not _names_compatible(logical, key):
-            continue
-        key_len = len(key)
-        if best is None or key_len > best[0]:
-            best = (key_len, int(gid))
-    return None if best is None else best[1]
+    return None
 
 
 def _warn_underivable_blocks_per_kv(kv_cache_group: int, *, reason: str) -> None:
@@ -612,6 +611,7 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
             return None
         return phys if phys > 0 else None
 
+    phys_applied = False
     if getattr(spec, "indexes_kv_by_block_stride", False):
         # Both sizes must count physical rows (compressed keys or a complete tail ring).
         phys = _physical_kernel_rows(kbs)
@@ -619,6 +619,7 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
             _warn_underivable_blocks_per_kv(kv_cache_group, reason="missing kernel-state layout")
             return 1, True
         kbs = phys
+        phys_applied = True
     if kbs <= 0 or storage <= 0:
         _warn_underivable_blocks_per_kv(
             kv_cache_group,
@@ -628,9 +629,13 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
     if storage % kbs:
         # Logical kernel_block_size (e.g. 128) may exceed physical num_states
         # (e.g. 64) when the stride flag is unset; still prefer physical rows.
-        phys = _physical_kernel_rows(kbs)
-        if phys is not None and storage % phys == 0:
-            return max(1, storage // phys), False
+        # Apply the mapping at most once: after the stride branch kbs is
+        # already physical rows, and get_num_kernel_states is not guaranteed
+        # idempotent (a 128→64→32 style layout would double-shrink R).
+        if not phys_applied:
+            phys = _physical_kernel_rows(kbs)
+            if phys is not None and storage % phys == 0:
+                return max(1, storage // phys), False
         _warn_underivable_blocks_per_kv(
             kv_cache_group,
             reason=f"storage={storage} not divisible by kernel={kbs}",

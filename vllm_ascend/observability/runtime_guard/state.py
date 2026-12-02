@@ -296,6 +296,25 @@ class DumpQuota:
         with self._lock:
             return self._reject_reason_unlocked() is None
 
+    def try_consume_reason(self, *, consume_quota: bool = True) -> tuple[bool, str | None]:
+        """Atomic check + consume, returning the reject reason on failure.
+
+        Same atomic unit as :meth:`try_consume`, but callers that log / report
+        *why* the consume failed get the reason captured under the same lock.
+        A separate :meth:`reject_reason` call after a failed
+        :meth:`try_consume` races refunds / hot reloads between the two lock
+        acquisitions and can attribute the wrong reason.
+        """
+        with self._lock:
+            if not consume_quota:
+                return True, None
+            reason = self._reject_reason_unlocked()
+            if reason is not None:
+                return False, reason
+            self._total_count += 1
+            self._last_ts = time.time()
+            return True, None
+
     def try_consume(self, *, consume_quota: bool = True) -> bool:
         """Atomic check + consume (B'4).
 
@@ -306,14 +325,7 @@ class DumpQuota:
         Allows exactly ``auto_max_times`` units (``total_count`` ends at N after
         N successful consumes; the N+1-st is ``quota_exceeded``).
         """
-        with self._lock:
-            if not consume_quota:
-                return True
-            if self._reject_reason_unlocked() is not None:
-                return False
-            self._total_count += 1
-            self._last_ts = time.time()
-            return True
+        return self.try_consume_reason(consume_quota=consume_quota)[0]
 
     def refund(self, *, consume_quota: bool = True) -> None:
         """Give back one unit when a consumed dump captured nothing.

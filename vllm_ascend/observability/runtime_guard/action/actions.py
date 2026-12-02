@@ -256,8 +256,11 @@ class DumpKvAction(Action):
                 )
 
         consume = bool(ctx.incident.consume_quota)
-        if not ctx.quota.try_consume(consume_quota=consume):
-            reason = ctx.quota.reject_reason(consume_quota=consume) or "quota_exceeded"
+        # Atomic consume + reason: a separate reject_reason() call could race
+        # a refund / hot reload between the two locks and log the wrong cause.
+        consumed, reject_reason = ctx.quota.try_consume_reason(consume_quota=consume)
+        if not consumed:
+            reason = reject_reason or "quota_exceeded"
             logger.warning(
                 "[runtime_guard dump_kv] %s req_id=%s type=%s",
                 reason,
