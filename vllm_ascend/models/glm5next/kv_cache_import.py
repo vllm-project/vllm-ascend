@@ -2,8 +2,10 @@
 """Optional import of a verified MLA basis for one prefill peer."""
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -28,7 +30,21 @@ def checked_basis(directory):
     return sign.astype("f4") / np.sqrt(np.float32(512)), gamma
 
 
-class IncomingMLA:
+logger = logging.getLogger(__name__)
+
+
+def create_cache_import_adapter(options, role):
+    basis = options.get("incoming_mla_basis_dir")
+    peer = options.get("incoming_mla_prefill_host")
+    backend = options.get("incoming_mla_backend")
+    if not any(value is not None for value in (basis, peer, backend)):
+        return None
+    if not basis or not peer or role != "kv_consumer":
+        raise ValueError("GLM53 MLA cache import requires a basis and prefill host on the consumer")
+    return Glm53CacheImporter(basis, peer, backend or "cpu")
+
+
+class Glm53CacheImporter:
     def __init__(self, directory, host, backend):
         self.host = host
         self.matrix, self.gamma = checked_basis(Path(directory))
@@ -51,6 +67,11 @@ class IncomingMLA:
             gamma = {k: torch.from_numpy(a).to(tensor.device) for k, a in self.gamma.items()}
             torch.npu.current_stream(tensor.device).synchronize()
             self.device_params[tensor.device] = matrix, gamma
+
+    def begin(self, remote_host: str, request_id: str):
+        if remote_host == self.host:
+            return Glm53CacheImport(self, request_id)
+        return None
 
     def plan(self, spans, idx, plane, blocks, pulls, offset, block_bytes, stride):
         key = idx, plane
@@ -95,3 +116,26 @@ class IncomingMLA:
         if rows:
             torch.npu.current_stream().synchronize()
         return rows
+
+
+class Glm53CacheImport:
+    """Plan a request-local import and complete it after the last byte is copied."""
+
+    def __init__(self, importer: Glm53CacheImporter, request_id: str):
+        self.importer = importer
+        self.request_id = request_id
+        self.spans: dict[tuple[int, int], set[int]] = {}
+
+    def add_span(self, layer_idx, plane, blocks, pulls, offset, block_bytes, stride):
+        self.importer.plan(self.spans, layer_idx, plane, blocks, pulls, offset, block_bytes, stride)
+
+    def complete(self):
+        if self.spans:
+            start = perf_counter()
+            rows = self.importer.apply(self.spans)
+            logger.info(
+                "GLM53 MLA cache import request=%s rows=%d ms=%.2f",
+                self.request_id,
+                rows,
+                (perf_counter() - start) * 1000,
+            )

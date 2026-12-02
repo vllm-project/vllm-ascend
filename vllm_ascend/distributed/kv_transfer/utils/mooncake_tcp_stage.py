@@ -10,7 +10,6 @@ import time
 from multiprocessing.connection import Client, Listener
 
 import torch
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_incoming_mla import IncomingMLA
 
 
 LOG = logging.getLogger(__name__)
@@ -46,11 +45,6 @@ class HostStage:
         self.key = bytes.fromhex(key)
         if len(self.key) != 32:
             raise ValueError("GLM_STAGE_KEY must contain 32 hex-encoded bytes")
-        basis = options.get("incoming_mla_basis_dir")
-        peer = options.get("incoming_mla_prefill_host")
-        if bool(basis) != bool(peer) or (basis and role != "kv_consumer"):
-            raise ValueError("Incoming MLA requires both a basis and a prefill host on the consumer")
-        self.incoming_mla = IncomingMLA(basis, peer, options.get("incoming_mla_backend", "cpu")) if basis else None
         self.host = hostname
         self.device = torch.npu.current_device()
         self.engine = TransferEngine()

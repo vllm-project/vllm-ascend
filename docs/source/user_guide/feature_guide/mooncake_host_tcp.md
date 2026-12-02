@@ -42,3 +42,10 @@ Pass these objects as `--kv-transfer-config`. The secret file contains the same 
 For a verified pair with different 512-dimensional MLA cache representations, the consumer uses the supplied matrix and per-layer factors from `glm53-mla-basis.npz` and its `expected.json` manifest. The optional import is scoped to the configured P address. Omit the three `incoming_mla_*` settings for a cache-compatible pair. The connector ships code and configuration examples. Operators supply credentials and pair-specific conversion data.
 
 The receive path handles fixed indexer tail pages, de-duplicates aliased transfer slots, and logs host staging, network read, H2D and MLA conversion timings. Scheduler and TP mapping follow upstream Mooncake. Hardware validation for an upstream build should include output parity, a long context request, and evidence that the consumer used host TCP.
+
+## Code ownership
+
+- The host TCP transport owns the shared host buffer, authenticated stage negotiation, TCP reads and device copies.
+- The opt-in connector owns KV routing and the GLM layout policy. It delegates optional cache imports through a request-local callback.
+- The GLM model cache importer owns basis verification, span validation, and the CPU/NPU coordinate transform. It completes after the TCP copy and before marking the request ready.
+- The existing SFA attention backend builds the local SMLA operator plan.

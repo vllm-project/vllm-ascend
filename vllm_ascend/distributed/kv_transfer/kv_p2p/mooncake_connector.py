@@ -59,7 +59,6 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )
@@ -432,11 +431,12 @@ class KVCacheRecvingThread(threading.Thread):
     _use_h2h_layout = False
 
     def _group_skip_kv_reformat(self, group_spec):
-        return (self._use_h2h_layout and group_spec.get("kv_cache_spec_type") == "AscendIndexerKPoolTailSpec") or (
-            MooncakeConnectorWorker._group_skip_kv_reformat(group_spec)
-        )
+        return MooncakeConnectorWorker._group_skip_kv_reformat(group_spec)
 
-    def _incoming_mla_for_peer(self, remote_host: str):
+    def _uses_unpartitioned_transfer_group(self, group_spec):
+        return False
+
+    def _begin_cache_import(self, remote_host: str, request_id: str):
         return None
 
     def _read_cache_ranges(self, session_id, local, remote, lengths, request_id):
@@ -860,8 +860,7 @@ class KVCacheRecvingThread(threading.Thread):
         remote_layer_name_to_idx = build_layer_name_to_metadata_idx(remote_kv_group2layeridx)
         session_id = f"{remote_host}:{remote_transfer_port}"
 
-        incoming_mla = self._incoming_mla_for_peer(remote_host)
-        mla_spans = {}
+        cache_import = self._begin_cache_import(remote_host, remote_request_id)
         req_start_time = time.perf_counter()
         src_list: list[int] = []
         dst_list: list[int] = []
@@ -879,9 +878,7 @@ class KVCacheRecvingThread(threading.Thread):
             first_layer_index, end_layer_index = self.pp_layer_indices[prefill_pp_rank]
             if self.vllm_config.speculative_config is not None and prefill_pp_rank == self._prefill_pp_size - 1:
                 end_layer_index += self.num_draft_layers
-            if self._use_h2h_layout and group_spec.get("kv_cache_spec_type") == "AscendIndexerKPoolTailSpec":
-                if self._prefill_pp_size != 1:
-                    raise ValueError("Mooncake fixed indexer tail transfer requires prefill PP=1")
+            if self._uses_unpartitioned_transfer_group(group_spec):
                 return layer_indices
             is_index_cache_plane = group_spec.get("kv_cache_spec_type") == "AscendSFAIndexerCacheSpec"
 
@@ -1057,9 +1054,9 @@ class KVCacheRecvingThread(threading.Thread):
                         src = src_layer_base_addr + local_block_id[0] * block_stride + inner_offset * inner_block_len
                         dst = dst_layer_base_addr + remote_block_id[0] * remote_block_stride
                         length = inner_block_len * len(local_block_id)
-                        if incoming_mla is not None:
-                            incoming_mla.plan(
-                                mla_spans, layer_idx, cache_idx, local_block_id, tp_num_need_pulls,
+                        if cache_import is not None:
+                            cache_import.add_span(
+                                layer_idx, cache_idx, local_block_id, tp_num_need_pulls,
                                 inner_offset, block_len, block_stride,
                             )
                         src_list.append(src)
@@ -1097,11 +1094,8 @@ class KVCacheRecvingThread(threading.Thread):
             )
             raise RuntimeError(f"Mooncake transfer failed, ret: {ret}")
 
-        if mla_spans and incoming_mla is not None:
-            mla_start = time.perf_counter()
-            rows = incoming_mla.apply(mla_spans)
-            logger.info("Mooncake MLA import request=%s rows=%d ms=%.2f",
-                        remote_request_id, rows, (time.perf_counter() - mla_start) * 1000)
+        if cache_import is not None:
+            cache_import.complete()
 
         req_end_time = time.perf_counter()
         req_transfer_elapsed = (req_end_time - req_start_time) * 1000
@@ -2198,8 +2192,11 @@ class MooncakeConnectorScheduler:
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods"""
 
-    _receive_thread_type = KVCacheRecvingThread
-    _use_h2h_layout = False
+    def _get_layout_metadata_index(self, layer_name, num_attn_module):
+        return None
+
+    def _create_receive_thread(self, *args, **kwargs):
+        return KVCacheRecvingThread(*args, **kwargs)
 
     def _create_transfer_engine(self, device_name):
         return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name)
@@ -2453,9 +2450,7 @@ class MooncakeConnectorWorker:
     def _get_spec_total_num_kv_heads(self, spec: Any, layer_idx: int) -> int | None:
         # AscendSFAIndexerCacheSpec inherits MLAAttentionSpec for scheduler
         # grouping, but remains a distinct key-only transfer layout.
-        if isinstance(spec, AscendSFAIndexerCacheSpec) or (
-            self._use_h2h_layout and isinstance(spec, AscendIndexerKPoolTailSpec)
-        ):
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
             return 1
         if isinstance(spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec)):
             return 1
@@ -2493,8 +2488,8 @@ class MooncakeConnectorWorker:
                 if "mtp" in layer_name or "eagle" in layer_name:
                     layer_idx = next_mtp_layer_idx
                     next_mtp_layer_idx += 1
-                elif self._use_h2h_layout and isinstance(self._get_layer_spec(layer_name), AscendIndexerKPoolTailSpec):
-                    layer_idx = 3 * self.total_layers + extract_layer_index(layer_name, num_attn_module)
+                elif (layout_index := self._get_layout_metadata_index(layer_name, num_attn_module)) is not None:
+                    layer_idx = layout_index
                 elif self._is_index_cache_layer(layer_name):
                     layer_idx = index_cache_plane_base + extract_layer_index(layer_name, num_attn_module)
                 else:
@@ -2831,7 +2826,7 @@ class MooncakeConnectorWorker:
             )
             self.kv_send_thread.start()
         else:
-            self.kv_recv_thread = self._receive_thread_type(
+            self.kv_recv_thread = self._create_receive_thread(
                 self.tp_rank,
                 self.tp_size,
                 self._prefill_pp_size,
@@ -3008,14 +3003,6 @@ class MooncakeConnectorWorker:
     ) -> tuple[list[int], list[int]]:
         """Map sequence token offsets to physical pages when the group has DCP=1."""
         group_id = self._get_kv_cache_group_id(group_idx, group_spec)
-        if self._use_h2h_layout and group_spec["kv_cache_spec_type"] == "AscendIndexerKPoolTailSpec":
-            local = list(meta.local_block_ids[group_id])
-            remote = list(meta.remote_block_ids[group_id])
-            if not local or meta.num_external_tokens <= 0:
-                return [], []
-            if len(local) != 1 or len(remote) != 1:
-                raise ValueError("Mooncake indexer tail requires one fixed page on each endpoint")
-            return local, remote
         if group_spec["kv_cache_spec_type"] == "MambaSpec":
             return list(meta.local_block_ids[group_id]), list(meta.remote_block_ids[group_id])
         local_ids = meta.local_block_ids[group_id]
