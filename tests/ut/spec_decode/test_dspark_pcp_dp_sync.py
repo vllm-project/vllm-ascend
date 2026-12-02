@@ -16,11 +16,12 @@ import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as module
 
 
+@pytest.mark.parametrize("native_config", [False, True])
 @pytest.mark.parametrize("embedding_tp,lmhead_tp", [(False, False), (True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("skip_drafts", [False, True, None])
 @pytest.mark.parametrize("is_profile,sync_present", [(False, True), (True, True), (False, False)])
 def test_dspark_vocab_tp_agrees_on_query_pass(
-    monkeypatch, embedding_tp, lmhead_tp, skip_drafts, is_profile, sync_present
+    monkeypatch, native_config, embedding_tp, lmhead_tp, skip_drafts, is_profile, sync_present
 ):
     spec = object.__new__(module.AscendDSparkSpeculator)
     spec.pcp_manager = None
@@ -28,14 +29,18 @@ def test_dspark_vocab_tp_agrees_on_query_pass(
     spec.draft_logits = None
     spec.input_buffers = SimpleNamespace(positions=torch.zeros(4, dtype=torch.int64))
     spec.max_num_tokens = 4
-    spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
+    parallel = SimpleNamespace()
+    if native_config:
+        parallel.embedding_tensor_parallel_size = 2 if embedding_tp else 1
+        parallel.lmhead_tensor_parallel_size = 2 if lmhead_tp else 1
+    spec.vllm_config = SimpleNamespace(parallel_config=parallel)
     batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.zeros(1, dtype=np.bool_))
     # A missing field is the supported release lane's pre-skip_drafts state.
     sync = SimpleNamespace(num_reqs=1)
     if skip_drafts is not None:
         sync.skip_drafts = skip_drafts
-    monkeypatch.setattr(module, "embedding_tp_enable", lambda: embedding_tp)
-    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: lmhead_tp)
+    monkeypatch.setattr(module, "embedding_tp_enable", lambda: embedding_tp and not native_config)
+    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: lmhead_tp and not native_config)
     monkeypatch.setattr(module, "build_attn_metadata_wrapper", nullcontext)
     monkeypatch.setattr(module, "build_attn_metadata_factory", lambda *a, **k: nullcontext())
     monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))

@@ -434,7 +434,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
+        parallel = self.vllm_config.parallel_config
+        if (
+            sync_state is not None
+            and not is_profile
+            and (
+                getattr(parallel, "lmhead_tensor_parallel_size", 1) > 1
+                or getattr(parallel, "embedding_tensor_parallel_size", 1) > 1
+                or lmhead_tp_enable()
+                or embedding_tp_enable()
+            )
+        ):
             # Fine-grained vocabulary collectives need the same query pass on
             # active and idle DP peers. The runner discards local K=0 drafts.
             if getattr(sync_state, "skip_drafts", False):

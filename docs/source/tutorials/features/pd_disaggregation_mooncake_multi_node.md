@@ -709,7 +709,8 @@ Modify `run_dp_template.sh` on each node.
       --quantization ascend \
       --no-enable-prefix-caching \
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --lmhead-tensor-parallel-size 16 \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeLayerwiseConnector",
@@ -761,7 +762,8 @@ Modify `run_dp_template.sh` on each node.
       --quantization ascend \
       --no-enable-prefix-caching \
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --lmhead-tensor-parallel-size 16 \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeLayerwiseConnector",
@@ -920,7 +922,8 @@ Modify `run_dp_template.sh` on each node.
       --quantization ascend \
       --no-enable-prefix-caching \
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --lmhead-tensor-parallel-size 16 \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",
@@ -972,7 +975,8 @@ Modify `run_dp_template.sh` on each node.
       --quantization ascend \
       --no-enable-prefix-caching \
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --lmhead-tensor-parallel-size 16 \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",

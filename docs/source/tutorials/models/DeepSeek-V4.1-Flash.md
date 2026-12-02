@@ -2953,16 +2953,13 @@ about 61.4 GiB of HBM in use at that setting, so higher values leave no
 headroom for the KV cache.
 
 For peak-performance benchmarking on the A3 Decode node, use four-way tensor
-parallelism for `lm_head`. Merge the following entry into the existing
-`--additional-config` JSON object:
+parallelism for `lm_head`. Add the upstream option to the Decode launch command:
 
-```json
-{
-    "finegrained_tp_config": {
-        "lmhead_tensor_parallel_size": 4
-    }
-}
+```shell
+--lmhead-tensor-parallel-size 4
 ```
+
+This requires a vLLM build containing upstream vocabulary TP support.
 
 Use these Decode scheduling limits with the configuration above:
 

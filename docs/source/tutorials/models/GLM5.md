@@ -822,7 +822,8 @@ if __name__ == "__main__":
                         "ascend_local_comm_res_path": "/etc/hixlep"
                 }
             }' \
-            --additional-config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": "True", "recompute_scheduler_enable": "True", "finegrained_tp_config": {"lmhead_tensor_parallel_size":8}}'
+            --lmhead-tensor-parallel-size 8 \
+            --additional-config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": "True", "recompute_scheduler_enable": "True"}'
         ```
 
     4. Decode node 1
@@ -889,7 +890,8 @@ if __name__ == "__main__":
                         "ascend_local_comm_res_path": "/etc/hixlep"
                 }
             }' \
-            --additional-config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": "True", "recompute_scheduler_enable": "True", "finegrained_tp_config": {"lmhead_tensor_parallel_size":8}}'
+            --lmhead-tensor-parallel-size 8 \
+            --additional-config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": "True", "recompute_scheduler_enable": "True"}'
         ```
 
 Once the preparation is done, you can start the server with the following command on each node:

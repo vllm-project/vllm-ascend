@@ -1271,7 +1271,8 @@ layerwise setting and topology.
               }' \
               --kv-cache-dtype fp8 \
               --attention_config.indexer_kv_dtype fp8 \
-              --additional-config '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":8}, "enable_mlapo": true, "enable_shared_expert_dp": true}'
+              --lmhead-tensor-parallel-size 8 \
+              --additional-config '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "multistream_overlap_shared_expert": true, "enable_mlapo": true, "enable_shared_expert_dp": true}'
             ```
 
     ###### Start the Engines
@@ -2889,6 +2890,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 }' \
               --kv-cache-dtype fp8 \
               --attention_config.indexer_kv_dtype fp8 \
+              --lmhead-tensor-parallel-size 8 \
               --additional-config '{
                   "weight_nz_mode": 1,
                   "enable_cpu_binding": true,
@@ -2902,10 +2904,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                   },
                   "multistream_overlap_shared_expert": true,
                   "enable_mlapo": true,
-                  "enable_shared_expert_dp": true,
-                  "finegrained_tp_config": {
-                    "lmhead_tensor_parallel_size": 8
-                  }
+                  "enable_shared_expert_dp": true
                 }'
             ```
 

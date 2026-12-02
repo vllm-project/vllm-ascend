@@ -225,11 +225,13 @@ After the instance starts, check which knobs passed startup validation:
    grep "finegrained_tp_config enabled" <serve-log>
    ```
 
-   Check the upstream engine configuration for Scenario 1 (these are no longer logged as Ascend fine-grained options):
+   For Scenario 1, inspect the upstream engine configuration in the startup log:
 
-   ```output
-   embedding_tensor_parallel_size=4, lmhead_tensor_parallel_size=4
+   ```bash
+   grep -E 'embedding_tensor_parallel_size|lmhead_tensor_parallel_size' <serve-log>
    ```
+
+   Check that both upstream factors are `4`. They are logged separately from the Ascend fine-grained summary.
 
    Expected output (Scenario 2):
 
@@ -265,7 +267,7 @@ After the instance starts, check which knobs passed startup validation:
 
 ## Configuration Parameters
 
-All knobs live under `finegrained_tp_config` inside `--additional-config`. The default `1` disables a knob.
+The Ascend-specific knobs listed below live under `finegrained_tp_config` inside `--additional-config`. Embedding and LM head TP use the upstream `--embedding-tensor-parallel-size` and `--lmhead-tensor-parallel-size` options. All factors default to `1`, which disables the corresponding split.
 
 | Parameter | Type | Default | Required | Value Range | Description |
 |-----------|------|---------|----------|-------------|-------------|

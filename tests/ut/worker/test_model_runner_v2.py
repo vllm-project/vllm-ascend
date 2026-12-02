@@ -54,8 +54,14 @@ def _make_runner(*args, **kwargs):
     )
     runner.vllm_config = SimpleNamespace(
         kv_transfer_config=None,
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            embedding_tensor_parallel_size=1,
+            lmhead_tensor_parallel_size=1,
+        ),
     )
+    runner.parallel_config = runner.vllm_config.parallel_config
     runner.max_num_tokens = 16
     runner.max_num_reqs = 16
     runner.model_config = SimpleNamespace(
@@ -912,7 +918,9 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.compilation_config.static_forward_context = {}
     runner.compilation_config.mode = CompilationMode.NONE
     runner.req_states = Mock()
-    runner.parallel_config = SimpleNamespace(enable_batch_sharded_sampling=False)
+    runner.parallel_config = SimpleNamespace(
+        enable_batch_sharded_sampling=False, embedding_tensor_parallel_size=1, lmhead_tensor_parallel_size=1
+    )
     runner.eplb = Mock(
         maybe_register_model=Mock(return_value=False), maybe_register_speculator=Mock(return_value=False)
     )
@@ -1454,8 +1462,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
         oproj_tensor_parallel_size=0,
-        lmhead_tensor_parallel_size=0,
-        embedding_tensor_parallel_size=0,
         mlp_tensor_parallel_size=0,
     )
     # The old group exposes no private backend API.
@@ -1553,8 +1559,6 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
         oproj_tensor_parallel_size=0,
-        lmhead_tensor_parallel_size=0,
-        embedding_tensor_parallel_size=0,
         mlp_tensor_parallel_size=0,
     )
     spec_pp = SimpleNamespace(needs_aux_hidden_states=True)
