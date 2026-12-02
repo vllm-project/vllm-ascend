@@ -8,15 +8,21 @@ from dataclasses import replace
 from typing import Any
 
 import torch
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import (
     HiSparseHotSpec,
     HiSparseResidentSpec,
     KVCacheConfig,
     KVCacheSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
     UniformTypeKVCacheSpecs,
 )
 
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+
+# Ascend PA_BSND requires block_size >= 16 and divisible by 16.
+PA_BLOCK_ALIGNMENT = 16
 
 
 def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> list[AlignedKVCacheTensor]:
@@ -81,17 +87,19 @@ def align_hisparse_indexer_specs(
     *,
     packed_row_bytes: int | None = None,
 ) -> dict[str, KVCacheSpec]:
-    """Declare dense indexer-page addressing to Core's shared-slab planner.
+    """Declare dense indexer-page and C8 sub-page alignment to Core's planner.
 
     Core includes this alignment when sizing each physical device block, before
-    choosing the block count. Source MLA specs and their host layout stay intact.
+    choosing the block count. Non-sparse source MLA specs and host layout stay
+    intact.
     """
     if packed_row_bytes is not None and packed_row_bytes <= 0:
         raise ValueError("HiSparse packed row width must be positive")
     aligned = {}
     for name, spec in specs.items():
-        alignment = spec.get_block_stride_alignment()
-        updates = {}
+        current = spec.get_block_stride_alignment()
+        alignment = current
+        updates: dict[str, Any] = {}
         if isinstance(spec, AscendSFAIndexerCacheSpec):
             _validate_indexer_spec(spec)
             if spec.cache_sparse_li_c8:
@@ -105,7 +113,23 @@ def align_hisparse_indexer_specs(
             # Core derives these synthetic specs without the source row alignment.
             # Declare it before shared-slab sizing, never round runtime addresses.
             alignment = math.lcm(alignment, packed_row_bytes)
-        if alignment != spec.get_block_stride_alignment():
+        elif (
+            packed_row_bytes is not None
+            and isinstance(spec, MLAAttentionSpec)
+            and spec.cache_role is SparseCacheRole.SPARSE
+            and spec.block_size >= PA_BLOCK_ALIGNMENT
+            and spec.block_size % PA_BLOCK_ALIGNMENT == 0
+        ):
+            # Declare 16-row C8 PA_BSND sub-page alignment on sparse MLA specs
+            # so Core propagates it when deriving HiSparseHotSpec.
+            existing = spec.block_stride_alignment
+            if existing is None or isinstance(existing, MultipleOf):
+                target = MultipleOf(math.lcm(existing.base if existing is not None else 1, PA_BLOCK_ALIGNMENT))
+                if target != existing:
+                    updates["block_stride_alignment"] = target
+            else:
+                alignment = math.lcm(alignment, PA_BLOCK_ALIGNMENT * packed_row_bytes)
+        if alignment != current:
             updates["block_stride_alignment"] = alignment
         aligned[name] = replace(spec, **updates) if updates else spec
     return aligned

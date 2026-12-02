@@ -643,12 +643,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
-                # Quantized KPool peers can have different page padding. Always
-                # publish K and scale separately so their descriptors agree.
-                separate_indexer_scale = isinstance(spec, AscendIndexerKPoolSpec) and spec.scale_dim > 0
+                # Peers may store indexer K and scales separately or use different
+                # page padding. Publish one descriptor per component in both cases.
+                separate_indexer_components = isinstance(spec, AscendSFAIndexerCacheSpec) or (
+                    isinstance(spec, AscendIndexerKPoolSpec) and spec.scale_dim > 0
+                )
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and not separate_indexer_scale
+                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and not separate_indexer_components
                     else None
                 )
                 if shared_page_metadata is not None and _is_component_major_mla_binding(spec, caches):
