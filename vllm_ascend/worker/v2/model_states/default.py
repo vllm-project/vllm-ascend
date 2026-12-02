@@ -81,6 +81,7 @@ class AscendModelState(DefaultModelState):
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
+    encoder_only_prefill: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -452,6 +453,8 @@ class AscendModelState(DefaultModelState):
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
+        if self.encoder_only_prefill:
+            model_inputs["encoder_only_prefill"] = True
         return model_inputs
 
     def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:
@@ -661,6 +664,7 @@ class AscendModelState(DefaultModelState):
         if self.device_metadata is not None:
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
+        encoder_only_prefill = self.encoder_only_prefill
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
         self.attn_metadata = build_metadata(
             attn_groups=attn_groups,
@@ -700,10 +704,12 @@ class AscendModelState(DefaultModelState):
             common_metadata_callback=(
                 lambda group_id, common: self._decoder_replay_common_metadata.__setitem__(group_id, common)
             )
-            if self.decoder_replay is not None or (xlite_cfg is not None and xlite_cfg.enabled)
+            if (self.decoder_replay is not None and not encoder_only_prefill)
+            or (xlite_cfg is not None and xlite_cfg.enabled)
             else None,
         )
-        self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
+        if not encoder_only_prefill:
+            self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
         restored = False
         if restore_copy_sfa_tails:
             manager = get_sparse_kv_offload_manager()
