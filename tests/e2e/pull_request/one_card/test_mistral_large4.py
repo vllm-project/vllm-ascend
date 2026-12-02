@@ -31,6 +31,7 @@ pytestmark = pytest.mark.skipif(
 NUM_LAYERS = 8
 VOCAB_SIZE = 4096
 PROMPT_LENGTH = 64
+PROMPT_OFFSETS = (1, 2)
 OUTPUT_TOKENS = 8
 NUM_LOGPROBS = 5
 LOGPROB_ATOL = 1e-5
@@ -217,16 +218,20 @@ def _generate(runner: VllmRunner) -> list[tuple[list[int], list[dict]]]:
         ignore_eos=True,
         detokenize=False,
     )
-    prompts = [{"prompt_token_ids": [(7 * i + offset) % VOCAB_SIZE for i in range(PROMPT_LENGTH)]} for offset in (1, 2)]
+    prompts = [
+        {"prompt_token_ids": [(7 * i + offset) % VOCAB_SIZE for i in range(PROMPT_LENGTH)]} for offset in PROMPT_OFFSETS
+    ]
     outputs = runner.model.generate(prompts, params, use_tqdm=False)
     return [(list(output.outputs[0].token_ids), output.outputs[0].logprobs) for output in outputs]
 
 
 def _assert_replay_matches(baseline, replay) -> None:
+    assert len(baseline) == len(replay) == len(PROMPT_OFFSETS)
     for (baseline_ids, baseline_logprobs), (replay_ids, replay_logprobs) in zip(baseline, replay):
         assert len(baseline_ids) == OUTPUT_TOKENS
         assert all(0 <= token < VOCAB_SIZE for token in baseline_ids)
         assert baseline_ids == replay_ids
+        assert len(baseline_logprobs) == len(replay_logprobs) == OUTPUT_TOKENS
         for step, (baseline_topk, replay_topk) in enumerate(zip(baseline_logprobs, replay_logprobs)):
             assert baseline_topk.keys() == replay_topk.keys(), f"top-k token mismatch at decode step {step}"
             for token_id, baseline_value in baseline_topk.items():
