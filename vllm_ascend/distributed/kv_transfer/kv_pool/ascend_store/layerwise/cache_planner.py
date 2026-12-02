@@ -82,8 +82,6 @@ def get_layerwise_gva_config(kv_transfer_config: Any) -> dict[str, Any] | None:
 
 def get_layerwise_offload_config(kv_transfer_config: Any) -> dict[str, Any] | None:
     """Find a layerwise store with an explicit shared-buffer count."""
-    # TODO(bowgneo): Mooncake support for shared-buffer offload is pending. Detect the
-    # request from config regardless of backend.
     extra_config = get_layerwise_ascend_store_config(kv_transfer_config)
     if extra_config is not None and extra_config.get("layerwise_num_shared_buffers") is not None:
         return extra_config
@@ -302,10 +300,16 @@ def plan_layerwise_cache_reuse(
     if not layout.has_layer_reuse:
         return None
     backend_name = str(extra_config.get("backend", "mooncake")).strip().lower()
-    if backend_name != "memcache":
+    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    model_type = getattr(text_config, "model_type", None)
+    # The Mooncake block-key offload path supports the GLM-5.3 reuse layouts.
+    mooncake_offload_supported = model_type in ("glm5_next_text", "glm_moe_dsa")
+    supported_backends = ("memcache", "mooncake") if mooncake_offload_supported else ("memcache",)
+    if backend_name not in supported_backends:
+        choices = " or ".join(supported_backends)
         raise ValueError(
-            "Layerwise shared-buffer offload requires the memcache backend. "
-            "Set backend to 'memcache' or remove layerwise_num_shared_buffers."
+            f"Layerwise shared-buffer offload requires the {choices} backend. "
+            "Select a supported backend or remove layerwise_num_shared_buffers."
         )
 
     for name in layout.reused_cache_names:

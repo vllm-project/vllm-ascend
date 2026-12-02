@@ -72,7 +72,7 @@ def test_batched_graph_state_replay_reads_current_group_ids(width, reset_spec):
 
 @pytest.mark.parametrize(
     "num_groups,max_reqs,num_reqs,slots,seq_dtype",
-    [(3, 33, 1, 3, torch.int64), (24, 64, 17, 4, torch.int32)],
+    [(3, 33, 1, 3, torch.int64), (24, 64, 17, 4, torch.int32), (24, 33, 32, 4, torch.int32)],
 )
 def test_aligned_state_indices_aclgraph_replay(num_groups, max_reqs, num_reqs, slots, seq_dtype):
     torch.npu.set_device(0)

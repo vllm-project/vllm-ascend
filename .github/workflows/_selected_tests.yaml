@@ -307,6 +307,25 @@ jobs:
           uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261126"
           python3 -c "import fla_npu.ops.ascendc"
 
+      - name: Install A5 TileLang
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        timeout-minutes: 10
+        run: |
+          set -eo pipefail
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          tilelang_packages=(
+            'tilelang==0.1.15'
+            'apache-tvm-ffi==0.1.12'
+          )
+          mkdir -p "$RUNNER_TEMP/tilelang-a5"
+          python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
+            --index-url https://pypi.org/simple \
+            --report "$RUNNER_TEMP/tilelang-a5/manifest.json" "${tilelang_packages[@]}"
+          python3 -m pip install "${tilelang_packages[@]}" \
+            "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
+            "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')"
+          cat "$RUNNER_TEMP/tilelang-a5/manifest.json"
+
       - name: Build MemFabric AccOffload for sparse KV lifecycle test
         if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}
         timeout-minutes: 15

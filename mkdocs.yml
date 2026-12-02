@@ -317,6 +317,7 @@ nav:
         - user_guide/feature_guide/kv_cache_pool_ascend_store.md
         - user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md
         - user_guide/feature_guide/mooncake_hybrid_attention.md
+        - user_guide/feature_guide/mooncake_sfa_v2.md
         - user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md
         - user_guide/feature_guide/kvpp.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
@@ -348,6 +349,7 @@ nav:
         - developer_guide/contribution/e2e_ci_test.md
         - developer_guide/contribution/dependency_version_management.md
         - developer_guide/contribution/triton_operators.md
+        - developer_guide/contribution/contributing_tilelang_operators.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md

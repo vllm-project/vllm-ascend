@@ -45,6 +45,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
+    create_kv_pool_scheduler,
     create_kv_pool_worker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
@@ -55,8 +56,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import LayerBatchBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+    KVCacheStoreLayerSendingThread,
+    LayerBatchBuilder,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LayerBatchReqMeta,
     LayerBlockRange,
     LayerTransferTask,
     SharedBlockData,
@@ -179,10 +184,11 @@ def make_worker(
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
     if pp_partition is not None:
+        pcp_stride = tp_size * pcp_size
         config.parallel_config.pipeline_parallel_size = len(pp_partition)
         config.model_config.get_layers_start_end_indices.side_effect = lambda parallel: (
-            sum(pp_partition[: parallel.rank // tp_size]),
-            sum(pp_partition[: parallel.rank // tp_size + 1]),
+            sum(pp_partition[: parallel.rank // pcp_stride]),
+            sum(pp_partition[: parallel.rank // pcp_stride + 1]),
         )
         config.model_config.get_total_num_hidden_layers.return_value = sum(pp_partition)
         config.model_config.compute_hash.return_value = "test-model-config"
@@ -192,6 +198,7 @@ def make_worker(
         config.model_config.compile_factors.side_effect = lambda: {"identity": config.model_config.compute_hash()}
         config.cache_config.compile_factors.side_effect = lambda: {"identity": config.cache_config.compute_hash()}
         config.cache_config.cache_dtype = "auto"
+        config.attention_config.indexer_kv_dtype = "auto"
         config.speculative_config = None
     config.additional_config = {"enable_kvpp": use_kvpp}
     config.kv_transfer_config.kv_role = kv_role
@@ -576,8 +583,23 @@ class TestPCPPoolWorker(unittest.TestCase):
                     worker._start_kv_transfer_threads()
                     self.assertEqual(send_thread.call_args.args[5], pcp_rank)
                     self.assertEqual(send_thread.call_args.args[6], pcp_size)
+                    self.assertEqual(recv_thread.call_args.args[3], worker.tp_rank)
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
+
+        with self.subTest(layout="hisparse"):
+            worker = make_worker(
+                self,
+                kv_role="kv_both",
+                pcp_size=2,
+                pcp_rank=1,
+                tp_size=4,
+                tp_rank=2,
+                extra_config={"load_async": True},
+            )
+            worker.kv_cache_config.hisparse_host_num_blocks = 8
+            worker._start_kv_transfer_threads()
+            self.assertEqual(recv_thread.call_args.args[3], 6)
 
 
 class TestDFlashLayerwiseKV(unittest.TestCase):
@@ -787,6 +809,108 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Target KV hooks"):
             worker.load_dflash_draft_kv()
 
+    def test_dspark_saves_after_propose_with_or_without_query_hooks(self):
+        for num_speculative_tokens in (0, 7):
+            with self.subTest(num_speculative_tokens=num_speculative_tokens):
+                worker = self.make_worker(
+                    dspark=True,
+                    draft_names=[f"draft.layers.{layer}.self_attn.swa_cache" for layer in range(4, 6)],
+                )
+                sender = MagicMock(spec=KVCacheStoreLayerSendingThread)
+                worker.kv_send_thread = sender
+                sender.build_shared_data.return_value = SharedBlockData(
+                    block_ids_arr=np.asarray([0, 1]),
+                    block_gvas_arr=np.asarray([100, 200]),
+                    req_ids=["r1"],
+                    is_last_chunks=[True],
+                    save_keys=["key0", "key1"],
+                )
+                metadata = AscendConnectorMetadata(set())
+                connector = AscendStoreConnector.__new__(AscendStoreConnector)
+                connector.use_layerwise = connector.can_put = True
+                connector.connector_worker = worker
+                connector._loaded_layer = None
+                connector._mamba_state = None
+                connector.has_connector_metadata = lambda: True
+                connector._get_connector_metadata = MagicMock(return_value=metadata)
+                worker.layer_save_tasks = [[LayerTransferTask(layer_id=layer, block_ranges=[])] for layer in range(6)]
+                worker._build_shared_save_data()
+                for layer in range(4):
+                    connector.save_kv_layer(f"model.layers.{layer}.attn", None, None)
+                connector.finish_forward()
+                with patch.object(worker, "_wait_for_final_layer_save"):
+                    if num_speculative_tokens:
+                        # DSpark attention and its SWA cache use different names.
+                        with patch.object(worker, "wait_for_layer_load") as load:
+                            for layer in range(4, 6):
+                                name = f"draft.layers.{layer}.self_attn.attn"
+                                connector.wait_for_layer_load(name)
+                                connector.save_kv_layer(name, None, None)
+                            load.assert_not_called()
+                    self.assertEqual(worker.kv_send_thread.add_request.call_count, 4)
+                    connector.wait_for_save()
+                    connector.wait_for_save()
+                submitted = [call.args[0][0] for call in worker.kv_send_thread.add_request.call_args_list]
+                self.assertEqual([task.layer_id for task in submitted], list(range(6)))
+                self.assertEqual(submitted[-1].write_finish_keys, ["key0", "key1"])
+                self.assertEqual([event.record.call_count for event in worker.sync_save_events], [1] * 6)
+                # Exercise the actual sender publication path, mocking device I/O.
+                order: list[str] = []
+                sender.save_disabled = threading.Event()
+                sender.sync_save_events = worker.sync_save_events
+                sender.write_results = {}
+                sender.max_transfer_blocks = sender.max_transfer_bytes = 0
+                builder = MagicMock()
+                builder.build_addrs.return_value = LayerBatchReqMeta(
+                    req_ids=["r1"],
+                    layer_id=0,
+                    addr_array=np.asarray([10, 20]),
+                    size_array=np.asarray([16, 16]),
+                    gvas_array=np.asarray([100, 200]),
+                )
+                sender.group_builders = [builder]
+                sender._batch_copy_with_limits = MagicMock(
+                    side_effect=lambda *args, order=order: order.append("copy") or 0
+                )
+                sender.m_store = MagicMock()
+                sender.m_store.batch_write_finish.side_effect = lambda *args, order=order: (
+                    order.append("finish") or [0, 0]
+                )
+                for task in submitted:
+                    self.assertTrue(KVCacheStoreLayerSendingThread._copy_gva_layers(sender, [task]))
+                self.assertEqual(order, ["copy"] * 6 + ["finish"])
+                sender.m_store.batch_write_finish.assert_called_once_with(["key0", "key1"], [0, 0])
+                self.doCleanups()
+
+    def test_dspark_companion_cache_keeps_draft_ownership(self):
+        worker = self.make_worker(dspark=True)
+        self.assertEqual(worker.dflash_draft_layer_indices, frozenset({4, 5}))
+        worker.configure_dspark_prefix_cache(MagicMock())
+        self.assertIsNone(worker._dflash_draft_start_layer)
+        self.assertFalse(worker.dflash_draft_layer_indices)
+        self.assertEqual(worker.num_layers, 4)
+
+    def test_dspark_no_forward_and_load_only_do_not_save(self):
+        worker = self.make_worker(kv_role="kv_consumer", dspark=True)
+        with patch.object(worker, "wait_for_layer_load") as load:
+            worker.load_dflash_draft_kv()
+            load.assert_not_called()
+        self.assertFalse(worker._dflash_save_pending)
+        worker.current_layer = worker.next_layer_to_submit = 4
+        restored: list[int] = []
+        worker.external_slot_release_waiter = restored.append
+        worker.load_dflash_draft_kv()
+        worker.save_dflash_draft_kv(AscendConnectorMetadata(set()))
+        self.assertEqual(restored, [4, 5])
+        worker.kv_send_thread.add_request.assert_not_called()
+        self.assertTrue(all(event.record.call_count == 0 for event in worker.sync_save_events))
+
+    def test_dspark_reuse_keeps_draft_outside_ordinary_pool(self):
+        worker = self.make_worker(dspark=True, reuse=True)
+        self.assertIsNone(worker._dflash_draft_start_layer)
+        self.assertFalse(worker.dflash_draft_layer_indices)
+        self.assertEqual(worker.num_layers, 4)
+
 
 class TestLayerwiseAttentionSave(unittest.TestCase):
     def make_worker(self):
@@ -954,6 +1078,92 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
 
 
 class TestKVPPPoolWorker(unittest.TestCase):
+    @patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "42,36"})
+    def test_memcache_layerwise_prefix_hits_after_every_kvpp_owner_publishes(self):
+        published: set[str] = set()
+        block_hash = b"prefix"
+
+        def publish(keys, statuses):
+            published.update(keys)
+            return statuses
+
+        # Save PP0/PCP1 last so the scheduler can observe exactly one missing shard.
+        stages = ((1, 42, 36), (0, 0, 42))
+        for stage, start, num_layers in stages:
+            names = [f"model.layers.{layer}.attn" for layer in range(start, start + num_layers)]
+            spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
+            caches = {name: torch.zeros((4, 16, 8)) for name in names}
+            for rank in (0, 2, 3, 4, 5, 6, 7, 1):
+                with self.subTest(stage=stage, rank=rank):
+                    cache_config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(names, spec)], num_blocks=4)
+                    worker = make_worker(
+                        self,
+                        use_mla=True,
+                        use_kvpp=True,
+                        pcp_rank=rank,
+                        pcp_size=8,
+                        pp_rank=stage,
+                        pp_size=2,
+                        pp_partition=[42, 36],
+                        num_layers=num_layers,
+                        kv_cache_config=cache_config,
+                        use_layerwise=True,
+                        extra_config={"backend": "memcache"},
+                    )
+                    self.addCleanup(worker.shutdown)
+                    store = worker.m_store
+                    store.batch_is_exist.side_effect = lambda keys: [int(key in published) for key in keys]
+                    store.batch_alloc.return_value = [1 << 20]
+                    store.store.batch_copy.return_value = 0
+                    store.batch_write_finish.side_effect = publish
+                    worker.register_kv_caches(caches)
+                    request = ReqMeta(
+                        req_id="req",
+                        token_len_chunk=17,
+                        save_end_token=16,
+                        block_ids_by_group=[[1]],
+                        block_ids_by_group_np=[np.asarray([1])],
+                        block_hashes=[block_hash],
+                        can_save=True,
+                    )
+                    metadata = AscendConnectorMetadata(preempted_req_ids=set())
+                    metadata.add_request(request)
+                    worker.prepare_layerwise_step(metadata)
+                    if (stage, rank) == (0, 0):
+                        self.assertFalse(worker.layer_save_tasks[6])  # PCP0 registers only layers 0 through 5.
+
+                    if (stage, rank) == (0, 1):
+                        with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
+                            scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
+                        store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
+                        hit_request = SimpleNamespace(
+                            request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
+                        )
+                        self.assertEqual(len(published), 15)
+
+                        # PCP1 owns layers 6 through 11 in PP0. Block publication until layer 11 is saved.
+                        for _ in range(11):
+                            worker.save_kv_layer(metadata)
+                        events = worker.layer_save_finished_events
+                        self.assertTrue(events[10].wait(timeout=5))
+                        self.assertFalse(events[11].is_set())
+                        store.batch_write_finish.assert_not_called()
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (0, False))
+
+                        worker.save_kv_layer(metadata)
+                        self.assertTrue(events[11].wait(timeout=5))
+                        self.assertFalse(events[41].is_set())
+                        self.assertEqual(store.store.batch_copy.call_count, 6)
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (16, False))
+                        self.assertCountEqual(store.batch_is_readable.call_args.args[0], published)
+
+                    while worker.current_layer < num_layers:
+                        worker.save_kv_layer(metadata)
+                    worker.wait_for_previous_save()
+                    owner_key = f"llama-7b@pp{stage}@{block_hash.hex()}@{rank}"
+                    store.batch_write_finish.assert_called_once_with([owner_key], [0])
+                    self.doCleanups()
+
     def test_load_completion_is_shared_and_reset_at_step_binding(self):
         worker = make_worker(self, tp_size=2, use_mla=True, use_kvpp=True, use_layerwise=True)
         worker._global_to_local_layer = {9: 0, 10: 1}
@@ -1996,6 +2206,25 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
 
         keys, addrs, sizes = worker.m_store.get.call_args.args
         self.assertEqual((len(keys), addrs, sizes), (1, [[1000]], [[160]]))
+
+    def test_sync_load_failure_is_reported_by_worker(self):
+        for ret in ([1], None):
+            with self.subTest(ret=ret):
+                worker = self._make_worker(extra_config={"backend": "mooncake", "load_async": False})
+                worker.m_store.get = MagicMock(return_value=ret)
+                worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
+                req = ReqMeta(
+                    req_id="r1",
+                    token_len_chunk=16,
+                    block_ids=[7],
+                    block_hashes=["h0"],
+                    load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
+                )
+                meta = AscendConnectorMetadata(set())
+                meta.add_request(req)
+                worker.start_load_kv(meta)
+                self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
+                self.assertEqual(worker.get_block_ids_with_load_errors(), set())
 
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreRecvingThread.start",
@@ -4749,6 +4978,45 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
             request.load_masks = load_masks
         return request
 
+    def test_window_save_limits_checkpoint_to_save_range(self):
+        worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+        worker.hash_block_size = 16
+        ids = np.asarray([10, 11, 12, 0, 14, 15, 16])
+        checkpoint = [True, True, False, True, True, True]
+        for start, end, previous_step, selected in (
+            (16, 80, False, [4, 5, 6]),  # External prefix clamps the save start.
+            (16, 80, True, [1, 4, 5, 6]),  # Continuation keeps its own save start.
+            (0, 144, True, [0, 1, 4, 5, 6]),  # Clip to the checkpoint and block table.
+            (80, 80, True, [5, 6]),  # Empty save range still retains the live window.
+        ):
+            with self.subTest(start=start, end=end, previous_step=previous_step):
+                request = self._make_request(
+                    save_start_token=start,
+                    save_end_token=end,
+                    load_spec=LoadSpec(0, 32, True, layerwise_previous_step=previous_step),
+                )
+                masks = [checkpoint]
+                worker._apply_sliding_window_masks(request, [(0, 16, ids, slice(5, 7))], masks, include_checkpoint=True)
+                expected = np.zeros(len(ids), dtype=np.bool_)
+                expected[selected] = True
+                np.testing.assert_array_equal(masks[0], expected)
+                self.assertEqual(checkpoint, [True, True, False, True, True, True])
+
+    def test_window_mask_without_checkpoint_or_on_load(self):
+        worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+        worker.hash_block_size = 16
+        request = self._make_request(save_end_token=32)
+        windows = [(0, 16, np.asarray([10, 0, 0, 13]), slice(2, 4))]
+        for include_checkpoint, checkpoint, expected in (
+            (True, None, [True, False, False, True]),
+            (True, [], [False, False, False, True]),
+            (False, [True] * 4, [False, False, False, True]),
+        ):
+            with self.subTest(include_checkpoint=include_checkpoint, checkpoint=checkpoint):
+                masks = [checkpoint]
+                worker._apply_sliding_window_masks(request, windows, masks, include_checkpoint=include_checkpoint)
+                np.testing.assert_array_equal(masks[0], expected)
+
     def test_compute_reachable_store_masks_fallbacks(self):
         worker = self._make_worker()
         request = self._make_request()
@@ -4758,7 +5026,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         self.assertIsNone(worker._compute_reachable_store_masks(self._make_request(save_end_token=60)))
 
         worker.token_database.store_mask = MagicMock(side_effect=AssertionError("unaligned"))
-        self.assertIsNone(worker._compute_reachable_store_masks(request))
+        with self.assertRaisesRegex(RuntimeError, "Invalid pool store mask"):
+            worker._compute_reachable_store_masks(request)
 
         expected = ([False, True],)
         worker.token_database.store_mask = MagicMock(return_value=expected)
