@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Optional DeepGEMM output projection for DeepSeek V4.1 decode."""
+"""Optional DeepGEMM output projection for DeepSeek V4.1."""
 
 import torch
 import torch_npu
@@ -9,8 +9,8 @@ from vllm.config import get_current_vllm_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import is_deepseek_v41, oproj_tp_enable
 
-# Validated graph sizes for the target and draft. Other graphs use ordinary Wo.
-_DECODE_ROWS = (192, 256)
+# Limit JIT specialization to the two measured token counts on either service role.
+_COMPILED_ROWS = (192, 256)
 
 
 def prepare_wo_weight(layer) -> None:
@@ -20,9 +20,6 @@ def prepare_wo_weight(layer) -> None:
     if (
         not is_950()
         or not is_deepseek_v41(config.model_config.hf_config)
-        or config.kv_transfer_config is None
-        or not config.kv_transfer_config.is_kv_consumer
-        or config.model_config.enforce_eager
         or parallel.tensor_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
@@ -41,7 +38,7 @@ def prepare_wo_weight(layer) -> None:
     else:
         return
 
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
+    from vllm_ascend.ops.deepgemm import load_deepgemm
 
     if load_deepgemm().get_num_sms() != 32:
         return
@@ -65,7 +62,7 @@ def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor) -> bool:
     """Consume BF16 after inverse RoPE and write BF16 into the caller's output."""
     m = x.shape[0]
     if (
-        m not in _DECODE_ROWS
+        m not in _COMPILED_ROWS
         or not projector.support_fp8_attention
         or projector.enable_pcp_o_proj_weight_sharding
         or x.device.type != "npu"
@@ -83,7 +80,7 @@ def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor) -> bool:
     if wo_a is None or wo_b is None or any(t.device != x.device for t in (out, *wo_a, *wo_b)):
         return False
 
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
+    from vllm_ascend.ops.deepgemm import load_deepgemm
 
     fp8, scale = torch_npu.npu_dynamic_mx_quant(x.view(m, 8, 4096), dst_type=torch.float8_e4m3fn)
     load_deepgemm().experimental.v41f_wv_o_proj((fp8, pack_activation_scale(scale)), wo_a, wo_b, out)
