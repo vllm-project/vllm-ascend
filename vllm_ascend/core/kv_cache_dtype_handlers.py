@@ -91,6 +91,12 @@ class Hif8AscendHandler:
 
 @register_kv_cache_dtype("fp4")
 class Fp4AscendHandler:
+    """Packed FP4 KV cache payload stored as raw ``torch.uint8`` bytes.
+
+    The SFA FP4 path owns the in-page layout: one row per token holds packed
+    FLOAT4_E2M1 values plus inline group scales. The generic dtype/quant-mode
+    tables therefore only need to expose the byte storage.
+    """
 
     name = "fp4"
 
@@ -102,14 +108,10 @@ class Fp4AscendHandler:
 
 
 def _patch_fp4_mla_page_size() -> None:
-    """Report the packed FP4 row size to upstream block alignment.
+    """Report the packed FP4 row width for upstream page-size alignment.
 
-    ``Platform._align_hybrid_block_size`` sizes a one-token MLA page as
-    ``head_size * dtype_size``, so an upstream probe spec that still carries the
-    logical latent width with ``uint8`` storage overstates a packed FP4 page.
-    Only that temporary spec reaches here: the real Ascend spec sets
-    ``cache_sparse_sfa_fp4`` and already publishes the packed row as its head
-    size, so it keeps the unpatched geometry.
+    Upstream derives a page as ``head_size * dtype_size``, which overstates a
+    packed row; specs that already set ``cache_sparse_sfa_fp4`` are unchanged.
     """
     try:
         from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -130,8 +132,6 @@ def _patch_fp4_mla_page_size() -> None:
             and getattr(self, "scale_dim", 0) == 0
             and getattr(self, "head_size", 0) > 0
         ):
-            # Rescale the logical latent width to the packed row width instead
-            # of assuming a fixed kv_lora_rank or a fixed packing ratio.
             from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
 
             packed_head_size = get_sfa_fp4_packed_head_dim(self.head_size)
