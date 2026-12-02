@@ -495,7 +495,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 if "lora_config" in config_overrides:
                     config.lora_config = config_overrides["lora_config"]
                 # Verify stale ready state is always cleared before checking the new layer.
-                self.scheme._swiglu_oai_fusion_weight_ready = True
+                self.scheme._swiglu_oai_weight_ready = True
                 with (
                     patch(
                         "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config", return_value=config
@@ -506,11 +506,11 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                         return_value=scale_alg,
                     ),
                     patch(
-                        "vllm_ascend.quantization.methods.gmm_swiglu_oai.get_current_hardware_profile",
+                        "vllm_ascend.quantization.utils.get_current_hardware_profile",
                         return_value=get_hardware_profile(device_type),
                     ),
                     patch(
-                        "vllm_ascend.quantization.methods.gmm_swiglu_oai.enable_custom_op",
+                        "vllm_ascend.quantization.utils.enable_custom_op",
                         return_value=custom_op_enabled,
                     ),
                     patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
@@ -519,7 +519,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                     self.scheme.process_weights_after_loading(layer)
 
                 mock_cast.assert_not_called()
-                self.assertFalse(self.scheme._swiglu_oai_fusion_weight_ready)
+                self.assertFalse(self.scheme._swiglu_oai_weight_ready)
                 self.assertFalse(self.scheme.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE))
                 self.assertEqual(layer.w13_weight.shape, (experts, packed_k, n))
                 self.assertEqual(layer.w13_weight_scale.shape, (experts, packed_k // 32, n, 2))
@@ -558,10 +558,10 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 return_value=DynamicMXQuantScaleAlg.CEIL,
             ),
             patch(
-                "vllm_ascend.quantization.methods.gmm_swiglu_oai.get_current_hardware_profile",
+                "vllm_ascend.quantization.utils.get_current_hardware_profile",
                 return_value=get_hardware_profile(AscendDeviceType.A5),
             ),
-            patch("vllm_ascend.quantization.methods.gmm_swiglu_oai.enable_custom_op", return_value=True),
+            patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
             patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
             patch(
                 "vllm_ascend.quantization.nz.torch_npu.npu_format_cast",
@@ -574,7 +574,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         self.assertEqual(mock_cast.call_args.args[0].dtype, torch.int8)
         self.assertEqual(mock_cast.call_args.args[1], ACL_FORMAT_FRACTAL_NZ)
         self.assertEqual(mock_cast.call_args.kwargs, {"customize_dtype": torch.int8})
-        self.assertTrue(scheme._swiglu_oai_fusion_weight_ready)
+        self.assertTrue(scheme._swiglu_oai_weight_ready)
         self.assertTrue(scheme.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE))
         self.assertEqual(layer.w13_weight.shape, (8, 256, 64))
         self.assertEqual(layer.w13_weight_scale.shape, (8, 256, 2, 2))

@@ -32,7 +32,14 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.quantization.nz import cast_mxfp4_swiglu_oai_weight, fp4_packed_nz
-from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.utils import (
+    DynamicMXQuantScaleAlg,
+    get_dynamic_mx_quant_scale_alg,
+    get_layer_swiglu_oai_attrs,
+    has_gmm_swiglu_oai_mx_quant,
+    supports_gmm_swiglu_oai_attrs,
+    supports_gmm_swiglu_oai_weight_shape,
+)
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
 
 from ..base import (
@@ -42,12 +49,6 @@ from ..base import (
     QuantType,
     WeightSwitchGatherSpec,
     require_mx_weight_format,
-)
-from ..gmm_swiglu_oai import (
-    get_layer_swiglu_oai_attrs,
-    has_gmm_swiglu_oai_mx_quant,
-    supports_gmm_swiglu_oai_attrs,
-    supports_gmm_swiglu_oai_weight_shape,
 )
 from ..registry import register_scheme
 
@@ -235,11 +236,12 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
-        self._swiglu_oai_fusion_weight_ready = False
+        # Stored on scheme because supports_fused_activation(activation) does not receive layer.
+        self._swiglu_oai_weight_ready = False
 
     def _can_use_swiglu_oai_fusion(self, layer: torch.nn.Module) -> bool:
         activation = getattr(layer, "activation", None)
-        if getattr(activation, "value", activation) != MoEActivation.SWIGLUOAI_UNINTERLEAVE.value:
+        if activation != MoEActivation.SWIGLUOAI_UNINTERLEAVE:
             return False
         if layer.w13_weight.ndim != 3:
             return False
@@ -259,8 +261,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         return super().supports_fused_activation(activation) or (
-            getattr(activation, "value", activation) == MoEActivation.SWIGLUOAI_UNINTERLEAVE.value
-            and self._swiglu_oai_fusion_weight_ready
+            activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and self._swiglu_oai_weight_ready
         )
 
     @staticmethod
@@ -361,7 +362,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         ]
 
     def process_weights_after_loading(self, layer):
-        self._swiglu_oai_fusion_weight_ready = False
+        self._swiglu_oai_weight_ready = False
         _rename_packed_weight_parameter(layer, "w13_weight")
         _rename_packed_weight_parameter(layer, "w2_weight")
 
@@ -416,7 +417,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             if self._can_use_swiglu_oai_fusion(layer):
                 # PR 16147 consumes one batched transposed-B NZ buffer.
                 layer.w13_weight.data = cast_mxfp4_swiglu_oai_weight(layer.w13_weight.data)
-                self._swiglu_oai_fusion_weight_ready = True
+                self._swiglu_oai_weight_ready = True
             else:
                 layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
                 layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
@@ -426,10 +427,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         layer = mlp_compute_input.layer
         assert layer is not None
-        if (
-            mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
-            and not self._swiglu_oai_fusion_weight_ready
-        ):
+        if mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and not self._swiglu_oai_weight_ready:
             raise RuntimeError("MXFP4 SwiGLU OAI fused weights are not prepared.")
         input_hidden_states = mlp_compute_input.hidden_states
         requantized_input = mlp_compute_input.dynamic_scale is None

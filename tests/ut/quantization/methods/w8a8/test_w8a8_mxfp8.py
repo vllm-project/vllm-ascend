@@ -885,10 +885,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             patch("vllm_ascend.utils._should_trans_nz", return_value=True),
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
             patch(
-                "vllm_ascend.quantization.methods.gmm_swiglu_oai.get_current_hardware_profile",
+                "vllm_ascend.quantization.utils.get_current_hardware_profile",
                 return_value=get_hardware_profile(AscendDeviceType.A5),
             ),
-            patch("vllm_ascend.quantization.methods.gmm_swiglu_oai.enable_custom_op", return_value=True),
+            patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
             patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
         ):
             self.scheme.process_weights_after_loading(layer)
@@ -938,10 +938,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             ),
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
             patch(
-                "vllm_ascend.quantization.methods.gmm_swiglu_oai.get_current_hardware_profile",
+                "vllm_ascend.quantization.utils.get_current_hardware_profile",
                 return_value=get_hardware_profile(AscendDeviceType.A5),
             ),
-            patch("vllm_ascend.quantization.methods.gmm_swiglu_oai.enable_custom_op", return_value=True),
+            patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
             patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
         ):
             self.scheme.process_weights_after_loading(layer)
@@ -964,10 +964,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     patch("vllm_ascend.utils._should_trans_nz", return_value=True),
                     patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
                     patch(
-                        "vllm_ascend.quantization.methods.gmm_swiglu_oai.get_current_hardware_profile",
+                        "vllm_ascend.quantization.utils.get_current_hardware_profile",
                         return_value=get_hardware_profile(device_type),
                     ),
-                    patch("vllm_ascend.quantization.methods.gmm_swiglu_oai.enable_custom_op", return_value=True),
+                    patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
                     patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
                 ):
                     self.scheme.process_weights_after_loading(layer)
