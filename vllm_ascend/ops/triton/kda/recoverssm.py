@@ -143,7 +143,6 @@ def _kda_recoverssm_verify_kernel(
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     SPEC_QUERY_LEN: tl.constexpr = 0,
-    STORE_RAW_GATE: tl.constexpr = True,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
@@ -271,12 +270,6 @@ def _kda_recoverssm_verify_kernel(
                 k,
                 mask=mask_k,
             )
-            if STORE_RAW_GATE:
-                tl.store(
-                    kg_ptr + (K + offs_k) * stride_kg_dim,
-                    raw_g,
-                    mask=mask_k,
-                )
     if query_len > 0:
         token_offset = query_len - 1
         token = bos + token_offset
@@ -343,18 +336,11 @@ def _kda_recoverssm_verify_kernel(
                 k,
                 mask=mask_k,
             )
-            if STORE_RAW_GATE:
-                tl.store(
-                    kg_ptr + (K + offs_k) * stride_kg_dim,
-                    raw_g,
-                    mask=mask_k,
-                )
 
 
 @triton.jit
 def _accumulate_kda_commit_step(
     correction_cache_ptr,
-    kg_cache_ptr,
     token_offset,
     offs_k,
     offs_v,
@@ -362,60 +348,32 @@ def _accumulate_kda_commit_step(
     mask_v,
     stride_correction_cache_pos,
     stride_correction_cache_dim,
-    stride_kg_cache_pos,
-    stride_kg_cache_dim,
-    A,
-    dt_bias,
-    lower_bound,
     boundary_recovery_len,
     final_decay,
     final_correction,
     boundary_decay,
     boundary_correction,
     K: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
-    decay_ptr=None,
-    normalized_key_ptr=None,
+    decay_ptr,
+    normalized_key_ptr,
 ):
     correction_ptr = correction_cache_ptr + token_offset * stride_correction_cache_pos
-    kg_ptr = kg_cache_ptr + token_offset * stride_kg_cache_pos
-    if normalized_key_ptr is None:
-        k = tl.load(
-            kg_ptr + offs_k * stride_kg_cache_dim,
-            mask=mask_k,
-            other=0.0 if mask_k is not None else None,
-        ).to(tl.float32)
-    else:
-        normalized_k = tl.load(
-            normalized_key_ptr + token_offset * K + offs_k, mask=mask_k, other=0.0 if mask_k is not None else None
-        ).to(tl.float32)
+    normalized_k = tl.load(
+        normalized_key_ptr + token_offset * K + offs_k,
+        mask=mask_k,
+        other=0.0 if mask_k is not None else None,
+    ).to(tl.float32)
     correction = tl.load(
         correction_ptr + offs_v * stride_correction_cache_dim,
         mask=mask_v,
         other=0.0 if mask_v is not None else None,
     ).to(tl.float32)
-    if decay_ptr is None:
-        raw_g = tl.load(
-            kg_ptr + (K + offs_k) * stride_kg_cache_dim,
-            mask=mask_k,
-            other=0.0 if mask_k is not None else None,
-        ).to(tl.float32)
-        gate = _kda_gate(
-            raw_g,
-            dt_bias,
-            A,
-            lower_bound,
-            USE_LOWER_BOUND,
-        )
-        tl.static_assert(gate.dtype == tl.float32)
-        decay = tl.exp(gate)
-    else:
-        decay = tl.load(
-            decay_ptr + token_offset * K + offs_k, mask=mask_k, other=0.0 if mask_k is not None else None
-        ).to(tl.float32)
-    if normalized_key_ptr is None:
-        normalized_k = _kda_l2_normalize(k)
+    decay = tl.load(
+        decay_ptr + token_offset * K + offs_k,
+        mask=mask_k,
+        other=0.0 if mask_k is not None else None,
+    ).to(tl.float32)
     weighted_k = normalized_k * final_decay
     final_correction = tl.fma(correction[:, None], weighted_k[None, :], final_correction)
     final_decay *= decay
@@ -439,17 +397,11 @@ def _commit_kda_state_kernel(
     correction_cache_ref_ptr,
     correction_cache_base_addrs_ptr,
     correction_cache_block_strides_ptr,
-    kg_cache_ref_ptr,
-    kg_cache_base_addrs_ptr,
-    kg_cache_block_strides_ptr,
-    A_log_ptr,
-    dt_bias_ptr,
     state_indices_ptr,
     commit_lens_ptr,
     final_state_indices_ptr,
     boundary_state_indices_ptr,
     boundary_recovery_lens_ptr,
-    lower_bound,
     null_block_id,
     stride_state_head,
     stride_state_v,
@@ -457,14 +409,6 @@ def _commit_kda_state_kernel(
     stride_correction_cache_head,
     stride_correction_cache_pos,
     stride_correction_cache_dim,
-    stride_kg_cache_head,
-    stride_kg_cache_pos,
-    stride_kg_cache_dim,
-    stride_A_layer,
-    stride_A_head,
-    stride_dt_bias_layer,
-    stride_dt_bias_head,
-    stride_dt_bias_dim,
     stride_state_indices,
     num_layers,
     K: tl.constexpr,
@@ -472,12 +416,11 @@ def _commit_kda_state_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     NUM_HEADS: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
+    decay_base_addrs_ptr,
+    normalized_key_base_addrs_ptr,
     batch=None,
-    decay_base_addrs_ptr=None,
-    normalized_key_base_addrs_ptr=None,
 ):
     program = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
@@ -515,10 +458,6 @@ def _commit_kda_state_kernel(
                 tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty)
             )
             correction_cache_ptr += pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
-            kg_cache_base_addr = tl.load(kg_cache_base_addrs_ptr + pid_l)
-            kg_cache_block_stride = tl.load(kg_cache_block_strides_ptr + pid_l)
-            kg_cache_ptr = kg_cache_base_addr.to(tl.pointer_type(kg_cache_ref_ptr.dtype.element_ty))
-            kg_cache_ptr += pid_b * kg_cache_block_stride + pid_h * stride_kg_cache_head
 
             offs_k = tl.arange(0, BK)
             offs_v = pid_v * BV + tl.arange(0, BV)
@@ -533,41 +472,21 @@ def _commit_kda_state_kernel(
             else:
                 mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
             state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
-            if decay_base_addrs_ptr is None:
-                a_log = tl.load(A_log_ptr + pid_l * stride_A_layer + pid_h * stride_A_head).to(tl.float32)
-                tl.static_assert(a_log.dtype == tl.float32)
-                A = tl.exp(a_log)
-
-                dt_bias = tl.load(
-                    dt_bias_ptr
-                    + pid_l * stride_dt_bias_layer
-                    + pid_h * stride_dt_bias_head
-                    + offs_k * stride_dt_bias_dim,
-                    mask=mask_k,
-                    other=0.0 if mask_k is not None else None,
-                ).to(tl.float32)
-                decay_ptr = None
-            else:
-                base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
-                decay_ptr = base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
-                A = None
-                dt_bias = None
+            decay_base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
+            decay_ptr = decay_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             final_decay = tl.full([BK], 1.0, tl.float32)
             final_correction = tl.zeros([BV, BK], tl.float32)
             boundary_decay = tl.full([BK], 1.0, tl.float32)
             boundary_correction = tl.zeros([BV, BK], tl.float32)
 
-            normalized_key_ptr = None
-            if normalized_key_base_addrs_ptr is not None:
-                key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
-                normalized_key_ptr = key_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
+            normalized_key_ptr = key_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             if batch is not None and not ALIGN_MODE:
                 for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
                     if reverse_offset < commit_len:
                         final_decay, final_correction, boundary_decay, boundary_correction = (
                             _accumulate_kda_commit_step(
                                 correction_cache_ptr,
-                                kg_cache_ptr,
                                 commit_len - reverse_offset - 1,
                                 offs_k,
                                 offs_v,
@@ -575,18 +494,12 @@ def _commit_kda_state_kernel(
                                 mask_v,
                                 stride_correction_cache_pos,
                                 stride_correction_cache_dim,
-                                stride_kg_cache_pos,
-                                stride_kg_cache_dim,
-                                A,
-                                dt_bias,
-                                lower_bound,
                                 boundary_recovery_len,
                                 final_decay,
                                 final_correction,
                                 boundary_decay,
                                 boundary_correction,
                                 K,
-                                USE_LOWER_BOUND,
                                 ALIGN_MODE,
                                 decay_ptr,
                                 normalized_key_ptr,
@@ -596,7 +509,6 @@ def _commit_kda_state_kernel(
                 for reverse_offset in range(commit_len):
                     final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
                         correction_cache_ptr,
-                        kg_cache_ptr,
                         commit_len - reverse_offset - 1,
                         offs_k,
                         offs_v,
@@ -604,18 +516,12 @@ def _commit_kda_state_kernel(
                         mask_v,
                         stride_correction_cache_pos,
                         stride_correction_cache_dim,
-                        stride_kg_cache_pos,
-                        stride_kg_cache_dim,
-                        A,
-                        dt_bias,
-                        lower_bound,
                         boundary_recovery_len,
                         final_decay,
                         final_correction,
                         boundary_decay,
                         boundary_correction,
                         K,
-                        USE_LOWER_BOUND,
                         ALIGN_MODE,
                         decay_ptr,
                         normalized_key_ptr,
@@ -651,13 +557,13 @@ def _commit_kda_state_kernel(
             tl.store(final_ptrs, state, mask=mask_state)
 
 
-def allocate_kda_decay_cache(key_gate: torch.Tensor) -> torch.Tensor | None:
+def allocate_kda_decay_cache(key_gate: torch.Tensor) -> torch.Tensor:
     return torch.empty((*key_gate.shape[:-1], key_gate.size(-1) // 2), device=key_gate.device, dtype=torch.bfloat16)
 
 
-def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     decay = allocate_kda_decay_cache(key_gate)
-    return decay, torch.empty_like(decay) if decay is not None else None
+    return decay, torch.empty_like(decay)
 
 
 def kda_recoverssm_verify(
@@ -678,8 +584,6 @@ def kda_recoverssm_verify(
     out: torch.Tensor | None = None,
     decay_cache: torch.Tensor | None = None,
     normalized_key_cache: torch.Tensor | None = None,
-    *,
-    store_raw_gate: bool = True,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -808,7 +712,6 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         SPEC_QUERY_LEN=spec_query_len,
-        STORE_RAW_GATE=store_raw_gate or decay_cache is None,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,
@@ -831,22 +734,17 @@ class KDARecoverSSMCommitContext:
     correction_caches: tuple[torch.Tensor, ...]
     correction_cache_base_addrs: torch.Tensor
     correction_cache_block_strides: torch.Tensor
-    decay_caches: tuple[torch.Tensor | None, ...]
-    decay_base_addrs: torch.Tensor | None
-    normalized_key_caches: tuple[torch.Tensor | None, ...]
-    normalized_key_base_addrs: torch.Tensor | None
+    decay_caches: tuple[torch.Tensor, ...]
+    decay_base_addrs: torch.Tensor
+    normalized_key_caches: tuple[torch.Tensor, ...]
+    normalized_key_base_addrs: torch.Tensor
     kg_caches: tuple[torch.Tensor, ...]
-    kg_cache_base_addrs: torch.Tensor
-    kg_cache_block_strides: torch.Tensor
     commit_lens: torch.Tensor
     state_commit_lens: torch.Tensor
     boundary_commit_lens: torch.Tensor
     final_state_indices: torch.Tensor
     boundary_state_indices: torch.Tensor
     boundary_recovery_lens: torch.Tensor
-    A_log: torch.Tensor
-    dt_bias: torch.Tensor
-    lower_bound: float | None
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
@@ -897,11 +795,6 @@ class KDARecoverSSMCommitContext:
         checkpoints = [layer.kv_cache[1] for layer in layers]
         correction_caches = [layer.recoverssm_records.correction for layer in layers]
         kg_caches = [layer.recoverssm_records.key_gate for layer in layers]
-        A_log = [layer.A_log.reshape(-1) for layer in layers]
-        dt_bias = [layer.dt_bias.view(layer.local_num_heads, layer.head_dim) for layer in layers]
-        lower_bounds = {layer.gate_lower_bound for layer in layers}
-        if len(lower_bounds) != 1:
-            raise ValueError("KDA RecoverSSM layers need matching gate bounds")
 
         state_ref = checkpoints[0]
         if state_ref.ndim != 4:
@@ -943,10 +836,6 @@ class KDARecoverSSMCommitContext:
                 or kg_cache.stride()[1:] != kg_ref.stride()[1:]
             ):
                 raise ValueError(f"KDA RecoverSSM key/gate buffers need shape {expected_kg_shape}")
-        if any(param.shape != (num_heads,) for param in A_log):
-            raise ValueError("KDA RecoverSSM A_log shape is incompatible")
-        if any(param.shape != (num_heads, key_dim) for param in dt_bias):
-            raise ValueError("KDA RecoverSSM dt_bias shape is incompatible")
 
         conv_ref = conv_states[0]
         if conv_ref.ndim != 3:
@@ -982,10 +871,8 @@ class KDARecoverSSMCommitContext:
 
         decay_caches = tuple(layer.recoverssm_records.decay_cache for layer in layers)
         normalized_key_caches = tuple(layer.recoverssm_records.normalized_key_cache for layer in layers)
-        decay_base_addrs = normalized_key_base_addrs = None
-        if decay_caches[0] is not None:
-            decay_base_addrs = _base_addrs(decay_caches)
-            normalized_key_base_addrs = _base_addrs(normalized_key_caches)
+        decay_base_addrs = _base_addrs(decay_caches)
+        normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
         return cls(
             decay_caches=decay_caches,
@@ -1013,17 +900,12 @@ class KDARecoverSSMCommitContext:
             correction_cache_base_addrs=_base_addrs(correction_caches),
             correction_cache_block_strides=_block_strides(correction_caches),
             kg_caches=tuple(kg_caches),
-            kg_cache_base_addrs=_base_addrs(kg_caches),
-            kg_cache_block_strides=_block_strides(kg_caches),
             commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             state_commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             boundary_commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             final_state_indices=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             boundary_state_indices=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             boundary_recovery_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
-            A_log=torch.stack(tuple(A_log)).contiguous(),
-            dt_bias=torch.stack(tuple(dt_bias)).contiguous(),
-            lower_bound=lower_bounds.pop(),
             spec_query_len=spec_query_len,
             conv_dim_stride=(
                 conv_ref.stride(1) if all(state.stride(1) == conv_ref.stride(1) for state in conv_states) else None
@@ -1133,18 +1015,12 @@ class KDARecoverSSMCommitContext:
             correction_ref,
             self.correction_cache_base_addrs,
             self.correction_cache_block_strides,
-            self.kg_caches[0],
-            self.kg_cache_base_addrs,
-            self.kg_cache_block_strides,
-            self.A_log,
-            self.dt_bias,
             state_indices,
         )
         commit_suffix_args = (
             self.final_state_indices,
             self.boundary_state_indices,
             self.boundary_recovery_lens,
-            self.lower_bound or 0.0,
             NULL_BLOCK_ID,
             state_ref.stride(1),
             state_ref.stride(2),
@@ -1152,14 +1028,6 @@ class KDARecoverSSMCommitContext:
             correction_ref.stride(1),
             correction_ref.stride(2),
             correction_ref.stride(3),
-            self.kg_caches[0].stride(1),
-            self.kg_caches[0].stride(2),
-            self.kg_caches[0].stride(3),
-            self.A_log.stride(0),
-            self.A_log.stride(1),
-            self.dt_bias.stride(0),
-            self.dt_bias.stride(1),
-            self.dt_bias.stride(2),
             state_indices.stride(0),
             num_layers,
         )
@@ -1169,7 +1037,6 @@ class KDARecoverSSMCommitContext:
             BK=block_k,
             BV=block_v,
             NUM_HEADS=num_heads,
-            USE_LOWER_BOUND=self.lower_bound is not None,
             decay_base_addrs_ptr=self.decay_base_addrs,
             normalized_key_base_addrs_ptr=self.normalized_key_base_addrs,
             SPEC_QUERY_LEN=self.spec_query_len,
