@@ -54,6 +54,8 @@ _EXPECTED_PARAMETERS = (
     "num_external_computed_tokens",
 )
 
+from vllm_ascend.patch.platform.patch_gdn_checkpoint_pages import plan_checkpoint
+
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 
 
@@ -151,6 +153,10 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
+        if not num_external_computed_tokens and plan_checkpoint(
+            self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
+        ):
+            return num_new_tokens
         result = _original_mamba_block_aligned_split(
             self,
             request,

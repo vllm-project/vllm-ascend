@@ -896,6 +896,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        gdn_sidecar_targets=None,
     ) -> GDNAttentionMetadata:
         runtime_batch = num_actual_reqs is not None
         # Normalize FIA's full-width dummy queries before slicing requests:
@@ -1172,6 +1173,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         checkpoint = None
         active_prefill_rows = None
         non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
+        if gdn_sidecar_targets and (not num_prefills or not self._ascend_gdn_checkpoints):
+            raise RuntimeError("GDN sidecar has no eligible prefill rows")
         if num_prefills > 0:
             if spec_sequence_masks is None and num_decodes > 0:
                 assert non_spec_query_start_loc is not None
@@ -1206,6 +1209,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
                 checkpoint = self.checkpoint_builder.build(m, prefill_rows)
+                if gdn_sidecar_targets:
+                    from vllm_ascend.ops.gdn_checkpoint import bind_sidecar_checkpoints
+
+                    checkpoint = bind_sidecar_checkpoints(m, prefill_rows, checkpoint, gdn_sidecar_targets)
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
