@@ -520,6 +520,9 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 if decode_width and rows == metadata.num_actual_tokens
                 else None
             )
+            prepared_inputs = (
+                getattr(metadata, "qsa_c8_qli_inputs", None) if prepared_metadata is not None else None
+            )
             return qsa_select_paged_tokens_quantized(
                 query,
                 self.compressed_key_cache.kv_cache,
@@ -533,6 +536,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 out,
                 decode_width=decode_width,
                 prepared_metadata=prepared_metadata,
+                prepared_inputs=prepared_inputs,
             )
         logger.info_once(
             "QSA is using native request-batched LightningIndexerV2 through the CANN Torch interface (page_size=%d).",
@@ -722,6 +726,12 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 and getattr(attn_metadata, "qsa_c8_gbsa_rows", num_tokens) == num_tokens
                 else None
             )
+            cached_used_q = (
+                getattr(attn_metadata, "qsa_c8_used_q", None) if cu_q is not None and prepared_metadata is not None else None
+            )
+            cached_has_visible = (
+                getattr(attn_metadata, "qsa_c8_has_visible", None) if prepared_metadata is not None else None
+            )
             for start, end in decode_spans:
                 rows = slice(start, end)
                 qsa_c8_attention(
@@ -741,6 +751,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     prepared_metadata=prepared_metadata,
                     query_start_loc=cu_q,
                     max_query_len=max_query_len,
+                    used_q=cached_used_q,
+                    has_visible=cached_has_visible[rows] if cached_has_visible is not None else None,
                 )
             return output[:num_tokens]
         if request_plan is None:

@@ -195,16 +195,23 @@ def _prepare_quantized_indexer_metadata(
     num_heads_q: int,
     *,
     prepared_metadata: torch.Tensor | None = None,
+    prepared_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor]:
     requests = sequence_lengths.shape[0]
     request_table = block_table[:requests]
     boundaries = query_start_loc[: requests + 1]
     rows = query_positions.shape[0]
     if decode_width and prepared_metadata is not None:
+        if prepared_inputs is not None:
+            cu_q, seq_k, res_k = prepared_inputs
+        else:
+            cu_q = boundaries.clamp_max(rows)
+            seq_k = sequence_lengths.floor_divide(compress_ratio)
+            res_k = sequence_lengths.remainder(compress_ratio)
         common = dict(
-            cu_seqlens_q=boundaries.clamp_max(rows),
-            seqused_k=sequence_lengths.floor_divide(compress_ratio),
-            cmp_residual_k=sequence_lengths.remainder(compress_ratio),
+            cu_seqlens_q=cu_q,
+            seqused_k=seq_k,
+            cmp_residual_k=res_k,
             mask_mode=3,
             cmp_ratio=compress_ratio,
             quant_mode=2,
@@ -284,6 +291,7 @@ def qsa_select_paged_tokens_quantized(
     *,
     decode_width: int = 0,
     prepared_metadata: torch.Tensor | None = None,
+    prepared_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """INT8 QLI-v2 with request-batched decode or explicit per-row visibility."""
     _validate_request_boundaries(query, query_start_loc, token_to_req, sequence_lengths)
@@ -325,6 +333,7 @@ def qsa_select_paged_tokens_quantized(
         decode_width,
         query_codes.shape[1],
         prepared_metadata=prepared_metadata,
+        prepared_inputs=prepared_inputs,
     )
     groups, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
         query=query_codes,

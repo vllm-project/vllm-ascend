@@ -233,7 +233,7 @@ class Qwen4ExpPreparedInputAdapter:
         full_graph: bool,
     ) -> None:
         """Attach QSA schedules to model metadata before graph replay."""
-        prepared_this_step: dict[tuple[object, ...], torch.Tensor] = {}
+        prepared_this_step: dict[tuple[object, ...], Any] = {}
         for layer in self._layers:
             main = metadata.get(layer.layer_name)
             raw = metadata.get(layer.indexer.raw_key_cache.prefix)
@@ -292,7 +292,7 @@ class Qwen4ExpPreparedInputAdapter:
         *,
         full_graph: bool = True,
         quantized: bool = False,
-        prepared_this_step: dict[tuple[object, ...], torch.Tensor],
+        prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
         head_dim = int(layer.indexer.index_head_dim)
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
@@ -350,11 +350,18 @@ class Qwen4ExpPreparedInputAdapter:
         prepared = prepared_this_step.get(step_signature)
         if prepared is not None:
             setattr(metadata, attr, prepared)
+            if quantized:
+                cached_inputs = prepared_this_step.get(("qli_inputs", *step_signature))
+                if cached_inputs is not None:
+                    metadata.qsa_c8_qli_inputs = cached_inputs
             return
+        cu_q_clamped = query_start_loc.clamp_max(live_rows)
+        seqused_k = lengths.floor_divide(GBSA_COMPRESS_RATIO)
+        cmp_residual_k = lengths.remainder(GBSA_COMPRESS_RATIO)
         common = dict(
-            cu_seqlens_q=query_start_loc.clamp_max(live_rows),
-            seqused_k=lengths.floor_divide(GBSA_COMPRESS_RATIO),
-            cmp_residual_k=lengths.remainder(GBSA_COMPRESS_RATIO),
+            cu_seqlens_q=cu_q_clamped,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
             layout_q="TND",
             layout_k="PA_BBND",
             mask_mode=3,
@@ -372,6 +379,16 @@ class Qwen4ExpPreparedInputAdapter:
                 quant_mode=2,
                 **common,
             )
+            if full_graph:
+                qli_inputs = (
+                    self._persistent_metadata(("qli_cu_q", requests), cu_q_clamped),
+                    self._persistent_metadata(("qli_seq_k", requests), seqused_k),
+                    self._persistent_metadata(("qli_res_k", requests), cmp_residual_k),
+                )
+            else:
+                qli_inputs = (cu_q_clamped, seqused_k, cmp_residual_k)
+            metadata.qsa_c8_qli_inputs = qli_inputs
+            prepared_this_step[("qli_inputs", *step_signature)] = qli_inputs
         else:
             import cann_ops_transformer  # noqa: F401
 
@@ -402,7 +419,7 @@ class Qwen4ExpPreparedInputAdapter:
         *,
         full_graph: bool,
         quant_mode: int = 0,
-        prepared_this_step: dict[tuple[object, ...], torch.Tensor],
+        prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
@@ -480,6 +497,8 @@ class Qwen4ExpPreparedInputAdapter:
             setattr(main, attr_name, prepared)
             if is_c8:
                 main.qsa_c8_gbsa_rows = rows
+                main.qsa_c8_used_q = prepared_this_step.get(("gbsa_used_q", *step_signature))
+                main.qsa_c8_has_visible = prepared_this_step.get(("gbsa_has_visible", *step_signature))
             return
         if graph_cu_q is not None and isinstance(graph_offsets, torch.Tensor):
             if max_query_len == 1 and rows == requests:
@@ -548,6 +567,22 @@ class Qwen4ExpPreparedInputAdapter:
         setattr(main, attr_name, result)
         if is_c8:
             main.qsa_c8_gbsa_rows = rows
+            if used_q is not None:
+                cached_used_q = self._persistent_metadata(("gbsa_used_q", requests), used_q) if full_graph else used_q
+            else:
+                cached_used_q = None
+            if cu_q_candidate is not None:
+                req_idx = torch.where(token_to_req < 0, token_to_req + requests, token_to_req)
+                has_visible = ((positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
+            else:
+                has_visible = (visible > 0).view(-1, 1, 1)
+            cached_has_visible = (
+                self._persistent_metadata(("gbsa_has_visible", rows), has_visible) if full_graph else has_visible
+            )
+            main.qsa_c8_used_q = cached_used_q
+            main.qsa_c8_has_visible = cached_has_visible
+            prepared_this_step[("gbsa_used_q", *step_signature)] = cached_used_q
+            prepared_this_step[("gbsa_has_visible", *step_signature)] = cached_has_visible
         prepared_this_step[step_signature] = result
 
 

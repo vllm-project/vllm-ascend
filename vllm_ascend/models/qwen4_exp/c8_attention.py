@@ -16,6 +16,16 @@ C8_PROBABILITY_QUANT_SCALE = 127.0
 # Keep long, decode and mixed batches on the independent-row GBSA schedule.
 _MIN_GROUPED_QUERY_TOKENS = 512
 _MAX_GROUPED_KV_TOKENS = 10 * 1024
+_ZERO_SCALARS: dict[tuple[torch.dtype, torch.device], torch.Tensor] = {}
+
+
+def _zero_scalar(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    key = (dtype, device)
+    zero = _ZERO_SCALARS.get(key)
+    if zero is None:
+        zero = torch.zeros((), dtype=dtype, device=device)
+        _ZERO_SCALARS[key] = zero
+    return zero
 
 
 def c8_prefill_kv_length(
@@ -62,6 +72,8 @@ def qsa_c8_attention(
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int | None = None,
     saved_row_lengths: bool = False,
+    used_q: torch.Tensor | None = None,
+    has_visible: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run native INT8 GBSA on paged KV and calibrated scales."""
     if query.ndim != 3 or query.dtype != torch.bfloat16 or output.shape != query.shape or output.dtype != query.dtype:
@@ -133,7 +145,10 @@ def qsa_c8_attention(
         max_seqlen_q = max(int(max_query_len), 1) if max_query_len is not None else 1
     # FULL graph slots can reserve more queries than a padded request has KV.
     # Keep storage offsets for indexing and pass the usable causal span separately.
-    used_q = torch.minimum(cu_q.diff().to(torch.int32), visible) if request_layout else None
+    if used_q is None and request_layout:
+        used_q = torch.minimum(cu_q.diff().to(torch.int32), visible)
+    elif not request_layout:
+        used_q = None
     common = dict(
         seqused_q=used_q,
         layout_q="TND",
@@ -181,11 +196,13 @@ def qsa_c8_attention(
         seqused_kv=visible,
         **common,
     )
-    if request_layout:
+    if has_visible is not None:
+        mask = has_visible
+    elif request_layout:
         req_idx = token_to_req.to(torch.int64)
         req_idx = torch.where(req_idx < 0, req_idx + requests, req_idx)
-        has_visible = (logical_positions >= 0) & (visible[req_idx] > 0)
+        mask = ((logical_positions >= 0) & (visible[req_idx] > 0)).view(-1, 1, 1)
     else:
-        has_visible = visible > 0 if prefill_kv_length is None else counts[0] > 0
-    output.copy_(torch.where(has_visible.view(-1, 1, 1), result, 0))
+        mask = (visible > 0 if prefill_kv_length is None else counts[0] > 0).view(-1, 1, 1)
+    torch.where(mask, result, _zero_scalar(result.dtype, result.device), out=output)
     return output
