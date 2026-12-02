@@ -20,8 +20,10 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -400,13 +402,27 @@ class FusedMC2CommImpl(MoECommMethod):
         is_decode_only_node: bool,
     ):
         params = self.mega_moe_buffer_params(dispatch_quant_mode, dispatch_quant_out_dtype)
-        return self.get_symm_buffer_for_mega_moe(
-            get_mc2_group().device_group,
+        mc2_group = get_mc2_group()
+        fault_tolerance_enabled = getattr(self.token_dispatcher, "fault_tolerance_enabled", False)
+        if fault_tolerance_enabled and mc2_group.ranks != get_ep_group().ranks:
+            raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
+        buffer = self.get_symm_buffer_for_mega_moe(
+            mc2_group.device_group,
             params.pop("num_experts"),
             params.pop("num_max_tokens_per_rank"),
             params.pop("num_topk"),
             **params,
         )
+        if fault_tolerance_enabled:
+            try:
+                get_ep_all2all_manager().bind_mega_moe_buffer(buffer)
+            except Exception:
+                try:
+                    buffer.destroy()
+                except Exception:
+                    logger.exception("Failed to release the MegaMoe buffer after fault-tolerance setup failed.")
+                raise
+        return buffer
 
     def mega_moe_buffer_params(self, dispatch_quant_mode, dispatch_quant_out_dtype):
         # FusedMC2CommImpl always builds a TokenDispatcherWithMC2 (see
