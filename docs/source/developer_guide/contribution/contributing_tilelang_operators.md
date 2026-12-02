@@ -78,7 +78,7 @@ For non-performance PRs, avoid unjustified performance regressions. New function
     - [ ] Test files cover key space, registration windows and runtime coverage.
     - [ ] The Markdown document describes warmup scope and related configuration.
 
-Reduce unnecessary specialization before warming up required variants. Follow the upstream [vLLM JIT kernel warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and the TileLang [operator integration](#operator-integration) requirements below.
+Reduce unnecessary specialization before warming up required variants. Follow the upstream [vLLM JIT kernel warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/), [TileLang JIT warmup on Ascend](../Design_Documents/tilelang_jit_warmup.md), and the [operator integration](#operator-integration) summary below.
 
 ## Appendix
 
@@ -169,6 +169,8 @@ Keep request counts and token rows as runtime inputs when the operator and backe
 Validate key coverage against observed production inputs. After reducing variants, repeat accuracy and performance checks, then warm the required keys. Verify cold compilation and reuse from a second process with the same persistent cache when changing the compiler integration or dependencies.
 
 ### Operator integration { #operator-integration }
+
+See [TileLang JIT warmup on Ascend](../Design_Documents/tilelang_jit_warmup.md) for the full startup flow, component registration windows, worked example, and troubleshooting guide.
 
 #### Implement the JIT wrapper
 

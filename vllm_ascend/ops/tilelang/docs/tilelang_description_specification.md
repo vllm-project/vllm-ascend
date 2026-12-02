@@ -52,3 +52,12 @@
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py
 ```
+
+## Example
+
+Until the first production TileLang operator lands under `vllm_ascend/ops/tilelang/`, refer to the committed infrastructure smoke test as the working reference:
+
+- **Integration reference**: `tests/e2e/pull_request/one_card/test_tilelang_integration.py` (`CopyKernel` and `MatmulKernel`)
+- **Warmup design guide**: `docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md`
+
+The reference test exercises `AscendTileLangJitKernel` warmup registration, cache reuse, persistent workspaces, non-default streams, ACL Graph capture/replay, and `torch.compile` FakeTensor integration. Replace this section with a worked production operator doc under `vllm_ascend/ops/tilelang/docs/<operator>.md` and its single-card accuracy test under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py` once the first production operator merges.
