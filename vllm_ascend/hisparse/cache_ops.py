@@ -31,6 +31,8 @@ _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 # Bound sequential writes per tile on the arch22 decode path.
 _BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
+# Reserve an aligned record for the compact attention bitmap in each plan row.
+HOST_PLAN_BITMAP_WORDS = 8
 
 
 def _load_resolver():
@@ -59,7 +61,9 @@ class ResolverWorkspace:
         self.native = _load_resolver()
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # One resolved Host row per selected token, not per Hot-cache slot.
-        self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
+        self.first_refs = torch.empty(
+            max_rows * (self.max_topk + HOST_PLAN_BITMAP_WORDS), dtype=torch.int32, device=device
+        )
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
 
 
@@ -131,6 +135,7 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.overlap_host_cache: torch.Tensor | None = None
 
     def hisparse_resolve_residency(
         self,
@@ -161,6 +166,7 @@ class HiSparseNPUOps:
         miss_mask=None,
         resolved_global_indices=None,
         resident_null_block=0,
+        overlap_plan=None,
     ) -> None:
         """Resolve logical selections and prepare resident/hot-cache refill plans.
 
@@ -244,6 +250,10 @@ class HiSparseNPUOps:
             _check_tensor(swap_counts, "swap_counts", device, (torch.int32,), shape=(rows,))
         if stats is not None:
             _check_tensor(stats, "stats", device, (torch.int64,), shape=(2,))
+        if overlap_plan is not None:
+            _check_tensor(overlap_plan, "overlap_plan", device, (torch.int32,), ndim=2)
+            if overlap_plan.shape not in ((rows, topk), (rows, topk + HOST_PLAN_BITMAP_WORDS)):
+                raise ValueError("HiSparse overlap plan must match TopK or carry an aligned bitmap suffix")
         if (
             len({tensor is not None for tensor in (swap_counts, swap_host_physical_rows, swap_device_physical_rows)})
             != 1
@@ -258,7 +268,8 @@ class HiSparseNPUOps:
         Callers must destroy graphs before releasing or rebinding those owners.
         """
         rows, topk = arguments["global_indices"].shape
-        resolved = workspace.first_refs[: rows * topk].view(rows, topk)
+        plan = arguments["overlap_plan"]
+        resolved = workspace.first_refs[: rows * topk].view(rows, topk) if plan is None else plan
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -287,6 +298,7 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
+            **({"emit_overlap_plan": True} if plan is not None else {}),
         )
 
     def hisparse_gather_compact(
