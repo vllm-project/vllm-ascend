@@ -225,7 +225,7 @@ Each example uses one Prefill (P) instance on P0–P3 and one Decode (D) instanc
             --enable-auto-tool-choice \
             --tokenizer-mode kimi_k3 \
             --served-model-name kimi-k3.1-pro \
-            --max-model-len "${MAX_MODEL_LEN:-204800}" \
+            --max-model-len 204800 \
             --max-num-batched-tokens 8192 \
             --max-num-seqs 12 \
             --trust-remote-code \
@@ -330,7 +330,7 @@ Each example uses one Prefill (P) instance on P0–P3 and one Decode (D) instanc
             --enable-auto-tool-choice \
             --tokenizer-mode kimi_k3 \
             --served-model-name kimi-k3.1-pro \
-            --max-model-len "${MAX_MODEL_LEN:-204800}" \
+            --max-model-len 204800 \
             --max-num-batched-tokens 8192 \
             --max-num-seqs 2 \
             --trust-remote-code \
@@ -697,7 +697,7 @@ The Decode templates use launcher arguments `$1`–`$7` for the device list, API
     | Allocator expandable segments | `True` | `False` |
     | DSpark tokens / draft TP | `3 / 1` | `3 / 16` |
 
-    For 1M context, set `MAX_MODEL_LEN=1048576` on both roles as shown in [Section 5.2](#52-long-context).
+    For 1M context, use the A3 templates in [Section 5.2.1](#521-create-the-engine-templates).
 
 === "950DT Products"
 
@@ -781,13 +781,237 @@ Each example uses one Prefill (P) instance on P0–P3 and one Decode (D) instanc
 
 === "A3 series"
 
-    Reuse the A3 non-pooled Prefill and Decode templates from [Section 5.1.1](#511-create-the-engine-templates). Both already enable DCP16. Export `MAX_MODEL_LEN=1048576` on every P and D node in the shell that launches the engine or launcher.
-
-    ```bash
-    export MAX_MODEL_LEN=1048576
-    ```
+    The A3 1M templates use `--max-model-len 1048576` on both roles. Use the same compatible DSpark draft checkpoint on every node.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
+
+    === "Prefill"
+
+        Save this as `run_dp_template.sh` on P0–P3. Fill in each node's local IP, NIC, PP node rank, and the shared Prefill API and communication settings described in [Section 5.1.2](#512-start-the-engines-and-proxy).
+
+        ```bash
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        API_PORT='<PREFILL_API_PORT>'
+        NODE_RANK='<PREFILL_NODE_RANK>'
+        MASTER_ADDR='<PREFILL_MASTER_IP>'
+        MASTER_PORT='<PREFILL_MASTER_PORT>'
+        PREFILL_DP_RPC_PORT='<PREFILL_DP_RPC_PORT>'
+        headless_args=()
+        if (( NODE_RANK > 0 )); then
+            headless_args=(--headless)
+        fi
+
+        local_ip='<PREFILL_LOCAL_IP>'
+        nic_name='<PREFILL_NIC_NAME>'
+        KV_PORT=33100
+        draft_model='<YOUR_DRAFT_MODEL_PATH>'
+
+        unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
+        unset LD_PRELOAD HCCL_OP_EXPANSION_MODE
+
+        set +u
+        source /usr/local/Ascend/cann/set_env.sh
+        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+        set -u
+
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export HCCL_CONNECT_TIMEOUT=1200
+        export HCCL_BUFFSIZE=2048
+        export HCCL_IF_BASE_PORT=45000
+        export HCCL_HOST_SOCKET_PORT_RANGE=45000-45511
+        export HCCL_NPU_SOCKET_PORT_RANGE=auto
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export VLLM_PP_LAYER_PARTITION=24,24,24,21
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export PYTHONHASHSEED=0
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export FLA_STABLE_DEBUG_DESC=0
+
+        exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
+            --host "$local_ip" --port "$API_PORT" \
+            --quantization ascend \
+            --pipeline-parallel-size 4 \
+            --prefill-context-parallel-size 16 \
+            --tensor-parallel-size 1 \
+            --data-parallel-size 1 \
+            --data-parallel-size-local 1 \
+            --data-parallel-address "$MASTER_ADDR" \
+            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
+            --nnodes 4 \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
+            "${headless_args[@]}" \
+            --distributed-executor-backend mp \
+            --decode-context-parallel-size 16 \
+            --cp-kv-cache-interleave-size 768 \
+            --block-size 768 \
+            --enable-expert-parallel --seed 1024 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --enable-auto-tool-choice \
+            --tokenizer-mode kimi_k3 \
+            --served-model-name kimi-k3.1-pro \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 8192 \
+            --max-num-seqs 12 \
+            --trust-remote-code \
+            --gpu-memory-utilization 0.90 \
+            --enforce-eager \
+            --num-gpu-blocks-override 246 \
+            --kv-cache-dtype int8 \
+            --attention_config.indexer_kv_dtype int8 \
+            --speculative-config '{"method":"dspark","model":"'"$draft_model"'","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --mm-encoder-tp-mode data \
+            --mm-processor-cache-gb 1 \
+            --skip-mm-profiling \
+            --enable-prefix-caching \
+            --use-replayssm \
+            --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
+            --kv-transfer-config '{
+              "kv_connector": "MultiConnector",
+              "kv_role": "kv_producer",
+              "kv_connector_extra_config": {
+                "connectors": [
+                  {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_producer",
+                    "kv_port": "'"$KV_PORT"'",
+                    "kv_connector_extra_config": {
+                      "prefill": {
+                        "dp_size": 1,
+                        "tp_size": 1,
+                        "pp_size": 4,
+                        "pcp_size": 16,
+                        "dcp_size": 16,
+                        "pp_layer_partition": "24,24,24,21"
+                      },
+                      "decode": {
+                        "dp_size": 4,
+                        "tp_size": 16,
+                        "pcp_size": 1,
+                        "dcp_size": 16
+                      }
+                    }
+                  }
+                ]
+              }
+            }'
+        ```
+
+    === "Decode"
+
+        Save this as `run_dp_template.sh` on D0–D3. Set the local IP and NIC for each node, then use the launcher in [Section 5.1.2](#512-start-the-engines-and-proxy) to pass the API port and DP arguments.
+
+        ```bash
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        local_ip='<DECODE_LOCAL_IP>'
+        nic_name='<DECODE_NIC_NAME>'
+        KV_PORT=33500
+        draft_model='<YOUR_DRAFT_MODEL_PATH>'
+
+        unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
+        unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
+
+        set +u
+        source /usr/local/Ascend/cann/set_env.sh
+        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+        set -u
+
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export HCCL_CONNECT_TIMEOUT=1200
+        export HCCL_BUFFSIZE=1024
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export ASCEND_RT_VISIBLE_DEVICES="$1"
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export PYTHONHASHSEED=0
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export FLA_STABLE_DEBUG_DESC=0
+
+        exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
+            --host "$local_ip" --port "$2" \
+            --quantization ascend \
+            --tensor-parallel-size "$7" \
+            --data-parallel-size "$3" \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank "$4" \
+            --data-parallel-address "$5" \
+            --data-parallel-rpc-port "$6" \
+            --distributed-executor-backend mp \
+            --decode-context-parallel-size 16 \
+            --cp-kv-cache-interleave-size 768 \
+            --block-size 768 \
+            --enable-expert-parallel --seed 1024 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --enable-auto-tool-choice \
+            --tokenizer-mode kimi_k3 \
+            --served-model-name kimi-k3.1-pro \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 8192 \
+            --max-num-seqs 2 \
+            --trust-remote-code \
+            --gpu-memory-utilization 0.80 \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --kv-cache-dtype int8 \
+            --attention_config.indexer_kv_dtype int8 \
+            --speculative-config '{"method":"dspark","model":"'"$draft_model"'","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --mm-encoder-tp-mode data \
+            --mm-processor-cache-gb 1 \
+            --skip-mm-profiling \
+            --enable-prefix-caching \
+            --use-replayssm \
+            --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
+            --kv-transfer-config '{
+              "kv_connector": "MultiConnector",
+              "kv_role": "kv_consumer",
+              "kv_connector_extra_config": {
+                "connectors": [
+                  {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_port": "'"$KV_PORT"'",
+                    "kv_connector_extra_config": {
+                      "prefill": {
+                        "dp_size": 1,
+                        "tp_size": 1,
+                        "pp_size": 4,
+                        "pcp_size": 16,
+                        "dcp_size": 16,
+                        "pp_layer_partition": "24,24,24,21"
+                      },
+                      "decode": {
+                        "dp_size": 4,
+                        "tp_size": 16,
+                        "pcp_size": 1,
+                        "dcp_size": 16
+                      }
+                    }
+                  }
+                ]
+              }
+            }'
+        ```
 
 === "950DT Products"
 
@@ -1009,7 +1233,7 @@ Each example uses one Prefill (P) instance on P0–P3 and one Decode (D) instanc
 
 === "A3 series"
 
-    With `MAX_MODEL_LEN=1048576` exported on all engine nodes, follow [Section 5.1.2](#512-start-the-engines-and-proxy) to launch the A3 engines and Proxy.
+    Use the A3 1M templates above and follow [Section 5.1.2](#512-start-the-engines-and-proxy) to launch the A3 engines and Proxy.
 
     Check the logs for model length `1048576`, PCP16 / TP1 / DCP16 on Prefill, and TP16 / DCP16 on Decode. First check the service and complete a short request as described in [Section 6](#6-functional-verification), then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
 
