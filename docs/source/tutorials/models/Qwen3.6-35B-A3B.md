@@ -552,6 +552,314 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 - P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
 - Both use Model Runner V2 and MTP. P uses `PIECEWISE` with `npugraph_ex` disabled; D uses `FULL_DECODE_ONLY` with `npugraph_ex` enabled.
 
+### 5.4 Pooled Prefill-Decode Disaggregation
+
+=== "A3 Series"
+
+    This example adds a shared MemCache DRAM KV cache pool to the W8A8 deployment in the [A3 PD example](https://github.com/vllm-project/vllm-ascend/pull/23959/files). Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV cache from P through `MooncakeConnectorV2`.
+
+    | Service | Physical NPUs | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
+    | ------- | ------------- | -- | -- | --------- | ---------------- | --------------- |
+    | Prefill | 4,5 | 2 | 1 | 30060 | 55440 | Enabled |
+    | Decode | 6,7 | 2 | 1 | 30050 | 56460 | Disabled |
+
+    #### 5.4.1 Prepare the MemCache DRAM Pool
+
+    Run P, D, and one MetaService in the same A3 container and network namespace. Use the same W8A8 checkpoint and tokenizer for P and D. The container needs access to all four NPUs and enough host DRAM for both serving processes and the pool.
+
+    Check the installed MemCache and MemFabric packages:
+
+    ```bash
+    python3 -m pip show memcache-hybrid memfabric-hybrid
+    ```
+
+    Use compatible `memcache-hybrid` and `memfabric-hybrid` versions, each at least 1.3.0, with the selected vLLM Ascend image. The A3 `device_sdma` protocol requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for runtime prerequisites.
+
+    In a directory accessible from the container, save the following as `mmc-meta.conf`. Check that ports `55037`, `56037`, and `58037` are free in the container.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://127.0.0.1:55037
+    ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:56037
+    ock.mmc.meta_service.metrics_url = http://127.0.0.1:58037
+    ock.mmc.log_level = info
+    ```
+
+    Save the following as `mmc-local.conf` in the same directory. The AscendStore workers initialize LocalService inside vLLM.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://127.0.0.1:55037
+    ock.mmc.local_service.config_store_url = tcp://127.0.0.1:56037
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.dram.size = 40GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    The colocated run used `40GB` per LocalService instance. Budget for each LocalService registered by P and D. Four instances at that setting can require `160GB` of host DRAM for the pool alone. Adjust `ock.mmc.local_service.dram.size` before startup to fit available host memory and the prefix lengths under test.
+
+    Start MetaService in its own terminal. Replace `<MEMCACHE_CONFIG_DIR>` with the absolute path to the configuration directory inside the container.
+
+    ```bash
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    #### 5.4.2 Configure Prefill and Decode
+
+    Start from `run_p.sh` and `run_d.sh` in the A3 PD example linked above. Keep the model settings, device assignments, service endpoints, and local prefix caching from those launchers. Add the following before `vllm serve` in both scripts:
+
+    ```bash
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    ```
+
+    Replace the existing `--kv-transfer-config` argument in each launcher with the corresponding JSON object below, enclosed in single quotes. `MultiConnector` groups the original Mooncake configuration with AscendStore. The two AscendStore instances use distinct lookup identifiers on the shared host.
+
+    **Prefill (`run_p.sh`)**
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_producer",
+      "kv_port": "55440",
+      "engine_id": "4",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_producer",
+            "kv_port": "55440",
+            "engine_id": "4",
+            "kv_connector_extra_config": {
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 2
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 2
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "47",
+              "use_layerwise": false,
+              "enable_lookup": true
+            }
+          }
+        ]
+      }
+    }
+    ```
+
+    **Decode (`run_d.sh`)**
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_consumer",
+      "kv_port": "56460",
+      "engine_id": "6",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_consumer",
+            "kv_port": "56460",
+            "engine_id": "6",
+            "kv_connector_extra_config": {
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 2
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 2
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "48",
+              "use_layerwise": false,
+              "enable_lookup": false
+            }
+          }
+        ]
+      }
+    }
+    ```
+
+    #### 5.4.3 Start and Verify the Service
+
+    1. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or in the MetaService metrics at `http://127.0.0.1:58037/metrics`.
+    2. Start the Pull proxy and run the health checks and short generation request in the A3 PD example. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
+    3. Send a long prompt through the proxy using model `qwen3.6`. After P stores the prefix in MemCache, send another request with the same long token prefix and a different suffix. Check P's external-cache lookup and load logs or metrics for the second request and confirm that it generates a valid response through D. Local prefix caching is also enabled, so a lower time to first token alone cannot establish DRAM reuse.
+
+=== "950DT Products"
+
+    This example adds a shared MemCache DRAM KV cache pool to the Qwen3.6-35B-A3B deployment in [Section 5.2](#52-prefill-decode-disaggregation-950dt-products). Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV cache from P through `MooncakeConnectorV2`.
+
+    | Service | Physical NPU | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
+    | ------- | ------------ | -- | -- | --------- | ---------------- | --------------- |
+    | Prefill | 0 | 1 | 1 | 30060 | 55440 | Enabled |
+    | Decode | 1 | 1 | 1 | 30050 | 56460 | Disabled |
+
+    #### 5.4.1 Prepare the MemCache DRAM Pool
+
+    Run P, D, and one MetaService in the same 950DT container and network namespace. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer for both services as in Section 5.2. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for both NPUs.
+
+    Check that the container has compatible `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0:
+
+    ```bash
+    python3 -m pip show memcache-hybrid memfabric-hybrid
+    ```
+
+    This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+
+    Save the following as `mmc-meta.conf` in a directory accessible from the container. Check that ports `55037`, `56037`, and `58037` are available in the container.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://127.0.0.1:55037
+    ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:56037
+    ock.mmc.meta_service.metrics_url = http://127.0.0.1:58037
+    ock.mmc.log_level = info
+    ```
+
+    Save the following as `mmc-local.conf` in the same directory. The AscendStore workers initialize LocalService inside vLLM.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://127.0.0.1:55037
+    ock.mmc.local_service.config_store_url = tcp://127.0.0.1:56037
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 1GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
+
+    Start MetaService in its own terminal. Replace `<MEMCACHE_CONFIG_DIR>` with the absolute path to the configuration directory inside the container.
+
+    ```bash
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    #### 5.4.2 Configure Prefill and Decode
+
+    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Add this line before `vllm serve` in both scripts:
+
+    ```bash
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    ```
+
+    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. Assign distinct lookup identifiers to the two AscendStore configurations on the host.
+
+    **Prefill (`run_p.sh`)**
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_producer",
+      "kv_port": "55440",
+      "engine_id": "4",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_producer",
+            "kv_port": "55440",
+            "engine_id": "4",
+            "kv_connector_extra_config": {
+              "ascend_local_comm_res_path": "/etc/hixlep",
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "0",
+              "use_layerwise": false,
+              "enable_lookup": true
+            }
+          }
+        ]
+      }
+    }
+    ```
+
+    **Decode (`run_d.sh`)**
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_consumer",
+      "kv_port": "56460",
+      "engine_id": "6",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_consumer",
+            "kv_port": "56460",
+            "engine_id": "6",
+            "kv_connector_extra_config": {
+              "ascend_local_comm_res_path": "/etc/hixlep",
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "1",
+              "use_layerwise": false,
+              "enable_lookup": false
+            }
+          }
+        ]
+      }
+    }
+    ```
+
+    #### 5.4.3 Start and Verify the Service
+
+    1. Start P and D in separate terminals after MetaService is ready. Verify LocalService registration and DRAM capacity in the MemCache logs or in the MetaService metrics at `http://127.0.0.1:58037/metrics`.
+    2. Start the Pull proxy and send the generation request from [Section 5.2.3](#523-proxy-and-functional-verification). Check that the proxy returns generated text and that P and D record a successful Mooncake KV transfer.
+    3. Send a long prompt to model `qwen3.6` through the proxy. After P stores the prefix in MemCache, send a second prompt with the same long token prefix and a different suffix. Confirm a valid response and correlate the second request with an external-cache hit and load in the Prefill logs or metrics. Local prefix caching is also enabled, so use the external-cache metrics to confirm DRAM reuse.
+
 ## 6 Functional Verification
 
 After the server is started, send a request to verify basic model functionality.
