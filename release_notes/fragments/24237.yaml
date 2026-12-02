@@ -1,0 +1,4 @@
+pr: 24237
+entries:
+  - category: performance
+    text: Reduced unnecessary DFlash context K/V computation for long-prefill workloads using sliding-window draft attention, including P/D deployments. No configuration change is required.
