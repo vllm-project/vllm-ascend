@@ -294,10 +294,9 @@ async def run_spec_decode_acceptance_test(
 
 
 async def run_prefix_cache_test(config: SingleNodeConfig, server: RemoteOpenAIServer) -> None:
-    from tests.e2e.common.prefix_cache import check_local_prefix_cache
+    from tests.e2e.common.prefix_cache import run_single_node_prefix_cache_test
 
-    assert config.service_mode == "openai", "Local APC probe requires a single OpenAI service"
-    check_local_prefix_cache(server, config.model, **config.extra_config.get("prefix_cache_args", {}))
+    run_single_node_prefix_cache_test(config, server)
 
 
 TEST_HANDLERS: dict[str, Callable[..., Awaitable[None]]] = {

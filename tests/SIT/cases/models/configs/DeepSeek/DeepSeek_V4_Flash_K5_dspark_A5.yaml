@@ -103,6 +103,7 @@ test_cases:
       prefix_tokens: 16384
       spec_tokens: 5
       dp_rank: 0
+      min_cache_hit_ratio: 0.95
     prompts:
       - seed: "x "
         target_tokens: 200
