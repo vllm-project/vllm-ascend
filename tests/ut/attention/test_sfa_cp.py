@@ -82,6 +82,8 @@ def test_k31_prolog_v3_route_preserves_other_backends(impl_cls, is_kimi_k31, pcp
     impl.is_kv_consumer = True
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.enable_mlapo = False
     impl.has_indexer = True
     impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
@@ -137,6 +139,8 @@ def _make_nope_pcp_impl(width, packed_cache=False):
     impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_c8 = packed_cache
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.c8_cache_dtype = torch.int8
     impl.sfa_qsfa_tile_size = 32
     impl.kv_a_layernorm = Mock(side_effect=lambda values: values)
@@ -762,6 +766,8 @@ def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     impl.dcp_group = object()
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     handle = Mock()
     impl._start_dcp_gather = Mock(return_value=SimpleNamespace(handle=handle))
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
@@ -793,6 +799,7 @@ def test_sfa_pcp_dcp_native_cache_write_uses_full_dcp_slots():
     impl.is_pcp_decode_sharded = False
     impl.qk_rope_head_dim, impl.kv_lora_rank, impl.num_kv_heads = 1, 2, 1
     impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-6)
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.uses_pcp_sharded_layout = True
@@ -837,6 +844,8 @@ def test_sfa_gathers_main_kv_only_when_pcp_enabled(
     impl.num_kv_heads = 1
     impl.enable_sparse_sfa_c8 = False
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-6)
     metadata = SimpleNamespace(
         num_decode_tokens=num_decode_tokens,
@@ -966,6 +975,8 @@ def test_sfa_pcp_packed_kv_writes_gather_order_slots() -> None:
     impl = _make_pcp_sfa_impl()
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.sfa_qsfa_packed_kv_head_dim = 4
     k_pe = torch.ones(2, 1, 1)
     k_nope = torch.ones(2, 1, 2)
@@ -996,6 +1007,8 @@ def test_sfa_pcp_packed_kv_store_matches_gathered_inputs(pcp_size, num_decode_to
     impl.is_pcp_decode_sharded = decode_sharded
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.sfa_qsfa_packed_kv_head_dim = 4
     local_tokens = num_decode_tokens + 3
     replicated_tokens = 0 if decode_sharded else num_decode_tokens
@@ -1125,6 +1138,7 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
     impl.num_kv_heads = 1
     impl.enable_sparse_sfa_c8 = cache_mode == "c8"
     impl.enable_sparse_sfa_turboquant = cache_mode == "tq4"
+    impl.enable_sparse_sfa_fp4 = False
     impl.turboquant = Mock()
     impl.c8_cache_dtype = torch.int8
     impl.sfa_qsfa_tile_size = 32
@@ -1712,6 +1726,8 @@ def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
     impl.qk_rope_head_dim = 64
     impl.use_rope = impl.qk_rope_head_dim > 0
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.dcp_group = Mock()
     packed = torch.randn(2, 128, 1, 576)
     gathered = packed.split((512, 64), dim=-1)
@@ -1785,6 +1801,8 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
     impl.is_kv_consumer = is_kv_consumer
     impl.enable_sparse_sfa_c8 = sfa_c8
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.enable_mlapo = False
     impl.has_indexer = True
     impl.indexer = SimpleNamespace(
@@ -2031,6 +2049,8 @@ def test_sfa_pcp_empty_local_prefill_joins_kv_gathers():
     impl.use_rope = impl.qk_rope_head_dim > 0
     impl.enable_sparse_sfa_c8 = False
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     metadata = SimpleNamespace(
         num_decode_tokens=1,
         num_prefills=0,
@@ -2067,6 +2087,8 @@ def test_sfa_pcp_empty_global_slots_skips_kv_gather():
     impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_c8 = False
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     hidden = torch.empty((0, 1))
     slots = torch.empty(0, dtype=torch.int64)
     metadata = SimpleNamespace(
@@ -2158,6 +2180,7 @@ def test_sfa_pcp_nope_gathers_latent_kv_without_rope(dcp_enabled, mode):
     impl.use_rope = impl.qk_rope_head_dim > 0
     impl.kv_lora_rank = 2
     impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.kv_a_layernorm = lambda value: value * 2
     inputs = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     peer_inputs = inputs + 10
@@ -2207,6 +2230,8 @@ def _run_fused_forward(impl, hidden, cache, slots, metadata, preprocess_type=Pre
     """Exercise the shared forward while mocking device computation boundaries."""
     impl.enable_sparse_sfa_c8 = getattr(impl, "enable_sparse_sfa_c8", False)
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl._parallel_o_proj = None
     impl.g_proj = None
     impl.qk_rope_head_dim = 1
@@ -2427,6 +2452,8 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     impl.local_num_heads = impl.v_head_dim = 1
     impl.enable_sparse_sfa_c8 = packed_cache
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = False
+    impl.enable_sparse_sfa_fp4 = False
     impl.sfa_qsfa_packed_kv_head_dim = 3
     impl.preprocess_type = PreprocessType.NATIVE
     impl.g_proj = impl.layerwise_kv_cache_hook = None
