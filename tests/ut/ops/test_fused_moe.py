@@ -2601,7 +2601,6 @@ def test_forward_impl_records_router_milestones(monkeypatch):
     runner.routed_experts = SimpleNamespace(forward_impl=MagicMock(return_value=(routed_out, milestones)))
     prepared_shared_input = PreparedSharedExpertInput(hidden_states)
     runner.ascend_shared_experts = SimpleNamespace(
-        multistream_overlap=False,
         prepare_input_before_routed=MagicMock(return_value=prepared_shared_input),
         forward=MagicMock(return_value=shared_out),
     )
@@ -2848,7 +2847,6 @@ def test_internal_router_reuses_fused_fp32_input(monkeypatch, has_shared_experts
     )
     runner.ascend_shared_experts = (
         SimpleNamespace(
-            multistream_overlap=False,
             prepare_input_before_routed=MagicMock(return_value=PreparedSharedExpertInput(hidden_states)),
             forward=MagicMock(return_value=shared_out),
         )
