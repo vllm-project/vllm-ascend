@@ -152,8 +152,12 @@ class AscendAttentionBackend(AttentionBackend):
         num_blocks: int,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Return logical per-layer K and V shapes [B, H, N, C] and storage dtypes."""
-        if (
+        """Describe dense K/V or the physical components of an MXFP packet."""
+        # The C8 backend inherits this hook and imports this module.
+        from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend, mxfp_packet_shapes_and_dtypes
+
+        is_mxfp = issubclass(cls, AscendC8MXFPAttentionBackend)
+        if not is_mxfp and (
             spec.tokens_per_state != 1
             or spec.num_head_slots is not None
             or spec.state_content_bytes is not None
@@ -164,6 +168,11 @@ class AscendAttentionBackend(AttentionBackend):
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
         runtime_blocks = num_blocks * (spec.block_size // block_size)
+        if is_mxfp:
+            return mxfp_packet_shapes_and_dtypes(
+                runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
+            )
+
         prefix = (runtime_blocks, spec.num_kv_heads, block_size)
         key_shape = (*prefix, spec.head_size)
         value_shape = (*prefix, spec.head_size_v)
