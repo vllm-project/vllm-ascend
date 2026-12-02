@@ -207,13 +207,7 @@ Mount the endpoint directory (here `/etc/hixlep`) inside each container. Merge t
     # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":"roce:host"}'
     ```
 
-Use the host's physical SuperPod ID to follow the HIXL naming convention for `net_instance_id`. On hosts that expose `spod-info`, query the target NPU and chip (here both IDs are 0).
-
-```bash
-npu-smi info -t spod-info -i 0 -c 0
-```
-
-Replace `<super_pod_id>` below with the reported `Super Pod ID`. For example, an ID of `3` gives `superpod_3`.
+Set `net_instance_id` according to the SuperPod that the host belongs to. Use the same value within a SuperPod and different values across SuperPods. The example below uses `superpod_0` for SuperPod 0. See the [HIXL A5 LocalCommRes guide][hixl-localcommres].
 
 To find the host RoCE IP for each physical NPU:
 
@@ -226,7 +220,7 @@ To find the host RoCE IP for each physical NPU:
 ```json
 {
     "version": "1.3",
-    "net_instance_id": "superpod_<super_pod_id>",
+    "net_instance_id": "superpod_0",
     "endpoint_list": [
         {
             "protocol": "roce",
@@ -442,12 +436,13 @@ transfer pool; Push uses the prefiller's sending pool.
 | --- | --- | --- |
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
 | `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
+| `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
 
 ```json
 {"kv_connector_extra_config": {"pull_transfer_mode": "request", "transfer_max_workers": 32}}
 ```
 
-For Push, set only `transfer_max_workers` on the producer. The peer requires no
+For Push, set `transfer_max_workers` on the producer. The peer requires no
 matching setting. Both Pull modes prepare addresses and
 execute READs in the transfer pool, and wait for submitted READs to finish before
 reporting a failed receive. Request mode avoids the batch completion barrier but
@@ -456,9 +451,10 @@ can increase READ call overhead; compare both modes under the same workload.
 ### QoS Configuration
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.
-This option is supported by `MooncakeConnectorV1`, `MooncakeHybridConnector`,
-and `MooncakeLayerwiseConnector`. The default P/D QoS is **1**; accepted values
-are integers in **[0, 4]** (booleans are not accepted).
+This option is supported by `MooncakeConnectorV1`, `MooncakeConnectorV2`, `MooncakeHybridConnector`,
+and `MooncakeLayerwiseConnector`. Accepted values are integers in **[0, 7]**
+(booleans are excluded). Values **5-7** emit a warning to verify that the
+transfer backend and switch are configured for that priority.
 
 With the HIXL Client/Server transport, the endpoint initiating the connection
 supplies the channel QoS. The peer creates its corresponding channel using
@@ -492,12 +488,12 @@ Use `kv_producer` for the prefiller and retain the other deployment-specific
 fields in your `--kv-transfer-config`.
 
 No manual QoS environment export is required. Before initializing the transfer
-engine, the connector merges its QoS into the literal top-level JSON key
+engine, the connector merges an explicitly configured QoS into the literal top-level JSON key
 `"comm_resource_config.qos"` in `ASCEND_GLOBAL_RESOURCE_CONFIG`, creating the
 environment variable if absent. Other resource settings and the `store`
-configuration are preserved. An explicit QoS value, or the default **1** when
-omitted, replaces the existing top-level QoS. Invalid QoS values or malformed
-resource JSON fail before the environment is modified.
+configuration are preserved. If `qos_priority` is omitted, the connector
+leaves the environment as configured. When `qos_priority` is set, invalid QoS
+values or malformed resource JSON fail before the environment is modified.
 
 The `Injected comm_resource_config.qos=...` log confirms that the local
 environment configuration was written successfully. It does not by itself

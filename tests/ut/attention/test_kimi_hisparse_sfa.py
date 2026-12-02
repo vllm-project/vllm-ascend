@@ -11,7 +11,7 @@ pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl  # noqa: E402
 
 
-def test_cold_mixed_prefill_masks_padded_topk():
+def test_cold_mixed_prefill_masks_padded_topk_during_capture():
     block_size, topk = 128, 2048
     num_input_tokens = 5
     query_start_loc = torch.tensor([0, 1, 2, 4], dtype=torch.int32)
@@ -26,7 +26,8 @@ def test_cold_mixed_prefill_masks_padded_topk():
         num_prefills=1,
         num_reqs=3,
         block_size=block_size,
-        hisparse_for_capture=False,
+        # Capture uses physical indices for padded rows; eager paged prefill trims them.
+        hisparse_for_capture=True,
         query_start_loc=query_start_loc,
         prefill_valid_token_mask=torch.arange(num_input_tokens, dtype=torch.int32)[:, None] < query_start_loc[-1],
         # The metadata builder maps padding to the last request.

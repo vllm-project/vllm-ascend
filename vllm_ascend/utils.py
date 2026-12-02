@@ -56,6 +56,10 @@ COMPILATION_PASS_KEY = "graph_fusion_manager"
 ASCEND_QUANTIZATION_METHOD = "ascend"
 COMPRESSED_TENSORS_METHOD = "compressed-tensors"
 FP8_METHOD = "fp8"
+# Scheme-registry namespace for the ``fp8_mode: "native"`` execution of an
+# ``fp8`` checkpoint. Not a quantization config: the mode switch and its
+# validation stay in the "fp8" config so it cannot be selected directly.
+NATIVE_FP8_METHOD = "fp8_native"
 SOC_VERSION_INFERENCE_SERIES = ["Ascend310P3"]
 REGISTERED_ASCEND_OPS = {}
 
@@ -74,6 +78,7 @@ _DEFAULT_BUFFER_SIZE = 200
 _MIN_DP_BUFFER_SIZE = 50
 SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME = "sleep_lifecycle_anchor"
 SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE = 1
+_EPLB_BUFFER_SIZE = 32
 _IS_MOE_MODEL = None
 _IS_DRAFTER_MOE_MODEL = None
 _IS_VL_MODEL = None
@@ -1333,8 +1338,10 @@ def get_hccl_config_for_pg_options(group_name: str) -> dict | None:
         return None
     if group_name == SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME:
         return {"hccl_buffer_size": SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE}
+    if group_name == "dp":
+        return {"hccl_buffer_size": calculate_dp_buffer_size()}
     hccl_config_map = {
-        "dp": {"hccl_buffer_size": calculate_dp_buffer_size()},
+        "eplb": {"hccl_buffer_size": _EPLB_BUFFER_SIZE},
     }
     return hccl_config_map.get(group_name, get_default_buffer_config())
 

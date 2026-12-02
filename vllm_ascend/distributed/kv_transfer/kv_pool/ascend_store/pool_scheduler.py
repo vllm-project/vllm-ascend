@@ -3,7 +3,6 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -121,7 +120,9 @@ class BaseKVPoolScheduler(ABC):
                 )
             )
         }
-        self.grouped_block_size = [block_size * self.dcp_size for block_size in self.original_block_size]
+        self.grouped_block_size = infer_group_block_sizes(
+            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+        )
         assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
@@ -647,7 +648,7 @@ class BaseKVPoolScheduler(ABC):
             hash_block_size=self.hash_block_size,
         )
 
-    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
+    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> AscendConnectorMetadata:
         """Attach the connector metadata to the request object.
 
         This function should NOT modify other fields in the scheduler_output
@@ -810,7 +811,7 @@ class BaseKVPoolScheduler(ABC):
             req_meta.block_ids_by_group = [list(group) for group in block_ids]
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
-        """Retain in-flight Mamba blocks according to the transfer mode. It is only used in Blockwise."""
+        """Bulk transfers override this hook to retain their save sources."""
         return None
 
     def has_pending_push_work(self) -> bool:
@@ -826,7 +827,7 @@ class BaseKVPoolScheduler(ABC):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Allow the scheduler to free blocks after synchronous saving."""
+        """Release request ownership; bulk save events hold their own block references."""
         return False, None
 
     def request_finished_all_groups(
@@ -834,7 +835,7 @@ class BaseKVPoolScheduler(ABC):
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Allow the scheduler to free all groups after synchronous saving."""
+        """Release request ownership across all groups."""
         return False, None
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
@@ -886,7 +887,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
-        self._in_flight_save_blocks = InFlightSaveBlockTracker(vllm_config.parallel_config.world_size)
+        self._in_flight_save_blocks = InFlightSaveBlockTracker(
+            vllm_config.parallel_config.world_size, self.swa_group_ids
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
@@ -920,7 +923,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         return super().reset_store()
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
-        """Keep Mamba source blocks alive until bulk save completes."""
+        """Retain checkpoint sources and live SWA blocks for the bulk save."""
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]

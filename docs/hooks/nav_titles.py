@@ -55,6 +55,10 @@ TITLES = {
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
     "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
     "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
+    "developer_guide/contribution/contributing_tilelang_operators.md": {
+        "en": "Contributing TileLang operators",
+        "zh": "TileLang 算子贡献指南",
+    },
     "developer_guide/contribution/dependency_version_management.md": {
         "en": "Dependency Version Management",
         "zh": "依赖版本管理",
@@ -204,6 +208,10 @@ TITLES = {
     "user_guide/feature_guide/batch_invariance.md": {"en": "Batch Invariance", "zh": "批次不变性"},
     "user_guide/feature_guide/context_parallel.md": {"en": "Context Parallel", "zh": "上下文并行"},
     "user_guide/feature_guide/cpu_binding.md": {"en": "CPU Binding", "zh": "CPU 绑定"},
+    "user_guide/feature_guide/dyntra_lb.md": {
+        "en": "DyntraLB: Dynamic Intra-Decoder DP Load Balancing",
+        "zh": "DyntraLB：解码内动态 DP 负载均衡",
+    },
     "user_guide/feature_guide/epd_disaggregation.md": {"en": "EPD Disaggregation", "zh": "EPD 分离"},
     "user_guide/feature_guide/encoder_cache_cpu_offload.md": {
         "en": "Encoder Cache CPU Offload",
@@ -224,6 +232,10 @@ TITLES = {
     "user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md": {
         "en": "Mooncake Layerwise Adaptation and Optimization",
         "zh": "Mooncake Layerwise 适配与优化",
+    },
+    "user_guide/feature_guide/mooncake_sfa_v2.md": {
+        "en": "Mooncake V2 with SFA KV Offload",
+        "zh": "Mooncake V2 与 SFA KV 卸载",
     },
     "user_guide/feature_guide/kvpp.md": {"en": "KVPP", "zh": "KVPP"},
     "user_guide/feature_guide/large_scale_ep.md": {"en": "Large Scale EP", "zh": "大规模 EP"},
@@ -247,6 +259,7 @@ TITLES = {
     "user_guide/feature_guide/ucm_deployment.md": {"en": "UCM Deployment", "zh": "UCM 部署"},
     "user_guide/feature_guide/rl.md": {"en": "vLLM-Ascend for RL", "zh": "vLLM-Ascend 强化学习"},
     "user_guide/index.md": {"en": "Overview", "zh": "概览"},
+    "user_guide/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
     "user_guide/release_notes.md": {"en": "Release Notes", "zh": "发布说明"},
     "user_guide/support_matrix/feature_matrix.md": {"en": "Feature Matrix", "zh": "特性矩阵"},
     "user_guide/support_matrix/supported_features.md": {"en": "Supported Features", "zh": "支持的特性"},

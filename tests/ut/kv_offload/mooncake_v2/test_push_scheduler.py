@@ -110,7 +110,7 @@ def test_d_serves_all_ranks_and_snapshot_is_stable(scheduler):
     scheduler.set_xfer_handshake_metadata_from_workers(metadata)
     thread = scheduler._metadata_thread
     response = query(thread, (GET_META_MSG, "d"))
-    groups = msgspec.msgpack.decode(response, type=MooncakeTransferMetadataGroups)
+    groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(response, type=MooncakeTransferMetadataGroups)
     assert groups.engine_id == "d"
     assert (groups.pp_size, groups.pcp_size, groups.tp_size, groups.dcp_size) == (2, 2, 2, 4)
     for (pp, pcp, tp), worker in metadata.items():
@@ -165,7 +165,9 @@ def test_shared_service_preserves_pull_query_and_completion_protocol():
         assert ready.wait(5)
         assert thread.error is None
         # Pull clients send the original one-element request.
-        groups = msgspec.msgpack.decode(query(thread, (GET_META_MSG,)), type=MooncakeTransferMetadataGroups)
+        groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+            query(thread, (GET_META_MSG,)), type=MooncakeTransferMetadataGroups
+        )
         assert groups.engine_id == "d"
         thread.add_delayed_request("request")
         assert query(thread, (DONE_RECVING_MSG, "request")) == ACK_MSG

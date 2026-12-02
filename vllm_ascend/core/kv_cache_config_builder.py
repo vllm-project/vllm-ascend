@@ -78,6 +78,7 @@ from vllm_ascend.models.step5.cache_config import (
     get_step5_pool_bytes_per_block,
     is_step5_groups,
 )
+from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -89,6 +90,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         self,
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
+        *,
+        resolve_dcp_interleave: bool = True,
     ) -> list[KVCacheGroupSpec]:
         """Group layers, preferring the Ascend layout when one applies.
 
@@ -96,58 +99,58 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         then vLLM's generic grouping.
         """
         groups = get_hybrid_sfa_hisparse_groups(vllm_config, kv_cache_spec)
-        if groups is not None:
-            return groups
-        if uses_paired_sfa_cache(vllm_config):
-            return paired_sfa_cache_groups(vllm_config, kv_cache_spec)
-        step5_groups = get_step5_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
-        if step5_groups is not None:
-            return step5_groups
-        if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-            # vLLM's generic grouping promotes local-attention specs before it
-            # groups, so the Ascend layouts must see the same promoted specs.
-            unify_hybrid_kv_cache_specs(kv_cache_spec)
+        if groups is None:
+            if uses_paired_sfa_cache(vllm_config):
+                groups = paired_sfa_cache_groups(vllm_config, kv_cache_spec)
+            else:
+                groups = get_step5_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
 
-        if any(is_glm5_next_cache_spec(spec) for spec in kv_cache_spec.values()):
-            return get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
+        if groups is None:
+            if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+                # vLLM's generic grouping promotes local-attention specs before it
+                # groups, so the Ascend layouts must see the same promoted specs.
+                unify_hybrid_kv_cache_specs(kv_cache_spec)
 
-        qwen4_exp_groups = get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
-        if qwen4_exp_groups is not None:
-            return qwen4_exp_groups
+            if any(is_glm5_next_cache_spec(spec) for spec in kv_cache_spec.values()):
+                groups = get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
+            else:
+                groups = get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
 
-        if is_deepseek_v41_cache(kv_cache_spec):
-            return make_cache_groups(group_cache_specs(kv_cache_spec))
+        if groups is None and is_deepseek_v41_cache(kv_cache_spec):
+            groups = make_cache_groups(group_cache_specs(kv_cache_spec))
 
-        grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
-        if grouped_specs is not None and len(grouped_specs) >= 2:
-            # A uniform spec is not a mixed-page-size layout; grouping it here
-            # would drop the C128 bucket the shared-tuple layout depends on.
-            return _get_kv_cache_groups_uniform_groups(grouped_specs)
+        if groups is None:
+            grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
+            if grouped_specs is not None and len(grouped_specs) >= 2:
+                # A uniform spec is not a mixed-page-size layout; grouping it here
+                # would drop the C128 bucket the shared-tuple layout depends on.
+                groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
 
-        kimi_k3_groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(kv_cache_spec)
-        if kimi_k3_groups is not None:
-            return kimi_k3_groups
+        if groups is None:
+            groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(kv_cache_spec)
 
-        groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-        if vllm_config.attention_config.hisparse_config is None:
-            return groups
-        transfer_config = vllm_config.kv_transfer_config
-        if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
-            return groups
+        if groups is None:
+            groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            transfer_config = (
+                vllm_config.kv_transfer_config if vllm_config.attention_config.hisparse_config is not None else None
+            )
+            if transfer_config is not None and transfer_config.has_connector("AscendStoreConnector"):
+                from vllm.v1.kv_cache_interface import HiSparseResidentSpec
 
-        from vllm.v1.kv_cache_interface import HiSparseResidentSpec
-
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
-            AscendStoreHiSparseResidentSpec,
-        )
-
-        for i, group in enumerate(groups):
-            spec = group.kv_cache_spec
-            if isinstance(spec, HiSparseResidentSpec):
-                resident_spec = AscendStoreHiSparseResidentSpec(
-                    **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+                    AscendStoreHiSparseResidentSpec,
                 )
-                groups[i] = replace(group, kv_cache_spec=resident_spec)
+
+                for i, group in enumerate(groups):
+                    spec = group.kv_cache_spec
+                    if isinstance(spec, HiSparseResidentSpec):
+                        resident_spec = AscendStoreHiSparseResidentSpec(
+                            **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+                        )
+                        groups[i] = replace(group, kv_cache_spec=resident_spec)
+
+        if resolve_dcp_interleave:
+            adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups
 
     def get_kv_cache_config_from_groups(

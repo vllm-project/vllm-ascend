@@ -9,6 +9,7 @@ import torch
 from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -526,7 +527,7 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     num_blocks = 2
     spec = AscendMLAAttentionSpec(
         block_size=384,
-        num_heads=64,
+        num_query_heads=64,
         num_kv_heads=1,
         head_size=576,
         dtype=torch.bfloat16,
@@ -603,7 +604,7 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
         )[layer_name]
 
     for q_heads in (8, 12, 64, 96):
-        spec = replace(spec, num_heads=q_heads)
+        spec = replace(spec, num_query_heads=q_heads)
         fused = reshape()
         assert isinstance(fused, torch.Tensor)
         assert fused.shape == (6, 128, 1, 576)
@@ -611,7 +612,7 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
 
     # The resolved backend rejects unsupported query-head counts before cache
     # allocation, so FIA receives the component-major view even on A5.
-    spec = replace(spec, num_heads=48)
+    spec = replace(spec, num_query_heads=48)
     attn_module.impl.use_flashmla = False
     a5_fallback = reshape()
     assert isinstance(a5_fallback, tuple)
@@ -620,7 +621,7 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     # FIA-compatible component-major layout.
     # Backend selection has already resolved missing operator APIs to FIA.
     attn_module.impl.use_flashmla = False
-    spec = replace(spec, num_heads=64)
+    spec = replace(spec, num_query_heads=64)
     missing_flashmla_ops = reshape()
     assert isinstance(missing_flashmla_ops, tuple)
 
@@ -1232,6 +1233,92 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
 
 
 @pytest.mark.parametrize(
+    ("model_type", "expected_num_query_heads"),
+    [("kimi_linear", 1), ("deepseek_v3", 12), ("glm_moe_dsa", 12)],
+)
+@pytest.mark.parametrize("dcp_sharded", [False, True])
+@pytest.mark.parametrize(("source_is_draft", "is_draft_layer"), [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("non_causal", [False, True])
+@pytest.mark.parametrize("dspark_active", [False, True])
+def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
+    monkeypatch,
+    model_type,
+    expected_num_query_heads,
+    source_is_draft,
+    is_draft_layer,
+    non_causal,
+    dcp_sharded,
+    dspark_active,
+):
+    source_spec = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        is_draft=source_is_draft,
+        non_causal_multi_token_decode=non_causal,
+        dcp_sharded=dcp_sharded,
+    )
+    layer = AscendMLAAttention.__new__(AscendMLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    layer.impl.fa_quant_layer = False
+    layer.impl.store_kv_cache_on_host = True
+    layer.num_heads = 12
+    layer.kv_lora_rank = 512
+    layer.qk_rope_head_dim = 64
+    layer.attn_backend = AscendMLABackend
+    layer.model_version = None
+    layer.indexes_kv_by_block_stride = False
+    layer.is_draft_layer = is_draft_layer
+    monkeypatch.setattr(MLAAttention, "get_kv_cache_spec", lambda *_: source_spec)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(model_type=model_type),
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        attention_config=AttentionConfig(indexer_kv_dtype="auto"),
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+    )
+    if dspark_active:
+        # Only a DSpark draft protocol owns device-resident draft layers.
+        vllm_config.speculative_config = SimpleNamespace(method="dspark")
+        vllm_config.kv_transfer_config = SimpleNamespace(
+            is_kv_producer=False,
+            is_kv_consumer=True,
+            kv_connector="SfaRemoteD2HConnector",
+            kv_connector_extra_config={},
+        )
+    monkeypatch.setattr(
+        attn_utils,
+        "get_layers_from_vllm_config",
+        lambda *_args, **_kwargs: {"model.layers.0.self_attn.attn": layer},
+    )
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
+
+    spec = attn_utils.get_kv_cache_spec(vllm_config)["model.layers.0.self_attn.attn"]
+
+    assert isinstance(spec, AscendMLAAttentionSpec)
+    assert spec.num_heads == source_spec.num_heads == 1
+    assert spec.num_query_heads == expected_num_query_heads
+    assert spec.dcp_sharded is dcp_sharded
+    assert spec.page_size_bytes == source_spec.page_size_bytes
+    assert spec.is_draft is (source_is_draft or is_draft_layer)
+    if spec.is_draft:
+        # Draft layers stay device-resident only under the DSpark protocol;
+        # any other draft method must ride the host pipeline (its only PD
+        # transfer path, broken by upstream #20878's blanket exclusion).
+        assert spec.store_on_host is not dspark_active
+    else:
+        assert spec.store_on_host is True
+    assert spec.non_causal_multi_token_decode is non_causal
+
+
+@pytest.mark.parametrize(
     "config",
     [SimpleNamespace(), SimpleNamespace(attention_config=None), SimpleNamespace(attention_config=SimpleNamespace())],
     ids=["missing-attention-config", "none-attention-config", "missing-hisparse-config"],
@@ -1314,7 +1401,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
         assert specs["main"].head_size == row_bytes
         assert specs["main"].state_content_size_bytes == row_bytes
         assert specs["main"].get_block_stride_alignment() == block_size * row_bytes
-        assert specs["unpacked"] == unpacked
+        assert specs["unpacked"] == replace(unpacked, block_stride_alignment=MultipleOf(16))
         assert specs["indexer"].block_size == block_size
         assert specs["state"].block_size == 64
         expected_padding = None if has_state_padding else state.page_size_padded
@@ -1322,84 +1409,6 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     else:
         resolved.assert_not_called()
         assert specs == {"main": main, "unpacked": unpacked, "indexer": indexer, "state": state}
-
-
-@pytest.mark.parametrize(
-    ("model_type", "expected_num_heads"),
-    [("kimi_linear", 1), ("deepseek_v3", 12)],
-)
-@pytest.mark.parametrize("dcp_sharded", [False, True])
-@pytest.mark.parametrize(("source_is_draft", "is_draft_layer"), [(False, False), (False, True), (True, False)])
-@pytest.mark.parametrize("non_causal", [False, True])
-@pytest.mark.parametrize("dspark_active", [False, True])
-def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
-    monkeypatch, model_type, expected_num_heads, source_is_draft, is_draft_layer, non_causal, dcp_sharded, dspark_active
-):
-    source_spec = MLAAttentionSpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=576,
-        dtype=torch.bfloat16,
-        is_draft=source_is_draft,
-        non_causal_multi_token_decode=non_causal,
-        dcp_sharded=dcp_sharded,
-    )
-    layer = AscendMLAAttention.__new__(AscendMLAAttention)
-    torch.nn.Module.__init__(layer)
-    layer.impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    layer.impl.fa_quant_layer = False
-    layer.impl.store_kv_cache_on_host = True
-    layer.num_heads = 12
-    layer.kv_lora_rank = 512
-    layer.qk_rope_head_dim = 64
-    layer.attn_backend = AscendMLABackend
-    layer.model_version = None
-    layer.indexes_kv_by_block_stride = False
-    layer.is_draft_layer = is_draft_layer
-    monkeypatch.setattr(MLAAttention, "get_kv_cache_spec", lambda *_: source_spec)
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16,
-            hf_text_config=SimpleNamespace(model_type=model_type),
-        ),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-        ),
-        attention_config=AttentionConfig(indexer_kv_dtype="auto"),
-        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
-    )
-    if dspark_active:
-        # Only a DSpark draft protocol owns device-resident draft layers.
-        vllm_config.speculative_config = SimpleNamespace(method="dspark")
-        vllm_config.kv_transfer_config = SimpleNamespace(
-            is_kv_producer=False,
-            is_kv_consumer=True,
-            kv_connector="SfaRemoteD2HConnector",
-            kv_connector_extra_config={},
-        )
-    monkeypatch.setattr(
-        attn_utils,
-        "get_layers_from_vllm_config",
-        lambda *_args, **_kwargs: {"model.layers.0.self_attn.attn": layer},
-    )
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
-
-    spec = attn_utils.get_kv_cache_spec(vllm_config)["model.layers.0.self_attn.attn"]
-
-    assert isinstance(spec, AscendMLAAttentionSpec)
-    assert spec.num_heads == expected_num_heads
-    assert spec.dcp_sharded is dcp_sharded
-    assert spec.page_size_bytes == source_spec.page_size_bytes
-    assert spec.is_draft is (source_is_draft or is_draft_layer)
-    if spec.is_draft:
-        # Draft layers stay device-resident only under the DSpark protocol;
-        # any other draft method must ride the host pipeline (its only PD
-        # transfer path, broken by upstream #20878's blanket exclusion).
-        assert spec.store_on_host is not dspark_active
-    else:
-        assert spec.store_on_host is True
-    assert spec.non_causal_multi_token_decode is non_causal
 
 
 @pytest.mark.parametrize(
@@ -1520,15 +1529,14 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         # from the cache config; the Ascend DSV4 path ignores it.
         get_resolved_kv_cache_layout=lambda: None,
     )
+    hf_config = SimpleNamespace(compress_ratios=[4], model_type="deepseek_v4")
     vllm_config = SimpleNamespace(
         additional_config={},
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
-            hf_config=SimpleNamespace(
-                compress_ratios=[4],
-                model_type="deepseek_v4",
-            ),
+            hf_config=hf_config,
+            hf_text_config=hf_config,
         ),
         cache_config=cache_config,
         kv_transfer_config=None,
@@ -1590,17 +1598,6 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
 
     # Exercise the unified allocator and backend runtime views through
     # upstream initialization, including its binding/connector handoff.
-    def _ascend_allocate_kv_cache(
-        _kv_cache_config: KVCacheConfig,
-        _device: torch.device,
-        _layout: Any,
-        _kernel_block_sizes: list[int],
-        *,
-        allocate=None,
-    ) -> dict[str, Any]:
-        assert allocate is None
-        return attn_utils.unified_allocate_kv_cache(_kv_cache_config, _device, _layout, _kernel_block_sizes)
-
     def _ascend_bind_kv_cache(
         kv_caches: dict[str, Any],
         forward_context: dict[str, Any],
@@ -1614,7 +1611,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         for layer_name_, kv_cache in kv_caches.items():
             forward_context[layer_name_].kv_cache = kv_cache
 
-    monkeypatch.setattr(upstream_attn_utils, "allocate_kv_cache", _ascend_allocate_kv_cache)
+    monkeypatch.setattr(upstream_attn_utils, "allocate_kv_cache", attn_utils.allocate_kv_cache_main)
     # vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers
     # and dropped the runner_kv_caches parameter.
     monkeypatch.setattr(upstream_attn_utils, "bind_kv_cache_to_layers", _ascend_bind_kv_cache)
@@ -2174,6 +2171,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
         )
     else:
         model_state = AscendModelState.__new__(AscendModelState)
+        model_state.model = torch.nn.Module()
         model_state.decoder_replay = None
         # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
         # model_config.
@@ -2481,7 +2479,7 @@ def _make_mla_layer(*, fa_quant: bool = False, sparse_c8: bool = False):
     layer.get_kv_cache_spec = lambda _cfg: AscendMLAAttentionSpec(
         block_size=16,
         # The owner publishes the complete Ascend cache contract.
-        num_heads=64,
+        num_query_heads=64,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
@@ -2889,8 +2887,10 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
     specs = attn_utils.get_kv_cache_spec(vllm_config)
     assert set(specs) == {"fa", "sfa"}
     assert specs["fa"].head_size == 128
-    assert specs["fa"].num_heads == 64
-    assert specs["sfa"].num_heads == 64
+    assert specs["fa"].num_heads == 1
+    assert specs["sfa"].num_heads == 1
+    assert specs["fa"].num_query_heads == 64
+    assert specs["sfa"].num_query_heads == 64
     assert specs["sfa"].cache_sparse_sfa_c8 is True
 
     mla_spec = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
@@ -3437,10 +3437,10 @@ def test_step5_align_hybrid_attention_page_sizes_excludes_sparse_summary_layers(
     specs = {
         STEP5_L0: _step5_main_spec(),
         "model.layers.1.self_attn": _step5_sw_spec(),
-        # 3840-byte fp8 page: indivisible against the 96 KiB main page and a
-        # different K/V size ratio, so alignment would refuse this layer.
+        # This auxiliary page divides the main page evenly, but its K/V
+        # widths differ from the main page's ratio.
         STEP5_SUMMARY: FullAttentionSpec(
-            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, dtype=torch.float8_e4m3fn
+            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, head_size_v=17, dtype=torch.float8_e4m3fn
         ),
     }
     summary_before = specs[STEP5_SUMMARY]
@@ -3455,19 +3455,18 @@ def test_step5_align_hybrid_attention_page_sizes_excludes_sparse_summary_layers(
     # The auxiliary summary page is left exactly as the planner wrote it.
     assert specs[STEP5_SUMMARY] is summary_before
     assert specs[STEP5_SUMMARY].block_size == STEP5_BLOCK
-    assert specs[STEP5_SUMMARY].real_page_size_bytes == 3840
+    assert specs[STEP5_SUMMARY].real_page_size_bytes == 4096
 
 
-def test_step5_align_hybrid_attention_page_sizes_refuses_indivisible_dense_page() -> None:
-    """Without the aux-name exclusion the same geometry must fail, pinning
-    that the suffix filter (not the geometry) spares the summary layers."""
+def test_step5_align_hybrid_attention_page_sizes_rejects_incompatible_dense_kv_ratio() -> None:
+    """The same K/V ratio mismatch is rejected for a regular attention layer."""
     specs = {
         STEP5_L0: _step5_main_spec(),
         "model.layers.3.self_attn": FullAttentionSpec(
-            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, dtype=torch.float8_e4m3fn
+            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, head_size_v=17, dtype=torch.float8_e4m3fn
         ),
     }
-    with pytest.raises(ValueError, match="Cannot align"):
+    with pytest.raises(ValueError, match="matching K/V size ratios"):
         attn_utils._align_hybrid_attention_page_sizes(specs)
 
 

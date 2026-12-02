@@ -800,11 +800,16 @@ class XliteWrapper:
         # Persistent one-token batch for DP dummy runs (`__call__`): constant, allocated once.
         self._dummy_attn_metadata = self._init_dummy_metadata(xlite_config)
 
-        rt_pool_size = self.xlite_model.get_tensor_pool_size()
-        if torch.distributed.get_rank() == 0:
-            logger.info("xlite runtime pool size: %s MB", rt_pool_size)
-        if self.xlite_rt.init_tensor_pool(rt_pool_size) != 0:
-            raise ValueError(f"xlite wrapper init failed! runtime pool size: {rt_pool_size} MB")
+        # init_tensor_pool_for: xlite >= 0.2.0rc8; older xlite: plain pool + process-wide HCCL_BUFFSIZE
+        if hasattr(self.xlite_model, "init_tensor_pool_for"):
+            ret = self.xlite_model.init_tensor_pool_for(self.xlite_rt)
+        else:
+            rt_pool_size = self.xlite_model.get_tensor_pool_size()
+            if torch.distributed.get_rank() == 0:
+                logger.info("xlite runtime pool size: %s MB", rt_pool_size)
+            ret = self.xlite_rt.init_tensor_pool(rt_pool_size)
+        if ret != 0:
+            raise ValueError("xlite wrapper init failed! see the xlite log above")
 
     def __del__(self) -> None:
         self.npu_runner = None  # type: ignore[assignment]
