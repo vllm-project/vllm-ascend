@@ -126,9 +126,7 @@ def fused_gdn_prepare(
 
     if num_tokens > 0:
         if num_tokens >= 32 and qkv_width == 5120 and num_v_heads == 24 and head_v_dim == 128:
-            _fused_gdn_projection_prepare_rows_kernel[
-                (triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))
-            ](
+            _fused_gdn_projection_prepare_rows_kernel[(triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))](
                 mixed_qkv,
                 b,
                 a,

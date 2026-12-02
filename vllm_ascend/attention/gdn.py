@@ -1381,7 +1381,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 activation=self.norm.activation,
                 out=norm_scatter_out,
             )
-            norm_fused = True
         else:
             # Write the final gated RMSNorm result directly into the stable
             # graph output. This removes the recurrent-output materialization

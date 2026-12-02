@@ -4,7 +4,8 @@ import torch.nn.functional as F
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
+from vllm_ascend.ops.triton.layernorm_gated import gdn_layer_norm_scatter_npu, layer_norm_fwd_npu
+from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 DEVICE = "npu"
@@ -13,6 +14,64 @@ TOLERANCES = {
     torch.bfloat16: (2e-2, 5e-2),
     torch.float32: (1e-4, 1e-4),
 }
+
+
+@pytest.mark.parametrize("shape", [(1, 12, 128), (31, 12, 128), (32, 24, 128), (2051, 6, 128), (3, 3, 17)])
+@pytest.mark.parametrize("activation", ["swish", "silu", "sigmoid"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_gdn_norm_scatter_packed_gate_and_masked_tail(shape, activation, dtype):
+    """Compare fused normalization/permutation with independent Torch operations."""
+    tokens, heads, dim = shape
+    padding = (-tokens) % 4
+    x = torch.randn(shape, device=DEVICE, dtype=dtype)
+    packed = torch.randn(tokens, (heads + 2) * dim, device=DEVICE, dtype=dtype)
+    z = packed[:, 2 * dim :].view(shape)
+    weight = torch.randn(dim, device=DEVICE, dtype=dtype)
+    permutation = torch.randperm(tokens, dtype=torch.int32)
+    indices = torch.cat((permutation, torch.full((padding,), -1, dtype=torch.int32))).to(DEVICE)
+    valid = (torch.arange(tokens + padding) < tokens).to(DEVICE)
+    out = torch.full((tokens + padding, heads, dim), float("nan"), device=DEVICE, dtype=dtype)
+
+    result = gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, indices, valid, activation=activation, out=out)
+
+    reference = x.cpu().float()
+    reference = reference * torch.rsqrt(reference.square().mean(dim=-1, keepdim=True) + 1e-6)
+    reference *= weight.cpu().float()
+    gate = z.cpu().float()
+    reference *= torch.sigmoid(gate) if activation == "sigmoid" else F.silu(gate)
+    expected = torch.zeros(out.shape, dtype=dtype)
+    expected[:tokens] = reference[permutation.long()].to(dtype)
+    rtol, atol = TOLERANCES[dtype]
+    torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    assert result.data_ptr() == out.data_ptr()
+    assert torch.count_nonzero(result[tokens:]).item() == 0
+
+
+@torch.inference_mode()
+def test_gdn_norm_scatter_empty_output():
+    x = torch.empty((0, 12, 128), device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.ones(128, device=DEVICE, dtype=x.dtype)
+    indices = torch.empty(0, device=DEVICE, dtype=torch.int32)
+    valid = torch.empty(0, device=DEVICE, dtype=torch.bool)
+    result = gdn_layer_norm_scatter_npu(x, x, weight, 1e-6, indices, valid)
+    assert result.shape == x.shape
+
+
+@pytest.mark.parametrize("width", [2560, 6144, 8191, 8192, 8193, 16384])
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_recurrent_pcp_reorder_tile_boundaries(width, strided):
+    """Larger reorder tiles preserve values and mask invalid source rows."""
+    source = torch.randn(3, width * (2 if strided else 1), device=DEVICE, dtype=torch.bfloat16)
+    if strided:
+        source = source[:, ::2]
+    indices = torch.tensor([2, -1, 0, 1], device=DEVICE, dtype=torch.int32)
+    valid = torch.tensor([True, False, True, True], device=DEVICE)
+    result = pcp_index_mask(source, indices, valid)
+    expected = torch.zeros(4, width, dtype=source.dtype)
+    expected[[0, 2, 3]] = source.cpu()[[2, 0, 1]]
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("tokens", [1, 32, 3584, 4096])
