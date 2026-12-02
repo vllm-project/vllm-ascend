@@ -63,6 +63,7 @@ class DeepseekV41Indexer(nn.Module):
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.compress_ratio = compress_ratio
+        self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
         self.rope_width = int(config.qk_rope_head_dim)

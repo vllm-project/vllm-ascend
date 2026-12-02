@@ -366,6 +366,7 @@ class AscendDSAV41Impl:
         config = get_ascend_config()
         self.multistream_dsv4_dsa_overlap = config.multistream_dsv4_dsa_overlap
         self.enable_deepgemm_wo_projection = config.enable_deepgemm_wo_projection
+        self.enable_deepgemm_mqa_indexer = config.enable_deepgemm_mqa_indexer
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -705,6 +706,30 @@ class AscendDSAV41Impl:
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
+        from vllm.config import CUDAGraphMode
+        swa = metadata.swa
+        decode = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL or (
+            swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
+        )
+        if self.enable_deepgemm_mqa_indexer and decode and prepared_indexer.quantized_query is not None and metadata.indexer.cache.num_reqs:
+            slots = swa.flat_slot_mapping
+            query, sf, weights = prepared_indexer.quantized_query, prepared_indexer.query_scale, prepared_indexer.weights
+            if self.role.compress_ratio == 1:
+                from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c1_indexer import select_c1
+                selected = select_c1(
+                    source_cache, self.index_k_source_prefix, self.role.layer_idx,
+                    self.role.is_candidate_source, self.topology.candidate_block_size, query, sf, weights,
+                    positions, slots, metadata.indexer.cache, attn.indexer.mqa_context, shared,
+                )
+            else:
+                from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import page_view, select
+                selected = select(page_view(source_cache), query, sf, weights, positions, slots, metadata.indexer.cache,
+                                  attn.indexer.mqa_context // 2, shared.topk_indices[:num_tokens],
+                                  None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens])
+            if selected is None:
+                raise RuntimeError(f"MQA input contract failed for layer {self.role.layer_idx}")
+            return selected
+
         selected, candidates = attn.indexer.select_projected(
             prepared_indexer.query,
             prepared_indexer.weights,
