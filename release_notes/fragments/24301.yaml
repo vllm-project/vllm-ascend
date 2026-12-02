@@ -1,0 +1,4 @@
+pr: 24301
+entries:
+  - category: documentation
+    text: Documented MemCache-pooled Prefill-Decode disaggregation for Qwen3.5-397B-A17B on Ascend 950DT and A3, covering pool setup, the MooncakeConnectorV2 configuration, and verification steps.
