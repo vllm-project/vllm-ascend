@@ -886,9 +886,9 @@ vLLM Ascend revision.
 
     This example uses W4A8 weights and model runner V2 on two Atlas 800 A3
     servers. The Prefill node runs DP4/PCP4/TP1, and the Decode node runs
-    DP16/TP1. Both layouts consume all 16 logical devices on their respective
-    servers. Mooncake transfers KV cache from the Prefill engines to the Decode
-    engines.
+    DP16/TP1. The Prefill and Decode nodes each use all 16 logical devices on
+    their respective servers. Mooncake transfers KV cache from the Prefill
+    engines to the Decode engines.
 
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
@@ -2987,7 +2987,7 @@ The msmodeling tool (MindStudio-Modeling) optimizes serving and benchmark
 parameters together, combining measured results with knowledge-base experience
 to determine a better parameter set in one run and push performance toward the
 hardware limit.
-For the complete, step-by-step usage guide please refer to
+For the complete, step-by-step usage guide, please refer to
 **[Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md)**.
 
 ### 9.2 Peak-Performance Benchmark Configurations
