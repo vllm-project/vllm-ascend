@@ -113,6 +113,30 @@ def make_agent_metadata(**overrides: Any) -> MooncakeAgentMetadata:
     return MooncakeAgentMetadata(**metadata)
 
 
+@pytest.mark.parametrize(
+    "local_layout,remote_layout",
+    [
+        ("", ""),
+        ("minimax_m3_dual_fp8_fp4_v1", "minimax_m3_dual_fp8_fp4_v1"),
+        ("", "minimax_m3_dual_fp8_fp4_v1"),
+        ("minimax_m3_dual_fp8_fp4_v1", ""),
+    ],
+)
+def test_sparse_layout_handshake_before_transfer(wire_transfer_contract, local_layout, remote_layout):
+    _, receiver, engine, socket, peer = wire_transfer_contract
+    receiver.sparse_cache_layout = local_layout
+    peer.sparse_cache_layout = remote_layout
+    socket.recv.return_value = msgspec.msgpack.encode(peer)
+    if local_layout == remote_layout:
+        receiver._get_remote_metadata("127.0.0.1", 6000)
+        assert receiver.kv_caches_base_addr["prefill-engine"][6000] == peer.kv_caches_base_addr
+    else:
+        with pytest.raises(ValueError, match="sparse cache layout mismatch"):
+            receiver._get_remote_metadata("127.0.0.1", 6000)
+        assert "prefill-engine" not in receiver.kv_caches_base_addr
+    engine.batch_transfer_sync_read.assert_not_called()
+
+
 def make_exact_aligned_cpu_buffer(size):
     """Real CPU storage with an exact extent, independent of allocator alignment.
 
@@ -3455,6 +3479,15 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(len(worker.kv_caches), 1)
         self.assertIsNotNone(worker.kv_send_thread)
         self.assertIsNone(worker.kv_recv_thread)
+
+    def test_registration_advertises_dual_page_layout(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.vllm_config.additional_config = {"sparse_attention_quant_config": {"enable_a8c4": enabled}}
+                worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+                worker.register_kv_caches(self.kv_caches)
+                layout = worker.xfer_handshake_metadata.sparse_cache_layout
+                self.assertEqual(layout, "minimax_m3_dual_fp8_fp4_v1" if enabled else "")
 
     def test_register_combined_attention_cache_preserves_views_and_kernel_scale(self):
         for num_blocks in (2, 5):
