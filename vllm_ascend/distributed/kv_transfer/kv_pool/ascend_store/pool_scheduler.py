@@ -178,8 +178,8 @@ class BaseKVPoolScheduler(ABC):
         self.tp_mismatch = tp_mismatch_info.enabled
         self.shared_pool_enabled = "store_tp_size" in extra_config
 
-        if backend_class is None:
-            raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
+        # resolve_backend already rejected an unregistered name, so the
+        # scheduler no longer owns a second, differently worded error for it.
         self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
 
         model_config = vllm_config.model_config

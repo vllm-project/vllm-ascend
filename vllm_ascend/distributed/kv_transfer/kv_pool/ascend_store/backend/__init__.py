@@ -18,6 +18,8 @@ import importlib
 from collections.abc import Mapping
 from typing import Any
 
+DEFAULT_POOL_BACKEND = "mooncake"
+
 backend_map: dict[str, dict[str, str]] = {
     "mooncake": {
         "name": "MooncakeBackend",
@@ -38,19 +40,50 @@ backend_map: dict[str, dict[str, str]] = {
 }
 
 
+def _supported_backends() -> str:
+    """Return the registered backend names for configuration error messages."""
+    return ", ".join(sorted(backend_map))
+
+
+def normalize_backend_name(value: Any) -> str:
+    """Return the canonical registered name of the configured KV pool backend.
+
+    Letter case and surrounding whitespace are not significant, matching how
+    the ``backend`` key is documented in the deployment examples. An unusable
+    value is rejected here, once: the connector, the scheduler and the worker
+    all read the same key, so a name that one of them accepts and another
+    rejects is a configuration dead end rather than a usable deployment.
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"KV pool backend must be a string, got {type(value).__name__} {value!r}. "
+            f"Supported backends: {_supported_backends()}."
+        )
+    backend_name = value.strip().lower()
+    if backend_name not in backend_map:
+        raise ValueError(f"Unsupported KV pool backend {value!r}. Supported backends: {_supported_backends()}.")
+    return backend_name
+
+
 def get_backend_class(backend_name: str) -> type[Any] | None:
-    """Resolve a backend without constructing its store client."""
-    return _load_backend_class(backend_name.strip().lower())
+    """Resolve a backend without constructing its store client, or None if unknown."""
+    backend_name = backend_name.strip().lower()
+    if backend_name not in backend_map:
+        return None
+    return _load_backend_class(backend_name)
 
 
-def resolve_backend(extra_config: Mapping[str, Any]) -> tuple[str, type[Any] | None]:
-    """Resolve the configured name and class, preserving strict whitespace validation."""
-    backend_name = str(extra_config.get("backend", "mooncake")).lower()
+def resolve_backend(extra_config: Mapping[str, Any]) -> tuple[str, type[Any]]:
+    """Resolve the configured backend name and class, rejecting unknown names.
+
+    The returned name is canonical, so callers can compare it against a
+    backend name literally instead of re-normalizing the raw config value.
+    """
+    backend_name = normalize_backend_name(extra_config.get("backend", DEFAULT_POOL_BACKEND))
     return backend_name, _load_backend_class(backend_name)
 
 
-def _load_backend_class(backend_name: str) -> type[Any] | None:
-    backend = backend_map.get(backend_name)
-    if backend is None:
-        return None
+def _load_backend_class(backend_name: str) -> type[Any]:
+    """Import the class of a registered backend. Callers validate the name first."""
+    backend = backend_map[backend_name]
     return getattr(importlib.import_module(backend["path"]), backend["name"])
