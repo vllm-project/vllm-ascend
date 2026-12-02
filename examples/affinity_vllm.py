@@ -1,5 +1,6 @@
 import argparse
 from dataclasses import dataclass
+
 import affinity_sched as affinity
 
 
