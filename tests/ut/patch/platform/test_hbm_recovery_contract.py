@@ -263,13 +263,15 @@ def test_restore_kv_connector_after_dummy_failure(mooncake):
     assert events == (["transport", False] if mooncake else [False])
 
 
+@pytest.mark.parametrize("pooled", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_find_decode_transport_after_dummy_failure(wrapped):
+def test_find_decode_transport_after_dummy_failure(pooled, wrapped):
     find_worker = load_method(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_mooncake_decode_worker"
     )
     transport = NS(prepare_hbm_retry=Mock(), kv_recv_thread=object())
-    connector = NS(connector_worker=transport)
+    mooncake = NS(connector_worker=transport)
+    connector = NS(sub_connectors=[NS(), mooncake]) if pooled else mooncake
     owner = NS(kv_connector=connector)
     runner = NS(kv_connector=NS(_connector=owner) if wrapped else owner)
     assert find_worker(NS(worker=NS(model_runner=runner))) is transport

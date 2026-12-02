@@ -10,3 +10,6 @@ entries:
       Other DP ranks retain their cached prefixes.
       A failed HBM graph recovery requires an engine restart.
       Retry restores the Mooncake Hybrid decode transport.
+      With AscendStore KV pooling, requests preempted and rescheduled in the same
+      scheduler step can resume with their new allocation. HBM retry also restores
+      the Mooncake Hybrid decode transport inside a composite connector.

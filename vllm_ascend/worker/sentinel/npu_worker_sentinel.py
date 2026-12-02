@@ -258,9 +258,10 @@ class WorkerSentinel(GPUWorkerSentinel):
             from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 
             connector = get_kv_transfer_group() if has_kv_transfer_group() else None
-        worker = getattr(connector, "connector_worker", None)
-        if hasattr(worker, "prepare_hbm_retry") and worker.kv_recv_thread is not None:
-            return worker
+        for child in getattr(connector, "sub_connectors", (connector,)):
+            worker = getattr(child, "connector_worker", None)
+            if hasattr(worker, "prepare_hbm_retry") and worker.kv_recv_thread is not None:
+                return worker
         return None
 
     def _classify_and_report_uce(self, context: _RetryContext, abort: bool) -> None:
