@@ -225,11 +225,7 @@ The commands below use `hccn_tool` (Huawei Collective Communication Network Tool
 
 #### Check each node {: #installation-multi-node-node-check }
 
-On each node, use the checks for its device transport. For each A2 or A3 device port used for RoCE, verify the following:
-
-- `-link -g` should report `link status: UP`. If it reports `DOWN`, check the device port and its connection to the switch.
-- `-net_health -g` should report `net health status: Success` when the configured detection IP is reachable. `Init` means the check is initializing. Use `-netdetect -g` to verify the detection IP, then recheck the status.
-- Check the LLDP peer, gateway, and `/etc/hccn.conf` against the cluster network configuration.
+On each node, run the checks for the hardware and transports used by your deployment.
 
 === "A2"
 
@@ -248,13 +244,25 @@ On each node, use the checks for its device transport. For each A2 or A3 device 
     cat /etc/hccn.conf
     ```
 
+    - `-link -g` should report `link status: UP`. If it reports `DOWN`, check the device port and its connection to the switch.
+    - `-net_health -g` should report `net health status: Success` when the configured detection IP is reachable. `Init` means the check is initializing. Use `-netdetect -g` to verify the detection IP, then recheck the status.
+    - Check the LLDP peer, gateway, and `/etc/hccn.conf` against the cluster network configuration.
+
 === "A3"
 
-    **HCCS within one supernode.** On each node, run `npu-smi info -m` to find the NPU and chip IDs of the participating chips. Replace the example IDs below with those of each chip.
+    A3 servers typically use RoCE for NPU traffic over Ethernet switches. Servers in the same Atlas A3 SuperPoD can use HCCS over the supernode interconnect. Check each transport your deployment uses.
+
+    **HCCS.** Check the card and chip IDs with `npu-smi info -m`. The loop checks all 16 compute chips on an A3 node with eight dual-chip cards. Adjust the ranges if your mapping differs.
 
     ```bash
-    npu-smi info -t spod-info -i 0 -c 0
-    npu-smi info -t hccs -i 0 -c 0
+    npu-smi info -m
+    for card in {0..7}; do
+        for chip in 0 1; do
+            echo "NPU $card, chip $chip"
+            npu-smi info -t spod-info -i "$card" -c "$chip" | grep -E 'Super Pod ID|SDID'
+            npu-smi info -t hccs -i "$card" -c "$chip" | grep 'hccs health status'
+        done
+    done
     ```
 
     The nodes should report the same `Super Pod ID`, and each participating chip should report `hccs health status: OK`.
@@ -275,6 +283,10 @@ On each node, use the checks for its device transport. For each A2 or A3 device 
     # View NPU network configuration
     cat /etc/hccn.conf
     ```
+
+    - `-link -g` should report `link status: UP`. If it reports `DOWN`, check the device port and its connection to the switch.
+    - `-net_health -g` should report `net health status: Success` when the configured detection IP is reachable. `Init` means the check is initializing. Use `-netdetect -g` to verify the detection IP, then recheck the status.
+    - Check the LLDP peer, gateway, and `/etc/hccn.conf` against the cluster network configuration.
 
 === "950DT Products"
 
@@ -312,7 +324,13 @@ On each node, use the checks for its device transport. For each A2 or A3 device 
 
 === "A3"
 
-    For HCCS, use the peer chip's `SDID` from the `spod-info` output above. For RoCE, obtain the device IPv4 addresses:
+    **HCCS.** On the peer node, query the destination chip and record its `SDID`. This example uses NPU 7, chip 1.
+
+    ```bash
+    npu-smi info -t spod-info -i 7 -c 1
+    ```
+
+    **RoCE.** Query the device IPv4 addresses on the peer node.
 
     ```bash
     for i in {0..15}; do hccn_tool -i $i -ip -g | grep ipaddr; done
@@ -339,10 +357,10 @@ On each node, use the checks for its device transport. For each A2 or A3 device 
 
 === "A3"
 
-    **HCCS within one supernode.** Replace `0` with the local chip's physical ID (`Phy-ID`) and `<peer-sdid>` with the remote chip's `SDID`.
+    **HCCS.** On the source node, use the local chip’s `Phy-ID` from `npu-smi info -m` (here, `15`). Replace `<peer-sdid>` with the `SDID` you recorded on the peer node.
 
     ```bash
-    hccn_tool -i 0 -hccs_ping -g sdid <peer-sdid>
+    hccn_tool -i 15 -hccs_ping -g sdid <peer-sdid>
     ```
 
     **RoCE.** From a local NPU port used for RoCE, ping the IP address of the peer NPU.
