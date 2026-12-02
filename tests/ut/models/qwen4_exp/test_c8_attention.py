@@ -700,3 +700,133 @@ def test_c8_attention_request_layout_skips_block_table_flatten(monkeypatch):
     assert gbsa_calls[0]["seqused_q"].tolist() == [2, 0]
     assert (res[:2] == 1.0).all()
     assert (res[2:] == 0.0).all()
+
+
+def test_c8_union_superset_uses_active_pages_on_padded_block_table(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
+    from vllm_ascend.models.qwen4_exp import union_layout as ul_mod
+    from vllm_ascend.models.qwen4_exp.quantization import QSAC8Spec
+    from vllm_ascend.ops.triton.qwen4_exp.union_cache import uses_request_superset_pages
+
+    # Padded block_table: 5 reqs x 1120 cols (= 5600 > 4096), actual seq_lens ~26K (~204 pages each, total 1020 <= 4096).
+    lengths_cpu = torch.tensor([26000, 26000, 26000, 26000, 26000], dtype=torch.int32)
+    active_cols, superset_ok = ul_mod.active_superset_page_bounds(lengths_cpu, 5, 1120)
+    assert active_cols == 204
+    assert superset_ok is True
+
+    # Over-budget batch (> 4096 actual pages) must not claim superset_ok.
+    huge_lengths = torch.tensor([131072] * 5, dtype=torch.int32)
+    huge_cols, huge_ok = ul_mod.active_superset_page_bounds(huge_lengths, 5, 1120)
+    assert huge_cols == 1024
+    assert huge_ok is False
+
+    # With superset_page_budget_ok=True, large query uses superset even when padded table > 4096; tiny query stays sparse.
+    padded_table = torch.zeros(5, 1120, dtype=torch.int32)
+    large_indices = torch.zeros(635, 515, dtype=torch.int32)
+    tiny_indices = torch.zeros(8, 515, dtype=torch.int32)
+    assert uses_request_superset_pages(large_indices, padded_table, 0) is False
+    assert uses_request_superset_pages(large_indices, padded_table, 0, superset_page_budget_ok=True) is True
+    assert uses_request_superset_pages(tiny_indices, padded_table, 0, superset_page_budget_ok=True) is False
+
+    # prepare_union_layout caches across layers in step_layouts and forwards active_table_cols.
+    calls: list[dict] = []
+
+    def fake_prepare_pages(
+        num_pages,
+        slots,
+        indices,
+        positions,
+        lengths,
+        requests,
+        table,
+        request_page_limit,
+        *,
+        active_table_cols=0,
+        superset_page_budget_ok=False,
+    ):
+        calls.append(
+            {
+                "request_page_limit": request_page_limit,
+                "active_table_cols": active_table_cols,
+                "superset_page_budget_ok": superset_page_budget_ok,
+            }
+        )
+        return (
+            torch.tensor([0], dtype=torch.int64),
+            torch.zeros(slots.numel(), dtype=torch.int64),
+            torch.zeros(num_pages, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(ul_mod, "prepare_union_pages", fake_prepare_pages)
+    plan = build_qsa_request_plan(
+        torch.tensor([0, 127, 254, 381, 508, 635], dtype=torch.int32),
+        635,
+        torch.tensor([True] * 5),
+    )
+    step_layouts: dict = {}
+    slots = torch.arange(635, dtype=torch.int64)
+    positions = torch.arange(635, dtype=torch.int32)
+    requests = torch.zeros(635, dtype=torch.int32)
+    layout1 = ul_mod.prepare_union_layout(
+        1024,
+        slots,
+        large_indices,
+        positions,
+        lengths_cpu,
+        requests,
+        padded_table,
+        plan,
+        None,
+        step_layouts=step_layouts,
+        active_table_cols=active_cols,
+        superset_page_budget_ok=superset_ok,
+    )
+    layout2 = ul_mod.prepare_union_layout(
+        1024,
+        slots,
+        large_indices,
+        positions,
+        lengths_cpu,
+        requests,
+        padded_table,
+        plan,
+        None,
+        step_layouts=step_layouts,
+        active_table_cols=active_cols,
+        superset_page_budget_ok=superset_ok,
+    )
+    assert layout1 is layout2
+    assert len(calls) == 1
+    assert calls[0] == {
+        "request_page_limit": 0,
+        "active_table_cols": 204,
+        "superset_page_budget_ok": True,
+    }
+
+    # AscendQSAMetadataBuilder populates qsa_step_union_active_cols and qsa_step_union_superset_ok.
+    builder = object.__new__(ascend_qsa.AscendQSAMetadataBuilder)
+    builder.kv_cache_spec = QSAC8Spec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.int8)
+    builder.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_role="kv_producer"))
+    monkeypatch.setattr(
+        ascend_qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda self, *a, **k: SimpleNamespace(
+            block_table=padded_table,
+            num_actual_tokens=635,
+        ),
+    )
+    common = SimpleNamespace(
+        pcp_context=None,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([True] * 5),
+        query_start_loc_cpu=torch.tensor([0, 127, 254, 381, 508, 635], dtype=torch.int32),
+        num_actual_tokens=635,
+        num_reqs=5,
+        seq_lens_cpu_upper_bound=lengths_cpu,
+    )
+    meta = builder.build(0, common)
+    assert meta.qsa_c8_prefill_union is True
+    assert not hasattr(meta, "qsa_dense_page_layouts")
+    assert meta.qsa_step_union_layouts == {}
+    assert meta.qsa_step_union_active_cols == 204
+    assert meta.qsa_step_union_superset_ok is True

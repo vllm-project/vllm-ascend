@@ -269,23 +269,47 @@ def uses_request_superset_pages(
     indices: torch.Tensor,
     table: torch.Tensor,
     request_page_limit: int = 0,
+    *,
+    superset_page_budget_ok: bool = False,
 ) -> bool:
     """Return whether union page marking ignores per-layer sparse indices."""
     groups = indices.shape[1] - 3
     return bool(request_page_limit) or (
         indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD
-        and 0 < table.shape[0] * table.shape[1] <= _REQUEST_SUPERSET_PAGE_LIMIT
+        and (
+            superset_page_budget_ok
+            or 0 < table.shape[0] * table.shape[1] <= _REQUEST_SUPERSET_PAGE_LIMIT
+        )
     )
 
 
-def prepare_union_pages(num_pages, slots, indices, positions, lengths, requests, table, request_page_limit):
+def prepare_union_pages(
+    num_pages,
+    slots,
+    indices,
+    positions,
+    lengths,
+    requests,
+    table,
+    request_page_limit,
+    *,
+    active_table_cols: int = 0,
+    superset_page_budget_ok: bool = False,
+):
     if num_pages <= 0:
         raise ValueError("Union page pool must be nonempty")
     groups = indices.shape[1] - 3
     used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)
-    use_request_superset = uses_request_superset_pages(indices, table, request_page_limit)
+    use_request_superset = uses_request_superset_pages(
+        indices,
+        table,
+        request_page_limit,
+        superset_page_budget_ok=superset_page_budget_ok,
+    )
     if use_request_superset:
         cols = min(request_page_limit, table.shape[1]) if request_page_limit else table.shape[1]
+        if active_table_cols > 0:
+            cols = min(cols, active_table_cols)
         if table.shape[0] > 0 and cols > 0:
             _mark_request_pages[(table.shape[0], triton.cdiv(cols, 64))](
                 table,

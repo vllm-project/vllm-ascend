@@ -70,7 +70,7 @@ from .lightning_indexer import (
 )
 from .quantization import C8_SCALE_BYTES, QSAC8Spec, QSAStaticVParameters, uses_qsa_c8_quantization
 from .topk_buffer import share_topk_buffer
-from .union_layout import fits_dense_page_budget, prepare_union_layout
+from .union_layout import active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 
 if TYPE_CHECKING:
     import vllm.models.qwen4_exp.amd.qsa_indexer as upstream_indexer
@@ -664,6 +664,14 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 if current_kv is None:
                     raise ValueError("C8 Union prefill requires current K/V")
                 slots = attn_metadata.slot_mapping.reshape(-1)[: current_kv[0].shape[0]]
+                layout_kwargs: dict[str, object] = {
+                    "step_layouts": getattr(attn_metadata, "qsa_step_union_layouts", None),
+                }
+                active_table_cols = getattr(attn_metadata, "qsa_step_union_active_cols", 0)
+                if active_table_cols:
+                    layout_kwargs["active_table_cols"] = active_table_cols
+                if getattr(attn_metadata, "qsa_step_union_superset_ok", False):
+                    layout_kwargs["superset_page_budget_ok"] = True
                 layout = prepare_union_layout(
                     kv_cache[0].shape[0],
                     slots,
@@ -674,7 +682,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     attn_metadata.block_table,
                     request_plan,
                     getattr(attn_metadata, "qsa_dense_page_layouts", None),
-                    step_layouts=getattr(attn_metadata, "qsa_step_union_layouts", None),
+                    **layout_kwargs,
                 )
                 prefill_k, prefill_v = materialize_prepared_pages(
                     kv_cache,
@@ -939,6 +947,16 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                         metadata.qsa_step_union_layouts = {}
                     lengths_bound = common_attn_metadata.seq_lens_cpu_upper_bound
                     n = int(common_attn_metadata.num_reqs)
+                    if n == metadata.block_table.shape[0]:
+                        active_cols, superset_ok = active_superset_page_bounds(
+                            lengths_bound,
+                            n,
+                            metadata.block_table.shape[1],
+                        )
+                        if active_cols > 0:
+                            metadata.qsa_step_union_active_cols = active_cols
+                        if superset_ok:
+                            metadata.qsa_step_union_superset_ok = True
                     if (
                         pcp_context is None
                         and n == metadata.block_table.shape[0]

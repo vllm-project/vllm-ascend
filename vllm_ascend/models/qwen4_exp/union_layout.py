@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
+    _REQUEST_SUPERSET_PAGE_LIMIT,
     prepare_union_pages,
     uses_request_superset_pages,
 )
@@ -25,6 +26,20 @@ def fits_dense_page_budget(num_requests: int, query_tokens: int, history_tokens:
     if num_requests <= _LONG_PROMPT_MAX_REQUESTS and query_tokens >= _FULL_CHUNK_TOKENS:
         budget = max(budget, _LONG_PROMPT_TOKENS + _FULL_CHUNK_TOKENS)
     return 0 < history_tokens <= budget
+
+
+def active_superset_page_bounds(
+    lengths_cpu: torch.Tensor | None,
+    num_requests: int,
+    table_cols: int,
+) -> tuple[int, bool]:
+    """Return (max_active_cols, fits_superset_budget) from CPU seq-len upper bounds."""
+    if lengths_cpu is None or lengths_cpu.device.type != "cpu" or num_requests <= 0 or table_cols <= 0:
+        return 0, False
+    active_pages = ((lengths_cpu[:num_requests].to(torch.int64) + 127) // 128).clamp_min(0)
+    total_pages = int(active_pages.sum().item())
+    max_cols = min(int(active_pages.max().item()), table_cols)
+    return max_cols, 0 < total_pages <= _REQUEST_SUPERSET_PAGE_LIMIT
 
 
 @dataclass(frozen=True)
@@ -47,6 +62,8 @@ def prepare_union_layout(
     dense_layouts: dict[tuple[int, int, tuple[int, ...]], UnionPageLayout] | None,
     *,
     step_layouts: dict[tuple[int, int, tuple[int, ...], int, int], UnionPageLayout] | None = None,
+    active_table_cols: int = 0,
+    superset_page_budget_ok: bool = False,
 ) -> UnionPageLayout:
     """Share request-level page mappings within one attention group's step.
 
@@ -59,7 +76,12 @@ def prepare_union_layout(
         if cached is not None:
             return cached
         step_signature = None
-    elif step_layouts is not None and uses_request_superset_pages(indices, table, 0):
+    elif step_layouts is not None and uses_request_superset_pages(
+        indices,
+        table,
+        0,
+        superset_page_budget_ok=superset_page_budget_ok,
+    ):
         step_signature = (num_pages, lengths.data_ptr(), lengths.stride(), slots.data_ptr(), slots.shape[0])
         cached = step_layouts.get(step_signature)
         if cached is not None:
@@ -76,6 +98,8 @@ def prepare_union_layout(
         requests,
         table,
         table.shape[1] if dense_layouts is not None else 0,
+        active_table_cols=active_table_cols,
+        superset_page_budget_ok=superset_page_budget_ok,
     )
 
     def remap(source: torch.Tensor) -> torch.Tensor:
