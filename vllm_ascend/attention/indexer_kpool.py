@@ -23,12 +23,14 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     get_kv_cache_compression_ratio,
     get_storage_block_size,
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
+from vllm_ascend.models.glm5next.kv_cache import Glm5NextIndexerCache, Glm5NextTailCache
 from vllm_ascend.utils import _round_up, enable_dsa_cp
 
 GLM5_NEXT_SFA_KERNEL_BLOCK_SIZE = 128
@@ -488,6 +490,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     Keep execution independent of the standard SFA indexer and its operators.
     """
 
+    _kpool_direct_enabled: bool = False
+
     def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
         super().__init__()
         if qk_rope_head_dim != 0:
@@ -516,6 +520,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.tail_cache: Any = vllm_indexer.tail_cache
         self.topk_indices_buffer: torch.Tensor | None = vllm_indexer.topk_indices_buffer
         self._init_cann_ops()
+        self._kpool_direct_enabled = bool(envs_ascend.VLLM_ASCEND_INDEXER_KPOOL_DIRECT)
+        if self._kpool_direct_enabled:
+            self._forward_cann = self._forward_cann_direct
         for name in (
             "_key_weight",
             "_gate_weight",
@@ -538,12 +545,61 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     def num_cache_tensors(self) -> int:
         return 1
 
+    @staticmethod
+    def _can_inplace_update(existing: torch.Tensor | None, src: torch.Tensor | None) -> bool:
+        return (
+            existing is not None
+            and src is not None
+            and existing.device == src.device
+            and existing.dtype == src.dtype
+            and existing.shape == src.shape
+            and existing.is_contiguous()
+            and not existing.is_inference()
+            and existing.data_ptr() != src.data_ptr()
+        )
+
     def process_weights_after_loading(self) -> None:
-        self._key_weight = self.wk_weights_proj.weight[: self.head_dim].detach().contiguous()
-        self._gate_weight = self.index_kpool_compress_gate.detach().to(self._key_weight.dtype).contiguous()
-        self._head_weight_f32 = self.wk_weights_proj.weight[self.head_dim :].detach().float().contiguous()
-        self._norm_weight_f32 = self.k_norm.weight.detach().float() if self.k_norm.weight is not None else None
-        self._norm_bias_f32 = self.k_norm.bias.detach().float() if self.k_norm.bias is not None else None
+        key_src = self.wk_weights_proj.weight[: self.head_dim].detach().contiguous()
+        gate_src = self.index_kpool_compress_gate.detach().to(key_src.dtype).contiguous()
+        head_f32_src = self.wk_weights_proj.weight[self.head_dim :].detach().float().contiguous()
+        norm_w_src = self.k_norm.weight.detach().float() if self.k_norm.weight is not None else None
+        norm_b_src = self.k_norm.bias.detach().float() if self.k_norm.bias is not None else None
+
+        if not self._kpool_direct_enabled:
+            self._key_weight = key_src
+            self._gate_weight = gate_src
+            self._head_weight_f32 = head_f32_src
+            self._norm_weight_f32 = norm_w_src
+            self._norm_bias_f32 = norm_b_src
+            return
+
+        from vllm_ascend.ops.kpool_direct_a3 import prepare_kpool_direct_ready
+
+        if norm_w_src is not None:
+            norm_w_src = norm_w_src.contiguous()
+        if norm_b_src is not None:
+            norm_b_src = norm_b_src.contiguous()
+
+        # Keep every graph-captured derived weight buffer at a stable address across compatible
+        # reloads while keeping them registered non-persistent buffers for sleep(level=2).
+        updates: tuple[tuple[str, torch.Tensor | None], ...] = (
+            ("_key_weight", key_src),
+            ("_gate_weight", gate_src),
+            ("_head_weight_f32", head_f32_src),
+            ("_norm_weight_f32", norm_w_src),
+            ("_norm_bias_f32", norm_b_src),
+        )
+        with torch.inference_mode(False), torch.no_grad():
+            for attr, src in updates:
+                if src is None:
+                    setattr(self, attr, None)
+                    continue
+                existing = getattr(self, attr, None)
+                if self._can_inplace_update(existing, src):
+                    existing.copy_(src)
+                else:
+                    setattr(self, attr, src.detach().clone().contiguous())
+        prepare_kpool_direct_ready(self._key_weight.device)
 
     @staticmethod
     def _bound_cache(layer: Any) -> torch.Tensor:
@@ -631,6 +687,143 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 "GLM-5.3-Flash KPool requires cann_ops_transformer with key_pool and pool_key_indexer, "
                 "the matching CANN ops-transformer operator package and Triton cache/index adapters."
             ) from exc
+
+    def _try_direct_keypool(
+        self,
+        hidden_states: torch.Tensor,
+        indexer_cache: torch.Tensor,
+        tail_cache: torch.Tensor,
+        indexer_metadata: AscendIndexerKPoolMetadata,
+        tail_metadata: AscendIndexerKPoolTailMetadata,
+        norm_eps: float,
+    ) -> bool:
+        from vllm_ascend.ops.kpool_direct_a3 import try_direct_keypool_compress_and_write
+
+        allow_shared_page_backing = isinstance(getattr(self, "k_cache", None), Glm5NextIndexerCache) and isinstance(
+            getattr(self, "tail_cache", None), Glm5NextTailCache
+        )
+        return try_direct_keypool_compress_and_write(
+            hidden_states,
+            self._key_weight,
+            self._gate_weight,
+            self.index_kpool_compress_ape,
+            self._norm_weight_f32,
+            self._norm_bias_f32,
+            tail_cache,
+            indexer_cache,
+            indexer_metadata,
+            tail_metadata,
+            pool_size=self.index_kpool,
+            head_dim=self.head_dim,
+            norm_eps=norm_eps,
+            allow_shared_page_backing=allow_shared_page_backing,
+            enabled=True,
+        )
+
+    def _forward_cann_direct(
+        self,
+        hidden_states: torch.Tensor,
+        q_values: torch.Tensor | None,
+        weights: torch.Tensor | None,
+        indexer_cache: torch.Tensor,
+        tail_cache: torch.Tensor,
+        indexer_metadata: AscendIndexerKPoolMetadata,
+        tail_metadata: AscendIndexerKPoolTailMetadata,
+        *,
+        compute_topk: bool,
+    ) -> torch.Tensor | None:
+        query_metadata = indexer_metadata.query_metadata or indexer_metadata
+        num_tokens = (
+            query_metadata.positions.shape[0] if indexer_metadata.query_metadata is not None else hidden_states.shape[0]
+        )
+        output_width = self.topk_tokens + self.index_kpool - 1
+        if compute_topk and self.topk_indices_buffer is not None:
+            if (
+                self.topk_indices_buffer.ndim != 2
+                or self.topk_indices_buffer.dtype != torch.int32
+                or self.topk_indices_buffer.device != hidden_states.device
+                or self.topk_indices_buffer.stride(1) != 1
+                or (num_tokens > 1 and self.topk_indices_buffer.stride(0) < self.topk_indices_buffer.shape[1])
+            ):
+                raise ValueError("GLM KPool output buffer requires int32 contiguous columns on the query device.")
+            if self.topk_indices_buffer.shape[0] < num_tokens or self.topk_indices_buffer.shape[1] < output_width:
+                raise ValueError("GLM KPool output buffer must cover the token rows and top-k width.")
+        if self.index_kpool <= 0 or self.topk_tokens <= 0 or self.topk_tokens % self.index_kpool:
+            raise ValueError("KPool top-k must be divisible by its positive pool size.")
+        if num_tokens == 0:
+            if not compute_topk:
+                return None
+            if self.topk_indices_buffer is not None:
+                return self.topk_indices_buffer[:0, :output_width].unsqueeze(1)
+            return torch.empty((0, 1, output_width), dtype=torch.int32, device=hidden_states.device)
+        if (
+            indexer_metadata.cum_query_lens is None
+            or indexer_metadata.query_start_loc is None
+            or indexer_metadata.start_pos is None
+            or indexer_metadata.pool_tail is None
+            or indexer_metadata.pooled_slot_mapping is None
+            or tail_metadata.cann_inputs is None
+        ):
+            raise ValueError("GLM KPool metadata requires CANN request boundaries and pooled-key row indices.")
+        if indexer_cache.dtype != torch.bfloat16:
+            raise TypeError("GLM KPool compressed cache must be bfloat16.")
+        if tail_cache.dtype != torch.float32:
+            raise TypeError("GLM KPool compressor tail must be float32.")
+        if tail_cache.ndim != 3 or tail_cache.shape[1] < self.index_kpool or tail_cache.shape[2] != 2 * self.head_dim:
+            raise ValueError("GLM KPool tail requires [blocks, capacity, 2 * head_dim] K/gate storage.")
+        if tail_metadata.block_size != tail_cache.shape[1]:
+            raise ValueError("GLM KPool tail metadata capacity must match the bound cache.")
+        if (
+            self.index_kpool_compress_ape.shape != (self.index_kpool, self.head_dim)
+            or self.index_kpool_compress_ape.dtype != torch.float32
+        ):
+            raise ValueError("GLM KPool APE must be FP32 with shape [pool_size, head_dim].")
+
+        if compute_topk and (q_values is None or weights is None):
+            raise ValueError("GLM KPool top-k requires query and head weights.")
+
+        norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
+        if not self._try_direct_keypool(
+            hidden_states, indexer_cache, tail_cache, indexer_metadata, tail_metadata, norm_eps
+        ):
+            return Glm5NextKPoolIndexerBackend._forward_cann(
+                self,
+                hidden_states,
+                q_values,
+                weights,
+                indexer_cache,
+                tail_cache,
+                indexer_metadata,
+                tail_metadata,
+                compute_topk=compute_topk,
+            )
+        if not compute_topk:
+            return None
+        if query_metadata.num_actual_tokens == 0 and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL:
+            if self.topk_indices_buffer is not None:
+                output = self.topk_indices_buffer[:num_tokens]
+                output.fill_(-1)
+                return output[:, :output_width].unsqueeze(1)
+            return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
+        assert q_values is not None and weights is not None
+        query = q_values.to(indexer_cache.dtype)
+        indices, _ = self._pool_key_indexer(
+            query,
+            indexer_cache,
+            weights.to(torch.bfloat16),
+            query_metadata.pool_tail,
+            actual_seq_q=query_metadata.cum_query_lens,
+            actual_seq_k=query_metadata.seq_lens,
+            block_table=indexer_metadata.block_table,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            topk=self.topk_tokens,
+            pool_size=self.index_kpool,
+            mask_mode=3,
+        )
+        return self._pack_keypool_indices(
+            indices, query_metadata, self.topk_tokens, self.index_kpool, self.topk_indices_buffer
+        )
 
     def _forward_cann(
         self,
