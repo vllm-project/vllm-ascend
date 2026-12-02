@@ -80,6 +80,11 @@ on:
         type: string
         default: ''
         description: "Optional git ref the whole source tree is built from (e.g. refs/pull/<n>/head). When set, the build checks out this ref ('pre-merge') instead of the branch, but vllm_ascend_branch still decides the published tag. /presmoke passes the triggering PR so the test image contains the code under review. Default '' builds vllm_ascend_branch."
+      module:
+        required: false
+        type: string
+        default: ''
+        description: "Optional module name appended to the published nightly image tag (/presmoke --module), e.g. 'cann' publishes nightly-ci-<branch>-<target>[-openeuler]-cann. Empty keeps the default tag."
       cann_swr_url:
         required: false
         type: string
@@ -273,9 +278,14 @@ jobs:
           if [ "${{ matrix.os }}" = "openeuler" ]; then
             OS_MARK="-openeuler"
           fi
+          # /presmoke --module appends the module name to the published tag.
+          MODULE_MARK=""
+          if [ -n "${{ inputs.module }}" ]; then
+            MODULE_MARK="-${{ inputs.module }}"
+          fi
           # Nightly tags carry no extra suffix now that dependency versions are
           # pinned in the Dockerfiles.
-          FULL_TAG="nightly-ci-${BRANCH_TAG}-${{ inputs.target }}${OS_MARK}"
+          FULL_TAG="nightly-ci-${BRANCH_TAG}-${{ inputs.target }}${OS_MARK}${MODULE_MARK}"
           # Same dual-tag rule as the mainline nightly builds: the stable tag is
           # overwritten by each nightly, while a unique tag (CANN version +
           # build date + run number) keeps the history of nightly images.
@@ -408,7 +418,13 @@ jobs:
                 DESTS="${CI_REPO} ${ATLAS_REPO}"
               fi
             fi
-            TAG="nightly-ci-${BRANCH_TAG}-${TARGET}${OS_MARK}"
+            # /presmoke --module appends the module name to the published tag,
+            # matching the build step so the per-arch temp images are found.
+            MODULE_MARK=""
+            if [ -n "${{ inputs.module }}" ]; then
+              MODULE_MARK="-${{ inputs.module }}"
+            fi
+            TAG="nightly-ci-${BRANCH_TAG}-${TARGET}${OS_MARK}${MODULE_MARK}"
             # The build step pushed the per-arch images under the unique tag.
             UNIQUE_TAG="${TAG}${TAG_SUFFIX}"
             TEMP="${SWR_REGISTRY}/atlas_ci/vllm-atlas-temp:${UNIQUE_TAG}"
