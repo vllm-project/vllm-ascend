@@ -24,7 +24,10 @@ def _activation_id(activation: str) -> int:
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
-@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps"])
+@triton.jit(
+    do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps", "x_token_stride"],
+    do_not_specialize_on_alignment=["x_token_stride"],
+)
 def _layer_norm_fwd_1pass_kernel_npu(
     X,  # pointer to the input
     Y,  # pointer to the output
@@ -47,8 +50,9 @@ def _layer_norm_fwd_1pass_kernel_npu(
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
     GDN_HEADS: tl.constexpr = 0,
-    X_TOKEN_STRIDE: tl.constexpr = -1,
+    X_STRIDED_TOKENS: tl.constexpr = False,
     Z_HEAD_OFFSET: tl.constexpr = 0,
+    x_token_stride=0,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid_m = tl.program_id(0)
@@ -74,8 +78,8 @@ def _layer_norm_fwd_1pass_kernel_npu(
         b = tl.load(B + cols, mask=col_mask).to(tl.float32)
 
     # Load X: shape [BLOCK_M, BLOCK_N]
-    if GDN_HEADS and X_TOKEN_STRIDE >= 0:
-        x_row = (rows // GDN_HEADS) * X_TOKEN_STRIDE + (rows % GDN_HEADS) * stride_x_row
+    if GDN_HEADS and X_STRIDED_TOKENS:
+        x_row = (rows // GDN_HEADS) * x_token_stride + (rows % GDN_HEADS) * stride_x_row
     else:
         x_row = rows * stride_x_row
     x_ptrs = X + x_row[:, None] + cols[None, :] + group * N
@@ -242,8 +246,9 @@ def _gdn_rms_norm_packed_z_impl(
         IS_RMS_NORM=True,
         ACTIVATION=_activation_id(activation),
         GDN_HEADS=num_heads,
-        X_TOKEN_STRIDE=x.stride(0) if x.stride(0) != num_heads * x.stride(1) else -1,
+        X_STRIDED_TOKENS=x.stride(0) != num_heads * x.stride(1),
         Z_HEAD_OFFSET=z_head_offset,
+        x_token_stride=x.stride(0),
     )
     return out
 
