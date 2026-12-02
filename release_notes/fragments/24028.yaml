@@ -1,0 +1,11 @@
+pr: 24028
+entries:
+  - category: feature
+    text: >-
+      Added an optional CATLASS backend for FP8 sparse prefill and decode on Ascend 950DT
+      with TP1 and DCP1, including PCP padding and decode graph support. Install
+      ascend-catlass-dsl==2.2.1 and enable
+      ascend_fusion_config.fusion_ops_catlass_qsfa with FP8 KV cache to use
+      supported inputs; the option defaults to false and unsupported inputs
+      retain the existing attention backend.
+    hardware: [A5]

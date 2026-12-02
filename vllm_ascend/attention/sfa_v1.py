@@ -27,6 +27,14 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.catlass_qsfa import (
+    CATLASS_PAGE_SIZE,
+    CATLASS_QSFA_TABLE_WIDTH,
+    check_catlass_version,
+    get_catlass_qsfa_query_offsets,
+    supports_catlass_qsfa,
+    try_qsfa,
+)
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
@@ -584,6 +592,7 @@ class AscendSFAMetadata:
     query_start_loc: torch.Tensor | None = None
     max_query_len: int = 0
     max_seq_len: int = 0
+    catlass_qsfa_query_offsets: tuple[int, ...] | None = None
     smla_metadata: torch.Tensor | None = None
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
@@ -658,6 +667,17 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.nope = layer.qk_rope_head_dim == 0
         self.use_rope = not getattr(vllm_config.model_config.hf_text_config, "mla_use_nope", False)
+        fusion = get_ascend_config().ascend_fusion_config
+        # PCP exchanges KV before attention; DCP has a different cache contract.
+        self._use_catlass_qsfa = (
+            fusion.fusion_ops_catlass_qsfa is True
+            and getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
+            and kv_cache_spec.dtype == torch.float8_e4m3fn
+            and self.kernel_block_size == CATLASS_PAGE_SIZE
+            and supports_catlass_qsfa(vllm_config)
+        )
+        if self._use_catlass_qsfa:
+            check_catlass_version()
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -818,6 +838,11 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             max_query_len=common_attn_metadata.max_query_len,
             max_seq_len=common_attn_metadata.max_seq_len,
             block_size=block_size,
+            catlass_qsfa_query_offsets=(
+                get_catlass_qsfa_query_offsets(common_attn_metadata, block_table.shape[1])
+                if getattr(self, "_use_catlass_qsfa", False)
+                else None
+            ),
         )
         (
             metadata.num_decodes,
@@ -845,11 +870,16 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         **kwargs: Any,
     ) -> AscendSFAMetadata:
-        return self.build(
+        metadata = self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
             **kwargs,
         )
+        # A captured kernel cannot fall back when a later request grows.
+        # Check the entire configured table, not just capture-time lengths.
+        if metadata.block_table.shape[1] > CATLASS_QSFA_TABLE_WIDTH:
+            metadata.catlass_qsfa_query_offsets = None
+        return metadata
 
     def build_for_graph_capture(
         self,
@@ -857,8 +887,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
     ):
         if attn_state in {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding}:
-            attn_metadata = self.build(
-                common_prefix_len=0,
+            attn_metadata = self.build_for_cudagraph_capture(
                 common_attn_metadata=common_attn_metadata,
             )
         else:
@@ -1990,6 +2019,22 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+        catlass_query_offsets = getattr(attn_metadata, "catlass_qsfa_query_offsets", None)
+        if block_table is None and catlass_query_offsets is not None:
+            output = try_qsfa(
+                ql_nope,
+                q_pe,
+                kv_cache[0],
+                topk_indices,
+                attn_metadata.block_table,
+                actual_seq_lengths_key,
+                self.scale,
+                query_start_loc=attn_metadata.query_start_loc,
+                catlass_query_offsets=catlass_query_offsets,
+            )
+            if output is not None:
+                logger.info_once("Executing CATLASS FP8 sparse attention.")
+                return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
