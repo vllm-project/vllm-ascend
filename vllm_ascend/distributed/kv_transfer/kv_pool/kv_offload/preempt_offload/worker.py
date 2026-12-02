@@ -272,8 +272,9 @@ def _build_batch_descriptors(
             total_bytes += int(sizes.sum())
             offset = end
         else:
-            if pair_src_arr is None or pair_dst_arr is None:
+            if pair_src_arr is None:
                 pair_src_arr = np.asarray(src_block_ids, dtype=np.int64)
+            if pair_dst_arr is None:
                 pair_dst_arr = np.asarray(dst_block_ids, dtype=np.int64)
             if scale == 1:
                 end = offset + num_blocks
