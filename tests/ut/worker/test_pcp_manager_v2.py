@@ -1296,8 +1296,10 @@ def test_engram_refresh_preserves_parent_slot_layout(pcp_size, rank, route, slot
         torch.testing.assert_close(mapping, expected)
         return {"slots": mapping}
 
+    from vllm_ascend.ops.triton import engram_replayed_slots as rs
+
     with (
-        patch.object(engram_state, "_pad_v2_replayed_slots_kernel", kernel),
+        patch.object(rs, "_pad_v2_replayed_slots_kernel", kernel),
         patch.object(AscendModelState, "prepare_attn", side_effect=consume_attn),
         patch.object(
             manager, "refresh_gathered_slot_mappings", wraps=manager.refresh_gathered_slot_mappings
