@@ -25,8 +25,11 @@ def read_endpoints(log_dir):
     for path in sorted(log_dir.rglob("*")):
         if not path.is_file() or path.suffix not in (".log", ".gz"):
             continue
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", encoding="utf-8", errors="replace") as stream:
+        with (
+            gzip.open(path, "rt", encoding="utf-8", errors="replace")
+            if path.suffix == ".gz"
+            else path.open("rt", encoding="utf-8", errors="replace")
+        ) as stream:
             for line in stream:
                 match = pattern.search(line.rstrip())
                 if match is None:
@@ -60,7 +63,7 @@ def probe_device(output, device, host_ip, expected_count):
     # Imports must happen after the child process receives its visibility mask.
     import torch
     import torch_npu  # noqa: F401
-    from mooncake.engine import TransferEngine
+    from mooncake.engine import TransferEngine  # type: ignore[import-not-found]  # Installed in the NPU CI image.
     from vllm.platforms import current_platform
 
     assert torch.npu.device_count() == expected_count
