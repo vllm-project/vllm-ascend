@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    KVCacheSpec,
     MambaSpec,
 )
 
@@ -78,21 +79,23 @@ class _FakeBlockPool:
 
 
 class _FakeFAManager:
-    def __init__(self):
+    def __init__(self, block_size: int):
+        self.block_size = block_size
         self.use_eagle = False
 
 
 class _FakeMambaManager:
-    def __init__(self):
+    def __init__(self, block_size: int):
+        self.block_size = block_size
         self.use_eagle = False
         self.drop_eagle_checkpoint_block = False
 
 
-def _fake_manager_factory(**kwargs):
-    spec = kwargs["kv_cache_spec"]
-    manager = _FakeMambaManager() if isinstance(spec, MambaSpec) else _FakeFAManager()
-    manager.block_size = spec.block_size * (kwargs["dcp_world_size"] if spec.dcp_sharded else 1)
-    return manager
+def _fake_manager_factory(*, kv_cache_spec: KVCacheSpec, dcp_world_size: int, **_kwargs: object):
+    block_size = kv_cache_spec.block_size * (dcp_world_size if kv_cache_spec.dcp_sharded else 1)
+    if isinstance(kv_cache_spec, MambaSpec):
+        return _FakeMambaManager(block_size)
+    return _FakeFAManager(block_size)
 
 
 def _hybrid_config(
