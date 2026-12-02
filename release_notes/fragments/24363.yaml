@@ -1,8 +1,0 @@
-pr: 24363
-entries:
-  - category: bugfix
-    text: >-
-      Fixed startup failures when loading Ascend-quantized Qwen3.5 MoE
-      checkpoints whose shared-expert gate is stored as W8A8_DYNAMIC,
-      including checkpoints with an MTP head.
-    hardware: [A3]
