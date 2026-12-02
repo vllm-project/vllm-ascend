@@ -332,6 +332,10 @@ public:
             CopyIn(hcBaseGm[tilingData->hcMult], hcBase1Local, 1, tilingData->hcMult);
             CopyIn(hcBaseGm[tilingData->hcMult * NUM_TWO], hcBase2Local, tilingData->hcMult, tilingData->hcMult);
             event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+            // the `pre` copy-out reads mixes01ReduceBuf from UB on MTE3; the next iteration overwrites
+            // that buffer on V, so the two must be ordered explicitly (the long per-token Sinkhorn loop
+            // used to hide this; the batched comb stage does not)
+            event_t eventIdPreSync = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
             SetFlag<HardEvent::MTE2_V>(eventId);
             WaitFlag<HardEvent::MTE2_V>(eventId);
 
@@ -407,6 +411,7 @@ int64_t curBsIdxForAll = (stage2BlockIdx * tilingData->rowLoopOfFormerBlock +
                         preGm[stage2BlockIdx * tilingData->rowOfFormerBlock * tilingData->hcMult +
                         rowOuterIdx * tilingData->stage2RowFactor * tilingData->hcMult],
                         1, curRowFactor * tilingData->hcMult);
+                    SetFlag<HardEvent::MTE3_V>(eventIdPreSync);
                 }
                 if (tilingData->hasPreMix != 0) {
                     CopyIn(preMixGm[stage2BlockIdx * tilingData->rowOfFormerBlock * tilingData->hcMult +
@@ -516,6 +521,9 @@ int64_t curBsIdxForAll = (stage2BlockIdx * tilingData->rowLoopOfFormerBlock +
                     combFragQue.FreeTensor(combFragLocal);
                     chunkStartRow += stagedRows;
                     stagedRows = 0;
+                }
+                if (tilingData->hasPreOut != 0) {
+                    WaitFlag<HardEvent::MTE3_V>(eventIdPreSync);
                 }
             }
         }
