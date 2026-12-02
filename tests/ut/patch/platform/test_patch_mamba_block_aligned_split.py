@@ -195,6 +195,39 @@ def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
     assert result == 36
 
 
+@pytest.mark.parametrize(
+    ("prompt_tokens", "fine_grained", "checkpoint"),
+    [
+        (14_756, True, 13_056),
+        (117_975, True, 117_504),
+        # An identical prompt must leave one token for logits recomputation.
+        (13_056, True, 10_880),
+        # Without partial hash hits, only the scheduler block is reusable.
+        (14_756, False, 8_704),
+    ],
+)
+def test_sparse_index_kpool_materializes_reusable_dcp_checkpoint(prompt_tokens, fine_grained, checkpoint):
+    scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True, uses_sparse_index_kpool=True)
+    scheduler.cache_config.enable_prefix_caching = True
+    scheduler.vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=4)
+    scheduler.block_size = 8_704
+    scheduler.hash_block_size = scheduler.cache_config.block_size = 2_176
+    scheduler.mamba_partial_cache_hit = fine_grained
+    request = _request(num_computed_tokens=0, num_prompt_tokens=prompt_tokens, num_tokens=prompt_tokens)
+
+    ends = []
+    while request.num_computed_tokens < prompt_tokens:
+        # Leave a non-block-aligned budget to exercise ordinary chunked prefill.
+        budget = min(35_000, prompt_tokens - request.num_computed_tokens)
+        chunk = _mamba_block_aligned_split(scheduler, request, num_new_tokens=budget)
+        assert 0 < chunk <= budget
+        request.num_computed_tokens += chunk
+        ends.append(request.num_computed_tokens)
+
+    assert checkpoint in ends
+    assert all(end % scheduler.block_size == 0 for end in ends if end < checkpoint)
+
+
 def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=False, uses_sparse_index_kpool=True),

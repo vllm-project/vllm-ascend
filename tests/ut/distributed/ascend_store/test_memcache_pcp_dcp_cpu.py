@@ -55,6 +55,7 @@ def _load_production():
         "json": json,
         "copy": copy,
         "hash_config": _config_hash,
+        "model_uses_kpool_indexer": lambda _: False,
         "get_pp_indices": lambda total, rank, size: (rank * total // size, (rank + 1) * total // size),
     }
     key_source = (_STORE / "backend/layerwise_keys.py").read_text(encoding="utf-8")
@@ -380,6 +381,17 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertEqual(namespace(config, groups, 1, 32), "model")
         attention = SimpleNamespace(kv_cache_groups=self.groups(mamba=False))
         self.assertEqual(namespace(config, attention, 8, 128), "model")
+
+    def test_glm_sharded_indexer_objects_use_a_new_layout_namespace(self):
+        config = self.config(pcp=1, tp=8)
+        groups = SimpleNamespace(kv_cache_groups=self.groups())
+        bulk_namespace = self.production["build_pool_key_namespace"]
+        layerwise_namespace = self.production["_cp_layout_namespace"]
+        old = layerwise_namespace(config, groups, [128, 16])
+        with patch.dict(self.production, model_uses_kpool_indexer=lambda _: True):
+            self.assertEqual(bulk_namespace(config, groups, 8, 128), "model@glm-kpool-dcp-sharded")
+            self.assertEqual(bulk_namespace(config, groups, 1, 128), "model")
+            self.assertNotEqual(layerwise_namespace(config, groups, [128, 16]), old)
 
     def test_masks_fail_before_invalid_state_can_be_transferred(self):
         worker = SimpleNamespace(

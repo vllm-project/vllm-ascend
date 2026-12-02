@@ -30,8 +30,11 @@ from zmq.constants import SocketOption, SocketType
 from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec, is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
+    MooncakeBaseConnectorWorker,
+    get_indexer_replication_size,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
@@ -461,11 +464,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote_size = remote.dcp_size if pp.dcp_sharded[index] else 1
         if is_circular_kv_cache_spec(spec):
             return 1, 1
-        if isinstance(spec, AscendSFAIndexerCacheSpec):
+        if replication_size := get_indexer_replication_size(spec):
             # Packed indexer pages already contain all DCP sequence pieces.
-            if spec.sfa_dcp_replicated_indexer_size > 1:
+            if replication_size > 1:
                 local_size = 1
             if pp.indexer_replication_sizes[index] > 1:
+                if isinstance(spec, AscendIndexerKPoolSpec):
+                    raise ValueError("Mooncake P/D requires the same GLM KPool cache layout on both endpoints.")
                 remote_size = 1
         return local_size, remote_size
 

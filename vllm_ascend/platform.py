@@ -1926,7 +1926,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     kv_transfer_config = vllm_config.kv_transfer_config
 
     use_dcp = parallel_config.decode_context_parallel_size > 1
-    use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
+    use_sparse = model_uses_sfa_sparse(vllm_config.model_config, include_kpool=True)
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
     interleave_hint = (

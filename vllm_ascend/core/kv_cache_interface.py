@@ -338,6 +338,11 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
+    """Compressed indexer history with the same DCP token owners as MLA."""
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     """KV cache spec for SFA indexer K/scale cache.
 

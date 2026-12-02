@@ -26,7 +26,7 @@ PCP support is experimental. The following table shows the basic backend support
 | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP and DSpark) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
 | DSA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP and DSpark) | ✅ Full compatibility (`MooncakeHybridConnector`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
 | DSA V4.1 | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility (`MooncakeHybridConnector`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | Unverified | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
+| KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | Unverified | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, see [constraints](#constraints)) | ✅ Full compatibility |
 | KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | Unverified | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
 
 - ✅ **Full compatibility**: The basic path or feature combination is supported.
@@ -126,6 +126,10 @@ For either method, remove `--enforce-eager` and add the following option to use 
 - With PCP, `MooncakeConnectorV1` and `MooncakeHybridConnector` do not support PP. `MooncakeHybridConnector` does not support DCP.
 - For PP+PCP, use `MooncakeConnectorV2` on [supported models](pipeline_parallel.md).
 - KV cache pooling with PCP supports `AscendStoreConnector`. With KVPP, Mooncake layerwise pooling (`backend="mooncake"`, `use_layerwise=true`) additionally requires `load_async=false`; see [KVPP](kvpp.md) for the supported pooling modes.
+  GLM-5.3-Flash also supports layerwise Prefill offload to MemCache. On 950DT,
+  the tested Prefill used PP2/PCP4/DCP4/TP1, three shared buffers, and
+  `MooncakeConnectorV2` push alongside `AscendStoreConnector` in a `MultiConnector`.
+  Decode used DP8/TP1/PCP1/DCP1. DRAM prefix reuse was verified with local prefix caching disabled.
 - PCP speculative decoding supports MTP with MLA, SFA, and DeepSeek-V4 DSA models,
   Eagle3 with GQA models, DSpark with SFA, DeepSeek-V4 DSA, and DeepSeek-V4.1 DSA models,
   and replicated DFlash/DFlash2 drafts.
@@ -169,6 +173,14 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 - **GQA**: Decode Context Parallelism (DCP) is not supported for GQA models.
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
+
+GLM-5.3-Flash stores completed indexer pools on the same DCP rank as their
+attention KV. Decode exchanges only rank-local top-k pool candidates, then
+expands the selected pools to global token indices and appends the raw tail
+indices. Prefill temporarily gathers the active compressed pages for local
+query rows. The FP32 compressor tail retains its per-request layout.
+Use the same KPool layout on both P/D endpoints. AscendStore uses a new
+cache namespace for the DCP-sharded GLM layout.
 
 #### KV-cache Transfer
 
