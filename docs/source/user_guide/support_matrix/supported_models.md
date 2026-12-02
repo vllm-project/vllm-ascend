@@ -106,30 +106,7 @@
 
 ## Structured Decisions Models
 
-Structured decisions return a probability distribution over the options for each typed question. The table uses the architecture, read strategy, and task names from the [upstream Structured Decisions Models guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/). The Ascend references describe the hardware and features tested for each model.
-
-### Supported Models
-
-| Model | Architecture | Read strategy | Task | Head | Ascend validation |
-|-------|--------------|---------------|------|------|-------------------|
-| `Cloudflare/clef` | `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | [CLEF and CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
-| `Cloudflare/clef-flash` | `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | [CLEF and CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
-| `Cloudflare/clef-omni` | `ClefOmniForJointSchema` | `JointSchemaStrategy` | `token_classify` | `JointSchemaHead` | Ascend 950DT, BF16 eager, TP1. Text, PNG image, WAV audio, and MP4 video. |
-| `vllm-sr/d3` family | `D3ForSequenceClassification` | `D3Strategy` | `classify` | Linear (`score`) | [Decision 3.0 validation](https://github.com/vllm-project/vllm-ascend/pull/19804) |
-| `LiquidAI/d1-3B` | `Lfm2VlForConditionalGeneration` | `LiquidStrategy` | `generate` | N/A | [Liquid d1 validation](https://github.com/vllm-project/vllm-ascend/pull/22324) |
-| `google/diffusiongemma-26B-A4B-it` | `DiffusionGemmaForBlockDiffusion` | `DiffusionGemmaCanvasStrategy` | `generate` | N/A | [DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665), including text and image decisions on Ascend 950DT. |
-
-### Online Serving
-
-Serve a checkpoint with a compatible vLLM and vLLM Ascend version. The [upstream System One endpoint guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#typesafe-system-one-endpoint) describes the request format, question types, limits, and examples. The accepted media fields depend on the checkpoint.
-
-The optional structured diffusion server exposes `/v1/systemone` for DiffusionGemma. See the [Ascend DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665) for the tested configuration.
-
-The following command uses the configuration validated for [Clef-Omni](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#clef-omni). Send requests to `POST /v1/systemone`.
-
-```bash
-vllm serve Cloudflare/clef-omni --dtype bfloat16 --enforce-eager --max-model-len 4096
-```
+- [Structured Decisions Models](structured_decisions_models.md)
 
 ## Multimodal Language Models
 
