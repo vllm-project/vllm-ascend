@@ -688,81 +688,6 @@ jobs:
               echo "TASK_NAME=${TASK_NAME}"
             } >> "${GITHUB_ENV}"
 
-        - name: Summarize coverage data for verification
-          run: |
-            python3 - <<'PY'
-            import os
-            import sqlite3
-            from pathlib import Path
-
-            task_name = os.environ.get("TASK_NAME", "")
-            task_dir = Path("coverage/vllm-ascend") / task_name if task_name else Path("coverage/vllm-ascend")
-            coveragerc = Path("tests/coveragerc")
-            lines = [
-                f"task_name={task_name}",
-                f"coveragerc={coveragerc}",
-            ]
-            if coveragerc.is_file():
-                lines.append("--- tests/coveragerc ---")
-                lines.append(coveragerc.read_text(encoding="utf-8").rstrip())
-                lines.append("---")
-
-            samples = []
-            if task_dir.exists():
-                for path in task_dir.rglob("*"):
-                    if not path.is_file() or path.name in {"FAILED", "EXPECTED"}:
-                        continue
-                    try:
-                        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-                        tables = {
-                            row[0]
-                            for row in conn.execute(
-                                "SELECT name FROM sqlite_master WHERE type='table'"
-                            )
-                        }
-                        conn.close()
-                    except sqlite3.Error:
-                        continue
-                    if "file" not in tables:
-                        continue
-                    samples.append(path)
-                    if len(samples) >= 20:
-                        break
-
-            lines.append(f"sampled_sqlite_files={len(samples)}")
-            arc_rows_total = 0
-            line_rows_total = 0
-            for path in samples:
-                conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-                tables = {
-                    row[0]
-                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-                }
-                arc_rows = (
-                    conn.execute("SELECT COUNT(*) FROM arc").fetchone()[0]
-                    if "arc" in tables
-                    else 0
-                )
-                line_rows = 0
-                for table in ("line_bits", "line"):
-                    if table in tables:
-                        line_rows = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                        break
-                file_rows = conn.execute("SELECT COUNT(*) FROM file").fetchone()[0]
-                conn.close()
-                arc_rows_total += arc_rows
-                line_rows_total += line_rows
-                lines.append(
-                    f"{path}: tables={sorted(tables)} files={file_rows} "
-                    f"arc_rows={arc_rows} line_rows={line_rows}"
-                )
-            lines.append(f"sampled_arc_rows={arc_rows_total}")
-            lines.append(f"sampled_line_rows={line_rows_total}")
-            report = "\n".join(lines) + "\n"
-            Path("coverage_verify.txt").write_text(report, encoding="utf-8")
-            print(report, end="")
-            PY
-
         - name: Record current release coverage branch
           run: |
             python3 - <<'PY'
@@ -787,23 +712,6 @@ jobs:
                 handle.write(base_ref + "\n")
             print(f"Recorded current release coverage branch: {base_ref}")
             PY
-
-        - name: Upload assembled coverage artifact
-          if: ${{ !cancelled() }}
-          continue-on-error: true
-          uses: actions/upload-artifact@v7
-          with:
-            name: assembled-coverage-${{ inputs.coverage-file-suffix || 'main' }}
-            path: |
-              coverage.tar
-              test_case_map.json
-              coverage_version.txt
-              coverage_verify.txt
-              coverage_release_branch.txt
-              tests/coveragerc
-            if-no-files-found: warn
-            retention-days: 14
-            compression-level: 0
 
         - name: Upload coverage to OBS
           run: |

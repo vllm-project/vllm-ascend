@@ -18,21 +18,6 @@
 name: Schedule Test Coverage
 
 on:
-  pull_request:
-    # `synchronize` is deliberately absent: pushing a new commit does not start
-    # E2E, so intermediate commits no longer occupy the NPU runner pool. A
-    # commit is tested on opened/reopened, when a label is added, or when a
-    # `/run` comment re-emits the `labeled` event (see pr_run_command.yml).
-    # `ci-gate` is a required check, so a commit that was never tested stays
-    # blocked rather than being merged untested.
-    types:
-      - opened
-      - reopened
-      - labeled
-    branches:
-      - 'main'
-      - '*-dev'
-      - 'releases/v*'
   workflow_dispatch:
     inputs:
       vllm_ascend_ref:
@@ -59,7 +44,7 @@ concurrency:
 
 jobs:
   select-full-tests:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: linux-amd64-cpu-4-hk
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
@@ -70,9 +55,7 @@ jobs:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
         with:
-          # PR runs must use the current branch tip, not main. Checking out
-          # main would drop the PR's coveragerc / collector changes.
-          ref: ${{ inputs.vllm_ascend_ref || github.event.pull_request.head.sha || github.ref_name }}
+          ref: ${{ inputs.vllm_ascend_ref || 'main' }}
           fetch-depth: 0
 
       - name: Checkout coverage helper from main
@@ -87,7 +70,7 @@ jobs:
       - name: Resolve refs and select tests
         id: plan
         env:
-          VLLM_ASCEND_REF: ${{ inputs.vllm_ascend_ref || github.event.pull_request.head.sha || github.ref_name }}
+          VLLM_ASCEND_REF: ${{ inputs.vllm_ascend_ref || 'main' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HELPER_SCRIPT: ${{ github.workspace }}/workflow-src/.github/workflows/scripts/resolve_latest_release_branch.py
         run: |
