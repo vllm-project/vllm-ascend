@@ -289,7 +289,12 @@ class TestAscendEPLBController(unittest.TestCase):
             model=nn.Linear(2, 2),
             set_eplb_state=MagicMock(),
         )
-        draft_config = SimpleNamespace(model="draft", compute_hash=lambda: "draft")
+        draft_config = SimpleNamespace(model="draft", compute_hash=lambda: "draft", is_moe=True)
+        speculative_config = SimpleNamespace(draft_model_config=draft_config, method="mtp")
+        if not vllm_version_is("0.34.0"):
+            from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+            speculative_config.speculator_config = object.__new__(MTPSpeculatorConfig)
 
         with patch(
             "vllm.v1.worker.gpu.eplb_utils.get_mixture_of_experts_model",
@@ -297,7 +302,7 @@ class TestAscendEPLBController(unittest.TestCase):
         ):
             added = controller.maybe_register_speculator(
                 speculator,
-                SimpleNamespace(draft_model_config=draft_config, method="mtp"),
+                speculative_config,
                 False,
             )
 
