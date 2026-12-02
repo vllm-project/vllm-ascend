@@ -126,7 +126,7 @@ def test_minimax_qknorm_rope_cache_int8(num_tokens, nq, nkv, nih):
         r64 = rows.double() / ref_s.double()
         frac64 = r64 - torch.floor(r64)
         near_tie = (frac64 - 0.5).abs() <= (2.0 ** -16)
-        assert bool((bad & near_tie).all()), "non-tie int8 mismatch"
+        assert not bool((bad & ~near_tie).any()), "non-tie int8 mismatch"
 
     # 3) Untouched slots: cache stays zero, ledger stays at its 1.0 init.
     mask = torch.ones(num_blocks * block_size, dtype=torch.bool)
