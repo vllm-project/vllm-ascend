@@ -569,12 +569,6 @@ msgstr "| `glm-5.2-w4a8-dspark` | GLM-5.2 W4A8 + DSpark |"
 msgid "| `glm-5.2-w4a8-mtp` | GLM-5.2 W4A8 + MTP |"
 msgstr "| `glm-5.2-w4a8-mtp` | GLM-5.2 W4A8 + MTP |"
 
-msgid "| `glm-5.2-w4a8-dspark-v2` | GLM-5.2 W4A8, MRV2 + DSpark |"
-msgstr "| `glm-5.2-w4a8-dspark-v2` | GLM-5.2 W4A8，MRV2 + DSpark |"
-
-msgid "| `glm-5.2-w4a8-mtp-v2` | GLM-5.2 W4A8, MRV2 + MTP |"
-msgstr "| `glm-5.2-w4a8-mtp-v2` | GLM-5.2 W4A8，MRV2 + MTP |"
-
 msgid "**Multi-card tests** (`a3-560t.multi_card.test_config`):"
 msgstr "**多卡测试**（`a3-560t.multi_card.test_config`）："
 
