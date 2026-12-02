@@ -1,8 +1,18 @@
 # GLM5Next KDA verify benchmark
 
-The fused operator lives in [vllm_ascend/ops/tilelang/kda.py](../../../vllm_ascend/ops/tilelang/kda.py). Import it with `from vllm_ascend.ops.tilelang.kda import WholeKDA`. The benchmark entry points retain their existing call signatures.
+Run the following entry points from the repository root on an Ascend NPU.
 
-### Optimized single-launch TileLang QKV-to-O replay
+| Task | Entry point |
+| --- | --- |
+| Check synthetic inputs and time the original and tuned schedules | [benchmark.py](benchmark.py) (use `--check-only` for correctness alone) |
+| Compare unfused and tuned latency on identical inputs | [compare_backends.py](compare_backends.py) |
+| Replay a captured input and extract device timings | [replay instructions](replay/README.md) |
+| Inspect published measurements and figures | [results/](results/) |
+
+The [TileLang operator package](../../../vllm_ascend/ops/tilelang/) contains the KDA kernels.
+The benchmark uses [support/](support/) for synthetic inputs, the unfused reference and benchmark helpers.
+
+## Optimized single-launch TileLang QKV-to-O replay
 
 Each request verifies six tokens with ReplaySSM. Every optimized batch from 1 to 50 recorded one device compute task per invocation, with 11 device-time samples per batch on each board. The baseline is the previously published multi-kernel TileLang path.
 
@@ -11,9 +21,9 @@ Each request verifies six tokens with ReplaySSM. Every optimized batch from 1 to
 | 850E | 50/50 | 141.556 → 121.274 | 387.144 → 376.788 |
 | 850 | 50/50 | 275.561 → 242.507 | 560.738 → 555.678 |
 
-An independent paired check on Atlas 850 at batch 49 measured 554.682 → 550.206 µs with fixed weight addresses and 553.285 → 548.454 µs when rotating four identical copies at different addresses. Both medians compare the prior multi-kernel implementation with the optimized single kernel. Each condition included 20 samples per implementation, with each execution order used ten times. [Paired device samples](optimized_replay/atlas-850-b49-paired-device-times.json)
+An independent paired check on Atlas 850 at batch 49 measured 554.682 → 550.206 µs with fixed weight addresses and 553.285 → 548.454 µs when rotating four identical copies at different addresses. Both medians compare the prior multi-kernel implementation with the optimized single kernel. Each condition included 20 samples per implementation, with each execution order used ten times. [Paired device samples](results/atlas-850-b49-paired-device-times.json)
 
-[Optimized kernel and reproduction instructions](optimized_replay/) · [All 100 comparisons](optimized_replay/mtp5-optimized-whole-kda-b1-50.csv)
+[Optimized kernel and reproduction instructions](replay/README.md) · [All 100 comparisons](results/mtp5-optimized-whole-kda-b1-50.csv)
 
 ## First single-kernel QKV-to-O replay
 
@@ -21,10 +31,11 @@ The timings below were captured with the first single-kernel implementation. To 
 
 For six-token BF16 verification with 64 heads of width 128 and a hidden size of 4096, `WholeKDA` runs the input projection, both gate projections, four-tap convolution, ReplaySSM recurrence, gated RMSNorm and output projection in one TileLang mixed kernel. The entry point accepts hidden states and three rows of int32 metadata containing convolution page IDs, checkpoint page IDs and accepted token counts. It writes convolution history, correction records and packed KG records. The checkpoint is read-only. The measured path uses prepacked weights and device workspaces for the projected and normalized intermediates.
 
-The current public `WholeKDA(layer)` entry point uses the optimized kernel reported above. To verify the current code with a captured replay fixture, run `python verify_whole_kda.py --trace trace.pt --out checked.json --batches 1,10,50 --stress 4`. For use from a caller, construct `fused = WholeKDA(layer)` after binding the paged cache, then call `out = fused(hidden_states, metadata)`. Each verification call dispatches one device kernel. The default serving path and the earlier middle-kernel benchmark are separately available.
+The current public `WholeKDA(layer)` entry point uses the optimized kernel reported above. To verify the current code with a captured replay fixture, run `python benchmarks/kernels/kda_verify/replay/verify_whole_kda.py --trace trace.pt --out checked.json --batches 1,10,50 --stress 4`. For use from a caller, construct `fused = WholeKDA(layer)` after binding the paged cache, then call `out = fused(hidden_states, metadata)`. Each verification call dispatches one device kernel. The default serving path and the earlier middle-kernel benchmark are separately available.
 
-[Device timing and numerical checks for batches 1–50](mtp5-whole-kda-device-b1-50.csv) · [Per-invocation timing samples](whole-kda-device-evidence.json)
+[Device timing and numerical checks for batches 1–50](results/mtp5-whole-kda-device-b1-50.csv) · [Per-invocation timing samples](results/whole-kda-device-evidence.json)
 
+## Synthetic benchmark
 
 Compare unfused and TileLang KDA verification on Ascend950DT_9581 (850E) and Ascend950PR_958b (850). The six-token fixture also reports the original fused schedule.
 Install torch-npu, fla-npu, vllm-ascend, CANN 9.2.1 and TileLang with the Ascend mixed Cube/Vector backend.
@@ -123,7 +134,7 @@ done
 
 The state projection packs query and key rows into 16 rows for lengths 1–8 and 32 rows for lengths 9–16. On both boards the tuned schedule precomputes decay-adjusted keys at length 9 for batches 11–80 and length 16 for batches 32–80 with a gate lower bound between -5 and 0. The graph includes all projections, convolution, recurrence and gated normalization.
 
-![Fused and unfused KDA latency by batch and token length](latency-b1-50.png)
+![Fused and unfused KDA latency by batch and token length](results/latency-b1-50.png)
 
 Across batches 1–80 and token lengths 1–16, the geometric mean unfused-to-fused latency ratio was 2.00× on 850E and 1.72× on 850. The figure displays batches 1–50. Each measured shape passed eager and graph replay comparison with synthetic weights.
 
@@ -132,8 +143,8 @@ Across batches 1–80 and token lengths 1–16, the geometric mean unfused-to-fu
 For this fixed shape and six-token workload, `model_utilization` reports useful BF16 projection FLOPs
 (1,651,507,200 per request) divided by elapsed time and a 432 TFLOP/s reference peak.
 Logical MBU uses a 4 TB/s (850E) or 1.4 TB/s (850) reference peak and the modeled tensor bytes for the path.
-For batch size B, modeled bytes are 275,481,096 + 7,790,100 脳 B for unfused and
-275,481,088 + 6,020,612 脳 B for TileLang, with another 98,304 脳 B when the input projection is padded. This allowance counts reads and writes of valid input rows. Dummy rows add no useful FLOPs.
+For batch size B, modeled bytes are 275,481,096 + 7,790,100 × B for unfused and
+275,481,088 + 6,020,612 × B for TileLang, with another 98,304 × B when the input projection is padded. This allowance counts reads and writes of valid input rows. Dummy rows add no useful FLOPs.
 One Cube launch computes both gate projections directly from their input columns. Each core holds a
 512-channel weight tile in L1 across 32-token panels. The consumer reads only valid gate rows.
 The traffic model excludes dummy rows in the final gate tile.

@@ -10,10 +10,10 @@ from pathlib import Path
 
 import torch
 import torch_npu
-from benchmark import capture, paired
-from fused import WEIGHT_REUSE_BATCHES, FusedMiddle
-from inputs import Config, make_inputs
-from native import Native
+from support.fused import WEIGHT_REUSE_BATCHES, FusedMiddle
+from support.inputs import Config, make_inputs
+from support.native import Native
+from support.timing import capture, paired
 
 # Reference peaks used for the GLM5Next verification benchmark.
 BF16_FLOPS_PER_SECOND = 432e12
