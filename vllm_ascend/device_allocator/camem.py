@@ -306,10 +306,14 @@ class CaMemAllocator(CuMemAllocator):
 
         old_tag = self.current_tag
         original_npu_empty_cache = torch.npu.empty_cache
+        original_cuda_empty_cache = torch.cuda.empty_cache
+        original_npu_memory_empty_cache = torch.npu.memory.empty_cache
         self.current_tag = tag
-        # empty_cache invalidates the pluggable allocator's bookkeeping while
-        # its pool is active. transfer_to_npu also routes CUDA calls here.
+        # transfer_to_npu copies function objects onto compatibility aliases;
+        # replacing one attribute does not update the other bound references.
         torch.npu.empty_cache = lambda *args, **kwargs: None
+        torch.cuda.empty_cache = lambda *args, **kwargs: None
+        torch.npu.memory.empty_cache = lambda *args, **kwargs: None
         try:
             if tag != old_tag:
                 # Older pools of this tag are never reused, so trim them.
@@ -325,6 +329,8 @@ class CaMemAllocator(CuMemAllocator):
                 self._trim(data[0])
         finally:
             torch.npu.empty_cache = original_npu_empty_cache
+            torch.cuda.empty_cache = original_cuda_empty_cache
+            torch.npu.memory.empty_cache = original_npu_memory_empty_cache
             self.current_tag = old_tag
 
     def _trim(self, pool) -> None:
