@@ -1,6 +1,0 @@
-pr: 23887
-entries:
-  - category: documentation
-    text: Added an Ascend Atlas A3 PD overlay for Qwen3-235B-A22B W8A8 1P+2D.
-    model: Qwen3-235B-A22B
-    hardware: ['A3']
