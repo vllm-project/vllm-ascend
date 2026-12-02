@@ -388,8 +388,11 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
+        self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
+        self._swiglu_oai_weight_ready = False
 
     def _is_swiglu_oai_weight_ready(self, layer: torch.nn.Module) -> bool:
+        """Check static W8A8 eligibility; runtime checks stay in forward because NZ weights are shared."""
         w13 = layer.w13_weight
         if w13.ndim != 3:
             return False
@@ -554,7 +557,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         use_mega_moe = use_cann_megamoe(get_current_vllm_config())
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
-            layer._swiglu_oai_weight_ready = self._is_swiglu_oai_weight_ready(layer)
+            self._swiglu_oai_weight_ready = self._is_swiglu_oai_weight_ready(layer)
             layer._mxfp8_transformed = True
             return
 
@@ -598,7 +601,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             dispose_tensor(parameter)
             delattr(layer, tensor_name)
 
-        layer._swiglu_oai_weight_ready = False
+        self._swiglu_oai_weight_ready = False
         layer._mxfp8_transformed = True
         torch.npu.empty_cache()
 
@@ -686,7 +689,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             raise RuntimeError(err_msg)
 
         orig_shapes = layer._mxfp8_original_shapes
-        layer._swiglu_oai_weight_ready = False
+        self._swiglu_oai_weight_ready = False
         if hasattr(layer, "_mxfp8_moe_buffers"):
             for weight_name in ("w13_weight", "w2_weight"):
                 scale_name = f"{weight_name}_scale"
@@ -743,7 +746,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         if (
             layer is not None
             and mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
-            and getattr(layer, "_swiglu_oai_weight_ready", False)
+            and getattr(self, "_swiglu_oai_weight_ready", False)
             and supports_gmm_swiglu_oai_attrs(
                 limit=mlp_compute_input.swiglu_limit,
                 alpha=mlp_compute_input.swiglu_alpha,

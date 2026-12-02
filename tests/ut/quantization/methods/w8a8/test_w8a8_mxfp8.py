@@ -893,7 +893,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         ):
             self.scheme.process_weights_after_loading(layer)
 
-        self.assertTrue(layer._swiglu_oai_weight_ready)
+        self.assertTrue(self.scheme._swiglu_oai_weight_ready)
 
         mlp_compute_input = self._make_swiglu_oai_compute_input(num_tokens=2 * 513, num_experts=2, layer=layer)
         quant_hidden = torch.empty((2 * 513, 128), dtype=torch.float8_e4m3fn)
@@ -930,7 +930,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         # RL restore must clear the cached ready flag before converting weights back to ND,
         # and re-running process_weights_after_loading must recompute it.
         self.scheme.restore_weights_for_rl_loading(layer)
-        self.assertFalse(layer._swiglu_oai_weight_ready)
+        self.assertFalse(self.scheme._swiglu_oai_weight_ready)
         with (
             patch(
                 "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
@@ -945,7 +945,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
         ):
             self.scheme.process_weights_after_loading(layer)
-        self.assertTrue(layer._swiglu_oai_weight_ready)
+        self.assertTrue(self.scheme._swiglu_oai_weight_ready)
 
     def test_swiglu_oai_fusion_falls_back_when_unready_invalid_attrs_or_below_threshold(self):
         self.scheme.use_expert_weight_list = False
@@ -972,7 +972,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                 ):
                     self.scheme.process_weights_after_loading(layer)
 
-                self.assertFalse(layer._swiglu_oai_weight_ready)
+                self.assertFalse(self.scheme._swiglu_oai_weight_ready)
 
         cases = (
             ("unprepared_layer", False, 2 * 513, 7.0),
@@ -986,8 +986,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     num_experts=2,
                     swiglu_limit=swiglu_limit,
                 )
-                if ready:
-                    mlp_compute_input.layer._swiglu_oai_weight_ready = True
+                self.scheme._swiglu_oai_weight_ready = ready
                 gmm1_out = torch.empty((num_tokens, 128), dtype=torch.bfloat16)
                 fallback_out = torch.empty((num_tokens, 64), dtype=torch.float8_e4m3fn)
                 fallback_scale = torch.empty((num_tokens, 1, 2), dtype=torch.uint8)

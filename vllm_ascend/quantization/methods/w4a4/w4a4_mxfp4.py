@@ -240,6 +240,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         self._swiglu_oai_weight_ready = False
 
     def _can_use_swiglu_oai_fusion(self, layer: torch.nn.Module) -> bool:
+        # W4A4 uses a dedicated load-time NZ layout (irreversible at runtime), so verify full eligibility here.
         activation = getattr(layer, "activation", None)
         if activation != MoEActivation.SWIGLUOAI_UNINTERLEAVE:
             return False

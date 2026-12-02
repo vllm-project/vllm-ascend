@@ -64,26 +64,32 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
 @pytest.mark.parametrize(
     ("dtype_kind", "policy", "expected_scale_alg"),
     [
-        ("torch_npu_fp4", DynamicMXQuantScaleAlg.CEIL, 2),
-        ("torch_fp4", DynamicMXQuantScaleAlg.CEIL, 2),
-        ("fp8", DynamicMXQuantScaleAlg.CEIL, 1),
-        ("torch_npu_fp4", DynamicMXQuantScaleAlg.MAX_EXPONENT, 0),
-        ("fp8", DynamicMXQuantScaleAlg.MAX_EXPONENT, 0),
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("torch_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("fp8", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.CEIL)),
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
+        ("fp8", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
     ],
 )
 def test_a5_mx_input_quantization_selects_scale_algorithm(dtype_kind, policy, expected_scale_alg):
     dtype = {
         "torch_npu_fp4": torch_npu.float4_e2m1fn_x2,
-        "torch_fp4": getattr(torch, "float4_e2m1fn_x2", None),
+        "torch_fp4": torch.float4_e2m1fn_x2,
         "fp8": torch.float8_e4m3fn,
     }[dtype_kind]
-    if dtype is None:
-        pytest.skip("torch.float4_e2m1fn_x2 is unavailable")
     x = torch.ones(4, 128, dtype=torch.bfloat16)
     quantized = torch.empty(4, 128 if dtype_kind == "fp8" else 64, dtype=torch.uint8)
     raw_scale = torch.empty(4, 4, dtype=torch.uint8)
     with (
-        mock.patch("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", return_value=policy),
+        mock.patch(
+            "vllm_ascend.quantization.utils.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        mock.patch("vllm.forward_context.is_forward_context_available", return_value=True),
+        mock.patch(
+            "vllm.forward_context.get_forward_context",
+            return_value=SimpleNamespace(additional_kwargs={"dynamic_mx_quant_scale_alg": policy}),
+        ),
         mock.patch(
             "vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant", return_value=(quantized, raw_scale)
         ) as quant,

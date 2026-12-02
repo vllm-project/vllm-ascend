@@ -663,26 +663,56 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         )
         for name, scheme, expected_dtype, policy, expected_alg in cases:
             with self.subTest(case=name):
+                scheme._act_quant_scale_alg = None
                 quantized = torch.empty(
                     (4, 128 if expected_dtype == torch.float8_e4m3fn else 64),
                     dtype=torch.uint8,
                 )
                 with (
-                    patch("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", return_value=policy),
+                    patch(
+                        "vllm_ascend.quantization.utils.get_current_hardware_profile",
+                        return_value=get_hardware_profile(AscendDeviceType.A5),
+                    ),
+                    patch("vllm.forward_context.is_forward_context_available", return_value=True),
+                    patch(
+                        "vllm.forward_context.get_forward_context",
+                        return_value=SimpleNamespace(additional_kwargs={"dynamic_mx_quant_scale_alg": policy}),
+                    ),
                     patch(
                         "vllm_ascend.quantization.methods.base.torch_npu.npu_dynamic_mx_quant",
                         return_value=(quantized, raw_scale),
                     ) as mock_quant,
                 ):
                     out_x, out_scale = scheme._quant_hidden_states(x, dynamic_scale=None)
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.base.get_dynamic_mx_quant_scale_alg",
+                        side_effect=AssertionError("should reuse cached scale_alg"),
+                    ),
+                    patch(
+                        "vllm_ascend.quantization.methods.base.torch_npu.npu_dynamic_mx_quant",
+                        return_value=(quantized, raw_scale),
+                    ) as mock_cached_quant,
+                ):
+                    cached_x, cached_scale = scheme._quant_hidden_states(x, dynamic_scale=None)
                 mock_quant.assert_called_once_with(x, dst_type=expected_dtype, scale_alg=expected_alg)
+                mock_cached_quant.assert_called_once_with(x, dst_type=expected_dtype, scale_alg=expected_alg)
                 self.assertIs(out_x, quantized)
+                self.assertIs(cached_x, quantized)
                 self.assertEqual(out_scale.shape, (4, 2, 2))
+                self.assertEqual(cached_scale.shape, (4, 2, 2))
 
         existing_x = torch.empty((4, 64), dtype=torch.uint8)
         existing_scale_2d = torch.empty((4, 4), dtype=torch.uint8)
         existing_scale_3d = torch.empty((4, 2, 2), dtype=torch.uint8)
-        with patch("vllm_ascend.quantization.methods.base.torch_npu.npu_dynamic_mx_quant") as mock_quant:
+        self.scheme._act_quant_scale_alg = None
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.base.get_dynamic_mx_quant_scale_alg",
+                side_effect=AssertionError("bypass should not resolve scale_alg"),
+            ),
+            patch("vllm_ascend.quantization.methods.base.torch_npu.npu_dynamic_mx_quant") as mock_quant,
+        ):
             out_x_2d, out_scale_2d = self.scheme._quant_hidden_states(existing_x, dynamic_scale=existing_scale_2d)
             out_x_3d, out_scale_3d = self.scheme._quant_hidden_states(existing_x, dynamic_scale=existing_scale_3d)
         mock_quant.assert_not_called()
