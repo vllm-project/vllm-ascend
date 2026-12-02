@@ -19,6 +19,29 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm_ascend.models import qwen3_dflash2 as dflash2
 from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
+from vllm_ascend.ops.triton.spec_decode import dflash2_grouped_conv as grouped_conv_ops
+
+
+@pytest.mark.parametrize("block_size", [5, 8])
+def test_grouped_conv_matches_sequential_reference(block_size):
+    torch.manual_seed(0)
+    batch, taps, num_groups, group_size = 3, 3, 4, 2
+    hidden = torch.randn(batch * block_size, num_groups * group_size)
+    delta = torch.randn(batch * block_size, taps, num_groups)
+    base = torch.randn(taps, num_groups * group_size)
+
+    actual = dflash2._grouped_conv(hidden, delta, base, block_size, num_groups, group_size, taps)
+
+    hidden_blocks = hidden.view(batch, block_size, num_groups, group_size)
+    base_blocks = base.view(taps, num_groups, group_size)
+    delta_blocks = delta.view(batch, block_size, taps, num_groups)
+    expected = torch.zeros_like(hidden_blocks)
+    for position in range(block_size):
+        for tap in range(min(taps, position + 1)):
+            expected[:, position] += (base_blocks[tap] + delta_blocks[:, position, tap, :, None]) * hidden_blocks[
+                :, position - tap
+            ]
+    torch.testing.assert_close(actual, expected.flatten(0, 1).flatten(-2))
 
 
 def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
@@ -27,6 +50,25 @@ def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
         hidden_states, torch.zeros(4, 2, 1), torch.ones(2, 2), block_size=2, num_groups=1, group_size=2, taps=2
     )
     torch.testing.assert_close(output[2:], torch.tensor([[2.0, 3.0], [7.0, 10.0]]))
+
+
+def test_grouped_conv_dispatches_npu_to_fused_op():
+    hidden = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    delta, base, expected = object(), object(), object()
+    with patch.object(dflash2, "dflash2_grouped_conv", return_value=expected) as fused:
+        output = dflash2._grouped_conv(hidden, delta, base, 8, 4, 16, 2)
+    assert output is expected
+    fused.assert_called_once_with(hidden, delta, base, 8, 16)
+
+
+def test_grouped_conv_fake_preserves_output_metadata():
+    hidden = torch.empty(3, 8, dtype=torch.bfloat16)
+    delta = torch.empty(3, 2, 2, dtype=torch.bfloat16)
+    base = torch.empty(2, 8, dtype=torch.bfloat16)
+    output = grouped_conv_ops.ascend_dflash2_grouped_conv_fake(hidden, delta, base, 8, 4)
+    assert output.shape == hidden.shape
+    assert output.dtype == hidden.dtype
+    assert output.device == hidden.device
 
 
 @pytest.fixture
