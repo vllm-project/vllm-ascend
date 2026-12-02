@@ -262,11 +262,16 @@ def rope_forward_oot(
     if HAS_TRITON:
         num_tokens = query.shape[0]
         if out_dtype == torch.float8_e4m3fn:
+            if num_tokens == 0:
+                return (
+                    torch.empty(query_shape, dtype=out_dtype, device=query.device),
+                    torch.empty(key_shape, dtype=out_dtype, device=key.device),
+                )
             query_width = query.numel() // num_tokens
             key_width = key.numel() // num_tokens
             if query_width % head_size != 0 or key_width % head_size != 0:
                 head_size = key_width
-                if query_width % head_size != 0:
+                if head_size == 0 or query_width % head_size != 0:
                     raise ValueError(
                         f"Cannot infer the FP8 RoPE head size from query_width={query_width}, key_width={key_width}"
                     )
@@ -326,6 +331,8 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         is_neox_style_override: bool | None = None,
         out_dtype: torch.dtype | None = None,
     ):
+        if offsets is not None:
+            raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
         is_neox_style = self.is_neox_style
         if is_neox_style_override is not None:
             is_neox_style = is_neox_style_override
@@ -335,6 +342,10 @@ class AscendRotaryEmbedding(RotaryEmbedding):
             positions = torch.ops.vllm.all_gather(positions.contiguous(), 0, tp_group.world_size, tp_group.unique_name)
 
         if key is None:
+            if out_dtype == torch.float8_e4m3fn:
+                raise ValueError("float8_e4m3fn RoPE output requires a key tensor")
+            if out_dtype is not None:
+                raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
             dummy_key = (
                 torch.empty(query.shape[0], 0, self.head_size, dtype=query.dtype, device=query.device)
                 if HAS_TRITON

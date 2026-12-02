@@ -79,7 +79,8 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
-RuntimeComponentShape = tuple[int, int, int, int]
+# Block, head, token and page-internal content dimensions, with the last in bytes.
+RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
 
@@ -751,6 +752,20 @@ def round_up(val: int, align: int) -> int:
     if align == 0:
         return 0
     return -(val // -align) * align
+
+
+SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIC = 9
+SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV = 8
+SPARSE_FLASH_MLA_PLAN_ALIGNMENT = 1024
+
+
+def get_sparse_flash_mla_plan_buffer_size(device: torch.device) -> int:
+    properties = torch.npu.get_device_properties(device)
+    entries = (
+        SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIC * properties.cube_core_num
+        + SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV * properties.vector_core_num
+    )
+    return round_up(entries, SPARSE_FLASH_MLA_PLAN_ALIGNMENT)
 
 
 def trans_rope_weight(weight, rope_dim):

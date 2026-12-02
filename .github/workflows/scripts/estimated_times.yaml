@@ -9,6 +9,7 @@
 # do not trigger the full CI suite.
 
 estimated_times:
+  tests/e2e/pull_request/one_card/test_tilelang_a5.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py: 600
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py: 30
@@ -16,7 +17,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py: 70
   tests/e2e/pull_request/one_card/model_runner_v2/test_uva_prefix.py: 60
   tests/e2e/pull_request/one_card/test_kv_pool_accuracy.py: 420
-  tests/e2e/pull_request/one_card/test_kv_trace.py: 630
   tests/e2e/pull_request/one_card/test_flash_attn_precision.py: 50
   tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py: 20
   tests/e2e/pull_request/one_card/test_hisparse_attention.py: 30
@@ -164,18 +164,19 @@ estimated_times:
   tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
   tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py: 1630
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen35_pp_mtp.py: 340
-  tests/e2e/pull_request/four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py: 470
-  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py: 400
-  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_decode_data_parallel.py: 550
+  tests/e2e/pull_request/four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py: 990
+  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py: 550
+  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_decode_data_parallel.py: 1320
   tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen.py: 440
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py: 840
   tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py: 310
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py: 30
   tests/e2e/pull_request/four_card/test_data_parallel_tp2.py: 30
+  tests/e2e/pull_request/four_card/test_engram_registration_performance.py: 32
   tests/e2e/pull_request/four_card/test_ec_mooncake_cross_encoder_store.py: 320
   tests/e2e/pull_request/four_card/test_sequence_parallel_linear.py: 1100
   tests/e2e/pull_request/four_card/test_deepseek_v3_2_w8a8_pruning.py: 490
-  tests/e2e/pull_request/four_card/test_deepseek_v4.py: 840
+  tests/e2e/pull_request/four_card/test_deepseek_v4.py: 930
   tests/e2e/pull_request/four_card/test_pipeline_parallel.py: 320
   tests/e2e/pull_request/four_card/test_qwen3_5.py: 450
   tests/e2e/pull_request/four_card/lora/test_qwen35_27b_multi_lora_mtp_eager.py: 1200
@@ -185,12 +186,12 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py: 290
   tests/e2e/pull_request/four_card/test_qwen_gdn_recoverssm.py: 890
   tests/e2e/pull_request/four_card/test_sparse_hccl_checkpoint.py: 220
-  tests/e2e/pull_request/four_card/context_parallel/pool/test_deepseek_v4_pool.py: 880
+  tests/e2e/pull_request/four_card/context_parallel/pool/test_deepseek_v4_pool.py: 970
   tests/e2e/pull_request/two_card/test_gemma4.py: 310
   tests/e2e/pull_request/four_card/test_minimax_m3.py: 380
   tests/e2e/pull_request/four_card/test_kimi_k3.py: 620
   tests/e2e/pull_request/four_card/model_runner_v2/test_kimi_k3.py: 820
-  tests/e2e/pull_request/four_card/test_glm5_3_flash.py: 900
+  tests/e2e/pull_request/four_card/test_glm5_3_flash.py: 990
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py: 430
   tests/e2e/pull_request/one_card/test_attention_v1_precision.py: 200
   tests/e2e/pull_request/one_card/test_mla_precision.py: 130
@@ -210,11 +211,8 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py: 30
   tests/e2e/pull_request/two_card/ops/test_bgmv_shrink.py: 30
   tests/e2e/pull_request/two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py: 30
-  tests/e2e/pull_request/two_card/ops/test_copy_and_expand_eagle_inputs.py: 30
   tests/e2e/pull_request/two_card/ops/test_dequant_swiglu_quant.py: 30
   tests/e2e/pull_request/two_card/ops/test_inplace_partial_rotary_mul.py: 40
-  tests/e2e/pull_request/two_card/ops/test_kda_gate_cumsum_vllm.py: 30
-  tests/e2e/pull_request/two_card/ops/test_kda_layout_swap12.py: 30
   tests/e2e/pull_request/two_card/ops/test_moe_gating_top_k_hash.py: 30
   tests/e2e/pull_request/two_card/ops/test_pcp_quantized_routing.py: 50
   tests/e2e/pull_request/two_card/ops/triton/test_bad_words.py: 30
