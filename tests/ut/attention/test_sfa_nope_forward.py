@@ -448,7 +448,8 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
             output=output,
         )
     assert prepare_pcp_hidden.call_count == int(prefetch)
-    notify.assert_not_called()
+    # PD cache-ready notification is independent of the layer-end Store PUT.
+    notify.assert_called_once_with(impl.layer_name)
     save.assert_called_once()
 
     real_hidden = hidden_states[:num_tokens]
@@ -635,7 +636,8 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     assert impl.exec_kv.call_args.kwargs == {"defer_wait": True}
     assert impl.fused_qkv_a_proj.call_args.args[0].shape[0] == 4
     impl._finalize_o_proj.assert_called_once()
-    notify.assert_not_called()
+    # PD cache-ready notification is independent of the layer-end Store PUT.
+    notify.assert_called_once_with(impl.layer_name)
     save.assert_called_once()
     assert trace[-2:] == ["O-proj", "save"]
     assert impl._finalize_o_proj.call_args.args[0].shape[0] == 4

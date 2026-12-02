@@ -27,7 +27,7 @@ class TestC8TransferConnector(TestBase):
             patch(
                 "vllm_ascend.attention.attention_c8_mxfp.torch_npu.npu_dynamic_mx_quant", return_value=(tensor, tensor)
             ),
-            patch("vllm_ascend.attention.attention_c8_mxfp.torch_npu.npu_quantize", return_value=tensor),
+            patch("vllm_ascend.attention.attention_c8_mxfp.torch_npu.npu_quantize", return_value=tensor, create=True),
             patch.object(impl, "reshape_and_cache", side_effect=lambda *_args: calls.append(("write",))),
             patch.object(impl, "_forward_mxfp8_attention", side_effect=lambda *_args: calls.append(("attention",))),
         ):

@@ -503,6 +503,7 @@ class TestGLM53Store(unittest.TestCase):
         )
         worker.layerwise_backend = MagicMock()
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
+        worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
         worker.sync_save_events[1].record.side_effect = entered.set
 
@@ -548,6 +549,7 @@ class TestGLM53Store(unittest.TestCase):
         )
         worker.layerwise_backend = MagicMock()
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
+        worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
         with self.assertRaisesRegex(RuntimeError, "save failed"):
             LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
