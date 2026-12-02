@@ -65,6 +65,96 @@ def test_qwen3_5_multimodal_attention_uses_mrope():
     assert patch_qwen3_5._uses_multimodal_rope(attention)
 
 
+def test_qwen3_5_attention_inline_rope_gather_uses_positions_and_raw_weights():
+    num_heads, num_kv_heads, head_dim, rotary_dim, num_tokens = 2, 1, 8, 4, 3
+    qkv = torch.randn(num_tokens, (num_heads * 2 + 2 * num_kv_heads) * head_dim, dtype=torch.bfloat16)
+    positions = torch.tensor([0, 1, 2], dtype=torch.int64)
+    q_weight = torch.randn(head_dim, dtype=torch.bfloat16)
+    k_weight = torch.randn(head_dim, dtype=torch.bfloat16)
+    cache = torch.randn(16, rotary_dim, dtype=torch.bfloat16)
+
+    attention = patch_qwen3_5.AscendQwen3NextAttention.__new__(patch_qwen3_5.AscendQwen3NextAttention)
+    attention.config = SimpleNamespace(model_type="qwen3_5_text", rms_norm_eps=1e-6)
+    attention.num_heads = num_heads
+    attention.num_kv_heads = num_kv_heads
+    attention.head_dim = head_dim
+    attention.attn_output_gate = True
+    attention.qkv_proj = lambda _: (qkv, None)
+    attention.q_norm = SimpleNamespace(weight=q_weight)
+    attention.k_norm = SimpleNamespace(weight=k_weight)
+    attention.rotary_emb = SimpleNamespace(
+        mrope_section=[1, 1, 0],
+        mrope_interleaved=False,
+        rotary_dim=rotary_dim,
+        cos_sin_cache=cache,
+        _match_cos_sin_cache_dtype=lambda _: cache,
+    )
+    attention.attn = lambda q, k, v: q
+    attention.o_proj = lambda x: (x, None)
+
+    recorded = {}
+
+    def fake_fused_op(**kwargs):
+        recorded.update(kwargs)
+        q = torch.zeros(num_tokens, num_heads * head_dim, dtype=torch.bfloat16)
+        k = torch.zeros(num_tokens, num_kv_heads * head_dim, dtype=torch.bfloat16)
+        v = torch.zeros(num_tokens, num_kv_heads * head_dim, dtype=torch.bfloat16)
+        gate = torch.zeros(num_tokens, num_heads * head_dim, dtype=torch.bfloat16)
+        return q, k, v, gate
+
+    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", side_effect=fake_fused_op):
+        patch_qwen3_5.AscendQwen3NextAttention.forward(attention, positions, torch.empty(num_tokens, 1))
+
+    assert recorded["cos_sin"] is cache
+    assert recorded["positions"] is positions
+    assert recorded["q_weight"] is q_weight
+    assert recorded["k_weight"] is k_weight
+
+
+def test_qwen3_5_attention_inline_rope_gather_falls_back_on_fp16():
+    num_heads, num_kv_heads, head_dim, rotary_dim, num_tokens = 2, 1, 8, 4, 3
+    qkv = torch.randn(num_tokens, (num_heads * 2 + 2 * num_kv_heads) * head_dim, dtype=torch.float16)
+    positions = torch.tensor([0, 1, 2], dtype=torch.int64)
+    q_weight = torch.randn(head_dim, dtype=torch.float16)
+    k_weight = torch.randn(head_dim, dtype=torch.float16)
+    cache = torch.randn(16, rotary_dim, dtype=torch.float16)
+
+    attention = patch_qwen3_5.AscendQwen3NextAttention.__new__(patch_qwen3_5.AscendQwen3NextAttention)
+    attention.config = SimpleNamespace(model_type="qwen3_5_text", rms_norm_eps=1e-6)
+    attention.num_heads = num_heads
+    attention.num_kv_heads = num_kv_heads
+    attention.head_dim = head_dim
+    attention.attn_output_gate = True
+    attention.qkv_proj = lambda _: (qkv, None)
+    attention.q_norm = SimpleNamespace(weight=q_weight)
+    attention.k_norm = SimpleNamespace(weight=k_weight)
+    attention.rotary_emb = SimpleNamespace(
+        mrope_section=[1, 1, 0],
+        mrope_interleaved=False,
+        rotary_dim=rotary_dim,
+        cos_sin_cache=cache,
+        _match_cos_sin_cache_dtype=lambda _: cache,
+    )
+    attention.attn = lambda q, k, v: q
+    attention.o_proj = lambda x: (x, None)
+
+    recorded = {}
+
+    def fake_fused_op(**kwargs):
+        recorded.update(kwargs)
+        q = torch.zeros(num_tokens, num_heads * head_dim, dtype=torch.float16)
+        k = torch.zeros(num_tokens, num_kv_heads * head_dim, dtype=torch.float16)
+        v = torch.zeros(num_tokens, num_kv_heads * head_dim, dtype=torch.float16)
+        gate = torch.zeros(num_tokens, num_heads * head_dim, dtype=torch.float16)
+        return q, k, v, gate
+
+    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", side_effect=fake_fused_op):
+        patch_qwen3_5.AscendQwen3NextAttention.forward(attention, positions, torch.empty(num_tokens, 1))
+
+    assert "positions" not in recorded
+    assert recorded["cos_sin"].shape == (3, num_tokens, rotary_dim)
+
+
 @pytest.mark.skipif(
     patch_qwen3_5.Qwen3_5MultiTokenPredictor is None,
     reason="Qwen3.5 MTP model is not available in this vLLM version.",
