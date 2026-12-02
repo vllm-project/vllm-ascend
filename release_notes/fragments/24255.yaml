@@ -1,0 +1,8 @@
+pr: 24255
+entries:
+  - category: performance
+    text: >-
+      Eligible DeepSeek V4.1 Flash prefill producers on Ascend A3 exchange fewer
+      target hidden-state rows for sampling when prefill context parallelism is enabled.
+    model: deepseek-v4.1
+    hardware: [A3]
