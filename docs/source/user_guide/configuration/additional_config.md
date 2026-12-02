@@ -78,6 +78,11 @@ The following table lists additional configuration options available in vLLM Asc
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
+For DeepSeek V4/V4.1, `weight_nz_mode=2` also enables NZ storage for unquantized
+BF16/FP16 `wo_a` and `wo_b` output-projection weights. The grouped `wo_a` layout
+is finalized before the NZ conversion; inputs and outputs remain ND. The default
+mode `1` continues to leave these unquantized weights in ND.
+
 The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
