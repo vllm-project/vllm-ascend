@@ -82,7 +82,7 @@ def check_outputs(actual, expected):
         torch.testing.assert_close(value, reference, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.parametrize("rows", [1, 31, 32, 33, 63, 65, 128, 511, 1024, 2048, 2049, 4096])
+@pytest.mark.parametrize("rows", [1, 15, 16, 31, 32, 33, 63, 65, 128, 511, 1024, 2048, 2049, 4096])
 def test_hc_post_pre_norm(rows):
     args = inputs(rows, 341)
     check_outputs(fused(args), native(args))
@@ -129,7 +129,7 @@ def elapsed_us(call, repetitions):
 
 @pytest.mark.parametrize(
     "rows",
-    [1, 16, 31, 32, 33, 64, 65, 96, 128, 129, 192, 255, 256, 257, 384, 512, 768, 1024, 1148, 1536, 2048, 2049, 4096],
+    [1, *range(16, 34), 64, 65, 96, 128, 129, 192, 255, 256, 257, 384, 512, 768, 1024, 1148, 1536, 2048, 2049, 4096],
 )
 @pytest.mark.parametrize("mode", ["eager", "graph"])
 @pytest.mark.parametrize("seed", [602, 603])

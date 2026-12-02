@@ -68,9 +68,9 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     ("rows", "enabled", "bias_loaded", "expect_fused"),
     [
         (2, False, False, False),
-        (32, True, False, True),
+        (16, True, False, True),
         (256, True, False, True),
-        (31, True, False, False),
+        (15, True, False, False),
         (257, True, False, False),
         (128, True, True, False),
     ],
