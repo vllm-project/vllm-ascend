@@ -61,7 +61,7 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops, dt
     if supported and custom_ops and custom_path:
         assert result is outputs
         if dtype == torch.float32:
-            op.assert_called_once_with(x, weight, 1e-6, 1, 0, 0)
+            op.assert_called_once_with(x, weight, 1e-6, 1, 0, 1)
         else:
             op.assert_called_once_with(x, weight, 1e-6, 0)
     else:
