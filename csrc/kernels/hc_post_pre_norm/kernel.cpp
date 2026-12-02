@@ -53,7 +53,11 @@ __aicore__ inline void init_hc_tiling(HcPreTilingData &d, int tokens, int cores,
         d.prePostRowOfFormerBlock = ceil_div(tokens, d.prePostCoreNum);
         d.secondUsedCoreNum = ceil_div(tokens, d.prePostRowOfFormerBlock);
         d.prePostRowOfTailBlock = tokens - (d.secondUsedCoreNum - 1) * d.prePostRowOfFormerBlock;
-        d.prePostRowFactor = d.prePostRowOfFormerBlock < 8 ? d.prePostRowOfFormerBlock : 8;
+        // Pre/post writes four coefficients per row. Sinkhorn can vectorize
+        // across 64 tokens in its element-major layout. Both use on-chip UB.
+        constexpr int kLongBatchMinTokens = 1024;
+        const int maxPrePostRows = tokens >= kLongBatchMinTokens ? 16 : 8;
+        d.prePostRowFactor = d.prePostRowOfFormerBlock < maxPrePostRows ? d.prePostRowOfFormerBlock : maxPrePostRows;
         d.prePostRowLoopOfFormerBlock = ceil_div(d.prePostRowOfFormerBlock, d.prePostRowFactor);
         d.prePostRowLoopOfTailBlock = ceil_div(d.prePostRowOfTailBlock, d.prePostRowFactor);
         d.prePostTailRowFactorOfFormerBlock = (d.prePostRowOfFormerBlock - 1) % d.prePostRowFactor + 1;
@@ -61,7 +65,8 @@ __aicore__ inline void init_hc_tiling(HcPreTilingData &d, int tokens, int cores,
         d.sinkhornRowOfFormerBlock = ceil_div(tokens, d.sinkhornCoreNum);
         d.sinkhornUsedCoreNum = ceil_div(tokens, d.sinkhornRowOfFormerBlock);
         d.sinkhornRowOfTailBlock = tokens - (d.sinkhornUsedCoreNum - 1) * d.sinkhornRowOfFormerBlock;
-        d.sinkhornRowFactor = d.sinkhornRowOfFormerBlock < 8 ? d.sinkhornRowOfFormerBlock : 8;
+        const int maxRows = tokens >= kLongBatchMinTokens ? 64 : 8;
+        d.sinkhornRowFactor = d.sinkhornRowOfFormerBlock < maxRows ? d.sinkhornRowOfFormerBlock : maxRows;
         d.sinkhornRowLoopOfFormerBlock = ceil_div(d.sinkhornRowOfFormerBlock, d.sinkhornRowFactor);
         d.sinkhornRowLoopOfTailBlock = ceil_div(d.sinkhornRowOfTailBlock, d.sinkhornRowFactor);
         d.sinkhornTailRowFactorOfFormerBlock = (d.sinkhornRowOfFormerBlock - 1) % d.sinkhornRowFactor + 1;

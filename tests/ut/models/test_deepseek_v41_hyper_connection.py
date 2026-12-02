@@ -72,6 +72,11 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
         (256, True, False, True),
         (15, True, False, False),
         (257, True, False, False),
+        (1023, True, False, False),
+        (1024, True, False, True),
+        (4096, True, False, True),
+        (4097, True, False, False),
+        (2048, True, True, False),
         (128, True, True, False),
     ],
 )

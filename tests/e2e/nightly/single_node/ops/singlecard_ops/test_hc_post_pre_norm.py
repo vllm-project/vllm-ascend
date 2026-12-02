@@ -82,20 +82,23 @@ def check_outputs(actual, expected):
         torch.testing.assert_close(value, reference, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.parametrize("rows", [1, 15, 16, 31, 32, 33, 63, 65, 128, 511, 1024, 2048, 2049, 4096])
+@pytest.mark.parametrize(
+    "rows", [1, 15, 16, 31, 32, 33, 63, 65, 128, 511, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096]
+)
 def test_hc_post_pre_norm(rows):
     args = inputs(rows, 341)
     check_outputs(fused(args), native(args))
 
 
 @pytest.mark.parametrize("kind", ["near_eps", "zeros", "onehot", "outliers"])
-def test_graph_replay_with_changed_inputs(kind):
-    args = inputs(127, 342)
+@pytest.mark.parametrize("rows", [127, 1025, 2049, 4096])
+def test_graph_replay_with_changed_inputs(kind, rows):
+    args = inputs(rows, 342)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         outputs = fused(args)
     for seed in (343, 344):
-        for static, fresh in zip(args, inputs(127, seed, kind), strict=True):
+        for static, fresh in zip(args, inputs(rows, seed, kind), strict=True):
             static.copy_(fresh)
         for output in outputs:
             output.fill_(float("nan"))
