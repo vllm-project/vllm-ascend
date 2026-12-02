@@ -26,12 +26,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 
+from vllm_ascend.quantization.draft_lm_head import AscendDraftLMHeadQuantizationMixin
 from vllm_ascend.quantization.utils import is_fused_moe_layer
 
 
 @register_quantization_config("mxfp8")
 @register_quantization_config("modelopt_mxfp8")
-class AscendModelOptMxFp8Config(ModelOptMxFp8Config):
+class AscendModelOptMxFp8Config(AscendDraftLMHeadQuantizationMixin, ModelOptMxFp8Config):
     """Load ModelOpt-compatible MXFP8 checkpoints with Ascend methods."""
 
     @classmethod

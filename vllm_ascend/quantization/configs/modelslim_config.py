@@ -50,6 +50,7 @@ from vllm_ascend.utils import (
     is_hif8_c8_kv_quant,
 )
 
+from ..draft_lm_head import AscendDraftLMHeadQuantizationMixin
 from ..methods import get_scheme_class
 from ..utils import is_fused_moe_layer
 
@@ -495,7 +496,7 @@ def create_scheme_for_layer(
 
 
 @register_quantization_config(ASCEND_QUANTIZATION_METHOD)
-class AscendModelSlimConfig(QuantizationConfig):
+class AscendModelSlimConfig(AscendDraftLMHeadQuantizationMixin, QuantizationConfig):
     """Config class for Ascend ModelSlim quantization.
 
     This class is a general class that parses quantization configs

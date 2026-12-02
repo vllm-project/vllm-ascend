@@ -15,11 +15,8 @@ import torch
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead, VocabParallelMode, VocabParallelPlan
-from vllm_ascend.quantization.draft_lm_head import (
-    AscendDraftLMHeadQuantizationConfig,
-    create_int8_lm_head_method,
-    create_mxfp8_lm_head_method,
-)
+from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
 from vllm_ascend.quantization.methods.registry import get_scheme_class
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLmHeadMethod
@@ -38,23 +35,31 @@ def _profile(family):
 
 
 @pytest.mark.parametrize(
-    "family,expected_factories",
+    "family,available",
     [
-        (DeviceAdaptorFamily.FP8_OPTIMIZED, {"mxfp8": create_mxfp8_lm_head_method}),
-        (DeviceAdaptorFamily.STANDARD, {"int8": create_int8_lm_head_method}),
-        (DeviceAdaptorFamily.COMPATIBILITY, {}),
+        (DeviceAdaptorFamily.FP8_OPTIMIZED, "['mxfp8']"),
+        (DeviceAdaptorFamily.STANDARD, "['int8']"),
+        (DeviceAdaptorFamily.COMPATIBILITY, "none"),
     ],
 )
-def test_config_formats_follow_hardware_family(family, expected_factories):
-    with patch("vllm_ascend.quantization.draft_lm_head.get_current_hardware_profile", return_value=_profile(family)):
-        methods = AscendDraftLMHeadQuantizationConfig._draft_lm_head_methods()
-    assert methods == {"fp8": None, "nvfp4": None} | {
-        name: f"{factory.__module__}.{factory.__name__}" for name, factory in expected_factories.items()
-    }
+@pytest.mark.parametrize("config", [AscendOnlineQuantizationConfig, AscendModelSlimConfig])
+def test_config_formats_follow_hardware_family(config, family, available):
+    with (
+        patch("vllm_ascend.quantization.draft_lm_head.get_current_hardware_profile", return_value=_profile(family)),
+        pytest.raises(ValueError) as exc,
+    ):
+        config.get_draft_lm_head_quantization_method("fp8")
+    assert str(exc.value) == (
+        f"Unsupported draft_lm_head_quantization 'fp8'; supported formats on this platform: {available}"
+    )
 
 
 def test_mxfp8_factory_builds_lm_head_method():
     with (
+        patch(
+            "vllm_ascend.quantization.draft_lm_head.get_current_hardware_profile",
+            return_value=_profile(DeviceAdaptorFamily.FP8_OPTIMIZED),
+        ),
         patch(
             "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
             return_value=spec_runtime(),
@@ -64,7 +69,7 @@ def test_mxfp8_factory_builds_lm_head_method():
             return_value=1,
         ),
     ):
-        method = create_mxfp8_lm_head_method()
+        method = AscendOnlineQuantizationConfig.get_draft_lm_head_quantization_method("mxfp8")
     assert type(method) is AscendEmbeddingMethod
     assert type(method.quant_method) is AscendW8A8MXFP8DynamicLmHeadMethod
     # Online copies carry no quant description; the MX group size is fixed.
@@ -72,7 +77,11 @@ def test_mxfp8_factory_builds_lm_head_method():
 
 
 def test_int8_factory_builds_lm_head_method():
-    method = create_int8_lm_head_method()
+    with patch(
+        "vllm_ascend.quantization.draft_lm_head.get_current_hardware_profile",
+        return_value=_profile(DeviceAdaptorFamily.STANDARD),
+    ):
+        method = AscendOnlineQuantizationConfig.get_draft_lm_head_quantization_method("int8")
     assert type(method) is AscendEmbeddingMethod
     assert type(method.quant_method) is AscendW8A8DynamicLmHeadMethod
 

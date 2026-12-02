@@ -66,6 +66,16 @@ def _ensure_global_patch():
     from vllm_ascend.utils import adapt_patch
 
     adapt_patch(is_global_patch=True)
+
+    from vllm.model_executor.layers.quantization import register_quantization_config
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+    from vllm.platforms import current_platform
+
+    # Register in workers as well as the launcher, including for float checkpoints.
+    if current_platform.device_type == "npu" and hasattr(QuantizationConfig, "get_draft_lm_head_quantization_method"):
+        from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
+
+        register_quantization_config("online")(AscendOnlineQuantizationConfig)
     _GLOBAL_PATCH_APPLIED = True
 
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 
@@ -15,19 +15,27 @@ if TYPE_CHECKING:
     from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
 
 
-class AscendDraftLMHeadQuantizationConfig(QuantizationConfig):
-    """Select a draft copy format independently of checkpoint quantization."""
+class AscendDraftLMHeadQuantizationMixin:
+    """Select the online draft-head method supported by the Ascend device."""
 
     @classmethod
-    def _draft_lm_head_methods(cls) -> dict[str, str | None]:
+    def get_draft_lm_head_quantization_method(cls, quantization: str) -> AscendEmbeddingMethod:
         family = get_current_hardware_profile().device_adaptor_family
-        # Claim the core names so 310P reports no supported formats.
-        methods: dict[str, str | None] = {"fp8": None, "nvfp4": None}
-        if family is DeviceAdaptorFamily.FP8_OPTIMIZED:
-            methods["mxfp8"] = f"{__name__}.create_mxfp8_lm_head_method"
-        elif family is DeviceAdaptorFamily.STANDARD:
-            methods["int8"] = f"{__name__}.create_int8_lm_head_method"
-        return methods
+        methods = {
+            DeviceAdaptorFamily.FP8_OPTIMIZED: {"mxfp8": create_mxfp8_lm_head_method},
+            DeviceAdaptorFamily.STANDARD: {"int8": create_int8_lm_head_method},
+        }.get(family, {})
+        factory = methods.get(quantization)
+        if factory is not None:
+            return factory()
+        formats = str(sorted(methods)) if methods else "none"
+        raise ValueError(
+            f"Unsupported draft_lm_head_quantization {quantization!r}; supported formats on this platform: {formats}"
+        )
+
+
+class AscendOnlineQuantizationConfig(AscendDraftLMHeadQuantizationMixin, OnlineQuantizationConfig):
+    """Use the Ascend draft-head methods with floating-point checkpoints."""
 
 
 def create_mxfp8_lm_head_method() -> AscendEmbeddingMethod:
