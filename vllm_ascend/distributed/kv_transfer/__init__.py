@@ -93,16 +93,16 @@ def register_connector():
         "MooncakeD2RHConnectorV1",
     )
 
-    _register_with_class_name_alias(
+    KVConnectorFactory.register_connector(
         "MooncakeConnectorV2",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
-        "MooncakeSFACompatibleConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        "MooncakeConnectorV2",
     )
 
     KVConnectorFactory.register_connector(
         "MooncakePullConnector",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
-        "MooncakeSFACompatibleConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        "MooncakePullConnector",
     )
 
     KVConnectorFactory.register_connector(
