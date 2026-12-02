@@ -26,7 +26,11 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention import dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
-from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec, mxfp_paged_cache_views
+from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackend,
+    mxfp_cache_spec,
+    mxfp_paged_cache_views,
+)
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -492,9 +496,9 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         (KVCacheLayout.BLNHC, False),
     ],
 )
-@pytest.mark.parametrize(("cache_dtype", "split_padded_page"), [("auto", False), ("mxfp8", False), ("auto", True)])
+@pytest.mark.parametrize("split_padded_page", [False, True])
 def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
-    monkeypatch, model_type, layout, use_bnsd, cache_dtype, split_padded_page
+    monkeypatch, model_type, layout, use_bnsd, split_padded_page
 ):
     num_blocks = 3
     dense_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=4, head_size_v=8, dtype=torch.float16)
@@ -523,7 +527,7 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type), use_mla=False),
-        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
         kv_transfer_config=None,
     )
     layers = {}
@@ -539,16 +543,9 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: backing)
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD" if use_bnsd else "HND")
 
-    if cache_dtype == "mxfp8" or split_padded_page:
-        legacy_cache = {"dense": torch.empty(0)}
-        allocate_legacy = MagicMock(return_value={})
-        reshape_legacy = MagicMock(return_value=legacy_cache)
-        monkeypatch.setattr(attn_utils, "_allocate_kv_cache", allocate_legacy)
-        monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reshape_legacy)
-
-        assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128]) is legacy_cache
-        allocate_legacy.assert_called_once()
-        reshape_legacy.assert_called_once()
+    if split_padded_page:
+        with pytest.raises(ValueError, match="requires adjacent physical kernel slots"):
+            attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
         return
 
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
@@ -626,6 +623,46 @@ def test_unified_dense_runtime_views_reject_noncompact_layout(layout):
     backing = torch.zeros(spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match=f"requires a block-compact layout, got {layout.name}"):
         attn_utils.create_kv_cache_runtime_views(config, backing, [group], [8], {}, layout)
+
+
+@pytest.mark.parametrize(("layout", "ratio"), [(KVCacheLayout.BLNHC, 1), (KVCacheLayout.LBHNC, 2)])
+def test_unified_mxfp_runtime_views_match_legacy_packet_views(layout, ratio):
+    num_blocks, kernel_size, offset = 3, 512, 64
+    names = ["dense.0", "dense.1"]
+    spec = mxfp_cache_spec(
+        FullAttentionSpec(
+            block_size=kernel_size * ratio, num_kv_heads=2, head_size=256, head_size_v=128, dtype=torch.bfloat16
+        )
+    )
+    spec = replace(spec, page_size_padded=spec.page_size_bytes + 128 * ratio)
+    page_bytes = spec.page_size_bytes
+    layer_stride = page_bytes if layout.is_block_outermost else num_blocks * page_bytes
+    block_stride = 2 * page_bytes if layout.is_block_outermost else page_bytes
+    pool_size = offset + 2 * num_blocks * page_bytes + page_bytes
+    descriptor = KVCacheTensor(
+        size=pool_size, layers=names, offset=offset, layer_stride=layer_stride, block_stride=block_stride
+    )
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[descriptor],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+    )
+    group = AttentionGroup(
+        backend=AscendC8MXFPAttentionBackend, layer_names=names, kv_cache_spec=spec, kv_cache_group_id=0
+    )
+    backing = torch.zeros(pool_size, dtype=torch.int8)
+    caches = attn_utils.create_kv_cache_runtime_views(config, backing, [group], [kernel_size], {}, layout)
+
+    for layer_index, name in enumerate(names):
+        start = offset + layer_index * layer_stride
+        expected = mxfp_paged_cache_views(
+            backing[start:], num_blocks * ratio, 2, 256, 128, kernel_size, page_stride_bytes=block_stride // ratio
+        )
+        for view, legacy_view in zip(caches[name], expected, strict=True):
+            assert view.shape == legacy_view.shape
+            assert view.dtype == legacy_view.dtype
+            assert view.stride() == legacy_view.stride()
+            assert view.data_ptr() == legacy_view.data_ptr()
 
 
 def test_mrv2_mamba_views_skip_physical_page_padding():
