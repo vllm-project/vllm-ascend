@@ -126,7 +126,9 @@ def test_accept_rare_feed_rejects_reaped_and_force_cleared():
         store = RequestGuardStore.get()
         store.get_or_create("live")
         assert store.accept_rare_feed("live") is True
-        assert store.accept_rare_feed("never-seen") is True
+        # S2: unknown ids are rejected — every legal feed pins first, so a
+        # stateless id is a late job for an already-cleared request.
+        assert store.accept_rare_feed("never-seen") is False
 
         store.get_or_create("cleared")
         store.mark_finished(["cleared"], wave=1)
@@ -137,6 +139,54 @@ def test_accept_rare_feed_rejects_reaped_and_force_cleared():
 
         store.clear("cleared")
         assert store.accept_rare_feed("cleared") is False  # reaped
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_ring_eviction_still_rejects_force_cleared_late_feed():
+    """S2: ring eviction must not re-open the resurrection window."""
+    RequestGuardStore.reset_for_tests()
+    try:
+        from vllm_ascend.observability.runtime_guard.state import REAPED_RING_MAX
+
+        store = RequestGuardStore.get()
+        store.get_or_create("victim")
+        store.mark_finished(["victim"], wave=1)
+        store.add_rare_feed_jobs(["victim"])          # pin → defer path
+        store.max_deferred_waves = 1
+        assert store.list_reapable(current_wave=2) == ["victim"]  # force-clear fires
+        store.clear("victim")
+        # Evict the victim from the bounded ring with noise reaps.
+        for i in range(REAPED_RING_MAX + 8):
+            rid = f"noise{i}"
+            store.get_or_create(rid)
+            store.mark_finished([rid], wave=2)
+            store.clear(rid)
+        assert "victim" not in store._reaped_set      # evicted from the ring
+        assert store.accept_rare_feed("victim") is False   # force_cleared still guards
+        assert store.add_rare_feed_jobs(["victim"]) is None  # late pin creates nothing
+        assert store.get_state("victim") is None      # no orphan state
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_zombie_revival_keeps_ring_and_set_in_sync():
+    """G9: zombie revival then re-reap must not duplicate ring entries."""
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("z")
+        store.mark_finished(["z"], wave=1)
+        store.clear("z")
+        assert store._reaped_ring.count("z") == 1
+
+        store.append_output_ids("z", [9])             # zombie revival (late async append)
+        assert "z" not in store._reaped_set           # revived: reaped mark dropped
+        store.clear("z")                              # re-reap
+        assert store._reaped_ring.count("z") == 1     # exactly one entry, not two
+        assert "z" in store._reaped_set
+        # Invariant after arbitrary churn: set and ring stay 1:1.
+        assert len(store._reaped_set) == len(set(store._reaped_ring))
     finally:
         RequestGuardStore.reset_for_tests()
 
