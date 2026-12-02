@@ -90,9 +90,9 @@ class _FakeMambaManager:
 
 def _fake_manager_factory(**kwargs):
     spec = kwargs["kv_cache_spec"]
-    if isinstance(spec, MambaSpec):
-        return _FakeMambaManager()
-    return _FakeFAManager()
+    manager = _FakeMambaManager() if isinstance(spec, MambaSpec) else _FakeFAManager()
+    manager.block_size = spec.block_size * (kwargs["dcp_world_size"] if spec.dcp_sharded else 1)
+    return manager
 
 
 def _hybrid_config(
@@ -147,6 +147,29 @@ def _make_coordinator(
 def test_coordinator_uses_resolved_retention_interval(monkeypatch, retention_interval):
     coordinator = _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
     assert coordinator.retention_interval == retention_interval
+
+
+@pytest.mark.parametrize("dcp_world_size", [1, 4])
+def test_group_block_sizes_reflect_replicated_draft_geometry(dcp_world_size):
+    target = replace(FA_SPEC, block_size=16)
+    draft = replace(target, is_draft=True, dcp_sharded=False)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["target"], target),
+            KVCacheGroupSpec(["draft"], draft),
+        ],
+    )
+    coordinator = mod.get_kv_cache_coordinator(
+        kv_cache_config,
+        max_model_len=1024,
+        dcp_world_size=dcp_world_size,
+        hash_block_size=16,
+        scheduler_block_size=16 * dcp_world_size,
+    )
+
+    assert coordinator.group_block_sizes == (16 * dcp_world_size, 16)
 
 
 # ---------------------------------------------------------------------------
