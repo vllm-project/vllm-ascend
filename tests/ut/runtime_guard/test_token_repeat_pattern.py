@@ -443,10 +443,15 @@ class ProductionPatternTests(_PatternFixture):
 
     def test_failed_slot_does_not_disable_untouched_or_completed_requests(self):
         self.backend.bad_slot = 1
-        self.sampled(["a", "bad", "c"], [[1], [2], [3]])
+        with self.assertLogs("vllm_ascend.observability.runtime_guard.detector.token_repeat", "WARNING") as logs:
+            self.sampled(["a", "bad", "c"], [[1], [2], [3]])
+        self.assertIn("stopping repeat detection for this request", " ".join(logs.output))
         self.assertEqual(self.det._failed, {"bad"})
         self.backend.bad_slot = None
-        alerts = self.sampled(["a", "bad", "c"], [[9], [9], [9]])
+        io = RequestIoSnapshotManager.get()
+        with patch.object(io, "cumulative_output_since", wraps=io.cumulative_output_since) as read:
+            alerts = self.sampled(["a", "bad", "c"], [[9], [9], [9]])
+        self.assertEqual([args[0] for args, _ in read.call_args_list], ["a", "c"])
         self.assertEqual(self.backend.calls[-1], [[9], [3, 9]])
         self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("a", 2), ("c", 2)])
 
@@ -533,37 +538,44 @@ class ProductionPatternTests(_PatternFixture):
 
 
 class ResourceValidationTests(unittest.TestCase):
-    def test_warmup_builds_only_from_served_tokenizer(self):
+    def test_warmup_covers_sparse_token_ids_and_model_padding(self):
+        import sys
         import tempfile
         from pathlib import Path
 
-        import numpy as np
+        from tokenizers import Tokenizer, decoders, models  # type: ignore[import-untyped]
 
         from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
 
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "tokenizer.json"
-            source.write_text("{}")
-            runner = SimpleNamespace(model_config=SimpleNamespace(tokenizer=tmp))
-            tables = {"norm": np.arange(16)}
-            constructor, build = MagicMock(return_value="loaded"), MagicMock(return_value=tables)
-            with (
-                patch(
-                    "vllm_ascend.observability.runtime_guard.native_pattern.PatternDetector",
-                    constructor,
-                ),
-                patch(
-                    "vllm_ascend.observability.runtime_guard.native_pattern.vocab.build_tables",
-                    build,
-                ),
-            ):
-                self.assertEqual(load_pattern_backend(runner, -1), "loaded")
-                build.assert_called_once_with(str(source))
-                constructor.assert_called_once_with(tables, think_end=None)
-                with self.assertRaisesRegex(ValueError, "outside"):
-                    load_pattern_backend(runner, 16)
+            tokenizer = Tokenizer(models.BPE({"a": 0, "b": 1, "wait": 5}, []))
+            tokenizer.decoder = decoders.ByteLevel()
+            tokenizer.save(str(source))
+            runner = SimpleNamespace(model_config=SimpleNamespace(tokenizer=tmp, get_vocab_size=lambda: 9))
+            adapter = SimpleNamespace(PatternDetector=MagicMock())
+            module = "vllm_ascend.observability.runtime_guard.native_pattern.adapter"
+            with patch.dict(sys.modules, {module: adapter}):
+                load_pattern_backend(runner, 5)
+                args, kwargs = adapter.PatternDetector.call_args
+                tables = args[0]
+                self.assertEqual(kwargs, {"think_end": 5})
+                self.assertTrue(tables["marker"][5])
+                defaults = dict(norm=-1, chars=0, ws=0, run_char=-1, marker=False, sentence_end=False)
+                for column, default in defaults.items():
+                    self.assertEqual(len(tables[column]), 9)
+                    self.assertEqual(tables[column][3], default)  # hole in the tokenizer
+                    self.assertEqual(tables[column][8], default)  # padding in the model head
+                for unmapped in (3, 8, 9):
+                    with self.subTest(think_end=unmapped), self.assertRaisesRegex(ValueError, "outside"):
+                        load_pattern_backend(runner, unmapped)
                 with self.assertRaisesRegex(ValueError, "think_end"):
                     load_pattern_backend(runner, True)
+                runner.model_config.get_vocab_size = lambda: 3
+                load_pattern_backend(runner, -1)
+                self.assertEqual(len(adapter.PatternDetector.call_args.args[0]["norm"]), 6)
+            with patch.dict(sys.modules, {module: None}), self.assertRaisesRegex(RuntimeError, "compiled vllm-ascend"):
+                load_pattern_backend(runner, -1)
 
     def test_rebind_uses_new_runtime_config_even_when_versions_match(self):
         """A new runner must not inherit the previous model's detector configuration."""
@@ -690,7 +702,7 @@ class PatternParityTests(unittest.TestCase):
             self.skipTest("native_pattern extension not built with this install")
         self.native_cls = PatternDetector
         self.ref_cls = ReferenceDetector
-        self.tables = dict(
+        self.tables: dict[str, np.ndarray] = dict(
             norm=np.arange(256, dtype=np.int32),
             chars=np.ones(256, np.int32),
             ws=np.zeros(256, np.int32),
@@ -738,3 +750,33 @@ class PatternParityTests(unittest.TestCase):
         ref = self.ref_cls(self.tables)
         self.assertEqual(native.reasons, ref.reasons)
         self.assertEqual(native.rules, ref.rules)
+
+    def test_think_end_preserves_run_across_block_boundary(self):
+        # Different raw IDs avoid exact repeats. Each contributes five copies
+        # of the same character, so the 500th character lands in the tail.
+        self.tables["chars"][:] = 5
+        self.tables["run_char"][:] = ord("x")
+        for think_end in (62, 63, 64):
+            for detector_cls in (self.native_cls, self.ref_cls):
+                with self.subTest(think_end=think_end, detector=detector_cls):
+                    detector = detector_cls(self.tables, think_end=think_end)
+                    state = detector.start()
+                    self.assertEqual(detector.feed_events([state], [list(range(100))]), [])
+                    result = detector.finish(state)
+                    self.assertEqual((result.is_ill, result.fired_at, result.reason), (True, 100, "run_char"))
+
+    def test_think_end_limits_ngram_history_at_block_boundary(self):
+        from random import Random
+
+        # The normalized sequence repeats every 32 positions. Vary its raw
+        # spellings so the exact-sequence rules do not mask the n-gram rule.
+        self.tables["norm"] %= 32
+        rng = Random(42)
+        tokens = [i % 32 + 32 * rng.randrange(7) for i in range(1280)]
+        tokens[511] = 255  # distinct boundary ID with the same normalized spelling
+        for think_end, expected_at in ((None, 768), (255, 1280)):
+            for detector_cls in (self.native_cls, self.ref_cls):
+                with self.subTest(think_end=think_end, detector=detector_cls):
+                    detector = detector_cls(self.tables, think_end=think_end)
+                    events = detector.feed_events([detector.start()], [tokens])
+                    self.assertEqual([(pos, reason) for _, pos, reason, _ in events], [(expected_at, "a5_dense")])

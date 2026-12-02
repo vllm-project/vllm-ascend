@@ -48,38 +48,34 @@ def load_pattern_backend(runner: Any, think_end: int) -> PatternBackend:
         raise ValueError("think_end must be -1 (chat) or a token ID")
     model_config = getattr(runner, "model_config", None)
     served = getattr(model_config, "tokenizer", None)
-    if not served:
+    if model_config is None or not served:
         raise ValueError("token_repeat requires runner.model_config.tokenizer")
     source = Path(served) / "tokenizer.json"
     if not source.is_file():
         from transformers.utils.hub import cached_file
 
-        cached = cached_file(
-            served,
-            "tokenizer.json",
-            local_files_only=True,
-            revision=getattr(model_config, "tokenizer_revision", None),
-        )
+        try:
+            cached = cached_file(
+                served,
+                "tokenizer.json",
+                local_files_only=True,
+                revision=getattr(model_config, "tokenizer_revision", None),
+            )
+        except OSError as exc:
+            raise ValueError(f"token_repeat requires tokenizer.json for {served!r} in the local model cache") from exc
         if cached is None:
             raise ValueError("token_repeat requires the served tokenizer.json in the local model cache")
         source = Path(cached)
-    from vllm_ascend.observability.runtime_guard.native_pattern import PatternDetector
-    from vllm_ascend.observability.runtime_guard.native_pattern import vocab as pattern_vocab
-
     started = perf_counter()
     try:
-        tables = pattern_vocab.build_tables(str(source))
-    except ImportError as exc:
-        raise RuntimeError(
-            "token_repeat pattern backend requires a compiled vllm-ascend install (native_pattern / tokenizers)"
-        ) from exc
-    if think_end >= len(tables["norm"]):
-        raise ValueError("think_end is outside the served tokenizer vocabulary")
-    try:
+        from vllm_ascend.observability.runtime_guard.native_pattern.adapter import PatternDetector
+        from vllm_ascend.observability.runtime_guard.native_pattern.vocab import build_tables
+
+        tables = build_tables(str(source), model_vocab_size=model_config.get_vocab_size(), think_end=think_end)
         backend = PatternDetector(tables, think_end=None if think_end == -1 else think_end)
     except ImportError as exc:
         raise RuntimeError(
-            "token_repeat pattern backend requires a compiled vllm-ascend install (native_pattern)"
+            "token_repeat pattern backend requires a compiled vllm-ascend install (native_pattern / tokenizers)"
         ) from exc
     elapsed = perf_counter() - started
     logger.info(

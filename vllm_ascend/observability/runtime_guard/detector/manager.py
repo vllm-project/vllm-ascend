@@ -170,10 +170,7 @@ class DetectorManager:
             cfg_on = bool(self._runtime_config.detector_get("token_repeat", "enabled", False))
         else:
             cfg_on = bool(self._token_repeat_det.enabled)
-        if not cfg_on:
-            self._token_repeat_det.note_config_disabled()
-            return False
-        return not self._token_repeat_det.warmup_failed
+        return cfg_on and not self._token_repeat_det.warmup_failed
 
     def check_after_spec(
         self,

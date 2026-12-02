@@ -65,12 +65,11 @@ def _byte_decoder():
     return {chr(c): b for b, c in zip(bs, cs)}
 
 
-def build_tables(tokenizer_json):
-    from tokenizers import Tokenizer
-    from tokenizers.models import BPE
+def build_tables(tokenizer_json, *, model_vocab_size: int, think_end: int = -1):
+    from tokenizers import Tokenizer  # type: ignore[import-untyped]
+    from tokenizers.models import BPE  # type: ignore[import-untyped]
 
     tk = Tokenizer.from_file(tokenizer_json)
-    V = tk.get_vocab_size()
     with open(tokenizer_json, encoding="utf-8") as source:
         definition = json.load(source)
         special = {a["id"] for a in definition.get("added_tokens", []) if a.get("special")}
@@ -84,15 +83,24 @@ def build_tables(tokenizer_json):
 
     if not isinstance(tk.model, BPE) or not has_byte_level(definition.get("decoder")):
         raise ValueError("Pattern table builder supports ByteLevel BPE tokenizer.json only")
+    # Added tokens may have sparse IDs; the sampling head can also have
+    # padding rows beyond the last tokenizer ID. Leave both kinds of holes
+    # at the separator defaults, so native still counts each raw token.
+    tokenizer_span = max(tk.get_vocab(with_added_tokens=True).values(), default=-1) + 1
+    size = max(tokenizer_span, model_vocab_size)
+    if not 0 < size <= 2**31:
+        raise ValueError("pattern vocabulary must have a non-empty int32 token ID range")
+    if think_end >= 0 and (think_end >= tokenizer_span or tk.id_to_token(think_end) is None):
+        raise ValueError("think_end is outside the mapped tokenizer vocabulary")
     bd = _byte_decoder()
-    norm = np.full(V, SEP, np.int32)
-    chars = np.zeros(V, np.int16)
-    ws = np.zeros(V, np.int16)
-    run_char = np.full(V, -1, np.int32)
-    marker = np.zeros(V, bool)
-    sentence_end = np.zeros(V, bool)
-    ids = {}  # normalised string -> id (0 unused)
-    for i in range(V):
+    norm: np.ndarray = np.full(size, SEP, np.int32)
+    chars: np.ndarray = np.zeros(size, np.int16)
+    ws: np.ndarray = np.zeros(size, np.int16)
+    run_char: np.ndarray = np.full(size, -1, np.int32)
+    marker: np.ndarray = np.zeros(size, bool)
+    sentence_end: np.ndarray = np.zeros(size, bool)
+    ids: dict[str | tuple[str, int | str], int] = {}  # normalized content -> ID (0 unused)
+    for i in range(tokenizer_span):
         piece = tk.id_to_token(i)
         if piece is None:
             continue

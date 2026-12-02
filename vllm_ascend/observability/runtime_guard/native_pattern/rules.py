@@ -32,16 +32,18 @@ _OP_LE = 1
 _MAX_ATOMS = 4
 _MAX_FEATURE_RULES = 64
 _NUM_FEATURES = 9
-_FEATURE_WINDOW_KEYS = (
-    "a3_n4",
-    "a5_n4",
-    "novel_n4",
-    "p_n8",
-    "wrep_long",
-    "wrep_short",
-    "marker",
-    "sdup",
-    "sep",
+# The native and reference rings reserve one block beyond their supported history.
+_MAX_EXACT_SPAN = 6000
+_FEATURE_WINDOW_LIMITS = (
+    ("a3_n4", 1024),
+    ("a5_n4", 1024),
+    ("novel_n4", 1024),
+    ("p_n8", 1024),
+    ("wrep_long", 2048),
+    ("wrep_short", 2048),
+    ("marker", 1024),
+    ("sdup", 16),
+    ("sep", 256),
 )
 
 
@@ -51,6 +53,8 @@ def _as_int(value: Any, field: str, *, min_value: int | None = None) -> int:
     if isinstance(value, float) and not value.is_integer():
         raise ValueError(f"pattern.json {field} must be an int")
     iv = int(value)
+    if iv > np.iinfo(np.int32).max:
+        raise ValueError(f"pattern.json {field} exceeds int32")
     if min_value is not None and iv < min_value:
         raise ValueError(f"pattern.json {field} must be >= {min_value}")
     return iv
@@ -90,25 +94,33 @@ def _load_pattern_rules_cached(cfg_path: str) -> dict[str, Any]:
     windows = data.get("feature_windows")
     if not isinstance(windows, dict):
         raise ValueError("pattern.json feature_windows must be an object")
-    feature_windows = np.zeros(_NUM_FEATURES, dtype=np.int32)
-    for i, key in enumerate(_FEATURE_WINDOW_KEYS):
+    feature_windows: np.ndarray = np.zeros(_NUM_FEATURES, dtype=np.int32)
+    for i, (key, limit) in enumerate(_FEATURE_WINDOW_LIMITS):
         if key not in windows:
             raise ValueError(f"pattern.json feature_windows missing {key}")
-        feature_windows[i] = _as_int(windows[key], f"feature_windows.{key}", min_value=1)
+        window = _as_int(windows[key], f"feature_windows.{key}", min_value=1)
+        if window > limit:
+            raise ValueError(f"pattern.json feature_windows.{key} exceeds retained history ({limit})")
+        feature_windows[i] = window
 
     exact = data.get("exact")
     if not isinstance(exact, list) or len(exact) != 2:
         raise ValueError("pattern.json exact must be a list of length 2")
-    exact_params = np.zeros((2, 3), dtype=np.int32)
+    exact_params: np.ndarray = np.zeros((2, 3), dtype=np.int32)
     reasons: list[str] = []  # Incident detail.reason (JSON title)
     rules: list[str] = []  # Incident detail.rule (JSON reason)
     persist_vals: list[int] = []
     for i, row in enumerate(exact):
         if not isinstance(row, dict):
             raise ValueError(f"pattern.json exact[{i}] must be an object")
-        exact_params[i, 0] = _as_int(row.get("pmin"), f"exact[{i}].pmin", min_value=1)
-        exact_params[i, 1] = _as_int(row.get("pmax"), f"exact[{i}].pmax", min_value=1)
-        exact_params[i, 2] = _as_int(row.get("copies"), f"exact[{i}].copies", min_value=2)
+        pmin = _as_int(row.get("pmin"), f"exact[{i}].pmin", min_value=1)
+        pmax = _as_int(row.get("pmax"), f"exact[{i}].pmax", min_value=1)
+        copies = _as_int(row.get("copies"), f"exact[{i}].copies", min_value=2)
+        if pmin > pmax:
+            raise ValueError(f"pattern.json exact[{i}].pmin exceeds pmax")
+        if pmax * copies > _MAX_EXACT_SPAN:
+            raise ValueError(f"pattern.json exact[{i}].pmax * copies exceeds retained history ({_MAX_EXACT_SPAN})")
+        exact_params[i] = (pmin, pmax, copies)
         persist_vals.append(_as_int(row.get("persist"), f"exact[{i}].persist", min_value=1))
         reason, rule = _as_reason_rule(row, f"exact[{i}]")
         reasons.append(reason)
@@ -127,8 +139,8 @@ def _load_pattern_rules_cached(cfg_path: str) -> dict[str, Any]:
     if not isinstance(feature_rules, list) or not (1 <= len(feature_rules) <= _MAX_FEATURE_RULES):
         raise ValueError(f"pattern.json feature_rules must have 1..{_MAX_FEATURE_RULES} entries")
     n_feat = len(feature_rules)
-    atom_meta = np.zeros((n_feat, 1 + _MAX_ATOMS * 2), dtype=np.int32)
-    atom_thr = np.zeros((n_feat, _MAX_ATOMS), dtype=np.float64)
+    atom_meta: np.ndarray = np.zeros((n_feat, 1 + _MAX_ATOMS * 2), dtype=np.int32)
+    atom_thr: np.ndarray = np.zeros((n_feat, _MAX_ATOMS), dtype=np.float64)
     for i, rule in enumerate(feature_rules):
         if not isinstance(rule, dict):
             raise ValueError(f"pattern.json feature_rules[{i}] must be an object")

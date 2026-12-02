@@ -109,8 +109,14 @@ Per-req INFO short-log throttle is a fixed internal interval (2s), not a JSON fi
 
 `token_repeat` uses a fixed pattern-based rule set with 64 raw-token check
 boundaries and a final partial-block flush. The native CPU extension lives
-in-tree at `vllm_ascend/.../native_pattern/` and is compiled when you build
-or install vllm-ascend; there is no separate pip package.
+in-tree at `vllm_ascend/.../native_pattern/` and ships in normal compiled
+installs. Source installs with `COMPILE_CUSTOM_KERNELS=0` skip this extension.
+
+On startup or hot reload, a token_repeat section containing `window`,
+`repeat_sum_threshold`, `min_tokens`, `consecutive_hits`, `ignore_token_ids`,
+or the former `algorithm` selector disables this detector and logs a migration
+warning. Other valid settings still apply. Remove those keys and explicitly
+enable token_repeat to select pattern detection.
 
 Alert thresholds, short on-call titles, and long rule ids live in packaged
 `native_pattern/pattern.json` (loaded once at detector init; not a
@@ -126,8 +132,11 @@ list are also JSON-driven. Hot-reload still applies when
 ```
 
 Use `-1` for chat mode, or the model's explicit `</think>` token ID for
-reasoning. Tables are built from the served model's `tokenizer.json` during
-enable-time warmup. ByteLevel BPE is supported; remote model IDs require
+reasoning. The boundary limits previous n-gram matches to the answer region
+once seen. A boundary token with a normalized content ID occupies the first
+position in that region. Checks run during thinking too, and rolling feature
+windows can include tokens from both sides. Enable-time warmup builds tables
+from the served model's `tokenizer.json`. ByteLevel BPE is supported; remote model IDs require
 tokenizer.json in the local HF cache. The table stays in memory and is
 released when the detector is disabled. Warmup logs vocabulary size and
 elapsed time, with a warning above the 5-second target.

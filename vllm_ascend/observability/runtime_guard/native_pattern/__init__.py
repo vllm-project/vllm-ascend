@@ -17,7 +17,19 @@
 
 """In-tree CPU pattern backend for ``token_repeat`` (built with vllm-ascend)."""
 
-from vllm_ascend.observability.runtime_guard.native_pattern.adapter import PatternDetector
+from typing import TYPE_CHECKING
+
 from vllm_ascend.observability.runtime_guard.native_pattern.config import REASONS, RULES, Result
 
+if TYPE_CHECKING:
+    from vllm_ascend.observability.runtime_guard.native_pattern.adapter import PatternDetector
+
 __all__ = ["PatternDetector", "REASONS", "RULES", "Result"]
+
+
+def __getattr__(name: str):
+    if name == "PatternDetector":
+        from vllm_ascend.observability.runtime_guard.native_pattern.adapter import PatternDetector
+
+        return PatternDetector
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

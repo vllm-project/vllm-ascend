@@ -179,17 +179,32 @@ def test_dump_manual_trigger_unknown_key_rejected():
         validate_runtime_config(data)
 
 
-def test_token_repeat_legacy_window_keys_rejected():
-    from copy import deepcopy
+def test_legacy_token_repeat_isolated_at_startup_and_reload(tmp_path: Path):
+    legacy = {"window": 32, "min_tokens": 32, "repeat_sum_threshold": 64, "consecutive_hits": 1, "ignore_token_ids": []}
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path,
+        startup_overlay={"detector": {"token_repeat": {"enabled": True, **legacy}, "logits_finite": {"enabled": True}}},
+    )
+    assert cfg.detector_get("logits_finite", "enabled") is True
+    assert cfg.detector_get("token_repeat", "enabled") is False
+    assert legacy.keys().isdisjoint(cfg.detector_section("token_repeat"))
 
-    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
-    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": True}}, "dump": {"auto_max_times": 2}})
+    assert cfg.reload(force=True)
+    assert cfg.detector_get("token_repeat", "enabled") is True
+    _write(
+        cfg_path,
+        {"detector": {"token_repeat": {"enabled": True, "algorithm": "window"}}, "dump": {"auto_max_times": 3}},
+    )
+    assert cfg.reload(force=True)
+    assert cfg.auto_dump_max_times() == 3
+    assert cfg.detector_get("token_repeat", "enabled") is False
 
-    for key in ("window", "algorithm", "repeat_sum_threshold", "min_tokens", "consecutive_hits", "ignore_token_ids"):
-        data = deepcopy(_DEFAULTS)
-        data["detector"]["token_repeat"][key] = 1 if key != "ignore_token_ids" else [1]
-        with pytest.raises(ValueError, match="unknown key"):
-            validate_runtime_config(data)
+    _write(cfg_path, {"detector": {"token_repeat": {"window": 32, "unknown_key": 32}}, "dump": {"auto_max_times": 4}})
+    assert not cfg.reload(force=True)
+    assert cfg.auto_dump_max_times() == 3
 
 
 def test_token_repeat_think_end_wrong_type_rejected():

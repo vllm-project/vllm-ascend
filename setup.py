@@ -441,25 +441,17 @@ except LookupError:
 ext_modules = []
 if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))
-
-# token_repeat pattern backend: always built (pure CPU, no CANN).
-_PATTERN_DIR = os.path.join(
-    ROOT_DIR,
-    "vllm_ascend",
-    "observability",
-    "runtime_guard",
-    "native_pattern",
-)
-ext_modules.append(
-    Extension(
-        "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native",
-        sources=[os.path.join(_PATTERN_DIR, "pattern_native.cpp")],
-        depends=[os.path.join(_PATTERN_DIR, "position_queue.h")],
-        include_dirs=[_PATTERN_DIR],  # pybind11 include added in cmake_build_ext
-        language="c++",
-        extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math"],
+    _PATTERN_DIR = os.path.join("vllm_ascend", "observability", "runtime_guard", "native_pattern")
+    ext_modules.append(
+        Extension(
+            "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native",
+            sources=[os.path.join(_PATTERN_DIR, "pattern_native.cpp")],
+            depends=[os.path.join(_PATTERN_DIR, "position_queue.h")],
+            include_dirs=[_PATTERN_DIR],  # pybind11 include added in cmake_build_ext
+            language="c++",
+            extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math"],
+        )
     )
-)
 
 
 def get_path(*filepath) -> str:

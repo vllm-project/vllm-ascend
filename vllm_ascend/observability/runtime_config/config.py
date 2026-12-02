@@ -317,6 +317,24 @@ def validate_dump_mutual_exclusive(dump: dict[str, Any]) -> None:
         raise ValueError("dump.auto_max_times>0 and dump.manual_dump active are mutually exclusive")
 
 
+_LEGACY_TOKEN_REPEAT_KEYS = frozenset(
+    {"window", "algorithm", "repeat_sum_threshold", "min_tokens", "consecutive_hits", "ignore_token_ids"}
+)
+
+
+def _migrate_token_repeat(section: dict[str, Any]) -> None:
+    legacy = _LEGACY_TOKEN_REPEAT_KEYS.intersection(section)
+    if legacy:
+        for key in legacy:
+            del section[key]
+        section["enabled"] = False
+        logger.warning(
+            "[runtime_config] disabled token_repeat: obsolete configuration keys %s. "
+            "Remove the listed keys and set detector.token_repeat.enabled=true to use pattern detection.",
+            sorted(legacy),
+        )
+
+
 def validate_runtime_config(data: dict[str, Any]) -> None:
     """Validate / normalize ``data`` in place.
 
@@ -423,6 +441,8 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
             )
         if not isinstance(value, dict):
             raise ValueError(f"detector.{key} must be an object")
+        if key == "token_repeat":
+            _migrate_token_repeat(value)
         unknown_sub = sorted(set(value) - DETECTOR_KEYS[key])
         if unknown_sub:
             raise ValueError(f"detector.{key} has unknown key(s) {unknown_sub}; allowed={sorted(DETECTOR_KEYS[key])}")

@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from threading import RLock
+from threading import Event, RLock
 from typing import TYPE_CHECKING, Any
 from weakref import ReferenceType, ref
 
@@ -81,7 +81,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         self._failed: set[str] = set()
         # Process-local latch: warmup/native init failed → skip CPU enqueue until
         # config disables token_repeat (then re-enable can retry). Matches rare_chars.
-        self._warmup_failed = False
+        self._warmup_failed = Event()
         super().__init__(runtime_config=runtime_config, runner=runner, enabled=False)
         # How many cumulative output ids have already been pushed for each req.
         self._consumed_len: dict[str, int] = {}
@@ -96,11 +96,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
 
     @property
     def warmup_failed(self) -> bool:
-        return bool(self._warmup_failed)
-
-    def note_config_disabled(self) -> None:
-        """Clear the warmup-fail latch when JSON ``enabled`` is false."""
-        self._warmup_failed = False
+        return self._warmup_failed.is_set()
 
     def refresh_from_config(self) -> None:
         with self._lock:
@@ -127,13 +123,13 @@ class TokenRepeatDetector(ConfigBackedDetector):
         if was_enabled and not self.enabled and epoch == self._epoch:
             self.on_disabled()
         if not self.enabled:
-            self._warmup_failed = False
+            self._warmup_failed.clear()
         if self.enabled and (not was_enabled or epoch != self._epoch):
             self._enable_pattern()
 
     def warmup(self) -> None:
         """Prepare model-specific CPU tables at enable time, outside detection batches."""
-        if not self.enabled or self._backend is not None or self._warmup_failed:
+        if not self.enabled or self._backend is not None or self.warmup_failed:
             return
         from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
         from vllm_ascend.observability.runtime_guard.rank_gate import should_run_anomaly_check_on_rank
@@ -142,12 +138,11 @@ class TokenRepeatDetector(ConfigBackedDetector):
             return
         try:
             self._backend = load_pattern_backend(self._runner, self._think_end)
-            self._warmup_failed = False
         except Exception as exc:
             # Optional detection must not break model initialization or the bus.
             # Latch off enqueue (see manager.token_repeat_enabled) until disable/re-enable.
             self._backend = None
-            self._warmup_failed = True
+            self._warmup_failed.set()
             logger.warning(
                 "[runtime_guard: token_repeat] pattern warmup failed; latching off CPU detect until "
                 "detector.token_repeat.enabled is turned off then on again: %s",
@@ -158,7 +153,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         with self._lock:
             self.on_disabled()
             self._enabled = False
-            self._warmup_failed = False  # new runner may fix a prior warmup failure
+            self._warmup_failed.clear()  # new runner may fix a prior warmup failure
             super().rebind_runner(runner, runtime_config=runtime_config)
 
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
@@ -252,7 +247,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
 
     def _check_pattern(self, req_ids, skip_req_ids):
         backend = self._backend
-        if backend is None or self._warmup_failed:
+        if backend is None or self.warmup_failed:
             return []  # Warmup failed or not ready; enqueue is gated by token_repeat_enabled().
         keys, states, inputs, indices = [], [], [], []
         seen: set[str] = set()
@@ -268,13 +263,19 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 self.clear_finished(rid)
             self._owners[rid] = ref(owner)
             consumed = self._consumed_len.get(rid, 0)
+            # Avoid copying an ever-growing unread suffix for a quarantined
+            # request. A shorter buffer still takes the reset path below.
+            if rid in self._failed:
+                if consumed <= len(owner.output_token_ids):
+                    continue
+                self.clear_finished(rid)
+                self._owners[rid] = ref(owner)
+                consumed = 0
             total, ids = io.cumulative_output_since(rid, consumed)
             if consumed > total:
                 self.clear_finished(rid)
                 self._owners[rid] = ref(owner)
                 total, ids = io.cumulative_output_since(rid, 0)
-            if rid in self._failed:
-                continue
             if rid in self._alerted or (skip_req_ids and rid in skip_req_ids):
                 self._consumed_len[rid] = total
                 continue
@@ -301,6 +302,11 @@ class TokenRepeatDetector(ConfigBackedDetector):
                     receipt = backend.progress(state)
                     if receipt is None:
                         self._failed.add(rid)
+                        logger.warning(
+                            "[runtime_guard: token_repeat] invalid pattern state for req=%s; "
+                            "stopping repeat detection for this request",
+                            rid,
+                        )
                         continue
                     received, _, fired_at, reason, rule = receipt
                     cursor = self._start_offset.get(rid, 0) + received
@@ -312,7 +318,11 @@ class TokenRepeatDetector(ConfigBackedDetector):
                         alerts.append(self._incident(rid, idx, fired_at, reason, rule))
                 except Exception:
                     self._failed.add(rid)
-                    logger.exception("[runtime_guard: token_repeat] pattern receipt unavailable req=%s", rid)
+                    logger.exception(
+                        "[runtime_guard: token_repeat] cannot recover pattern cursor for req=%s; "
+                        "stopping repeat detection for this request",
+                        rid,
+                    )
             return alerts
         for rid, ids in zip(keys, inputs):
             self._consumed_len[rid] = self._consumed_len.get(rid, 0) + len(ids)

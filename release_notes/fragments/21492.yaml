@@ -6,4 +6,5 @@ entries:
       CPU detector (built with vllm-ascend; tokenizer warmup; think_end;
       thresholds, titles, and feature windows in packaged pattern.json).
       Incidents expose short reason titles plus long rule ids. Former
-      window/algorithm keys are rejected.
+      window/algorithm keys disable only token_repeat and produce a migration
+      warning. Remove those keys and enable token_repeat to use the new detector.

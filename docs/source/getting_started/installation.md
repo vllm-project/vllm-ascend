@@ -143,7 +143,7 @@ COMPILE_CUSTOM_KERNELS=0 SOC_VERSION=ascend910b1 \
     python -m pip install --no-build-isolation --no-deps -e .
 ```
 
-- `COMPILE_CUSTOM_KERNELS=0` skips building the native extensions and custom operators. These components are enabled by default for a normal NPU installation.
+- `COMPILE_CUSTOM_KERNELS=0` skips building the native extensions and custom operators, including the CPU extension required by the `token_repeat` detector. A normal NPU installation builds these components by default.
 - `SOC_VERSION` supplies the package's target hardware without querying `npu-smi`. Use `ascend910b1` for A2, `ascend910_9391` for A3, `ascend310p1` for Atlas 300I DUO / Atlas 200I Pro, or `ascend950dt_9582` for 950DT Products. This selects build metadata; it does not emulate an NPU.
 - `--no-build-isolation` uses the packaging tools installed in this virtual environment instead of installing the full `pyproject.toml` build requirements.
 - `--no-deps` skips runtime dependencies from `requirements.txt`. Do not install those dependencies for this packaging-only check.

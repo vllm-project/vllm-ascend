@@ -22,7 +22,9 @@
 #include "position_queue.h"
 
 namespace py = pybind11;
-constexpr int BLOCK = 64, H = 4096, RAW_KEEP = 6064;
+constexpr int BLOCK = 64, H = 4096, MAX_EXACT_SPAN = 6000, RAW_KEEP = MAX_EXACT_SPAN + BLOCK;
+constexpr int NGRAM_WINDOW = 1024, REPEAT_WINDOW = 2048, MARKER_WINDOW = 1024, DUP_WINDOW = 16, SEP_WINDOW = 256;
+constexpr size_t cumulative_capacity(int window) { return static_cast<size_t>(window + BLOCK + 1); }
 constexpr uint64_t MASK = ~((uint64_t(1) << 24) - 1);
 static uint64_t mix(uint64_t x) {
   x += 0x9E3779B97F4A7C15ULL;
@@ -59,7 +61,8 @@ struct Ngrams {
   std::unordered_map<uint64_t, PositionQueue> positions;
   std::deque<std::pair<int64_t, uint64_t>> history;
   // A3, A5, P, N, all kept for independent feature comparison.
-  std::array<Ring, 4> counts{Ring(1089), Ring(1089), Ring(1089), Ring(1089)};
+  std::array<Ring, 4> counts{Ring(cumulative_capacity(NGRAM_WINDOW)), Ring(cumulative_capacity(NGRAM_WINDOW)),
+                             Ring(cumulative_capacity(NGRAM_WINDOW)), Ring(cumulative_capacity(NGRAM_WINDOW))};
   explicit Ngrams(int size) : ng(size) {
     for (int i = 1; i < ng; ++i) outgoing_weight *= HASH_BASE;
     positions.reserve(H + BLOCK);
@@ -171,8 +174,10 @@ struct State {
   bool done = false;
   bool failed = false;  // A partially computed block must never be reused.
   Ngrams n4{4}, n8{8};
-  Ring raw{RAW_KEEP}, sep{321}, chars{321}, ws{321};
-  Ring repeat{2113}, marker{1089}, duplicate{81};
+  Ring raw{RAW_KEEP}, sep{cumulative_capacity(SEP_WINDOW)}, chars{cumulative_capacity(SEP_WINDOW)},
+      ws{cumulative_capacity(SEP_WINDOW)};
+  Ring repeat{cumulative_capacity(REPEAT_WINDOW)}, marker{cumulative_capacity(MARKER_WINDOW)},
+      duplicate{cumulative_capacity(DUP_WINDOW)};
   std::vector<uint8_t> seen;
   int32_t run_char = -1;
   int64_t run_len = 0, run_max = 0, sentences = 0;
@@ -367,18 +372,29 @@ struct Detector {
       throw std::invalid_argument("exact_params shape must be (2,3)");
     {
       const int32_t* ep = static_cast<const int32_t*>(exact_params.data());
-      for (int j = 0; j < 3; ++j) tables->rules.exact0[j] = ep[j];
-      for (int j = 0; j < 3; ++j) tables->rules.exact1[j] = ep[3 + j];
+      for (int i = 0; i < 2; ++i) {
+        const auto* params = ep + 3 * i;
+        const auto pmin = params[0], pmax = params[1], copies = params[2];
+        if (pmin < 1 || pmin > pmax || copies < 2 || int64_t(pmax) * copies > MAX_EXACT_SPAN)
+          throw std::invalid_argument("invalid exact[" + std::to_string(i) + "] period range, copies or history span");
+        auto& dest = i == 0 ? tables->rules.exact0 : tables->rules.exact1;
+        std::copy_n(params, 3, dest.begin());
+      }
     }
-    if (run_max_threshold < 1) throw std::invalid_argument("run_max_threshold");
+    if (run_max_threshold < 1 || run_max_threshold > std::numeric_limits<int32_t>::max())
+      throw std::invalid_argument("run_max_threshold must fit a positive int32");
     tables->rules.run_max_threshold = static_cast<int32_t>(run_max_threshold);
 
     require_i32(feature_windows, "feature_windows", 1);
     if (feature_windows.shape(0) != NUM_FEATURES) throw std::invalid_argument("feature_windows length");
     {
       const int32_t* fw = static_cast<const int32_t*>(feature_windows.data());
+      constexpr std::array<int, NUM_FEATURES> limits{NGRAM_WINDOW,  NGRAM_WINDOW,  NGRAM_WINDOW,
+                                                     NGRAM_WINDOW,  REPEAT_WINDOW, REPEAT_WINDOW,
+                                                     MARKER_WINDOW, DUP_WINDOW,    SEP_WINDOW};
       for (int i = 0; i < NUM_FEATURES; ++i) {
-        if (fw[i] < 1) throw std::invalid_argument("feature_windows");
+        if (fw[i] < 1 || fw[i] > limits[i])
+          throw std::invalid_argument("feature_windows[" + std::to_string(i) + "] outside retained history");
         tables->rules.feature_windows[i] = fw[i];
       }
     }
