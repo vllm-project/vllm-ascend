@@ -261,6 +261,32 @@ def _reset_layerwise_copy_meta(copy_bufs: mamba_utils.MambaCopyBuffers) -> None:
     copy_bufs._tensor_copy_pairs = []
 
 
+def iter_invalidated_mamba_req_ids(scheduler_output: SchedulerOutput):
+    """Yield request IDs whose cached Mamba state index must be invalidated."""
+    return itertools.chain(
+        scheduler_output.finished_req_ids,
+        scheduler_output.preempted_req_ids or (),
+        scheduler_output.scheduled_cached_reqs.resumed_req_ids,
+    )
+
+
+def invalidate_mamba_state_indices(
+    scheduler_output: SchedulerOutput,
+    mamba_state_idx: dict[str, int],
+) -> None:
+    """Drop cached Mamba state indices for finished, preempted, or resumed requests."""
+    mamba_utils.cleanup_mamba_state_idx(scheduler_output, mamba_state_idx)
+
+
+def calc_mamba_running_state_idx(
+    num_computed_tokens: int,
+    num_scheduled_tokens: int,
+    block_size: int,
+) -> int:
+    """Return the block index holding the running Mamba state for this step."""
+    return cdiv(num_computed_tokens + num_scheduled_tokens, block_size) - 1
+
+
 def _collect_mamba_copy_meta_with_layers(
     copy_bufs: mamba_utils.MambaCopyBuffers,
     kv_cache_config,
@@ -435,15 +461,10 @@ def preprocess_mamba(
     """
     mamba_group_ids = copy_bufs.mamba_group_ids
     mamba_spec = copy_bufs.mamba_spec
-    num_speculative_blocks = mamba_spec.num_speculative_blocks
     # TODO(Chen): we need to optimize this function a lot
     # assert cache_config.enable_prefix_caching
     block_size = mamba_spec.block_size
-    finished_req_ids = scheduler_output.finished_req_ids
-    preempted_req_ids = scheduler_output.preempted_req_ids or set()
-    resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids
-    for req_id in itertools.chain(finished_req_ids, preempted_req_ids, resumed_req_ids):
-        mamba_state_idx.pop(req_id, None)
+    invalidate_mamba_state_indices(scheduler_output, mamba_state_idx)
 
     copy_bufs.offset = 0
     _reset_layerwise_copy_meta(copy_bufs)
@@ -465,10 +486,6 @@ def preprocess_mamba(
             # if num_computed_tokens is 0, prev_state_idx will be -1
             prev_state_idx = (req_state.num_computed_tokens - 1) // block_size
 
-        num_blocks: int = (
-            cdiv(req_state.num_computed_tokens + num_scheduled_tokens, block_size) + num_speculative_blocks
-        )
-
         # We always save the current running state at the last
         # (1 + num_speculative_blocks) block.
         # A corner case worth mention here: assume we have block_size = 4 and
@@ -479,7 +496,7 @@ def preprocess_mamba(
         # Block 2: speculative block
         # Block 3: speculative block
         # And use block 1 to save the running state.
-        curr_state_idx = num_blocks - 1 - num_speculative_blocks
+        curr_state_idx = cdiv(req_state.num_computed_tokens + num_scheduled_tokens, block_size) - 1
         mamba_state_idx[req_id] = curr_state_idx
         if prev_state_idx != -1 and prev_state_idx != curr_state_idx:
             mamba_utils.collect_mamba_copy_meta(
