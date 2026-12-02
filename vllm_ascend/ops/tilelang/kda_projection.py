@@ -3,7 +3,7 @@
 
 import tilelang.ascend.language as T
 from tilelang.language.builtin import access_ptr
-from tvm import tirx
+from tvm import tirx  # type: ignore[import-not-found,import-untyped]  # Bundled with the Ascend TileLang SDK.
 
 PRELUDE = r"""
 struct compact_nz_weight { unsigned short data; };
@@ -77,10 +77,10 @@ def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_h
 
     @T.prim_func
     def main(
-        X: T.Tensor((B * 6, input_size), "bfloat16"),
-        W: T.Tensor(ws, "bfloat16"),
-        Y: T.Tensor((T.ceildiv(B * 6, m) * m, output_size), "bfloat16"),
-        Meta: T.Tensor((B,), "int32"),
+        X: T.Tensor((B * 6, input_size), "bfloat16"),  # type: ignore[valid-type]
+        W: T.Tensor(ws, "bfloat16"),  # type: ignore[valid-type]
+        Y: T.Tensor((T.ceildiv(B * 6, m) * m, output_size), "bfloat16"),  # type: ignore[valid-type]
+        Meta: T.Tensor((B,), "int32"),  # type: ignore[valid-type]
     ):
         with T.Kernel(cores, prelude=prelude) as (bx,):
             a = T.alloc_l1((m, k), "bfloat16")

@@ -21,23 +21,23 @@ def whole_program(c, page_layout):
 
     @T.prim_func
     def main(
-        X: T.Tensor((B * L, hidden_size), "bfloat16"),
-        Wi: T.Tensor((PITCH, hidden_size), "bfloat16"),
-        Wo: T.Tensor((hidden_size, H * D), "bfloat16"),
-        Out: T.Tensor((T.ceildiv(B * L, M) * M, hidden_size), "bfloat16"),
-        P: T.Tensor((T.ceildiv(B * L, M) * M, PITCH), "bfloat16"),
-        WF: T.Tensor(gate_shape, "bfloat16"),
-        WG: T.Tensor(gate_shape, "bfloat16"),
-        CW: T.Tensor((H, 3, 4, D), "bfloat16"),
-        CS: T.Tensor(cs_shape, "bfloat16"),
-        State: T.Tensor(state_shape, "float32"),
-        Accepted: T.Tensor(metadata_shape, "int32"),
-        A: T.Tensor((H,), "float32"),
-        DT: T.Tensor((H, D), "float32"),
-        NW: T.Tensor((D,), "bfloat16"),
-        Y: T.Tensor((B * L, H * D), "bfloat16"),
-        Correction: T.Tensor(corr_shape, "float32"),
-        KG: T.Tensor(kg_shape, "bfloat16"),
+        X: T.Tensor((B * L, hidden_size), "bfloat16"),  # type: ignore[valid-type]
+        Wi: T.Tensor((PITCH, hidden_size), "bfloat16"),  # type: ignore[valid-type]
+        Wo: T.Tensor((hidden_size, H * D), "bfloat16"),  # type: ignore[valid-type]
+        Out: T.Tensor((T.ceildiv(B * L, M) * M, hidden_size), "bfloat16"),  # type: ignore[valid-type]
+        P: T.Tensor((T.ceildiv(B * L, M) * M, PITCH), "bfloat16"),  # type: ignore[valid-type]
+        WF: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        WG: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
+        CS: T.Tensor(cs_shape, "bfloat16"),  # type: ignore[valid-type]
+        State: T.Tensor(state_shape, "float32"),  # type: ignore[valid-type]
+        Accepted: T.Tensor(metadata_shape, "int32"),  # type: ignore[valid-type]
+        A: T.Tensor((H,), "float32"),  # type: ignore[valid-type]
+        DT: T.Tensor((H, D), "float32"),  # type: ignore[valid-type]
+        NW: T.Tensor((D,), "bfloat16"),  # type: ignore[valid-type]
+        Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
+        Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
+        KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.MixedKernel(CORES, sids=2) as (bx, sid):
             al1 = T.alloc_l1((16, D), "bfloat16")
@@ -246,9 +246,9 @@ def whole_program(c, page_layout):
                         ss = T.simd.vdupv(
                             T.simd.vadd(T.simd.vcadd(T.simd.vmul(rr0, rr0)), T.simd.vcadd(T.simd.vmul(rr1, rr1)))
                         )
-                        onef = T.simd.vdup(T.float32(1), "float32")
+                        fp32_one = T.simd.vdup(T.float32(1), "float32")
                         inv = T.simd.vdiv(
-                            onef,
+                            fp32_one,
                             T.simd.vsqrt(
                                 T.simd.vadds(T.simd.vmuls(ss, T.float32(1 / D)), T.float32(c.eps)),
                                 precision=sfu_precision,
@@ -259,12 +259,12 @@ def whole_program(c, page_layout):
                         gw1 = T.simd.vld(gatef[t, D + 64])
                         yy0 = T.simd.vdiv(
                             T.simd.vmul(T.simd.vmul(rr0, inv), T.simd.vld(nwf[0])),
-                            T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
+                            T.simd.vadd(fp32_one, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
                             precision=sfu_precision,
                         )
                         yy1 = T.simd.vdiv(
                             T.simd.vmul(T.simd.vmul(rr1, inv), T.simd.vld(nwf[64])),
-                            T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
+                            T.simd.vadd(fp32_one, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
                             precision=sfu_precision,
                         )
                         T.simd.vsts(yf[t, 0], yy0)

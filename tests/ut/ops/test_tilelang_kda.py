@@ -33,6 +33,7 @@ def kda():
     }
     with patch.dict(sys.modules, {package.__name__: package, **placeholders}):
         spec = importlib.util.spec_from_file_location(f"{package.__name__}.kda", directory / "kda.py")
+        assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     return module

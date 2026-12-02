@@ -15,11 +15,11 @@ def gate_projection_program(c):
 
     @T.prim_func
     def main(
-        P: T.Tensor((rows, pitch), "bfloat16"),
-        WF: T.Tensor((width, c.dim), "bfloat16"),
-        WG: T.Tensor((width, c.dim), "bfloat16"),
-        GF: T.Tensor((padded_rows, width), "bfloat16"),
-        GG: T.Tensor((padded_rows, width), "bfloat16"),
+        P: T.Tensor((rows, pitch), "bfloat16"),  # type: ignore[valid-type]
+        WF: T.Tensor((width, c.dim), "bfloat16"),  # type: ignore[valid-type]
+        WG: T.Tensor((width, c.dim), "bfloat16"),  # type: ignore[valid-type]
+        GF: T.Tensor((padded_rows, width), "bfloat16"),  # type: ignore[valid-type]
+        GG: T.Tensor((padded_rows, width), "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.Kernel(2 * tiles) as block:
             column = (block % tiles) * tile_cols

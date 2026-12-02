@@ -151,7 +151,8 @@ def test_verify_projection_pads_only_the_merged_gemm(monkeypatch, num_tokens, me
         assert beta.shape == (1, num_tokens, 1)
         core_attn_out.copy_(qkv_proj_states[:, 0].view_as(core_attn_out))
 
-    layer.in_proj_qkvbfg_a, layer._forward_core = project, core
+    monkeypatch.setattr(layer, "in_proj_qkvbfg_a", project, raising=False)
+    monkeypatch.setattr(layer, "_forward_core", core)
     layer.f_b_proj = layer.g_b_proj = layer.o_proj = lambda x: (x, None)
     layer.o_norm = lambda out, gate: out
     torch.testing.assert_close(layer._forward(hidden, None), hidden)

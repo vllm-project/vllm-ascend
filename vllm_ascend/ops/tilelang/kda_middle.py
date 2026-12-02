@@ -14,19 +14,19 @@ def program(c, unroll_taps=False):
 
     @T.prim_func
     def main(
-        P: T.Tensor((B * L, PITCH), "bfloat16"),
-        WF: T.Tensor((H // 2, 2 * D, D), "bfloat16"),
-        WG: T.Tensor((H // 2, 2 * D, D), "bfloat16"),
-        CW: T.Tensor((H, 3, D, 4), "bfloat16"),
-        CS: T.Tensor((B + 1, L + 2, 3 * H * D), "bfloat16"),
-        State: T.Tensor(((B + 1) * H * D, D), "float32"),
-        Accepted: T.Tensor((B,), "int32"),
-        A: T.Tensor((H,), "float32"),
-        DT: T.Tensor((H, D), "float32"),
-        NW: T.Tensor((D,), "bfloat16"),
-        Y: T.Tensor((B * L, H * D), "bfloat16"),
-        Correction: T.Tensor((B + 1, H, L, D), "float32"),
-        KG: T.Tensor((B + 1, H, L, 2 * D), "bfloat16"),
+        P: T.Tensor((B * L, PITCH), "bfloat16"),  # type: ignore[valid-type]
+        WF: T.Tensor((H // 2, 2 * D, D), "bfloat16"),  # type: ignore[valid-type]
+        WG: T.Tensor((H // 2, 2 * D, D), "bfloat16"),  # type: ignore[valid-type]
+        CW: T.Tensor((H, 3, D, 4), "bfloat16"),  # type: ignore[valid-type]
+        CS: T.Tensor((B + 1, L + 2, 3 * H * D), "bfloat16"),  # type: ignore[valid-type]
+        State: T.Tensor(((B + 1) * H * D, D), "float32"),  # type: ignore[valid-type]
+        Accepted: T.Tensor((B,), "int32"),  # type: ignore[valid-type]
+        A: T.Tensor((H,), "float32"),  # type: ignore[valid-type]
+        DT: T.Tensor((H, D), "float32"),  # type: ignore[valid-type]
+        NW: T.Tensor((D,), "bfloat16"),  # type: ignore[valid-type]
+        Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
+        Correction: T.Tensor((B + 1, H, L, D), "float32"),  # type: ignore[valid-type]
+        KG: T.Tensor((B + 1, H, L, 2 * D), "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.MixedKernel(32, sids=2) as (bx, sid):
             al1 = T.alloc_l1((16, D), "bfloat16")

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -224,3 +226,68 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     compiled = torch.compile(copy, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(source), source, rtol=0, atol=0)
     assert len(compilations) == 1
+
+
+@torch.inference_mode()
+def test_whole_kda_matches_native_with_distinct_cache_pages():
+    from benchmarks.kernels.kda_verify.replay.verify_whole_kda import check_errors, relative_error
+    from benchmarks.kernels.kda_verify.support.inputs import Config, make_inputs
+    from benchmarks.kernels.kda_verify.support.native import Native
+    from vllm_ascend.ops.tilelang.kda import WholeKDA
+
+    torch.npu.set_device(0)
+    config = Config(batch=10, tokens=6)
+    inputs = make_inputs(config, device="npu", seed=2026)
+    native = Native(config, inputs)
+    native.accepted.copy_(torch.arange(config.batch, device="npu") % config.tokens + 1)
+    native.cs_base[1:, 3:] = torch.randn_like(native.cs_base[1:, 3:]) * 0.25
+    native.reset()
+    checkpoint = native.state.clone()
+    projection = native.project()
+    expected = native()
+
+    # The convolution and ReplaySSM pages need not have the same physical IDs.
+    # Reverse convolution page order for the fused run while preserving the same
+    # logical history and reference outputs for each request.
+    conv_ids = native.indices.flip((0,))
+    conv = torch.zeros_like(native.cs_base)
+    conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+    correction = torch.full_like(native.correction, float("nan"))
+    kg = torch.full_like(native.kg, float("nan"))
+    q_conv, k_conv, v_conv = inputs["conv_w"].unbind(0)
+    layer = SimpleNamespace(
+        kv_cache=(conv, checkpoint.clone(), correction, kg),
+        _conv_state_dim_first=False,
+        kda_lower_bound=config.lower_bound,
+        in_proj_qkvbfg_a=SimpleNamespace(weight=inputs["w_in"]),
+        f_b_proj=SimpleNamespace(weight=inputs["w_f"]),
+        g_b_proj=SimpleNamespace(weight=inputs["w_g"]),
+        o_proj=SimpleNamespace(weight=inputs["w_o"]),
+        q_conv1d=SimpleNamespace(weight=q_conv),
+        k_conv1d=SimpleNamespace(weight=k_conv),
+        v_conv1d=SimpleNamespace(weight=v_conv),
+        A_log=inputs["a_log"],
+        dt_bias=inputs["dt_bias"],
+        o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
+    )
+    metadata = torch.stack((conv_ids, native.indices, native.accepted))
+    fused = WholeKDA(layer)
+    workspace = fused.allocate(native.x)
+    for scratch in workspace:
+        scratch.fill_(float("nan"))
+    output = fused(native.x, metadata, workspace)
+    torch.npu.synchronize()
+
+    check_errors(
+        {
+            "in_proj": relative_error(workspace[0][: len(projection)], projection),
+            "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
+            "o_proj": relative_error(output, expected),
+            "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
+            "correction": relative_error(correction[1:], native.correction[1:]),
+            "kg": relative_error(kg[1:], native.kg[1:]),
+        }
+    )
+    torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
+    assert conv[0].count_nonzero().item() == 0
+    assert correction[0].isnan().all().item() and kg[0].isnan().all().item()

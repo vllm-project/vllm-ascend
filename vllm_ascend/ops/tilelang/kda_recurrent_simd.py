@@ -25,6 +25,10 @@ def small_batch_program(
 
     # The standalone benchmark reserves row zero. Serving packs several cache fields
     # into a scheduler page and supplies distinct convolution and checkpoint IDs.
+    cs_shape: tuple[object, ...]
+    corr_shape: tuple[object, ...]
+    kg_shape: tuple[object, ...]
+    metadata_shape: tuple[object, ...]
     paged = page_layout is not None
     if paged:
         conv_stride, conv_row, state_stride, corr_stride, kg_stride = page_layout
@@ -48,19 +52,19 @@ def small_batch_program(
 
     @T.prim_func
     def main(
-        P: T.Tensor((B * L, PITCH), "bfloat16"),
-        WF: T.Tensor(gate_shape, "bfloat16"),
-        WG: T.Tensor(gate_shape, "bfloat16"),
-        CW: T.Tensor((H, 3, 4, D), "bfloat16"),
-        CS: T.Tensor(cs_shape, "bfloat16"),
-        State: T.Tensor(state_shape, "float32"),
-        Accepted: T.Tensor(metadata_shape, "int32"),
-        A: T.Tensor((H,), "float32"),
-        DT: T.Tensor((H, D), "float32"),
-        NW: T.Tensor((D,), "bfloat16"),
-        Y: T.Tensor((B * L, H * D), "bfloat16"),
-        Correction: T.Tensor(corr_shape, "float32"),
-        KG: T.Tensor(kg_shape, "bfloat16"),
+        P: T.Tensor((B * L, PITCH), "bfloat16"),  # type: ignore[valid-type]
+        WF: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        WG: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
+        CS: T.Tensor(cs_shape, "bfloat16"),  # type: ignore[valid-type]
+        State: T.Tensor(state_shape, "float32"),  # type: ignore[valid-type]
+        Accepted: T.Tensor(metadata_shape, "int32"),  # type: ignore[valid-type]
+        A: T.Tensor((H,), "float32"),  # type: ignore[valid-type]
+        DT: T.Tensor((H, D), "float32"),  # type: ignore[valid-type]
+        NW: T.Tensor((D,), "bfloat16"),  # type: ignore[valid-type]
+        Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
+        Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
+        KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.MixedKernel(32, sids=2) as (bx, sid):
             al1 = T.alloc_l1((16, D), "bfloat16")
@@ -430,9 +434,9 @@ def small_batch_program(
                             ss = T.simd.vdupv(
                                 T.simd.vadd(T.simd.vcadd(T.simd.vmul(rr0, rr0)), T.simd.vcadd(T.simd.vmul(rr1, rr1)))
                             )
-                            onef = T.simd.vdup(T.float32(1), "float32")
+                            fp32_one = T.simd.vdup(T.float32(1), "float32")
                             inv = T.simd.vdiv(
-                                onef,
+                                fp32_one,
                                 T.simd.vsqrt(
                                     T.simd.vadds(T.simd.vmuls(ss, T.float32(1 / D)), T.float32(c.eps)),
                                     precision=sfu_precision,
@@ -449,12 +453,12 @@ def small_batch_program(
                                 gw1 = T.simd.vld(gatef[t, D + 64])
                                 yy0 = T.simd.vdiv(
                                     T.simd.vmul(T.simd.vmul(rr0, inv), T.simd.vld(nwf[0])),
-                                    T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
+                                    T.simd.vadd(fp32_one, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
                                     precision=sfu_precision,
                                 )
                                 yy1 = T.simd.vdiv(
                                     T.simd.vmul(T.simd.vmul(rr1, inv), T.simd.vld(nwf[64])),
-                                    T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
+                                    T.simd.vadd(fp32_one, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
                                     precision=sfu_precision,
                                 )
                                 T.simd.vsts(yf[t, 0], yy0)

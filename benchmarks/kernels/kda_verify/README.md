@@ -12,6 +12,14 @@ Run the following entry points from the repository root on an Ascend NPU.
 The [TileLang operator package](../../../vllm_ascend/ops/tilelang/) contains the KDA kernels.
 The benchmark uses [support/](support/) for synthetic inputs, the unfused reference and benchmark helpers.
 
+The single-card Ascend 950 regression compares the fused operator with the native implementation using
+ten six-token requests, mixed accepted lengths and distinct convolution and checkpoint page IDs.
+Run it from the repository root in the A5 test environment:
+
+```sh
+pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py::test_whole_kda_matches_native_with_distinct_cache_pages
+```
+
 ## Optimized single-launch TileLang QKV-to-O replay
 
 Each request verifies six tokens with ReplaySSM. Every optimized batch from 1 to 50 recorded one device compute task per invocation, with 11 device-time samples per batch on each board. The baseline is the previously published multi-kernel TileLang path.

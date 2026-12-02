@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-launch BF16 KDA verify for six-token GLM-5.3 requests on Ascend."""
 
-import re
 from contextlib import suppress
 from functools import lru_cache
 from types import SimpleNamespace
 
+import regex as re
 import tilelang.ascend.language as T
 
 from .kda_gate import gate_projection_program
@@ -29,25 +29,25 @@ def abi_program(c, page_layout):
 
     @T.prim_func
     def main(
-        X: T.Tensor((B * L, hidden_size), "bfloat16"),
-        Wi: T.Tensor((hidden_size // 16, PITCH, 16), "bfloat16"),
-        Wo: T.Tensor((H * D // 16, hidden_size, 16), "bfloat16"),
-        Out: T.Tensor((T.ceildiv(B * L, M) * M, hidden_size), "bfloat16"),
-        P: T.Tensor((T.ceildiv(B * L, M) * M, PCOLS), "bfloat16"),
-        WF: T.Tensor(gate_shape, "bfloat16"),
-        WG: T.Tensor(gate_shape, "bfloat16"),
-        CW: T.Tensor((H, 3, 4, D), "bfloat16"),
-        CS: T.Tensor(cs_shape, "bfloat16"),
-        State: T.Tensor(state_shape, "float32"),
-        Accepted: T.Tensor(metadata_shape, "int32"),
-        A: T.Tensor((H,), "float32"),
-        DT: T.Tensor((H, D), "float32"),
-        NW: T.Tensor((D,), "bfloat16"),
-        Y: T.Tensor((B * L, H * D), "bfloat16"),
-        Correction: T.Tensor(corr_shape, "float32"),
-        GF: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),
-        GG: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),
-        KG: T.Tensor(kg_shape, "bfloat16"),
+        X: T.Tensor((B * L, hidden_size), "bfloat16"),  # type: ignore[valid-type]
+        Wi: T.Tensor((hidden_size // 16, PITCH, 16), "bfloat16"),  # type: ignore[valid-type]
+        Wo: T.Tensor((H * D // 16, hidden_size, 16), "bfloat16"),  # type: ignore[valid-type]
+        Out: T.Tensor((T.ceildiv(B * L, M) * M, hidden_size), "bfloat16"),  # type: ignore[valid-type]
+        P: T.Tensor((T.ceildiv(B * L, M) * M, PCOLS), "bfloat16"),  # type: ignore[valid-type]
+        WF: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        WG: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
+        CS: T.Tensor(cs_shape, "bfloat16"),  # type: ignore[valid-type]
+        State: T.Tensor(state_shape, "float32"),  # type: ignore[valid-type]
+        Accepted: T.Tensor(metadata_shape, "int32"),  # type: ignore[valid-type]
+        A: T.Tensor((H,), "float32"),  # type: ignore[valid-type]
+        DT: T.Tensor((H, D), "float32"),  # type: ignore[valid-type]
+        NW: T.Tensor((D,), "bfloat16"),  # type: ignore[valid-type]
+        Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
+        Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
+        GF: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),  # type: ignore[valid-type]
+        GG: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),  # type: ignore[valid-type]
+        KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.MixedKernel(CORES, sids=2) as (bx, sid):
             # Preserve tensor and shape arguments for the Cython launch adapter.
@@ -101,7 +101,7 @@ def compose(c, layout, lower):
     )
     helpers = []
     calls = {}
-    all_args = {}
+    all_args: dict[str, str] = {}
     shared_bytes = 0
     for name, make in zip(names, funcs):
         phase = lower(make(c, layout))
@@ -201,6 +201,8 @@ def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=Fal
             for symbol, func in list(artifact.device_mod.functions.items()):
                 artifact.device_mod.update_func(symbol, func.with_attr("dyn_shared_memory_buf", shared_bytes))
             sig = re.search(r'extern "C" __global__ .*?void main_kernel\(([^)]*)\) \{', artifact.kernel_source)
+            if sig is None:
+                raise RuntimeError("Unrecognized TileLang Ascend entry signature")
             assert "__mix__(1, 2)" in sig[0], "Adapter must launch paired Cube and Vector cores"
             fields = [field.strip().rsplit(" ", 1)[-1] for field in sig[1].split(",")]
             assert callee_fields == fields, (callee_fields, fields)
