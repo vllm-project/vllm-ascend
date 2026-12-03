@@ -1,0 +1,8 @@
+pr: 24408
+entries:
+- category: performance
+  text: Fused tensor-parallel VocabParallelEmbedding masking, lookup, and zero-fill into a single Triton
+    kernel on Ascend A2/A3/A5 (2.5x-4.3x faster local embedding lookup on Ascend A2 for H=2560/4096, M=1..1024
+    with bit-exact outputs).
+  hardware:
+  - A2
