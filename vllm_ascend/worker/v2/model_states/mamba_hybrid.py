@@ -118,14 +118,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        from vllm_ascend.ascend_config import get_ascend_config
-        from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm
+        from vllm_ascend.models.qwen_gdn_recoverssm import configure_recovery_graphs
 
-        exec_cfg = get_ascend_config().gdn_recoverssm_execution_config
-        if self.recoverssm is not None and _uses_gdn_recoverssm(self.vllm_config) and exec_cfg.capture_commit:
-            from vllm_ascend.models.qwen_gdn_recoverssm_graph import GDNCommitExecutor, QwenGDNRecoverSSMState
-
-            self.recoverssm = QwenGDNRecoverSSMState(GDNCommitExecutor(self.max_num_reqs))
+        configure_recovery_graphs(self)
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None

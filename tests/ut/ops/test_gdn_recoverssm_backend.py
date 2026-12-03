@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Backend selection does not initialize an NPU."""
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from vllm_ascend.ops import gdn_recoverssm_backend as provider
+from vllm_ascend.models import qwen_gdn_recoverssm_backend as provider
 
 
 def test_invalid_provider_is_rejected_before_optional_import():
@@ -30,10 +31,6 @@ def test_model_sizes_share_verify_binding(monkeypatch, heads):
     binder = Mock()
     load = Mock(return_value=provider.GDNRecoverSSMOps(verify, binder))
     monkeypatch.setattr(provider, "load_gdn_recoverssm_backend", load)
-    from vllm_ascend.models import qwen_gdn_recoverssm_config as policy
-
-    validate = Mock()
-    monkeypatch.setattr(policy, "validate_execution_config", validate)
     monkeypatch.setattr(config, "get_ascend_config", lambda: SimpleNamespace(gdn_recoverssm_backend="tilelang"))
     layer = SimpleNamespace(
         use_gdn_recoverssm=True,
@@ -47,33 +44,17 @@ def test_model_sizes_share_verify_binding(monkeypatch, heads):
     assert layer._gdn_recoverssm_verify is verify
     assert layer._gdn_recoverssm_bind_commit is binder
     load.assert_called_once_with("tilelang")
-    validate.assert_called_once_with(layer.vllm_config, config.get_ascend_config())
 
 
-def test_bind_commit_rejects_non_contiguous_plan_rows():
-    import torch
+def test_plan_storage_owns_all_rows():
+    from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitPlan
 
-    ctx = SimpleNamespace(
-        layer_caches=[
-            SimpleNamespace(
-                checkpoint=torch.empty(2, 4, 128, 128),
-                replay=torch.empty(2, 4, 4, 257),
-                conv=torch.empty(2, 512, 6, dtype=torch.bfloat16),
-            )
-        ],
-        commit_plan=SimpleNamespace(
-            capacity=4,
-            commit_lens=torch.empty(4, dtype=torch.int32),
-            state_commit_lens=torch.empty(4, dtype=torch.int32),
-        ),
-        spec_query_len=4,
-        conv_history_len=3,
-        conv_shared_dim_stride=6,
-        _state_commit_cache_address_stride_table=torch.ones(2, 2, 1, dtype=torch.int64),
-        _conv_cache_address_stride_table=torch.ones(4, 1, dtype=torch.int64),
-    )
-    with pytest.raises(ValueError, match="contiguous"):
-        provider.bind_commit(ctx)
+    plan = GDNRecoverSSMCommitPlan.allocate(8, "cpu")
+    assert plan.storage.shape == (6, 8)
+    assert plan.storage.is_contiguous()
+    plan.commit_lens.fill_(3)
+    assert plan.storage[0].tolist() == [3] * 8
+    assert plan.state_commit_lens.untyped_storage().data_ptr() == plan.storage.untyped_storage().data_ptr()
 
 
 def test_tilelang_rejects_unsupported_device(monkeypatch):
@@ -101,7 +82,8 @@ def test_tilelang_selects_a3_backend_on_a3(monkeypatch):
     )
     ops = provider.load_gdn_recoverssm_backend("tilelang")
     assert ops.verify is verify_step
-    assert ops.bind_commit is provider.bind_commit_a3
+    assert ops.bind_commit.func is provider.bind_commit
+    assert ops.bind_commit.keywords["binder"].__module__.endswith("recovery")
 
 
 @pytest.mark.parametrize("hv", [8, 16])
@@ -121,7 +103,10 @@ def test_a3_binding_keeps_pooled_pitch_and_reuses_descriptors(monkeypatch, hv):
         kv_cache=[torch.empty(3, 6, channels, dtype=torch.bfloat16), state, replay], num_k_heads=hv // 4, tp_size=1
     )
     ctx = contexts.GDNRecoverSSMCommitContext.create(
-        [layer], spec_query_len=4, max_num_reqs=8, bind_commit=provider.bind_commit_a3
+        [layer],
+        spec_query_len=4,
+        max_num_reqs=8,
+        bind_commit=partial(provider.bind_commit, binder=recovery.bind_commit),
     )
     counts, indices = torch.tensor([2, 4], dtype=torch.int32), torch.tensor([1, 2], dtype=torch.int32)
     offsets = torch.tensor([0, 4, 8], dtype=torch.int32)
@@ -138,9 +123,16 @@ def test_a3_binding_keeps_pooled_pitch_and_reuses_descriptors(monkeypatch, hv):
 
 def test_a3_binding_rejects_bf16_before_first_request():
     import torch
+    from vllm_ascend.ops.tilelang_recoverssm_a3 import recovery
 
-    ctx = SimpleNamespace(
-        layer_caches=[SimpleNamespace(checkpoint=torch.empty(1, 8, 128, 128, dtype=torch.bfloat16))], spec_query_len=4
-    )
     with pytest.raises(ValueError, match="FP32"):
-        provider.bind_commit_a3(ctx)
+        recovery.bind_commit(
+            plan=None,
+            state_table=None,
+            conv_table=None,
+            checkpoint=torch.empty(1, 8, 128, 128, dtype=torch.bfloat16),
+            replay=torch.empty(1),
+            conv=None,
+            window=4,
+            history=3,
+        )

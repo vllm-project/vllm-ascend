@@ -140,3 +140,42 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
             (hf.linear_num_value_heads // tp_size, num_spec + 1, hf.linear_value_head_dim + hf.linear_key_head_dim + 1),
         )
     return shapes
+
+
+def validate_execution_config(config, ascend_config) -> None:
+    tilelang = ascend_config.gdn_recoverssm_backend == "tilelang"
+    if not (tilelang or ascend_config.gdn_recoverssm_execution_config.capture_commit):
+        return
+    spec = config.speculative_config
+    if spec is not None and config.model_config is getattr(spec, "draft_model_config", None):
+        return  # Internal draft inherits additional_config, not target recovery.
+    if not _uses_gdn_recoverssm(config):
+        raise ValueError("GDN execution options require --use-replayssm on a supported GDN target with MTP")
+    validate_qwen_gdn_recoverssm(config)
+    if tilelang:
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.ops.tilelang_recoverssm.constraints import validate_geometry
+
+        hf = config.model_config.hf_text_config
+        tp = config.parallel_config.tensor_parallel_size
+        dtype = gdn_mamba_state_dtype_from_config(config)[1]
+        validate_geometry(
+            get_ascend_device_type().name.lower(),
+            hf.linear_num_key_heads // tp,
+            hf.linear_num_value_heads // tp,
+            hf.linear_key_head_dim,
+            hf.linear_value_head_dim,
+            spec.num_speculative_tokens + 1,
+            str(dtype).removeprefix("torch."),
+        )
+
+
+def configure_recovery_graphs(state) -> None:
+    """Select the GDN state adapter without changing other Mamba models."""
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    if state.recoverssm is not None and _uses_gdn_recoverssm(state.vllm_config):
+        if get_ascend_config().gdn_recoverssm_execution_config.capture_commit:
+            from vllm_ascend.models.qwen_gdn_recoverssm_graph import GDNCommitExecutor, QwenGDNRecoverSSMState
+
+            state.recoverssm = QwenGDNRecoverSSMState(GDNCommitExecutor(state.max_num_reqs))

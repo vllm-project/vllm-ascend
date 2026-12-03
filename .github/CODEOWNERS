@@ -319,3 +319,5 @@
 # SKIP(owner): /tests/deepseek_v41_utils.py
 # SKIP(owner): /tests/ut/
 # SKIP(owner): /tests/e2e/pull_request/
+
+/vllm_ascend/models/qwen_gdn_recoverssm_backend.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh

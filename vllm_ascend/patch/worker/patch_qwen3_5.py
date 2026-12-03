@@ -44,8 +44,8 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
+from vllm_ascend.models.qwen_gdn_recoverssm_backend import initialize_gdn_recoverssm_backend
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.ops.gdn_recoverssm_backend import initialize_gdn_recoverssm_backend
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__

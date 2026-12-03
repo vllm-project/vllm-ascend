@@ -6,18 +6,26 @@ after sampling, Plan, Compact and Commit persist the accepted state. This trades
 recovery work for cache capacity; kernel speed alone does not establish a model
 throughput gain.
 
-## Supported integration targets
+## Model integration and tensor capabilities
 
-| Target | State / activations | Tensor parallelism | Speculation |
+Historical end-to-end evidence covers A5 Qwen4Exp (Next), BF16 state, TP2;
+and A3 Qwen3.5-397B-A17B, FP32 state, P TP8 / D TP4. These measurements
+precede this refactor, which has CPU-only validation. They are not new results.
+
+| Kernel | Checkpoint / activations | Per-rank heads | Replay window |
 | --- | --- | --- | --- |
-| A5 Qwen4Exp (Flash Next) | BF16 or FP32 checkpoint, BF16 activations/conv | Must divide GDN K/V head counts | MTP3 |
-| A3 Qwen3.5-397B-A17B | Explicit FP32 checkpoint, BF16 activations/conv | TP4 or TP8 (local HK/HV = 4/16 or 2/8) | MTP3 |
+| A5 | BF16 or FP32 / BF16 | Integral HV/HK in [1, 16] | 1 to 32 |
+| A3 | FP32 / BF16 | Integral HV/HK in [1, 16], HV <= 32 | 4 (MTP3) |
 
-K/V head dimensions are 128; replay records are FP32. Historical end-to-end
-evidence covers A5 Next with BF16 state and TP2, and A3 397B with FP32 state,
-P TP8 / D TP4. Other admitted A5 shapes are tensor-kernel contracts, not a claim
-that every deployment has been benchmarked. A3 Next and Qwen3.6-35B are not
-enabled by this optional integration.
+Both use K=V=128 and FP32 replay. A5 retains its BF16 four-token fast path
+and general FP32/strided path. A3 requires dense inner checkpoint/replay
+layout, but respects pooled page pitches and strided request indices.
+
+Eligibility uses actual tensor dimensions, dtype and TP divisibility, not
+model parameter counts, layer counts or a fixed TP whitelist. Qwen model
+admission is separate from these kernel checks. Newly admitted head shapes,
+including ratio 3, have source/CPU coverage and an NPU numerical test matrix;
+they have not been run on hardware in this refactor.
 
 Use the same explicit state precision in each performance/accuracy group:
 
@@ -38,14 +46,15 @@ use `none`. This implementation does not enable additional parallel modes.
 
 ## Boundaries and extension points
 
-- `models/qwen_gdn_recoverssm_config.py` validates the optional model/hardware
-  combination before worker execution. The default Triton path remains unchanged.
+- `models/qwen_gdn_recoverssm.py` validates model and tensor capabilities before worker execution. The default Triton path remains unchanged.
 - `models/qwen4_exp/` owns Next-specific pooled cache layout, PLE and QSA-only
   MTP config isolation. Target recovery flags must not leak into PLE or draft
   cache builders; copying a draft config must not mutate the target.
-- `ops/gdn_recoverssm_backend.py` chooses Verify and binds the Commit callable
-  once at layer/cache initialization. It translates cache ownership into tensor
-  arguments; operator modules do not import model or worker contexts.
+- `models/qwen_gdn_recoverssm_backend.py` chooses Verify and binds the Commit callable
+  once at layer/cache initialization. Both hardware backends implement the same
+  tensor-only `bind_commit` contract. Plan owns a contiguous six-row storage;
+  no pointer arithmetic is used to rediscover it. Operator modules do not
+  import model or worker contexts.
 - `ops/tilelang_recoverssm/` contains A5 kernels. The BF16 four-token fast path
   and FP32/strided fallback retain their own precision boundaries.
 - `ops/tilelang_recoverssm_a3/` retains the A3 397B FP32 implementation, including
@@ -53,10 +62,11 @@ use `none`. This implementation does not enable additional parallel modes.
   existing Triton Plan plus TileLang Verify/Compact/Commit; it is not described
   as an entirely TileLang chain.
 
-To add A3 Next, implement and numerically validate its local head ratio 3 and
-checkpoint layout behind the same Verify/bound-Commit interface, then extend
-model admission and tests. Do not route it into the 397B ratio-4 kernel by simply
-removing a model check. The cache, metadata, commit and PD lifecycle can be reused.
+A3 Next can reuse the model/cache lifecycle and ratio-3 tensor interface.
+Its historical BF16 checkpoint configuration is intentionally rejected by the
+A3 FP32 kernel. A future BF16 implementation must preserve its rounding boundary
+and pass numerical and model MTP checks; silently converting state is not allowed.
+FP32 ratio-3 admission alone does not qualify A3 Next as a validated deployment.
 
 ## Same-stream execution and optional recovery graphs
 

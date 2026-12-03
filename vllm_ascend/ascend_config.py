@@ -817,7 +817,7 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
-        from vllm_ascend.models.qwen_gdn_recoverssm_config import validate_execution_config
+        from vllm_ascend.models.qwen_gdn_recoverssm import validate_execution_config
 
         vc = vllm_config
         validate_execution_config(vc, self)
