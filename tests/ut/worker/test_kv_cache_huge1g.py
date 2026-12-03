@@ -304,3 +304,64 @@ def test_unified_hugepage_budget_preserves_longest_request(
     monkeypatch.setattr(worker_module, "_pool_bytes_per_block_from_builder", lambda *args: 1024, raising=False)
 
     assert worker.determine_available_memory() == expected_gib * gib
+
+
+@pytest.mark.parametrize("profiled_gib", [42, 45])
+@pytest.mark.parametrize("requires_all_blocks", [False, True])
+def test_glm5_next_hugepage_budget_fits_aligned_transfer_slots(monkeypatch, profiled_gib, requires_all_blocks):
+    from vllm_ascend.worker import worker as worker_module
+
+    gib = huge1g_kv_allocator.HUGE1G_PAGE_BYTES
+    cap = 42 * gib
+    # GLM-5.3-Flash FP8 KV has 12 main/SSM slots and 12 indexer/tail slots.
+    slot_bytes = [2_433_024] * 12 + [156_672] * 12
+    block_bytes = sum(slot_bytes)
+    original_blocks = cap // block_bytes
+    profiled = profiled_gib * gib
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        kv_transfer_config=SimpleNamespace(kv_connector="DecodeBenchConnector"),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm5_next_text")),
+    )
+    worker = SimpleNamespace(
+        vllm_config=config,
+        device="npu:0",
+        _kvpp_cache_allocation_plan=None,
+        get_kv_cache_spec=lambda: {"layer": object()},
+    )
+
+    def build_plan(_config, _groups, num_blocks):
+        return SimpleNamespace(
+            num_blocks=num_blocks,
+            kv_cache_groups=[],
+            kv_cache_tensors=[SimpleNamespace(size=num_blocks * size, layer_stride=0) for size in slot_bytes],
+        )
+
+    monkeypatch.setattr(
+        worker_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+    )
+    monkeypatch.setattr(worker_module, "is_huge1g_kv_cache_enabled", lambda _: True)
+    monkeypatch.setattr(worker_module, "supports_huge1g_malloc", lambda: True)
+    monkeypatch.setattr(worker_module, "get_free_huge1g_memory", lambda _: cap)
+    monkeypatch.setattr(worker_module, "get_layerwise_offload_config", lambda _: None)
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *args: [object()])
+    monkeypatch.setattr(
+        worker_module,
+        "get_kv_cache_config_builder",
+        lambda _: SimpleNamespace(get_kv_cache_config_from_groups=build_plan),
+    )
+    monkeypatch.setattr(worker_module, "_pool_bytes_per_block_from_builder", lambda *args: block_bytes)
+    required_blocks = original_blocks if requires_all_blocks else 229  # One 1M request plus the null block.
+    monkeypatch.setattr(
+        worker_module,
+        "_max_memory_usage_bytes_from_groups",
+        lambda *args: (required_blocks - 1) * block_bytes,
+    )
+    monkeypatch.setattr(attn_utils, "get_layerwise_reuse_layout", lambda _: None)
+    monkeypatch.setattr(attn_utils, "requires_padded_page_layout", lambda _: True)
+
+    expected = profiled if requires_all_blocks else (original_blocks - 1) * block_bytes
+    assert worker_module.NPUWorker._cap_unified_kv_cache_for_huge1g(worker, profiled) == expected

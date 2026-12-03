@@ -886,7 +886,8 @@ class NPUWorker(GPUWorker):
         if free_bytes is None:
             return available_memory
         limited = (min(available_memory, free_bytes) // HUGE1G_PAGE_BYTES) * HUGE1G_PAGE_BYTES
-        if limited < HUGE1G_PAGE_BYTES or limited >= available_memory:
+        align_glm5_next_slots = model_type == "glm5_next_text" and config.kv_transfer_config is not None
+        if limited < HUGE1G_PAGE_BYTES or (limited >= available_memory and not align_glm5_next_slots):
             return available_memory
 
         groups = get_kv_cache_groups(config, dict(self.get_kv_cache_spec()))
@@ -895,9 +896,31 @@ class NPUWorker(GPUWorker):
         builder = get_kv_cache_config_builder(config)
         # Match Core's maximum-length admission check, including the null block.
         # Core later picks the minimum block count across all workers.
-        needed = _max_memory_usage_bytes_from_groups(builder, config, groups)
-        needed += _pool_bytes_per_block_from_builder(builder, config, groups)
-        if limited < needed:
+        block_bytes = _pool_bytes_per_block_from_builder(builder, config, groups)
+        if block_bytes <= 0:
+            return available_memory
+        needed = _max_memory_usage_bytes_from_groups(builder, config, groups) + block_bytes
+
+        if align_glm5_next_slots:
+            from vllm_ascend.worker.v2 import attn_utils
+
+            # KV transfer aligns each physical GLM-Next slot to 2 MiB.
+            # Fit the aligned allocations before Core chooses the block count.
+            page_pool_limit = limited
+            while limited >= needed:
+                num_blocks = limited // block_bytes
+                plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks)
+                aligned_bytes = attn_utils._estimate_kv_cache_pool_bytes(
+                    plan,
+                    attn_utils._get_layer_kv_cache_specs(plan),
+                    config,
+                    attn_utils.KV_CACHE_BUFFER_ALIGNMENT,
+                )
+                if aligned_bytes <= page_pool_limit:
+                    break
+                limited = (num_blocks - 1) * block_bytes
+
+        if limited < needed or limited >= available_memory:
             return available_memory
 
         logger.warning(
