@@ -26,7 +26,11 @@ export HCCL_BUFFSIZE=1024
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export VLLM_LOGGING_LEVEL=INFO
 
-model_path=${HY4_MODEL_PATH:?Set HY4_MODEL_PATH to the W4A8 checkpoint directory}
+model_path=${HY4_MODEL_PATH:?Set HY4_MODEL_PATH to the checkpoint directory}
+quantization=()
+if [[ -n "${HY4_QUANTIZATION-ascend}" ]]; then
+  quantization=(--quantization "${HY4_QUANTIZATION-ascend}")
+fi
 comm_path=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "${HY4_UB_ENDPOINTS:?Set HY4_UB_ENDPOINTS to the CCU resource directory}")
 exec python3 "$SCRIPT_DIR/bin/vllm" serve "$model_path" \
   --host 127.0.0.1 --port "$2" \
@@ -36,7 +40,7 @@ exec python3 "$SCRIPT_DIR/bin/vllm" serve "$model_path" \
   --data-parallel-address "$5" --api-server-count 1 --device-ids "$1" \
   --data-parallel-rpc-port "$6" \
   --served-model-name hy4-flash \
-  --quantization ascend \
+  "${quantization[@]}" \
   --dtype bfloat16 \
   --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
   --max-num-seqs 128 \

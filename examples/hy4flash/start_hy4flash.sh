@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 
-export PYTHONPATH="$PWD/vllm:$PWD/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
+set -eu
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-1024}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export VLLM_LOGGING_LEVEL="${VLLM_LOGGING_LEVEL:-INFO}"
 export VLLM_USE_V2_MODEL_RUNNER=1
 
-exec vllm serve /home/hy4nxt \
+exec python3 "$script_dir/pd_118/bin/vllm" serve "${HY4_MODEL_PATH:?Set HY4_MODEL_PATH to the checkpoint directory}" \
   --host 127.0.0.1 --port 8000 \
   --tensor-parallel-size 8 --enable-expert-parallel \
   --served-model-name hy4-flash --trust-remote-code \

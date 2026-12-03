@@ -172,16 +172,13 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self._short_indexpool_capture = False
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
-        self.fuse_decode_c8_layout = self.decode_data_fusions
-        self.bulk_c8_decode_reads = True
         self.decode_index_pages = None
         self.ops = triton_ops
         if self.use_cann_prefill:
-            from . import indexer as li_prefill_p0
-            from . import prefill_ops
+            from . import indexer, prefill_ops
 
             self.ops = prefill_ops
-            self.li_prefill = li_prefill_p0
+            self.li_prefill = indexer
         self.layer_name = f"{prefix}.attn"
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.window = config.sliding_window
@@ -838,7 +835,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         use_bulk_decode_read = (
             cache.device.type == "npu"
             and self.use_pd_decode
-            and self.bulk_c8_decode_reads
             and self.ops is triton_ops
             and positions.numel() > MAX_FUSED_C8_READ_ROWS
         )
@@ -1083,18 +1079,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             self.indexer.budget if self.indexer is not None else 511,
             graph_queries,
         )
-
-    def _decode_c8_reader(self):
-        from .cache import (
-            empty_compact_c8_rows,
-            empty_packed_c8_rows,
-            gather_compact_c8_packed_rows,
-            gather_compact_c8_rows,
-        )
-
-        if getattr(self, "fuse_decode_c8_layout", False):
-            return empty_packed_c8_rows, gather_compact_c8_packed_rows
-        return empty_compact_c8_rows, gather_compact_c8_rows
 
     def _attend_decoded(
         self,

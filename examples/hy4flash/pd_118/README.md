@@ -1,6 +1,6 @@
 # HY4 W4A8 disaggregated serving
 
-Install upstream vLLM at `65ada0c4` and this Ascend branch in the Python environment. Set `HY4_MODEL_PATH` to the W4A8 checkpoint and `HY4_UB_ENDPOINTS` to the local CCU resource directory in each service environment. The Python entry point registers torch-npu before vLLM probes Triton.
+Install upstream vLLM at `65ada0c4` and this Ascend branch in the Python environment. Set `HY4_MODEL_PATH` to the W4A8 checkpoint and `HY4_UB_ENDPOINTS` to the local CCU resource directory in each service environment. For a native FP8 checkpoint, set `HY4_QUANTIZATION=` on both services so vLLM reads the checkpoint’s quantization configuration. The Python entry point registers torch-npu before vLLM probes Triton.
 
 ```bash
 # P: devices 0-3, TP4/DP1 eager.

@@ -27,20 +27,14 @@ from .model import AscendHYV4FlashForCausalLM, validate_runtime
     dummy_inputs=HYV4VLDummyInputsBuilder,
 )
 class HYV4FlashVLForConditionalGeneration(UpstreamFlashVL):
-    language_model_architecture = "HYV4FlashForCausalLM"
-    requires_raw_input_tokens = True
     supports_pp = True
     packed_modules_mapping = {
         **AscendHYV4FlashForCausalLM.packed_modules_mapping,
         "qkv": ["q_proj", "k_proj", "v_proj"],
     }
     # Apply the same indexer rename to checkpoint tensors and the FP8 exclusions.
-    hf_to_vllm_mapper = HYV4VLForConditionalGeneration.hf_to_vllm_mapper | WeightsMapper(
+    hf_to_vllm_mapper = UpstreamFlashVL.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_substr={".compressed_indexer.": ".indexer."},
-        orig_to_new_prefix={
-            "language_model.model.model.": "language_model.model.",
-            "language_model.model.lm_head": "language_model.lm_head",
-        },
     )
 
     def __init__(self, *, vllm_config, prefix=""):

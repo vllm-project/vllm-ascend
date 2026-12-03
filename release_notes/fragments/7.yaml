@@ -1,8 +1,0 @@
-pr: 7
-entries:
-  - category: performance
-    text: >-
-      HY4 Flash long-context Prefill with CANN LightningIndexer on Ascend 950
-      avoids a CPU-to-NPU copy on metadata cache misses and reduces query
-      conversion overhead for eligible batches with short tails.
-    model: HY4 Flash

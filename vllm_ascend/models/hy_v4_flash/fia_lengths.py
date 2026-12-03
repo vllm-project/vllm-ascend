@@ -7,11 +7,6 @@ from typing import NamedTuple
 
 import torch
 
-from .cache import CompactKV as CompactFIAKV
-from .cache import compact_kv_rows as compact_fia_rows
-
-__all__ = ["CompactFIAKV", "FIALengthProvider", "PackedC8KV", "compact_fia_rows"]
-
 
 class PackedC8KV(NamedTuple):
     """Stable-packed BF16 [query, candidate, 576] KV with its invalid mask."""

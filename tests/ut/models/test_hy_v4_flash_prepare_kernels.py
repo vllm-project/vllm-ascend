@@ -11,6 +11,7 @@ from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
 from vllm_ascend.models.hy_v4_flash import dfly_ops as dfly_ops
 from vllm_ascend.models.hy_v4_flash import dfly_speculator
+from vllm_ascend.models.hy_v4_flash.fia_lengths import PackedC8KV
 
 pytestmark = pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter")
 
@@ -28,12 +29,17 @@ def test_compact_integer_indices_matches_stable_partition(candidates, dtype):
     # Exercise a non-contiguous row stride, plus repeated values and holes.
     storage = torch.full((7, candidates + 3), -33, dtype=dtype)
     storage[:, :candidates].copy_(values)
-    actual = cache_ops.compact_kv_positions(storage[:, :candidates])
+    actual = torch.empty_like(values)
+    mask = torch.empty_like(values, dtype=torch.bool)
+    cache_ops._compact_c8_positions_and_mask[(values.size(0),)](
+        storage, actual, mask, candidates, storage.stride(0), 1 << (candidates - 1).bit_length()
+    )
     expected = torch.full_like(values, -1)
     for i, row in enumerate(values):
         valid = row[row >= 0]
         expected[i, : valid.numel()] = valid
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(mask, expected < 0)
 
 
 @pytest.mark.parametrize("batch,padded", [(1, 1), (1, 3), (3, 3), (9, 16), (17, 32), (33, 64)])
@@ -175,7 +181,7 @@ def test_native_context_respects_packed_reader_mask(prepacked):
     if prepacked:
         nope, rope = cache_ops.compact_kv_rows(selected, nope, rope)
         mask = torch.tensor([[False, False, True], [True, True, True]])[:, None, None]
-        rows = cache_ops.CompactKV(nope, rope, mask)
+        rows = PackedC8KV(torch.cat((nope, rope), -1).squeeze(2), mask)
     else:
         rows = (nope, rope, selected.lt(0)[:, None, None])
     actual = attention_ops.native_mla_context(

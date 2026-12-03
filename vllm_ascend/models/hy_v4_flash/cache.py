@@ -2,22 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash cache."""
 
-from typing import NamedTuple
-
 import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
 from vllm_ascend.models.hy_v4_flash.reference import INDEX_DIM
-
-
-class CompactKV(NamedTuple):
-    """Reader output whose valid rows already form a stable prefix."""
-
-    nope: torch.Tensor
-    rope: torch.Tensor
-    mask: torch.Tensor
 
 
 def compact_kv_rows(selected, nope, rope):
@@ -132,6 +122,25 @@ def gather_c8_rows(cache, block_table, block_size, positions, *, output=None):
     return output
 
 
+def gather_c8_rows_torch(cache, block_table, block_size, positions, *, padding_mask=None):
+    """Read selected C8 rows through the page table, zeroing padded positions."""
+    if not positions.numel():
+        return cache.new_empty((*positions.shape, _LATENT + _ROPE), dtype=torch.float32)
+    if not block_table.numel() or not cache.shape[0]:
+        return cache.new_zeros((*positions.shape, _LATENT + _ROPE), dtype=torch.float32)
+    logical = positions.clamp_min(0).long().flatten()
+    pages = block_table.index_select(0, logical // block_size).long()
+    slots = pages * block_size + logical % block_size
+    if padding_mask is None:
+        padding_mask = positions < 0
+    else:
+        # An all-padding Decode row can have a stale first block-table entry.
+        slots.masked_fill_(padding_mask.flatten(), 0)
+    packed = cache.index_select(0, slots)[:, :C8_ROW_BYTES].contiguous()
+    rows = dequantize_c8_rows(packed).view(*positions.shape, _LATENT + _ROPE)
+    return rows.masked_fill(padding_mask[..., None], 0)
+
+
 @triton.jit(do_not_specialize=["count"])
 def _read_c8_banded(
     cache,
@@ -195,138 +204,6 @@ def read_c8_banded(cache, block_table, block_size, rows):
         num_warps=1,
     )
     return key, value
-
-
-@triton.jit(do_not_specialize=["count"])
-def _read_c8_split_rows(
-    cache,
-    rope_cache,
-    scale_cache,
-    block_table,
-    positions,
-    latent_output,
-    rope_output,
-    mask_output,
-    count,
-    ROW_BYTES: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    LATENT: tl.constexpr,
-    ROPE: tl.constexpr,
-    SCALE_TILE: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    index = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    in_bounds = index < count
-    position = tl.load(positions + index, in_bounds, -1)
-    live = in_bounds & (position >= 0)
-    page = tl.load(block_table + position // PAGE_SIZE, live, 0).to(tl.int64)
-    slot = page * PAGE_SIZE + position % PAGE_SIZE
-    lane = tl.arange(0, LATENT)
-    bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
-    group = tl.arange(0, LATENT // SCALE_TILE)
-    scales = tl.load(
-        scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + group[None, :],
-        live[:, None],
-        0.0,
-    )
-    decoded = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
-    latent = (decoded * scales[:, :, None]).reshape((ROWS, LATENT))
-    tl.store(latent_output + index[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
-    rope_lane = tl.arange(0, ROPE)
-    rope = tl.load(
-        rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + rope_lane[None, :],
-        live[:, None],
-        0.0,
-    )
-    tl.store(rope_output + index[:, None] * ROPE + rope_lane[None, :], rope, in_bounds[:, None])
-    tl.store(mask_output + index, position < 0, in_bounds)
-
-
-@triton.jit
-def _compact_kv_positions(positions, output, candidates: tl.constexpr, input_stride: tl.constexpr, block: tl.constexpr):
-    row = tl.program_id(0)
-    col = tl.arange(0, block)
-    value = tl.load(positions + row * input_stride + col, col < candidates, -1)
-    valid = (col < candidates) & (value >= 0)
-    destination = tl.cumsum(valid.to(tl.int32), 0) - 1
-    count = tl.sum(valid.to(tl.int32), 0)
-    # The two stores have disjoint destinations: [count, K) and [0, count).
-    # Every output is written, including all-invalid rows and graph padding.
-    tl.store(output + row * candidates + col, -1, (col < candidates) & (col >= count))
-    tl.store(output + row * candidates + destination, value, valid)
-
-
-def compact_kv_positions(positions):
-    """Stable-pack integer indices before decoding the much larger C8 rows."""
-    if positions.ndim != 2 or positions.stride(1) != 1 or positions.dtype not in (torch.int32, torch.int64):
-        raise ValueError("KV index compaction requires 2D integer indices with unit column stride")
-    queries, candidates = positions.shape
-    output = torch.empty((queries, candidates), dtype=positions.dtype, device=positions.device)
-    if queries and candidates:
-        _compact_kv_positions[(queries,)](
-            positions, output, candidates, positions.stride(0), triton.next_power_of_2(candidates), num_warps=1
-        )
-    return output
-
-
-def empty_c8_split_rows(queries, candidates, device, *, dtype=torch.bfloat16):
-    latent = torch.empty((queries, candidates, 1, _LATENT), dtype=dtype, device=device)
-    rope = torch.empty((queries, candidates, 1, _ROPE), dtype=dtype, device=device)
-    mask = torch.empty((queries, 1, 1, candidates), dtype=torch.bool, device=device)
-    return latent, rope, mask
-
-
-def empty_compact_c8_rows(queries, candidates, device):
-    return CompactKV(*empty_c8_split_rows(queries, candidates, device, dtype=torch.float32))
-
-
-def gather_compact_c8_rows(cache, block_table, block_size, positions, *, output=None):
-    """Read stable-packed C8 in FP32, retaining the original dequantization."""
-    if (
-        positions.device.type != "npu"
-        or positions.ndim != 2
-        or positions.stride(1) != 1
-        or positions.dtype not in (torch.int32, torch.int64)
-        or not 0 < positions.shape[1] <= _MAX_COMPACT_CANDIDATES
-    ):
-        rows = gather_c8_split_rows(cache, block_table, block_size, positions, output=output, dtype=torch.float32)
-        nope, rope = compact_kv_rows(positions, rows[0], rows[1])
-        rows[0].copy_(nope)
-        rows[1].copy_(rope)
-        count = (positions >= 0).sum(dim=-1)
-        rows[2].copy_((torch.arange(positions.shape[1], device=positions.device) >= count[:, None])[:, None, None])
-        return CompactKV(*rows)
-    packed = compact_kv_positions(positions)
-    rows = gather_c8_split_rows(cache, block_table, block_size, packed, output=output, dtype=torch.float32)
-    return CompactKV(*rows)
-
-
-def gather_c8_split_rows(cache, block_table, block_size, positions, *, output=None, dtype=torch.bfloat16):
-    """Gather sparse rows into split latent/RoPE buffers and a padding mask."""
-    queries, candidates = positions.shape
-    if output is None:
-        output = empty_c8_split_rows(queries, candidates, cache.device, dtype=dtype)
-    count = positions.numel()
-    if count:
-        _read_c8_split_rows[(triton.cdiv(count, _ROWS_PER_PROGRAM),)](
-            cache,
-            cache.view(torch.bfloat16),
-            cache.view(torch.float32),
-            block_table,
-            positions.contiguous(),
-            *output,
-            count,
-            cache.shape[-1],
-            block_size,
-            _LATENT,
-            _ROPE,
-            SFA_QSFA_TILE_SIZE,
-            _ROWS_PER_PROGRAM,
-            num_warps=1,
-            enable_fp_fusion=False,
-            enable_graph_optimize=False,
-        )
-    return output
 
 
 @triton.jit
@@ -443,17 +320,20 @@ def _write_c8_rows(
     HAS_INDEXER: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
     ROWS: tl.constexpr,
-    WORDS: tl.constexpr,
     LATENT_WORDS: tl.constexpr,
     ROPE_END: tl.constexpr,
     C8_END: tl.constexpr,
     INDEX_END: tl.constexpr,
     POSITIONS_END: tl.constexpr,
+    norm_weight,
+    norm_inverse,
+    normalized_keys,
+    APPLY_NORM: tl.constexpr,
 ):
     token = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     slot = tl.load(slots + token, token < tokens, -1).to(tl.int64)
     valid = (token < tokens) & (slot >= 0)
-    word = tl.arange(0, WORDS)
+    word = tl.arange(0, triton.next_power_of_2(ROW_WIDTH))
     row = token[:, None]
     live = valid[:, None]
     lane = word[None, :]
@@ -470,21 +350,115 @@ def _write_c8_rows(
         0,
     )
     if HAS_INDEXER:
-        bits |= tl.load(
-            keys + row * (INDEX_END - C8_END) + lane - C8_END,
-            live & (lane >= C8_END) & (lane < INDEX_END),
-            0,
-        )
+        if APPLY_NORM:
+            channel = tl.arange(0, 128)
+            coord = row * 128 + channel[None, :]
+            token_valid = token[:, None] < tokens
+            key = tl.load(keys + coord, token_valid, other=0).to(tl.float32)
+            weight = tl.load(norm_weight + channel).to(tl.float32)
+            inverse = tl.load(norm_inverse + token, token < tokens, other=0)
+            key = tl.cast((key * inverse[:, None]) * weight[None, :], tl.bfloat16, fp_downcast_rounding="rtne")
+            tl.store(normalized_keys + coord, key, token_valid)
+            low, high = tl.split(tl.reshape(key, (ROWS, 64, 2)))
+            low = low.to(tl.uint16, bitcast=True).to(tl.uint32)
+            high = high.to(tl.uint16, bitcast=True).to(tl.uint32)
+            channels = tl.arange(0, 64)
+            tl.store(cache + slot[:, None] * ROW_WIDTH + C8_END + channels[None, :], low | (high << 16), live)
+        else:
+            bits |= tl.load(
+                keys + row * (INDEX_END - C8_END) + lane - C8_END,
+                live & (lane >= C8_END) & (lane < INDEX_END),
+                0,
+            )
         position_lane = lane - INDEX_END
         bits |= tl.load(
             positions + row * POSITION_TOKEN_STRIDE + position_lane // 2 * position_axis_stride + position_lane % 2,
             live & (lane >= INDEX_END) & (lane < POSITIONS_END),
             0,
         )
-    tl.store(cache + slot[:, None] * ROW_WIDTH + lane, bits, live & (lane < ROW_WIDTH))
+    write = live & (lane < ROW_WIDTH)
+    if APPLY_NORM:
+        write &= (lane < C8_END) | (lane >= INDEX_END)
+    tl.store(cache + slot[:, None] * ROW_WIDTH + lane, bits, write)
 
 
-def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None):
+@triton.jit(do_not_specialize=["tokens", "position_axis_stride"])
+def _write_c8_segments(
+    cache,
+    slots,
+    latent,
+    rope,
+    scales,
+    keys,
+    positions,
+    tokens,
+    position_axis_stride,
+    POSITION_TOKEN_STRIDE: tl.constexpr,
+    HAS_INDEXER: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+    ROWS: tl.constexpr,
+    LATENT_WORDS: tl.constexpr,
+    ROPE_END: tl.constexpr,
+    C8_END: tl.constexpr,
+    INDEX_END: tl.constexpr,
+    POSITIONS_END: tl.constexpr,
+    norm_weight,
+    norm_inverse,
+    normalized_keys,
+    APPLY_NORM: tl.constexpr,
+):
+    token = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    present = token < tokens
+    slot = tl.load(slots + token, present, -1).to(tl.int64)
+    live = (present & (slot >= 0))[:, None]
+    dst = cache + slot[:, None] * ROW_WIDTH
+    row = token[:, None]
+
+    latent_lane = tl.arange(0, LATENT_WORDS)[None, :]
+    payload = tl.load(latent + row * LATENT_WORDS + latent_lane, live, 0)
+    tl.store(dst + latent_lane, payload, live)
+
+    rope_lane = tl.arange(0, ROPE_END - LATENT_WORDS)[None, :]
+    rotary = tl.load(rope + row * (ROPE_END - LATENT_WORDS) + rope_lane, live, 0)
+    tl.store(dst + LATENT_WORDS + rope_lane, rotary, live)
+
+    scale_lane = tl.arange(0, C8_END - ROPE_END)[None, :]
+    scale = tl.load(scales + row * (C8_END - ROPE_END) + scale_lane, live, 0)
+    tl.store(dst + ROPE_END + scale_lane, scale, live)
+
+    key_lane = tl.arange(0, INDEX_END - C8_END)[None, :]
+    if HAS_INDEXER:
+        if APPLY_NORM:
+            channel = tl.arange(0, (INDEX_END - C8_END) * 2)
+            coord = row * ((INDEX_END - C8_END) * 2) + channel[None, :]
+            index_key = tl.load(keys + coord, present[:, None], other=0).to(tl.float32)
+            weight = tl.load(norm_weight + channel).to(tl.float32)
+            inverse = tl.load(norm_inverse + token, present, other=0)
+            index_key = tl.cast(
+                (index_key * inverse[:, None]) * weight[None, :], tl.bfloat16, fp_downcast_rounding="rtne"
+            )
+            tl.store(normalized_keys + coord, index_key, present[:, None])
+            low, high = tl.split(tl.reshape(index_key, (ROWS, INDEX_END - C8_END, 2)))
+            low = low.to(tl.uint16, bitcast=True).to(tl.uint32)
+            high = high.to(tl.uint16, bitcast=True).to(tl.uint32)
+            key_bits = low | (high << 16)
+        else:
+            key_bits = tl.load(keys + row * (INDEX_END - C8_END) + key_lane, live, 0)
+        tl.store(dst + C8_END + key_lane, key_bits, live)
+    else:
+        tl.store(dst + C8_END + key_lane, 0, live)
+
+    if ROW_WIDTH > INDEX_END:
+        tail = tl.arange(0, triton.next_power_of_2(ROW_WIDTH - INDEX_END))[None, :]
+        if HAS_INDEXER:
+            coord = row * POSITION_TOKEN_STRIDE + tail // 2 * position_axis_stride + tail % 2
+            tail_bits = tl.load(positions + coord, live & (tail < POSITIONS_END - INDEX_END), 0)
+        else:
+            tail_bits = 0
+        tl.store(dst + INDEX_END + tail, tail_bits, live & (tail < ROW_WIDTH - INDEX_END))
+
+
+def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None, *, prefill=False, index_norm=None):
     """Pack the quantizer outputs and token metadata directly into unique cache slots."""
     tokens = slots.numel()
     row_width = cache.shape[-1] // _WORD_BYTES
@@ -502,13 +476,26 @@ def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None)
         token_stride = 0
         axis_stride = 0
         position_words = None
-    _write_c8_rows[(triton.cdiv(tokens, rows),)](
+    output_keys = None
+    key_data = keys.contiguous().view(torch.int32) if has_indexer else None
+    norm_weight = norm_inverse = None
+    if index_norm is not None:
+        assert has_indexer
+        norm_weight, norm_inverse = index_norm
+        output_keys = torch.empty_like(keys)
+        key_data = keys
+    # Keep the sparse-row path for small batches and layouts outside a 256-word tile.
+    kernel = _write_c8_rows
+    if prefill and _POSITIONS_END <= row_width <= 256 and tokens >= (512 if has_indexer else 1024):
+        kernel = _write_c8_segments
+        rows = 32
+    kernel[(triton.cdiv(tokens, rows),)](
         cache.view(torch.int32),
         slots.contiguous(),
         latent.view(torch.int32),
         rope.contiguous().view(torch.int32),
         scales.view(torch.int32),
-        keys.contiguous().view(torch.int32) if has_indexer else None,
+        key_data,
         position_words,
         tokens,
         axis_stride,
@@ -516,14 +503,19 @@ def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None)
         has_indexer,
         row_width,
         rows,
-        triton.next_power_of_2(row_width),
         _LATENT_WORDS,
         _ROPE_END,
         _C8_END,
         _INDEX_END,
         _POSITIONS_END,
+        norm_weight,
+        norm_inverse,
+        output_keys,
+        index_norm is not None,
         num_warps=1,
+        enable_fp_fusion=False,
     )
+    return output_keys
 
 
 @triton.jit
@@ -588,10 +580,13 @@ def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, 
         and candidates <= _MAX_COMPACT_CANDIDATES
     )
     if not use_direct_layout:
-        # Retain the original compaction/dequantization implementation.
-        legacy = gather_compact_c8_rows(cache, block_table, block_size, positions)
-        values.copy_(torch.cat((legacy.nope[:, :, 0], legacy.rope[:, :, 0]), dim=-1))
-        mask.copy_(legacy.mask)
+        # Compact indices before reading 576-wide rows so holes and leading padding
+        # have the same layout as in the fused reader. Dequantization stays in FP32.
+        order = torch.argsort((positions < 0).to(torch.int32), dim=1, stable=True)
+        packed = positions.gather(1, order)
+        invalid = packed < 0
+        values.copy_(gather_c8_rows_torch(cache, block_table, block_size, packed, padding_mask=invalid))
+        mask.copy_(invalid[:, None, None, :])
         return PackedC8KV(values, mask)
     packed = torch.empty((queries, candidates), dtype=positions.dtype, device=positions.device)
     if queries and candidates:
