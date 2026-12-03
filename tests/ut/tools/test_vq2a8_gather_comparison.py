@@ -41,12 +41,17 @@ def test_reference_preserves_valid_cells_tails_padding_and_storage(custom_output
             expected[group][row, :count] = sources[group][req, :count]
         expected[group][2].zero_()
     tables = SimpleNamespace(
-        num_kv_cache_groups=len(widths), block_tables=[SimpleNamespace(gpu=source) for source in sources],
-        num_blocks=SimpleNamespace(gpu=counts), input_block_tables=defaults,
+        num_kv_cache_groups=len(widths),
+        block_tables=[SimpleNamespace(gpu=source) for source in sources],
+        num_blocks=SimpleNamespace(gpu=counts),
+        input_block_tables=defaults,
     )
     pointers = [table.data_ptr() for table in output]
     result = reference.torch_gather_block_tables(
-        tables, indices, 3, out=tuple(output) if custom_output else None,
+        tables,
+        indices,
+        3,
+        out=tuple(output) if custom_output else None,
         out_ptrs=torch.tensor(pointers) if custom_output else None,
     )
     for group, actual in enumerate(result):
@@ -94,14 +99,20 @@ def test_torch_backend_is_installed_on_instance_and_records_validated_inputs(tmp
     destination = torch.full_like(source, -1)
     counts = torch.tensor([[2, 4, 0, 0]], dtype=torch.int32)
     tables = SimpleNamespace(
-        max_num_reqs=4, num_kv_cache_groups=1, max_num_batched_tokens=8192,
-        block_tables=[SimpleNamespace(gpu=source)], input_block_tables=[destination],
+        max_num_reqs=4,
+        num_kv_cache_groups=1,
+        max_num_batched_tokens=8192,
+        block_tables=[SimpleNamespace(gpu=source)],
+        input_block_tables=[destination],
         num_blocks=SimpleNamespace(gpu=counts, cpu=counts, np=counts.numpy(), pool=SimpleNamespace(_uva_bufs=[])),
         block_table_ptrs=torch.tensor([source.data_ptr()]),
-        input_block_table_ptrs=torch.tensor([destination.data_ptr()]), block_table_strides=torch.tensor([8]),
-        kernel_block_sizes=[32], slot_mapping_enabled=[True],
+        input_block_table_ptrs=torch.tensor([destination.data_ptr()]),
+        block_table_strides=torch.tensor([8]),
+        kernel_block_sizes=[32],
+        slot_mapping_enabled=[True],
         append_block_ids=lambda req_index, new_block_ids, overwrite: None,
-        apply_staged_writes=lambda: None, compute_slot_mappings=lambda: None,
+        apply_staged_writes=lambda: None,
+        compute_slot_mappings=lambda: None,
     )
 
     def original_gather(idx_mapping, num_reqs_padded, out=None, out_ptrs=None):
@@ -109,7 +120,9 @@ def test_torch_backend_is_installed_on_instance_and_records_validated_inputs(tmp
 
     tables.gather_block_tables = original_gather
     runner = SimpleNamespace(
-        block_tables=tables, kv_cache_config=SimpleNamespace(num_blocks=20), kv_block_zeroer=None,
+        block_tables=tables,
+        kv_cache_config=SimpleNamespace(num_blocks=20),
+        kv_block_zeroer=None,
         model=SimpleNamespace(forward=lambda: None),
         **{name: lambda: None for name in ("add_requests", "update_requests", "prepare_inputs", "prepare_attn")},
     )
@@ -160,8 +173,10 @@ def test_failed_control_still_runs_reference_and_publishes_comparison(tmp_path, 
     def run_variant(args, row):
         order.append(row["backend"])
         row.update(
-            stage="benchmark", status="failed" if row["backend"] == "triton" else "passed",
-            backend_verified=True, mixed_observed_on_all_ranks=True,
+            stage="benchmark",
+            status="failed" if row["backend"] == "triton" else "passed",
+            backend_verified=True,
+            mixed_observed_on_all_ranks=True,
         )
 
     monkeypatch.setattr(compare, "run_variant", run_variant)
@@ -242,10 +257,16 @@ def test_request_failure_is_reported_and_reference_still_runs(tmp_path, monkeypa
             (run / "workers" / f"rank{rank}-pid{rank}.jsonl").write_text(
                 json.dumps({"phase": "install", "event": "ready", "gather_backend": backend}) + "\n"
             )
-        (run / "direct16k/summary.json").write_text(json.dumps({
-            "status": "failed" if backend == "triton" else "passed", "mixed_observed_on_all_ranks": True,
-            "points": [], "rank_traces": {},
-        }))
+        (run / "direct16k/summary.json").write_text(
+            json.dumps(
+                {
+                    "status": "failed" if backend == "triton" else "passed",
+                    "mixed_observed_on_all_ranks": True,
+                    "points": [],
+                    "rank_traces": {},
+                }
+            )
+        )
         return SimpleNamespace(pid=200 + len(started), wait=lambda timeout: int(backend == "triton"))
 
     monkeypatch.setattr(compare.subprocess, "Popen", launch)

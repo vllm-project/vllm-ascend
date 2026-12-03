@@ -311,9 +311,11 @@ def test_partial_summary_survives_benchmark_failure(tmp_path, runtime, monkeypat
     monkeypatch.setattr(
         repro,
         "read_json_http",
-        lambda base, endpoint, method="GET": {"data": [{"id": "vq2a8", "root": runtime["model_path"]}]}
-        if endpoint == "/v1/models"
-        else {"success": True},
+        lambda base, endpoint, method="GET": (
+            {"data": [{"id": "vq2a8", "root": runtime["model_path"]}]}
+            if endpoint == "/v1/models"
+            else {"success": True}
+        ),
     )
 
     def execute(point, timeout):

@@ -49,7 +49,7 @@ def validate_vq2a8_dspark_config(config: VllmConfig) -> None:
         or type(getattr(spec, "num_speculative_tokens", None)) is not int
         or spec.num_speculative_tokens != DSPARK_SPECULATIVE_TOKENS
         or type(getattr(spec, "enforce_eager", None)) is not bool
-        or not getattr(config, "use_v2_model_runner", False)
+        or not getattr(config, "use_v2_model_runner", True)
     ):
         raise ValueError(
             "VQ2A8 speculation requires MRV2, DSpark with exactly 5 draft tokens and boolean enforce_eager."

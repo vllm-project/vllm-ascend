@@ -17,7 +17,7 @@
 #include "opdev/format_utils.h"
 #include "opdev/data_type_utils.h"
 #include "opdev/tensor_view_utils.h"
-#include "../../sparse_flash_mla/op_kernel/sparse_flash_mla_kernel_metadata.h"
+#include "../../sparse_flash_mla_vllm/op_kernel/sparse_flash_mla_vllm_kernel_metadata.h"
 #include <cstring>
 #include <string>
 
@@ -216,6 +216,18 @@ aclnnStatus CheckSingleParamSmla(int64_t batchSize, int64_t maxSeqlenQ, int64_t 
                 OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(SMLA_ACLNN_OP_NAME, "ori_mask_mode", std::to_string(oriMaskMode),
                                                       "When has_ori_kv is true, the value of ori_mask_mode "
                                                       "must be in [0, 3, 4]");
+                return ACLNN_ERR_PARAM_INVALID;
+            }
+            // ori_topk is reserved on this side too: band carries its left bound
+            // through ori_topk_length, and the metadata kernel reads that tensor
+            // as a top-k count whenever ori_topk is non-zero -- it would size the
+            // schedule from a visible length. The non-Ascend950 branch states the
+            // same coupling; only this direction holds on both, since a -1 window
+            // is legal here.
+            if (oriMaskMode == static_cast<int64_t>(SparseModeSmla::BAND) && oriTopk != 0) {
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                    SMLA_ACLNN_OP_NAME, "ori_topk", std::to_string(oriTopk),
+                    "When has_ori_kv is true and ori_mask_mode is 4 (band), the value of ori_topk must be 0");
                 return ACLNN_ERR_PARAM_INVALID;
             }
             // A5 treats -1 as unlimited window

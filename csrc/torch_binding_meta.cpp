@@ -4,7 +4,9 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/npu/Module.h>
+#include "acl/acl_base_rt.h"
 #include "utils.h"
+#include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -310,6 +312,25 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention_meta(
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(output, softmax_max, softmax_sum);
 }
 
+at::Tensor npu_generic_block_sparse_attention_metadata_meta(
+    const at::Tensor &sparse_block_idx, const at::Tensor &sparse_block_count,
+    int64_t num_heads_q, int64_t num_heads_kv, int64_t head_dim,
+    at::IntArrayRef block_shape,
+    const c10::optional<at::Tensor> &cu_seqlens_q,
+    const c10::optional<at::Tensor> &cu_seqlens_kv,
+    const c10::optional<at::Tensor> &seqused_q,
+    const c10::optional<at::Tensor> &seqused_kv,
+    int64_t max_seqlen_q, int64_t max_seqlen_kv,
+    c10::string_view layout_q, c10::string_view layout_kv,
+    int64_t layout_sparse_pattern, int64_t mask_mode, int64_t quant_mode,
+    int64_t softmax_precision, int64_t win_left, int64_t win_right,
+    int64_t residual_block_mode, bool is_consistent_topk)
+{
+    return at::empty_symint(
+        c10::SymDimVector{c10::SymInt(1024)},
+        sparse_block_idx.options().dtype(at::kInt).device(c10::kMeta));
+}
+
 at::Tensor npu_sparse_flash_mla_metadata_meta(
     int64_t num_heads_q, int64_t num_heads_kv, int64_t head_dim,
     const c10::optional<at::Tensor> &cu_seqlens_q,
@@ -380,49 +401,6 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
     auto lse = at::empty_symint(lse_shape,
                                 q.options().dtype(at::kFloat).device(c10::kMeta));
     return {output, lse};
-}
-
-at::Tensor npu_sparse_attention_score_meta(
-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
-    const at::Tensor &select_idx, const at::Tensor &block_table,
-    const c10::optional<at::Tensor> &select_num_idx,
-    const c10::optional<at::Tensor> &q_dequant_scale,
-    const c10::optional<at::Tensor> &k_dequant_scale,
-    const c10::optional<at::Tensor> &v_dequant_scale,
-    const c10::optional<at::Tensor> &actual_seq_lengths,
-    const c10::optional<at::Tensor> &actual_seq_lengths_kv,
-    c10::string_view q_input_layout, c10::string_view kv_input_layout,
-    int64_t num_key_value_heads, double scale_value, int64_t block_size,
-    int64_t top_k, int64_t inner_precise,
-    const c10::optional<at::ScalarType> &attention_out_dtype)
-{
-    TORCH_CHECK(std::string(q_input_layout) == "TND",
-                "npu_sparse_attention_score only supports query TND layout");
-    at::ScalarType out_dtype = query.scalar_type();
-    if (query.scalar_type() == at::kFloat8_e4m3fn) {
-        out_dtype = attention_out_dtype.value_or(at::kBFloat16);
-        TORCH_CHECK(out_dtype == at::kHalf || out_dtype == at::kBFloat16,
-                    "attention_out_dtype must be float16 or bfloat16 for float8_e4m3fn input.");
-    }
-    return at::empty_symint(query.sym_sizes(),
-                            query.options().dtype(out_dtype).device(c10::kMeta));
-}
-
-at::Tensor npu_msa_index_score_meta(
-    const at::Tensor &query, const at::Tensor &,
-    const at::Tensor &block_table, const at::Tensor &,
-    const c10::optional<at::Tensor> &,
-    const c10::optional<at::Tensor> &,
-    const c10::optional<at::Tensor> &,
-    const c10::optional<at::Tensor> &,
-    c10::string_view, int64_t, int64_t, int64_t)
-{
-    const c10::SymInt score_stride =
-        ceil_div(block_table.sym_size(1), 16) * c10::SymInt(16);
-    const std::vector<c10::SymInt> output_size = {
-        query.sym_size(1), query.sym_size(0), score_stride};
-    return at::empty_symint(
-        output_size, query.options().dtype(at::kFloat).device(c10::kMeta));
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attention_vllm_meta(
@@ -545,41 +523,6 @@ void npu_fused_scatter_copy_sparse_flash_attention_meta(
 {
 }
 
-std::tuple<at::Tensor,at::Tensor, at::Tensor> moe_gating_top_k_meta(
-    const at::Tensor& x,
-    int64_t k,
-    int64_t k_group,
-    int64_t group_count,
-    int64_t group_select_mode,
-    int64_t renorm,
-    int64_t norm_type,
-    bool out_flag,
-    double routed_scaling_factor,
-    double eps,
-    const c10::optional<at::Tensor>& bias_opt
-
-    )
-{
-    TORCH_CHECK(x.dim() == 2, "The x should be 2D");
-    TORCH_CHECK(
-        x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat || x.scalar_type() == at::kBFloat16,
-        "float16、float32 or bfloat16 tensor expected but got a tensor with dtype: ",
-        x.scalar_type());
-
-    auto rows = x.sym_size(0);
-    auto expert_num = x.sym_size(1);
-    const at::Tensor &bias = c10::value_or_else(bias_opt, [] { return at::Tensor(); });
-    if (bias.defined()) {
-        TORCH_CHECK(x.scalar_type() == bias.scalar_type(), "The dtype of x and bias should be same");
-        TORCH_CHECK(bias.dim() == 1, "The bias should be 1D");
-    }
-    at::Tensor y = at::empty_symint(c10::SymDimVector{rows, c10::SymInt(k)}, x.options());
-    at::Tensor expert_idx = at::empty_symint(c10::SymDimVector{rows, c10::SymInt(k)}, x.options().dtype(at::kInt));
-    at::Tensor out = at::empty_symint(c10::SymDimVector{rows, expert_num}, x.options().dtype(at::kFloat));
-
-    return std::tuple<at::Tensor, at::Tensor, at::Tensor>(y,expert_idx,out);
-}
-
 std::tuple<at::Tensor,at::Tensor, at::Tensor> npu_add_rms_norm_bias_meta(
     const at::Tensor& x1,
     const at::Tensor& x2,
@@ -622,18 +565,24 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_cast_meta(
     return {y, y_fp32};
 }
 
-at::Tensor npu_sign_bits_pack_meta(const at::Tensor& input,
-                                   const int64_t size) {
-    auto ySize = ceil_div(input.sym_size(0), 8);
-    c10::SymInt outDim(0);
-    if (size != 0) {
-        outDim = ySize / c10::SymInt(size);
-    }
-
-    at::Tensor out = at::empty_symint(
-        c10::SymDimVector{c10::SymInt(size), outDim},
-        torch::TensorOptions().dtype(torch::kUInt8).device(input.device()));
-    return out;
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_union_inputs_meta(
+    const at::Tensor& compact_indices,
+    const at::Tensor& visible_lengths,
+    const at::Tensor& group_row_map)
+{
+    // dynamic union group count is preserved with sym_size(0).
+    // symbolic-meta-ok: candidate width is fixed by the model's top-k configuration.
+    const int64_t width = checked_qsa_union_width(compact_indices, visible_lengths, group_row_map);
+    const c10::SymInt groups = group_row_map.sym_size(0);
+    at::Tensor union_idx = at::empty_symint(
+        {c10::SymInt(1), groups, c10::SymInt(width)},
+        compact_indices.options());
+    at::Tensor union_count = at::empty_symint(
+        {c10::SymInt(1), groups}, compact_indices.options());
+    at::Tensor exact_mask = at::empty_symint(
+        {c10::SymInt(1), groups, c10::SymInt(width * 4)},
+        compact_indices.options());
+    return {union_idx, union_count, exact_mask};
 }
 
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm_meta(
@@ -674,36 +623,6 @@ void transpose_kv_cache_by_block_meta(
     int64_t layer_num)
 {
     return;
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-npu_copy_and_expand_eagle_inputs_meta(
-    const at::Tensor &target_token_ids,
-    const at::Tensor &target_positions,
-    const at::Tensor &next_token_ids,
-    const at::Tensor &query_start_loc,
-    const at::Tensor &query_end_loc,
-    int64_t padding_token_id,
-    int64_t parallel_drafting_token_id,
-    int64_t num_padding_slots_per_request,
-    bool shift_input_ids,
-    int64_t total_draft_tokens)
-{
-    auto total_input_tokens = target_token_ids.sym_size(0);
-    auto num_reqs = query_start_loc.sym_size(0) - c10::SymInt(1);
-
-    c10::SymDimVector draft_shape = {c10::SymInt(total_draft_tokens)};
-    at::Tensor out_input_ids = at::empty_symint(draft_shape, target_token_ids.options());
-    at::Tensor out_positions = at::empty_symint(draft_shape, target_token_ids.options());
-    at::Tensor out_is_rejected_token_mask = at::empty_symint(draft_shape, target_token_ids.options().dtype(at::kChar));
-    at::Tensor out_is_masked_token_mask = at::empty_symint(draft_shape, target_token_ids.options().dtype(at::kChar));
-    at::Tensor out_new_token_indices = at::empty_symint(
-        c10::SymDimVector{num_reqs * c10::SymInt(num_padding_slots_per_request)}, target_token_ids.options());
-    at::Tensor out_hidden_state_mapping = at::empty_symint(
-        c10::SymDimVector{total_input_tokens}, target_token_ids.options());
-
-    return {out_input_ids, out_positions, out_is_rejected_token_mask, out_is_masked_token_mask,
-            out_new_token_indices, out_hidden_state_mapping};
 }
 
 at::Tensor npu_causal_conv1d_310_meta(
@@ -758,7 +677,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash_meta(
     bool out_flag,
     const c10::optional<at::Tensor>& bias_vl_opt,
     int64_t image_sentinel_lo,
-    int64_t image_sentinel_count)
+    int64_t image_sentinel_count,
+    const c10::optional<at::Tensor>& expert_replica_routing_table_opt)
 {
     TORCH_CHECK(x.dim() == 2, "x must be 2D, but got dim=", x.dim());
     TORCH_CHECK(
@@ -771,10 +691,30 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash_meta(
 
     TORCH_CHECK(group_select_mode == 0 || group_select_mode == 1,
                 "group_select_mode must be 0 or 1, but got ", group_select_mode);
-    TORCH_CHECK(renorm == 0,
-                "renorm can only be 0 currently, but got ", renorm);
+    TORCH_CHECK(renorm == 0 || (renorm == 1 && (norm_type == 0 || norm_type == 1)),
+                "renorm must be 0, or 1 for softmax/sigmoid, but got ", renorm);
     TORCH_CHECK(norm_type == 0 || norm_type == 1 || norm_type ==2,
                 "norm_type must be 0 (softmax) or 1 (sigmoid) or 2 (softplus), but got ", norm_type);
+
+    const bool has_routing_table = expert_replica_routing_table_opt.has_value() &&
+                                   expert_replica_routing_table_opt->defined();
+    if ((norm_type == 0 || norm_type == 1) && (renorm == 1 || has_routing_table)) {
+        TORCH_CHECK((!input_ids_opt.has_value() || !input_ids_opt->defined()) &&
+                        (!tid2eid_opt.has_value() || !tid2eid_opt->defined()) &&
+                        (!bias_vl_opt.has_value() || !bias_vl_opt->defined()),
+                    "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs");
+    }
+
+    if (has_routing_table) {
+        const auto& table = *expert_replica_routing_table_opt;
+        TORCH_CHECK(norm_type != 2 || group_count == 1,
+                    "Fused EPLB mapping requires ungrouped sqrtsoftplus routing");
+        TORCH_CHECK(table.dim() == 2 && table.sym_size(0) > 0 && table.sym_size(1) == x.sym_size(1),
+                    "EPLB table must have shape [period, logical_experts]");
+        TORCH_CHECK(table.scalar_type() == at::kInt && table.is_contiguous(),
+                    "EPLB table must be contiguous int32");
+        TORCH_CHECK(table.device() == x.device(), "EPLB table must be on the logits device");
+    }
 
     TORCH_CHECK(eps > 0.0, "eps must be > 0, but got ", eps);
     TORCH_CHECK(routed_scaling_factor > 0.0,
@@ -912,7 +852,11 @@ std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_t
     at::Tensor sparse_indices_out = at::empty_symint(output_size, query.options().dtype(at::kInt));
     at::Tensor sparse_values_out;
     if (return_value) {
-        sparse_values_out = at::empty_symint(output_size, query.options().dtype(at::kBFloat16));
+        const char *soc_name = aclrtGetSocName();
+        const bool fp32_score =
+            return_value == 2 && (soc_name == nullptr || std::string(soc_name).find("Ascend950") == std::string::npos);
+        sparse_values_out = at::empty_symint(
+            output_size, query.options().dtype(fp32_score ? at::kFloat : at::kBFloat16));
     } else {
         sparse_values_out = at::empty_symint(c10::SymDimVector{c10::SymInt(0)}, query.options().dtype(at::kBFloat16));
     }
@@ -933,7 +877,9 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_meta(
     const c10::optional<at::Tensor> &output_idx_offset,
     const c10::optional<at::Tensor> &metadata,
     int64_t max_seqlen_q, c10::string_view layout_q, c10::string_view layout_k,
-    int64_t mask_mode, int64_t cmp_ratio, int64_t return_value)
+    int64_t mask_mode, int64_t cmp_ratio, int64_t return_value,
+    bool enable_dcp, int64_t cp_world, int64_t cp_rank, int64_t cp_kv_cache_interleave_size,
+    const c10::optional<at::Tensor> &causal_seqlens_kv_global, bool /*initialize_outputs*/)
 {
     std::string query_layout_str = std::string(layout_q);
     std::string key_layout_str = std::string(layout_k);
@@ -1037,13 +983,34 @@ at::Tensor npu_sparse_attn_sharedkv_metadata_meta(
     return output;
 }
 
+at::Tensor npu_quant_sparse_lightning_indexer_metadata_meta(
+    int64_t num_heads_q, int64_t num_heads_k, int64_t head_dim, int64_t topk, int64_t quant_mode,
+    const at::Tensor &candidate_block_length,
+    const c10::optional<at::Tensor> &cu_seqlens_q, const c10::optional<at::Tensor> &cu_seqlens_k,
+    const c10::optional<at::Tensor> &seqused_q, const c10::optional<at::Tensor> &seqused_k,
+    const c10::optional<at::Tensor> &cmp_residual_k, int64_t batch_size,
+    int64_t max_seqlen_q, int64_t max_seqlen_k,
+    const c10::string_view layout_q, const c10::string_view layout_k, int64_t mask_mode, int64_t cmp_ratio)
+{
+    TORCH_CHECK(candidate_block_length.scalar_type() == at::kInt,
+                "QSLI candidate_block_length must be int32");
+    TORCH_CHECK(candidate_block_length.dim() == 2 && candidate_block_length.sym_size(1) == 1,
+                "QSLI candidate_block_length must have shape [T, 1]");
+    TORCH_CHECK(candidate_block_length.is_contiguous(), "QSLI candidate lengths must be contiguous");
+    constexpr int64_t OUTPUT_SIZE = 1024;
+    return at::empty_symint(
+        c10::SymDimVector{c10::SymInt(OUTPUT_SIZE)},
+        candidate_block_length.options().dtype(torch::kInt32));
+}
+
 at::Tensor npu_quant_lightning_indexer_v2_metadata_meta(
     int64_t num_heads_q, int64_t num_heads_k, int64_t head_dim, int64_t topk, int64_t quant_mode,
     const c10::optional<at::Tensor> &cu_seqlens_q, const c10::optional<at::Tensor> &cu_seqlens_k,
     const c10::optional<at::Tensor> &seqused_q, const c10::optional<at::Tensor> &seqused_k,
-    const c10::optional<at::Tensor> &cmp_residual_k, int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k,
-    const c10::string_view layout_q, c10::string_view layout_k, int64_t mask_mode, int64_t cmp_ratio,
-    const c10::string_view device)
+    const c10::optional<at::Tensor> &cmp_residual_k, const c10::optional<at::Tensor> &causal_seqlens_kv_global,
+    int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, const c10::string_view layout_q,
+    c10::string_view layout_k, int64_t mask_mode, int64_t cmp_ratio, int64_t enable_dcp, int64_t cp_world,
+    int64_t cp_rank, int64_t cp_kv_cache_interleave_size, const c10::string_view device)
 {
     constexpr int64_t OUTPUT_SIZE = 1024;
     at::Tensor output;
@@ -1063,6 +1030,14 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_meta(
         output = at::empty_symint(
             c10::SymDimVector{c10::SymInt(OUTPUT_SIZE)},
             torch::dtype(torch::kInt32).device(seqused_q.value().device()));
+    } else if (cmp_residual_k.has_value()) {
+        output = at::empty_symint(
+            c10::SymDimVector{c10::SymInt(OUTPUT_SIZE)},
+            torch::dtype(torch::kInt32).device(cmp_residual_k.value().device()));
+    } else if (causal_seqlens_kv_global.has_value()) {
+        output = at::empty_symint(
+            c10::SymDimVector{c10::SymInt(OUTPUT_SIZE)},
+            torch::dtype(torch::kInt32).device(causal_seqlens_kv_global.value().device()));
     } else {
         auto deviceOri = at::Device(std::string(device));
         std::string device_str = "meta";
@@ -1409,34 +1384,6 @@ std::tuple<at::Tensor, at::Tensor> npu_dequant_swiglu_quant_meta(
     return {y, scale};
 }
 
-at::Tensor npu_lightning_indexer_quant_meta(
-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
-    const at::Tensor &query_dequant_scale, const at::Tensor &key_dequant_scale,
-    const c10::optional<at::Tensor> &actual_seq_lengths_query,
-    const c10::optional<at::Tensor> &actual_seq_lengths_key,
-    const c10::optional<at::Tensor> &block_table, int64_t query_quant_mode, int64_t key_quant_mode,
-    c10::string_view layout_query, c10::string_view layout_key, int64_t sparse_count, int64_t sparse_mode)
-{
-    std::string query_layout_str = std::string(layout_query);
-    std::string key_layout_str = std::string(layout_key);
-
-    const int DIM_0 = 0;
-    const int DIM_1 = 1;
-    const int DIM_2 = 2;
-
-    c10::SymDimVector output_size;
-    TORCH_CHECK(sparse_count > 0, "sparse count should be greater than 0, but now is ", sparse_count);
-    c10::SymInt keyHeadNum = (key_layout_str == "TND") ? key.sym_size(DIM_1) : key.sym_size(DIM_2);
-    if (query_layout_str == "BSND") {
-        output_size = {query.sym_size(DIM_0), query.sym_size(DIM_1), keyHeadNum, c10::SymInt(sparse_count)};
-    } else {
-        output_size = {query.sym_size(DIM_0), keyHeadNum, c10::SymInt(sparse_count)};
-    }
-    at::Tensor lightning_indexer_quant_output = at::empty_symint(output_size, query.options().dtype(at::kInt));
-
-    return lightning_indexer_quant_output;
-}
-
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_k2q_csr_meta(
     const at::Tensor &q2k,
     const at::Tensor &cu_seqlens,
@@ -1587,42 +1534,6 @@ at::Tensor chunk_fwd_o_vllm_meta(
     return o;
 }
 
-at::Tensor kda_gate_cumsum_vllm_meta(
-    const at::Tensor &g,
-    int64_t chunk_size,
-    const c10::optional<at::Tensor> &A_log,
-    const c10::optional<at::Tensor> &dt_bias,
-    c10::optional<at::IntArrayRef> cu_seqlens,
-    c10::optional<bool> use_gate_in_kernel,
-    c10::optional<bool> safe_gate,
-    c10::optional<double> lower_bound,
-    c10::string_view layout)
-{
-    (void)chunk_size;
-    (void)A_log;
-    (void)dt_bias;
-    (void)cu_seqlens;
-    (void)use_gate_in_kernel;
-    (void)safe_gate;
-    (void)lower_bound;
-    (void)layout;
-    return at::empty_symint(g.sym_sizes(), g.options().dtype(at::kFloat));
-}
-
-at::Tensor kda_layout_swap12_meta(
-    const at::Tensor &x,
-    const c10::optional<at::Tensor> &dependency)
-{
-    c10::SymDimVector y_sizes(x.sym_sizes().begin(), x.sym_sizes().end());
-    if (x.dim() == 3) {
-        std::swap(y_sizes[0], y_sizes[1]);
-    } else {
-        std::swap(y_sizes[1], y_sizes[2]);
-    }
-    (void)dependency;
-    return at::empty_symint(y_sizes, x.options());
-}
-
 std::tuple<at::Tensor, at::Tensor> dequant_situ_quant_meta(
     const at::Tensor& x,
     const c10::optional<at::Tensor>& weight_scale,
@@ -1769,6 +1680,41 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_situ_quant_list_meta(
     return make_grouped_matmul_situ_quant_meta_output(x, n);
 }
 
+std::tuple<at::Tensor, at::Tensor> make_gmm1_situ_quant_meta_output(
+    const at::Tensor &x, const c10::SymInt &n)
+{
+    TORCH_CHECK(x.scalar_type() == at::kChar, "A3 SiTU requires INT8 activations");
+    const auto m = x.sym_size(0);
+    return {at::empty_symint(c10::SymDimVector{m, n / 2}, x.options()),
+            at::empty_symint(c10::SymDimVector{m}, x.options().dtype(at::kFloat))};
+}
+
+std::tuple<at::Tensor, at::Tensor> gmm1_situ_quant_meta(
+    const at::Tensor &x, const at::Tensor &weight, const at::Tensor &weight_scale,
+    const std::optional<at::Tensor> &, const std::optional<at::Tensor> &,
+    const at::Tensor &, const std::optional<at::Tensor> &, const at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t,
+    // symbolic-meta-ok: tuning_config is a non-Tensor runtime tuning argument, not an output shape.
+    const std::optional<std::vector<int64_t>> &, double, double)
+{
+    const auto experts = weight.sym_size(0);
+    const auto n = weight_scale.sym_numel() / experts;
+    return make_gmm1_situ_quant_meta_output(x, n);
+}
+
+std::tuple<at::Tensor, at::Tensor> gmm1_situ_quant_list_meta(
+    const at::Tensor &x, const std::vector<at::Tensor> &weight, const std::vector<at::Tensor> &weight_scale,
+    const std::optional<std::vector<at::Tensor>> &, const std::optional<at::Tensor> &,
+    const at::Tensor &, const std::optional<at::Tensor> &, const at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t,
+    // symbolic-meta-ok: tuning_config is a non-Tensor runtime tuning argument, not an output shape.
+    const std::optional<std::vector<int64_t>> &, double, double)
+{
+    TORCH_CHECK(!weight.empty() && !weight_scale.empty(), "SiTU weight and scale lists must not be empty");
+    const auto n = weight_scale[0].sym_numel();
+    return make_gmm1_situ_quant_meta_output(x, n);
+}
+
 void npu_fused_quant_lightning_indexer_manage_meta(
     const at::Tensor &index_weights,
     const at::Tensor &query_dequant_scale,
@@ -1793,6 +1739,42 @@ void npu_fused_quant_lightning_indexer_manage_meta(
     return;
 }
 
+// hisparse_resolve_residency: fully in-place (all outputs are caller-owned
+// buffers annotated (a!) in the schema and the op returns nothing), so there
+// are no shapes or dtypes to infer and the meta kernel is a no-op.
+void hisparse_resolve_residency_meta(
+    const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+
+void npu_indexer_region_score_ids_out_meta(
+    const at::Tensor &query, const at::Tensor &weights, const at::Tensor &keySummary,
+    const at::Tensor &actualKvLengths, const at::Tensor &blockTable, const at::Tensor &cuSeqLens,
+    int64_t maxRegionLen, int64_t topK, int64_t regionSize, double headScale,
+    int64_t cacheMode, int64_t maskMode, int64_t sortMode, const at::Tensor &selectedIds)
+{
+    TORCH_CHECK(cacheMode == 1 && maskMode == 3 && sortMode == 1,
+        "only cache_mode=1, mask_mode=3 and sort_mode=1 are supported");
+    TORCH_CHECK(query.dim() == 4 && query.sym_size(1) > 0 &&
+        (query.sym_size(1) == 1 || query.sym_size(1) % 4 == 0) && query.sym_size(2) >= 4 &&
+        query.sym_size(2) <= 128 && query.sym_size(2) % 4 == 0 && query.sym_size(3) == 256,
+        "query must be [T,G,H,256], G=1 or a positive multiple of 4, H=4..128 in steps of 4");
+    TORCH_CHECK(maxRegionLen >= 0 && maxRegionLen <= 16777216 && topK > 0 && topK <= 512 &&
+        regionSize > 0, "invalid indexer_region_score attributes");
+    TORCH_CHECK(selectedIds.dim() == 3 && selectedIds.sym_size(0) == query.sym_size(1) &&
+        selectedIds.sym_size(1) == query.sym_size(0) && selectedIds.sym_size(2) == topK &&
+        selectedIds.scalar_type() == at::kInt && selectedIds.device() == query.device(),
+        "selected_region_ids must be INT32 [G,T,top_k] on the query device");
+    const at::Tensor *inputs[] = {&weights, &keySummary, &actualKvLengths, &blockTable, &cuSeqLens};
+    for (const auto *input : inputs) {
+        TORCH_CHECK(input->device() == query.device(), "all inputs must be on the query device");
+    }
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1811,10 +1793,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
-    // kda_gate_cumsum_vllm
-    ops.impl("kda_gate_cumsum_vllm", &vllm_ascend::meta::kda_gate_cumsum_vllm_meta);
-    // kda_layout_swap12
-    ops.impl("kda_layout_swap12", &vllm_ascend::meta::kda_layout_swap12_meta);
 }
 }
 #else
@@ -1832,6 +1810,11 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_situ_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
     ops.impl("grouped_matmul_situ_quant_weight_nz.list",
              &vllm_ascend::meta::grouped_matmul_situ_quant_list_meta);
+    ops.impl("gmm1_situ_quant", &vllm_ascend::meta::gmm1_situ_quant_meta);
+    ops.impl("gmm1_situ_quant.list", &vllm_ascend::meta::gmm1_situ_quant_list_meta);
+    ops.impl("gmm1_situ_quant_weight_nz", &vllm_ascend::meta::gmm1_situ_quant_meta);
+    ops.impl("gmm1_situ_quant_weight_nz.list",
+             &vllm_ascend::meta::gmm1_situ_quant_list_meta);
     // fused_quant_lightning_indexer_manage meta implementation
     ops.impl("npu_fused_quant_lightning_indexer_manage", &vllm_ascend::meta::npu_fused_quant_lightning_indexer_manage_meta);
     // Launch host print from device
@@ -1861,13 +1844,13 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
+    ops.impl("npu_generic_block_sparse_attention_metadata",
+             &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
-    ops.impl("npu_sparse_attention_score", &vllm_ascend::meta::npu_sparse_attention_score_meta);
     ops.impl("npu_k2q_csr", &vllm_ascend::meta::npu_k2q_csr_meta);
     ops.impl("npu_sparse_attention_score_prefill",
              &vllm_ascend::meta::npu_sparse_attention_score_prefill_meta);
-    ops.impl("npu_msa_index_score", &vllm_ascend::meta::npu_msa_index_score_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
     // Fused sparse attention overlap
@@ -1880,22 +1863,19 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_fused_scatter_copy_sparse_flash_attention_meta);
     // MoE dispatch-ffn-combine
     ops.impl("dispatch_ffn_combine", &vllm_ascend::meta::dispatch_ffn_combine_meta);
-    // Moe_gating_top_k
-    ops.impl("moe_gating_top_k", &vllm_ascend::meta::moe_gating_top_k_meta);
     // Add_Rms_Norm_Bias
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
+    ops.impl("qsa_union_inputs", &vllm_ascend::meta::qsa_union_inputs_meta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
-    // npu_sign_bits_pack
-    ops.impl("npu_sign_bits_pack", &vllm_ascend::meta::npu_sign_bits_pack_meta);
-    // CopyAndExpandEagleInputs
-    ops.impl("npu_copy_and_expand_eagle_inputs", &vllm_ascend::meta::npu_copy_and_expand_eagle_inputs_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
     ops.impl("compressor", &vllm_ascend::meta::compressor_meta);
     ops.impl("compressor_metadata", &vllm_ascend::meta::compressor_metadata_meta);
     ops.impl("npu_quant_lightning_indexer_v2", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_meta);
     ops.impl("npu_quant_lightning_indexer_v2_metadata", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_metadata_meta);
+    ops.impl("npu_quant_sparse_lightning_indexer_metadata",
+             &vllm_ascend::meta::npu_quant_sparse_lightning_indexer_metadata_meta);
     ops.impl("npu_sparse_attn_sharedkv", &vllm_ascend::meta::npu_sparse_attn_sharedkv_meta);
     ops.impl("npu_sparse_attn_sharedkv_metadata", &vllm_ascend::meta::npu_sparse_attn_sharedkv_metadata_meta);
     ops.impl("npu_hc_post", &vllm_ascend::meta::npu_hc_post_meta);
@@ -1911,16 +1891,15 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("indexer_compress_epilog_v2", &vllm_ascend::meta::indexer_compress_epilog_v2_meta);
     ops.impl("npu_dequant_swiglu_quant", &vllm_ascend::meta::npu_dequant_swiglu_quant_meta);
     ops.impl("npu_scatter_nd_update_sk", &vllm_ascend::meta::npu_scatter_nd_update_sk_meta);
-    // Lightning indexer quant
-    ops.impl("npu_lightning_indexer_quant", &vllm_ascend::meta::npu_lightning_indexer_quant_meta);
     // chunk_gated_delta_rule_fwd_h_vllm
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
-    // kda_gate_cumsum_vllm
-    ops.impl("kda_gate_cumsum_vllm", &vllm_ascend::meta::kda_gate_cumsum_vllm_meta);
-    // kda_layout_swap12
-    ops.impl("kda_layout_swap12", &vllm_ascend::meta::kda_layout_swap12_meta);
+    // hisparse_resolve_residency mutates caller-owned buffers and returns no
+    // values, so the meta registration is a no-op.
+    ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
+    // indexer_region_score
+    ops.impl("npu_indexer_region_score.ids_out", &vllm_ascend::meta::npu_indexer_region_score_ids_out_meta);
 }
 }
 #endif

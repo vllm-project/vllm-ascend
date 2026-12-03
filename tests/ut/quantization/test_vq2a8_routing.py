@@ -25,7 +25,8 @@ def router_class(filename, name, base=object):
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in ("_compute_routing", "_renormalize_topk_weights", "_native_grouped_topk")
+        and node.name
+        in ("_compute_routing", "_compute_native_routing", "_renormalize_topk_weights", "_native_grouped_topk")
     ]
     scope = {"torch": torch, "F": F, "Base": base, "DEEPSEEK_V4_IMAGE_SENTINEL_COUNT": 5}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)
@@ -37,6 +38,9 @@ def router(scoring, *, fused=False, renormalize=True):
     if fused:
         cls = router_class("fused_topk_router.py", "AscendFusedTopKRouter", cls)
     owner = cls()
+    owner._expert_pool_binding = None
+    owner._use_gating_top_k_with_map = False
+    owner._get_gating_map_table = lambda: None
     owner.scoring_func = scoring
     owner.top_k = 2
     owner.renormalize = renormalize

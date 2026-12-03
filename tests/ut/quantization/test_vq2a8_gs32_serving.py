@@ -72,9 +72,19 @@ def test_gs32_server_selects_standard_operator_and_loader(modules, server_assets
 @pytest.mark.parametrize("parallel_mode", ["tp-ep", "dp-ep"])
 @pytest.mark.parametrize("method", ["auto", "allgather"])
 def test_launcher_selects_moe_communication_without_disabling_ep(modules, server_assets, parallel_mode, method):
-    command = serve.build_command(serve.parse_args(server_assets + [
-        "--parallel-mode", parallel_mode, "--ep-size", "4", "--moe-comm-method", method,
-    ]))
+    command = serve.build_command(
+        serve.parse_args(
+            server_assets
+            + [
+                "--parallel-mode",
+                parallel_mode,
+                "--ep-size",
+                "4",
+                "--moe-comm-method",
+                method,
+            ]
+        )
+    )
     config = runtime_config_from_command(command)
     config.use_v2_model_runner = True
     assert config.additional_config.get("vq2a8_moe_comm_method", "auto") == method

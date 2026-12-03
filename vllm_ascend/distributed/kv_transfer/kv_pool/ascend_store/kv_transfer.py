@@ -1,520 +1,67 @@
 from __future__ import annotations
 
 import ctypes
-import json
 import queue
 import threading
 import time
-from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import torch
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
-from vllm_ascend import envs
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionComputeStartGate
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
     require_aligned_batch_results,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
-    MemcacheBackend,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
-    LayerwiseSessionTracker,
-)
-
-# isort: off
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ChunkedTokenDatabase,
-    LayerBatchReqMeta,
-    LayerBlockRange,
-    LayerLoadTask,
-    LayerRangeReqMeta,
-    LayerTransferTask,
     ReqMeta,
-    SharedBlockData,
+    block_hash_to_str,
     get_block_hashes,
 )
 
-# isort: on
-
-_KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
 
 
-def _build_range_debug_payload(
-    direction: str,
-    layer_id: int,
+def get_bulk_by_memory_location(
+    backend: Backend,
+    keys: list[str],
+    addrs: list[list[int]],
     sizes: list[list[int]],
-    object_offsets: list[list[int]],
-    results: list[int],
-) -> dict[str, Any]:
-    nested_sizes = [[int(size) for size in key_sizes] for key_sizes in sizes]
-    return {
-        "event": "range",
-        "direction": direction,
-        "layer_id": int(layer_id),
-        "key_count": len(results),
-        "requested_bytes": [sum(key_sizes) for key_sizes in nested_sizes],
-        "sizes": nested_sizes,
-        "object_offsets": [[int(offset) for offset in key_offsets] for key_offsets in object_offsets],
-        "results": [int(result) for result in results],
-    }
+    *,
+    memory_locations: list[MemoryLocation],
+    tp_rank: int = 0,
+) -> list[int] | None:
+    """Group and rotate homogeneous batches, then restore input key order."""
+    if not len(keys) == len(addrs) == len(sizes) == len(memory_locations):
+        raise ValueError("Bulk GET requires one buffer list and memory location per key")
+    indices_by_location: dict[MemoryLocation, list[int]] = {MemoryLocation.DEVICE: [], MemoryLocation.HOST: []}
+    for index, location in enumerate(memory_locations):
+        if location not in indices_by_location:
+            raise ValueError(f"Unsupported bulk GET memory location: {location!r}")
+        indices_by_location[location].append(index)
 
-
-def _emit_range_debug_event(
-    direction: str,
-    layer_id: int,
-    sizes: list[list[int]],
-    object_offsets: list[list[int]],
-    results: list[int],
-) -> None:
-    try:
-        if not envs.VLLM_ASCEND_KVPOOL_RANGE_DEBUG:
-            return
-        payload = _build_range_debug_payload(direction, layer_id, sizes, object_offsets, results)
-        logger.info("%s %s", _KVPOOL_RANGE_DEBUG_PREFIX, json.dumps(payload, separators=(",", ":")))
-    except Exception:
-        # Debug instrumentation must never affect the transfer path.
-        pass
-
-
-def _emit_commit_debug_event(layer_id: int, key_count: int, results: list[int]) -> None:
-    try:
-        if not envs.VLLM_ASCEND_KVPOOL_RANGE_DEBUG:
-            return
-        payload = {
-            "event": "commit",
-            "layer_id": int(layer_id),
-            "key_count": int(key_count),
-            "results": [int(result) for result in results],
-        }
-        logger.info("%s %s", _KVPOOL_RANGE_DEBUG_PREFIX, json.dumps(payload, separators=(",", ":")))
-    except Exception:
-        pass
-
-
-def _circular_shift(lst: list, offset: int) -> list:
-    if not lst or offset == 0:
-        return lst
-    return lst[offset:] + lst[:offset]
-
-
-@dataclass(frozen=True)
-class _LayerRevokeTask:
-    keys: tuple[str, ...]
-
-
-class LayerBatchBuilder:
-    def __init__(
-        self,
-        token_database: ChunkedTokenDatabase,
-        page_size_bytes: int,
-        num_layers: int,
-        group_id: int = 0,
-        layer_byte_offset: int = 0,
-    ) -> None:
-        self.page_size_bytes = page_size_bytes
-        self.num_layers = num_layers
-        self.group_id = group_id
-        self.layer_byte_offset = layer_byte_offset
-        self._block_len_np = np.asarray(token_database.group_block_len[group_id], dtype=np.int64)
-        self._kv_caches_base_addr_np = np.asarray(
-            token_database.group_kv_caches_base_addr[group_id],
-            dtype=np.int64,
+    results = [-1] * len(keys)
+    for memory_location, indices in indices_by_location.items():
+        if not indices:
+            continue
+        # Start each TP rank at a different key to spread concurrent reads across the pool.
+        rotation = tp_rank % len(indices)
+        indices = indices[rotation:] + indices[:rotation]
+        batch_keys = [keys[i] for i in indices]
+        codes = backend.get(
+            batch_keys, [addrs[i] for i in indices], [sizes[i] for i in indices], memory_location=memory_location
         )
-        group_block_stride = token_database.group_block_stride.get(group_id, token_database.group_block_len[group_id])
-        self._block_stride_np = np.asarray(group_block_stride, dtype=np.int64)
-        layer_cache_entry_offsets = token_database.group_layer_cache_entry_offsets.get(group_id)
-        if layer_cache_entry_offsets is None:
-            caches_per_layer = max(1, self._block_len_np.shape[0] // max(1, num_layers))
-            layer_cache_entry_offsets = [
-                min(layer * caches_per_layer, self._block_len_np.shape[0]) for layer in range(num_layers + 1)
-            ]
-        self._layer_cache_entry_offsets_np = np.asarray(layer_cache_entry_offsets, dtype=np.int64)
-        self._block_ids_buf: np.ndarray | None = None
-        self._block_gvas_buf: np.ndarray | None = None
-
-    def _ensure_buf(self, capacity: int) -> tuple[np.ndarray, np.ndarray]:
-        if self._block_ids_buf is None or len(self._block_ids_buf) < capacity:
-            self._block_ids_buf = np.empty(capacity, dtype=np.int64)
-            self._block_gvas_buf = np.empty(capacity, dtype=np.int64)
-        assert self._block_ids_buf is not None and self._block_gvas_buf is not None
-        return self._block_ids_buf[:capacity], self._block_gvas_buf[:capacity]
-
-    @staticmethod
-    def _dedupe_transfer_blocks(
-        block_ids_arr: np.ndarray,
-        block_gvas_arr: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        if block_ids_arr.size <= 1:
-            return block_ids_arr, block_gvas_arr
-
-        block_transfer_array = np.column_stack((block_ids_arr, block_gvas_arr))
-        _, unique_indices = np.unique(
-            block_transfer_array,
-            axis=0,
-            return_index=True,
-        )
-        if unique_indices.size == block_ids_arr.size:
-            return block_ids_arr, block_gvas_arr
-
-        return (
-            block_ids_arr[unique_indices],
-            block_gvas_arr[unique_indices],
-        )
-
-    def _build_transfer_arrays(
-        self,
-        block_ids_arr: np.ndarray,
-        base_gvas_arr: np.ndarray,
-        layer_id: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
-        end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
-        layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
-        layer_block_len = self._block_len_np[base_offset:end_offset]
-        layer_block_stride = self._block_stride_np[base_offset:end_offset]
-        # Per-cache inner offsets within one layer's page: [0, len0, len0+len1, ...].
-        layer_inner_offsets = np.concatenate(
-            (np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64))
-        )
-        rank_layer_offset = self.layer_byte_offset + int(self._block_len_np[:base_offset].sum())
-        if base_gvas_arr.size > 0 and np.any(base_gvas_arr <= 0):
-            # Zero GVAs here are expected: blocks already committed in the
-            # pool or excluded by masks are intentionally not allocated.
-            # Real batch_alloc failures are logged as errors by the caller.
-            zero_count = int(np.sum(base_gvas_arr <= 0))
-            logger.debug(
-                "[KVPOOL] build_transfer layer=%d detected %d zero/negative base_gvas "
-                "(base_gvas_sample=%s); these blocks will be skipped in batch_copy",
-                layer_id,
-                zero_count,
-                base_gvas_arr[:5].tolist(),
-            )
-        logger.debug(
-            "[KVPOOL] build_transfer layer=%d page_size=%d caches_per_layer=%d "
-            "rank_layer_offset=%d layer_block_len=%s layer_inner_offsets=%s "
-            "base_gvas=%s",
-            layer_id,
-            self.page_size_bytes,
-            end_offset - base_offset,
-            rank_layer_offset,
-            layer_block_len.tolist(),
-            layer_inner_offsets.tolist(),
-            base_gvas_arr.tolist(),
-        )
-
-        addr_arr = layer_base_addrs[None, :] + block_ids_arr[:, None] * layer_block_stride[None, :]
-        size_arr = np.broadcast_to(layer_block_len, addr_arr.shape)
-        gvas_arr = base_gvas_arr[:, None] + rank_layer_offset + layer_inner_offsets[None, :]
-
-        return (
-            addr_arr.ravel(),
-            size_arr.ravel(),
-            gvas_arr.ravel(),
-        )
-
-    def _require_request_arrays(
-        self,
-        block_range: LayerBlockRange,
-        is_save: bool = True,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        request = block_range.request
-        group_id = self.group_id
-        block_ids_np: np.ndarray | None
-        block_gvas_np: np.ndarray | None
-        if is_save:
-            group_block_ids = request.block_ids_by_group_np
-            group_block_gvas = request.block_gvas_by_group_np
-            if (
-                group_block_ids is not None
-                and group_block_gvas is not None
-                and group_id < len(group_block_ids)
-                and group_id < len(group_block_gvas)
-            ):
-                block_ids_np = group_block_ids[group_id]
-                block_gvas_np = group_block_gvas[group_id]
-            else:
-                block_ids_np = request.block_ids_np
-                block_gvas_np = request.block_gvas_np
-        else:
-            group_block_ids = request.block_ids_by_group_np
-            group_block_gvas = request.load_block_gvas_by_group_np
-            if (
-                group_block_ids is not None
-                and group_block_gvas is not None
-                and group_id < len(group_block_ids)
-                and group_id < len(group_block_gvas)
-            ):
-                block_ids_np = group_block_ids[group_id]
-                block_gvas_np = group_block_gvas[group_id]
-            else:
-                block_ids_np = request.block_ids_np
-                block_gvas_np = request.load_block_gvas_np
-        if block_ids_np is None or block_gvas_np is None:
-            raise RuntimeError(
-                f"ReqMeta {'save' if is_save else 'load'} block metadata"
-                f" is not initialized for request {request.req_id}"
-            )
-        return block_ids_np, block_gvas_np
-
-    def build_shared(self, task: LayerTransferTask, is_save: bool = True) -> SharedBlockData | None:
-        """Pre-compute shared block data that is identical across all layers."""
-        if not task.block_ranges:
+        if codes is None:
             return None
-
-        if task.use_key_major_ranges:
-            return self._build_key_major_shared(task, is_save)
-
-        total = 0
-        for block_range in task.block_ranges:
-            total += block_range.end_block - block_range.start_block
-            if block_range.partial_block_index is not None:
-                total += 1
-
-        block_ids_arr, block_gvas_arr = self._ensure_buf(total)
-        req_ids: list[str] = []
-        is_last_chunks: list[bool | None] = []
-        all_save_keys: list[str] = []
-        all_load_keys: list[str] = []
-        collected_load_keys_request_ids: set[int] = set()
-        offset = 0
-
-        for block_range in task.block_ranges:
-            request = block_range.request
-            req_ids.append(request.req_id)
-            is_last_chunks.append(request.is_last_chunk)
-            if request.save_keys:
-                all_save_keys.extend(request.save_keys)
-            if request.load_keys and id(request) not in collected_load_keys_request_ids:
-                # Avoid collecting the same request's load_keys multiple times
-                collected_load_keys_request_ids.add(id(request))
-                all_load_keys.extend(request.load_keys)
-            block_ids_np, block_gvas_np = self._require_request_arrays(block_range, is_save)
-            gva_block_offset = request.gva_block_offset if is_save else request.load_gva_block_offset
-
-            num_blocks = block_range.end_block - block_range.start_block
-            if num_blocks > 0:
-                gva_start = block_range.start_block - gva_block_offset
-                gva_end = block_range.end_block - gva_block_offset
-                if gva_start < 0 or gva_end > len(block_gvas_np):
-                    raise RuntimeError(
-                        "ReqMeta GVA metadata does not cover requested block "
-                        f"range [{block_range.start_block}, {block_range.end_block}) "
-                        f"with offset {gva_block_offset}"
-                    )
-                end = offset + num_blocks
-                block_ids_arr[offset:end] = block_ids_np[block_range.start_block : block_range.end_block]
-                block_gvas_arr[offset:end] = block_gvas_np[gva_start:gva_end]
-                offset = end
-
-            if block_range.partial_block_index is not None:
-                partial_block_gva = None
-                partial_gva_per_group = (
-                    request.partial_save_gva_per_group if is_save else request.partial_load_gva_per_group
-                )
-                if task.group_id < len(partial_gva_per_group):
-                    partial_block_gva = partial_gva_per_group[task.group_id]
-                if partial_block_gva is None:
-                    partial_block_gva = request.last_block_gva
-                assert partial_block_gva is not None
-                block_ids_arr[offset] = block_ids_np[block_range.partial_block_index]
-                block_gvas_arr[offset] = partial_block_gva
-                offset += 1
-
-        block_ids_slice = block_ids_arr[:offset]
-        block_gvas_slice = block_gvas_arr[:offset]
-        valid_mask = block_gvas_slice > 0
-        if not np.all(valid_mask):
-            # Zero GVAs are the designed sentinel for blocks that are not
-            # transfer targets this step (already committed in the pool,
-            # hit-prefix blocks, or masked-out blocks). Real batch_alloc
-            # failures are logged as errors by _alloc_gvas_for_save.
-            skip_count = int(np.sum(~valid_mask))
-            logger.debug(
-                "[KVPOOL] build_shared skipping %d blocks with invalid gva (gva<=0)",
-                skip_count,
-            )
-            block_ids_slice = block_ids_slice[valid_mask]
-            block_gvas_slice = block_gvas_slice[valid_mask]
-
-        block_ids_arr, block_gvas_arr = self._dedupe_transfer_blocks(block_ids_slice, block_gvas_slice)
-
-        logger.debug(
-            "[KVPOOL] build_shared req_ids=%s block_gvas_arr=%s block_ids_arr=%s",
-            req_ids,
-            block_gvas_arr.tolist(),
-            block_ids_arr.tolist(),
-        )
-        return SharedBlockData(
-            block_ids_arr=block_ids_arr,
-            block_gvas_arr=block_gvas_arr,
-            req_ids=req_ids,
-            is_last_chunks=is_last_chunks,
-            save_keys=all_save_keys,
-            load_keys=all_load_keys,
-        )
-
-    @staticmethod
-    def _request_block_keys(
-        request: ReqMeta,
-        is_save: bool,
-    ) -> tuple[list[str | None], int, str | None]:
-        if is_save:
-            return (
-                request.save_block_keys,
-                request.save_key_block_offset,
-                request.save_last_block_key,
-            )
-        return (
-            request.load_block_keys,
-            request.load_key_block_offset,
-            request.load_last_block_key,
-        )
-
-    def _request_block_ids(self, request: ReqMeta) -> list[int]:
-        if request.block_ids_by_group_np is not None and self.group_id < len(request.block_ids_by_group_np):
-            return request.block_ids_by_group_np[self.group_id].tolist()
-        if request.block_ids_np is not None:
-            return request.block_ids_np.tolist()
-        if self.group_id < len(request.block_ids_by_group):
-            return request.block_ids_by_group[self.group_id]
-        return request.block_ids
-
-    def _build_key_major_shared(
-        self,
-        task: LayerTransferTask,
-        is_save: bool,
-    ) -> SharedBlockData:
-        """Build block-key rows shared by all backend layer ranges."""
-        block_ids: list[int] = []
-        block_keys: list[str] = []
-        req_ids: list[str] = []
-        is_last_chunks: list[bool | None] = []
-        all_load_keys: list[str] = []
-        seen_save_keys: set[str] = set()
-
-        for block_range in task.block_ranges:
-            request = block_range.request
-            req_ids.append(request.req_id)
-            is_last_chunks.append(request.is_last_chunk)
-            all_load_keys.extend(request.load_keys)
-            request_block_ids = self._request_block_ids(request)
-            if (
-                block_range.start_block < 0
-                or block_range.end_block < block_range.start_block
-                or block_range.end_block > len(request_block_ids)
-            ):
-                raise RuntimeError(
-                    "ReqMeta block metadata does not cover requested block range "
-                    f"[{block_range.start_block}, {block_range.end_block})"
-                )
-
-            request_keys, key_block_offset, last_block_key = self._request_block_keys(request, is_save)
-            key_start = block_range.start_block - key_block_offset
-            key_end = block_range.end_block - key_block_offset
-            if key_start < 0 or key_end > len(request_keys):
-                raise RuntimeError(
-                    f"ReqMeta {'save' if is_save else 'load'} block key metadata "
-                    f"does not cover requested range [{block_range.start_block}, "
-                    f"{block_range.end_block}) with offset {key_block_offset}"
-                )
-
-            for block_id, key in zip(
-                request_block_ids[block_range.start_block : block_range.end_block],
-                request_keys[key_start:key_end],
-                strict=True,
-            ):
-                if key is None or (is_save and key in seen_save_keys):
-                    continue
-                block_ids.append(block_id)
-                block_keys.append(key)
-                if is_save:
-                    seen_save_keys.add(key)
-
-            partial_block_index = block_range.partial_block_index
-            if partial_block_index is not None:
-                if partial_block_index < 0 or partial_block_index >= len(request_block_ids):
-                    raise RuntimeError(f"ReqMeta block metadata does not cover partial block {partial_block_index}")
-                if last_block_key is not None and (not is_save or last_block_key not in seen_save_keys):
-                    block_ids.append(request_block_ids[partial_block_index])
-                    block_keys.append(last_block_key)
-                    if is_save:
-                        seen_save_keys.add(last_block_key)
-
-        return SharedBlockData(
-            block_ids_arr=np.asarray(block_ids, dtype=np.int64),
-            block_gvas_arr=None,
-            block_keys=block_keys,
-            req_ids=req_ids,
-            is_last_chunks=is_last_chunks,
-            load_keys=all_load_keys,
-        )
-
-    def build_addrs(
-        self,
-        shared: SharedBlockData,
-        layer_id: int,
-    ) -> LayerBatchReqMeta | LayerRangeReqMeta:
-        """Compute per-layer addresses from pre-computed shared block data."""
-        if shared.block_keys is not None:
-            base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
-            end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
-            layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
-            layer_block_len = self._block_len_np[base_offset:end_offset]
-            layer_block_stride = self._block_stride_np[base_offset:end_offset]
-            layer_inner_offsets = np.concatenate(
-                (np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64))
-            )
-            layer_object_offset = int(self._block_len_np[:base_offset].sum())
-            offsets = (layer_object_offset + layer_inner_offsets).tolist()
-            sizes = layer_block_len.tolist()
-            all_buffers = [
-                (layer_base_addrs + block_id * layer_block_stride).tolist() for block_id in shared.block_ids_arr
-            ]
-            return LayerRangeReqMeta(
-                req_ids=shared.req_ids,
-                layer_id=layer_id,
-                block_ids=shared.block_ids_arr.tolist(),
-                keys=shared.block_keys,
-                all_buffers=all_buffers,
-                all_sizes=[sizes.copy() for _ in shared.block_ids_arr],
-                all_offsets=[offsets.copy() for _ in shared.block_ids_arr],
-                load_keys=shared.load_keys,
-            )
-
-        assert shared.block_gvas_arr is not None
-        addr_array, size_array, gvas_array = self._build_transfer_arrays(
-            shared.block_ids_arr, shared.block_gvas_arr, layer_id
-        )
-
-        return LayerBatchReqMeta(
-            req_ids=shared.req_ids,
-            layer_id=layer_id,
-            is_last_chunks=shared.is_last_chunks,
-            addr_array=addr_array,
-            size_array=size_array,
-            gvas_array=gvas_array,
-            load_keys=shared.load_keys,
-        )
-
-    def build(
-        self,
-        task: LayerTransferTask,
-        is_save: bool = True,
-    ) -> LayerBatchReqMeta | LayerRangeReqMeta | None:
-        """Full build: shared data + per-layer addresses (backward compat)."""
-        shared = self.build_shared(task, is_save)
-        if shared is None:
-            return None
-        return self.build_addrs(shared, task.layer_idx_in_group)
+        for i, code in zip(indices, require_aligned_batch_results("Bulk GET", batch_keys, codes), strict=True):
+            results[i] = code
+    return results
 
 
 class KVTransferThread(threading.Thread):
@@ -542,11 +89,14 @@ class KVTransferThread(threading.Thread):
         self.token_database = token_database
         self.num_addrs_per_block = len(token_database.group_block_len[0])
         self.done_task_lock = threading.Lock()
+        # Serialize request submission with the transition to a fatal state.
+        # Otherwise a producer can enqueue immediately after the failed
+        # consumer has drained the queue, leaving work with no live consumer.
         self._request_submit_lock = threading.Lock()
         self._stopping = threading.Event()
         self.request_queue: queue.Queue[Any] = queue.Queue()
-        self.stored_requests: defaultdict[str, int] = defaultdict(int)
         self.finished_requests: set[str] = set()
+        self.failed_requests: set[str] = set()
         self.kv_event_lock = threading.Lock()
         self.kv_events: list[BlockStored] = []
         self._fatal_error: BaseException | None = None
@@ -557,15 +107,27 @@ class KVTransferThread(threading.Thread):
         logger.error("Memcache transfer failed for requests=%s", [request.req_id for request in requests])
         for request in requests:
             request.can_save = False
+        with self.done_task_lock:
+            self.failed_requests.update(request.req_id for request in requests if len(request.block_ids_by_group) > 1)
         self.save_disabled.set()
+        self._invalidate_failed_request_blocks(requests)
+
+    def _invalidate_failed_request_blocks(self, requests: list[ReqMeta]) -> None:
         with self._invalid_block_ids_lock:
             self._invalid_block_ids.update(
                 block_id
                 for request in requests
+                if len(request.block_ids_by_group) == 1
                 for group in request.block_ids_by_group
                 for block_id in group
                 if block_id > 0
             )
+
+    def get_and_clear_failed_requests(self) -> set[str]:
+        with self.done_task_lock:
+            failed = self.failed_requests.copy()
+            self.failed_requests.clear()
+        return failed
 
     def _get_block_size(self, kv_cache_group_id: int = 0) -> int:
         if isinstance(self.block_size, list):
@@ -576,8 +138,12 @@ class KVTransferThread(threading.Thread):
 
     def add_request(self, request: Any) -> None:
         with self._request_submit_lock:
-            if not self._stopping.is_set():
-                self.request_queue.put(request)
+            if self._stopping.is_set():
+                return
+            if self._fatal_error is not None:
+                self._reject_failed_submission(request)
+                return
+            self.request_queue.put(request)
 
     def stop(self) -> None:
         with self._request_submit_lock:
@@ -588,7 +154,7 @@ class KVTransferThread(threading.Thread):
 
     def _wait_for_event(
         self,
-        event: threading.Event | AttentionComputeStartGate,
+        event: threading.Event | AttentionLoadGate,
         failure_checker: Callable[[], None] | None = None,
     ) -> bool:
         while not self._stopping.is_set():
@@ -627,24 +193,6 @@ class KVTransferThread(threading.Thread):
     def set_finished_request(self, req_id):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
-
-    def add_stored_request(self, req_id: str):
-        with self.done_task_lock:
-            self.stored_requests[req_id] += 1
-
-    def dec_stored_request(self, req_id: str):
-        with self.done_task_lock:
-            if req_id in self.stored_requests:
-                self.stored_requests[req_id] -= 1
-                return self.stored_requests[req_id]
-            return None
-
-    def try_finish_and_delete_stored_request(self, req_id: str) -> bool:
-        with self.done_task_lock:
-            if req_id in self.stored_requests and self.stored_requests[req_id] == 0:
-                del self.stored_requests[req_id]
-                return True
-            return False
 
     @staticmethod
     def _split_transfer_packets(
@@ -806,11 +354,16 @@ class KVTransferThread(threading.Thread):
         except Exception:
             pass
 
-    def run(self):
-        """Run the thread to handle KV cache transfer requests."""
+    def _initialize_for_transfer(self) -> bool:
         self._set_os_thread_name()
         self.m_store.set_device()
         self.ready_event.set()
+        return True
+
+    def run(self):
+        """Run the thread to handle KV cache transfer requests."""
+        if not self._initialize_for_transfer():
+            return
         while True:
             request_data = None
             try:
@@ -822,7 +375,12 @@ class KVTransferThread(threading.Thread):
                     continue
                 self._handle_request(request_data)
             except Exception as e:
-                self._fatal_error = e
+                with self._request_submit_lock:
+                    self._fatal_error = e
+                    try:
+                        self._handle_request_exception(request_data)
+                    except Exception:
+                        logger.exception("Failed to clean up KV transfer request after an unexpected dispatch error")
                 logger.error(
                     "Error in KVCacheTransferThread(%s). type=%s, error=%s. Check thread state and request processing.",
                     self.name,
@@ -837,6 +395,9 @@ class KVTransferThread(threading.Thread):
     def _handle_request_exception(self, request_data: Any):
         """Allow subclasses to complete queue/request bookkeeping on errors."""
         pass
+
+    def _reject_failed_submission(self, request_data: Any) -> None:
+        logger.error("Reject KV transfer submission to failed thread %s: %s", self.name, self._fatal_error)
 
     def lookup(
         self,
@@ -871,7 +432,7 @@ class KVTransferThread(threading.Thread):
         exists_states = self.lookup(keys)
         return [index for index, exists in enumerate(exists_states) if not exists]
 
-    def update_kv_event(self, event: list[BlockStored]):
+    def update_kv_event(self, event: list[BlockStored]) -> None:
         with self.kv_event_lock:
             self.kv_events.extend(event)
 
@@ -936,7 +497,19 @@ class KVCacheStoreBatch:
         self.done = threading.Event()
 
 
-class KVCacheStoreSendingThread(KVTransferThread):
+class _WholeBlockKVTransferThread(KVTransferThread):
+    """Report startup failure to the whole-block worker waiting on readiness."""
+
+    def _initialize_for_transfer(self) -> bool:
+        try:
+            return super()._initialize_for_transfer()
+        except BaseException as error:
+            self._fatal_error = error
+            self.ready_event.set()
+            return False
+
+
+class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
     def __init__(
         self,
         m_store: Backend,
@@ -953,72 +526,247 @@ class KVCacheStoreSendingThread(KVTransferThread):
         group_uses_align_state: list[bool] | None = None,
         enable_kv_event: bool = False,
         worker: Any = None,
+        sharded_mamba_group_ids: set[int] | None = None,
+        host_memory_group_ids: frozenset[int] = frozenset(),
     ):
         super().__init__(
-            m_store, token_database, block_size, tp_rank, tp_size, dcp_size, ready_event, name="KVCacheSendingThread"
+            m_store,
+            token_database,
+            block_size,
+            tp_rank,
+            tp_size,
+            dcp_size,
+            ready_event,
+            name="KVCacheSendingThread",
         )
+        self.host_memory_group_ids = host_memory_group_ids
         self.pcp_rank = pcp_rank
         self.pcp_size = pcp_size
         self.put_step = put_step
         self.kv_role = kv_role
+        # Request ids can be reused after preemption, so track each queued
+        # store generation independently.
+        self.stored_requests: dict[str, set[int]] = {}
+        self._next_local_store_job_id = -1
         self.group_uses_align_state = group_uses_align_state or []
+        self.sharded_mamba_group_ids = sharded_mamba_group_ids or set()
         self.enable_kv_event = enable_kv_event
         self.completed_events_lock = threading.Lock()
         self.completed_events: dict[int, int] = {}
         self.worker = worker
+        # Request-local durable high-water marks. They are advanced only after
+        # the backend store succeeds, so a failed range is retried on the next
+        # Decode boundary instead of being lost when scheduler metadata moves
+        # forward. Keeping this on the worker also avoids rescanning the full
+        # prefix on every successful Decode save.
+        self._saved_offsets: dict[str, int] = {}
+        # Token suffix retained only after a failed store. This lets a retry
+        # publish correct KV events without copying the full request history on
+        # the normal Decode path.
+        self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
-    def add_stored_request(self, req_id: str):
+    def lookup_store_keys(self, keys: list[str], kv_cache_group_id: int = 0) -> list[bool] | None:
+        """Return existence in the logical Decode-key domain.
+
+        A Decode consumer may expand one logical block into one key per
+        Prefill PP rank. The block is reusable only when every expanded key is
+        present; checking only ``@pp_rank:0`` would turn a partial PUT into a
+        false hit and permanently skip the missing partitions on retry.
+        Return None after logging malformed results; callers must fail the job.
+        """
+        partitions = getattr(self.token_database, "partitions", None)
+        if self.kv_role != "kv_consumer" or not keys or partitions is None or len(partitions) <= 1:
+            return [bool(value) for value in self.lookup(keys)]
+
+        empty_buffers: list[list[int]] = [[] for _ in keys]
+        expanded_keys, _, _ = self._decode_adaptor_prefill_pp(
+            keys,
+            empty_buffers,
+            empty_buffers,
+            kv_cache_group_id=kv_cache_group_id,
+        )
+        if len(expanded_keys) % len(keys) != 0:
+            logger.error(
+                "Prefill-PP key adaptor expanded %s logical keys to an invalid count %s", len(keys), len(expanded_keys)
+            )
+            return None
+        partitions_per_key = len(expanded_keys) // len(keys)
+        if partitions_per_key == 0:
+            logger.error("Prefill-PP key adaptor returned no store keys")
+            return None
+        expanded_exists = self.lookup(expanded_keys)
+        if len(expanded_exists) != len(expanded_keys):
+            logger.error(
+                "KV store returned %s lookup results for %s Prefill-PP keys", len(expanded_exists), len(expanded_keys)
+            )
+            return None
+        return [
+            all(expanded_exists[start : start + partitions_per_key])
+            for start in range(0, len(expanded_exists), partitions_per_key)
+        ]
+
+    def add_stored_request(self, req_meta: ReqMeta) -> None:
         with self.done_task_lock:
-            # A later chunk of the same request starts a new save lifecycle.
-            # Do not let a completion from an earlier chunk release it early.
-            self.finished_requests.discard(req_id)
-            self.stored_requests[req_id] += 1
+            if req_meta.store_job_id is None:
+                req_meta.store_job_id = self._next_local_store_job_id
+                self._next_local_store_job_id -= 1
+            self.finished_requests.discard(req_meta.req_id)
+            self.stored_requests.setdefault(req_meta.req_id, set()).add(req_meta.store_job_id)
 
     def add_save_batch(self, requests: list[ReqMeta]) -> KVCacheStoreBatch:
         """Queue requests followed by a fence that completes after the batch."""
         save_batch = KVCacheStoreBatch()
-        # Register the entire batch before exposing any request to the send
-        # thread. Otherwise duplicate req_ids could transiently reach zero and
-        # be reported as finished between two chunks in the same batch.
+        # The lock makes registration, queue publication, and the transition
+        # to a fatal state mutually exclusive. A failed consumer therefore
+        # either drains this complete batch or rejects it before registration.
         with self._request_submit_lock:
             if self._stopping.is_set():
                 save_batch.done.set()
                 return save_batch
+            if self._fatal_error is not None:
+                logger.error("Reject KV save batch to failed thread %s: %s", self.name, self._fatal_error)
+                # No source KV is read, but completion must release Scheduler pins.
+                # Reject without registering jobs, advancing offsets, or emitting BlockStored.
+                with self.completed_events_lock:
+                    for request in requests:
+                        if request.event_id is not None:
+                            self.completed_events[request.event_id] = self.completed_events.get(request.event_id, 0) + 1
+                save_batch.done.set()
+                return save_batch
             for request in requests:
-                self.add_stored_request(request.req_id)
+                self.add_stored_request(request)
             for request in requests:
                 self.request_queue.put(request)
             self.request_queue.put(save_batch)
         return save_batch
 
+    def is_live_store_job(self, req_meta: ReqMeta) -> bool:
+        with self.done_task_lock:
+            return req_meta.store_job_id in self.stored_requests.get(req_meta.req_id, ())
+
     def is_stored_request(self, req_id: str) -> bool:
         with self.done_task_lock:
-            return req_id in self.stored_requests
+            return bool(self.stored_requests.get(req_id))
 
     def get_stored_request_count(self, req_id: str) -> int | None:
         with self.done_task_lock:
-            return self.stored_requests.get(req_id)
+            jobs = self.stored_requests.get(req_id)
+            return None if jobs is None else len(jobs)
+
+    def get_stored_requests_snapshot(self) -> dict[str, int]:
+        with self.done_task_lock:
+            return {req_id: len(jobs) for req_id, jobs in self.stored_requests.items()}
+
+    def finish_store_job(self, req_meta: ReqMeta) -> int | None:
+        with self.done_task_lock:
+            jobs = self.stored_requests.get(req_meta.req_id)
+            if jobs is None or req_meta.store_job_id not in jobs:
+                return None
+            jobs.remove(req_meta.store_job_id)
+            remaining = len(jobs)
+            if remaining == 0:
+                del self.stored_requests[req_meta.req_id]
+            return remaining
 
     def delete_finished_stored_request(self, req_id: str):
         with self.done_task_lock:
             self.stored_requests.pop(req_id, None)
 
-    def get_completed_events(self):
-        if not self.completed_events:
+    def get_saved_offset(self, req_id: str) -> int:
+        with self.done_task_lock:
+            return self._saved_offsets.get(req_id, 0)
+
+    def record_saved_offset(self, req_meta: ReqMeta, token_len: int) -> None:
+        with self.done_task_lock:
+            if req_meta.store_job_id in self.stored_requests.get(req_meta.req_id, ()):
+                self._saved_offsets[req_meta.req_id] = max(self._saved_offsets.get(req_meta.req_id, 0), token_len)
+
+    def reset_saved_request(self, req_id: str) -> None:
+        with self.done_task_lock:
+            self._saved_offsets.pop(req_id, None)
+            self._retry_token_ids.pop(req_id, None)
+
+    def get_event_token_ids(self, req_meta: ReqMeta, start: int, end: int) -> list[int] | None:
+        if req_meta.token_ids is None:
             return None
+        token_ids_start = req_meta.save_start_token
+        token_ids = req_meta.token_ids
+        with self.done_task_lock:
+            if req_meta.store_job_id not in self.stored_requests.get(req_meta.req_id, ()):
+                return []
+            retry = self._retry_token_ids.get(req_meta.req_id)
+            if retry is not None:
+                retry_start, retry_ids = retry
+                if retry_start + len(retry_ids) == token_ids_start:
+                    token_ids_start = retry_start
+                    token_ids = retry_ids + token_ids
+        token_ids_end = token_ids_start + len(token_ids)
+        if start < token_ids_start or end > token_ids_end:
+            return []
+        return token_ids[start - token_ids_start : end - token_ids_start]
+
+    def _remember_retry_token_ids(self, req_meta: ReqMeta) -> None:
+        if not self.enable_kv_event or req_meta.token_ids is None:
+            return
+        token_ids_start = req_meta.save_start_token
+        token_ids = req_meta.token_ids.copy()
+        with self.done_task_lock:
+            if req_meta.store_job_id not in self.stored_requests.get(req_meta.req_id, ()):
+                return
+            retry = self._retry_token_ids.get(req_meta.req_id)
+            if retry is not None:
+                retry_start, retry_ids = retry
+                if retry_start + len(retry_ids) == token_ids_start:
+                    token_ids_start = retry_start
+                    token_ids = retry_ids + token_ids
+            self._retry_token_ids[req_meta.req_id] = (token_ids_start, token_ids)
+
+    def _clear_retry_token_ids(self, req_meta: ReqMeta) -> None:
+        with self.done_task_lock:
+            if req_meta.store_job_id in self.stored_requests.get(req_meta.req_id, ()):
+                self._retry_token_ids.pop(req_meta.req_id, None)
+
+    def get_completed_events(self):
         with self.completed_events_lock:
+            if not self.completed_events:
+                return None
             completed_events = self.completed_events.copy()
             self.completed_events.clear()
         return completed_events
 
     def _handle_request_exception(self, request_data: Any):
-        req_id = getattr(request_data, "req_id", None)
-        if req_id is not None:
-            with self.done_task_lock:
-                tracked_request = req_id in self.stored_requests
-            if tracked_request:
-                self.dec_stored_request(req_id)
-        self.request_queue.task_done()
+        def finish_failed_request(failed_request: Any) -> None:
+            if isinstance(failed_request, ReqMeta):
+                remaining = self.finish_store_job(failed_request)
+                if remaining == 0:
+                    self.set_finished_request(failed_request.req_id)
+                if remaining is not None and failed_request.event_id is not None:
+                    with self.completed_events_lock:
+                        self.completed_events[failed_request.event_id] = (
+                            self.completed_events.get(failed_request.event_id, 0) + 1
+                        )
+            elif isinstance(failed_request, KVCacheStoreBatch):
+                # Complete the batch fence even after a fatal dispatch error.
+                # Request fences observe _fatal_error before allowing block reuse.
+                failed_request.done.set()
+
+        # run() holds _request_submit_lock, and this thread is the only consumer.
+        # unfinished_tasks counts queued items plus the current item if unacknowledged.
+        # Equal counts mean the current item was already acknowledged; do not repeat it.
+        queued_request_count = self.request_queue.qsize()
+        current_needs_ack = self.request_queue.unfinished_tasks > queued_request_count
+        if request_data is not None:
+            finish_failed_request(request_data)
+            if current_needs_ack:
+                self.request_queue.task_done()
+        # Acknowledge each dequeued item exactly once, including batch fences.
+        for _ in range(queued_request_count):
+            try:
+                queued_request = self.request_queue.get_nowait()
+            except queue.Empty:
+                break
+            finish_failed_request(queued_request)
+            self.request_queue.task_done()
 
     def _handle_request(self, req_meta: ReqMeta | KVCacheStoreBatch):
         if isinstance(req_meta, KVCacheStoreBatch):
@@ -1028,14 +776,21 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
         if self.worker is not None and getattr(self.worker, "tp_mismatch", False):
             req_id = req_meta.req_id
+            tracked_request = self.is_live_store_job(req_meta)
             try:
-                self.worker._store_kv_tp_mismatch(req_meta)
+                succeeded = self.worker._store_kv_tp_mismatch(req_meta)
+                if tracked_request:
+                    if succeeded is True:
+                        self.record_saved_offset(req_meta, req_meta.token_len_chunk)
+                        self._clear_retry_token_ids(req_meta)
+                    else:
+                        self._remember_retry_token_ids(req_meta)
             except Exception:
+                self._remember_retry_token_ids(req_meta)
                 logger.exception("Failed to store KV cache for TP-mismatch request %s", req_id)
             finally:
-                remaining = self.get_stored_request_count(req_id)
-                if remaining == 0:
-                    self.delete_finished_stored_request(req_id)
+                remaining = self.finish_store_job(req_meta) if tracked_request else None
+                if tracked_request and remaining == 0:
                     self.set_finished_request(req_id)
                 if req_meta.event_id is not None:
                     with self.completed_events_lock:
@@ -1046,30 +801,159 @@ class KVCacheStoreSendingThread(KVTransferThread):
         req_id = req_meta.req_id
         tracked_request = False
         try:
-            with self.done_task_lock:
-                tracked_request = req_id in self.stored_requests
+            tracked_request = self.is_live_store_job(req_meta)
             if not tracked_request:
                 return
-            self._handle_stored_request(req_meta)
+            # Only explicit success may advance the saved offset; failures return False.
+            succeeded = self._handle_stored_request(req_meta)
+            if succeeded is True:
+                self.record_saved_offset(req_meta, req_meta.token_len_chunk)
+                self._clear_retry_token_ids(req_meta)
+            else:
+                self._remember_retry_token_ids(req_meta)
         except Exception:
+            self._remember_retry_token_ids(req_meta)
             logger.exception("Failed to store KV cache for request %s", req_id)
         finally:
-            remaining = self.dec_stored_request(req_id) if tracked_request else None
+            remaining = self.finish_store_job(req_meta) if tracked_request else None
             if tracked_request and remaining == 0:
-                self.delete_finished_stored_request(req_id)
                 self.set_finished_request(req_id)
             if req_meta.event_id is not None:
                 with self.completed_events_lock:
                     self.completed_events[req_meta.event_id] = 1
             self.request_queue.task_done()
 
-    def _handle_stored_request(self, req_meta: ReqMeta):
-        """Store missing KV chunks for one request."""
-        if req_meta.can_save is False:
+    def _store_boundary_puts(self, req_meta: ReqMeta) -> bool:
+        """Store complete pages/checkpoints under their exact boundary keys."""
+        current_event = req_meta.current_event
+        # A boundary value is a complete physical page/checkpoint, keyed by
+        # its logical hash boundary. Never slice a head-major page by bytes.
+        if current_event is not None:
+            current_event.synchronize()
+        boundary_values = {}
+        assert req_meta.boundary_puts is not None
+        for group, block, boundary in req_meta.boundary_puts:
+            if block <= 0 or boundary <= 0 or boundary % self.token_database.hash_block_size:
+                raise ValueError("Invalid Core boundary-state handoff")
+            index = boundary // self.token_database.hash_block_size - 1
+            if index >= len(req_meta.block_hashes):
+                raise ValueError("Boundary state has no committed hash")
+            key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
+            page = self._get_block_size(group)
+            addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
+            if not addrs or len(addrs) != len(sizes):
+                raise ValueError("Boundary state has no transferable buffers")
+            boundary_values[key] = (addrs, sizes)
+        keys = list(boundary_values)
+        missing_indices = self._get_missing_indices(keys)
+        if not missing_indices:
+            return True
+        keys = [keys[index] for index in missing_indices]
+        adds = [boundary_values[key][0] for key in keys]
+        sizes = [boundary_values[key][1] for key in keys]
+        result = self.m_store.put(keys, adds, sizes)
+        if isinstance(result, list):
+            if len(result) != len(keys) or not all(result):
+                return False
+        elif result is False:
+            return False
+        return True
+
+    def _build_cpu_stored_events(
+        self,
+        req_meta: ReqMeta,
+        group_id: int,
+        token_len: int,
+        stored_ranges: list[tuple[int, int]],
+    ) -> list[BlockStored]:
+        """Build one event per complete grain covered by these stored ranges.
+
+        A grain is included only when one range covers it fully, so a TP shard
+        cannot advertise another worker's unfinished blocks. Parent hashes stay
+        on the global chain. ``block_size`` is this group's store grain, the
+        same span as ``token_ids``. ``group_idx`` selects the replication
+        factor the scheduler uses to wait for the other writers of this block.
+        """
+        group_block_size = self._get_block_size(group_id)
+        if group_block_size <= 0 or token_len < group_block_size:
+            return []
+        hash_block_size = getattr(self.token_database, "hash_block_size", group_block_size)
+        try:
+            grouped_hashes = get_block_hashes(
+                req_meta.block_hashes,
+                group_block_size,
+                hash_block_size,
+            )
+        except AssertionError:
+            return []
+        all_hashes = [maybe_convert_block_hash(block_hash) for block_hash in grouped_hashes]
+        num_blocks = min(token_len // group_block_size, len(all_hashes))
+        stored_blocks = {
+            block_idx
+            for start, end in stored_ranges
+            for block_idx in range(
+                max(0, (start + group_block_size - 1) // group_block_size),
+                min(end // group_block_size, num_blocks),
+            )
+        }
+        stored_events: list[BlockStored] = []
+        for block_idx in sorted(stored_blocks):
+            start = block_idx * group_block_size
+            end = start + group_block_size
+            stored_event = BlockStored(
+                block_hashes=[all_hashes[block_idx]],
+                parent_block_hash=all_hashes[block_idx - 1] if block_idx > 0 else None,
+                token_ids=self.get_event_token_ids(req_meta, start, end),
+                block_size=group_block_size,
+                lora_id=None,
+                medium="cpu",
+                lora_name=None,
+                group_idx=group_id,
+            )
+            stored_events.append(stored_event)
+            logger.debug("Built kv cache event '%s'", stored_event)
+        return stored_events
+
+    def _record_cpu_store_events(
+        self,
+        req_meta: ReqMeta,
+        group_id: int,
+        token_len: int,
+        stored_ranges: list[tuple[int, int]],
+    ) -> None:
+        """Queue events for the complete grains in these stored ranges."""
+        if not self.enable_kv_event or not stored_ranges:
             return
+        stored_events = self._build_cpu_stored_events(
+            req_meta,
+            group_id,
+            token_len,
+            stored_ranges,
+        )
+        if stored_events:
+            self.update_kv_event(stored_events)
+
+    def _tp_replicas(self, group_id: int) -> int:
+        """Number of TP replicas used to distribute this group's block writes.
+
+        ``put_step`` splits blocks across KV-head replicas. DCP and align-state
+        Mamba groups keep every TP rank on the same blocks. KVPP forces
+        ``put_step`` to 1, so each worker keeps the same logical blocks.
+        """
+        align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+        if self.dcp_size > 1 or align_state_group:
+            return 1
+        return self.put_step
+
+    def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
+        """Store missing KV chunks; log validation/PUT failures and return False."""
+        if req_meta.can_save is False:
+            return False
         token_len = req_meta.token_len_chunk
         req_id = req_meta.req_id
         current_event = req_meta.current_event
+        if req_meta.boundary_puts and not self._store_boundary_puts(req_meta):
+            return False
         try:
             store_masks = self.token_database.store_mask(token_len, req_meta.num_prompt_tokens)
         except AssertionError as exc:
@@ -1086,11 +970,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if load_spec is not None
             else 0
         )
+        save_start_token = self.get_saved_offset(req_id)
 
-        def should_skip(start: int, end: int) -> bool:
+        def should_skip(start: int, end: int, group_save_start: int) -> bool:
+            # This is the worker's durable high-water mark and intentionally
+            # may lag ReqMeta.save_start_token. In Decode-only mode the first
+            # job therefore checks the complete prefix and can restore missing
+            # ancestors of the new Decode block. After a successful store it
+            # advances, avoiding a full-prefix lookup on later boundaries.
+            if end <= group_save_start:
+                return True
             return skip_end > skip_start and start >= skip_start and end <= skip_end
 
-        for group_id in req_meta.kv_cache_group_ids or [0]:
+        group_ids = self.token_database.project_group_ids(req_meta.kv_cache_group_ids or [0])
+        for group_id in group_ids:
             group_block_size = self._get_block_size(group_id)
 
             group_store_mask = (
@@ -1102,26 +995,33 @@ class KVCacheStoreSendingThread(KVTransferThread):
             starts: list[int] = []
             ends: list[int] = []
             keys: list[str] = []
-            block_hashes = []
             key_block_ids: list[int] = []
             block_ids = req_meta.block_ids_by_group[group_id]
             skip_null_blocks = self._skip_null_blocks(req_meta, group_id)
             align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+            # Align-state slots below the saved extent can become valid later.
+            save_start = 0 if align_state_group else save_start_token
 
             def chunk_filter(
                 start: int,
                 group_block_size=group_block_size,
+                save_start=save_start,
             ) -> bool:
-                # Request progress is not a durable save watermark on this branch.
-                return not should_skip(start, start + group_block_size)
+                return not should_skip(start, start + group_block_size, save_start)
 
-            tp_replicas = self.put_step if self.dcp_size <= 1 and not align_state_group else 1
+            tp_replicas = self._tp_replicas(group_id)
             # PCP=2, TP=4, KV heads=2, tp_replicas=2:
             # PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
             #  0        0 / 2            0      0, 4, ...
             #  0        1 / 3            1      1, 5, ...
             #  1        0 / 2            2      2, 6, ...
             #  1        1 / 3            3      3, 7, ...
+            if group_id in self.sharded_mamba_group_ids:
+                # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
+                shard_rank, shard_size = 0, 1
+            else:
+                shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+                shard_size = self.pcp_size * tp_replicas
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,
@@ -1129,11 +1029,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 kv_cache_group_id=group_id,
                 skip_null_blocks=skip_null_blocks,
                 chunk_filter=chunk_filter,
-                shard_rank=self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas,
-                shard_size=self.pcp_size * tp_replicas,
+                shard_rank=shard_rank,
+                shard_size=shard_size,
                 chunk_mask=group_store_mask,
             )
-            for start, end, key, block_hash, block_id in iterator:
+            for start, end, key, _block_hash, block_id in iterator:
                 # SWA may have freed an older block before this asynchronous
                 # save runs. Its slot is then the null block (id 0), whose
                 # address must never be published under the old key.
@@ -1142,20 +1042,26 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 starts.append(start)
                 ends.append(end)
                 keys.append(key)
-                if self.enable_kv_event:
-                    block_hashes.append(block_hash)
                 key_block_ids.append(block_id)
 
             if not keys:
                 continue
-            missing_indices = self._get_missing_indices(keys, require_exists_check=self.enable_kv_event)
+            partitions = getattr(self.token_database, "partitions", None)
+            if self.kv_role == "kv_consumer" and partitions is not None and len(partitions) > 1:
+                # Decode consumers split one logical block across Prefill PP
+                # ranks. A partial prior PUT must be retried, so require every
+                # partition key to exist before skipping the logical block.
+                exists_states = self.lookup_store_keys(keys, kv_cache_group_id=group_id)
+                if exists_states is None:
+                    return False
+                missing_indices = [index for index, exists in enumerate(exists_states) if not exists]
+            else:
+                missing_indices = self._get_missing_indices(keys, require_exists_check=self.enable_kv_event)
             if not missing_indices:
                 continue
             starts = [starts[index] for index in missing_indices]
             ends = [ends[index] for index in missing_indices]
             keys = [keys[index] for index in missing_indices]
-            if self.enable_kv_event:
-                block_hashes = [block_hashes[index] for index in missing_indices]
             key_block_ids = [key_block_ids[index] for index in missing_indices]
 
             logger.debug(
@@ -1167,15 +1073,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
             )
             addrs = []
             sizes = []
-            stored_events: list[BlockStored] = []
-            all_hashes = []
-            if self.enable_kv_event:
-                group_block_hashes = get_block_hashes(
-                    req_meta.block_hashes,
-                    group_block_size,
-                    getattr(self.token_database, "hash_block_size", group_block_size),
-                )
-                all_hashes = [maybe_convert_block_hash(bh) for bh in group_block_hashes]
             logger.debug(
                 "KV pool put request=%s group=%d token_len=%d keys=%d sample_keys=%s",
                 req_id,
@@ -1184,6 +1081,10 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 len(keys),
                 keys[:3],
             )
+            stored_ranges: list[tuple[int, int]] = []
+            prepared_keys: list[str] = []
+            prepared_addrs: list[list[int]] = []
+            prepared_sizes: list[list[int]] = []
             for index, start in enumerate(starts):
                 addr, size, _ = self._prepare_value(
                     start,
@@ -1192,33 +1093,32 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     kv_cache_group_id=group_id,
                     block_id=key_block_ids[index],
                 )
-                addrs.append(addr)
-                sizes.append(size)
-                if self.enable_kv_event:
-                    token_ids = req_meta.token_ids[start : ends[index]] if req_meta.token_ids is not None else None
-                    block_size = (
-                        req_meta.original_block_size[group_id]
-                        if isinstance(req_meta.original_block_size, list)
-                        else req_meta.original_block_size
+                if not addr or not size:
+                    pp_rank = (
+                        self.token_database.metadata[group_id].pp_rank
+                        if group_id < len(self.token_database.metadata)
+                        else "unknown"
                     )
-                    if block_size is not None:
-                        block_idx = start // group_block_size
-                        if block_idx >= len(all_hashes):
-                            continue
-                        current_hash = all_hashes[block_idx]
-                        parent_hash = all_hashes[block_idx - 1] if block_idx > 0 else None
-                        stored_event = BlockStored(
-                            block_hashes=[current_hash],
-                            parent_block_hash=parent_hash,
-                            token_ids=token_ids,
-                            block_size=block_size,
-                            lora_id=None,
-                            medium="cpu",
-                            lora_name=None,
-                        )
-                        stored_events.append(stored_event)
-                        logger.debug("Added kv cache event '%s' to kv cache events queue", stored_event)
+                    logger.warning(
+                        "Skipping KV pool key without local descriptors: request=%s group=%d pp_rank=%s key=%s",
+                        req_id,
+                        group_id,
+                        pp_rank,
+                        keys[index],
+                    )
+                    continue
+                stored_ranges.append((start, ends[index]))
+                prepared_keys.append(keys[index])
+                prepared_addrs.append(addr)
+                prepared_sizes.append(size)
 
+            keys = prepared_keys
+            addrs = prepared_addrs
+            sizes = prepared_sizes
+            if not keys:
+                continue
+
+            logical_key_count = len(keys)
             if self.kv_role == "kv_consumer":
                 keys, addrs, sizes = self._decode_adaptor_prefill_pp(
                     keys,
@@ -1226,15 +1126,53 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     sizes,
                     kv_cache_group_id=group_id,
                 )
+            if not keys or len(keys) % logical_key_count != 0:
+                logger.error(
+                    "Invalid PP key expansion for request %s: logical=%d physical=%d",
+                    req_id,
+                    logical_key_count,
+                    len(keys),
+                )
+                return False
             if current_event is not None:
                 current_event.synchronize()
-            if self.m_store.put(keys, addrs, sizes) is False:
-                return
-            if self.enable_kv_event and stored_events:
-                self.update_kv_event(stored_events)
+                # This request's readiness event covers all subsequent group PUTs.
+                current_event = None
+            put_result: bool | list[bool] | None
+            if self.host_memory_group_ids:
+                memory_location = (
+                    MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
+                )
+                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                if put_result is None:
+                    logger.error("KV store returned no bulk PUT status for request %s", req_id)
+                    return False
+            else:
+                put_result = self.m_store.put(keys, addrs, sizes)
+            if isinstance(put_result, list):
+                if len(put_result) != len(keys):
+                    logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
+                    return False
+                if not all(put_result):
+                    # PP expansion keeps each logical key's physical keys
+                    # contiguous. Publish only fully stored logical blocks.
+                    physical_keys_per_logical = len(put_result) // logical_key_count
+                    successful_ranges = [
+                        stored_range
+                        for index, stored_range in enumerate(stored_ranges)
+                        if all(put_result[index * physical_keys_per_logical : (index + 1) * physical_keys_per_logical])
+                    ]
+                    self._record_cpu_store_events(req_meta, group_id, token_len, successful_ranges)
+                    logger.error("KV store backend partially failed to put request %s", req_id)
+                    return False
+            elif put_result is False:
+                logger.error("KV store backend failed to put request %s", req_id)
+                return False
+            self._record_cpu_store_events(req_meta, group_id, token_len, stored_ranges)
+        return True
 
 
-class KVCacheStoreRecvingThread(KVTransferThread):
+class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
     def __init__(
         self,
         m_store: Backend,
@@ -1248,6 +1186,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         invalid_block_ids_lock: threading.Lock | None = None,
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
+        host_memory_group_ids: frozenset[int] = frozenset(),
     ):
         super().__init__(
             m_store,
@@ -1259,10 +1198,53 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             ready_event,
             name="KVCacheStoreRecvingThread",
         )
+        self.host_memory_group_ids = host_memory_group_ids
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
         self._record_operation_cb = record_operation
+
+    def _handle_request_exception(self, request_data: ReqMeta) -> None:
+        # run() holds the submission lock, and _handle_request already
+        # acknowledged the current item in its finally block.
+        failed = [request_data]
+        while True:
+            try:
+                queued = self.request_queue.get_nowait()
+            except queue.Empty:
+                break
+            if queued is not None:
+                failed.append(queued)
+            self.request_queue.task_done()
+        self._finish_failed_receives(failed)
+
+    def _reject_failed_submission(self, request_data: ReqMeta) -> None:
+        super()._reject_failed_submission(request_data)
+        self._finish_failed_receives([request_data])
+
+    def _finish_failed_receives(self, requests: list[ReqMeta]) -> None:
+        logger.error("KV pool receive failed for requests=%s", [request.req_id for request in requests])
+        for request in requests:
+            request.can_save = False
+        self.save_disabled.set()
+        self._invalidate_failed_request_blocks(requests)
+        # Publish failure and receive completion together for scheduler polling.
+        with self.done_task_lock:
+            self.failed_requests.update(request.req_id for request in requests if len(request.block_ids_by_group) > 1)
+            self.finished_requests.update(request.req_id for request in requests)
+
+    def get_and_clear_receive_results(
+        self, loading_req_ids: set[str], preempted_req_ids: set[str]
+    ) -> tuple[set[str], set[str]]:
+        """Consume each completed receive with its failure status under the same lock."""
+        with self.done_task_lock:
+            self.finished_requests.difference_update(preempted_req_ids)
+            self.failed_requests.difference_update(preempted_req_ids)
+            finished = self.finished_requests & loading_req_ids
+            failed = self.failed_requests & finished
+            self.finished_requests.difference_update(finished)
+            self.failed_requests.difference_update(failed)
+        return finished, failed
 
     def _handle_request(self, req_meta: ReqMeta):
         try:
@@ -1284,16 +1266,19 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     mask_num,
                 )
                 if loaded is False:
-                    self._mark_failed_requests([req_meta])
-                self.set_finished_request(req_id)
+                    self._finish_failed_receives([req_meta])
+                else:
+                    self.set_finished_request(req_id)
                 return
 
             addr_list = []
             size_list = []
             key_list = []
             block_id_list: list[int] = []
-            group_ids = req_meta.kv_cache_group_ids or [0]
+            memory_locations: list[MemoryLocation] | None = [] if self.host_memory_group_ids else None
+            group_ids = self.token_database.project_group_ids(req_meta.kv_cache_group_ids or [0])
             load_masks = self.token_database.load_mask(req_meta.block_hashes, token_len)
+            tail_boundaries = {boundary.group_id: boundary.num_tokens for boundary in load_spec.tail_key_boundaries}
             for group_id in group_ids:
                 block_ids = req_meta.block_ids_by_group[group_id]
                 group_block_size = self._get_block_size(group_id)
@@ -1310,6 +1295,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     kv_cache_group_id=group_id,
                     skip_null_blocks=self._skip_null_blocks(req_meta, group_id),
                     chunk_filter=chunk_filter,
+                    tail_key_boundary=tail_boundaries.get(group_id),
                 )
                 for start, end, key, _block_hash, block_id in token_iter:
                     addr, size, block_id = self._prepare_value(
@@ -1323,958 +1309,70 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     addr_list.append(addr)
                     size_list.append(size)
                     block_id_list.append(block_id)
+                    if memory_locations is not None:
+                        memory_locations.append(
+                            MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
+                        )
             if not key_list:
                 self.set_finished_request(req_id)
                 return
-            key_list_c = key_list[self.tp_rank % len(key_list) :] + key_list[: self.tp_rank % len(key_list)]
-            addr_list_c = addr_list[self.tp_rank % len(addr_list) :] + addr_list[: self.tp_rank % len(addr_list)]
-            size_list_c = size_list[self.tp_rank % len(size_list) :] + size_list[: self.tp_rank % len(size_list)]
-            block_id_list_c = (
-                block_id_list[self.tp_rank % len(block_id_list) :] + block_id_list[: self.tp_rank % len(block_id_list)]
-            )
+            # With explicit memory locations, rotate keys within each group and restore input order.
+            # Otherwise rotate the whole batch together with its block IDs.
+            rotation = self.tp_rank % len(key_list)
+            if memory_locations is None and rotation:
+                key_list = key_list[rotation:] + key_list[:rotation]
+                addr_list = addr_list[rotation:] + addr_list[:rotation]
+                size_list = size_list[rotation:] + size_list[:rotation]
+                block_id_list = block_id_list[rotation:] + block_id_list[:rotation]
             logger.debug(
                 "KV pool async recv calls backend get request=%s token_len=%d groups=%s keys=%d sample_keys=%s",
                 req_id,
                 token_len,
-                req_meta.kv_cache_group_ids or [0],
-                len(key_list_c),
-                key_list_c[:3],
+                group_ids,
+                len(key_list),
+                key_list[:3],
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            if memory_locations is None:
+                ret = self.m_store.get(key_list, addr_list, size_list)
+            else:
+                ret = get_bulk_by_memory_location(
+                    self.m_store,
+                    key_list,
+                    addr_list,
+                    size_list,
+                    tp_rank=self.tp_rank,
+                    memory_locations=memory_locations,
+                )
             if self._record_operation_cb is not None:
                 self._record_operation_cb(
                     "load_get",
                     time.perf_counter() - load_get_start,
-                    len(key_list_c),
+                    len(key_list),
                 )
-            if isinstance(self.m_store, MemcacheBackend) and (
-                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
+            # A hybrid request must acknowledge a failed import as a unit.
+            if (
+                memory_locations is not None
+                or len(req_meta.block_ids_by_group) > 1
+                or getattr(self.m_store, "strict_get_results", False) is True
             ):
-                self._mark_failed_requests([req_meta])
-                self.set_finished_request(req_id)
-                return
-            if ret is not None and any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    ret,
-                )
-                if len(req_meta.block_ids_by_group) == 1:
-                    with self._invalid_block_ids_lock:
-                        self._invalid_block_ids.update(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        req_id,
-                        missing_block_ids,
-                    )
-            elif ret is None:
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    [1] * len(block_id_list_c),
-                )
-                if len(req_meta.block_ids_by_group) == 1:
-                    with self._invalid_block_ids_lock:
-                        self._invalid_block_ids.update(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        req_id,
-                        missing_block_ids,
-                    )
+                if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
+                    self._finish_failed_receives([req_meta])
+                    return
+            elif ret is None or any(r != 0 for r in ret):
+                missing_block_ids = record_failed_blocks(block_id_list, ret if ret is not None else [1] * len(key_list))
+                with self._invalid_block_ids_lock:
+                    self._invalid_block_ids.update(missing_block_ids)
             logger.debug(
                 "KV pool async recv backend get returned request=%s token_len=%d groups=%s keys=%d",
                 req_id,
                 token_len,
-                req_meta.kv_cache_group_ids or [0],
-                len(key_list_c),
+                group_ids,
+                len(key_list),
             )
             self.set_finished_request(req_id)
         finally:
             self.request_queue.task_done()
-
-
-class KVCacheStoreKeyLayerSendingThread(KVTransferThread):
-    def __init__(
-        self,
-        m_store: Backend,
-        token_database: ChunkedTokenDatabase,
-        block_size: int,
-        tp_rank: int,
-        tp_size: int,
-        dcp_size: int,
-        put_step: int,
-        ready_event: threading.Event,
-        num_layers: int,
-        layer_save_finished_events: list[threading.Event],
-        sync_save_events: list[torch.npu.Event],
-        layer_offset: int = 0,
-    ):
-        super().__init__(
-            m_store,
-            token_database,
-            block_size,
-            tp_rank,
-            tp_size,
-            dcp_size,
-            ready_event,
-            name="KVCacheStoreKeyLayerSendingThread",
-        )
-        self.final_layer_id = num_layers - 1
-        self.layer_offset = layer_offset
-        self.put_step = put_step
-        self.layer_save_finished_events = layer_save_finished_events
-        self.sync_save_events = sync_save_events
-
-    def build_cached_process_tokens(self, task: LayerTransferTask) -> dict[int, list[tuple[int, int, list]]] | None:
-        """Pre-compute process_tokens results for all layers (Key path).
-
-        Returns a dict mapping block_range index to a list of
-        (start, end, key_all_layers) tuples, where key_all_layers is the
-        result of key.split_layers().
-        """
-        if not task.block_ranges:
-            return None
-
-        group_block_size = self._get_block_size(0)
-        cache: dict[int, list[tuple[int, int, list]]] = {}
-
-        for br_idx, block_range in enumerate(task.block_ranges):
-            request = block_range.request
-            mask_num = request.save_start_token // group_block_size * group_block_size
-            entries = []
-            for start, end, key in self.token_database.process_tokens(
-                request.save_end_token,
-                request.block_hashes,
-                mask_num,
-            ):
-                block_index = start // group_block_size
-                if block_index < block_range.start_block or block_index >= block_range.end_block:
-                    continue
-                key_all = key.split_layers(self.final_layer_id + 1, self.layer_offset)
-                entries.append((start, end, key_all))
-            cache[br_idx] = entries
-
-        return cache
-
-    def _handle_request(  # type: ignore[override]
-        self, transfer_tasks: list[LayerTransferTask]
-    ):
-        if len(transfer_tasks) == 0:
-            self.request_queue.task_done()
-            return
-        if len(transfer_tasks) > 1:
-            raise ValueError(f"Expected at most one layer transfer task, got {len(transfer_tasks)}")
-
-        transfer_task = transfer_tasks[0]
-        layer_id = transfer_task.layer_id
-        key_list = []
-        addr_list = []
-        size_list = []
-        req_ids = []
-        is_last_chunks = []
-
-        # Reuse pre-computed process_tokens results if available
-        cached_tokens = transfer_task.cached_process_tokens
-
-        for br_idx, block_range in enumerate(transfer_task.block_ranges):
-            request = block_range.request
-            req_ids.append(request.req_id)
-            is_last_chunks.append(request.is_last_chunk)
-            starts = []
-            ends = []
-            keys = []
-            group_block_size = self._get_block_size(0)
-
-            if cached_tokens is not None:
-                # Fast path: reuse cached (start, end, key_all) tuples
-                for start, end, key_all in cached_tokens[br_idx]:
-                    block_index = start // group_block_size
-                    if block_index < block_range.start_block or block_index >= block_range.end_block:
-                        continue
-                    starts.append(start)
-                    ends.append(end)
-                    keys.append(key_all[layer_id])
-            else:
-                mask_num = request.save_start_token // group_block_size * group_block_size
-                for start, end, key in self.token_database.process_tokens(
-                    request.save_end_token,
-                    request.block_hashes,
-                    mask_num,
-                ):
-                    block_index = start // group_block_size
-                    if block_index < block_range.start_block or block_index >= block_range.end_block:
-                        continue
-                    starts.append(start)
-                    ends.append(end)
-                    keys.append(key.split_layers(self.final_layer_id + 1, self.layer_offset)[layer_id])
-
-            if not self.dcp_size > 1:
-                starts = starts[self.tp_rank % self.put_step :: self.put_step]
-                ends = ends[self.tp_rank % self.put_step :: self.put_step]
-                keys = keys[self.tp_rank % self.put_step :: self.put_step]
-
-            for index, key in enumerate(keys):
-                key_list.append(key.to_string())
-                addr, size, _ = self.token_database.prepare_value_layer(
-                    starts[index],
-                    ends[index],
-                    request.block_ids,
-                    layer_id,
-                )
-                addr_list.append(addr)
-                size_list.append(size)
-
-        for req_id in req_ids:
-            self.dec_stored_request(req_id)
-
-        if key_list:
-            missing_indices = self._get_missing_indices(key_list)
-            keys_to_put = [key_list[index] for index in missing_indices]
-            addrs_to_put = [addr_list[index] for index in missing_indices]
-            sizes_to_put = [size_list[index] for index in missing_indices]
-            if keys_to_put:
-                self.sync_save_events[layer_id].synchronize()
-                self.m_store.put(keys_to_put, addrs_to_put, sizes_to_put)
-
-        if layer_id == self.final_layer_id:
-            for req_id, is_last_chunk in zip(req_ids, is_last_chunks):
-                if is_last_chunk and self.try_finish_and_delete_stored_request(req_id):
-                    self.set_finished_request(req_id)
-
-        assert not self.layer_save_finished_events[layer_id].is_set(), f"thread: {layer_id} save failed "
-        logger.debug("Key-based layer save event set: layer %d", layer_id)
-        self.layer_save_finished_events[layer_id].set()
-        transfer_tasks.clear()
-        self.request_queue.task_done()
-
-
-class KVCacheStoreKeyLayerRecvingThread(KVTransferThread):
-    def __init__(
-        self,
-        m_store: Backend,
-        token_database: ChunkedTokenDatabase,
-        block_size: int,
-        tp_rank: int,
-        tp_size: int,
-        dcp_size: int,
-        ready_event: threading.Event,
-        get_event: threading.Event,
-        layer_load_finished_events: list[threading.Event],
-        layer_save_finished_events: list[threading.Event],
-        num_layers: int,
-        layer_offset: int = 0,
-    ):
-        super().__init__(
-            m_store,
-            token_database,
-            block_size,
-            tp_rank,
-            tp_size,
-            dcp_size,
-            ready_event,
-            name="KVCacheStoreKeyLayerRecvingThread",
-        )
-        self.get_event = get_event
-        self.layer_load_finished_events = layer_load_finished_events
-        self.layer_save_finished_events = layer_save_finished_events
-        self.final_layer_id = num_layers - 1
-        self.layer_offset = layer_offset
-
-    def _wait_for_save(self, layer_id: int) -> bool:
-        if not self._wait_for_event(self.layer_save_finished_events[layer_id]):
-            return False
-        logger.debug("Key-based layer save event cleared: layer %d", layer_id)
-        self.layer_save_finished_events[layer_id].clear()
-        return True
-
-    def _handle_request(  # type: ignore[override]
-        self, data: LayerLoadTask
-    ):
-        wait_for_save = data.wait_for_save_layer
-        layer_id = data.layer_id
-        if wait_for_save is not None and not self._wait_for_save(wait_for_save):
-            data.transfer_tasks.clear()
-
-        if data.attention_start_gate is not None:
-            if not self._wait_for_event(data.attention_start_gate):
-                data.transfer_tasks.clear()
-
-        key_list = []
-        addr_list = []
-        size_list = []
-        req_ids = []
-        is_last_chunks = []
-        if len(data.transfer_tasks) > 1:
-            raise ValueError(f"Expected at most one layer transfer task, got {len(data.transfer_tasks)}")
-        if data.transfer_tasks:
-            transfer_task = data.transfer_tasks[0]
-            for block_range in transfer_task.block_ranges:
-                request = block_range.request
-                req_ids.append(request.req_id)
-                is_last_chunks.append(request.is_last_chunk)
-                for block_index in range(block_range.start_block, block_range.end_block):
-                    if block_index >= len(request.block_hashes):
-                        continue
-                    block_hash = request.block_hashes[block_index]
-                    chunk_hash = block_hash if isinstance(block_hash, str) else block_hash.hex()
-                    key = self.token_database._make_key_by_hash(
-                        chunk_hash,
-                    ).split_layers(self.final_layer_id + 1, self.layer_offset)[layer_id]
-                    group_block_size = self._get_block_size(0)
-                    start = block_index * group_block_size
-                    end = start + group_block_size
-                    addr, size, _ = self.token_database.prepare_value_layer(
-                        start,
-                        end,
-                        request.block_ids,
-                        layer_id,
-                    )
-                    key_list.append(key.to_string())
-                    addr_list.append(addr)
-                    size_list.append(size)
-
-        if key_list:
-            shift = (self.tp_rank * len(key_list)) // self.tp_size
-            key_list_c = _circular_shift(key_list, shift)
-            addr_list_c = _circular_shift(addr_list, shift)
-            size_list_c = _circular_shift(size_list, shift)
-            self.m_store.get(key_list_c, addr_list_c, size_list_c)
-
-        if layer_id == self.final_layer_id:
-            for req_id, is_last_chunk in zip(req_ids, is_last_chunks):
-                if is_last_chunk:
-                    self.set_finished_request(req_id)
-
-        assert not self.layer_load_finished_events[layer_id].is_set(), f"thread: {layer_id} load failed "
-        logger.debug("Key-based layer load event set: layer %d", layer_id)
-        self.layer_load_finished_events[layer_id].set()
-        data.transfer_tasks.clear()
-        self.request_queue.task_done()
-        self.get_event.set()
-
-
-class KVCacheStoreLayerSendingThread(KVTransferThread):
-    def __init__(
-        self,
-        m_store: Backend,
-        token_database: ChunkedTokenDatabase,
-        block_size: int | list[int],
-        tp_rank: int,
-        tp_size: int,
-        dcp_size: int,
-        page_size_bytes: int,
-        ready_event: threading.Event,
-        num_layers: int,
-        layer_save_finished_events: list[threading.Event],
-        sync_save_events: list[torch.npu.Event],
-        max_transfer_blocks: int = 0,
-        max_transfer_bytes: int = 0,
-        group_builders: list[LayerBatchBuilder] | None = None,
-        put_started_keys: set[str] | None = None,
-        put_started_keys_lock: threading.Lock | None = None,
-        session_tracker: LayerwiseSessionTracker | None = None,
-        raise_on_transfer_failure: bool = True,
-        invalid_block_ids: set[int] | None = None,
-        invalid_block_ids_lock: threading.Lock | None = None,
-    ):
-        super().__init__(
-            m_store,
-            token_database,
-            block_size,
-            tp_rank,
-            tp_size,
-            dcp_size,
-            ready_event,
-            name="KVCacheStoreLayerSendingThread",
-        )
-        self.final_layer_id = num_layers - 1
-        self.layer_save_finished_events = layer_save_finished_events
-        self.sync_save_events = sync_save_events
-        self.max_transfer_blocks = max_transfer_blocks
-        self.max_transfer_bytes = max_transfer_bytes
-        self.write_results: dict[str, int] = {}
-        self._put_started_keys = put_started_keys if put_started_keys is not None else set()
-        self._put_started_keys_lock = put_started_keys_lock or threading.Lock()
-        self._session_tracker = session_tracker
-        self.raise_on_transfer_failure = raise_on_transfer_failure
-        self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
-        self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
-        self._active_put_keys: set[str] | None = None
-        self._group_put_keys: dict[int, set[str] | None] = {}
-        self.group_builders: list[LayerBatchBuilder] | None = group_builders
-        if group_builders is not None:
-            self.layer_batch_builder = group_builders[0]
-        else:
-            self.layer_batch_builder = LayerBatchBuilder(
-                token_database,
-                page_size_bytes,
-                num_layers,
-                group_id=0,
-            )
-
-    def delete_finished_stored_request(self, req_id: str):
-        with self.done_task_lock:
-            if req_id in self.stored_requests:
-                del self.stored_requests[req_id]
-
-    def build_shared_data(self, task: LayerTransferTask) -> SharedBlockData | None:
-        """Pre-compute block rows shared by every layer in the task."""
-        if self.group_builders is not None:
-            builder = self.group_builders[task.group_id]
-        else:
-            builder = self.layer_batch_builder
-        return builder.build_shared(task, is_save=True)
-
-    def add_revoke_request(self, keys: list[str]) -> None:
-        deduplicated_keys = tuple(dict.fromkeys(keys))
-        if deduplicated_keys:
-            self.add_request(_LayerRevokeTask(deduplicated_keys))
-
-    def _remove_started_keys(self, keys: list[str]) -> None:
-        with self._put_started_keys_lock:
-            self._put_started_keys.difference_update(keys)
-
-    def _revoke_range_keys(self, keys: list[str]) -> None:
-        keys = list(dict.fromkeys(keys))
-        if not keys:
-            return
-        try:
-            results = require_aligned_batch_results("batch_revoke", keys, self.m_store.batch_revoke(keys))
-            if any(result != 0 for result in results):
-                logger.error("Layerwise backend revoke failed keys=%s results=%s", keys, results)
-        except Exception as exc:
-            logger.error("Layerwise backend revoke raised keys=%s error=%s", keys, exc)
-        finally:
-            self._remove_started_keys(keys)
-            if self._session_tracker is not None:
-                self._session_tracker.revoke_put_keys(keys)
-
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, final_group_layer: bool | None = None) -> None:
-        layer_id = req_meta.layer_id
-        if self._active_put_keys is None or layer_id == 0:
-            self._active_put_keys = set(req_meta.keys)
-        assert self._active_put_keys is not None
-        active_indices = [index for index, key in enumerate(req_meta.keys) if key in self._active_put_keys]
-        active_keys = [req_meta.keys[index] for index in active_indices]
-        if active_keys:
-            self.sync_save_events[layer_id].synchronize()
-            active_buffers = [req_meta.all_buffers[index] for index in active_indices]
-            active_sizes = [req_meta.all_sizes[index] for index in active_indices]
-            active_offsets = [req_meta.all_offsets[index] for index in active_indices]
-            results: list[int] = []
-            for keys, buffers, sizes, offsets in self._range_transfer_batches(
-                active_keys,
-                active_buffers,
-                active_sizes,
-                active_offsets,
-                self.max_transfer_blocks,
-                self.max_transfer_bytes,
-            ):
-                results.extend(
-                    require_aligned_batch_results(
-                        "batch_copy_put",
-                        keys,
-                        self.m_store.batch_copy_put(keys, buffers, sizes, offsets),
-                    )
-                )
-            _emit_range_debug_event("save", layer_id, active_sizes, active_offsets, results)
-            failed_keys = [key for key, result in zip(active_keys, results, strict=True) if result < 0]
-            if failed_keys:
-                self._revoke_range_keys(failed_keys)
-                self._active_put_keys.difference_update(failed_keys)
-
-        if not (layer_id == self.final_layer_id if final_group_layer is None else final_group_layer):
-            return
-        active_keys = [key for key in req_meta.keys if key in self._active_put_keys]
-        if active_keys:
-            try:
-                commit_results = require_aligned_batch_results(
-                    "batch_commit", active_keys, self.m_store.batch_commit(active_keys)
-                )
-                _emit_commit_debug_event(layer_id, len(active_keys), commit_results)
-            except Exception:
-                self._revoke_range_keys(active_keys)
-                raise
-            failed_keys = [key for key, result in zip(active_keys, commit_results, strict=True) if result != 0]
-            if failed_keys:
-                self._revoke_range_keys(failed_keys)
-            committed_keys = [key for key, result in zip(active_keys, commit_results, strict=True) if result == 0]
-            if self._session_tracker is not None:
-                self._session_tracker.commit_put_keys(committed_keys)
-            self._remove_started_keys(active_keys)
-        self._active_put_keys = None
-
-    def _handle_range_layer_tasks(self, transfer_tasks: list[LayerTransferTask]) -> None:
-        layer_id = transfer_tasks[0].layer_id
-        try:
-            for task in transfer_tasks:
-                shared = task.shared_block_data
-                if shared is None:
-                    raise RuntimeError("Layerwise range save requires shared block metadata")
-                builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(req_meta, LayerRangeReqMeta):
-                    raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
-                req_meta.layer_id = layer_id
-                self._active_put_keys = self._group_put_keys.get(task.group_id)
-                try:
-                    self._handle_range_request(req_meta, task.final_group_layer or layer_id == self.final_layer_id)
-                finally:
-                    self._group_put_keys[task.group_id] = self._active_put_keys
-                for req_id in req_meta.req_ids:
-                    self.dec_stored_request(req_id)
-                    if self.try_finish_and_delete_stored_request(req_id):
-                        self.set_finished_request(req_id)
-        except Exception as exc:
-            self._fatal_error = exc
-            # All started objects belong to the failed forward step, including
-            # groups whose first physical layer has not been visited yet.
-            with self._put_started_keys_lock:
-                keys_to_revoke = list(self._put_started_keys)
-            self._revoke_range_keys(keys_to_revoke)
-            self._group_put_keys.clear()
-            raise
-        finally:
-            self.layer_save_finished_events[layer_id].set()
-            transfer_tasks.clear()
-            self.request_queue.task_done()
-
-    def _handle_request(  # type: ignore[override]
-        self, request: list[LayerTransferTask] | _LayerRevokeTask
-    ):
-        if isinstance(request, _LayerRevokeTask):
-            try:
-                self._revoke_range_keys(list(request.keys))
-            finally:
-                self.request_queue.task_done()
-            return
-        if not request:
-            self.request_queue.task_done()
-            return
-        if request[0].use_key_major_ranges:
-            self._handle_range_layer_tasks(request)
-            return
-        layer_id = request[0].layer_id
-        try:
-            if not self._copy_gva_layers(request):
-                self.save_disabled.set()
-                if self.raise_on_transfer_failure:
-                    self._mark_failed_requests([br.request for task in request for br in task.block_ranges])
-                # WRITE_FAIL removes the key even if batch_alloc returned
-                # an existing allocation. Leave unpublished writes for eviction
-                # after their lease expires instead of deleting shared keys.
-                self.write_results.clear()
-                for task in request:
-                    task.write_finish_keys.clear()
-        except Exception as exc:
-            self._fatal_error = exc
-            raise
-        finally:
-            for task in request:
-                req_ids = [br.request.req_id for br in task.block_ranges]
-                if not req_ids and task.shared_block_data is not None:
-                    req_ids = task.shared_block_data.req_ids
-                for req_id in req_ids:
-                    self.dec_stored_request(req_id)
-                    if self.try_finish_and_delete_stored_request(req_id):
-                        self.set_finished_request(req_id)
-            self.layer_save_finished_events[layer_id].set()
-            request.clear()
-            self.request_queue.task_done()
-
-    def _copy_gva_layers(self, transfer_tasks: list[LayerTransferTask]) -> bool:
-        if self.save_disabled.is_set():
-            return False
-        physical_layer = transfer_tasks[0].layer_id
-        has_any_save = False
-        all_gvas = []
-        all_addrs = []
-        all_sizes = []
-        all_save_keys: list[str] = []
-        write_finish_keys: list[str] = []
-        for task in transfer_tasks:
-            shared = task.shared_block_data
-            if shared is None:
-                continue
-            has_any_save = True
-            builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-            req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-            if not isinstance(req_meta, LayerBatchReqMeta):
-                raise TypeError(f"Expected GVA layer metadata, got {type(req_meta).__name__}")
-            all_save_keys.extend(shared.save_keys)
-            write_finish_keys.extend(task.write_finish_keys)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
-        if has_any_save:
-            self.sync_save_events[physical_layer].synchronize()
-            gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
-            addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
-            size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-            res = self._batch_copy_with_limits(
-                gvas_array,
-                addr_array,
-                size_array,
-                0,
-                self.max_transfer_blocks,
-                self.max_transfer_bytes,
-            )
-            if res != 0:
-                return False
-            if self.save_disabled.is_set():
-                return False
-            if all_save_keys:
-                save_keys = list(dict.fromkeys(all_save_keys))
-                for key in save_keys:
-                    self.write_results[key] = self.write_results.get(key, 0) or res
-            if write_finish_keys:
-                finish_keys = list(dict.fromkeys(write_finish_keys))
-                if any(self.write_results.pop(key, None) != 0 for key in finish_keys):
-                    logger.error("Memcache publication lacks successful copies: keys=%s", finish_keys)
-                    return False
-                # A failed publication response does not prove WRITE_OK failed
-                # remotely. Never compensate it with WRITE_FAIL (key removal).
-                for task in transfer_tasks:
-                    task.write_finish_keys.clear()
-                finish_results = self.m_store.batch_write_finish(finish_keys, [0] * len(finish_keys))
-                if (
-                    finish_results is None
-                    or len(finish_results) != len(finish_keys)
-                    or any(result != 0 for result in finish_results)
-                ):
-                    logger.error("Memcache write publication failed: keys=%s results=%s", finish_keys, finish_results)
-                    return False
-        return True
-
-
-class KVCacheStoreLayerRecvingThread(KVTransferThread):
-    def __init__(
-        self,
-        m_store: Backend,
-        token_database: ChunkedTokenDatabase,
-        block_size: int | list[int],
-        tp_rank: int,
-        tp_size: int,
-        dcp_size: int,
-        page_size_bytes: int,
-        ready_event: threading.Event,
-        get_event: threading.Event,
-        layer_load_finished_events: list[threading.Event],
-        layer_save_finished_events: list[threading.Event],
-        sync_save_events: list[torch.npu.Event],
-        num_layers: int,
-        h2d_stagger_us: int = 0,
-        max_transfer_blocks: int = 0,
-        max_transfer_bytes: int = 0,
-        group_builders: list[LayerBatchBuilder] | None = None,
-        external_slot_release_waiter: Callable[[int], None] | None = None,
-        save_failure_checker: Callable[[], None] | None = None,
-        invalid_block_ids: set[int] | None = None,
-        invalid_block_ids_lock: threading.Lock | None = None,
-        load_abort_event: threading.Event | None = None,
-        raise_on_transfer_failure: bool = True,
-    ):
-        super().__init__(
-            m_store,
-            token_database,
-            block_size,
-            tp_rank,
-            tp_size,
-            dcp_size,
-            ready_event,
-            name="KVCacheStoreLayerRecvingThread",
-        )
-        self.get_event = get_event
-        self.layer_load_finished_events = layer_load_finished_events
-        self.layer_save_finished_events = layer_save_finished_events
-        self.sync_save_events = sync_save_events
-        self.final_layer_id = num_layers - 1
-        self.h2d_stagger_us = h2d_stagger_us
-        self.max_transfer_blocks = max_transfer_blocks
-        self.max_transfer_bytes = max_transfer_bytes
-        self.external_slot_release_waiter = external_slot_release_waiter
-        self.save_failure_checker = save_failure_checker
-        self.raise_on_transfer_failure = raise_on_transfer_failure
-        self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
-        self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
-        self._load_abort_event = load_abort_event or threading.Event()
-        self._active_load_indices: set[int] | None = None
-        self._group_load_indices: dict[int, set[int] | None] = {}
-        self.group_builders: list[LayerBatchBuilder] | None = group_builders
-        if group_builders is not None:
-            self.layer_batch_builder = group_builders[0]
-        else:
-            self.layer_batch_builder = LayerBatchBuilder(
-                token_database,
-                page_size_bytes,
-                num_layers,
-                group_id=0,
-            )
-
-    def build_shared_data(self, task: LayerTransferTask) -> SharedBlockData | None:
-        """Pre-compute block rows shared by every layer in the task."""
-        if self.group_builders is not None:
-            builder = self.group_builders[task.group_id]
-        else:
-            builder = self.layer_batch_builder
-        return builder.build_shared(task, is_save=False)
-
-    def _mark_invalid_transfer_task_blocks(self, transfer_tasks: list[LayerTransferTask]) -> None:
-        block_ids: set[int] = set()
-        for task in transfer_tasks:
-            for block_range in task.block_ranges:
-                request_block_ids = (
-                    block_range.request.block_ids_by_group[task.group_id]
-                    if task.group_id < len(block_range.request.block_ids_by_group)
-                    else block_range.request.block_ids
-                )
-                start = max(0, block_range.start_block)
-                end = min(block_range.end_block, len(request_block_ids))
-                block_ids.update(request_block_ids[start:end])
-                partial_index = block_range.partial_block_index
-                if partial_index is not None and 0 <= partial_index < len(request_block_ids):
-                    block_ids.add(request_block_ids[partial_index])
-        with self._invalid_block_ids_lock:
-            self._invalid_block_ids.update(block_ids)
-
-    def _mark_invalid_range_indices(self, req_meta: LayerRangeReqMeta, indices: list[int]) -> None:
-        with self._invalid_block_ids_lock:
-            self._invalid_block_ids.update(req_meta.block_ids[index] for index in indices)
-
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> None:
-        layer_id = req_meta.layer_id
-        if self._active_load_indices is None or layer_id == 0:
-            self._active_load_indices = set(range(len(req_meta.keys)))
-        assert self._active_load_indices is not None
-        # Read the abort flag once: this comprehension covers every key of the
-        # layer, so an is_set() per key is pure overhead in the receive thread.
-        aborted = self._load_abort_event.is_set()
-        active_indices = [
-            index for index in range(len(req_meta.keys)) if not aborted and index in self._active_load_indices
-        ]
-        active_keys = [req_meta.keys[index] for index in active_indices]
-        if active_keys:
-            self._stagger_h2d_submit(layer_id)
-            active_buffers = [req_meta.all_buffers[index] for index in active_indices]
-            active_sizes = [req_meta.all_sizes[index] for index in active_indices]
-            active_offsets = [req_meta.all_offsets[index] for index in active_indices]
-            results: list[int] = []
-            for keys, buffers, sizes, offsets in self._range_transfer_batches(
-                active_keys,
-                active_buffers,
-                active_sizes,
-                active_offsets,
-                self.max_transfer_blocks,
-                self.max_transfer_bytes,
-            ):
-                results.extend(
-                    require_aligned_batch_results(
-                        "batch_copy_get",
-                        keys,
-                        self.m_store.batch_copy_get(keys, buffers, sizes, offsets),
-                    )
-                )
-            _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
-            failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
-            if failed_indices:
-                self._mark_invalid_range_indices(req_meta, failed_indices)
-                self._active_load_indices.difference_update(failed_indices)
-
-        if layer_id == self.final_layer_id:
-            for req_id, is_last_chunk in zip(req_meta.req_ids, shared.is_last_chunks, strict=True):
-                if is_last_chunk:
-                    self.set_finished_request(req_id)
-            self._active_load_indices = None
-
-    def _handle_range_layer_task(self, data: LayerLoadTask) -> None:
-        layer_id = data.layer_id
-        try:
-            wait_for_save = data.wait_for_save_layer
-            if wait_for_save is not None:
-                if not self._wait_for_event(self.layer_save_finished_events[wait_for_save], self.save_failure_checker):
-                    return
-                if self.save_failure_checker is not None:
-                    self.save_failure_checker()
-                self.sync_save_events[wait_for_save].synchronize()
-                self.layer_save_finished_events[wait_for_save].clear()
-
-            if data.attention_start_gate is not None:
-                if not self._wait_for_event(data.attention_start_gate):
-                    return
-            if self.external_slot_release_waiter is not None:
-                self.external_slot_release_waiter(layer_id)
-            for task in data.transfer_tasks:
-                shared = task.shared_block_data
-                if shared is None:
-                    raise RuntimeError("Layerwise range load requires shared block metadata")
-                builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(req_meta, LayerRangeReqMeta):
-                    raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
-                req_meta.layer_id = layer_id
-                self._active_load_indices = self._group_load_indices.get(task.group_id)
-                self._handle_range_request(req_meta, shared)
-                self._group_load_indices[task.group_id] = None if task.final_group_layer else self._active_load_indices
-        except Exception as exc:
-            self._fatal_error = exc
-            if self._active_load_indices is not None:
-                self._active_load_indices.clear()
-            self._mark_invalid_transfer_task_blocks(data.transfer_tasks)
-            self._load_abort_event.set()
-            raise
-        finally:
-            if not self.layer_load_finished_events[layer_id].is_set():
-                self.layer_load_finished_events[layer_id].set()
-            self.request_queue.task_done()
-            self.get_event.set()
-
-    def _get_h2d_stagger_delay_us(self, layer_id: int) -> int:
-        if self.h2d_stagger_us <= 0:
-            return 0
-        slot = (self.tp_rank + layer_id) % self.tp_size
-        return slot * self.h2d_stagger_us
-
-    def _stagger_h2d_submit(self, layer_id: int) -> None:
-        delay_us = self._get_h2d_stagger_delay_us(layer_id)
-        if delay_us <= 0:
-            return
-        deadline = time.perf_counter() + delay_us / 1_000_000
-        while time.perf_counter() < deadline:
-            pass
-
-    def _handle_request(  # type: ignore[override]
-        self, data: LayerLoadTask
-    ):
-        if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
-            self._handle_range_layer_task(data)
-            return
-        try:
-            if not self._copy_gva_layers(data):
-                self.load_disabled.set()
-                self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
-        except Exception as exc:
-            self._fatal_error = exc
-            raise
-        finally:
-            self.layer_load_finished_events[data.layer_id].set()
-            self.request_queue.task_done()
-            self.get_event.set()
-
-    def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
-        # Layerwise threads only run when the worker-side
-        # protocol gate is on; every store call below sits on the Backend ABC.
-        wait_for_save = data.wait_for_save_layer
-        transfer_tasks = data.transfer_tasks
-        layer_id = data.layer_id
-        attention_start_gate = data.attention_start_gate
-
-        if wait_for_save is not None:
-            if not self._wait_for_event(self.layer_save_finished_events[wait_for_save], self.save_failure_checker):
-                return False
-            if self.save_failure_checker is not None:
-                self.save_failure_checker()
-            # Non-saving TP ranks have no D2H task to synchronize the event.
-            # Their CPU save-finished signal only means the event was recorded;
-            # wait for the NPU work before reusing the local HBM buffer.
-            self.sync_save_events[wait_for_save].synchronize()
-            logger.debug("Layer save event cleared: layer %d", wait_for_save)
-            self.layer_save_finished_events[wait_for_save].clear()
-
-        if self.load_disabled.is_set():
-            if self.external_slot_release_waiter is not None:
-                self.external_slot_release_waiter(layer_id)
-            return False
-
-        if len(transfer_tasks) == 0:
-            if self.external_slot_release_waiter is not None:
-                self.external_slot_release_waiter(layer_id)
-            assert not self.layer_load_finished_events[layer_id].is_set()
-            logger.debug("Layer load event set: layer %d", layer_id)
-            return True
-
-        # Build req_meta for all tasks first; if all are None, early return.
-        task_metas: list[tuple[LayerTransferTask, LayerBatchReqMeta]] = []
-        for task in transfer_tasks:
-            shared = task.shared_block_data
-            builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-            if shared is not None:
-                built_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(built_meta, LayerBatchReqMeta):
-                    raise TypeError(f"Expected GVA layer metadata, got {type(built_meta).__name__}")
-                req_meta: LayerBatchReqMeta | None = built_meta
-            else:
-                candidate_meta = builder.build(task, is_save=False)
-                if candidate_meta is not None and not isinstance(candidate_meta, LayerBatchReqMeta):
-                    raise TypeError(f"Expected GVA layer metadata, got {type(candidate_meta).__name__}")
-                req_meta = candidate_meta
-            if req_meta is not None:
-                task_metas.append((task, req_meta))
-
-        if not task_metas:
-            if self.external_slot_release_waiter is not None:
-                self.external_slot_release_waiter(layer_id)
-            assert not self.layer_load_finished_events[layer_id].is_set()
-            logger.debug("Layer load event set: layer %d", layer_id)
-            return True
-
-        if attention_start_gate is not None:
-            if not self._wait_for_event(attention_start_gate):
-                return False
-
-        all_req_ids: set[str] = set()
-        last_chunk_req_ids: set[str] = set()
-        all_gvas = []
-        all_addrs = []
-        all_sizes = []
-        for task, req_meta in task_metas:
-            for req_id, is_last_chunk in zip(req_meta.req_ids, req_meta.is_last_chunks):
-                all_req_ids.add(req_id)
-                if is_last_chunk:
-                    last_chunk_req_ids.add(req_id)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
-
-        self._stagger_h2d_submit(layer_id)
-        gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
-        addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
-        size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-        if self.external_slot_release_waiter is not None:
-            self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy_with_limits(
-            gvas_array,
-            addr_array,
-            size_array,
-            1,
-            self.max_transfer_blocks,
-            self.max_transfer_bytes,
-        )
-        if layer_id <= 2 or res != 0:
-            logger.debug(
-                "load_thread: layer=%d groups=%d blocks=%d res=%d",
-                layer_id,
-                len(all_gvas),
-                len(gvas_array),
-                res,
-            )
-        if res != 0:
-            return False
-
-        if layer_id == self.final_layer_id:
-            for req_id in all_req_ids:
-                if req_id in last_chunk_req_ids:
-                    self.set_finished_request(req_id)
-        assert not self.layer_load_finished_events[layer_id].is_set(), f"thread: {layer_id} load failed "
-        logger.debug("Layer load event set: layer %d", layer_id)
-        # transfer_tasks aliases KVPoolWorker.layer_load_tasks[layer_id]. Do
-        # not mutate the worker-owned list from this asynchronous thread. The
-        # worker replaces all per-layer lists at the beginning of every step.
-        return True
 
 
 def record_failed_blocks(

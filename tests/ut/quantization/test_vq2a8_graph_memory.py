@@ -269,6 +269,7 @@ def test_worker_keeps_persistent_buffers_and_deducts_graph_reserve():
     # Upstream reports 40 non-KV bytes, including 10 persistent bytes missing
     # from the old weights(20) + activation(8) + non-torch(2) formula.
     profile = NS(
+        before_profile=NS(torch_peak=0),
         non_kv_cache_memory=40,
         torch_peak_increase=8,
         non_torch_increase=2,
@@ -276,7 +277,11 @@ def test_worker_keeps_persistent_buffers_and_deducts_graph_reserve():
         after_profile=NS(free_memory=60),
     )
     scope = {
-        "torch": torch,
+        "envs": NS(VLLM_RANDOMIZE_DP_DUMMY_INPUTS=False),
+        "set_current_vllm_config": lambda _: nullcontext(),
+        "torch": NS(
+            inference_mode=torch.inference_mode, npu=NS(memory_stats=lambda _: {"allocated_bytes.all.peak": 8})
+        ),
         "GiB_bytes": 1 << 30,
         "logger": Mock(),
         "maybe_apply_startup_plan": lambda _: None,
@@ -295,7 +300,9 @@ def test_worker_keeps_persistent_buffers_and_deducts_graph_reserve():
         init_snapshot=NS(free_memory=100),
         requested_memory=90,
         cache_config=NS(kv_cache_memory_bytes=None),
-        vllm_config=NS(kv_transfer_config=None),
+        device="cpu",
+        parallel_config=NS(data_parallel_size=1),
+        vllm_config=NS(kv_transfer_config=None, attention_config=NS(hisparse_config=None)),
         _scale_kv_cache_memory_for_multi_group=lambda size: size,
         _apply_kv_offload_decode_memory_constraints=lambda size: size,
         _apply_kvpp_memory_budget=lambda size: size,
@@ -308,3 +315,12 @@ def test_worker_keeps_persistent_buffers_and_deducts_graph_reserve():
     worker.cache_config.kv_cache_memory_bytes = 16
     assert scope["determine_available_memory"](worker) == 16
     Runner.profile_graph_memory_for_kv_cache.assert_not_called()
+
+
+def test_graph_probe_uses_current_main_layer_configs(runtime, runner):
+    configs = {"layer": object()}
+    runner.get_kv_cache_layer_configs = Mock(return_value=configs)
+    runner.get_kv_cache_spec = Mock(side_effect=AssertionError("must use layer configs"))
+    runtime._minimal_kv_config(runner)
+    runtime.get_kv_cache_groups.assert_called_once_with(runner.vllm_config, configs)
+    assert runner.cache_config.num_gpu_blocks_override == runner.max_num_reqs + 1

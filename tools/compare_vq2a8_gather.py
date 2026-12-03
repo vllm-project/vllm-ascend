@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from urllib.error import URLError
@@ -33,7 +34,9 @@ def parse_args(argv=None):
     parser.add_argument("--devices", default="0,1,2,3")
     parser.add_argument("--port", type=int, default=8003)
     parser.add_argument(
-        "--moe-comm-method", choices=("allgather", "auto"), default="allgather",
+        "--moe-comm-method",
+        choices=("allgather", "auto"),
+        default="allgather",
         help="use the same MoE communication in both variants; default skips MC2 initialization but keeps EP4",
     )
     parser.add_argument("--variants", nargs="+", choices=("triton", "torch"), default=["triton", "torch"])
@@ -60,21 +63,67 @@ def parse_args(argv=None):
 def commands(args, backend):
     run = args.output / backend
     server = [
-        sys.executable, "-u", "-m", "tools.serve_vq2a8",
-        "--model", str(args.model), "--no-dspark", "--parallel-mode", "tp-ep", "--ep-size", "4",
-        "--moe-comm-method", args.moe_comm_method,
-        "--max-model-len", "136192", "--max-num-batched-tokens", "8192", "--max-num-seqs", "64",
-        "--memory-fraction", "0.8", "--block-size", "32", "--no-enable-prefix-caching",
-        "--enable-log-stats", "--enable-prompt-tokens-details",
-        "--tokenizer-mode", "deepseek_v4", "--reasoning-parser", "deepseek_v4",
-        "--diagnostics-dir", str(run / "workers"), "--diagnostics-sync", "--diagnostics-gather", backend,
-        "--runtime-record", str(run / "service-runtime.json"), "--host", "127.0.0.1", "--port", str(args.port),
+        sys.executable,
+        "-u",
+        "-m",
+        "tools.serve_vq2a8",
+        "--model",
+        str(args.model),
+        "--no-dspark",
+        "--parallel-mode",
+        "tp-ep",
+        "--ep-size",
+        "4",
+        "--moe-comm-method",
+        args.moe_comm_method,
+        "--max-model-len",
+        "136192",
+        "--max-num-batched-tokens",
+        "8192",
+        "--max-num-seqs",
+        "64",
+        "--memory-fraction",
+        "0.8",
+        "--block-size",
+        "32",
+        "--no-enable-prefix-caching",
+        "--enable-log-stats",
+        "--enable-prompt-tokens-details",
+        "--tokenizer-mode",
+        "deepseek_v4",
+        "--reasoning-parser",
+        "deepseek_v4",
+        "--diagnostics-dir",
+        str(run / "workers"),
+        "--diagnostics-sync",
+        "--diagnostics-gather",
+        backend,
+        "--runtime-record",
+        str(run / "service-runtime.json"),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(args.port),
     ]
     client = [
-        sys.executable, "-u", "-m", "tools.reproduce_vq2a8_heap",
-        "--runtime-record", str(run / "service-runtime.json"), "--output", str(run / "direct16k"),
-        "--scenario", "direct16k", "--concurrencies", "1", "2", "--decode-tokens", "1024",
-        "--require-mixed", "--timeout", str(args.bench_timeout),
+        sys.executable,
+        "-u",
+        "-m",
+        "tools.reproduce_vq2a8_heap",
+        "--runtime-record",
+        str(run / "service-runtime.json"),
+        "--output",
+        str(run / "direct16k"),
+        "--scenario",
+        "direct16k",
+        "--concurrencies",
+        "1",
+        "2",
+        "--decode-tokens",
+        "1024",
+        "--require-mixed",
+        "--timeout",
+        str(args.bench_timeout),
     ]
     return server, client
 
@@ -113,19 +162,13 @@ def stop_process_group(process):
     """Stop only the session created by this script, including orphan workers."""
     if process is None:
         return
-    try:
+    with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
+    with suppress(subprocess.TimeoutExpired):
         process.wait(timeout=STOP_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        pass
     # The parent may already have died while its workers remain in the group.
-    try:
+    with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
     process.wait(timeout=STOP_TIMEOUT)
 
 
@@ -170,21 +213,31 @@ def run_variant(args, row):
             row["stage"] = "startup"
             print(f"[{backend}] 启动服务，日志：{run / 'serve.log'}", flush=True)
             server = subprocess.Popen(
-                server_command, cwd=REPO_ROOT, env=server_environment(args),
-                stdout=server_log, stderr=subprocess.STDOUT, start_new_session=True,
+                server_command,
+                cwd=REPO_ROOT,
+                env=server_environment(args),
+                stdout=server_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
             wait_ready(server, args.port, args.startup_timeout)
             row["stage"] = "benchmark"
             print(f"[{backend}] 服务已就绪，运行 16K，并发 1、2；日志：{run / 'client.log'}", flush=True)
             client = subprocess.Popen(
-                client_command, cwd=REPO_ROOT, stdout=client_log, stderr=subprocess.STDOUT, start_new_session=True,
+                client_command,
+                cwd=REPO_ROOT,
+                stdout=client_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
             # Four points: warmup and formal requests for each concurrency.
             row["client_returncode"] = client.wait(timeout=4 * args.bench_timeout + STOP_TIMEOUT)
             row.update(load_result(run, backend))
             passed = (
-                row["client_returncode"] == 0 and row["client_status"] == "passed"
-                and row["mixed_observed_on_all_ranks"] and row["backend_verified"]
+                row["client_returncode"] == 0
+                and row["client_status"] == "passed"
+                and row["mixed_observed_on_all_ranks"]
+                and row["backend_verified"]
             )
             row["status"] = "passed" if passed else "failed"
         except KeyboardInterrupt:
@@ -213,7 +266,10 @@ def interpretation(rows):
         return "至少一组缺少四个 rank 的实现确认或目标混合形状覆盖，不能比较目标场景。"
     states = tuple(by_backend[name]["status"] for name in ("triton", "torch"))
     if states == ("failed", "passed"):
-        return "本次原实现失败、PyTorch 实现通过，支持原 gather 路径参与触发；仍需区分输入指针、kernel、启动层和历史内存损坏。"
+        return (
+            "本次原实现失败、PyTorch 实现通过，支持原 gather 路径参与触发；"
+            "仍需区分输入指针、kernel、启动层和历史内存损坏。"
+        )
     if states == ("passed", "passed"):
         return "本次两组均通过，未复现故障，不能据此认定原问题已修复。"
     if states == ("failed", "failed"):
@@ -226,11 +282,13 @@ def interpretation(rows):
 def publish(args, state):
     write_json(args.output / "summary.json", state)
     lines = [
-        "# VQ2A8 gather 对照实验", "",
+        "# VQ2A8 gather 对照实验",
+        "",
         "两组均为 TP4+EP4、16K 输入、1024 输出、并发 1/2、8192 token 预算、阶段同步。每档请求数为并发×4，运行一次。",
         f"两组 MoE 通信均为 `{args.moe_comm_method}`。AllGather 模式绕过 MC2 初始化，仍使用 EP4 和 HCCL 通信。",
         "改变 MoE 通信方式也会改变执行时序；本轮结果应在相同通信方式的 A/B 之间比较。",
-        "诊断数据不用于比较吞吐、TTFT 或 TPOT；服务清理后的退出码不作为独立崩溃证据。", "",
+        "诊断数据不用于比较吞吐、TTFT 或 TPOT；服务清理后的退出码不作为独立崩溃证据。",
+        "",
         "| 实现 | 状态 | 四个 rank 覆盖目标形状 | 四个 rank 实现确认 |",
         "| --- | --- | --- | --- |",
     ]
@@ -268,8 +326,11 @@ def main(argv=None):
     _, core_limit = resource.getrlimit(resource.RLIMIT_CORE)
     resource.setrlimit(resource.RLIMIT_CORE, (core_limit, core_limit))
     state = {
-        "status": "running", "performance_valid": False, "devices": args.devices,
-        "moe_comm_method": args.moe_comm_method, "runs": [],
+        "status": "running",
+        "performance_valid": False,
+        "devices": args.devices,
+        "moe_comm_method": args.moe_comm_method,
+        "runs": [],
     }
     try:
         for backend in args.variants:

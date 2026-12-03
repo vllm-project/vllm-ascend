@@ -13,12 +13,14 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import gc
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from tests.ut.base import PytestBase
+from vllm_ascend.device_allocator import camem as camem_module
 from vllm_ascend.device_allocator.camem import (
     AllocationData,
     CaMemAllocator,
@@ -37,6 +39,36 @@ def dummy_free(ptr):
 
 
 class TestCaMem(PytestBase):
+    @pytest.fixture(autouse=True)
+    def _camem_available(self, request):
+        if "_npu_camem_allocator" in request.fixturenames:
+            yield
+        else:
+            # CPU contracts exercise ownership without loading native operators.
+            with patch("vllm_ascend.device_allocator.camem._get_camem_extension"):
+                yield
+
+    @pytest.fixture
+    def _npu_camem_allocator(self, monkeypatch):
+        if not torch.npu.is_available():
+            pytest.skip("requires an Ascend NPU and the CaMem extension")
+
+        try:
+            camem_module._get_camem_extension()
+        except RuntimeError:
+            pytest.skip("requires the CaMem extension")
+        torch.npu.set_device(0)
+        allocator = CaMemAllocator.get_instance()
+        monkeypatch.setattr(allocator, "pointer_to_data", {})
+        monkeypatch.setattr(allocator, "allocator_and_pools", {})
+        yield allocator
+
+        if any(data.is_asleep for data in allocator.pointer_to_data.values()):
+            allocator.wake_up()
+        gc.collect()
+        torch.npu.synchronize()
+        allocator.release_pools()
+
     @pytest.mark.parametrize(
         "handle",
         [
@@ -86,7 +118,116 @@ class TestCaMem(PytestBase):
         instance2 = CaMemAllocator.get_instance()
         assert instance1 is instance2
 
-    def test_python_malloc_and_free_callback(self):
+    def test_release_pools_clears_all_tags(self, monkeypatch):
+        allocator = CaMemAllocator.get_instance()
+        pools = {
+            "weights": [(MagicMock(name="weights_pool"), MagicMock(name="weights_allocator"))],
+            "kv_cache": [(MagicMock(name="kv_pool"), MagicMock(name="kv_allocator"))],
+        }
+        monkeypatch.setattr(allocator, "allocator_and_pools", pools)
+
+        allocator.release_pools()
+        assert allocator.allocator_and_pools == {}
+
+        # Cleanup is safe to call repeatedly, including during shutdown.
+        allocator.release_pools()
+
+    def test_shutdown_singleton_releases_pools(self, monkeypatch):
+        allocator = MagicMock()
+        monkeypatch.setattr(CaMemAllocator, "instance", allocator)
+
+        CaMemAllocator._shutdown_singleton()
+
+        allocator.release_pools.assert_called_once_with()
+
+    def test_discard_tags(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+
+        def mapped_bytes():
+            return sum(data.handle[1] for data in allocator.pointer_to_data.values() if not data.is_asleep)
+
+        with allocator.use_memory_pool("weights"):
+            weights = torch.ones(1024, 1024, device="npu")
+
+        with allocator.use_memory_pool("kv_cache"):
+            kv_cache = torch.ones(512, 512, device="npu")
+
+        mapped_before = mapped_bytes()
+        allocator.discard("kv_cache")
+        mapped_after_discard = mapped_bytes()
+        assert mapped_before - mapped_after_discard >= kv_cache.nbytes
+        assert mapped_after_discard >= weights.nbytes
+        assert torch.allclose(weights, torch.ones_like(weights))
+
+        allocator.wake_up()
+        assert kv_cache.shape == (512, 512)
+
+        allocator.sleep(offload_tags="weights")
+        allocator.wake_up()
+        assert torch.allclose(weights, torch.ones_like(weights))
+
+    def test_sleep_with_only_weights_asleep(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            weights = torch.ones(1024, 1024, device="npu")
+        with allocator.use_memory_pool("kv_cache"):
+            kv_cache = torch.ones(512, 512, device="npu")
+
+        allocator.sleep(offload_tags="weights")
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values())
+        weights_backup = next(
+            data.cpu_backup_tensor for data in allocator.pointer_to_data.values() if data.tag == "weights"
+        )
+        assert weights_backup is not None
+
+        allocator.wake_up(tags=["kv_cache"])
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values() if data.tag == "weights")
+        assert all(not data.is_asleep for data in allocator.pointer_to_data.values() if data.tag == "kv_cache")
+
+        allocator.sleep(offload_tags="weights")
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values())
+        assert (
+            next(data.cpu_backup_tensor for data in allocator.pointer_to_data.values() if data.tag == "weights")
+            is weights_backup
+        )
+        allocator.wake_up(tags=["weights"])
+        assert all(not data.is_asleep for data in allocator.pointer_to_data.values() if data.tag == "weights")
+        assert torch.allclose(weights, torch.ones_like(weights))
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values() if data.tag == "kv_cache")
+
+        allocator.wake_up(tags=["kv_cache"])
+        assert all(not data.is_asleep for data in allocator.pointer_to_data.values())
+        assert kv_cache.shape == (512, 512)
+
+    @pytest.mark.parametrize("tag", ["workspace", None], ids=["workspace", "default"])
+    def test_selective_wake_restores_requested_tags(self, _npu_camem_allocator, tag):
+        allocator = _npu_camem_allocator
+        internal_tag = tag or allocator.default_tag
+        with allocator.use_memory_pool(tag):
+            internal = torch.empty(16 << 20, dtype=torch.uint8, device="npu")
+        with allocator.use_memory_pool("kv_cache"):
+            kv_cache = torch.empty(32 << 20, dtype=torch.uint8, device="npu")
+
+        allocator.sleep(offload_tags=())
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values())
+
+        allocator.wake_up(tags=[internal_tag])
+        assert all(not data.is_asleep for data in allocator.pointer_to_data.values() if data.tag == internal_tag)
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values() if data.tag == "kv_cache")
+        mapped_internal_bytes = sum(
+            data.handle[1]
+            for data in allocator.pointer_to_data.values()
+            if not data.is_asleep and data.tag == internal_tag
+        )
+        assert mapped_internal_bytes >= internal.nbytes
+
+        allocator.wake_up(tags=["kv_cache"])
+        assert all(not data.is_asleep for data in allocator.pointer_to_data.values())
+        assert kv_cache.numel() == 32 << 20
+
+    @patch("vllm_ascend.device_allocator.camem.torch.cuda.synchronize")
+    @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
+    def test_python_malloc_and_free_callback(self, mock_npu_sync, mock_cuda_sync):
         allocator = CaMemAllocator.get_instance()
 
         # mock allocation_handle
@@ -105,6 +246,8 @@ class TestCaMem(PytestBase):
         data.cpu_backup_tensor = torch.zeros(1)
         result_handle = allocator.python_free_callback(ptr)
         assert result_handle == handle
+        mock_npu_sync.assert_called_once_with(handle[0])
+        mock_cuda_sync.assert_not_called()
         assert ptr not in allocator.pointer_to_data
         assert data.cpu_backup_tensor is None
 
@@ -142,21 +285,88 @@ class TestCaMem(PytestBase):
         mock_unmap.assert_any_call(handle2)
         assert mock_unmap.call_count == 2
         assert mock_memcpy.called
+        # The fixture wakes asleep allocations; these handles are fake.
+        allocator.pointer_to_data.clear()
+
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    def test_sleep_discards_only_parameter_allocations(
+        self, mock_memcpy, mock_unmap, _npu_camem_allocator, monkeypatch
+    ):
+        allocator = _npu_camem_allocator
+        allocator.pointer_to_data = {
+            1000: AllocationData((1, 10, 1000, 0), "weights"),
+            2000: AllocationData((2, 20, 2000, 0), "weights"),
+            3000: AllocationData((3, 30, 3000, 0), "weights"),
+        }
+        snapshot = [
+            {"address": 1000, "blocks": [{"address": 1000, "state": "active"}]},
+            {
+                "address": 2000,
+                "blocks": [
+                    {"address": 2000, "state": "active"},
+                    {"address": 2001, "state": "active"},
+                ],
+            },
+            {"address": 3000, "blocks": [{"address": 3000, "state": "active"}]},
+        ]
+        monkeypatch.setattr(camem_module.torch.npu, "memory_snapshot", lambda: snapshot)
+
+        original_torch_empty = torch.empty
+
+        def mock_torch_empty(*args, **kwargs):
+            if kwargs.get("pin_memory") is True:
+                kwargs["pin_memory"] = False
+            return original_torch_empty(*args, **kwargs)
+
+        with patch("vllm_ascend.device_allocator.camem.torch.empty", side_effect=mock_torch_empty):
+            allocator.sleep(offload_tags=("weights",), discardable={1000, 2000})
+
+        # 1000 is a pure parameter allocation: discard without CPU backup.
+        assert allocator.pointer_to_data[1000].cpu_backup_tensor is None
+        # 2000 has a non-parameter block and 3000 is not a parameter: back up.
+        assert allocator.pointer_to_data[2000].cpu_backup_tensor is not None
+        assert allocator.pointer_to_data[3000].cpu_backup_tensor is not None
+        assert mock_unmap.call_count == 3
+        assert mock_memcpy.call_count == 2
+        # The fixture wakes asleep allocations; these handles are fake.
+        allocator.pointer_to_data.clear()
+
+    def test_level2_parameter_only_skips_backup_and_preserves_non_parameter(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            parameter = torch.ones(1024, device="npu")
+        with allocator.use_memory_pool("weights"):
+            non_parameter = torch.arange(1024, device="npu")
+
+        parameter_ptr = parameter.data_ptr()
+        non_parameter_data = non_parameter.detach().clone()
+        allocator.sleep(offload_tags=("weights",), discardable={parameter_ptr})
+
+        assert allocator.pointer_to_data[parameter_ptr].cpu_backup_tensor is None
+        assert any(
+            data.cpu_backup_tensor is not None
+            for ptr, data in allocator.pointer_to_data.items()
+            if ptr != parameter_ptr
+        )
+
+        allocator.wake_up(tags=["weights"])
+        assert torch.equal(non_parameter, non_parameter_data)
 
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_wake_up_loads_and_clears_cpu_backup(self, mock_memcpy, mock_create_and_map):
+    def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map):
         allocator = CaMemAllocator.get_instance()
 
         handle = (1, 10, 1000, 0)
         tensor = torch.zeros(5, dtype=torch.uint8)
-        data = AllocationData(handle, "tag1", cpu_backup_tensor=tensor)
+        data = AllocationData(handle, "tag1", cpu_backup_tensor=tensor, is_asleep=True)
         allocator.pointer_to_data = {1000: data}
 
         allocator.wake_up(tags=["tag1"])
 
         mock_create_and_map.assert_called_once_with(handle)
-        assert data.cpu_backup_tensor is None
+        assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
 
     def test_use_memory_pool_context_manager(self):
@@ -173,6 +383,26 @@ class TestCaMem(PytestBase):
                 assert allocator.current_tag == "my_tag"
             # restore old tag after context manager exits
             assert allocator.current_tag == old_tag
+
+    def test_use_memory_pool_keeps_all_pools_per_tag(self, monkeypatch):
+        allocator = CaMemAllocator.get_instance()
+        monkeypatch.setattr(allocator, "allocator_and_pools", {})
+        first, second = (object(), object()), (object(), object())
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.side_effect = [first, second]
+        mock_ctx.__exit__.return_value = None
+
+        with patch(
+            "vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator",
+            return_value=mock_ctx,
+        ):
+            with allocator.use_memory_pool("weights"):
+                pass
+            with allocator.use_memory_pool(tag="weights"):
+                pass
+
+        assert allocator.allocator_and_pools == {"weights": [first, second]}
 
     def test_get_current_usage(self):
         allocator = CaMemAllocator.get_instance()

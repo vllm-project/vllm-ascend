@@ -69,9 +69,15 @@ def v2_quantization_runner(monkeypatch, modules):
 
     scope = {
         "__name__": __name__,
+        "HostMirrorConnector": type("HostMirrorConnector", (), {}),
+        "d2h_retire": lambda *args: None,
+        "d2h_record_source_ready": lambda *args: None,
+        "requires_lmhead_dp_sync": lambda _: False,
         "torch": torch,
         "np": np,
         "GPUModelRunner": Parent,
+        "get_group_layout": lambda group: group.kv_cache_spec,
+        "vllm_version_is": lambda _: True,
         "CUDAGraphMode": NS(NONE=0, FULL=1, FULL_DECODE_ONLY=2),
         "breakable_cudagraph": NS(is_breakable_cudagraph_enabled=lambda: False),
         "nullcontext": nullcontext,
@@ -93,14 +99,35 @@ def v2_quantization_runner(monkeypatch, modules):
         "_check_quantization_validity",
         "_check_async_quantization_failure",
         "sample_tokens",
-        "_restore_replicated_draft_target_states",
         "execute_model",
         "sample",
         "_gs32_prefill_warmup",
         "prepare_dummy_attn",
         "_pad_query_start_loc_for_fia",
+        "warmup_gs32_prefill",
     )
     methods = [_method_ast("vllm_ascend/worker/v2/model_runner.py", "NPUModelRunner", name) for name in names]
+    for method in methods:
+        method.decorator_list = [
+            decorator
+            for decorator in method.decorator_list
+            if isinstance(decorator, ast.Name) and decorator.id == "contextmanager"
+        ]
+        if method.name == "load_model":
+            # Exercise the VQ initialization hook; shared model startup has its own UTs.
+            hook = next(
+                i
+                for i, node in enumerate(method.body)
+                if isinstance(node, ast.ImportFrom) and node.module == "vllm_ascend.ops.fused_moe.vq2a8_gs32"
+            )
+            method.body = [
+                ast.Expr(
+                    ast.Call(
+                        ast.Attribute(ast.Call(ast.Name("super", ast.Load()), [], []), "load_model", ast.Load()), [], []
+                    )
+                ),
+                *method.body[hook:],
+            ]
     cls = ast.ClassDef(
         name="Runner",
         bases=[ast.Name(id="GPUModelRunner", ctx=ast.Load())],
@@ -127,6 +154,7 @@ def v2_quantization_runner(monkeypatch, modules):
     runner.is_last_pp_rank = True
     runner.is_pooling_model = False
     runner.adaptive_verification = None
+    runner.prompt_logprobs_worker = None
     runner.model_state = NS(finish_execution=Mock())
     runner.kvpp = NS(complete_forward=Mock())
     runner._start_dump_data = Mock()
@@ -556,7 +584,7 @@ def test_gs32_ep_v2_graph_state_cannot_report_eager_as_replay(probe):
         probe._runner_graph_state(runner)
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize("use_v2", [True])
 def test_gs32_ep_graph_state_classifies_configured_decode_buckets(probe, use_v2):
     module = "vllm_ascend.worker.v2.model_runner" if use_v2 else "vllm_ascend.worker.model_runner_v1"
     parent = type("NPUModelRunner", (), {"__module__": module})
@@ -816,16 +844,15 @@ def test_gs32_batch_smoke_runs_selected_ep_and_checks_child_reports(probe, tmp_p
     assert executions == ["fused", "full_graph"]
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
 @pytest.mark.parametrize("world", [2, 4, 8])
-def test_gs32_scheme_uses_runner_owned_context_and_global_to_local_map(modules, monkeypatch, use_v2, world):
+def test_gs32_scheme_uses_runner_owned_context_and_global_to_local_map(modules, monkeypatch, world):
     """V2 must read its upstream map and additional kwargs, not stale V1 state."""
     context = NS(moe_comm_method=Mock(), additional_kwargs={"moe_comm_method": Mock()})
     namespace = {
         "Any": object,
         "torch": torch,
         "get_forward_context": lambda: context,
-        "envs_vllm": NS(VLLM_USE_V2_MODEL_RUNNER=use_v2),
+        "envs_vllm": NS(VLLM_USE_V2_MODEL_RUNNER=True),
     }
     source = ast.parse((REPO / "vllm_ascend/ascend_forward_context.py").read_text(encoding="utf-8"))
     proxy = next(
@@ -837,13 +864,11 @@ def test_gs32_scheme_uses_runner_owned_context_and_global_to_local_map(modules, 
     getter = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "ascend_expert_map")
     exec(compile(ast.Module(body=[getter], type_ignores=[]), "routed_experts.py", "exec"), namespace)
     layer = type("ExpertMapOwner", (), {"ascend_expert_map": namespace["ascend_expert_map"]})()
-    layer._use_v2_model_runner = use_v2
     # On the last EP rank only this contiguous global range is resident.
     local_experts = 256 // world
     expected_map = torch.full((256,), -1, dtype=torch.int32)
     expected_map[-local_experts:] = torch.arange(local_experts, dtype=torch.int32)
-    layer.expert_map = expected_map if use_v2 else torch.full_like(expected_map, -1)
-    layer._ascend_expert_map = torch.full_like(expected_map, -1) if use_v2 else expected_map
+    layer._expert_map = expected_map
     layer.vq2a8_full_ffn_bank = {
         "expert_ids": (0,),
         "fields": {name: torch.empty(0, dtype=torch.uint8) for name in ("gate_weight", "down_weight")},
@@ -861,8 +886,8 @@ def test_gs32_scheme_uses_runner_owned_context_and_global_to_local_map(modules, 
 
     result = scheme.apply(layer, hidden, topk_weights, topk_ids)
 
-    selected = context.additional_kwargs["moe_comm_method"] if use_v2 else context.moe_comm_method
-    other = context.moe_comm_method if use_v2 else context.additional_kwargs["moe_comm_method"]
+    selected = context.additional_kwargs["moe_comm_method"]
+    other = context.moe_comm_method
     assert result is selected.fused_experts.return_value
     other.fused_experts.assert_not_called()
     selected.fused_experts.assert_called_once_with(
@@ -883,3 +908,21 @@ def test_mrv2_reuses_source_v3_eager_and_decode_graph_configuration(modules, exe
     config.additional_config["vq2a8"] = {}
     config.use_v2_model_runner = True
     assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": not config.model_config.enforce_eager}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_startup_prefill_uses_v2_dummy_interface_and_restores_capacity(v2_quantization_runner, fail):
+    runner = v2_quantization_runner.runner
+    runner.max_num_reqs = 64
+
+    def dummy(tokens, **kwargs):
+        assert runner.max_num_reqs == 1
+        assert tokens == 128
+        assert kwargs == {"skip_attn": False, "is_profile": True}
+        if fail:
+            raise RuntimeError("warmup failed")
+
+    runner._dummy_run = dummy
+    with pytest.raises(RuntimeError, match="warmup failed") if fail else nullcontext():
+        runner.warmup_gs32_prefill(128)
+    assert runner.max_num_reqs == 64

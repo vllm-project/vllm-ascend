@@ -16,42 +16,19 @@
 #
 # CANN-mem-based pytorch pluggable allocator to implement sleep mode.
 #
-import dataclasses
+import atexit
 import gc
 import importlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
-from typing import Any
 
 import torch
 from acl.rt import memcpy  # type: ignore # noqa: F401
+from vllm.device_allocator import DEFERRABLE_TAGS, AllocationData, HandleType  # noqa: F401
+from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import logger
-
-
-def find_loaded_library(lib_name) -> str | None:
-    """
-    According to according to https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html,
-    the file `/proc/self/maps` contains the memory maps of the process, which includes the
-    shared libraries loaded by the process. We can use this file to find the path of the
-    a loaded library.
-    """  # noqa
-    found_line = None
-    with open("/proc/self/maps") as f:
-        for line in f:
-            if lib_name in line:
-                found_line = line
-                break
-    if found_line is None:
-        # the library is not loaded in the current process
-        return None
-    # if lib_name is libcudart, we need to match a line with:
-    # address /path/to/libcudart-hash.so.11.0
-    start = found_line.index("/")
-    path = found_line[start:].strip()
-    filename = path.split("/")[-1]
-    assert filename.rpartition(".so")[0].startswith(lib_name), f"Unexpected filename: {filename} for library {lib_name}"
-    return path
+from vllm.utils.system_utils import find_loaded_library
 
 
 def _get_camem_extension():
@@ -64,17 +41,6 @@ def _get_camem_extension():
         raise RuntimeError("The CaMem sleep allocator requires the vllm_ascend_C extension.") from error
 
 
-# py_device, py_alignedSize, py_d_mem, py_p_memHandle
-HandleType = tuple[int, int, int, int]
-
-
-@dataclasses.dataclass
-class AllocationData:
-    handle: HandleType
-    tag: str
-    cpu_backup_tensor: torch.Tensor | None = None
-
-
 def create_and_map(allocation_handle: HandleType) -> None:
     _get_camem_extension().python_create_and_map(*allocation_handle)
 
@@ -83,9 +49,22 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
     _get_camem_extension().python_unmap_and_release(*allocation_handle)
 
 
+# TODO: Use the upstream implementation once torch_npu provides the
+# required memory-pool snapshot support.
+def discardable_allocations(tensors: Collection[int]) -> set[int]:
+    """Map parameter storages to allocation addresses, like upstream."""
+    if not tensors:
+        return set()
+    return {
+        allocation["address"]
+        for allocation in torch.npu.memory_snapshot()
+        if all(block["state"] == "inactive" or block["address"] in tensors for block in allocation["blocks"])
+    }
+
+
 def get_pluggable_allocator(
-    python_malloc_fn: Callable[[tuple[int, int, int, int]], None],
-    python_free_func: Callable[[int], tuple[int, int, int, int]],
+    python_malloc_fn: Callable[[HandleType], None],
+    python_free_func: Callable[[int], HandleType],
 ) -> torch.npu.memory.NPUPluggableAllocator:
     extension = _get_camem_extension()
     lib_name = find_loaded_library("vllm_ascend_C")
@@ -98,8 +77,8 @@ def get_pluggable_allocator(
 
 @contextmanager
 def use_memory_pool_with_allocator(
-    python_malloc_fn: Callable[[tuple[int, int, int, int]], None],
-    python_free_func: Callable[[int], tuple[int, int, int, int]],
+    python_malloc_fn: Callable[[HandleType], None],
+    python_free_func: Callable[[int], HandleType],
 ):
     new_alloc = get_pluggable_allocator(python_malloc_fn, python_free_func)
     mem_pool = torch.npu.memory.MemPool(new_alloc._allocator)
@@ -107,7 +86,7 @@ def use_memory_pool_with_allocator(
         yield mem_pool, new_alloc
 
 
-class CaMemAllocator:
+class CaMemAllocator(CuMemAllocator):
     """
     A singleton class that manages a memory pool for CANN tensors.
     The memory in this pool can be offloaded or discarded when the
@@ -131,8 +110,6 @@ class CaMemAllocator:
 
     instance = None
     default_tag: str = "default"
-    # Allocations with this tag stay mapped across sleep/wake cycles.
-    sleep_persistent_tag: str = "sleep_persistent"
 
     @staticmethod
     def get_instance() -> "CaMemAllocator":
@@ -141,9 +118,23 @@ class CaMemAllocator:
         We cannot call the constructor directly.
         Call this method to get the instance.
         """
+        _get_camem_extension()
         if CaMemAllocator.instance is None:
             CaMemAllocator.instance = CaMemAllocator()
+            # Ensure MemPool/allocator wrappers are released before interpreter
+            # finalization tears down PyTorch allocator internals.
+            atexit.register(CaMemAllocator._shutdown_singleton)
         return CaMemAllocator.instance
+
+    @staticmethod
+    def _shutdown_singleton() -> None:
+        instance = CaMemAllocator.instance
+        if instance is None:
+            return
+        try:
+            instance.release_pools()
+        except Exception:
+            logger.exception("CaMemAllocator singleton shutdown failed")
 
     def __init__(self):
         conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
@@ -152,29 +143,45 @@ class CaMemAllocator:
             "Please track https://github.com/pytorch/pytorch/issues/147851 "
             "for the latest updates."
         )
-
-        self.pointer_to_data: dict[int, AllocationData] = {}
+        super().__init__()
         self.current_tag: str = CaMemAllocator.default_tag
-        self.allocator_and_pools: dict[str, Any] = {}
 
-    def python_malloc_callback(self, allocation_handle: HandleType) -> None:
-        """
-        Internal method to store the allocation data
-        when memory is allocated in the memory pool."""
-        py_d_mem = allocation_handle[2]
-        self.pointer_to_data[py_d_mem] = AllocationData(allocation_handle, self.current_tag)
-        return
+    @staticmethod
+    def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
+        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
 
-    def python_free_callback(self, ptr: int) -> HandleType:
+    @staticmethod
+    def _release_cpu_backup(backup: torch.Tensor) -> None:
+        # Pin-memory backups are owned by PyTorch's host allocator. Dropping
+        # the tensor releases the block; no ACL/CUDA unregister is needed.
+        return None
+
+    def _python_free_callback(self, ptr: int) -> HandleType:
+        """Internal method to look up the allocation data
+        when memory is freed in the memory pool.
         """
-        Internal method to look up the allocation data
-        when memory is freed in the memory pool."""
         data = self.pointer_to_data.pop(ptr)
         if data.cpu_backup_tensor is not None:
             data.cpu_backup_tensor = None
+        # Drain pending kernels before the C extension's aclrtUnmapMem.
+        # The pluggable allocator path doesn't defer reclaim like the
+        # regular caching allocator, so without this, in-flight work
+        # (e.g. quant helpers' transient tensors during weight loading)
+        # races the unmap and surfaces as ACL error.
+        torch.npu.synchronize(data.handle[0])
+        logger.debug(
+            "Freed %s bytes for %s with address %s from camem allocator",
+            data.handle[1],
+            data.tag,
+            ptr,
+        )
         return data.handle
 
-    def sleep(self, offload_tags: tuple[str, ...] | str | None = None) -> None:
+    def sleep(
+        self,
+        offload_tags: tuple[str, ...] | str | None = None,
+        discardable: Collection[int] = (),
+    ) -> None:
         """
         Put the allocator in sleep mode.
         All data in the memory allocation with the specified tag will be
@@ -191,74 +198,88 @@ class CaMemAllocator:
 
         assert isinstance(offload_tags, tuple)
 
-        offload_count = sum(1 for data in self.pointer_to_data.values() if data.tag in offload_tags)
-        logger.info(
-            "CaMem sleep: offloading %s/%s allocations (tags=%s)",
-            offload_count,
-            len(self.pointer_to_data),
-            offload_tags,
-        )
         # Workaround for verl v0.8.0: synchronize pending NPU work before
         # unmapping tensor memory. The exact root cause is unclear, but this
         # avoids rtMemcpy errors observed when releasing the mappings too early.
         torch.npu.synchronize()
 
+        total_bytes = 0
+        backup_bytes = 0
+        has_policy_conflict = False
+        # Keep only live weights allocations; the snapshot covers every pool.
+        discarded = {
+            ptr
+            for ptr in discardable_allocations(discardable)
+            if ptr in self.pointer_to_data and self.pointer_to_data[ptr].tag == "weights"
+        }
+
         for ptr, data in self.pointer_to_data.items():
-            if data.tag == CaMemAllocator.sleep_persistent_tag:
-                # This memory is not offloaded or released during sleep.
+            offload = data.tag in offload_tags and ptr not in discarded
+            if data.is_asleep:
+                if offload != (data.cpu_backup_tensor is not None):
+                    has_policy_conflict = True
                 continue
-            handle = data.handle
-            if data.tag in offload_tags:
-                size_in_bytes = handle[1]
-                cpu_backup_tensor = torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
-                cpu_ptr = cpu_backup_tensor.data_ptr()
-                ACL_MEMCPY_DEVICE_TO_HOST = 2
-                dest_max = cpu_ptr + size_in_bytes * 2
-                memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
-                data.cpu_backup_tensor = cpu_backup_tensor
-            unmap_and_release(handle)
+            total_bytes += data.handle[1]
+            if offload:
+                backup_bytes += data.handle[1]
+            self._put_to_sleep(ptr, data, offload)
+
+        logger.info(
+            "CaMemAllocator: sleep freed %.2f GiB memory in total, of which "
+            "%.2f GiB is backed up in CPU and the rest %.2f GiB is discarded "
+            "directly.",
+            total_bytes / 1024**3,
+            backup_bytes / 1024**3,
+            (total_bytes - backup_bytes) / 1024**3,
+        )
+
+        if has_policy_conflict:
+            logger.warning(
+                "CaMemAllocator: sleep cannot change the policy of "
+                "already-asleep allocations; the existing policy was kept."
+            )
 
         gc.collect()
         torch.npu.empty_cache()
+
+    def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
+        if offload:
+            if data.cpu_backup_tensor is None:
+                data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+            size_in_bytes = data.handle[1]
+            cpu_ptr = data.cpu_backup_tensor.data_ptr()
+            ACL_MEMCPY_DEVICE_TO_HOST = 2
+            dest_max = cpu_ptr + size_in_bytes * 2
+            memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
+        elif data.cpu_backup_tensor is not None:
+            self._release_cpu_backup(data.cpu_backup_tensor)
+            data.cpu_backup_tensor = None
+        try:
+            unmap_and_release(data.handle)
+        finally:
+            data.is_asleep = True
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         """
         Wake up the allocator from sleep mode.
         All data that is previously offloaded will be loaded back to GPU
         memory, and the rest of the data will have empty memory."""
-        restore_count = sum(1 for data in self.pointer_to_data.values() if tags is None or data.tag in tags)
-        logger.info(
-            "CaMem wake_up: restoring %s/%s allocations (tags=%s)",
-            restore_count,
-            len(self.pointer_to_data),
-            tags or "all",
-        )
+        gc.collect()
+        torch.accelerator.empty_cache()
+
         for ptr, data in self.pointer_to_data.items():
-            if data.tag == CaMemAllocator.sleep_persistent_tag:
-                # It was never released in sleep(), so there is nothing to remap.
+            if not data.is_asleep:
                 continue
-            if tags is None or data.tag in tags:
+            if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
                 create_and_map(handle)
+                data.is_asleep = False
                 if data.cpu_backup_tensor is not None:
-                    cpu_backup_tensor = data.cpu_backup_tensor
-                    if cpu_backup_tensor is not None:
-                        size_in_bytes = cpu_backup_tensor.numel() * cpu_backup_tensor.element_size()
-                        cpu_ptr = cpu_backup_tensor.data_ptr()
-                        ACL_MEMCPY_HOST_TO_DEVICE = 1
-                        dest_max = ptr + size_in_bytes * 2
-                        memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
-                        data.cpu_backup_tensor = None
-
-    @contextmanager
-    def use_allocation_tag(self, tag: str):
-        """Temporarily override the tag assigned to new allocations."""
-        old_tag = self.current_tag
-        self.current_tag = tag
-        try:
-            yield
-        finally:
-            self.current_tag = old_tag
+                    size_in_bytes = handle[1]
+                    cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                    ACL_MEMCPY_HOST_TO_DEVICE = 1
+                    dest_max = ptr + size_in_bytes * 2
+                    memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
@@ -276,14 +297,16 @@ class CaMemAllocator:
 
         old_tag = self.current_tag
         self.current_tag = tag
-        with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
-            # start to hit another PyTorch bug in PyTorch 2.6,
-            # possibly because of gc-related issue w.r.t. the allocator and
-            # the memory pool.
-            # to avoid the issue, we keep a reference of the data.
-            # see https://github.com/pytorch/pytorch/issues/146431 .
-            self.allocator_and_pools[tag] = data
-            yield
+        try:
+            with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
+                # start to hit another PyTorch bug in PyTorch 2.6,
+                # possibly because of gc-related issue w.r.t. the allocator and
+                # the memory pool.
+                # to avoid the issue, we keep a reference of the data.
+                # see https://github.com/pytorch/pytorch/issues/146431 .
+                self.allocator_and_pools.setdefault(tag, []).append(data)
+                yield
+        finally:
             # PyTorch's bug, calling torch.cuda.empty_cache() will error
             # when using pluggable allocator, see
             # https://github.com/pytorch/pytorch/issues/145168 .
@@ -296,12 +319,8 @@ class CaMemAllocator:
             # i.e. calling torch.cuda.empty_cache()
             self.current_tag = old_tag
 
-    def get_current_usage(self) -> int:
-        """
-        Get the total number of bytes allocated in the memory pool.
-        """
-        sum_bytes: int = 0
-        for ptr, data in self.pointer_to_data.items():
-            handle = data.handle
-            sum_bytes += handle[1]
-        return sum_bytes
+    def _trim(self, pool) -> None:
+        raise NotImplementedError("CaMemAllocator._trim is not supported on Ascend.")
+
+    def cudagraph_pool(self):
+        raise NotImplementedError("CaMemAllocator.cudagraph_pool is not supported on Ascend.")

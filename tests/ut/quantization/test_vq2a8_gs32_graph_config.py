@@ -376,3 +376,12 @@ def test_async_kv_transfer_keeps_lora_disabled(modules):
     config.lora_config = SimpleNamespace()
     with pytest.raises(ValueError, match="does not yet support LoRA"):
         modules.config.validate_vq2a8_config(config)
+
+
+def test_current_main_config_without_legacy_runner_flag(modules):
+    config = graph_config()
+    config.scheduler_config.max_num_seqs = 2
+    config.compilation_config.cudagraph_capture_sizes = [1, 2]
+    config.compilation_config.max_cudagraph_capture_size = 2
+    assert not hasattr(config, "use_v2_model_runner")
+    assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": True}

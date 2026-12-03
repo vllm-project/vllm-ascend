@@ -100,7 +100,9 @@ def test_other_quant_methods_keep_v030_gmm_hooks(fused):
     hooks.apply_gmm2.return_value = result
     npu = NS(current_stream=lambda: NS(record_event=lambda: event))
     activation = Mock(return_value=object())
-    dispatch = mlp_dispatch({"torch": NS(npu=npu), "_unified_apply_activation": activation})
+    dispatch = mlp_dispatch(
+        {"torch": NS(npu=npu), "_unified_apply_activation": activation, "maybe_record_event": lambda: event}
+    )
     assert dispatch(value, hooks) == (result, event)
     hooks.apply_gmm2.assert_called_once_with(value, hidden, scale)
     value.weights.vq2a8.apply.assert_not_called()
@@ -137,6 +139,7 @@ def test_gs32_shared_activation_starts_after_dispatch_before_ffn(monkeypatch):
             "build_token_dispatch_input": Mock(),
             "build_mlp_compute_input": Mock(),
             "apply_moe_mlp": events.ffn,
+            "maybe_record_event": events.record,
         },
         owner="MoECommMethod",
     )
@@ -222,6 +225,8 @@ def test_gs32_mc2_quantizes_dispatch_and_keeps_combine_bf16():
     source = "vllm_ascend/ops/fused_moe/token_dispatcher.py"
     load_function(source, "_get_expert_token_nums_type", scope)
     dispatcher = NS(
+        fault_tolerance_enabled=False,
+        dynamic_mx_quant_scale_alg=0,
         need_shared_expert_args=True,
         need_extra_args=True,
         need_expert_scale=False,
@@ -321,6 +326,8 @@ def test_gs32_comm_setup_keeps_shape_owned_v030_cache(gs32):
         "FusedMC2CommImpl": Mock(side_effect=lambda _: object()),
     }
     scope = {
+        "get_dynamic_mx_quant_scale_alg": lambda: 0,
+        "DynamicMXQuantScaleAlg": NS(CEIL=1),
         "MoECommType": CommType,
         "_MoECommMethods": {},
         "is_gs32_ep_enabled": lambda _: gs32,
@@ -383,6 +390,8 @@ def test_allgather_padding_contract_is_per_invocation_and_preserves_ordinary_mlp
             "QuantType": QuantType,
             "has_lora": lambda _: False,
             "DeviceOperator": NS(npu_moe_init_routing=routing_op),
+            "get_dynamic_mx_quant_scale_alg": lambda: 0,
+            "DynamicMXQuantScaleAlg": NS(CEIL=1),
             "MoETokenDispatchOutput": NS,
             "MoEAllGatherCombineMetadata": NS,
         },

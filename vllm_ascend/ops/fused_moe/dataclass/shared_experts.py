@@ -40,9 +40,9 @@ class RoutedMoEMilestones:
     Shared Gate-Up starts at ``router_output_ready``.  It can consequently
     cover the routed input AllGather, or All2All preprocessing plus its forward
     exchange, without embedding communication-type branches in the shared
-    expert implementation. ``shared_activation_overlap_start`` is selected by
-    the routed backend. MC2 and All2All record it after dispatch. AllGather
-    normally uses routed GMM2 start, or post-dispatch for GS32's single FFN.
+    expert implementation. Staged backends expose routed GMM2 start after
+    routed GMM1 and its activation/quantization finish. GS32 has a single FFN;
+    when shared overlap is enabled it exposes post-dispatch readiness instead.
     """
 
     shared_input_ready: torch.npu.Event | None = None

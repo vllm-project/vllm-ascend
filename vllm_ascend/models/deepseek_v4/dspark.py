@@ -27,7 +27,10 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -36,20 +39,22 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
-from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
+from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix, process_eagle_weight
+from vllm.platforms import current_platform
 
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
 from vllm_ascend.models.deepseek_v4.draft_basis import (
     load_draft_basis_inverse,
     recover_draft_auxiliary_states,
 )
 from vllm_ascend.models.deepseek_v4.model import (
+    AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.utils import enable_dsa_cp
 
 
 def _apply_dsv4_rope(
@@ -74,6 +79,35 @@ def _get_dspark_num_mtp_layers(config: PretrainedConfig) -> int:
     if num_layers is None:
         num_layers = getattr(config, "dspark_num_mtp_layers", 3)
     return int(num_layers or 3)
+
+
+# NOTE: Keep this implementation identical to
+# vllm.models.deepseek_v4.nvidia.dspark._duplicate_context_wkv_weights.
+# It remains local to avoid importing the NVIDIA DSpark model module solely
+# for this weight-loading helper.
+_CONTEXT_WKV_RE = re.compile(r"^mtp\.(\d+)\.attn\.wkv\.(.+)$")
+
+
+def _duplicate_context_wkv_weights(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    num_layers: int,
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Duplicate each draft layer's WKV params into the stacked projection."""
+    for name, weight in weights:
+        yield name, weight
+
+        match = _CONTEXT_WKV_RE.fullmatch(name)
+        if match is None:
+            continue
+
+        layer_idx = int(match.group(1))
+        if layer_idx >= num_layers:
+            continue
+
+        stacked_weight = weight.detach()
+        stacked_weight.shard_id = layer_idx
+
+        yield f"context_wkv_proj.{match.group(2)}", stacked_weight
 
 
 class DeepseekV4DSparkModel(nn.Module):
@@ -101,15 +135,42 @@ class DeepseekV4DSparkModel(nn.Module):
                 str(self.mtp_start_layer_idx + idx): DeepseekV4DecoderLayer(
                     vllm_config,
                     config=config,
-                    prefix=f"mtp.{idx}",
+                    # Keep the parent prefix: quant description and FT reload
+                    # keys use the mapper's "model.mtp.N" namespace.
+                    prefix=maybe_prefix(prefix, f"mtp.{idx}"),
                     is_draft_layer=True,
                 )
                 for idx in range(self.num_dspark_layers)
             }
         )
+        self._oproj_buffer_pool = OProjBufferPool()
+        for layer in self.layers.values():
+            impl = layer.self_attn.dsa_attn.dsa_attn.impl
+            if not isinstance(impl, AscendDSAImpl):
+                continue
+            impl._oproj_buffer_pool = self._oproj_buffer_pool
+            impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
 
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
         self.use_sequence_parallel_moe = first_layer.use_sequence_parallel_moe
+
+        # Stack the WKV projections from all DSpark layers into one linear.
+        #
+        # Important for Ascend quantization:
+        # ModelSlim chooses the quantization method according to the linear prefix.
+        # context_wkv_proj is a synthetic runtime module and does not exist in the
+        # checkpoint quantization description, so reuse the first DSpark WKV prefix
+        # when selecting its quantization scheme. The description keys on the
+        # mapped "model.mtp.N" namespace.
+        self.context_wkv_proj = MergedColumnParallelLinear(
+            config.hidden_size,
+            [config.head_dim] * self.num_dspark_layers,
+            bias=False,
+            return_bias=False,
+            quant_config=vllm_config.quant_config,
+            prefix=maybe_prefix(prefix, "mtp.0.self_attn.wkv"),
+            disable_tp=True,
+        )
 
         _model_quant_cfg = getattr(config, "quantization_config", None)
         _main_proj_qconfig = (
@@ -153,6 +214,9 @@ class DeepseekV4DSparkModel(nn.Module):
         last_layer.norm = self.norm
         last_layer.markov_head = self.markov_head
 
+        # Keep HC head parameters only on the model, where checkpoint names map.
+        # Decoder aliases would register them twice, but layerwise reload only
+        # records the model owner; forward also reads these model parameters.
         hc_dim = self.hc_mult * config.hidden_size
         self.hc_head_fn = nn.Parameter(
             torch.empty(self.hc_mult, hc_dim, dtype=torch.float32),
@@ -166,9 +230,6 @@ class DeepseekV4DSparkModel(nn.Module):
             torch.empty(1, dtype=torch.float32),
             requires_grad=False,
         )
-        last_layer.hc_head_fn = self.hc_head_fn
-        last_layer.hc_head_base = self.hc_head_base
-        last_layer.hc_head_scale = self.hc_head_scale
 
         self.norm_eps = config.rms_norm_eps
         self.hc_eps = config.hc_eps
@@ -198,13 +259,13 @@ class DeepseekV4DSparkModel(nn.Module):
 
     def _project_shared_kv(
         self,
-        hidden_states: torch.Tensor,
+        kv: torch.Tensor,
         positions: torch.Tensor,
         attn: type[nn.Module] | None = None,
         rope=None,
     ) -> torch.Tensor:
         assert attn is not None
-        kv = attn.kv_norm(attn.wkv(hidden_states))
+        kv = attn.kv_norm(kv)
         # npu_rotary_mul writes its result back to the input storage
         # (ComplexExpRotaryEmbedding.forward ends with y.copy_(...)), so rope
         # can run in-place on the rope-segment view of kv; the previous
@@ -259,20 +320,32 @@ class DeepseekV4DSparkModel(nn.Module):
         context_positions: torch.Tensor,
         context_slot_mapping: list[torch.Tensor | None] | None = None,
     ) -> None:
-        if context_states.numel() == 0 or context_slot_mapping is None:
+        if context_states.numel() == 0 or context_positions.numel() == 0:
             return
+        # All DSpark layers consume the same context hidden states.
+        # Stack their WKV projections so that we only launch one linear op.
+        # Profile runs omit slot mappings but must still exercise this new
+        # projection so its workspace is included in memory profiling.
+        all_kv = self.context_wkv_proj(context_states).view(
+            context_states.shape[0],
+            self.num_dspark_layers,
+            self.config.head_dim,
+        )
+        if context_slot_mapping is None:
+            return
+
         rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
         rope = get_cos_and_sin_dsa(
             context_positions,
             layer_names=rope_layers,
         )
-        for layer_idx, layer in enumerate(self.layers.values()):
-            layer_context_slot_mapping = None if context_slot_mapping is None else context_slot_mapping[layer_idx]
-            if context_positions.numel() == 0:
-                return
+        for layer_idx, (layer, kv) in enumerate(zip(self.layers.values(), all_kv.unbind(1), strict=True)):
+            layer_context_slot_mapping = context_slot_mapping[layer_idx]
+            if layer_context_slot_mapping is None:
+                continue
             attn = layer.self_attn
             shared_kv = self._project_shared_kv(
-                context_states,
+                kv,
                 context_positions,
                 attn,
                 rope=rope,
@@ -338,20 +411,25 @@ class DeepseekV4DSparkModel(nn.Module):
     ) -> torch.Tensor:
         return logits_processor(lm_head, self.norm(hidden_states))
 
-    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+    def get_expert_mapping(self, *, num_redundant_experts: int = 0) -> list[tuple[str, str, int, str]]:
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts,
-            num_redundant_experts=0,
+            num_redundant_experts=num_redundant_experts,
         )
 
 
 @support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
+    # Extend the target's checkpoint mapping with the DSpark-specific rename,
+    # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.
+    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_substr={".gate.bias": ".gate.e_score_correction_bias"}
+    )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -392,6 +470,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                 self.moe_mlp_layers.append(layer.mlp)
                 self.moe_layers.append(layer.mlp.experts)
 
+        self.num_moe_layers = len(self.moe_layers)
         self.extract_moe_parameters(example_moe)
 
     def forward(
@@ -459,7 +538,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         Non-MTP weights belong to the target model and are skipped, except for
         standalone embedding/head weights used by the Ascend draft loader.
         """
-        expert_mapping = self.model.get_expert_mapping()
+        expert_mapping = self.model.get_expert_mapping(num_redundant_experts=self.num_redundant_experts)
 
         # (param_name, checkpoint shard name, shard_id) for non-expert
         # stacked parameters. Ascend keeps wq_a and wkv as separate parameters.
@@ -472,6 +551,14 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        loaded_head_names: set[str] = set()
+        head_dst_names = {
+            "model.embed_tokens.weight",
+            "lm_head.weight",
+            "model.hc_head_fn",
+            "model.hc_head_base",
+            "model.hc_head_scale",
+        }
 
         tp_size = get_tensor_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
@@ -479,7 +566,15 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         head_start = n_local_head * tp_rank
         head_end = n_local_head * (tp_rank + 1)
 
+        # Keep the per-layer WKV weights for draft-token forward and load one
+        # extra packed copy into context_wkv_proj. This adds hidden_size *
+        # head_dim * num_dspark_layers elements plus quantization metadata,
+        # trading memory for one merged context projection instead of one per
+        # layer.
+        weights = _duplicate_context_wkv_weights(weights, self.model.num_dspark_layers)
+
         for name, loaded_weight in weights:
+            is_draft_weight = name.startswith("mtp.")
             if name == "embed.weight" and not self.rotation_path:
                 name = "model.embed_tokens.weight"
             elif name == "head.weight" and not self.rotation_path:
@@ -492,6 +587,15 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                     continue
                 name = mapped_name
 
+            # Main-model heads are fallbacks only. Concurrent shard loading can
+            # yield either namespace first; an MTP head must always win without
+            # buffering the checkpoint or depending on shard completion order.
+            if name in head_dst_names:
+                if is_draft_weight:
+                    loaded_head_names.add(name)
+                elif name in loaded_head_names:
+                    continue
+
             # Detect whether the checkpoint ships its own embed_tokens / lm_head
             # for the draft model.
             process_eagle_weight(self, name)
@@ -499,6 +603,18 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             # Expert scale parameters use Ascend's ``weight_scale`` convention.
             if name.endswith(".scale"):
                 name = name.replace(".scale", ".weight_scale")
+
+            if name.startswith("model.context_wkv_proj."):
+                param = params_dict[name]
+
+                param.weight_loader(
+                    param,
+                    loaded_weight,
+                    loaded_weight.shard_id,
+                )
+
+                loaded_params.add(name)
+                continue
 
             # The multimodal checkpoint also contains one vision-router bias
             # for each MTP/DSpark layer.  DSpark runs only during text decode,
@@ -550,11 +666,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                     # direct ``copy_`` lands on the meta tensor and is lost, so
                     # the draft model's sinks would keep their dummy values.
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    if enable_dsa_cp():
-                        weight_loader(param, loaded_weight)
-                    else:
-                        # Handle attention sinks (distributed across ranks)
-                        weight_loader(param, loaded_weight[head_start:head_end])
+                    # Handle attention sinks (distributed across ranks)
+                    weight_loader(param, loaded_weight[head_start:head_end])
                     loaded_params.add(name)
                     continue
                 param = params_dict[name]
@@ -566,6 +679,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         return loaded_params
 
     def _remap_dspark_name(self, name: str) -> str | None:
+        if name.startswith("context_wkv_proj."):
+            return f"model.{name}"
+
         m = re.match(r"mtp\.(\d+)\.(.*)", name)
         if m is None:
             return None
@@ -592,16 +708,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             layer_idx = first_layer_idx + stage
         name = f"model.layers.{layer_idx}.{rest}"
 
-        replacements = (
-            (".attn.", ".self_attn."),
-            (".ffn_norm.", ".post_attention_layernorm."),
-            (".attn_norm.", ".input_layernorm."),
-            (".ffn.", ".mlp."),
-            (".w1.", ".gate_proj."),
-            (".w2.", ".down_proj."),
-            (".w3.", ".up_proj."),
-            (".mlp.gate.bias", ".mlp.gate.e_score_correction_bias"),
-        )
-        for checkpoint_name, param_name in replacements:
-            name = name.replace(checkpoint_name, param_name)
-        return name
+        # The remaining checkpoint renames (w1/w3/w2, attn/ffn, norm, .scale,
+        # .gate.bias) live in this drafter's mapper.
+        return self.hf_to_vllm_mapper._map_name(name)

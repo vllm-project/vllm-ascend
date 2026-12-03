@@ -25,6 +25,7 @@ from vllm.utils.network_utils import get_open_port
 from vllm.v1.metrics.reader import Counter
 
 from tests.e2e.conftest import RemoteOpenAIServer, RemotePDServer, VllmRunner
+from vllm_ascend.utils import vllm_version_is
 
 NUM_LAYERS = 2
 NUM_EXPERTS = 16
@@ -320,7 +321,6 @@ def k3_models(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
 
 @pytest.fixture(autouse=True)
 def k3_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AIV")
     monkeypatch.setenv("HCCL_BUFFSIZE", "512")
@@ -344,7 +344,7 @@ def _engine_args(models: dict[str, str], variant: str, tp: int = 4) -> dict:
         "gpu_memory_utilization": 0.8,
         "enable_prefix_caching": True,
         "enable_chunked_prefill": True,
-        "mamba_cache_mode": "align",
+        **({"mamba_cache_mode": "align"} if vllm_version_is("0.34.0") else {}),
         "async_scheduling": True,
         "disable_log_stats": False,
         "seed": 0,
@@ -409,6 +409,41 @@ def run_k3_mla_block5_tp4(k3_models: dict[str, str]) -> None:
         created = _generate(llm, [prefix])[0]
         assert created.num_cached_tokens == 0
         assert created.num_cache_creation_tokens > 0, "Request did not create an aligned hybrid-cache page"
+
+        drafts = [m for m in llm.get_metrics() if m.name == "vllm:spec_decode_num_drafts"]
+        assert drafts and all(isinstance(m, Counter) for m in drafts)
+        assert sum(m.value for m in drafts) > 0, "Requests bypassed speculative decoding"
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full-decode-only"])
+def test_k3_gqa_tp2_dcp_replicated_draft_kv(
+    k3_models: dict[str, str], dcp_size: int, enforce_eager: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _engine_args(k3_models, "gqa", tp=2)
+    args["decode_context_parallel_size"] = dcp_size
+    args["max_model_len"] = PREFIX_CACHE_MODEL_LEN
+    args["enforce_eager"] = enforce_eager
+    if enforce_eager:
+        args.pop("compilation_config")
+    with VllmRunner(k3_models["target"], **args) as runner:
+        llm = runner.model
+        # Exercise the first token, block boundaries, chunked prefill, and the
+        # last block-table columns while the target cache is DCP-sharded and
+        # every draft-DCP lane addresses a replicated physical cache range.
+        _generate(llm, [_prompt(length, salt=i * 137) for i, length in enumerate((1, 127, 128, 129, 769))])
+        # Three live requests pad to four in the 32-token graph. Hybrid K3
+        # pages give MLA a non-contiguous block stride; exercise graph task
+        # updates after cached history crosses several kernel blocks.
+        _generate(llm, [_prompt(length, salt=i * 17) for i, length in enumerate((129, 769, 1537))])
+        _generate(llm, [_prompt(MAX_MODEL_LEN - OUTPUT_TOKENS, salt=911)])
+
+        prefix = _prompt(PREFIX_CACHE_TOKENS, salt=421)
+        assert llm.reset_prefix_cache()
+        cold = _generate(llm, [prefix])[0]
+        warm = _generate(llm, [prefix])[0]
+        assert cold.num_cached_tokens == 0
+        assert warm.finished
 
         drafts = [m for m in llm.get_metrics() if m.name == "vllm:spec_decode_num_drafts"]
         assert drafts and all(isinstance(m, Counter) for m in drafts)
@@ -548,7 +583,12 @@ def run_k3_mla_pd_tp2(k3_models: dict[str, str]) -> None:
         assert transfer["do_remote_prefill"]
         assert any(transfer["remote_block_ids"])
         decoded = _completion(decode_url, prompt, kv_transfer_params=transfer)
-        assert decoded["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+        # vLLM #54222: the D worker now reports the P worker's prefix-cache
+        # hits via kv_transfer_params instead of its own ~100% hit rate from
+        # the transferred KV. A fresh prompt has no P-side hit, so the value
+        # is 0; assert it is propagated rather than positive.
+        assert transfer.get("remote_prefill_cached_tokens") is not None
+        assert decoded["usage"]["prompt_tokens_details"]["cached_tokens"] == transfer["remote_prefill_cached_tokens"]
         # A D worker can also receive a request without remote KV. Its MLA
         # prefill weights must remain usable (the previous P/D fallback bug).
         _completion(decode_url, _prompt(257, salt=911)["prompt_token_ids"])

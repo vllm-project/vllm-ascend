@@ -116,7 +116,9 @@ def _isolated_capture_state(runner):
 
 
 def _minimal_kv_config(probe):
-    specs = probe.get_kv_cache_spec()
+    # vLLM main plans KVCacheLayerConfig objects; 0.34 uses plain specs.
+    layer_configs = getattr(probe, "get_kv_cache_layer_configs", None)
+    specs = layer_configs() if callable(layer_configs) else probe.get_kv_cache_spec()
     groups = get_kv_cache_groups(probe.vllm_config, specs)
     # Decode dummy inputs need one page per request, plus the null page.
     # The shared DSV4 planner owns the physical byte geometry.

@@ -306,3 +306,8 @@ def test_dspark_rejects_invalid_shard_paths(dspark, dspark_config, value):
     path.write_text(json.dumps(index), encoding="utf-8")
     with pytest.raises(ValueError, match="shard"):
         dspark.validate_vq2a8_dspark_config(dspark_config)
+
+
+def test_current_main_dspark_without_legacy_runner_flag(dspark, dspark_config):
+    del dspark_config.use_v2_model_runner
+    dspark.validate_vq2a8_dspark_config(dspark_config)

@@ -30,11 +30,23 @@ def test_first_native_failure_survives_large_cascading_error_log(tmp_path):
 
 
 def test_official_client_report_keeps_failed_stage_and_uses_actual_point_directory(tmp_path):
-    write_json(tmp_path / "summary.json", {
-        "complete": False, "completed_points": 1, "failed_points": 1,
-        "runs": [{"case": "16k-1k-p0", "concurrency": 2, "repeat": 1, "status": "failed",
-                  "failure": {"stage": "validate_result", "exit_code": 1}}],
-    })
+    write_json(
+        tmp_path / "summary.json",
+        {
+            "complete": False,
+            "completed_points": 1,
+            "failed_points": 1,
+            "runs": [
+                {
+                    "case": "16k-1k-p0",
+                    "concurrency": 2,
+                    "repeat": 1,
+                    "status": "failed",
+                    "failure": {"stage": "validate_result", "exit_code": 1},
+                }
+            ],
+        },
+    )
     directory = tmp_path / "16k-1k-p0_c2_r1"
     directory.mkdir()
     (directory / "bench.log").write_text("request failed at C2\n")

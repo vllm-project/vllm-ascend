@@ -11,7 +11,7 @@ from vllm_ascend.worker.worker import NPUWorker
 class DiagnosticNPUWorker(NPUWorker):
     def init_device(self):
         options = validate_options(self.vllm_config.additional_config["vq2a8_diagnostics"])
-        if not self.use_v2_model_runner or self.vllm_config.speculative_config is not None:
+        if not getattr(self, "use_v2_model_runner", True) or self.vllm_config.speculative_config is not None:
             raise ValueError("VQ2A8 diagnostics require MRV2 without speculative decoding")
         parallel = self.parallel_config
         if any(

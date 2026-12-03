@@ -88,6 +88,10 @@ def run_suite(repo, suite, test_args):
     sys.path.insert(0, str(repo))
     if suite == "contracts":
         package("vllm_ascend", repo / "vllm_ascend")
+        # Source checkouts have no generated build metadata. Select the A5
+        # profile for GS32 CPU contracts without probing or initializing an NPU.
+        build_info = package("vllm_ascend._build_info")
+        build_info.__device_type__ = "A5"
         package("vllm_ascend.quantization", repo / "vllm_ascend/quantization")
         package("vllm_ascend.quantization.methods", repo / "vllm_ascend/quantization/methods")
         package("vllm_ascend.quantization.methods.w2a8", repo / "vllm_ascend/quantization/methods/w2a8")

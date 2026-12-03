@@ -86,6 +86,7 @@ def column_loader(quantized=False, a5=True):
         ),
     ]
     scope = {
+        "vllm_version_is": lambda _: True,
         "torch": torch,
         "Parameter": torch.nn.Parameter,
         "Base": Base,

@@ -55,14 +55,26 @@ CHECK_IMPORTS = {
         tip="Replace 'import re' with 'import regex as re' or 'import regex'.",
         allowed_pattern=re.compile(r"^\s*import\s+regex(\s*|\s+as\s+re\s*)$"),
         allowed_files={
+            # Profiling indexes run in minimal CPU jobs without third-party dependencies.
+            "tools/profiling/artifacts.py",
+            # Maintainers run the contributor collector with stock Python, Git and gh.
+            "tools/collect_contributors.py",
+            # Cache key preparation and native build wrappers must work before
+            # third-party Python build dependencies are installed.
+            "csrc/scripts/build_cache.py",
             # The doctest selector runs in a minimal CPU workflow before
             # project dependencies are installed.
             "tests/e2e/doctests/scripts/doctest_helper.py",
+            # Daily Issue updates run in a standalone, standard-library-only CPU job.
+            ".github/workflows/scripts/update_daily_issue.py",
+            # Artifact naming also runs in minimal CPU jobs without regex installed.
+            "tools/profiling/__init__.py",
             # Verify that the upstream stdlib re.Pattern copyreg reducer is preserved.
             "tests/ut/patch/platform/test_patch_shm_broadcast.py",
             # Standalone checkpoint inspection and byte-copy repacking use only the stdlib.
             "tools/inspect_vq2a8_checkpoint.py",
             "tools/repack_vq2a8_dspark.py",
+            "tools/repack_vq2a8_scales.py",
             # Offline transform tools require only NumPy / CPU PyTorch, not project dependencies.
             "tools/inspect_vq2a8_transforms.py",
             "tools/repack_vq2a8_non_routed.py",

@@ -220,9 +220,8 @@ def fault_excerpt(path):
                 if not remaining:
                     selected.append("[当前线程栈达到行数上限；完整内容保留在源文件中]")
     if matches:
-        focus = (
-            f"源文件中找到 {matches} 个 Current thread 栈，优先摘录前 {FAULT_THREAD_LIMIT} 个。\n"
-            + clipped("\n".join(selected), FAULT_THREAD_BYTES)
+        focus = f"源文件中找到 {matches} 个 Current thread 栈，优先摘录前 {FAULT_THREAD_LIMIT} 个。\n" + clipped(
+            "\n".join(selected), FAULT_THREAD_BYTES
         )
     else:
         focus = "源文件未找到 Current thread 栈；以下等待线程不能代替崩溃线程，原生调用链需结合 core。"
@@ -463,7 +462,9 @@ def render_run(root):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run_dirs", type=Path, nargs="+", help="server, official benchmark or diagnostic run directories")
+    parser.add_argument(
+        "run_dirs", type=Path, nargs="+", help="server, official benchmark or diagnostic run directories"
+    )
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--max-kib", type=int, default=256, help="maximum Markdown size, default 256 KiB")
     args = parser.parse_args(argv)

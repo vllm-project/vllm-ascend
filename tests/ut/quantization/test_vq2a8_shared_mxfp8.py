@@ -196,7 +196,7 @@ def test_shared_mxfp8_matches_independent_quantization_and_reduces_calls(scope, 
     inputs = torch.randn(batch, 64, generator=torch.Generator().manual_seed(8)).bfloat16()
     actual = run(owner, inputs, write_cache=write_cache)
     assert ops.mx_quant_calls == 2
-    monkeypatch.setattr(definitions["CVLinearWrapper"], "can_share_mxfp8_input", lambda *a: False)
+    monkeypatch.setattr(definitions["CVLinearWrapper"], "can_share_mxfp8_wrapper_input", lambda *a: False)
     ops.mx_quant_calls = 0
     expected = run(owner, inputs, write_cache=write_cache)
     assert ops.mx_quant_calls == (4 if write_cache else 3)
@@ -230,7 +230,7 @@ def test_sharing_requires_compatible_projection_inputs(scope, difference):
         other.linear.weight = other.linear.weight.bfloat16()
     else:
         other._is_mxfp8_dynamic = False
-    assert not owner.cv_wq_a.can_share_mxfp8_input(other)
+    assert not owner.cv_wq_a.can_share_mxfp8_wrapper_input(other)
 
 
 @pytest.mark.parametrize("consumer", ["kv", "indexer"])
@@ -246,7 +246,7 @@ def test_incompatible_consumers_use_original_forward(scope, monkeypatch, consume
     inputs = torch.randn(3, 64).bfloat16()
     actual = run(owner, inputs, write_cache=True)
     assert ops.mx_quant_calls == 3
-    monkeypatch.setattr(definitions["CVLinearWrapper"], "can_share_mxfp8_input", lambda *a: False)
+    monkeypatch.setattr(definitions["CVLinearWrapper"], "can_share_mxfp8_wrapper_input", lambda *a: False)
     expected = run(owner, inputs, write_cache=True)
     for observed, reference in zip(actual, expected):
         torch.testing.assert_close(observed, reference, rtol=0, atol=0)
@@ -305,3 +305,11 @@ def test_quantized_inputs_are_not_cached_across_forwards(scope):
     second = run(owner, torch.randn(3, 64).bfloat16(), write_cache=True)
     assert ops.mx_quant_calls == 4
     assert not torch.equal(first[0], second[0])
+
+
+def test_main_linear_api_and_vq_wrapper_api_remain_distinct(scope):
+    definitions, ops = scope
+    owner = model(definitions, ops)
+    assert owner.cv_wq_a.can_share_mxfp8_input(owner.cv_wkv.linear, group_size=32)
+    assert owner.cv_wq_a.can_share_mxfp8_wrapper_input(owner.cv_wkv)
+    assert not owner.cv_wq_a.can_share_mxfp8_input(owner.cv_wkv.linear, group_size=64)

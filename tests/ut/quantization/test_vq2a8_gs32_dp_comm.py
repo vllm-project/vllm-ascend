@@ -81,9 +81,15 @@ def route_with_hash(prepare, hidden, logits, local_ids, table, expected_ids):
         "DEEPSEEK_V4_IMAGE_SENTINEL_COUNT": 0,
     }
     compute = load_method(
-        "vllm_ascend/ops/fused_moe/router/fused_topk_router.py", "AscendFusedTopKRouter", "_compute_routing", scope
+        "vllm_ascend/ops/fused_moe/router/fused_topk_router.py",
+        "AscendFusedTopKRouter",
+        "_compute_native_routing",
+        scope,
     )
     router = NS(
+        _use_gating_top_k_with_map=False,
+        _get_gating_map_table=lambda: None,
+        _prepare_routing_input_ids=lambda ids, _: prepare.all_gather_input_ids(ids),
         bias_vl=None,
         is_fused_supported=lambda _: True,
         topk_group=1,
@@ -215,6 +221,7 @@ def test_gs32_dp_hash_gather_sum_scatter_and_local_shared_output(counts, bucket)
             forward=Mock(side_effect=lambda value, *args, **kwargs: value.hidden_states * 2),
         )
         runner = NS(
+            _megamoe_shared_expert_fused=False,
             _sequence_parallel_context=nullcontext,
             ascend_shared_experts=shared,
             _can_overlap_sp_shared_with=lambda _: False,

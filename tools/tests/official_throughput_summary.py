@@ -137,7 +137,15 @@ def main(argv=None):
         command_parser.add_argument("run_dir", type=Path)
         if name != "abort":
             command_parser.add_argument("--case", required=True)
-            for field in ("concurrency", "repeat", "seed", "num-prompts", "input-tokens", "output-tokens", "prefix-tokens"):
+            for field in (
+                "concurrency",
+                "repeat",
+                "seed",
+                "num-prompts",
+                "input-tokens",
+                "output-tokens",
+                "prefix-tokens",
+            ):
                 command_parser.add_argument(f"--{field}", type=int, required=True)
         if name != "update":
             for field in ("stage", "log-dir", "serve-log"):

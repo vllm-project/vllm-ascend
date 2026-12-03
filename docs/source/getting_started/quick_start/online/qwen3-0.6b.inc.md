@@ -2,13 +2,12 @@ The following Qwen3-0.6B example has been validated using the default model load
 
 <!-- doctest: quickstart-standard-online-serve -->
 ```bash
-VLLM_WORKER_MULTIPROC_METHOD=spawn \
-    vllm serve Qwen/Qwen3-0.6B &
+vllm serve Qwen/Qwen3-0.6B &
 ```
 
 If you see the following logs:
 
-```text
+```output
 INFO:     Started server process [3594]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -57,7 +56,7 @@ kill -2 "$VLLM_PID"
 
 The output is as follows:
 
-```text
+```output
 INFO:     Shutting down FastAPI HTTP server.
 INFO:     Shutting down
 INFO:     Waiting for application shutdown.

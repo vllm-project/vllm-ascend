@@ -13,15 +13,17 @@ from vllm.config import CUDAGraphMode
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
-from vllm_ascend.models import kimi_k3, kimi_k3_dspark
-from vllm_ascend.models.kimi_k3 import (
+from vllm_ascend.models import quarot_utils
+from vllm_ascend.models.kimi_k3 import kimi_k3, kimi_k3_dspark
+from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiK3MultiModalProjector,
     AscendKimiLinearModel,
 )
-from vllm_ascend.models.kimi_k3_dspark import (
+from vllm_ascend.models.kimi_k3.kimi_k3_dspark import (
     AscendK3DSparkForCausalLM,
     AscendK3DSparkModel,
 )
+from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
 
@@ -38,9 +40,72 @@ def test_kimi_kda_marks_only_mixed_qkv_for_gmm_layout(uses_mixed_projection):
     assert getattr(attention.in_proj_qkvgfab, "_single_group_gmm_nz", False) is uses_mixed_projection
 
 
-@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("use_latent_moe", [False, True])
+def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe):
+    def init_linear(layer, input_size, output_size, **kwargs):
+        nn.Module.__init__(layer)
+        layer.input_size = input_size
+        layer.output_size = output_size
+        layer.quant_config = kwargs.get("quant_config")
+
+    config = SimpleNamespace(
+        hidden_size=128,
+        moe_intermediate_size=256,
+        num_experts=4,
+        num_experts_per_token=2,
+        routed_expert_hidden_size=64 if use_latent_moe else None,
+        latent_moe_use_norm=False,
+        routed_scaling_factor=1.0,
+        num_shared_experts=None,
+        hidden_act="silu",
+        moe_renormalize=True,
+        use_grouped_topk=False,
+        num_expert_group=1,
+        topk_group=1,
+        moe_router_activation_func="sigmoid",
+    )
+    parallel = SimpleNamespace(enable_eplb=False)
+    quant_config = SimpleNamespace(get_name=lambda: "ascend")
+    experts = nn.Module()
+    experts.moe_config = SimpleNamespace(num_logical_experts=4, num_experts=4, num_local_experts=4)
+    factory = MagicMock(return_value=experts)
+    output_transform = MagicMock(return_value=nn.Module())
+    monkeypatch.setattr(kimi_k3.ReplicatedLinear, "__init__", init_linear)
+    monkeypatch.setattr(
+        kimi_k3, "GateLinear", lambda input_size, output_size, **kwargs: nn.Linear(input_size, output_size)
+    )
+    monkeypatch.setattr(kimi_k3, "FusedMoEFactory", factory)
+    monkeypatch.setattr(kimi_k3, "AscendKimiRoutedOutputTransform", output_transform)
+
+    moe = kimi_k3.AscendKimiMoE(
+        config=config,
+        vllm_config=SimpleNamespace(parallel_config=parallel),
+        quant_config=quant_config,
+    )
+
+    if use_latent_moe:
+        down, up = moe.routed_expert_down_proj, moe.routed_expert_up_proj
+        for projection in (down, up):
+            assert isinstance(projection, kimi_k3.AscendKimiK3RoutedLinear)
+            assert projection._single_group_gmm_nz is True
+            assert projection.quant_config is quant_config
+        assert (down.input_size, down.output_size) == (128, 64)
+        assert (up.input_size, up.output_size) == (64, 128)
+        output_transform.assert_called_once_with(None, up)
+        assert factory.call_args.kwargs["routed_input_transform"] is down
+        assert factory.call_args.kwargs["routed_output_transform"] is output_transform.return_value
+    else:
+        assert moe.routed_expert_down_proj is None
+        assert moe.routed_expert_up_proj is None
+        assert factory.call_args.kwargs["routed_input_transform"] is None
+        assert factory.call_args.kwargs["routed_output_transform"] is None
+        output_transform.assert_not_called()
+
+
+@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+@pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("nz_layout", [False, True])
-def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
+def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, capturing, nz_layout):
     attention = kimi_k3.AscendKimiK3DeltaAttention.__new__(kimi_k3.AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
     inner_method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
@@ -60,10 +125,11 @@ def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
 
     with (
         patch(
-            "vllm_ascend.models.kimi_k3.get_forward_context",
+            "vllm_ascend.models.kimi_k3.kimi_k3.get_forward_context",
             return_value=SimpleNamespace(cudagraph_runtime_mode=runtime_mode),
         ),
-        patch("vllm_ascend.models.kimi_k3.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.models.kimi_k3.kimi_k3.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.models.kimi_k3.kimi_k3.torch.npu.is_current_stream_capturing", return_value=capturing),
         patch(
             "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.torch_npu.npu_grouped_matmul", return_value=[output]
         ) as grouped,
@@ -72,7 +138,7 @@ def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
         actual = attention._matmul_fused_qkv(qkv_input)
 
     torch.testing.assert_close(actual, output)
-    if runtime_mode == CUDAGraphMode.NONE:
+    if runtime_mode == CUDAGraphMode.NONE and not capturing:
         single_group.assert_called_once_with(layer, qkv_input)
         quant_method.apply.assert_not_called()
         kwargs = grouped.call_args.kwargs
@@ -86,13 +152,17 @@ def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
         quant_method.apply.assert_called_once_with(layer, qkv_input, bias=None)
 
 
-@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+@pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("nz_layout", [False, True])
-def test_kimi_routed_linear_uses_gmm_only_in_eager(runtime_mode, nz_layout):
+@pytest.mark.parametrize("prepared", [False, True])
+def test_kimi_routed_linear_uses_gmm_only_in_eager(runtime_mode, capturing, nz_layout, prepared):
     layer = kimi_k3.AscendKimiK3RoutedLinear.__new__(kimi_k3.AscendKimiK3RoutedLinear)
     nn.Module.__init__(layer)
     method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
     x = torch.randn(4, 128, dtype=torch.bfloat16)
+    if prepared:
+        x = PreparedLinearInput(x.to(torch.float8_e4m3fn), torch.ones(4, 2, 2, dtype=torch.uint8), x.dtype)
     output = torch.randn(4, 192, dtype=torch.bfloat16)
     fallback_output = output.unsqueeze(0) if nz_layout else output
     quant_method = SimpleNamespace(quant_method=method, apply=MagicMock(return_value=fallback_output))
@@ -105,17 +175,18 @@ def test_kimi_routed_linear_uses_gmm_only_in_eager(runtime_mode, nz_layout):
 
     with (
         patch(
-            "vllm_ascend.models.kimi_k3.get_forward_context",
+            "vllm_ascend.models.kimi_k3.kimi_k3.get_forward_context",
             return_value=SimpleNamespace(cudagraph_runtime_mode=runtime_mode),
         ),
-        patch("vllm_ascend.models.kimi_k3.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.models.kimi_k3.kimi_k3.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.models.kimi_k3.kimi_k3.torch.npu.is_current_stream_capturing", return_value=capturing),
         patch.object(AscendW8A8MXFP8DynamicLinearMethod, "apply_single_group_gmm", return_value=output) as grouped,
     ):
         actual = layer.forward(x)
 
     torch.testing.assert_close(actual[0], output)
     assert actual[1] is None
-    if runtime_mode == CUDAGraphMode.NONE:
+    if runtime_mode == CUDAGraphMode.NONE and not capturing:
         grouped.assert_called_once_with(layer, x)
         quant_method.apply.assert_not_called()
     else:
@@ -130,7 +201,7 @@ def test_kimi_routed_nz_fallback_preserves_batched_input_shape():
         _mxfp8_gmm_nz_layout=True,
         quant_method=SimpleNamespace(quant_method=method, apply=MagicMock(return_value=output)),
     )
-    with patch("vllm_ascend.models.kimi_k3.is_forward_context_available", return_value=False):
+    with patch("vllm_ascend.models.kimi_k3.kimi_k3.is_forward_context_available", return_value=False):
         actual = kimi_k3.AscendKimiK3RoutedLinear.apply_projection(layer, torch.randn(1, 4, 128))
     assert actual is output
 
@@ -239,7 +310,7 @@ def test_k3_dspark_context_writer_splits_fused_mla_cache(monkeypatch):
     )
     model.layers = [SimpleNamespace(self_attn=attn)]
     monkeypatch.setattr(
-        "vllm_ascend.models.kimi_k3_dspark.get_cos_and_sin_mla",
+        "vllm_ascend.models.kimi_k3.kimi_k3_dspark.get_cos_and_sin_mla",
         lambda positions: (torch.ones(3, 2), torch.zeros(3, 2)),
     )
 
@@ -257,6 +328,21 @@ def test_k3_dspark_context_writer_splits_fused_mla_cache(monkeypatch):
     assert cache[1].untyped_storage() is fused_cache.untyped_storage()
     torch.testing.assert_close(cache[0], fused_cache[..., :4])
     torch.testing.assert_close(cache[1], fused_cache[..., 4:])
+
+
+def test_k3_dspark_profiles_context_projection_before_kv_allocation(monkeypatch):
+    projection = MagicMock(return_value=(torch.zeros(32, 8),))
+    attn = SimpleNamespace(
+        fused_qkv_a_proj=projection,
+        q_lora_rank=2,
+        impl=SimpleNamespace(kv_lora_rank=4, exec_kv_prefill=MagicMock()),
+    )
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
+    context = torch.ones(32, 4)
+    monkeypatch.setattr(kimi_k3_dspark, "get_cos_and_sin_mla", lambda positions: (None, None))
+    AscendK3DSparkModel.precompute_and_store_context_kv(model, context, torch.arange(32))
+    projection.assert_called_once_with(context)
+    attn.impl.exec_kv_prefill.assert_not_called()
 
 
 def _make_component_major_strided_cache() -> tuple[torch.Tensor, torch.Tensor]:
@@ -292,7 +378,7 @@ def test_k3_dspark_context_writer_routes_strided_caches_to_prolog_v3(monkeypatch
     model.layers = [SimpleNamespace(self_attn=attn)]
     context_states = torch.randn(4, 8)
     monkeypatch.setattr(
-        "vllm_ascend.models.kimi_k3_dspark.get_cos_and_sin_mla",
+        "vllm_ascend.models.kimi_k3.kimi_k3_dspark.get_cos_and_sin_mla",
         lambda positions: (torch.ones(4, 1, 1, 1), torch.zeros(4, 1, 1, 1)),
     )
 
@@ -410,6 +496,7 @@ def test_kimi_mixed_kda_gate_weights_use_upstream_packed_loader(monkeypatch):
     model.config = SimpleNamespace(
         is_moe=False,
         is_linear_attn=True,
+        dsa_config=None,
         linear_attn_config={},
         q_lora_rank=None,
         num_hidden_layers=1,
@@ -514,23 +601,28 @@ def test_kimi_dense_mlp_gathers_and_scatters_sequence_shards(monkeypatch):
     torch.testing.assert_close(output, torch.tensor([[2.0], [3.0]]))
 
 
-def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch):
+@pytest.mark.parametrize("fused_o_proj", [False, True])
+@pytest.mark.parametrize("block_boundary", [False, True])
+def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_proj, block_boundary):
     class IdentityAttention(nn.Module):
         def forward(self, *, hidden_states, positions):
             del positions
-            return hidden_states
+            return hidden_states.chunk(2, dim=0)[0] if fused_o_proj else hidden_states
 
     layer = kimi_k3.AscendKimiDecoderLayer.__new__(kimi_k3.AscendKimiDecoderLayer)
     nn.Module.__init__(layer)
     layer.use_sequence_parallel = True
-    layer.fuse_o_proj_mm_reduce_scatter = False
+    layer.fuse_o_proj_mm_reduce_scatter = fused_o_proj
     layer.prev_valid_blocks = 0
-    layer.is_block_write_layer = False
-    layer.input_layernorm = nn.Identity()
+    layer.is_block_write_layer = block_boundary
+    layer.block_write_idx = 0
+    # The main-contract fused path reads the norm/proj weights directly, so use
+    # weight-bearing stand-ins rather than opaque sentinels.
+    layer.input_layernorm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-5)
     layer.post_attention_layernorm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-5)
     layer.mlp = nn.Identity()
-    layer.self_attention_res_proj = object()
-    layer.self_attention_res_norm = object()
+    layer.self_attention_res_proj = SimpleNamespace(weight=torch.ones(1, 2))
+    layer.self_attention_res_norm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-5)
     layer.mlp_res_proj = SimpleNamespace(weight=torch.ones(1, 2))
     layer.mlp_res_norm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-5)
     layer.self_attn = IdentityAttention()
@@ -549,7 +641,9 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch):
     monkeypatch.setattr(kimi_k3, "sp_reduce_scatter", fake_reduce_scatter)
     layer.prepare_attn_residual = MethodType(lambda self, prefix, bank, **kwargs: (prefix, prefix, prefix), layer)
 
-    def fake_fused(prefix, addend, *_args, **_kwargs):
+    def fake_fused(prefix, addend, bank, *_args, **_kwargs):
+        assert prefix.shape == (bank.shape[0], bank.shape[2])
+        assert addend is None or addend.shape == prefix.shape
         raw = prefix if addend is None else prefix + addend
         return raw, raw, raw
 
@@ -557,17 +651,19 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch):
 
     hidden_states = torch.arange(4, dtype=torch.float32).view(2, 2)
     block_residual = torch.zeros(2, 1, 2)
-    output, returned_residual = layer.forward_attn_residual(
+    _, returned_residual, output = layer.forward_attn_residual(
         positions=torch.arange(3),
         hidden_states=hidden_states,
         block_residual=block_residual,
+        prefix_delta=None,
     )
-
-    assert collective_shapes == [
-        ("gather", torch.Size([2, 2])),
-        ("reduce_scatter", torch.Size([3, 2])),
-    ]
     assert output.shape == torch.Size([2, 2])
+    torch.testing.assert_close(output, hidden_states if block_boundary else hidden_states * 2)
+
+    expected_collectives = [("gather", torch.Size([2, 2]))]
+    if not fused_o_proj:
+        expected_collectives.append(("reduce_scatter", torch.Size([3, 2])))
+    assert collective_shapes == expected_collectives
     assert returned_residual.shape == torch.Size([2, 1, 2])
 
 
@@ -636,26 +732,29 @@ def test_kimi_model_allocates_attention_residual_after_sp_shard(monkeypatch):
 
 
 def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
-    class RecordingLayer(nn.Module):
+    class RecordingLayer(nn.Module):  # type: ignore[no-redef]
         def __init__(self, layer_idx: int) -> None:
             super().__init__()
             self.layer_idx = layer_idx
             self.prev_valid_blocks = layer_idx
-            self.self_attention_res_proj = nn.Identity()
-            self.self_attention_res_norm = nn.Identity()
+            self.self_attention_res_proj = SimpleNamespace(weight=torch.ones(1, 1))
+            self.self_attention_res_norm = SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-5)
 
-        def prepare_attn_residual(self, prefix, bank, addend=None, **kwargs):
-            raw = prefix if addend is None else prefix + addend
-            return raw + 100 * self.prev_valid_blocks, raw, raw + 100 * self.prev_valid_blocks
+        def forward(self, *, positions, hidden_states, residual, prefix_delta=None, **kwargs):
+            del positions
+            return hidden_states + 10, residual, torch.full_like(hidden_states, 5)
 
-        def forward(self, *, positions, hidden_states, residual, prepared_attn_input, **kwargs):
-            del positions, hidden_states
-            return prepared_attn_input[1] + 10, residual, None
+    expected_materialized = torch.tensor([[1016.0]])
+    expected_raw = torch.tensor([[16.0]])
 
     monkeypatch.setattr(kimi_k3, "_use_attn_res_prefill_cache", lambda: False)
 
-    def fake_fused(prefix, addend, *_args, **_kwargs):
+    def fake_fused(prefix, addend, *_args, **kwargs):
         raw = prefix if addend is None else prefix + addend
+        if kwargs.get("return_materialized"):
+            # A distinct marker keeps the materialized tap distinguishable from
+            # the raw prefix tap selected by the other mode.
+            return raw, raw, raw + 1000
         return raw, raw, raw
 
     monkeypatch.setattr(torch.ops._C_ascend, "attn_res_fwd", fake_fused, raising=False)
@@ -683,7 +782,7 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
         intermediate_tensors=None,
         inputs_embeds=torch.tensor([[1.0]]),
     )
-    torch.testing.assert_close(materialized_aux[0], torch.tensor([[111.0]]))
+    torch.testing.assert_close(materialized_aux[0], expected_materialized)
 
     model.dspark_aux_capture_materialized = False
     _, raw_aux = model(
@@ -692,7 +791,7 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
         intermediate_tensors=None,
         inputs_embeds=torch.tensor([[1.0]]),
     )
-    torch.testing.assert_close(raw_aux[0], torch.tensor([[11.0]]))
+    torch.testing.assert_close(raw_aux[0], expected_raw)
 
 
 def test_projector_applies_optional_modelslim_rotation():
@@ -718,7 +817,9 @@ def test_projector_applies_optional_modelslim_rotation():
         torch.testing.assert_close(projector(image_features), image_features)
 
 
-def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lmhead_tp", [False, True])
+def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_path, monkeypatch, lmhead_tp):
+    monkeypatch.setattr(quarot_utils, "lmhead_tp_enable", lambda: lmhead_tp)
     model = AscendK3DSparkForCausalLM.__new__(AscendK3DSparkForCausalLM)
     nn.Module.__init__(model)
     model._owns_embed_tokens = False
@@ -757,13 +858,16 @@ def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_pat
 
     torch.testing.assert_close(model.model.context_proj.weight, projection)
 
-    def vocab_layer(vocab_size, hidden_size, params_dtype):
+    prefixes = []
+
+    def vocab_layer(vocab_size, hidden_size, params_dtype, *, prefix):
+        prefixes.append(prefix)
         layer = nn.Linear(hidden_size, vocab_size, bias=False, dtype=params_dtype)
         layer.quant_method = SimpleNamespace(process_weights_after_loading=lambda layer: None)
         return layer
 
-    monkeypatch.setattr("vllm_ascend.models.qwen3_dspark.VocabParallelEmbedding", vocab_layer)
-    monkeypatch.setattr("vllm_ascend.models.qwen3_dspark.ParallelLMHead", vocab_layer)
+    monkeypatch.setattr("vllm_ascend.models.quarot_utils.VocabParallelEmbedding", vocab_layer)
+    monkeypatch.setattr("vllm_ascend.models.quarot_utils.ParallelLMHead", vocab_layer)
     config = SimpleNamespace(
         model_config=SimpleNamespace(model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=3, hidden_size=2)),
         quant_config=SimpleNamespace(
@@ -771,6 +875,7 @@ def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_pat
         ),
     )
     model.post_process(config)
+    assert prefixes == ["", "lm_head" if lmhead_tp else ""]
 
     torch.testing.assert_close(
         model.model.context_proj.weight,
@@ -840,3 +945,85 @@ def test_k3_dspark_pp_mapper_keeps_frozen_embed_but_drops_heads(monkeypatch):
         "context_proj.weight",
     ):
         assert pp_mapper._map_name(name) == upstream_mapper._map_name(name)
+
+
+def test_kimi_lm_initializes_specialized_decode(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode import runtime
+
+    sentinel = object()
+    seen = {}
+
+    def fake_specialized_decode_config(vllm_config):
+        seen["vllm_config"] = vllm_config
+        return sentinel
+
+    class DummyKimiLinearModel:
+        layers: list = []
+
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(runtime, "specialized_decode_config", fake_specialized_decode_config)
+    monkeypatch.setattr(kimi_k3, "AscendKimiLinearModel", DummyKimiLinearModel)
+    monkeypatch.setattr(kimi_k3, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
+    monkeypatch.setattr(kimi_k3, "LogitsProcessor", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        kimi_k3.AscendKimiLinearForCausalLM,
+        "set_moe_parameters",
+        lambda self: None,
+    )
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(vocab_size=16, hidden_size=8, logit_scale=1.0)),
+        quant_config=None,
+    )
+    model = kimi_k3.AscendKimiLinearForCausalLM(vllm_config=vllm_config)
+
+    # The inherited forward/compute_logits read these hooks, so they must exist.
+    assert seen["vllm_config"] is vllm_config
+    assert model.specialized_decode_config is sentinel
+    assert model.specialized_decode is None
+
+
+def test_kimi_lm_uses_ascend_hybrid_model_state():
+    from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
+
+    model = kimi_k3.AscendKimiLinearForCausalLM.__new__(kimi_k3.AscendKimiLinearForCausalLM)
+
+    # Upstream points at the ROCm state, whose attention metadata is invalid on NPU.
+    assert model.get_model_state_cls() is AscendKimiModelState
+
+
+def test_kimi_model_forwards_specialized_decode_step(monkeypatch):
+    seen = {}
+    step = object()
+
+    def fake_forward(self, input_ids, positions, intermediate_tensors, inputs_embeds=None, step=None, **kwargs):
+        seen["step"] = step
+        return inputs_embeds
+
+    monkeypatch.setattr(kimi_k3.UpstreamKimiLinearModel, "forward", fake_forward)
+
+    model = AscendKimiLinearModel.__new__(AscendKimiLinearModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(attn_res_block_size=None)
+
+    inputs_embeds = torch.zeros(1, 2)
+    # Upstream passes step as the fifth positional argument.
+    output = model(None, torch.tensor([0]), None, inputs_embeds, step)
+
+    assert seen["step"] is step
+    assert output is inputs_embeds
+
+
+def test_kimi_mla_attention_kv_cache_is_assignable():
+    attn = kimi_k3.AscendKimiMLAAttention.__new__(kimi_k3.AscendKimiMLAAttention)
+    nn.Module.__init__(attn)
+    inner = SimpleNamespace(kv_cache=torch.zeros(3))
+    attn.mla_attn = SimpleNamespace(mla_attn=inner)
+
+    replacement = torch.tensor([])
+    # Upstream clear_layer_kv_caches() detaches the cache by assignment.
+    attn.kv_cache = replacement
+
+    assert inner.kv_cache is replacement

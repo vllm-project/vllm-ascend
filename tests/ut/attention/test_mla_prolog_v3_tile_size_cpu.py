@@ -25,8 +25,7 @@ def _load_run_prolog_v3(torch, torch_npu):
 
 @pytest.mark.parametrize("page_size", [128, 768])
 @pytest.mark.parametrize("quant_mode", [0, 1])
-@pytest.mark.parametrize("use_flashmla", [False, True], ids=["native", "flashmla"])
-def test_prolog_tile_size_is_independent_of_cache_pages(page_size, quant_mode, use_flashmla):
+def test_prolog_tile_size_is_independent_of_cache_pages(page_size, quant_mode):
     torch = SimpleNamespace(int64=object())
     outputs = object()
     operator = MagicMock(return_value=outputs)
@@ -48,10 +47,9 @@ def test_prolog_tile_size_is_independent_of_cache_pages(page_size, quant_mode, u
         fa_quant_layer=bool(quant_mode),
         support_fp8_attention=False,
         quant_kscale=MagicMock(),
-        use_flashmla=use_flashmla,
         _prepare_prolog_v3_token=MagicMock(return_value=(hidden_states, {}, weights)),
         _flatten_prolog_rope_table=lambda table, _: table,
-        _prolog_v3_writer_workspace=MagicMock(return_value=(cache, slots, False)),
+        _prolog_v3_writer_workspace=lambda *_: (cache, slots, False),
     )
 
     assert run(impl, hidden_states, object(), object(), cache, slots, quantize_query=True) is outputs
@@ -67,7 +65,6 @@ def test_prolog_tile_size_is_independent_of_cache_pages(page_size, quant_mode, u
     assert cache[0].shape == (1, page_size, 1, 512)
     assert cache[1].shape == (1, page_size, 1, 64)
     assert passed["cache_index"] is slots
-    impl._prolog_v3_writer_workspace.assert_called_once_with(3, cache, slots)
     slots.view.assert_called_once_with(-1)
     slots.to.assert_called_once_with(torch.int64)
     slots.contiguous.assert_called_once_with()

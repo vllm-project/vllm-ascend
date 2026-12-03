@@ -1,10 +1,14 @@
 """MkDocs macros plugin main module.
 
 Exposes version variables from mkdocs.yml extra configuration as Jinja2 macros.
-Variables are defined in the 'extra' section of mkdocs.yml.
+Variables are defined in the 'extra' section of mkdocs.yml, except the main
+development stack versions, which derive from requirements.txt via the
+`req_version` macro so the pins have a single source of truth.
 """
 
 from pathlib import Path
+
+import regex as re
 
 # UI string translations keyed by DOCS_LANG. Injected into config.extra.i18n
 # in define_env() so override templates (e.g. docs/overrides/main.html) can
@@ -13,16 +17,16 @@ from pathlib import Path
 # override templates, hence the detour through config.extra.
 UI_STRINGS = {
     "en": {
-        "banner_preview": "You are currently viewing the documentation for the official release version (v0.30.0). ",
+        "banner_preview": "You are viewing the latest developer preview docs.",
         "banner_link": "Click here",
-        "banner_suffix": "to access the latest developer preview documentation.",
+        "banner_suffix": "to view docs for the latest stable release ({version}).",
         "btn_report": "report issue",
         "aria_report": "Report a documentation issue",
     },
     "zh": {
-        "banner_preview": "您正在查看正式发布版本(v0.30.0)的文档。",
+        "banner_preview": "您正在查看最新的开发者预览版文档。",
         "banner_link": "点击此处",
-        "banner_suffix": "可访问最新的开发者预览版文档。",
+        "banner_suffix": "查看最新稳定版（{version}）的文档。",
         "btn_report": "反馈问题",
         "aria_report": "报告文档问题",
     },
@@ -45,16 +49,45 @@ def define_env(env):
     if tag_path.exists():
         main_vllm_tag = tag_path.read_text(encoding="utf-8").strip()
 
-    # Static release/main stack variables come exclusively from mkdocs.yml so
-    # maintainers have one place to update dependency versions.
+    # Static release stack variables come from mkdocs.yml. The main stack
+    # versions derive from requirements.txt via req_version() so maintainers
+    # only update the pins once.
     env.variables["main_vllm_commit"] = main_vllm_commit
     env.variables["main_vllm_tag"] = main_vllm_tag
+
+    requirements_path = repo_root / "requirements.txt"
+    requirements_lines = (
+        requirements_path.read_text(encoding="utf-8").splitlines() if requirements_path.exists() else []
+    )
+
+    @env.macro
+    def req_version(name):
+        """Return the pinned version of a package from requirements.txt."""
+        for line in requirements_lines:
+            match = re.match(r"^" + re.escape(name) + r"(?:===|==)(\S+)$", line)
+            if match:
+                return match.group(1)
+        return "unknown"
+
+    # MkDocs does not evaluate Jinja expressions nested inside a variable's value.
+    env.variables["main_pytorch_version"] = req_version("torch")
+    env.variables["main_torch_npu_version"] = req_version("torch-npu")
+    env.variables["main_torchvision_version"] = req_version("torchvision")
+    env.variables["main_torchaudio_version"] = req_version("torchaudio")
+    env.variables["main_triton_ascend_version"] = req_version("triton-ascend")
 
     # Expose UI translations to override templates by attaching the dict
     # to config.extra. See module docstring for the rationale.
     config = env.variables.get("config")
     if config is not None:
-        config.extra["i18n"] = {language: dict(strings) for language, strings in UI_STRINGS.items()}
+        stable_version = env.variables["stable_vllm_ascend_version"]
+        config.extra["i18n"] = {
+            language: {
+                **strings,
+                "banner_suffix": strings["banner_suffix"].format(version=stable_version),
+            }
+            for language, strings in UI_STRINGS.items()
+        }
 
     @env.macro
     def include_code(file_path, start_after=None, end_before=None, language="python"):

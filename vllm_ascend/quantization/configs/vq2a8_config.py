@@ -76,7 +76,7 @@ def _validate_parallel_config(config) -> None:
     if dp_size > 1:
         if tp_size != 1 or dp_size not in GS32_DP_SIZES:
             raise ValueError("GS32 DP requires TP1 with DP2, DP4 or DP8; mixed TP+DP is unsupported.")
-        if not getattr(config, "use_v2_model_runner", False):
+        if not getattr(config, "use_v2_model_runner", True):
             raise ValueError("GS32 DP execution requires MRV2, including eager execution.")
         if (
             getattr(parallel, "nnodes", 1) != 1
@@ -146,7 +146,7 @@ def validate_vq2a8_config(config) -> dict:
         max_num_seqs = getattr(config.scheduler_config, "max_num_seqs", None)
         if type(max_num_seqs) is not int or not 1 <= max_num_seqs <= GS32_GRAPH_MAX_BATCH_SIZE:
             raise ValueError(f"GS32 graph execution requires max_num_seqs in [1,{GS32_GRAPH_MAX_BATCH_SIZE}].")
-        if max_num_seqs > 1 and not getattr(config, "use_v2_model_runner", False):
+        if max_num_seqs > 1 and not getattr(config, "use_v2_model_runner", True):
             raise ValueError("GS32 graph execution with max_num_seqs >1 requires MRV2.")
         max_decode_tokens = max_num_seqs * query_width
         if (
@@ -205,7 +205,7 @@ def validate_vq2a8_config(config) -> dict:
         if additional.get("multistream_overlap_shared_expert"):
             raise ValueError("GS32 DSA overlap and shared expert overlap cannot be enabled together.")
         if (
-            not getattr(config, "use_v2_model_runner", False)
+            not getattr(config, "use_v2_model_runner", True)
             or getattr(config.model_config.hf_config, "model_type", None) != "deepseek_v4"
             or getattr(config.parallel_config, "data_parallel_size", 1) != 1
             or speculative is not None

@@ -43,14 +43,16 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import enable_dcp, enable_pcp, notify_kv_cache_written
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    record_attention_compute_start,
+from vllm_ascend.attention.utils import (
+    is_dcp_enabled,
+    is_pcp_enabled,
+    notify_kv_cache_written,
+    wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.utils import uses_mooncake_connector
+from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
@@ -178,7 +180,7 @@ def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim
     return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
 
 
-def mxfp_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget scales through upstream state_content_bytes, preserving real D."""
     k_dim, v_dim = spec.head_size, spec.head_size_v
     if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
@@ -233,7 +235,7 @@ def mxfp_paged_cache_views(
     return tuple(views)
 
 
-def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "FullAttentionSpec", kernel_block_size: int):
+def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "AttentionSpec", kernel_block_size: int):
     """Translate scheduler pages (including padding) into kernel block views."""
     if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
         raise ValueError("MXFP scheduler block must contain a whole number of kernel blocks.")
@@ -388,18 +390,18 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
-        if enable_pcp() or enable_dcp():
+        if is_pcp_enabled() or is_dcp_enabled():
             raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
         return AscendC8MXFPAttentionBackendImpl
 
     @staticmethod
     def get_builder_cls() -> type["AscendC8MXFPMetadataBuilder"]:
-        if enable_pcp() or enable_dcp():
+        if is_pcp_enabled() or is_dcp_enabled():
             raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
         return AscendC8MXFPMetadataBuilder
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [512]
 
 
@@ -460,17 +462,6 @@ QFA_LAYOUT_PA_NZ = "PA_NZ"
 # this value. Both layouts hold the same scales, so the split is a performance
 # choice, not a correctness one.
 QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 80
-
-
-def _build_qfa_cu_seqlens(cumulative_seq_lengths: list[int], device: torch.device) -> torch.Tensor:
-    """Build QFA ``cu_seqlens``: int32 (B+1,) with a leading 0.
-
-    FIA-style ``actual_seq_lengths`` are B cumulative entries; QFA expects the
-    cumulative sums prefixed with 0 so batch i spans
-    ``[cu_seqlens[i], cu_seqlens[i + 1])`` (QFA requirement doc, sequence
-    length conversion rules).
-    """
-    return torch.tensor([0, *cumulative_seq_lengths], dtype=torch.int32, device=device)
 
 
 class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
@@ -876,17 +867,18 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return output.fill_(0)
         if getattr(self, "enable_hamming_sparse", False):
             raise NotImplementedError("C8_MXFP attention does not support hamming sparse KV compression yet.")
-        if self.vllm_config.kv_transfer_config is not None and not uses_mooncake_connector(
-            self.vllm_config.kv_transfer_config
-        ):
-            # Other connectors move only the K/V pair and would silently drop
-            # the scale caches.
-            raise NotImplementedError(
-                "C8_MXFP v1 PD disaggregation (kv_transfer) is only supported with "
-                "MooncakeConnectorV1, whose block-level transfer registers and moves "
-                "every per-layer cache tensor (FP8 K/V plus both E8M0 scale caches) "
-                "as raw blocks."
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        if kv_transfer_config is not None:
+            supports_c8_transfer = uses_mooncake_connector(kv_transfer_config) or uses_ascend_store_memcache(
+                kv_transfer_config
             )
+            if not supports_c8_transfer:
+                # Unsupported connectors may move only K/V and drop the scale caches.
+                raise NotImplementedError(
+                    "C8_MXFP v1 PD disaggregation (kv_transfer) requires MooncakeConnectorV1 "
+                    "or AscendStoreConnector with Memcache backend to transfer every per-layer "
+                    "cache tensor (K/V and both scale caches)."
+                )
         if kv_cache is None or len(kv_cache) < 4:
             raise RuntimeError(
                 "C8_MXFP attention requires a (k, v, k_scale, v_scale) KV cache "
@@ -894,7 +886,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 f"{len(kv_cache) if kv_cache is not None else 0}."
             )
 
-        record_attention_compute_start()
+        wait_for_kv_layer_from_connector(layer.layer_name)
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],
