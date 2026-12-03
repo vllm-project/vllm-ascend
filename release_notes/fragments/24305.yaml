@@ -8,3 +8,6 @@ entries:
       remain in flight without occupying a dedicated thread per request or
       waiting behind the previous 32-thread limit. No configuration changes are
       required.
+      Requests completing together also share completion notifications, reducing
+      short-lived control connections. Upgrade both prefill and decode instances
+      to versions supporting batched completion notifications.

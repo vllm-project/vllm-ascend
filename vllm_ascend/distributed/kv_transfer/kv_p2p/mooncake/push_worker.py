@@ -5,6 +5,7 @@
 import queue
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
@@ -127,33 +128,11 @@ class MooncakeDecodeListenerThread(threading.Thread):
         delimiter = [b""] if payload and payload[0] == b"" else []
         if delimiter:
             payload = payload[1:]
-        completion = None
+        completions: list[dict[str, Any]] = []
         try:
             if len(payload) != 1:
                 raise ValueError("Expected one completion payload")
-            message = msgspec.msgpack.decode(payload[0])
-            if not isinstance(message, dict) or message.get("kind") != "done":
-                raise ValueError("Expected DONE")
-            if message.get("consumer_engine_id") != self.engine_id or message.get("consumer_rank") != self.rank:
-                raise ValueError("DONE belongs to another consumer")
-            rank = message.get("producer_rank")
-            if not isinstance(rank, list) or len(rank) != 3 or any(type(v) is not int or v < 0 for v in rank):
-                raise ValueError("Invalid producer rank")
-            sizes = message.get("producer_sizes")
-            if (
-                not isinstance(sizes, list)
-                or len(sizes) != 3
-                or any(type(size) is not int or size <= 0 for size in sizes)
-                or any(value >= size for value, size in zip(rank, sizes))
-            ):
-                raise ValueError("Invalid producer topology")
-            for key in ("request_id", "producer_engine_id"):
-                if not isinstance(message.get(key), str) or not message[key]:
-                    raise ValueError(f"Missing completion identity: {key}")
-            if message.get("status") not in ("ok", "error"):
-                raise ValueError("DONE requires a transfer status")
-            completion = message
-            reply = {"kind": "done_ack", "request_id": message["request_id"]}
+            completions, reply = self._decode_completions(payload[0])
         except Exception as exc:
             # Isolate malformed network messages, including decoder errors
             # such as RecursionError, from the shared listener's lifetime.
@@ -163,11 +142,52 @@ class MooncakeDecodeListenerThread(threading.Thread):
             sock.send_multipart([identity, *delimiter, msgspec.msgpack.encode(reply)])
         except ZMQError:
             logger.exception("Failed to acknowledge Push completion")
-            if completion is not None:
+            for completion in completions:
                 # Preserve request failure while waiting for the other sources.
                 completion["status"] = "error"
-        if completion is not None:
+        if len(completions) == 1:
+            completion = completions[0]
             self.result_queue.put(("done", completion["request_id"], completion))
+        elif completions:
+            self.result_queue.put(("done_batch", "", completions))
+
+    def _decode_completions(self, payload: bytes) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        message = msgspec.msgpack.decode(payload)
+        if not isinstance(message, dict) or message.get("kind") not in ("done", "done_batch"):
+            raise ValueError("Expected DONE or DONE_BATCH")
+        if message.get("consumer_engine_id") != self.engine_id or message.get("consumer_rank") != self.rank:
+            raise ValueError("DONE belongs to another consumer")
+        rank = message.get("producer_rank")
+        if not isinstance(rank, list) or len(rank) != 3 or any(type(v) is not int or v < 0 for v in rank):
+            raise ValueError("Invalid producer rank")
+        sizes = message.get("producer_sizes")
+        if (
+            not isinstance(sizes, list)
+            or len(sizes) != 3
+            or any(type(size) is not int or size <= 0 for size in sizes)
+            or any(value >= size for value, size in zip(rank, sizes))
+        ):
+            raise ValueError("Invalid producer topology")
+        if not isinstance(message.get("producer_engine_id"), str) or not message["producer_engine_id"]:
+            raise ValueError("Missing completion identity: producer_engine_id")
+        batched = message["kind"] == "done_batch"
+        entries = message.pop("requests", None) if batched else [message]
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("DONE requires at least one completion")
+        completions = []
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("request_id"), str) or not entry["request_id"]:
+                raise ValueError("Missing completion identity: request_id")
+            if entry.get("status") not in ("ok", "error"):
+                raise ValueError("DONE requires a transfer status")
+            # Only request fields may vary; the validated source/target is shared.
+            completion = dict(message, request_id=entry["request_id"], status=entry["status"])
+            if "error" in entry:
+                completion["error"] = entry["error"]
+            completions.append(completion)
+        if batched:
+            return completions, {"kind": "done_batch_ack", "request_ids": [c["request_id"] for c in completions]}
+        return completions, {"kind": "done_ack", "request_id": completions[0]["request_id"]}
 
 
 @dataclass(frozen=True)
@@ -436,7 +456,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         return metadata
 
     def _send_done(self, params: dict[str, Any], error: str | None) -> bool:
+        return self._send_done_batch([(params, error)])
+
+    def _send_done_batch(self, completions: list[tuple[dict[str, Any], str | None]]) -> bool:
         """A failed callback never retries the request or retains P source blocks."""
+        params = completions[0][0]
         path = params["completion_address"]
         sock = None
         try:
@@ -447,28 +471,34 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             message = {
                 key: params[key]
                 for key in (
-                    "request_id",
                     "producer_engine_id",
                     "producer_rank",
                     "consumer_engine_id",
                     "consumer_rank",
                 )
             }
-            message.update(
-                kind="done",
-                status="error" if error else "ok",
-                producer_sizes=[self.pp_size, self.pcp_size, self.tp_size],
-            )
-            if error:
-                message["error"] = error
+            entries = []
+            for request, error in completions:
+                entry = dict(request_id=request["request_id"], status="error" if error else "ok")
+                if error:
+                    entry["error"] = error
+                entries.append(entry)
+            message["producer_sizes"] = [self.pp_size, self.pcp_size, self.tp_size]
+            expected_reply: dict[str, Any]
+            if len(entries) == 1:
+                message.update(kind="done", **entries[0])
+                expected_reply = {"kind": "done_ack", "request_id": entries[0]["request_id"]}
+            else:
+                message.update(kind="done_batch", requests=entries)
+                expected_reply = {"kind": "done_batch_ack", "request_ids": [entry["request_id"] for entry in entries]}
             ensure_zmq_send(sock, msgspec.msgpack.encode(message), path)
             reply = msgspec.msgpack.decode(ensure_zmq_recv(sock, path))
-            if reply != {"kind": "done_ack", "request_id": params["request_id"]}:
+            if reply != expected_reply:
                 raise ValueError("Invalid DONE ACK")
             return True
         except Exception:
             # D may have died. Its receive timeout handles a missing DONE.
-            logger.exception("Failed to notify Push completion for %s at %s", params["request_id"], path)
+            logger.exception("Failed to notify Push completion at %s for %d requests", path, len(completions))
             return False
         finally:
             if sock is not None:
@@ -1016,16 +1046,22 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 self._pending_sends.append((batch, future))
                 self._sending_futures.setdefault(engine_id, []).append(future)
 
-    def _send_done_after_transfers(self, params: dict[str, Any], error: str | None, transfers: list[Future]) -> bool:
+    def _send_done_after_transfers(
+        self, completions: list[tuple[dict[str, Any], str | None]], transfers: tuple[Future, ...]
+    ) -> bool:
         # This task is submitted after all its dependencies. Its Future includes
         # the notification itself, unlike a WRITE Future's add_done_callback.
+        error = None
         for future in transfers:
             try:
                 transfer_error = future.result()
             except Exception as exc:
                 transfer_error = str(exc) or type(exc).__name__
             error = error or transfer_error
-        return self._send_done(params, error)
+        completions = [(params, request_error or error) for params, request_error in completions]
+        if len(completions) == 1:
+            return self._send_done(*completions[0])
+        return self._send_done_batch(completions)
 
     def _send_completions(self) -> None:
         """Queue DONE after a request's complete set of submitted WRITEs."""
@@ -1036,8 +1072,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 transfers_by_request.setdefault(request.request_id, []).append(future)
                 pending_tokens = pending_by_request.setdefault(request.request_id, {})
                 pending_tokens.setdefault(batch.remote_rank, {})[batch.layer_name] = request.end_token
+        batches: dict[tuple[str, str, WorkerRank, tuple[Future, ...]], list[tuple[RemoteReqInfo, str | None]]] = {}
         for request_id, state in self._reqs_send_state.items():
-            transfers = transfers_by_request.get(request_id, [])
+            transfers = tuple(transfers_by_request.get(request_id, ()))
             pending_tokens = pending_by_request.get(request_id, {})
             for rank, destination in state.destinations.items():
                 if destination.completion is not None:
@@ -1052,10 +1089,20 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     for layer in destination.required_layers
                 )
                 if state.error or complete:
-                    assert self._sender_executor is not None
-                    destination.completion = self._sender_executor.submit(
-                        self._send_done_after_transfers, destination.transfer_params, state.error, transfers
-                    )
+                    params = destination.transfer_params
+                    # Identical dependencies avoid holding a ready request behind
+                    # another request's WRITEs. Completed WRITEs need no waiting.
+                    key = (params["completion_address"], params["consumer_engine_id"], rank, transfers)
+                    batches.setdefault(key, []).append((destination, state.error))
+        for (_, _, _, transfers), destinations in batches.items():
+            assert self._sender_executor is not None
+            future = self._sender_executor.submit(
+                self._send_done_after_transfers,
+                [(destination.transfer_params, error) for destination, error in destinations],
+                transfers,
+            )
+            for destination, _ in destinations:
+                destination.completion = future
 
     def _submit_shared_layer_writes(self, shared_names: list[str]) -> None:
         # Wait for D metadata and submit WRITEs while this layer still owns the slot.
@@ -1160,6 +1207,18 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if thread is not None and thread.error is not None:
             raise RuntimeError("Push completion listener failed") from thread.error
 
+    def _drain_completion_events(self) -> Iterator[tuple[str, str, dict[str, Any]]]:
+        while True:
+            try:
+                kind, request_id, payload = self._result_queue.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "done_batch":
+                for completion in payload:
+                    yield "done", completion["request_id"], completion
+            else:
+                yield kind, request_id, payload
+
     def get_transfer_results(self) -> KVConnectorTransferResults:
         self.maybe_raise_thread_error()
         results = KVConnectorTransferResults()
@@ -1172,11 +1231,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     results.finished_sending.add(send_state.local_request_id)
                     del self._reqs_send_state[request_id]
         else:
-            while True:
-                try:
-                    kind, request_id, payload = self._result_queue.get_nowait()
-                except queue.Empty:
-                    break
+            for kind, request_id, payload in self._drain_completion_events():
                 if request_id in self._finished_requests:
                     continue
                 state = self._reqs_recv_state.get(request_id)

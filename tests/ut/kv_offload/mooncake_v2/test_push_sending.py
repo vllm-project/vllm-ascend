@@ -221,6 +221,13 @@ def worker(monkeypatch, request):
     else:
         monkeypatch.setattr(obj, "_get_remote_metadata", lambda _: remote_metadata())
     monkeypatch.setattr(obj, "_send_done", Mock(return_value=True))
+    # Keep per-request outcome assertions in the planning tests. The real-socket
+    # test below exercises the actual batch wire format and one-event publication.
+    monkeypatch.setattr(
+        obj,
+        "_send_done_batch",
+        Mock(side_effect=lambda completions: all(obj._send_done(*item) for item in completions)),
+    )
     yield obj
     obj.shutdown()
     assert obj._sender_executor is None
@@ -509,6 +516,9 @@ def test_abort_waits_for_submitted_write(worker):
 
 
 def test_done_socket_timeout_is_bounded(worker, monkeypatch):
+    monkeypatch.setattr(
+        worker, "_send_done_batch", push_worker.MooncakePushConnectorWorker._send_done_batch.__get__(worker)
+    )
     monkeypatch.setattr(push_worker.envs, "VLLM_MOONCAKE_CONNECTOR_TIMEOUT", 0.02)
     message = destination_message()
     with Context() as ctx, ctx.socket(SocketType.REP) as sock:
@@ -518,10 +528,11 @@ def test_done_socket_timeout_is_bounded(worker, monkeypatch):
 
 
 @pytest.mark.parametrize("write_fails", [False, True])
-def test_metadata_query_and_done_real_sockets(worker, monkeypatch, write_fails):
+@pytest.mark.parametrize("request_count", [1, 3])
+def test_metadata_query_and_done_real_sockets(worker, monkeypatch, write_fails, request_count):
     """Run P's actual metadata query and completion against D protocol servers."""
 
-    result_queue: queue.SimpleQueue[tuple[str, str, dict[str, object]]] = queue.SimpleQueue()
+    result_queue: queue.SimpleQueue = queue.SimpleQueue()
     d = SimpleNamespace(
         _stop_event=threading.Event(),
         engine_id="d",
@@ -553,20 +564,74 @@ def test_metadata_query_and_done_real_sockets(worker, monkeypatch, write_fails):
         worker, "_get_remote_metadata", push_worker.MooncakePushConnectorWorker._get_remote_metadata.__get__(worker)
     )
     monkeypatch.setattr(worker, "_send_done", push_worker.MooncakePushConnectorWorker._send_done.__get__(worker))
+    send_batch = Mock(wraps=push_worker.MooncakePushConnectorWorker._send_done_batch.__get__(worker))
+    monkeypatch.setattr(worker, "_send_done_batch", send_batch)
     message = destination_message()
     message.update(scheduler_address=address[0], completion_address=completion.address)
     if write_fails:
         worker.engine.batch_transfer_sync_write.side_effect = RuntimeError("WRITE failed")
     try:
-        worker.start_load_kv(source_meta(0, 8, target=message))
+        meta = source_meta(0, 8, target=message)
+        for i in range(1, request_count):
+            target = dict(message, request_id=f"d-request-{i}")
+            meta.add_new_push_send_req(f"p-request-{i}", ([1, 2],), 8, 0, 8, target_params(target))
+        worker.start_load_kv(meta)
         worker.wait_for_save()
         drive(worker, lambda: not result_queue.empty())
         kind, request_id, payload = result_queue.get_nowait()
-        assert (kind, request_id, payload["status"]) == ("done", "d-request", "error" if write_fails else "ok")
+        send_batch.assert_called_once()
+        assert len(send_batch.call_args.args[0]) == request_count
+        if request_count == 1:
+            assert (kind, request_id) == ("done", "d-request")
+            payload = [payload]
+        else:
+            assert (kind, request_id) == ("done_batch", "")
+        assert len(payload) == request_count
+        assert all(item["status"] == ("error" if write_fails else "ok") for item in payload)
+        assert {item["request_id"] for item in payload} == {req.request_id for req in meta.push_send_requests.values()}
+        assert result_queue.empty()
     finally:
         completion.shutdown()
         thread.join(4)
         assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("write_error", [None, "shared WRITE failed"])
+def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
+    shared: Future = Future()
+    slow: Future = Future()
+    ids = np.array([1], dtype=np.uint64)
+    worker._reqs_send_state = {}
+    worker._pending_sends = []
+    for names, future in [(("a", "b"), shared), (("slow",), slow)]:
+        requests = []
+        for name in names:
+            params = dict(destination_message(), request_id=name)
+            dest = push_worker.RemoteReqInfo(params, None, required_layers={"layer"})
+            state = push_worker.SendReqInfo(name, destinations={(0, 0, 0): dest})
+            if name == "a":
+                state.error = "request aborted"
+            worker._reqs_send_state[name] = state
+            requests.append(push_worker.LayerTransferRequest(name, ids, ids, 0, 8))
+        batch = push_worker.LayerTransferBatch("layer", (0, 0, 0), remote_metadata(), tuple(requests), None)
+        worker._pending_sends.append((batch, future))
+    try:
+        worker._send_completions()
+        a, b, slow_dest = [worker._reqs_send_state[name].destinations[(0, 0, 0)] for name in ("a", "b", "slow")]
+        assert a.completion is not None and slow_dest.completion is not None
+        assert a.completion is b.completion and a.completion is not slow_dest.completion
+        worker._send_done_batch.assert_not_called()
+        shared.set_result(write_error)
+        assert a.completion.result(timeout=3)
+        assert not slow_dest.completion.done()
+        worker._send_done_batch.assert_called_once()
+        outcomes = {params["request_id"]: error for params, error in worker._send_done_batch.call_args.args[0]}
+        assert outcomes == {"a": "request aborted", "b": write_error}
+        worker._send_completions()
+        assert a.completion is b.completion
+    finally:
+        slow.set_result(None)
+        worker._pending_sends.clear()
 
 
 def test_circular_waits_for_final_chunk(worker):
