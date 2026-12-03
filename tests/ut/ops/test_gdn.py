@@ -15,10 +15,15 @@
 # limitations under the License.
 #
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
 import torch
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
@@ -26,6 +31,7 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
 )
 
+from vllm_ascend.attention import gdn
 from vllm_ascend.attention.gdn import (
     _PACKED_CONV_WEIGHT_NAME,
     _get_base_conv1d,
@@ -33,6 +39,8 @@ from vllm_ascend.attention.gdn import (
     _split_head_first_conv_output,
     initialize_packed_conv_weight,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 class _RecordingQuantMethod(QuantizeMethodBase):
@@ -163,3 +171,56 @@ def test_head_first_conv_split_preserves_values_and_token_axis():
             assert result.untyped_storage().data_ptr() == head_first.untyped_storage().data_ptr()
             # The public view keeps tokens on the sequence axis.
             torch.testing.assert_close(result[:, 2:], reference[:, 2:])
+
+
+@pytest.mark.parametrize(
+    ("token_upper_bound", "use_packed"),
+    [(None, True), (8192, True), (sys.maxsize, False)],
+    ids=["concrete", "bounded-symbol", "unbounded-symbol"],
+)
+def test_gdn_forward_packed_z_symbolic_token_count(monkeypatch, token_upper_bound, use_packed):
+    head_size = 128
+    num_value_heads = 2
+    key_dim = head_size
+    value_dim = num_value_heads * head_size
+    packed_width = 2 * key_dim + 2 * value_dim
+    shape_env = ShapeEnv()
+    tokens = 300
+    if token_upper_bound is not None:
+        tokens = shape_env.create_unbacked_symint()
+        shape_env.constrain_symbol_range(tokens.node.expr, 1, token_upper_bound)
+
+    packed_norm = Mock(side_effect=lambda x, *_: x.flatten(1))
+    monkeypatch.setattr(gdn, "gdn_rms_norm_packed_z", packed_norm)
+    monkeypatch.setattr(gdn, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", lambda *args: None, raising=False)
+
+    with FakeTensorMode(shape_env=shape_env):
+        hidden_states = torch.empty((tokens, packed_width), dtype=torch.bfloat16)
+        norm = Mock(side_effect=lambda x, z: x)
+        norm.weight = torch.ones(head_size, dtype=hidden_states.dtype)
+        norm.bias = None
+        norm.eps = 1e-6
+        norm.norm_before_gate = True
+        norm.group_size = None
+        norm.activation = "silu"
+        layer = SimpleNamespace(
+            in_proj_qkvz=lambda x: (x, None),
+            in_proj_ba=lambda x: (x[:, : 2 * num_value_heads], None),
+            _split_ba_for_tp=lambda x: x.split(num_value_heads, dim=-1),
+            gqa_interleaved_layout=False,
+            key_dim=key_dim,
+            value_dim=value_dim,
+            tp_size=1,
+            head_v_dim=head_size,
+            num_v_heads=num_value_heads,
+            norm=norm,
+            prefix="gdn",
+            out_proj=lambda x: (x, None),
+        )
+
+        output = gdn.AscendGatedDeltaNetAttention.forward(layer, hidden_states)
+
+    assert packed_norm.call_count == int(use_packed)
+    assert norm.call_count == int(not use_packed)
+    assert output.shape == (tokens, value_dim)

@@ -27,6 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -567,8 +568,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and mixed_qkvz.dtype == hidden_states.dtype == torch.bfloat16
                     and mixed_qkvz.stride(-1) == 1
                     and mixed_qkvz.size(-1) == qkv_size + z_size
-                    # Triton uses signed 32-bit offsets for packed rows.
-                    and (num_tokens - 1) * mixed_qkvz.stride(0) + mixed_qkvz.size(-1) < 2**31
+                    # Only use signed 32-bit packed offsets when the bound is known.
+                    and statically_known_true((num_tokens - 1) * mixed_qkvz.stride(0) + mixed_qkvz.size(-1) < 2**31)
                     and qkv_size % self.head_v_dim == 0
                     and z_size == (self.num_v_heads // self.tp_size) * self.head_v_dim
                     and self.norm.norm_before_gate
