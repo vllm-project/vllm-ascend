@@ -89,8 +89,8 @@ test_cases:
           - curl --fail --silent --show-error -X POST http://127.0.0.1:$SERVER_PORT/reset_prefix_cache
       acc_gsm8k:
         case_type: accuracy
-        dataset_path: /root/.cache/modelscope/hub/datasets/CuiZ2007/gsm8k
-        dataset_path_local: /root/.cache/modelscope/hub/datasets/CuiZ2007/gsm8k
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/gsm8k
+        dataset_path_local: /root/.cache/modelscope/hub/datasets/vllm-ascend/gsm8k
         request_conf: vllm_api_general_chat
         dataset_conf: gsm8k/gsm8k_gen_4_shot_cot_str
         num_prompts: 1319
