@@ -1,0 +1,8 @@
+pr: 24407
+entries:
+- category: performance
+  text: Improved Model Runner V2 speculative decoding resampling device latency for greedy requests on
+    Ascend A2 (2.0x-9.7x faster on greedy bonus and 8.5x-16.4x faster on greedy rejection at vocab_size=248320,
+    B=1..32) by skipping unnecessary probability-mass and categorical sampling work.
+  hardware:
+  - A2
