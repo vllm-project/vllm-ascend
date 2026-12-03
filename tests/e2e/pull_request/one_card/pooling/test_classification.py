@@ -1,6 +1,7 @@
 import json
 import statistics
 import time
+from functools import partial
 
 import huggingface_hub
 import torch
@@ -34,10 +35,10 @@ def test_qwen_pooling_classify_correctness(monkeypatch) -> None:
         hf_outputs = hf_runner.classify(prompts)
     cleanup_dist_env_and_memory()
 
-    config = dict(runner="pooling", max_model_len=None, cudagraph_capture_sizes=[4])
+    make_runner = partial(VllmRunner, model_name, runner="pooling", max_model_len=None, cudagraph_capture_sizes=[4])
     if vllm_version_is("0.34.0"):
         # The release lane uses the native Qwen2 decoder. Keep its original case.
-        with VllmRunner(model_name, **config) as vllm_runner:
+        with make_runner() as vllm_runner:
             release_outputs = vllm_runner.classify(prompts)
         for hf_output, vllm_output in zip(hf_outputs, release_outputs, strict=True):
             assert torch.allclose(torch.tensor(hf_output), torch.tensor(vllm_output), 1e-2)
@@ -52,9 +53,7 @@ def test_qwen_pooling_classify_correctness(monkeypatch) -> None:
     device_identity = None
     for round_id, order in enumerate((workers, workers[::-1]), start=1):
         for worker in order:
-            with VllmRunner(
-                model_name, **config, worker_cls=f"{worker_module}.{worker}", enable_prefix_caching=False
-            ) as vllm_runner:
+            with make_runner(worker_cls=f"{worker_module}.{worker}", enable_prefix_caching=False) as vllm_runner:
                 (info,) = vllm_runner.model.collective_rpc("diagnostic_info")
                 device = tuple(info[key] for key in ("host", "chip", "device", "visible"))
                 if device_identity is None:
