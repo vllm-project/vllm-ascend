@@ -556,12 +556,55 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
+    def needs_moe_comm_fallback(self, comm_type: MoECommType | None) -> bool:
+        return (
+            comm_type == MoECommType.FUSED_MC2
+            and bool(_EXTRA_CTX.use_mega_moe)
+            and self.quant_type == QuantType.NONE
+            and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        )
+
+    def resolve_moe_comm_type(self, comm_type: MoECommType | None) -> MoECommType | None:
+        if not self.needs_moe_comm_fallback(comm_type):
+            return comm_type
+        # MRV2 can enter the draft with the target's FUSED_MC2 context.
+        num_tokens = _EXTRA_CTX.max_tokens_across_dp
+        if num_tokens is None:
+            num_tokens = _EXTRA_CTX.num_tokens
+        return select_moe_comm_method(
+            num_tokens,
+            self._vllm_config,
+            is_draft_model=True,
+            draft_moe_quant_type=self.quant_type,
+        )
+
     def forward_impl(
         self,
         *,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+    ):
+        inherited_type = _EXTRA_CTX.moe_comm_type
+        comm_type = self.resolve_moe_comm_type(inherited_type)
+        if comm_type == inherited_type:
+            return self._forward_with_moe_comm(hidden_states, router_logits, input_ids)
+
+        inherited_method = _EXTRA_CTX.moe_comm_method
+        _EXTRA_CTX.moe_comm_type = comm_type
+        try:
+            return self._forward_with_moe_comm(hidden_states, router_logits, input_ids)
+        finally:
+            # Output reduction is a separate custom op that resolves the route
+            # for this layer at runtime. Keep the shared context intact.
+            _EXTRA_CTX.moe_comm_type = inherited_type
+            _EXTRA_CTX.moe_comm_method = inherited_method
+
+    def _forward_with_moe_comm(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -574,25 +617,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         enable_force_load_balance = _EXTRA_CTX.in_profile_run
 
         lora_context = getattr(self, "_ascend_moe_lora_context", None)
-        comm_type = _EXTRA_CTX.moe_comm_type
-        if (
-            comm_type == MoECommType.FUSED_MC2
-            and _EXTRA_CTX.use_mega_moe
-            and self.quant_type == QuantType.NONE
-            and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
-        ):
-            # MRV2 can enter the draft with the target's FUSED_MC2 context.
-            num_tokens = _EXTRA_CTX.max_tokens_across_dp
-            if num_tokens is None:
-                num_tokens = _EXTRA_CTX.num_tokens
-            comm_type = select_moe_comm_method(
-                num_tokens,
-                self._vllm_config,
-                is_draft_model=True,
-                draft_moe_quant_type=self.quant_type,
-            )
-            _EXTRA_CTX.moe_comm_type = comm_type
-        moe_comm_method = get_moe_comm_method(comm_type, self.moe_config)
+        moe_comm_method = get_moe_comm_method(_EXTRA_CTX.moe_comm_type, self.moe_config)
         _EXTRA_CTX.moe_comm_method = moe_comm_method
         assert moe_comm_method is not None
         if lora_context is not None:

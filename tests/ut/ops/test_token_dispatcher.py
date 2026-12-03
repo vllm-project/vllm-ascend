@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from tests.ut.base import TestBase
+from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
@@ -218,6 +219,17 @@ class TestTokenDispatcherWithMC2(TestBase):
         dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=8, num_experts=128)
 
         self.assertEqual(dispatcher.global_bs, 256)
+
+    def test_mc2_and_fused_mc2_keep_separate_dispatch_capacities(self):
+        self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4
+        self.mock_skip_allreduce.return_value = True
+        self.mock_get_mc2_tokens_capacity.side_effect = afc.get_mc2_tokens_capacity
+        with patch.object(afc, "_mc2_tokens_capacity", 4096):
+            ordinary = TokenDispatcherWithMC2()
+            fused = TokenDispatcherWithMC2(fused_mc2=True)
+
+        self.assertEqual((ordinary.max_num_tokens_per_rank, ordinary.global_bs), (512, 4096))
+        self.assertEqual((fused.max_num_tokens_per_rank, fused.global_bs), (1024, 8192))
 
     def test_get_dispatch_mc2_kwargs_with_skip_allreduce_omits_mc2_mask(self):
         self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4
