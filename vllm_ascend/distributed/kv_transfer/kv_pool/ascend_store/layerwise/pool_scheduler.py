@@ -13,6 +13,7 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import query_block_hits
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
 )
@@ -366,17 +367,4 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _query_layerwise_block_hits(self, keys_by_block: list[list[str]]) -> list[bool]:
         """Probe backend readability and fold physical keys into block hits."""
-        all_keys = [key for block_keys in keys_by_block for key in block_keys]
-        if not all_keys:
-            return []
-
-        readable = self.store_scheduler.batch_is_readable(all_keys)
-        if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
-            raise RuntimeError("Layerwise readability probe returned invalid results")
-
-        block_hits = []
-        offset = 0
-        for block_keys in keys_by_block:
-            block_hits.append(all(readable[offset : offset + len(block_keys)]))
-            offset += len(block_keys)
-        return block_hits
+        return query_block_hits(self.store_scheduler, keys_by_block, self.layerwise_max_transfer_blocks)
