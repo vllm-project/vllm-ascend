@@ -1590,14 +1590,26 @@ def create_kv_cache_runtime_views(
                     if num_blocks <= 0 or runtime_blocks < num_blocks or runtime_blocks % num_blocks:
                         raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
                     blocks_per_page = runtime_blocks // num_blocks
-                    dense_page_bytes = (
+                    # Ascend GQA splits the physical page, including padding,
+                    # into equal kernel slots.
+                    page_bytes = (
                         spec.unpadded_page_size_bytes
-                        if type(spec) is FullAttentionSpec and not is_mxfp
+                        if type(spec) is FullAttentionSpec and not is_dense_backend
                         else spec.page_size_bytes
                     )
-                    if block_stride != dense_page_bytes or block_stride % blocks_per_page:
-                        raise ValueError("Splitting manager pages requires adjacent physical kernel slots.")
+                    if block_stride != page_bytes or block_stride % blocks_per_page:
+                        raise ValueError(
+                            f"Splitting manager pages requires adjacent physical kernel slots. "
+                            f"Layer {name}: block_stride={block_stride}, page_bytes={page_bytes}, "
+                            f"manager_block_size={spec.block_size}, kernel_block_size={kernel_block_size}."
+                        )
                     block_stride //= blocks_per_page
+                    slot_payload_bytes = sum(
+                        math.prod(shape[1:]) * get_dtype_size(dtype)
+                        for shape, dtype in zip(cache_shapes, dtypes, strict=True)
+                    )
+                    if slot_payload_bytes > block_stride:
+                        raise ValueError(f"Cache components for {name} do not fit in a physical kernel slot.")
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
 
             format_views = getattr(backend, "format_runtime_views", None)
