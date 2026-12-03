@@ -127,20 +127,28 @@ targets:
     entry_operation: |
       import os
       from vllm_ascend.trace.utils import log_action
-      if os.getenv("ROLE") == "decode":
+      if getattr(self, "kv_recv_thread", None) is not None:
           metadata = args[0] if args else kwargs.get("metadata")
           for request_id in getattr(metadata, "requests", {}) or {}:
-              log_action("Start pull kv", request_id)
+              if os.getenv("ROLE") == "prefill":
+                  log_action("Prefill_Start pull kv", request_id)
+              else: 
+                  log_action("Start pull kv", request_id)
 
   - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector:KVCacheTaskTracker"
     trace_scope: worker
     function_name: update_done_task_count
     entry_operation: |
       import os
+      import threading
       from vllm_ascend.trace.utils import log_action
       request_id = args[0] if args else kwargs.get("request_id")
-      if os.getenv("ROLE") == "decode" and request_id:
-          log_action("Finish pull kv", request_id)
+      from_sending_thread = threading.current_thread().name == "KVCacheSendingThread"
+      if request_id and not from_sending_thread:
+          if os.getenv("ROLE") == "prefill":
+              log_action("Prefill_Finish pull kv", request_id)
+          else:
+              log_action("Finish pull kv", request_id)
 
   - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector:MooncakeConnectorWorker"
     trace_scope: worker
@@ -148,7 +156,7 @@ targets:
     entry_operation: |
       import os
       from vllm_ascend.trace.utils import log_action
-      if os.getenv("ROLE") == "decode":
+      if getattr(self, "kv_recv_thread", None) is not None:
           metadata = args[0] if args else kwargs.get("metadata")
           requests = getattr(metadata, "requests", None) or ()
           request_ids = requests.keys() if isinstance(requests, dict) else [
@@ -156,17 +164,25 @@ targets:
           ]
           for request_id in request_ids:
               if request_id:
-                  log_action("Start pull kv", request_id)
+                  if os.getenv("ROLE") == "prefill":
+                      log_action("Prefill_Start pull kv", request_id)
+                  else:
+                      log_action("Start pull kv", request_id)
 
   - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector:KVCacheTaskTracker"
     trace_scope: worker
     function_name: update_done_task_count
     entry_operation: |
       import os
+      import threading
       from vllm_ascend.trace.utils import log_action
       request_id = args[0] if args else kwargs.get("request_id")
-      if os.getenv("ROLE") == "decode" and request_id and kwargs.get("report_completion", True):
-          log_action("Finish pull kv", request_id)
+      from_sending_thread = threading.current_thread().name == "KVCacheSendingThread"
+      if request_id and kwargs.get("report_completion", True) and not from_sending_thread:
+          if os.getenv("ROLE") == "decode":
+              log_action("Prefill_Finish pull kv", request_id)
+          else:
+              log_action("Finish pull kv", request_id)
 
   - module: "vllm.v1.serial_utils:MsgpackDecoder"
     trace_scope: platform
