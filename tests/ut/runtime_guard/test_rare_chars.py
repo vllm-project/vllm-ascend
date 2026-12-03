@@ -85,7 +85,8 @@ def test_catalog_includes_rare_chars_defaults():
 
     assert "rare_chars" in DETECTOR_SECTIONS
     sec = _DEFAULTS["detector"]["rare_chars"]
-    assert sec == {"enabled": False}
+    # P11: feed_interval (1 = per-step feed) joins the defaults.
+    assert sec == {"enabled": False, "feed_interval": 1}
 
 
 def test_narrow_collect_formula_matches_log_softmax():

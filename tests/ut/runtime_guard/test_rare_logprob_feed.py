@@ -188,3 +188,217 @@ def test_per_step_rare_batch_survives_overlapping_sample():
         assert consumed == [batch1, batch2]
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+# ---- P11: feed coalescing (detector.rare_chars.feed_interval) ------------
+
+
+def _coalesce_proc(interval: int):
+    """Bare processor with a real coalescing path and recording seams."""
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace()
+    detector = MagicMock()
+    feed_calls: list[dict] = []
+
+    def _feed(**kw):
+        feed_calls.append(kw)
+        return []
+
+    detector.feed_precomputed.side_effect = _feed
+    p.detectors = MagicMock()
+    p.detectors.get.return_value = detector
+    p.runtime_config = MagicMock()
+    p.runtime_config.detector_get.side_effect = (
+        lambda section, key, default=None: interval if key == "feed_interval" else default
+    )
+    p.wave_tracker = SimpleNamespace(current_wave=lambda: 1, discard_many=lambda *_: None)
+    p._handle_alert = MagicMock()
+    p._reap_finished_requests = lambda: None  # type: ignore[method-assign]
+    copy_calls: list = []
+
+    def _copy(batch):
+        copy_calls.append(batch)
+        if batch.ready_event is not None:
+            batch.ready_event.synchronize()
+        return object(), None
+
+    p._copy_rare_batch_to_host = _copy  # type: ignore[method-assign]
+    return p, feed_calls, copy_calls
+
+
+def _patch_build_arrays(monkeypatch, waves: list):
+    import numpy as np
+
+    def fake_build(cpu, sampled, n_req, *, host_token_ids=None, slots_per_req=1, req_ids=None, cu_num_logits=None):
+        w = len(waves)
+        waves.append(w)
+        return (
+            np.array([10 + w, 11 + w], np.int64),
+            np.array([float(w), float(w)]),
+            np.array([float(w) + 0.5, float(w) + 0.5]),
+            None,  # expanded None → req_ids[:n] fallback
+        )
+
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.detector.rare_chars.build_rare_feed_arrays",
+        fake_build,
+    )
+
+
+def _submit_wave(p, req_ids: list[str]) -> None:
+    batch = RareLogprobBatch(device_logprobs=object(), ready_event=MagicMock())
+    out = SimpleNamespace(req_ids=list(req_ids), sampled_token_ids=None)
+    p.feed_rare_logprobs(out, batch=batch)
+
+
+def test_feed_interval_reads_and_clamps():
+    p, _, _ = _coalesce_proc(4)
+    assert p._rare_feed_interval() == 4
+    p.runtime_config = MagicMock()
+    p.runtime_config.detector_get.side_effect = lambda s, k, d=None: 0
+    assert p._rare_feed_interval() == 1  # clamped
+    p.runtime_config.detector_get.side_effect = lambda s, k, d=None: "junk"
+    assert p._rare_feed_interval() == 1  # parse failure → default
+    p.runtime_config.detector_get.side_effect = lambda s, k, d=None: d
+    assert p._rare_feed_interval() == 1  # absent → default
+
+
+def test_feed_interval_batches_four_waves_into_one_feed(monkeypatch):
+    """P11: interval=4 → one queue job, one detector feed, pins at flush."""
+    RequestGuardStore.reset_for_tests()
+    shutdown_rare_logprob_feed_queue()
+    try:
+        p, feed_calls, copy_calls = _coalesce_proc(4)
+        store = RequestGuardStore.get()
+        store.get_or_create("a")
+        store.get_or_create("b")
+        waves: list = []
+        _patch_build_arrays(monkeypatch, waves)
+
+        q = get_rare_logprob_feed_queue()
+        for _ in range(3):
+            _submit_wave(p, ["a", "b"])
+            assert q._q.qsize() == 0  # still coalescing
+        _submit_wave(p, ["a", "b"])
+        assert q._q.qsize() == 1  # one job for all four waves
+        q._q.join()
+
+        assert len(copy_calls) == 4
+        assert len(feed_calls) == 1
+        kw = feed_calls[0]
+        assert list(kw["token_ids"]) == [10, 11, 11, 12, 12, 13, 13, 14]
+        assert list(kw["top1_logprobs"]) == [0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+        assert kw["req_ids"] == ["a", "b"] * 4  # wave order, repeated req ids
+        assert store.get_state("a").rare_feed_jobs == 0
+        assert store.get_state("b").rare_feed_jobs == 0
+    finally:
+        shutdown_rare_logprob_feed_queue()
+        RequestGuardStore.reset_for_tests()
+
+
+def test_mark_finished_flushes_only_buffered_reqs(monkeypatch):
+    """P11: a finish flushes the buffer only when that req is coalescing."""
+    RequestGuardStore.reset_for_tests()
+    shutdown_rare_logprob_feed_queue()
+    try:
+        p, feed_calls, _ = _coalesce_proc(4)
+        store = RequestGuardStore.get()
+        store.get_or_create("a")
+        store.get_or_create("b")
+        store.get_or_create("z")
+        waves: list = []
+        _patch_build_arrays(monkeypatch, waves)
+        q = get_rare_logprob_feed_queue()
+
+        _submit_wave(p, ["a"])  # buffered (a not finished, interval 4)
+        assert q._q.qsize() == 0
+        p.mark_finished(["a"])  # a is coalescing → flush now
+        assert q._q.qsize() == 1
+        q._q.join()
+        assert len(feed_calls) == 1
+        assert store.get_state("a").rare_feed_jobs == 0
+
+        # Unrelated finish must not flush a re-built buffer (b is live).
+        waves.clear()
+        _submit_wave(p, ["b"])
+        assert q._q.qsize() == 0
+        store.mark_finished(["z"], wave=1)
+        assert q._q.qsize() == 0  # z is not in the buffer → no flush
+    finally:
+        shutdown_rare_logprob_feed_queue()
+        RequestGuardStore.reset_for_tests()
+
+
+def test_buffered_wave_with_finished_req_flushes_immediately(monkeypatch):
+    """P11: async-output tail (submit after mark_finished) skips coalescing."""
+    RequestGuardStore.reset_for_tests()
+    shutdown_rare_logprob_feed_queue()
+    try:
+        p, feed_calls, _ = _coalesce_proc(4)
+        store = RequestGuardStore.get()
+        store.get_or_create("a")
+        store.mark_finished(["a"], wave=0)
+        waves: list = []
+        _patch_build_arrays(monkeypatch, waves)
+        q = get_rare_logprob_feed_queue()
+
+        _submit_wave(p, ["a"])  # a already finished → single-entry flush
+        assert q._q.qsize() == 1
+        q._q.join()
+        assert len(feed_calls) == 1
+        assert store.get_state("a").rare_feed_jobs == 0
+    finally:
+        shutdown_rare_logprob_feed_queue()
+        RequestGuardStore.reset_for_tests()
+
+
+def test_coalesced_queue_full_drops_and_refunds(monkeypatch):
+    """P11: flush refused by a full queue → drop waves + refund pins + gaps."""
+    RequestGuardStore.reset_for_tests()
+    try:
+        p, feed_calls, _ = _coalesce_proc(2)
+        store = RequestGuardStore.get()
+        store.get_or_create("a")
+        stub = SimpleNamespace(submit=lambda job: False)
+        monkeypatch.setattr(
+            "vllm_ascend.observability.runtime_guard.rare_logprob_feed.get_rare_logprob_feed_queue",
+            lambda: stub,
+        )
+        gap_notes: list = []
+        p._note_rare_stream_gap = lambda ids=None: gap_notes.append(list(ids or []))  # type: ignore[method-assign]
+
+        _submit_wave(p, ["a"])
+        _submit_wave(p, ["a"])  # hits interval → flush → queue full → drop
+        assert feed_calls == []
+        assert store.get_state("a").rare_feed_jobs == 0
+        assert gap_notes == [["a"], ["a"]]  # one stream-gap note per dropped wave
+        assert p._rare_feed_buf().entries == []
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_detectors_off_purge_drops_coalescing_buffer(monkeypatch):
+    """P11: all-detectors-off purge drops buffered waves synchronously."""
+    from vllm_ascend.observability.runtime_guard.processor_bus import RuntimeGuardBusMixin
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        p, feed_calls, _ = _coalesce_proc(4)
+        store = RequestGuardStore.get()
+        store.get_or_create("a")
+        gap_notes: list = []
+        p._note_rare_stream_gap = lambda ids=None: gap_notes.append(list(ids or []))  # type: ignore[method-assign]
+        p._kv_dump_jobs = []
+        p._drop_pending_dump_jobs = MagicMock()  # type: ignore[method-assign]
+
+        _submit_wave(p, ["a"])  # buffered
+        assert p._rare_feed_buf().entries != []
+
+        RuntimeGuardBusMixin._purge_guard_state_after_detectors_off(p)
+
+        assert p._rare_feed_buf().entries == []
+        assert feed_calls == []
+        assert store.get_state("a").rare_feed_jobs == 0
+        assert gap_notes == [["a"]]
+    finally:
+        RequestGuardStore.reset_for_tests()

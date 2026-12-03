@@ -234,6 +234,14 @@ class RuntimeGuardProcessor(
         except Exception:
             logger.debug("[runtime_guard] action worker stop failed", exc_info=True)
         try:
+            # P11: drop any coalescing feed buffer (sync its events, refund
+            # pins) — the feed queue below is about to stop accepting jobs.
+            buf = getattr(self, "_rare_feed_buffer", None)
+            if buf is not None and buf.entries:
+                self._drop_rare_feed_entries(self._rare_feed_buf_take(), reason="shutdown")
+        except Exception:
+            logger.debug("[runtime_guard] rare feed buffer drop failed", exc_info=True)
+        try:
             from vllm_ascend.observability.runtime_guard.rare_logprob_feed import (
                 shutdown_rare_logprob_feed_queue,
             )
@@ -414,10 +422,25 @@ class RuntimeGuardProcessor(
 
         When ``rare_chars`` is enabled, look-ahead flush runs at reap (after
         ``rare_feed_jobs`` drain) so async D2H+feed cannot race ``finish_row``.
+
+        P11: a finished request may still have tokens coalescing in the feed
+        buffer — its feed pins would block the reap until the flush. Flush
+        now (intersection-checked, so unrelated finishes don't defeat the
+        batching) to keep finish latency at one flush drain and well inside
+        the ``max_deferred_waves`` pin cap.
         """
         if not finished_req_ids:
             return
         RequestGuardStore.get().mark_finished(finished_req_ids, wave=self._current_wave())
+        buf = getattr(self, "_rare_feed_buffer", None)
+        if buf is not None and buf.entries:
+            try:
+                ids = {str(rid) for rid in finished_req_ids}
+            except Exception:
+                ids = set()
+            if ids and not buf.req_ids.isdisjoint(ids):
+                with contextlib.suppress(Exception):
+                    self._flush_rare_feed_buf()
 
     def _current_wave(self) -> int:
         return int(self.wave_tracker.current_wave())

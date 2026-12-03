@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from typing import Any
 
 from vllm.distributed.parallel_state import get_pp_group
@@ -26,6 +27,46 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
 logger = init_logger_ascend(__name__)
+
+
+class _RareFeedEntry:
+    """One buffered wave of collected (top1, chosen) pairs (P11)."""
+
+    __slots__ = (
+        "batch",
+        "req_ids",
+        "n_req",
+        "sampled",
+        "pinned_ids",
+        "slots_per_req",
+        "cu_num_logits",
+    )
+
+    def __init__(self, *, batch, req_ids, n_req, sampled, pinned_ids, slots_per_req, cu_num_logits):
+        self.batch = batch
+        self.req_ids = req_ids
+        self.n_req = n_req
+        self.sampled = sampled
+        self.pinned_ids = pinned_ids
+        self.slots_per_req = slots_per_req
+        self.cu_num_logits = cu_num_logits
+
+
+class _RareFeedBuffer:
+    """Host-side coalescing state (lock + buffered waves + their req ids)."""
+
+    __slots__ = ("lock", "entries", "req_ids")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.entries: list[_RareFeedEntry] = []
+        self.req_ids: set[str] = set()
+
+
+# object.__new__ test harnesses skip RuntimeGuardProcessor.__init__; the
+# buffer is created lazily so both real and bare instances share one code
+# path.
+_RARE_FEED_BUF_INIT_LOCK = threading.Lock()
 
 
 class RuntimeGuardRareMixin:
@@ -339,7 +380,18 @@ class RuntimeGuardRareMixin:
         return cpu, cpu_tok
 
     def feed_rare_logprobs(self, output: Any, *, batch: Any | None = None) -> None:
-        """Submit rare logprob D2H + detector feed onto RareLogprobFeedQueue."""
+        """Submit rare logprob D2H + detector feed onto RareLogprobFeedQueue.
+
+        P11: ``detector.rare_chars.feed_interval = N`` (default 1) buffers N
+        waves of collected (top1, chosen) pairs and hands them to the feed
+        queue as ONE job — one worker wakeup, one detector-lock acquisition,
+        and one GIL-releasing native call for all N waves' tokens. The
+        detector's row map already accepts repeated req_ids (MTP layout), so
+        concatenated wave-order tokens are exact. Feed pins are taken at
+        buffer time and released by the flush job; request finishes are
+        bounded by the reap-triggered early flush (``_reap_finished_requests``).
+        ``feed_interval == 1`` keeps the original per-wave path verbatim.
+        """
         if batch is None:
             return
         req_ids = [str(rid) for rid in (getattr(output, "req_ids", None) or []) if rid]
@@ -352,6 +404,17 @@ class RuntimeGuardRareMixin:
             if batch.ready_event is not None:
                 batch.ready_event.synchronize()
             del batch
+            return
+
+        if self._rare_feed_interval() > 1:
+            self._rare_feed_buffer_wave(
+                batch=batch,
+                req_ids=req_ids,
+                n_req=n_req,
+                sampled=sampled,
+                slots_per_req=slots_per_req,
+                cu_num_logits=cu_num_logits,
+            )
             return
 
         pinned = tuple(rid for rid in req_ids[:n_req] if rid)
@@ -423,6 +486,232 @@ class RuntimeGuardRareMixin:
             del batch
             self._note_rare_stream_gap(req_ids)
             logger.exception("[runtime_guard: rare_chars] feed submit failed")
+
+    # ---- P11: feed coalescing (detector.rare_chars.feed_interval) --------
+
+    def _rare_feed_interval(self) -> int:
+        """``detector.rare_chars.feed_interval`` clamped to >= 1 (default 1)."""
+        try:
+            raw = self.runtime_config.detector_get("rare_chars", "feed_interval", 1)
+            return max(1, int(raw))
+        except Exception:
+            return 1
+
+    def _rare_feed_buf(self) -> _RareFeedBuffer:
+        """Per-instance buffer, created lazily (bare ``__new__`` harnesses)."""
+        state = getattr(self, "_rare_feed_buffer", None)
+        if state is None:
+            with _RARE_FEED_BUF_INIT_LOCK:
+                state = getattr(self, "_rare_feed_buffer", None)
+                if state is None:
+                    state = _RareFeedBuffer()
+                    self._rare_feed_buffer = state
+        return state
+
+    def _rare_feed_buf_take(self) -> list[_RareFeedEntry]:
+        """Atomically detach the buffered waves for a flush/drop."""
+        state = self._rare_feed_buf()
+        with state.lock:
+            entries = state.entries
+            state.entries = []
+            state.req_ids = set()
+            return entries
+
+    def _rare_feed_buffer_wave(
+        self,
+        *,
+        batch,
+        req_ids: list[str],
+        n_req: int,
+        sampled,
+        slots_per_req: int,
+        cu_num_logits,
+    ) -> None:
+        """Pin this wave's reqs and buffer its batch until the next flush."""
+        pinned = tuple(rid for rid in req_ids[:n_req] if rid)
+        store = RequestGuardStore.get()
+        if pinned:
+            try:
+                store.add_rare_feed_jobs(pinned)
+            except Exception:
+                if batch.ready_event is not None:
+                    with contextlib.suppress(Exception):
+                        batch.ready_event.synchronize()
+                self._note_rare_stream_gap(req_ids)
+                logger.warning(
+                    "[runtime_guard: rare_chars] feed pin failed; dropped req_ids=%s",
+                    req_ids,
+                )
+                return
+            # Async-output tail: ``get_output`` may submit AFTER
+            # ``mark_finished`` — a wave whose reqs already finished must not
+            # wait for N more waves (its pins block the finish reap), so it
+            # flushes immediately as a single-entry job.
+            try:
+                already_finished = any(store.is_request_finished(rid) for rid in pinned)
+            except Exception:
+                already_finished = False
+        else:
+            already_finished = False
+        entry = _RareFeedEntry(
+            batch=batch,
+            req_ids=req_ids,
+            n_req=n_req,
+            sampled=sampled,
+            pinned_ids=pinned,
+            slots_per_req=slots_per_req,
+            cu_num_logits=cu_num_logits,
+        )
+        interval = self._rare_feed_interval()
+        buf = self._rare_feed_buf()
+        with buf.lock:
+            buf.entries.append(entry)
+            buf.req_ids.update(pinned)
+            flush_now = already_finished or len(buf.entries) >= interval
+        if flush_now:
+            self._flush_rare_feed_buf()
+
+    def _flush_rare_feed_buf(self) -> None:
+        """Submit ONE coalesced feed job for every buffered wave (P11)."""
+        entries = self._rare_feed_buf_take()
+        if not entries:
+            return
+        try:
+            job = self._make_coalesced_feed_job(entries)
+            from vllm_ascend.observability.runtime_guard.rare_logprob_feed import (
+                get_rare_logprob_feed_queue,
+            )
+
+            ok = bool(get_rare_logprob_feed_queue().submit(job))
+        except Exception:
+            logger.exception("[runtime_guard: rare_chars] coalesced feed submit failed")
+            ok = False
+        if not ok:
+            self._drop_rare_feed_entries(entries, reason="queue full")
+
+    def _make_coalesced_feed_job(self, entries: list[_RareFeedEntry]):
+        """Job body: D2H + array-build per wave, then ONE detector feed."""
+
+        def _finish_feed_coalesced(entries=entries) -> None:
+            arrays = []
+            try:
+                for entry in entries:
+                    try:
+                        copied = self._copy_rare_batch_to_host(entry.batch)
+                    except Exception:
+                        logger.exception("[runtime_guard: rare_chars] coalesced D2H failed")
+                        copied = None
+                    entry.batch = None
+                    if copied is None or entry.n_req <= 0:
+                        continue
+                    cpu, cpu_tok = copied
+                    try:
+                        arrays.append(
+                            self._build_rare_feed_arrays(
+                                cpu,
+                                entry.sampled,
+                                entry.req_ids,
+                                entry.n_req,
+                                host_token_ids=cpu_tok,
+                                slots_per_req=entry.slots_per_req,
+                                cu_num_logits=entry.cu_num_logits,
+                            )
+                        )
+                    except Exception:
+                        logger.exception("[runtime_guard: rare_chars] feed array materialize failed")
+                self._feed_coalesced_arrays(arrays)
+            except Exception:
+                logger.exception("[runtime_guard: rare_chars] coalesced feed failed")
+            finally:
+                store = RequestGuardStore.get()
+                for entry in entries:
+                    if entry.pinned_ids:
+                        with contextlib.suppress(Exception):
+                            store.finish_rare_feed_jobs(entry.pinned_ids)
+                    entry.sampled = None
+                # Idle servers: last pin drop must still flush finish/look-ahead.
+                with contextlib.suppress(Exception):
+                    self._reap_finished_requests()
+
+        return _finish_feed_coalesced
+
+    def _build_rare_feed_arrays(
+        self,
+        cpu: Any,
+        sampled: Any,
+        req_ids: list[str],
+        n_req: int,
+        *,
+        host_token_ids: Any | None = None,
+        slots_per_req: int = 1,
+        cu_num_logits: list[int] | None = None,
+    ) -> tuple[Any, Any, Any, list[str]]:
+        """Materialize one wave's feed arrays with the req list resolved.
+
+        Raises on layout failure (callers log and skip that wave). The
+        returned req list is always length ``token_ids.shape[0]`` so waves
+        concatenate cleanly.
+        """
+        from vllm_ascend.observability.runtime_guard.detector.rare_chars import build_rare_feed_arrays
+
+        token_ids, top1, chosen, expanded_req_ids = build_rare_feed_arrays(
+            cpu,
+            sampled,
+            n_req,
+            host_token_ids=host_token_ids,
+            slots_per_req=slots_per_req,
+            req_ids=req_ids,
+            cu_num_logits=cu_num_logits,
+        )
+        n = int(token_ids.shape[0])
+        feed_req_ids = expanded_req_ids if expanded_req_ids is not None else req_ids[:n]
+        return token_ids, top1, chosen, list(feed_req_ids)
+
+    def _feed_coalesced_arrays(self, arrays: list[tuple[Any, Any, Any, list[str]]]) -> None:
+        """Feed N waves' arrays to the detector as ONE call (wave order)."""
+        if not arrays:
+            return
+        if len(arrays) == 1:
+            token_ids, top1, chosen, feed_req_ids = arrays[0]
+        else:
+            import numpy as np
+
+            token_ids = np.concatenate([a[0] for a in arrays])
+            top1 = np.concatenate([a[1] for a in arrays])
+            chosen = np.concatenate([a[2] for a in arrays])
+            feed_req_ids = [rid for a in arrays for rid in a[3]]
+        n = int(token_ids.shape[0])
+        if n <= 0:
+            return
+        detector = self.detectors.get("rare_chars")
+        if detector is None:
+            return
+        for alert in detector.feed_precomputed(
+            req_ids=list(feed_req_ids[:n]),
+            token_ids=token_ids,
+            top1_logprobs=top1,
+            chosen_logprobs=chosen,
+        ):
+            self._handle_alert(alert, detector=detector)
+
+    def _drop_rare_feed_entries(self, entries: list[_RareFeedEntry], *, reason: str) -> None:
+        """Drop buffered waves without feeding: refund pins + note stream gaps."""
+        store = RequestGuardStore.get()
+        for entry in entries:
+            if entry.batch is not None and entry.batch.ready_event is not None:
+                with contextlib.suppress(Exception):
+                    entry.batch.ready_event.synchronize()
+            entry.batch = None
+            if entry.pinned_ids:
+                with contextlib.suppress(Exception):
+                    store.finish_rare_feed_jobs(entry.pinned_ids)
+            self._note_rare_stream_gap(entry.req_ids)
+        logger.warning(
+            "[runtime_guard: rare_chars] coalesced feed dropped (%s): waves=%d reqs=%d",
+            reason,
+            len(entries),
+            sum(entry.n_req for entry in entries),
+        )
 
     def _pack_and_feed_rare(
         self,

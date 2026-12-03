@@ -108,6 +108,15 @@ class RuntimeGuardBusMixin:
         ``output_token_ids`` are cleared so a later re-enable appends only the
         suffix (same mid-enable contract as never-on-during-prefill).
         """
+        # P11: drop any coalescing feed buffer synchronously — its pinned jobs
+        # must not outlive the detect state they reference, and no further
+        # submits would arrive to trigger a flush.
+        buf = getattr(self, "_rare_feed_buffer", None)
+        if buf is not None and buf.entries:
+            import contextlib
+
+            with contextlib.suppress(Exception):
+                self._drop_rare_feed_entries(self._rare_feed_buf_take(), reason="detectors off")
         store = RequestGuardStore.get()
         # Unclaimed auto arms will never fire from detectors; refund + drop.
         # Jobs already moved to ``_deferred_kv_dump_jobs`` still D2H this wave.

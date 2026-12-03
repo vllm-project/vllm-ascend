@@ -382,7 +382,20 @@ class RareCharsDetector(ConfigBackedDetector):
         section_key="rare_chars",
         stage="after_sample",
         help="Detect garbled / foreign-script / illegal UTF-8 via (top1, chosen) logprobs.",
-        fields=(ConfigField("enabled", False, "bool", help="Master switch"),),
+        fields=(
+            ConfigField("enabled", False, "bool", help="Master switch"),
+            ConfigField(
+                "feed_interval",
+                1,
+                "int",
+                min_value=1,
+                help=(
+                    "Feed the detector every N waves as one batched job "
+                    "(1 = per-step feed). Larger N trades detection latency "
+                    "(up to N-1 waves) for less feed-thread CPU contention."
+                ),
+            ),
+        ),
     )
 
     def __init__(
