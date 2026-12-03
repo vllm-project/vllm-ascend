@@ -123,6 +123,26 @@ def test_whole_kda_dispatch(
     assert result._base is buffers[2]
 
 
+@pytest.mark.parametrize(("batch", "tokens", "first"), [(2, 1, "input"), (7, 6, "balanced_input"), (8, 6, "input")])
+def test_split_kda_launches_projections_around_the_middle(kda, operator, batch, tokens, first):
+    split = kda.SplitWholeKDA.__new__(kda.SplitWholeKDA)
+    split.__dict__.update(operator.__dict__)
+    x = torch.empty(batch * tokens, 4096, dtype=torch.bfloat16, device="meta")
+    metadata = torch.empty(3, batch, dtype=torch.int32, device="meta")
+    workspace = split.allocate(x)
+    launched = []
+
+    def compile_part(*args, part, **kwargs):
+        return lambda *buffers: launched.append((part, buffers))
+
+    with patch.object(kda, "compile_hybrid", side_effect=compile_part):
+        output = split(x, metadata, workspace)
+
+    assert [part for part, _ in launched] == [first, "middle", "output"]
+    assert all(buffers[4] is workspace[0] and buffers[14] is workspace[1] for _, buffers in launched)
+    assert output._base is workspace[2]
+
+
 @pytest.mark.parametrize("tokens", range(1, 17))
 def test_each_window_length_launches_one_kernel(kda, operator, tokens):
     batch = 10

@@ -13,6 +13,7 @@ from .kda_gate import gate_projection_program
 from .kda_projection import pack_weight, prefetch_single_output, program
 from .kda_recurrent import small_batch_program
 from .kda_recurrent_simd import small_batch_program as simd_middle_program
+from .kda_split import O_WAIT, Q_DONE, V_DONE, split_projection_launch
 
 
 def abi_program(c):
@@ -86,7 +87,7 @@ def abi_program(c):
     return main
 
 
-def compose(c, layout, lower):
+def compose(c, layout, lower, *, part="full"):
     names = ("q", "g", "mid", "o")
     m = c.tile_rows
     # Each phase reuses the physical L1, UB and L0 buffers.
@@ -157,30 +158,25 @@ def compose(c, layout, lower):
         if inline_gates
         else calls["g"] + fence + "asc_sync_inter_arrive(PIPE_FIX,15); asc_sync_inter_wait(PIPE_FIX,15);\n"
     )
+    raw_output = helpers[-1]
     preload = ""
     if c.batch == 1 and c.tokens == 1 and m == 16 and c.output_k_group == 4 and c.vector_checkpoint:
         helpers[-1], preload = prefetch_single_output(helpers[-1])
     cb = (
         calls["q"]
         + fence
-        + "asc_sync_inter_arrive(PIPE_FIX,12); asc_sync_inter_wait(PIPE_MTE2,12);\n"
+        + Q_DONE
         + fence
         + gates
         + "asc_sync_intra_arrive(PIPE_FIX,10); asc_sync_intra_arrive(PIPE_FIX,26);\n"
         + calls["mid"]
         + fence
         + preload
-        + "asc_sync_intra_wait(PIPE_MTE2,11); asc_sync_intra_wait(PIPE_MTE2,27);\n"
+        + O_WAIT
         + calls["o"]
         + fence
     )
-    vb = (
-        "asc_sync_intra_wait(PIPE_MTE2,10);\n"
-        + calls["mid"]
-        + fence
-        + "asc_sync_inter_arrive(PIPE_MTE3,13); asc_sync_inter_wait(PIPE_MTE3,13);\n"
-        + "asc_sync_intra_arrive(PIPE_MTE3,11);\n"
-    )
+    vb = "asc_sync_intra_wait(PIPE_MTE2,10);\n" + calls["mid"] + fence + V_DONE
     if c.paired:
         from .kda_batch10 import schedule_batch10
 
@@ -190,6 +186,8 @@ def compose(c, layout, lower):
     if c.diagonal:
         # The recurrent phase immediately precedes the output projection in both schedules.
         helpers[-2] = diagonal_replay(helpers[-2], 16 if c.tokens <= 8 else 32)
+    if part != "full":
+        cb, vb = split_projection_launch(part, helpers, cb, vb, calls, raw_output, fence, preload)
     for tag, body in [("c", cb), ("v", vb)]:
         helpers.append(
             "__aicore__ inline int fused_tilelang_body_" + tag + "(" + sign + ") {\n" + body + "return 0;\n}"
@@ -211,6 +209,8 @@ def compile_hybrid(
     tokens,
     output_k_group=0,
     vector_checkpoint=False,
+    *,
+    part="full",
 ):
     from tilelang.jit.kernel import JITKernel
 
@@ -234,7 +234,9 @@ def compile_hybrid(
     class ComposedKernel(JITKernel):
         def _compile_artifact(self, *args, **kwargs):
             lower = super()._compile_artifact
-            helpers, shared_bytes, callee_fields = compose(cfg, layout, lambda f: lower(f, *args[1:], **kwargs))
+            helpers, shared_bytes, callee_fields = compose(
+                cfg, layout, lambda f: lower(f, *args[1:], **kwargs), part=part
+            )
             artifact = lower(*args, **kwargs)
             for symbol, func in list(artifact.device_mod.functions.items()):
                 artifact.device_mod.update_func(symbol, func.with_attr("dyn_shared_memory_buf", shared_bytes))
@@ -266,6 +268,9 @@ class WholeKDA:
     Each column describes one request. All requests in a call must have the
     same verification length T in [1, 16]. Prepare metadata with the scheduler.
     """
+
+    _parts = ("full",)
+    _vendor_gemm = False
 
     def __init__(self, layer, batch=None):
         import torch
@@ -307,8 +312,11 @@ class WholeKDA:
         def weight(module):
             return torch_npu.npu_format_cast(module.weight, 2).contiguous()
 
-        self.win = pack_weight(weight(layer.in_proj_qkvbfg_a), 0, 0)
-        self.wo = pack_weight(weight(layer.o_proj), 0, 0)
+        input_weight, output_weight = weight(layer.in_proj_qkvbfg_a), weight(layer.o_proj)
+        if self._vendor_gemm:
+            self._input_weight_t, self._output_weight_t = input_weight.t(), output_weight.t()
+        self.win = pack_weight(input_weight, 0, 0)
+        self.wo = pack_weight(output_weight, 0, 0)
         self.wf = weight(layer.f_b_proj).reshape(32, 256, 128)
         self.wg = weight(layer.g_b_proj).reshape(32, 256, 128)
         self.cw = (
@@ -377,7 +385,7 @@ class WholeKDA:
         if self.atlas_850e and 1 <= batch <= 10 and tokens in (1, 6, 10):
             output_k_group = 1 if paired else 4
         vector_checkpoint = self.atlas_850e and batch == 1 and tokens <= 4
-        kernel = compile_hybrid(
+        schedule = (
             *self.config,
             m,
             batch == 1,
@@ -387,9 +395,8 @@ class WholeKDA:
             strided_history,
             tokens,
             output_k_group,
-            vector_checkpoint=vector_checkpoint,
         )
-        kernel(
+        args = (
             x,
             self.win,
             self.wo,
@@ -410,4 +417,25 @@ class WholeKDA:
             gg,
             self.kg,
         )
+        parts = self._parts
+        if parts[0] == "input" and paired and batch == 7:
+            parts = ("balanced_input", "middle", "output")
+        for part in parts:
+            if self._vendor_gemm and part in ("input", "balanced_input"):
+                torch.mm(x, self._input_weight_t, out=p[:rows])
+            elif self._vendor_gemm and part == "output":
+                torch.mm(y[:rows], self._output_weight_t, out=out[:rows])
+            else:
+                split_arg = {} if part == "full" else {"part": part}
+                compile_hybrid(*schedule, vector_checkpoint=vector_checkpoint, **split_arg)(*args)
         return out[:rows]
+
+
+class SplitWholeKDA(WholeKDA):
+    """WholeKDA verification with independent input and output projections."""
+
+    _parts = ("input", "middle", "output")
+
+    def __init__(self, layer, *, vendor_gemm=False):
+        self._vendor_gemm = vendor_gemm
+        super().__init__(layer)

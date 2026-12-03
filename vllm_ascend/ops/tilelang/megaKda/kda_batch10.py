@@ -36,8 +36,9 @@ __aicore__ inline void limited_q(__gm__ bfloat16_t* W, __gm__ bfloat16_t* X, __g
   asc_sync_wait(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
 }
 
+template<int Panels=16>
 __aicore__ inline void gate_blocks(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* low,
-                                   int pitch, __gm__ bfloat16_t* weights, int rows) {
+                                   int pitch, __gm__ bfloat16_t* weights, int rows, int first=0) {
     __cbuf__ bfloat16_t* l1=(__cbuf__ bfloat16_t*)0;
     __cc__ float* acc=(__cc__ float*)0;
     asc_set_gm2l1_nz_para(1,1,64,0);
@@ -46,12 +47,12 @@ __aicore__ inline void gate_blocks(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* lo
         asc_sync_notify(PIPE_MTE1,PIPE_MTE2,static_cast<event_t>(i));
         asc_sync_notify(PIPE_FIX,PIPE_M,static_cast<event_t>(i));
     }
-    for(int i=0;i<=16;++i){
-        if(i<16){
+    for(int i=0;i<=Panels;++i){
+        if(i<Panels){
             int slot=i&1;
             asc_sync_wait(PIPE_MTE1,PIPE_MTE2,static_cast<event_t>(slot));
             asc_set_gm2l1_nz_para(1,1,512,0);
-            asc_copy_gm2l1_nd2nz(l1+slot*65536,weights+i*65536,256,static_cast<asc_load_l2_cache_mode>(0),512,128,0,0);
+            asc_copy_gm2l1_nd2nz(l1+slot*65536,weights+(first+i)*65536,256,static_cast<asc_load_l2_cache_mode>(0),512,128,0,0);
             asc_sync_notify(PIPE_MTE2,PIPE_MTE1,static_cast<event_t>(slot));
         }
         if(i>0){
@@ -63,7 +64,7 @@ __aicore__ inline void gate_blocks(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* lo
             asc_sync_notify(PIPE_M,PIPE_FIX,static_cast<event_t>(slot));
             asc_sync_wait(PIPE_M,PIPE_FIX,static_cast<event_t>(slot));
             asc_set_l0c_copy_nz_para(1,0,0);
-            asc_copy_l0c2gm(dst+(i-1)*512,acc+slot*32768,512,rows,8192,64, static_cast<asc_store_l2_cache_mode>(0), static_cast<asc_unit_flag_mode>(0), static_cast<asc_quant_mode>(16), static_cast<asc_relu_pre_mode>(0), 0, 1, 0, 0);
+            asc_copy_l0c2gm(dst+(first+i-1)*512,acc+slot*32768,512,rows,8192,64, static_cast<asc_store_l2_cache_mode>(0), static_cast<asc_unit_flag_mode>(0), static_cast<asc_quant_mode>(16), static_cast<asc_relu_pre_mode>(0), 0, 1, 0, 0);
             asc_sync_notify(PIPE_FIX,PIPE_M,static_cast<event_t>(slot));
         }
     }

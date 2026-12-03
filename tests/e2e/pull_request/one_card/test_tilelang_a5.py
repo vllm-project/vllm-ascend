@@ -229,12 +229,17 @@ def test_custom_op_fake_tensor_and_compile(compilations):
 
 
 @pytest.mark.parametrize(
-    ("batch", "tokens"), [(2, 1), (4, 6), (7, 6), (10, 6), (2, 9), (10, 9), (8, 10), (1, 16), (10, 16)]
+    ("batch", "tokens", "mode"),
+    [
+        (batch, tokens, "fused")
+        for batch, tokens in ((2, 1), (4, 6), (7, 6), (10, 6), (2, 9), (10, 9), (8, 10), (1, 16), (10, 16))
+    ]
+    + [(2, 1, "split"), (4, 6, "split"), (7, 6, "split"), (8, 10, "vendor")],
 )
 @torch.inference_mode()
-def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
+def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, mode):
     from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
-    from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
+    from vllm_ascend.ops.tilelang.megaKda.kda import SplitWholeKDA, WholeKDA
 
     torch.npu.set_device(0)
     config = KDAConfig(batch=batch, tokens=tokens)
@@ -285,11 +290,20 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
         o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
     )
     metadata = torch.stack((conv_ids, native.indices, native.accepted))
-    fused = WholeKDA(layer)
-    workspace = fused.allocate(native.x)
+    verify = WholeKDA(layer) if mode == "fused" else SplitWholeKDA(layer, vendor_gemm=mode == "vendor")
+    workspace = verify.allocate(native.x)
     for scratch in workspace:
         scratch.fill_(float("nan"))
-    output = fused(native.x, metadata, workspace)
+    output = verify(native.x, metadata, workspace)
+    if mode != "fused":
+        conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            output = verify(native.x, metadata, workspace)
+        conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+        correction.fill_(float("nan"))
+        kg.fill_(float("nan"))
+        graph.replay()
     torch.npu.synchronize()
 
     check_errors(

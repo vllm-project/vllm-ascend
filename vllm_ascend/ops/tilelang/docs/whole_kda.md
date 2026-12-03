@@ -40,6 +40,26 @@ For 7–10 six-token requests on Atlas 850E, two Cube cores produce the F and G
 gates while the other cores handle the Q/K/V projection.
 The operator is called explicitly and uses the cache interface above.
 
+## Separate projections
+
+`SplitWholeKDA(layer)` uses the same input, cache and workspace interface.
+It launches the merged Q/K/V and gate-A projection, the recurrent stage, and
+the output projection separately on the current stream. Optional
+`vendor_gemm=True` uses the platform BF16 GEMM for both projections and keeps
+the dense weights in addition to the packed weights.
+
+Compile the chosen verify shape once outside capture. Capture with a fixed
+workspace, input tensor and metadata tensor. To replay with new values, copy
+inputs and metadata into those tensors in stream order before replay. The
+returned view refers to the same output buffer on every replay.
+
+GLM5Next uses its ordinary parallel linear layers around the KDA custom op
+when PCP and projection-specific TP are disabled. The piecewise graph path
+gives KDA an output buffer with a stable address for the following piece.
+Variable-length prefill uses chunked KDA and ordinary
+decode uses recurrent KDA. The 1–16 token window limit above applies to the
+standalone verification operator.
+
 ## Validation
 
 ```sh
@@ -49,6 +69,7 @@ pytest -qs tests/e2e/pull_request/one_card/test_tilelang_a5.py -k whole_kda
 
 The hardware test compares the result, intermediate activations and cache writes
 with an unfused reference. It uses distinct convolution and checkpoint pages
-and checks that unused record slots and the checkpoint are preserved.
+and checks that unused record slots and the checkpoint are preserved. For the
+split operator it also checks NPU graph replay.
 The [PR measurements](https://github.com/vllm-project/vllm-ascend/pull/22370)
 include the input and output projections in the measured single-layer latency.

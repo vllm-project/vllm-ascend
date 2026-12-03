@@ -2,3 +2,5 @@ pr: 22370
 entries:
   - category: feature
     text: Ascend 950 users can explicitly call WholeKDA for single-launch BF16 GLM5Next ReplaySSM verification with 1–16 tokens per request, including the input and output projections.
+  - category: feature
+    text: GLM5Next runs KDA input and output projections as separate operations during prefill and graph-captured decode when prefill context parallelism and dedicated projection tensor parallelism are disabled.
