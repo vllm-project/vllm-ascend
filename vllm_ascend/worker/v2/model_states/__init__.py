@@ -58,8 +58,8 @@ def _resolve_ascend_model_state_cls(
 ):
     """Pick the Ascend model state class; mirrors upstream ``resolve_model_state_cls``."""
     if getattr(vllm_config.model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion":
-        if not is_950():
-            raise ValueError("DiffusionGemma on Ascend requires an Ascend 950DT NPU.")
+        if not is_950() and not get_current_hardware_profile().supports(HardwareCapability.FIA_BNSD_LARGE_HEADS):
+            raise ValueError("DiffusionGemma requires Atlas A2, Atlas A3 or Ascend 950DT.")
         from vllm_ascend.worker.v2.model_states.diffusion_gemma import AscendDiffusionGemmaModelState
 
         return AscendDiffusionGemmaModelState
