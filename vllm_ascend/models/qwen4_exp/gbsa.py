@@ -111,6 +111,10 @@ def qsa_gbsa_attention(
             max_seqlen_kv=int(logical_max_seqlen_kv),
             **common,
         )
+    use_direct_output = output.is_contiguous() and hasattr(
+        torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
+    )
+    output_args = {"out": output} if use_direct_output else {}
     result, _ = generic_block_sparse_attention(
         query.contiguous(),
         key_cache,
@@ -121,9 +125,11 @@ def qsa_gbsa_attention(
         metadata=metadata,
         block_table=page_table,
         softmax_scale=query.shape[-1] ** -0.5,
+        **output_args,
         **common,
     )
-    output.copy_(result)
+    if not use_direct_output:
+        output.copy_(result)
     return output
 
 
