@@ -28,12 +28,6 @@ from vllm_ascend.core.recompute_scheduler import (
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
-from vllm_ascend.utils import vllm_version_is
-
-# The encoder-free patch is installed only on vLLM v0.34.0. On the main lane
-# the scheduler still frees consumed encoder inputs in update_from_output, so
-# the intermediate cache-reference assertions differ by version.
-_SCHEDULE_FREE_ACTIVE = vllm_version_is("0.34.0")
 
 PROMPT_TOKENS = 32
 MAX_NUM_BATCHED_TOKENS = 64
@@ -158,19 +152,65 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
 
 
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
+@pytest.mark.parametrize("path", ["waiting", "running"])
+@pytest.mark.parametrize(
+    ("lookahead", "chunk_end", "expected_end"),
+    [(3, 31, 29), (3, 32, 32), (1, 31, 31)],
+    ids=["reserve-lookahead", "finish-prefill", "single-module"],
+)
+def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, chunk_end, expected_end):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.num_prefill_lookahead = lookahead
+    sampling_params = SamplingParams(max_tokens=4)
+    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    request = Request(
+        request_id="prefill-lookahead",
+        prompt_token_ids=[1] * PROMPT_TOKENS,
+        sampling_params=sampling_params,
+        pooling_params=None,
+    )
+    scheduler.add_request(request)
+
+    if path == "running":
+        scheduler.max_num_scheduled_tokens = 16
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {request.request_id: 16}
+        _finish_prefill_chunk(scheduler, request, first)
+        assert request in scheduler.running
+    else:
+        assert request.status == RequestStatus.WAITING
+
+    computed_tokens = request.num_computed_tokens
+    scheduler.max_num_scheduled_tokens = chunk_end - computed_tokens
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {request.request_id: expected_end - computed_tokens}
+    assert request.num_computed_tokens == expected_end
+
+
+def _capture_encoder_refs_before_update(scheduler, request, captured):
+    update = scheduler._update_after_schedule
+
+    def record(output):
+        captured.append(set(scheduler.encoder_cache_manager.get_cached_input_ids(request)))
+        return update(output)
+
+    return patch.object(scheduler, "_update_after_schedule", side_effect=record)
+
+
+@pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 def test_waiting_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     request = _image_request([("shared", 4), ("shared", 4)])
     scheduler.add_request(request)
 
-    output = scheduler.schedule()
+    refs_before_update: list[set[int]] = []
+    with _capture_encoder_refs_before_update(scheduler, request, refs_before_update):
+        output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
     manager = scheduler.encoder_cache_manager
-    # v0.34.0 with the schedule-time free patch releases both occurrences
-    # immediately; without it the references stay until update_from_output.
-    expected_cached = set() if _SCHEDULE_FREE_ACTIVE else {0, 1}
-    assert manager.get_cached_input_ids(request) == expected_cached
+    assert refs_before_update == [{0, 1}]
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert manager.get_cached_input_ids(request) == set()
 
@@ -187,18 +227,16 @@ def test_running_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     assert request in scheduler.running
 
     scheduler.max_num_scheduled_tokens = 4
-    with patch.object(scheduler, "_allocate_encoder_inputs", wraps=scheduler._allocate_encoder_inputs) as allocate:
+    refs_before_update: list[set[int]] = []
+    with (
+        patch.object(scheduler, "_allocate_encoder_inputs", wraps=scheduler._allocate_encoder_inputs) as allocate,
+        _capture_encoder_refs_before_update(scheduler, request, refs_before_update),
+    ):
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs == {request.request_id: [1]}
     allocate.assert_called_once_with(request, [1], [2])
-    cached_input_ids = scheduler.encoder_cache_manager.get_cached_input_ids(request)
-    if _SCHEDULE_FREE_ACTIVE:
-        # Both placeholder ranges were consumed by this step, so the patched
-        # scheduler releases them before the step is dispatched.
-        assert cached_input_ids == set()
-    else:
-        assert {1, 2} <= cached_input_ids
+    assert {1, 2} <= refs_before_update[0]
 
 
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
