@@ -18,7 +18,6 @@
 #
 
 import copy
-import faulthandler
 import gc
 import logging
 import subprocess
@@ -396,14 +395,6 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
-        logger.warning("A2 sleep diagnosis: entering worker sleep at level %s", level)
-        faulthandler.dump_traceback_later(8, repeat=True)
-        try:
-            self._sleep_for_diagnosis(level)
-        finally:
-            faulthandler.cancel_dump_traceback_later()
-
-    def _sleep_for_diagnosis(self, level: int) -> None:
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
