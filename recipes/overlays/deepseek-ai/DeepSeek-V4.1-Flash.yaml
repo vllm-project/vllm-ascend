@@ -470,7 +470,7 @@ presets:
     variants: [default]
     default: true
     router_port: 1999
-    description: Mooncake V2 KV transfer between two eight-NPU nodes, with optional Memcache pooling.
+    description: Direct Mooncake V2 KV transfer between two eight-NPU nodes.
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -552,73 +552,16 @@ presets:
           '--kv-transfer-config':
             kv_port: 27010
             kv_connector_extra_config: null
-    points:
-      direct:
-        label: Direct P/D transfer
-        default: true
-      memcache:
-        label: Memcache KV cache pool
-        description: Start the Memcache services and prepare the mounts from the release tutorial before launching.
-        env:
-          MMC_LOCAL_CONFIG_PATH: /opt/memcache-config/mmc-local.conf
-        roles:
-          prefill:
-            json_args:
-              '--kv-transfer-config':
-                kv_connector: MultiConnector
-                kv_port: null
-                kv_load_failure_policy: fail
-                kv_connector_extra_config:
-                  prefill: null
-                  decode: null
-                  connectors:
-                    - kv_connector: MooncakeConnectorV2
-                      kv_role: kv_producer
-                      kv_port: 26010
-                    - kv_connector: AscendStoreConnector
-                      kv_role: kv_producer
-                      kv_connector_extra_config:
-                        backend: memcache
-                        lookup_rpc_port: '0'
-                        use_layerwise: false
-          decode:
-            json_args:
-              '--kv-transfer-config':
-                kv_connector: MultiConnector
-                kv_port: null
-                kv_load_failure_policy: fail
-                kv_connector_extra_config:
-                  prefill: null
-                  decode: null
-                  connectors:
-                    - kv_connector: MooncakeConnectorV2
-                      kv_role: kv_consumer
-                      kv_port: 27010
-                    - kv_connector: AscendStoreConnector
-                      kv_role: kv_consumer
-                      kv_connector_extra_config:
-                        backend: memcache
-                        lookup_rpc_port: '0'
-                        use_layerwise: false
     source:
       label: v0.34 RC 950DT 1P1D tutorial
       href: https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L347-L776
       revision: c8832bffa5e3276067f00523c68520e3468e1a8e
-    runbook: |
-      Set PREFILL_NODE_1, DECODE_NODE_1 and IFACE_NAME for your hosts.
+    runbook: >-
       The native vLLM supervisor starts eight HTTP endpoints per role on
       ports 7100–7107. The separate DP groups each use RPC port 12321.
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
-
-      For Memcache, prepare packages and start the services as shown in the
-      [950DT pooling tutorial](https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1655-L2037).
-      On each host, place the role's `mmc-local.conf` at the path in
-      `MMC_LOCAL_CONFIG_PATH` or update the environment and mount to match.
-      Add the `/lib/route.conf` and `/etc/hccl_rootinfo.json` mounts to both
-      worker containers. Use the tutorial's prefix-reuse check to distinguish
-      a Memcache hit from a local prefix-cache hit.
 guide_sections:
   ascend: |
     ## Ascend A3 and 950DT 1P1D
@@ -630,7 +573,10 @@ guide_sections:
     Prepare the driver and weights using the
     [v0.34 RC container setup](https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L95-L186).
 
-    For A3 with a Memcache KV cache pool, follow the
-    [release tutorial's service setup and worker commands](https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2038-L2456).
-    This lane combines Prefill PCP4 with a MultiConnector, so use the tutorial's
-    per-rank launcher and matching proxy command for that configuration.
+    1. In **Cluster env**, enter `PREFILL_NODE_1`, `DECODE_NODE_1`,
+       `IFACE_NAME` and the Router host used by the client.
+    2. Apply the Docker setup for your hardware, then run the **Prefill** and
+       **Decode** tab commands on their respective hosts. Each command starts
+       all local DP ranks.
+    3. Check the workers' `/health` endpoints, then run the **Router** command
+       and send a request through port 1999.
