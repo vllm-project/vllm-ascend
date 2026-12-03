@@ -1,0 +1,6 @@
+pr: 24427
+entries:
+  - category: performance
+    text: "Improved W4A8 MoE decode for Qwen3.8-Flash-Next on Ascend A3 at 10 concurrency: GMM1 and GMM2 now pass the per-expert token estimate to CANN's tiling hint, selecting the small-M template instead of the generic one (about +0.4-1% output throughput and -1% TPOT). No accuracy change."
+    model: qwen3.8-flash-next
+    hardware: [A3]
