@@ -279,7 +279,6 @@ jobs:
               - '!**/*.md'
               # Comment-only patch catalog; editing it does not affect runtime code.
               - '!vllm_ascend/patch/__init__.py'
-              # The contributor collector only updates the community table.
               - '!tools/collect_contributors.py'
               # CI pipeline files: a PR that touches the test selection or
               # execution pipeline itself selects the full suite, with or
