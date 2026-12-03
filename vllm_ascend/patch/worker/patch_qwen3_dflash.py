@@ -1,8 +1,8 @@
 import torch
-import torch.nn.functional as F
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
+from vllm_ascend.utils import vllm_version_is
 
 try:
     import vllm.model_executor.models.lilicorr as lilicorr_module
@@ -22,28 +22,8 @@ if lilicorr_module is not None:
     lilicorr_module.DFlash2Qwen3DecoderLayer = DFlash2Qwen3DecoderLayer
 
 
-def _project_context_kv(
-    self,
-    context_states: torch.Tensor,
-    num_ctx: int,
-    num_layers: int,
-    num_kv_heads: int,
-    head_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    normed_context_states = self.hidden_norm(context_states)
-    if self._fused_kv_weight is not None:
-        all_kv_flat = F.linear(normed_context_states, self._fused_kv_weight, self._fused_kv_bias)
-        all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
-    else:
-        # Packed quantized weights must run through their linear method.
-        layer_kv = []
-        for proj, q_size in zip(self._context_qkv_projs, self._context_q_sizes, strict=True):
-            qkv, _ = proj(normed_context_states)
-            layer_kv.append(qkv[:, q_size:].view(num_ctx, 2, num_kv_heads, head_dim))
-        all_kv = torch.stack(layer_kv, dim=1)
-
-    all_kv = all_kv.permute(2, 1, 0, 3, 4).contiguous()
-    return all_kv[0], all_kv[1]
+def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
+    return self.hidden_norm(context_states)
 
 
 def precompute_and_store_context_kv(
@@ -102,7 +82,29 @@ def precompute_and_store_context_kv(
         )
 
 
-DFlashQwen3Model._project_context_kv = _project_context_kv
+def context_kv_modules(self) -> list[torch.nn.Module]:
+    if not hasattr(self, "_num_attn_layers"):
+        self._build_fused_kv_buffers()
+    if not hasattr(self, "_attn_layers") or not hasattr(self, "_context_qkv_projs"):
+        # A custom writer may skip the base projection setup entirely.
+        return [self]
+    # The NPU writer applies each layer's K norm to the upstream projection.
+    return [*_upstream_context_kv_modules(self), *(layer.self_attn.k_norm for layer in self.layers)]
+
+
+def _for_causal_lm_context_kv_modules(self) -> list[torch.nn.Module]:
+    """Delegate context_kv_modules when the wrapped draft model implements it."""
+    inner_fn = getattr(self.model, "context_kv_modules", None)
+    if callable(inner_fn):
+        return inner_fn()
+    return [self]
+
+
+if not vllm_version_is("0.34.0"):
+    _upstream_context_kv_modules = DFlashQwen3Model.context_kv_modules
+    DFlashQwen3ForCausalLM.context_kv_modules = _for_causal_lm_context_kv_modules
+    DFlashQwen3Model.context_kv_modules = context_kv_modules
+DFlashQwen3Model._normalize_context_states = _normalize_context_states
 DFlashQwen3Model.precompute_and_store_context_kv = precompute_and_store_context_kv
 
 _orig_read_mask_embedding = DFlashQwen3ForCausalLM._read_mask_embedding

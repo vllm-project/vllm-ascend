@@ -134,6 +134,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+from vllm_ascend.worker.spec_decode_utils import get_num_scheduled_spec_tokens
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -240,7 +241,7 @@ class NPUModelRunner(GPUModelRunner):
         # use device lengths instead of exact CPU lengths.
         self.sync_spec_pp_cpu_counts = (
             self.use_pp
-            and self.num_speculative_steps > 0
+            and get_num_scheduled_spec_tokens(vllm_config, self.num_speculative_steps) > 0
             and self.model_config.architecture
             in (
                 "KimiLinearForCausalLM",
@@ -1471,6 +1472,9 @@ class NPUModelRunner(GPUModelRunner):
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
+
+        if getattr(self.speculator, "context_kv_only", False) is True:
+            return True
 
         if is_deepseek_v41(self.model_config.hf_config):
             return True

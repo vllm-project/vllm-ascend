@@ -3,7 +3,7 @@
 
 import gc
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -705,3 +705,68 @@ def test_prepare_dflash_inputs_num_reqs_override() -> None:
     _validate_outputs(data, case, _build_reference(data, case))
     for actual, initial in zip(untouched, initial_values):
         torch.testing.assert_close(actual, initial, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_prepare_dflash_inputs_query_overflow_clamped_to_max_num_tokens() -> None:
+    # Context-KV-only prefill can schedule num_reqs * num_query_per_req > max_num_tokens.
+    # Allocate 16 entries (10 logical + 6 guard sentinels) so removing any of the three
+    # query_idx < max_num_tokens Triton store masks or the is_padding clamp fails.
+    logical_capacity = 10
+    total_query = 16
+    guard_id, guard_pos, guard_slot = -77771, -77772, -77773
+    req_lens = [2, 2, 2, 2]
+    case: dict[str, Any] = {
+        "req_lens": req_lens,
+        "position_starts": [0, 8, 16, 24],
+        "idx_mapping": [3, 1, 2, 0],
+        "num_sampled": [1, 0, 1, 1],
+        "num_rejected": [0, 0, 1, 0],
+        "max_num_reqs": 4,
+        "max_num_tokens": total_query,
+        "max_model_len": 64,
+        "block_size": 4,
+        "num_query_per_req": 4,
+        "num_speculative_steps": 3,
+        "parallel_drafting_token_id": 321,
+    }
+    data = _build_inputs(case, "npu")
+    ref = _build_reference(data, case)
+
+    outputs = data.outputs
+    outputs.input_buffers.input_ids[logical_capacity:].fill_(guard_id)
+    outputs.input_buffers.positions[logical_capacity:].fill_(guard_pos)
+    outputs.query_slot_mapping[logical_capacity:].fill_(guard_slot)
+    outputs.input_buffers.is_padding.fill_(True)
+
+    overflow_case = {**case, "max_num_tokens": logical_capacity}
+    prepare_dflash_inputs_triton(*_impl_args(data, overflow_case))
+
+    guard_len = total_query - logical_capacity
+    total_context = sum(req_lens)
+    _assert_exact(outputs.input_buffers.input_ids[:logical_capacity], ref.input_ids[:logical_capacity])
+    _assert_exact(outputs.input_buffers.positions[:logical_capacity], ref.query_positions[:logical_capacity])
+    _assert_exact(outputs.query_slot_mapping[:logical_capacity], ref.query_slot_mapping[:logical_capacity])
+    _assert_exact(outputs.input_buffers.is_padding[:logical_capacity], [False] * logical_capacity)
+
+    _assert_exact(outputs.input_buffers.input_ids[logical_capacity:], [guard_id] * guard_len)
+    _assert_exact(outputs.input_buffers.positions[logical_capacity:], [guard_pos] * guard_len)
+    _assert_exact(outputs.query_slot_mapping[logical_capacity:], [guard_slot] * guard_len)
+    _assert_exact(outputs.input_buffers.is_padding[logical_capacity:], [True] * guard_len)
+
+    _assert_exact(outputs.input_buffers.query_start_loc, ref.query_start_loc)
+    _assert_exact(outputs.input_buffers.seq_lens, ref.seq_lens)
+    _assert_exact(outputs.context_positions[:total_context], ref.context_positions)
+    _assert_exact(outputs.context_slot_mapping[:total_context], ref.context_slot_mapping)
+    _assert_exact(outputs.sample_indices, ref.sample_indices)
+    _assert_exact(outputs.sample_pos, ref.sample_pos)
+    _assert_exact(outputs.sample_idx_mapping, ref.sample_idx_mapping)
+    for state_idx, expected in ref.temperature.items():
+        expected_tensor = torch.tensor(expected, dtype=torch.float32, device=outputs.temperature.device)
+        torch.testing.assert_close(outputs.temperature[state_idx], expected_tensor, rtol=0, atol=0)
+    for state_idx, expected in ref.seeds.items():
+        assert outputs.seeds[state_idx].item() == expected
+    _cleanup()

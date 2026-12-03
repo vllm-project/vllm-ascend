@@ -133,9 +133,14 @@ if TYPE_CHECKING:
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
-    from vllm.v1.worker.utils import customize_layer_config
+    from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
     from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
+else:
+
+    def groups_with_metadata_builders(groups: Iterable[AttentionGroup]) -> list[AttentionGroup]:
+        return [group for group in groups if getattr(group, "metadata_builders", True)]
+
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
 
@@ -439,6 +444,12 @@ def build_attn_metadata(
     common_metadata_callback=None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
+    # Keep cache-group indices aligned with block_tables and slot_mappings.
+    attn_groups = [groups_with_metadata_builders(groups) for groups in attn_groups]
+    # An empty cache-group list still goes through DCP config validation.
+    if attn_groups and not any(attn_groups):
+        return {}
+
     if skip_ring_state_update is None:
         skip_ring_state_update = ring_state_update_skipped()
     if seq_lens_np is None:
