@@ -831,3 +831,95 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     state.rearrange()
     if ep_rank == 0:
         assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+def _dummy_batch_state(*, recording: bool | None):
+    """A state at ``execute_dummy_batch`` time.
+
+    Dummy forwards never pass through the controller, so the per-step gates
+    hold the values the last ``step`` cleared, and the host record mirror
+    holds the gate the last ``step`` left on ``should_record_tensor`` — the
+    very gate the idle dummy forward's kernels recorded under.
+    """
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._hixl_session = None
+    state._close_error = None
+    state._suspended = False
+    state.parallel_config = SimpleNamespace(
+        enable_elastic_ep=False,
+        eplb_config=SimpleNamespace(log_balancedness=False, log_balancedness_interval=1),
+    )
+    state.device = torch.device("cpu")
+    state.is_async = False
+    state.policy = StairEplbPolicy(StairConfig())
+    state.expert_rearrangement_step = 1
+    state.expert_rearrangement_step_interval = 2
+    state.expert_load_window_step = 1
+    state.expert_load_window_size = 2
+    state.should_record_tensor = None
+    state.allgather_record_tensor = None
+    model_state = SimpleNamespace(
+        model=SimpleNamespace(num_moe_layers=1),
+        _load_mapping_generation=0,
+        _observed_load_mapping_generation=0,
+    )
+    state.model_states = {"model": model_state}
+    state._should_record_value = recording
+    state._has_fresh_recorded_load = False
+    state._initialize_load_stats_state(model_state)
+    return state
+
+
+def test_idle_dummy_step_keeps_the_dispatched_counts():
+    # An idle DP rank executes the tokens the other ranks dispatched; the
+    # execute_dummy_batch forward kept the record gate alive, so the counts
+    # sit in expert_load_pass. Upstream would zero them for a dummy step.
+    state = _dummy_batch_state(recording=True)
+    with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
+        state.step(is_dummy=True)
+
+    # The step reaches upstream as a real one, so the counts are not zeroed.
+    assert upstream_step.call_args.kwargs["is_dummy"] is False
+    # The window slot holds the sample and maps to the upstream row.
+    assert int(state._local_load_collection_mask[0]) == 1
+    assert int(state._physical_load_sample_slots[0]) == 1
+    assert state._load_stats_window_write_index == 1
+    # Real steps set the fresh-load flag; a dummy step must not, or an
+    # all-idle group would rearrange on its own padding counts.
+    assert state._has_fresh_recorded_load is False
+
+
+def test_suppressed_dummy_step_zeroes_the_counts():
+    # Warmup and graph-capture forwards are suppressed: the controller
+    # cleared the host mirror alongside the device gate, their dummy routing
+    # counts are synthetic, and nothing was recorded anyway.
+    state = _dummy_batch_state(recording=False)
+    with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
+        state.step(is_dummy=True)
+
+    assert upstream_step.call_args.kwargs["is_dummy"] is True
+    assert int(state._local_load_collection_mask[0]) == 0
+    assert int(state._physical_load_sample_slots[0]) == -1
+
+
+def test_unrecorded_dummy_step_is_passed_through():
+    # Before the first recording window opens the mirror holds None: the
+    # dummy step stays a dummy step, exactly like upstream.
+    state = _dummy_batch_state(recording=None)
+    with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
+        state.step(is_dummy=True)
+
+    assert upstream_step.call_args.kwargs["is_dummy"] is True
+    assert int(state._local_load_collection_mask[0]) == 0
+
+
+def test_allgather_dummy_step_still_follows_the_gathered_contract():
+    # The gathered decision owns the AllGather path; the operator-counted
+    # branch must not touch it.
+    state = _dummy_batch_state(recording=True)
+    state.allgather_record_tensor = torch.tensor(0)
+    with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
+        state.step(is_dummy=True)
+
+    assert upstream_step.call_args.kwargs["is_dummy"] is True
+    assert int(state._local_load_collection_mask[0]) == 0
