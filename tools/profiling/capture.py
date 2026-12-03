@@ -415,8 +415,13 @@ def collect_raw_artifacts(
                 with tarfile.open(temporary_path, "w:gz", compresslevel=GZIP_COMPRESSION_LEVEL) as tar:
                     tar.add(raw_trace_dir, arcname=target.name)
                 temporary_path.replace(archive_path)
-            finally:
-                temporary_path.unlink(missing_ok=True)
+            except BaseException:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    # Preserve the compression or rename error in the manifest.
+                    pass
+                raise
             target_state.update(
                 archive=str(archive_path.relative_to(root)),
                 size_bytes=archive_path.stat().st_size,
