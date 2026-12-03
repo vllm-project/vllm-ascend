@@ -1247,6 +1247,45 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
 
     Each Decode node registers one endpoint that fronts its two local DP ranks, so the proxy lists two Decode hosts even though the DP group has four ranks. Send requests to port `19080` with model name `minimax-m3.1-flash`.
 
+#### 5.3.1 A3 with MooncakeConnectorV2 and C8
+
+For `MooncakeConnectorV2` on Ascend A3, reuse the A3 role scripts and proxy above: Prefill runs `DP1 × TP4 × PP4`, and Decode runs a global `DP8 × TP4 × PP1` group across D1 and D2. Set `MODEL_PATH` to the same checkpoint in `run_prefill.sh`, `run_decode_d1.sh`, and `run_decode_d2.sh`. Select the main-model KV cache dtype according to the checkpoint:
+
+| Checkpoint | Prefill launch flag | Decode launch flag (D1 and D2) |
+| --- | --- | --- |
+| C8 checkpoint with calibrated V scales (`.fa_v.scale`) | `--kv-cache-dtype int8` | `--kv-cache-dtype int8` |
+| W4A8 checkpoint without C8 V calibration | `--kv-cache-dtype bfloat16` | `--kv-cache-dtype bfloat16` |
+
+Weight quantization and KV cache quantization are separate: W4A8 weights alone do not provide the calibrated V scales required for C8. Use BF16 KV cache for a W4A8 checkpoint that lacks those scales. Prefill and Decode must use matching main-model KV cache dtypes. Keep the DSpark draft's `"kv_cache_dtype":"bfloat16"` inside `--speculative-config` for both roles.
+
+For a C8 checkpoint, replace the `--kv-cache-dtype` and `--kv-transfer-config` options in `run_prefill.sh` with:
+
+```bash
+--kv-cache-dtype int8 \
+--kv-transfer-config '{
+    "kv_connector":"MooncakeConnectorV2",
+    "kv_role":"kv_producer",
+    "kv_port":'"$KV_PORT"',
+    "engine_id":"m31flash-p-dp0"
+}'
+```
+
+In both `run_decode_d1.sh` and `run_decode_d2.sh`, replace the same two options with:
+
+```bash
+--kv-cache-dtype int8 \
+--kv-transfer-config '{
+    "kv_connector":"MooncakeConnectorV2",
+    "kv_role":"kv_consumer",
+    "kv_port":'"$KV_PORT"',
+    "engine_id":"m31flash-d-dp'"$DP_RANK"'"
+}'
+```
+
+For W4A8 weights without C8 V calibration, use these V2 connector configurations with `--kv-cache-dtype bfloat16` in all three role scripts. V2 exchanges parallelism and cache-layout metadata at runtime, so the V1 `prefill` and `decode` extra configurations are omitted.
+
+Set `KV_PORT=36000` for Prefill, `KV_PORT=$((37000 + DP_RANK*32))` for D1, and `KV_PORT=$((38000 + LOCAL_RANK*32))` for D2. These bases avoid the AscendDirect reserved port range; see the [KV port configuration guide](../features/pd_disaggregation_mooncake_multi_node.md#kv_port-configuration-guide). Start Prefill and all eight Decode replicas with the commands above, then start the same proxy after every API reports ready. Send requests to proxy port `19080` with model name `minimax-m3.1-flash`.
+
 ### 5.4 Prefill-Decode Disaggregation with KV Cache Pool
 
 This section builds on [Section 5.3](#53-pd-disaggregation-1p1d) and keeps its 1P1D topology, role scripts, proxy mapping, and MiniMax-M3.1-Flash `vllm serve` settings on both platforms. On Atlas 800I A3, one Prefill service runs with `DP1 × TP4 × PP4` and one distributed Decode service runs with a global `DP8 × TP4 × PP1` group spanning two hosts, with four local ranks per host. On 950DT products, one Prefill service runs with `DP1 × TP4 × PP2` and one distributed Decode service runs with a global `DP4 × TP4 × PP1` group spanning two hosts, with two local ranks per host. Prefill and Decode switch to `MultiConnector` so live P→D KV transfer and Mooncake KV Cache Pool work together:

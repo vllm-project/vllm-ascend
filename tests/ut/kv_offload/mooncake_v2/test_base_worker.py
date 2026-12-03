@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import vllm.v1.kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
@@ -18,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
@@ -154,7 +156,8 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     transfer_engine.register_buffer.assert_called_once()
 
 
-def test_register_c8_caches_preserves_packed_page_strides(monkeypatch) -> None:
+@pytest.mark.parametrize("group_type", ["compat", "native"])
+def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_type) -> None:
     backend = AscendMiniMaxM3SparseBackend
     spec = backend.customize_spec(
         replace(make_full_spec(block_size=256), dtype=torch.int8, head_size=128, head_size_v=128)
@@ -166,6 +169,12 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch) -> None:
         scale_dtype=torch.float32,
     )
     specs = {"layer.0": spec, "layer.1": spec, "layer.0.indexer": indexer_spec}
+    if group_type == "native":
+        if vllm_version_is("0.34.0"):
+            pytest.skip("Native KVCacheGroup is only available on vLLM main")
+        group = kvi.KVCacheGroup(specs, attn_utils.FullAttentionManager.config(), spec.block_size)
+    else:
+        group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
     block_stride = sum(s.page_size_bytes for s in specs.values())
     config = KVCacheConfig(
         num_blocks=2,
@@ -177,7 +186,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch) -> None:
                 block_stride=block_stride,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))],
+        kv_cache_groups=[group],
     )
     vllm_config = SimpleNamespace(
         model_config=None,

@@ -78,6 +78,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_compat import (
     EncoderOnlyAttentionSpec,
     FullAttentionSpec,
+    KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
@@ -1764,6 +1765,10 @@ def allocate_kv_cache_main(
         ]
         kv_cache_config.kv_cache_groups = [
             replace(group, layer_names=[name for name in group.layer_names if name not in caches])
+            if isinstance(group, KVCacheGroupSpec)
+            else replace(
+                group, kv_cache_specs={name: spec for name, spec in group.kv_cache_specs.items() if name not in caches}
+            )
             for group in kv_cache_config.kv_cache_groups
         ]
     raw_tensors = _allocate_kv_cache(kv_cache_config, shared_layers=shared_layers, device=device)
