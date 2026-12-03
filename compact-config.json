@@ -1,0 +1,15 @@
+{
+  "mode": "reuse",
+  "arm": "/mnt/share/l00951478/lplb-work/isolated-ep16-ldlt-vs-gj-20261130/src/vllm-ascend",
+  "cache_root": "/dev/shm/lplb-presolve-d_1l2994",
+  "audit_dir": "/mnt/share/l00951478/lplb-work/isolated-ep16-ldlt-vs-gj-20261130/src/vllm-ascend/compact-audit",
+  "baseline": {
+    "vllm_ascend/eplb/core/eplb_worker.py": "d3a6b67c3bf3d3aaaa45d5493e3acf5eec2ec78e6f5df252c5213f6479067e75",
+    "vllm_ascend/eplb/eplb_updator.py": "2332f53050fde8432483152e1b78a621bfd095a0337ab1d5a9ba52c909a7e0f6",
+    "vllm_ascend/eplb/lplb/presolve.py": "1f40907f1f9d5f25959d62a47e20232bda4039eb89b27d90f04c41c9a5222d40",
+    "vllm_ascend/eplb/lplb/tables.py": "4f30ae245257ba358ae28dc0124afc0af60feb00a32b8cd08697d20d2e17b8c1",
+    "vllm_ascend/eplb/lplb/planner.py": "8e29d0d5c26c6f8ebe39b4b4d47b863cd9a86d0d79ffa8930224e331f8048715"
+  },
+  "helper_sha256": "fd7143d9e795571f6fbffadf8aa4b52c1c89eb442836171be0c1f0aea7d8f3b6",
+  "presolve_semantics": "lplb-presolve/2/forced-live-no-static-ratio-v1"
+}
