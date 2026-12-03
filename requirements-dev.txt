@@ -1,0 +1,27 @@
+-r requirements-lint.txt
+-r requirements.txt
+modelscope<1.38
+openai
+pytest >= 6.0,<9.0.0
+pytest-asyncio
+pytest-mock
+lm-eval==0.4.12
+types-jsonschema
+zmq
+types-psutil
+pytest-cov
+sentence_transformers
+pyarrow<26
+ray>=2.47.1,<=2.48.0
+protobuf>3.20.0
+jiwer
+librosa
+soundfile
+mindstudio-probe>=8.3.0
+xlite==0.2.0rc5
+uc-manager
+ninja
+coverage
+slipcover>=1.0.18
+pytest-xdist
+diff-cover
