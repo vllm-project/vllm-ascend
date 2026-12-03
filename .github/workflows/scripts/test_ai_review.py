@@ -313,7 +313,7 @@ def test_request_rechecks_live_pr_after_queue(pr, phase, agent, change, notice):
         (["vllm_ascend/ops/tilelang/ascend_jit_warmup.py"], {"tilelang"}),
         (["tests/ut/model_executor/warmup/test_ascend_tilelang_jit_warmup.py"], {"ci", "tilelang"}),
         (["tests/e2e/pull_request/one_card/test_tilelang_integration.py"], {"ci", "tilelang"}),
-        (["tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_example.py"], {"ci", "tilelang"}),
+        (["tests/e2e/nightly/single_node/ops/tilelang/test_example.py"], {"ci", "tilelang"}),
         (["docs/source/locale/zh_CN/LC_MESSAGES/user_guide/getting_started.po"], {"doc-quality"}),
         (["docs/source/locale/de/LC_MESSAGES/guide.po", "examples/README.md"], set()),
         ([".github/agent-review/instructions.md"], {"ci"}),

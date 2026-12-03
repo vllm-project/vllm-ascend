@@ -45,13 +45,13 @@
 > [!NOTE]
 > **Test Case Instructions**
 >
-> - Single-operator accuracy test cases should be placed under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`.
-> - Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and avoid top-level `tilelang` imports, because nightly jobs on non-950 hardware (such as `singlecard-ops-a3`) also collect `singlecard_ops/`.
+> - Place single-operator accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`, outside the shared `singlecard_ops/` suite.
+> - Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture.
 > - For inference scenarios, use the actual shapes and parameter combinations adopted by target models rather than arbitrarily constructed ones.
 > - Specify the reference implementation and apply the unified precision tolerance criteria from `docs/source/developer_guide/contribution/contributing_tilelang_operators.md`.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py
+pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py
 ```
 
 ## Example
@@ -61,4 +61,4 @@ Until the first production TileLang operator lands under `vllm_ascend/ops/tilela
 - **Integration reference**: `tests/e2e/pull_request/one_card/test_tilelang_integration.py` (`CopyKernel` and `MatmulKernel`)
 - **Warmup design guide**: `docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md`
 
-The reference test exercises `AscendTileLangJitKernel` warmup registration, cache reuse, persistent workspaces, non-default streams, ACL Graph capture/replay, and `torch.compile` FakeTensor integration. Replace this section with a worked production operator doc under `vllm_ascend/ops/tilelang/docs/<operator>.md` and its single-card accuracy test under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py` once the first production operator merges.
+The reference test exercises `AscendTileLangJitKernel` warmup registration, cache reuse, persistent workspaces, non-default streams, ACL Graph capture/replay, and `torch.compile` FakeTensor integration. Replace this section with a worked production operator doc under `vllm_ascend/ops/tilelang/docs/<operator>.md` and its single-card accuracy test under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py` once the first production operator merges.

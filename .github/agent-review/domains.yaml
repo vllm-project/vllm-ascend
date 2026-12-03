@@ -85,4 +85,4 @@ domains:
       - "tests/ut/ops/*tilelang*.py"
       - "tests/ut/model_executor/warmup/*tilelang*.py"
       - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
-      - "tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/**"
+      - "tests/e2e/nightly/single_node/ops/tilelang/**"
