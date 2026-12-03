@@ -316,35 +316,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """Combine expert outputs, using fused scale/add where supported."""
         # Match only the ordinary scale/add case; preserve FP16 overflow
         # handling and any latent output transform on their original paths.
-        if (
-            self._explicit_muls_add
-            and not self._megamoe_shared_expert_fused
-            and shared_output is not None
-            and self.routed_output_transform is None
-            and self.routed_scaling_factor != 1.0
-            and fused_output.dtype in (torch.bfloat16, torch.float32)
-            # and fused_output.dtype == shared_output.dtype
-            # and fused_output.device.type == "npu"
-            # and fused_output.device == shared_output.device
-            # and fused_output.ndim > 0
-            # and fused_output.numel() > 0 
-            and fused_output.shape == shared_output.shape
-            and fused_output.numel() > 0     
-            and fused_output.is_contiguous()
-            and shared_output.is_contiguous()
-        ):
-            fused_output = self.apply_routed_output_transform(fused_output)
-            return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
+        # MegaMoe folded routed_scaling_factor into the topk weights for
+        # the fused shared-expert call (see FusedMC2CommImpl), so its
+        # output already is the final MoE result. Scaling here would
+        # wrongly scale the shared-expert contribution too.
+        if not self._megamoe_shared_expert_fused:
+            if (
+                self._explicit_muls_add
+                and shared_output is not None
+                and self.routed_output_transform is None
+                and self.routed_scaling_factor != 1.0
+                and fused_output.dtype in (torch.bfloat16, torch.float32)
+                # and fused_output.dtype == shared_output.dtype
+                # and fused_output.device.type == "npu"
+                # and fused_output.device == shared_output.device
+                # and fused_output.ndim > 0
+                # and fused_output.numel() > 0 
+                and fused_output.shape == shared_output.shape
+                and fused_output.numel() > 0     
+                and fused_output.is_contiguous()
+                and shared_output.is_contiguous()
+            ):
+                fused_output = self.apply_routed_output_transform(fused_output)
+                return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
 
-        if self._megamoe_shared_expert_fused:
-            # MegaMoe folded routed_scaling_factor into the topk weights for
-            # the fused shared-expert call (see FusedMC2CommImpl), so its
-            # output already is the final MoE result. Scaling here would
-            # wrongly scale the shared-expert contribution too.
-            pass
-        else:
             shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
-
         # Apply output transform (e.g. latent -> full dim)
         fused_output = self.apply_routed_output_transform(fused_output)
 
