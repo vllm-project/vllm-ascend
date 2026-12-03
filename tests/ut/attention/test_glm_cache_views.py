@@ -8,31 +8,42 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheTensor,
     compute_layout_strides,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    get_group_layer_layouts,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+else:
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
 @pytest.fixture(autouse=True)
 def register_specs_and_small_blocks(monkeypatch):
-    register_all_kvcache_specs(None)
+    if vllm_version_is("0.34.0"):
+        register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     for backend in (AscendSFABackend, AscendSFAIndexerBackend, AscendAttentionBackend):
         sizes = backend.get_supported_kernel_block_sizes()
@@ -91,8 +102,15 @@ def _build_glm_plan(
     num_blocks: int = 3,
 ) -> KVCacheConfig:
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(runtime, specs)
+    builder_inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     return builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
+
+
+def _make_cache_group(layer_names, spec):
+    if vllm_version_is("0.34.0"):
+        return KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)
+    return KVCacheGroup.from_layers(make_layer_cache_configs(dict.fromkeys(layer_names, spec)))
 
 
 def _allocate_unified(
@@ -104,9 +122,7 @@ def _allocate_unified(
 ):
     layers: dict[str, object] = {}
     for group in config.kv_cache_groups:
-        group_spec = group.kv_cache_spec
-        for name in group.layer_names:
-            spec = group_spec.kv_cache_specs[name] if hasattr(group_spec, "kv_cache_specs") else group_spec
+        for name, spec in get_group_layer_layouts(group).items():
             if isinstance(spec, AscendSFAIndexerCacheSpec):
                 backend = AscendSFAIndexerBackend
             elif isinstance(spec, AscendMLAAttentionSpec):
@@ -122,7 +138,7 @@ def _allocate_unified(
 
     size = config.kv_cache_tensors[0].size
     raw = torch.full((size,), 33, dtype=torch.int8)
-    sizes = kernel_block_sizes or [group.kv_cache_spec.block_size for group in config.kv_cache_groups]
+    sizes = kernel_block_sizes or [get_group_layout(group).block_size for group in config.kv_cache_groups]
     with (
         patch.object(attn_utils, "get_current_vllm_config", return_value=runtime),
         patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
@@ -280,8 +296,8 @@ def test_split_main_and_contiguous_indexer_exact_byte_oracle():
             KVCacheTensor(size=1024, layers=["indexer.0"], offset=352, layer_stride=120, block_stride=40),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=["main.0"], kv_cache_spec=main),
-            KVCacheGroupSpec(layer_names=["indexer.0"], kv_cache_spec=indexer),
+            _make_cache_group(["main.0"], main),
+            _make_cache_group(["indexer.0"], indexer),
         ],
     )
     raw, caches = _allocate_unified(config, runtime)
@@ -468,7 +484,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", legacy)
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
-    sizes = [group.kv_cache_spec.block_size for group in config.kv_cache_groups]
+    sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
     legacy.assert_called_once()
 
@@ -493,7 +509,7 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
             KVCacheTensor(size=128, layers=["l0"], offset=0, layer_stride=128, block_stride=64),
             KVCacheTensor(size=256, layers=["l1"], offset=0, layer_stride=256, block_stride=64),
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["l0", "l1"], kv_cache_spec=spec)],
+        kv_cache_groups=[_make_cache_group(["l0", "l1"], spec)],
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)

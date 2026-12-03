@@ -634,7 +634,7 @@ def test_set_attn_detects_architecture():
                 return_value=backend,
             ),
         ):
-            speculator.set_attn(object(), object(), object(), object(), object())
+            speculator.set_attn(object(), object(), object(), object(), object(), kernel_block_sizes=[128])
         assert speculator.attn_backend is backend
         assert speculator.attn_architecture == expected
 
