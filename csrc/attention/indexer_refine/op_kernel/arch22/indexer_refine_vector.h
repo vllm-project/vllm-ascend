@@ -279,9 +279,8 @@ __aicore__ inline void MergeSort(const LocalTensor<float> &mrgDst, int32_t mrgDs
         AscendC::MrgSort<float>(tmpTensor, srcList, params);
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::DataCopy(mrgDst, tmpTensor, mrgDstNum * VALUE_AND_INDEX_NUM);
-        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 }
 

@@ -29,6 +29,7 @@ constexpr uint32_t MERGE_PARAM_COUNT = 16;
 constexpr uint32_t EVENTID_V_TO_MTE2_PING = 0;
 constexpr uint32_t EVENTID_V_TO_MTE2_PONG = 1;
 constexpr uint32_t EVENTID_V_TO_MTE2_TMPUB = 2;
+constexpr uint32_t EVENTID_CANDIDATE_BUFFER = 3;
 
 constexpr uint32_t EVENTID_KEY_STAGE_MTE2_TO_MTE3 = 3;
 constexpr uint32_t EVENTID_KEY_STAGE_MTE3_TO_MTE2 = 4; // Events 4 and 5 track the two staging slots.
@@ -126,6 +127,7 @@ private:
     int32_t s2BaseSize_ = 0;
 
     int32_t tmpSlotStride_ = 0;
+    uint32_t stageUbBytes_ = PRESTAGE_UB_BYTES;
     int32_t candsLoadedBIdx_ = -1;
     int32_t candsLoadedS2Idx_ = -1;
     uint32_t sharedCandidateCount_ = 0;
@@ -156,9 +158,15 @@ __aicore__ inline void IndexerRefineServiceVector<LIT>::InitBuffers(TPipe *pipe)
 
     pipe->InitBuffer(outQueue_, 1, outNeedBufSize);
 
-    pipe->InitBuffer(tmpBuf_, tmpSlotStride_ * 2 * sizeof(float));
+    const uint32_t pingPongElements = tmpSlotStride_ * 2;
+    // Both merge passes write their full inputs before copying out the retained pairs.
+    const uint32_t mergeElements = constInfo_.isSparseCountOver2K ? 2 * virTopK + 4 * s2BaseSize_ : 0;
+    const uint32_t tmpElements = mergeElements > pingPongElements ? mergeElements : pingPongElements;
+    // Keep the combined scratch and key-staging allocation constant.
+    stageUbBytes_ = PRESTAGE_UB_BYTES - (tmpElements - pingPongElements) * sizeof(float);
+    pipe->InitBuffer(tmpBuf_, tmpElements * sizeof(float));
 
-    pipe->InitBuffer(stageBuf_, PRESTAGE_UB_BYTES);
+    pipe->InitBuffer(stageBuf_, stageUbBytes_);
     pipe->InitBuffer(sortOutBuf_, CeilDiv(s1BaseSize_, 2) * virTopK * 2 * sizeof(float));
 
     pipe->InitBuffer(reduceOutBuf_, s2BaseSize_ * 5 * sizeof(float));
@@ -321,9 +329,13 @@ __aicore__ __attribute__((noinline)) void IndexerRefineServiceVector<LIT>::Proce
         // Level2 DataCopy count 单位为元素;count 按 8(int32=32B)对齐(部分尾块,读入同行的
 
         int32_t chunkAligned = static_cast<int32_t>(IndexerRefineCommon::Align<uint32_t>(cuS2Len, 8));
+        // Keep the previous chunk's vector readers ahead of the copy into this buffer.
+        SetFlag<HardEvent::V_MTE2>(EVENTID_CANDIDATE_BUFFER);
+        WaitFlag<HardEvent::V_MTE2>(EVENTID_CANDIDATE_BUFFER);
         AscendC::DataCopy(candsFullUb,
                           candidatesGm_[info.bIdx * constInfo_.kSeqSize + cuBaseS2Idx], chunkAligned);
-        AscendC::PipeBarrier<PIPE_MTE2>();
+        SetFlag<HardEvent::MTE2_V>(EVENTID_CANDIDATE_BUFFER);
+        WaitFlag<HardEvent::MTE2_V>(EVENTID_CANDIDATE_BUFFER);
         candsLoadedBIdx_ = static_cast<int32_t>(info.bIdx);
         candsLoadedS2Idx_ = cuBaseS2Idx;
     }
@@ -447,7 +459,7 @@ __aicore__ __attribute__((noinline)) void IndexerRefineServiceVector<LIT>::Proce
             PipeBarrier<PIPE_V>();
             Adds(sortIndiceUbInt, sTmp, static_cast<int32_t>(-1), cuS2Len);
 
-            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::PipeBarrier<PIPE_V>();
 
             LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
 
@@ -726,7 +738,7 @@ IndexerRefineServiceVector<LIT>::ZeroStageSlab()
 {
     using K_T = typename LIT::keyType;
     const uint32_t d = static_cast<uint32_t>(constInfo_.headDim);
-    const uint32_t chunkElems = PRESTAGE_UB_BYTES / static_cast<uint32_t>(sizeof(K_T));
+    const uint32_t chunkElems = stageUbBytes_ / static_cast<uint32_t>(sizeof(K_T));
 
     const uint32_t slotElems = static_cast<uint32_t>(constInfo_.s2BaseSize) * d;
     const uint32_t subElems = PRESTAGE_SUB_ROWS * d;
@@ -780,7 +792,7 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
     const uint32_t d = static_cast<uint32_t>(constInfo_.headDim);
     const uint32_t half = static_cast<uint32_t>(blockId_ % 2U);
     // 两个UB槽交替搬运候选K。
-    const uint32_t rowsPerChunk = PRESTAGE_UB_BYTES / (2U * d * static_cast<uint32_t>(sizeof(K_T)));
+    const uint32_t rowsPerChunk = stageUbBytes_ / (2U * d * static_cast<uint32_t>(sizeof(K_T)));
     const uint32_t slotElems = rowsPerChunk * d;
     const uint64_t slabRowBase = static_cast<uint64_t>(slabSlot) * constInfo_.s2BaseSize;
     LocalTensor<K_T> ub = stageBuf_.template Get<K_T>();
