@@ -463,9 +463,9 @@ class SharedPoolTransfer:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
-        families = [(draft, layout.family) for _, layout, draft in self.prefix_layouts()]
+        families = [(draft, gid, layout.family) for gid, layout, draft in self.prefix_layouts()]
         for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
-            families.extend((draft, layout.metadata.cache_family) for layout in states.values())
+            families.extend((draft, gid, layout.metadata.cache_family) for gid, layout in states.items())
         return {
             "version": 1,
             "handoff_schema": hashlib.sha256(repr(sorted(families)).encode()).hexdigest(),

@@ -141,7 +141,6 @@ class RequestStateLayout:
         self.metadata = replace(
             metadata,
             head_or_tp_rank=0,
-            kv_cache_group_id=0,
             cache_family="shared_v1_ring_" + fingerprint,
             cache_role="state",
         )
@@ -297,10 +296,7 @@ class SharedPoolLayout:
             raise ValueError("Store chunk must align with prefix hashes")
         self.specs = dict(specs)
         self.chunk_size = chunk_size
-        # Group numbers may move when a local draft cache is added. The schema
-        # already contains the ordered target owners; allocator group IDs must
-        # not be part of persistent object identity.
-        self.metadata = replace(metadata, kv_cache_group_id=0)
+        self.metadata = metadata
         self.mla = all(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
         # MLA is fully replicated. GQA replicates each complete head on
         # adjacent TP ranks when there are fewer independent heads than ranks.

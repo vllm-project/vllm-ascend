@@ -719,15 +719,20 @@ def test_pd_circular_state_copies_payload_without_padding(monkeypatch, layerwise
         cache = backing.as_strided((3, 4, 6), (40, 6, 1))
         if writing:
             cache[1] = torch.arange(24).reshape(4, 6)
-        layout = RequestStateLayout(KeyMetadata("model", 0, 0, 0), {owner: spec}, {owner: (cache,)}, 3, "weights", 0)
+        layout = RequestStateLayout(KeyMetadata("model", 0, 0, 0, 2), {owner: spec}, {owner: (cache,)}, 3, "weights", 0)
+        assert "@group:2@" in layout.snapshot_key(None, "prompt", 6)
+        other_group = RequestStateLayout(
+            KeyMetadata("model", 0, 0, 0, 3), {owner: spec}, {owner: (cache,)}, 3, "weights", 0
+        )
+        assert layout.snapshot_key(None, "prompt", 6) != other_group.snapshot_key(None, "prompt", 6)
         common.layouts = {}
-        common.request_states = {0: layout}
+        common.request_states = {2: layout}
         worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
-        req = PoolPDRequest("r", 7, "prompt", [[1 if writing else 2]], [], cache_tokens=6)
+        req = PoolPDRequest("r", 7, "prompt", [[], [], [1 if writing else 2]], [], cache_tokens=6)
         keys.append(worker._plans(req, tail_only=writing, writing=writing)[0].key)
         worker.handoff_store_tp = worker.pool.tp_size = 2
         allocated = req.block_ids
-        req.block_ids = [[]]  # Key-only pin/unpin also handles a local hit without destination pages.
+        req.block_ids = [[], [], []]  # Key-only pin/unpin also handles a local hit without destination pages.
         assert worker._plans(req, tail_only=False, writing=writing, keys_only=True) == (keys[-1],) * (
             2 if writing else 1
         )
