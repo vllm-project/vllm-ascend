@@ -7,7 +7,7 @@ import types
 
 
 def execute_nodes(path, scope, *, classes=None, functions=()):
-    selected = []
+    selected: list[ast.stmt] = []
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
         if isinstance(node, ast.FunctionDef) and node.name in functions:
             selected.append(node)

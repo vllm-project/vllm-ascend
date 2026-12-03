@@ -31,6 +31,7 @@ def load_wrapper(update):
     }
     with patch.dict(sys.modules, dependencies):
         spec = importlib.util.spec_from_file_location("glm_conv_length_fixture", SOURCE)
+        assert spec is not None and spec.loader is not None
         wrapper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(wrapper)
     return wrapper

@@ -26,6 +26,7 @@ class MoEActivation(str, Enum):
 
 def load_file(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -157,7 +158,7 @@ class TestW4A8LoadingMemory(unittest.TestCase):
             codes = torch.randint(-8, 8, (7, 32, 64), dtype=torch.int8)
             scale = (torch.rand(7, 32, 1) + 0.001).to(torch.bfloat16)
             expected_bias = 8 * (codes.transpose(1, 2).contiguous().float() * scale.transpose(1, 2)).sum(dim=1)
-            expected_bytes = np.empty((7, 64, 16), dtype=np.uint8)
+            expected_bytes: np.ndarray = np.empty((7, 64, 16), dtype=np.uint8)
             # Independent scalar nibble specification; no production pack call.
             for e in range(7):
                 for k in range(64):

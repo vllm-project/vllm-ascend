@@ -29,12 +29,16 @@ VLLM_ROOT = ROOT.parent / "vllm"
 
 def load_source(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 class TestNativeCTLoaderSource(unittest.TestCase):
+    cases: types.ModuleType
+    fixture: types.ModuleType
+
     @classmethod
     def setUpClass(cls):
         source = VLLM_ROOT / "vllm/model_executor/layers/fused_moe/routed_experts.py"
@@ -197,7 +201,11 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                             params[key] = torch.nn.Parameter(torch.zeros(4, 19), False)
                         weights.extend([(fn_name, torch.ones(4, 19)), (gate_name + ".weight", torch.ones(4, 19))])
                     # Compare default indexed lookup with the original scan.
-                    scan = nullcontext() if indexed else patch.dict(scope, index_expert_mapping=lambda mapping: None)
+                    scan: typing.ContextManager[object]
+                    if indexed:
+                        scan = nullcontext()
+                    else:
+                        scan = patch.dict(scope, index_expert_mapping=lambda mapping: None)
                     with scan:
                         loaded = model.load_weights(iter(weights))
                     for key, value in reference.named_parameters():
