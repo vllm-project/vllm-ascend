@@ -54,6 +54,9 @@ def operator(kda):
     ("batch", "tokens", "atlas_850e", "tile_rows", "simd", "paired", "diagonal", "strided", "output_k_group"),
     [
         (1, 1, True, 16, False, False, False, False, 4),
+        (1, 1, False, 16, False, False, False, False, 0),
+        (2, 1, True, 16, False, False, True, False, 4),
+        (1, 2, True, 16, False, False, False, False, 0),
         (2, 1, False, 16, False, False, True, False, 0),
         (10, 1, True, 16, True, False, True, False, 4),
         (1, 6, True, 16, False, False, False, False, 4),
@@ -91,7 +94,16 @@ def test_whole_kda_dispatch(
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         result = op(x, metadata, workspace)
     compile_kernel.assert_called_once_with(
-        *op.config, tile_rows, batch == 1, simd, paired, diagonal, strided, tokens, output_k_group
+        *op.config,
+        tile_rows,
+        batch == 1,
+        simd,
+        paired,
+        diagonal,
+        strided,
+        tokens,
+        output_k_group,
+        vector_checkpoint=(atlas_850e and batch == 1 and tokens == 1),
     )
     compile_kernel.return_value.assert_called_once()
     args = compile_kernel.return_value.call_args.args
@@ -125,6 +137,7 @@ def test_each_window_length_launches_one_kernel(kda, operator, tokens):
         False,
         tokens,
         {1: 4, 6: 1, 10: 4}.get(tokens, 0),
+        vector_checkpoint=False,
     )
     compile_kernel.return_value.assert_called_once()
 
@@ -168,7 +181,7 @@ def test_long_window_with_padded_history(kda, operator, conv_row, atlas_850e, st
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         operator(x, metadata)
     compile_kernel.assert_called_once_with(
-        *operator.config, 80, False, True, False, True, strided, tokens, 4 if atlas_850e else 0
+        *operator.config, 80, False, True, False, True, strided, tokens, 4 if atlas_850e else 0, vector_checkpoint=False
     )
 
 

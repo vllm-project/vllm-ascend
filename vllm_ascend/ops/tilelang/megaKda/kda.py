@@ -195,7 +195,18 @@ def compose(c, layout, lower):
 
 @lru_cache(maxsize=128)
 def compile_hybrid(
-    eps, lower_bound, layout, m, single, simd, paired, diagonal, strided_history, tokens, output_k_group=0
+    eps,
+    lower_bound,
+    layout,
+    m,
+    single,
+    simd,
+    paired,
+    diagonal,
+    strided_history,
+    tokens,
+    output_k_group=0,
+    vector_checkpoint=False,
 ):
     from tilelang.jit.kernel import JITKernel
 
@@ -208,6 +219,7 @@ def compile_hybrid(
         paired=paired,
         diagonal=diagonal,
         strided_history=strided_history,
+        vector_checkpoint=vector_checkpoint,
         output_k_group=output_k_group,
         tokens=tokens,
         heads=64,
@@ -360,8 +372,18 @@ class WholeKDA:
         output_k_group = 0
         if self.atlas_850e and 1 <= batch <= 10 and tokens in (1, 6, 10):
             output_k_group = 1 if paired else 4
+        vector_checkpoint = self.atlas_850e and batch == 1 and tokens == 1
         kernel = compile_hybrid(
-            *self.config, m, batch == 1, simd, paired, diagonal, strided_history, tokens, output_k_group
+            *self.config,
+            m,
+            batch == 1,
+            simd,
+            paired,
+            diagonal,
+            strided_history,
+            tokens,
+            output_k_group,
+            vector_checkpoint=vector_checkpoint,
         )
         kernel(
             x,

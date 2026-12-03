@@ -20,6 +20,7 @@ def small_batch_program(
     sfu_precision = "ftz_true" if six_token_shape or fast_math else None
     direct_history = six_token_shape and c.batch == 1
     single_wave = c.batch == 1
+    vector_checkpoint = getattr(c, "vector_checkpoint", False)
     packed_output_gate = batch_gates
     register_prefix = batch_gates or c.batch != 2
     B, L, H, D = T.dynamic("B"), c.tokens, c.heads, c.dim
@@ -111,9 +112,12 @@ def small_batch_program(
             val = T.alloc_shared((L, D), "float32")
             prefix = T.alloc_shared((L, D), "float32")
             qk = T.alloc_shared((state_rows, D), "float32")
-            qkl1 = T.alloc_l1((2 * state_rows, D), "float32")
-            sl1 = T.alloc_l1((2 * D, D), "float32")
-            cp = T.alloc_l0c((2 * state_rows, 2 * D), "float32")
+            if vector_checkpoint:
+                state_ub = T.alloc_shared((D, D), "float32")
+            else:
+                qkl1 = T.alloc_l1((2 * state_rows, D), "float32")
+                sl1 = T.alloc_l1((2 * D, D), "float32")
+                cp = T.alloc_l0c((2 * state_rows, 2 * D), "float32")
             proj = T.alloc_shared((state_rows, 2 * D), "float32")
             if precompute_keys:
                 adjk = T.alloc_shared((L, D), "float32")
@@ -141,6 +145,10 @@ def small_batch_program(
                 b = it if reuse_weights else (0 if single_wave else job // (H // 2))
                 hp = bx if single_wave or reuse_weights else job % (H // 2)
                 h = hp * 2 + sid
+                if vector_checkpoint:
+                    # Stage this head's checkpoint while Cube computes the inline gates.
+                    first = Accepted[1, b] * state_stride + h * D
+                    T.copy(State[first : first + D, :], state_ub)
                 if not direct_history and not paged:
                     T.copy(Accepted[b : b + 1], ac)
                 if batch_gates:
@@ -240,9 +248,10 @@ def small_batch_program(
                         running = T.simd.alloc_local((2,), "float32")
                         running[0] = one
                         running[1] = one
-                        for tail in T.Serial(state_rows - 2 * L):
-                            T.simd.vsts(qk[2 * L + tail, 0], zero)
-                            T.simd.vsts(qk[2 * L + tail, 64], zero)
+                        if not vector_checkpoint:
+                            for tail in T.Serial(state_rows - 2 * L):
+                                T.simd.vsts(qk[2 * L + tail, 0], zero)
+                                T.simd.vsts(qk[2 * L + tail, 64], zero)
                     for t in T.Serial(L):
                         if register_prefix:
                             for j in T.Unroll(2):
@@ -326,14 +335,31 @@ def small_batch_program(
                                 qk[t, j] = knq[0, t - L, j] * prefix[t - L, j]
                             else:
                                 qk[t, j] = 0
-                T.dual_copy(qk, qkl1)
-                if paged:
-                    start_row = Accepted[1, b] * state_stride + hp * 2 * D
-                    T.copy(State[start_row : start_row + 2 * D, :], sl1)
+                if vector_checkpoint:
+                    # For a single token each head needs just two matrix-vector products.
+                    # The two qk rows already include the decay for this timestep.
+                    with T.SimdVF():
+                        first_lane = T.simd.pset(32, "PAT_VL1")
+                        k0 = T.simd.vld(qk[0, 0])
+                        k1 = T.simd.vld(qk[0, 64])
+                        q0 = T.simd.vld(qk[1, 0])
+                        q1 = T.simd.vld(qk[1, 64])
+                        for row in T.Serial(D):
+                            s0 = T.simd.vld(state_ub[row, 0])
+                            s1 = T.simd.vld(state_ub[row, 64])
+                            sk = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, k0), T.simd.vmul(s1, k1)))
+                            sq = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, q0), T.simd.vmul(s1, q1)))
+                            T.simd.vsts(proj[0, sid * D + row], sk, first_lane, dist="ONEPT_B32", extent=1)
+                            T.simd.vsts(proj[1, sid * D + row], sq, first_lane, dist="ONEPT_B32", extent=1)
                 else:
-                    T.copy(State[((b + 1) * H + hp * 2) * D : ((b + 1) * H + hp * 2 + 2) * D, :], sl1)
-                T.gemm(qkl1, sl1, cp, transpose_B=True, clear_accum=True)
-                T.dual_copy(cp, proj)
+                    T.dual_copy(qk, qkl1)
+                    if paged:
+                        start_row = Accepted[1, b] * state_stride + hp * 2 * D
+                        T.copy(State[start_row : start_row + 2 * D, :], sl1)
+                    else:
+                        T.copy(State[((b + 1) * H + hp * 2) * D : ((b + 1) * H + hp * 2 + 2) * D, :], sl1)
+                    T.gemm(qkl1, sl1, cp, transpose_B=True, clear_accum=True)
+                    T.dual_copy(cp, proj)
                 with T.SimdVF():
                     one = T.simd.pset(32, "PAT_VL1")
                     ratio = T.simd.alloc_local((2,), "float32")
