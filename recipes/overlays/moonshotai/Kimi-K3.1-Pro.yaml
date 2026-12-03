@@ -132,8 +132,12 @@ presets:
         parallelism: tp
         tp: 1
         pp: 4
-        pcp: 8
         args:
+          # Keep this four-host layout fixed when the builder recalculates TP.
+          - '--tensor-parallel-size'
+          - '1'
+          - '--prefill-context-parallel-size'
+          - '8'
           - '--port'
           - '8000'
           - '--master-port'
@@ -169,6 +173,11 @@ presets:
         pp: 1
         pcp: 1
         args:
+          # Match the four Decode ranks declared in the Mooncake configuration.
+          - '--tensor-parallel-size'
+          - '8'
+          - '--data-parallel-size'
+          - '4'
           - '--port'
           - '8001'
           - '--data-parallel-rpc-port'
@@ -198,6 +207,11 @@ presets:
           '--speculative-config':
             draft_tensor_parallel_size: 8
     runbook: |
+      Use this preset with four Prefill hosts, four Decode hosts, eight NPUs per
+      host, Ascend Router, and MooncakeConnectorV2. The Prefill command and
+      Mooncake configuration specify PCP8. The builder's topology summary
+      omits PCP for this preset.
+
       Set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1`
       through `DECODE_NODE_4` to the corresponding data-network IPs.
       Set `IFACE_NAME` to the host's data interface.
