@@ -148,7 +148,7 @@ class TestRopeForwardOOT:
         key = torch.empty(0, HEAD_SIZE, dtype=torch.bfloat16)
         cos_sin_cache = torch.empty(MAX_POS, ROTARY_DIM, dtype=torch.bfloat16)
 
-        with patch("vllm_ascend.ops.rotary_embedding.HAS_TRITON", True):
+        with patch("vllm_ascend.ops.rotary_embedding.supports_triton", return_value=True):
             q_out, k_out = rope_forward_oot(
                 positions,
                 query,
@@ -173,7 +173,7 @@ class TestRopeForwardOOT:
         cos_sin_cache = torch.empty(MAX_POS, ROTARY_DIM, dtype=torch.bfloat16)
 
         with (
-            patch("vllm_ascend.ops.rotary_embedding.HAS_TRITON", True),
+            patch("vllm_ascend.ops.rotary_embedding.supports_triton", return_value=True),
             pytest.raises(ValueError, match="Cannot infer the FP8 RoPE head size"),
         ):
             rope_forward_oot(
