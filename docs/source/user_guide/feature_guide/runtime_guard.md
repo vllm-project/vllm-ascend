@@ -103,6 +103,54 @@ Online KV / position meta detectors are **not** in this release; use `dump_kv` f
 
 > **Wiring (v2 only):** `@runtime_guard_sample_tokens` covers post-pre-sample hooks (`mark_finished` / `check_after_spec` / waves / `check_after_sample` when host ids are ready). Pre-sample `check_before_sample` is on the compute_logits wrap inside the sample decorator (before grammar; `logits_finite` only — default async gate D2H there, wait in after-sample; `item_sync: true` for blocking `.item()`). After-sample for async scheduling **and** for v2 `AsyncOutput` (even under sync scheduling) runs in `AscendAsyncOutput.get_output()` after D2H + `num_sampled` trim — do not append padded `AsyncOutput.sampled_token_ids` in the sync hook (W2-3 / D-11). Then drain `logits_finite` incidents and enqueue CPU detector (`token_repeat`) on `ActionQueue` (finish does not wait). `dump_kv` may still arm after `mark_finished` (finish can precede after-sample); reports / `request_info` / `.pt` set `request_finished_at_dump: true` in that case. At copy time, pages must still occupy the saved logical positions for the request. Reaped ids are refused at arm.
 
+## Missed detections and false alerts
+
+Runtime Guard detectors are heuristics, not guarantees: an incident can be missed (false negative), and an alert can fire on healthy traffic or carry a wrong attribution (false positive). The cases below are known limitations. Treat alerts as triage leads rather than verdicts, and a quiet report as absence of evidence, not evidence of health.
+
+Detectors that judge from output tokens alone are **intent-blind**: a prompt that legitimately asks the model to repeat a string or emit gibberish produces the same output-side signature as a fault — there is no logprob, entropy, or prompt-context signal to separate the two. Speculative acceptance rate is likewise workload-dependent (draft/model fit, task difficulty, sampling settings), so a low or high rate is not by itself proof of a fault, nor is an in-band rate proof of health.
+
+Applies to all detectors:
+
+| Case | Effect |
+|------|--------|
+| Detectors default to **disabled**; wiring is Model Runner v2 only | Nothing is detected until `detector.<name>.enabled` is set; v1 runners have no guard |
+| `report.max_per_req` reached (default `1`) | Detection **stops for that request** — later anomalies of *any* incident type are missed by design. Raise the cap when more reports per request are needed |
+| Online KV / position meta detectors are **not** in this release | KV-side anomalies raise no online incident; use `dump_kv` for offline inspection |
+| Detector scan raises (`isfinite` / `.item()` / D2H failure) | A warning is logged and the step yields no incident — check `ascend_log` warnings before trusting a quiet report |
+| `token_repeat` alerts once per request | After the first alert, the same request is not re-alerted until it finishes or `window` is hot-reloaded (detector-side gate, independent of `report.max_per_req`) |
+
+`logits_finite`:
+
+| Case | Effect |
+|------|--------|
+| Default async gate (`item_sync: false`) | The trigger uses the precomputed pre-sample `row_finite`, so grammar cannot create a false hit; but hit-time `finite_kind` reads the logits tensor at resolve time — grammar bitmask writes (`-inf`) or a later in-place mutation / buffer reuse can make the reported **kind** wrong (e.g. `nan` reported as `neg_inf`). Set `item_sync: true` for a kind that matches pre-grammar logits |
+| Unattributable rows (spec / misaligned batches without usable `logits_indices` + `query_start_loc`) | **Warning only, no incident** — the detector refuses to guess the `req_id` (a wrong attribution is treated as worse than a dropped alert) |
+| Async-gate / deferred-alert queue overflow (fixed capacity, 256 batches) | The oldest batch is dropped with a one-time warning; alerts can be lost under sustained backlog |
+| Scope | Only the target-model sampling logits handed to the pre-sample hook are scanned; draft-model logits are not covered |
+
+`token_repeat`:
+
+| Case | Effect |
+|------|--------|
+| Warmup (`min_tokens`, default `32`) | Repetition within the first 32 content tokens of a request is not alerted |
+| Intent blindness | The detector scores output token ids only (no logprobs, no prompt context): a prompt that legitimately requests repeated text (`print 'ha' 200 times`, lists, lyrics) is indistinguishable from fault-induced stutter — expect **false alerts** on such workloads |
+| Garbled output | Only local token re-reading is scored — garbled output that is not locally repetitive (random / mojibake tokens) raises no alert; there is no logprob / entropy detector in this release |
+| Heuristic thresholds (`window`, `repeat_sum_threshold`, `consecutive_hits`) | Slow or subtle drift can stay under the threshold and never alert — tune per workload; lowering the threshold to catch it increases false alerts on benign repetitive content |
+| `ignore_token_ids` | Excluded token ids are invisible to the detector |
+| Report truncation | A `token_repeat` report's output ends at the triggering sample, even if later samples arrived while detection was queued (see [Quick start](#quick-start)) |
+
+`spec_acceptance`:
+
+| Case | Effect |
+|------|--------|
+| No speculative decoding | Batches are skipped when `speculative_config` is unset |
+| Warmup (`window`, default `10` steps) | No alert until the rolling window fills |
+| Missing draft-length metadata (incl. adaptive splits without host logits offsets) | The step is skipped — a warning for missing draft lengths, silent when the adaptive no-host-copy path lacks `cu_num_logits` |
+| Threshold band | Acceptance rate is workload-dependent (draft/model fit, task difficulty, sampling): a low rate is not proof of a fault, and a rate inside the band is not proof of health. Static low / high thresholds therefore carry **high false-positive and false-negative rates** on skewed workloads — expect both missed drift (inside the band) and false alerts (legitimately low / high acceptance); tune per workload |
+| Padded row widths | Known limitation: real draft lengths are required, see [#22027](https://github.com/vllm-project/vllm-ascend/issues/22027) |
+
+Partial / Caveat rows in [Feature compatibility](#feature-compatibility) — PCP ([#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)), prefix-cache / APC dump verification, offload-backed dump, and others — additionally limit what a detector can see or capture on those paths.
+
 ## Actions
 
 | Action | Effect |
