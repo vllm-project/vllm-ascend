@@ -1,4 +1,4 @@
-# Kimi K3.1 Pro (Experimental)
+# Kimi K3.1 Pro
 
 This guide covers feature configuration, environment preparation, multi-node Prefill/Decode (PD) separation, functional verification, and accuracy and performance evaluation for Kimi K3.1 Pro. Deployment scenarios include basic PD separation, 1M long-context PD separation, and pooled PD separation.
 
@@ -16,7 +16,7 @@ Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonsh
 
 This guide provides eight-node 4P4D basic and 1M configurations for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
 
-This guide is based on **vLLM-Ascend 0.30.0**, which introduces experimental support for Kimi K3.1 Pro for evaluation and validation with the configurations provided here. Supported scenarios, performance, and configuration interfaces may evolve in later releases.
+This guide uses **vLLM v0.34.0** and **vLLM-Ascend 0.34.0 (the `releases/v0.34.0` branch)** on both Atlas 800I A3 and 950DT Products. Use the corresponding 0.34.0 nightly image for your platform and operating system in [Section 4.1](#41-docker-image-installation). Supported scenarios, performance, and configuration interfaces may evolve in later releases.
 
 ## 2 Supported Features {: #2-supported-features}
 
@@ -60,7 +60,7 @@ Select an image for the deployment platform and host operating system, and start
     === "Ubuntu"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a3"
+        export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
@@ -74,7 +74,7 @@ Select an image for the deployment platform and host operating system, and start
     === "openEuler"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a3-openeuler"
+        export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3-openeuler"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
@@ -125,7 +125,7 @@ The containers above use host networking and writable host mounts, and are inten
 
 If you do not use the Docker images above, you can build from source. Follow the [installation guide](../../getting_started/installation.md) to install vLLM-Ascend and prepare the same runtime environment on every deployment node.
 
-Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and tool-call parsing are registered by vLLM-Ascend. Use vLLM and vLLM-Ascend source revisions compatible with **vLLM-Ascend 0.30.0**, the version used in this guide.
+Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and tool-call parsing are registered by vLLM-Ascend. For both Atlas 800I A3 and 950DT Products, use **vLLM v0.34.0** and the **vLLM-Ascend `releases/v0.34.0` branch**, matching the platform-specific 0.34.0 nightly images in [Section 4.1](#41-docker-image-installation). Keep the same runtime versions on every node.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment}
 
