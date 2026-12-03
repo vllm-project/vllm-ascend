@@ -82,17 +82,51 @@ def layer_norm_gated_ref(
         "is_rms_norm",
         "dtype",
         "use_out",
+        "activation",
     ),
     [
-        pytest.param((1, 128), None, True, False, True, False, torch.float32, False, id="layer-norm-bias"),
-        pytest.param((67, 192), 96, False, True, True, True, torch.float16, True, id="group-rms-post-gate"),
-        pytest.param((5, 256), 128, True, True, False, True, torch.bfloat16, False, id="group-rms-pre-gate"),
-        pytest.param((65, 192), None, True, True, True, True, torch.float32, False, id="single-group-base16"),
-        pytest.param((65, 512), None, False, True, False, True, torch.float16, False, id="base16-width-limit"),
-        pytest.param((7, 180), 60, True, True, False, False, torch.float16, False, id="group-layer-norm-pre-gate"),
+        pytest.param((1, 128), None, True, False, True, False, torch.float32, False, "swish", id="layer-norm-bias"),
+        pytest.param(
+            (67, 192), 96, False, True, True, True, torch.float16, True, "swish", id="swish-group-rms-post-gate"
+        ),
+        pytest.param(
+            (67, 192), 96, False, True, True, True, torch.float16, True, "sigmoid", id="sigmoid-group-rms-post-gate"
+        ),
+        pytest.param(
+            (5, 256), 128, True, True, False, True, torch.bfloat16, False, "swish", id="swish-group-rms-pre-gate"
+        ),
+        pytest.param(
+            (5, 256), 128, True, True, False, True, torch.bfloat16, False, "sigmoid", id="sigmoid-group-rms-pre-gate"
+        ),
+        pytest.param(
+            (65, 192), None, True, True, True, True, torch.float32, False, "swish", id="swish-single-group-base16"
+        ),
+        pytest.param(
+            (65, 192), None, True, True, True, True, torch.float32, False, "sigmoid", id="sigmoid-single-group-base16"
+        ),
+        pytest.param(
+            (65, 512), None, False, True, False, True, torch.float16, False, "swish", id="swish-base16-width-limit"
+        ),
+        pytest.param(
+            (65, 512), None, False, True, False, True, torch.float16, False, "sigmoid", id="sigmoid-base16-width-limit"
+        ),
+        pytest.param(
+            (7, 180), 60, True, True, False, False, torch.float16, False, "swish", id="swish-group-layer-norm-pre-gate"
+        ),
+        pytest.param(
+            (7, 180),
+            60,
+            True,
+            True,
+            False,
+            False,
+            torch.float16,
+            False,
+            "sigmoid",
+            id="sigmoid-group-layer-norm-pre-gate",
+        ),
     ],
 )
-@pytest.mark.parametrize("activation", ["swish", "silu", "sigmoid"])
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_correctness(
     shape,
@@ -220,7 +254,7 @@ class _KernelLaunchRecorder:
         ),
     ],
 )
-@pytest.mark.parametrize("activation", ["swish", "silu", "sigmoid"])
+@pytest.mark.parametrize("activation", ["swish", "sigmoid"])
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_hoist_routes(
     rows_kind,

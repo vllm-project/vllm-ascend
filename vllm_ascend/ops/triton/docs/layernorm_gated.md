@@ -80,7 +80,7 @@ Each applicable `out`, `mean` and `rstd` must be finite. At least 99% of element
 Statistics always use fp32 tolerances. NPU and CPU unit tests share `tests/accuracy_utils.py`. Host tests check dispatch, wrapper launch arguments, gate semantics and accuracy-assertion boundaries; they do not emulate Triton execution.
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 'test_layernorm_gated_*.py' -v
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 'test_layernorm_gated.py' -v
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_layernorm_gated.py
 ```
 
@@ -91,7 +91,7 @@ Reported B3 public-wrapper checks pass the numerical criteria and expected launc
 | Argument/configuration | Specialization behavior |
 | --- | --- |
 | Tensor pointers and optional `bias`/`z` | Dtype, alignment class and `None` versus Tensor can specialize; contents and full addresses are not keys. |
-| Row strides, `M`, `N`, `eps`, HOIST `num_m_blocks` | Marked `do_not_specialize`; `num_m_blocks` belongs only to HOIST. Runtime type differences still matter. |
+| Row strides, row count and group width (`M`/`N` in BASE, `num_rows`/`group_size` in HOIST), `eps`, HOIST `num_m_blocks` | Marked `do_not_specialize`; `num_m_blocks` belongs only to HOIST. Runtime type differences still matter. |
 | `BLOCK_M`, `BLOCK_N` | Compile-time tile sizes derived from shape and resource estimates. |
 | `NORM_BEFORE_GATE`, `IS_RMS_NORM`, `ACTIVATION` | Compile-time mathematical modes; `swish`/`silu` share ID0, `sigmoid` uses ID1. |
 

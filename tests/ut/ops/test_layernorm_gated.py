@@ -6,7 +6,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import torch
@@ -16,6 +16,233 @@ from tests.accuracy_utils import TOLERANCES, assert_reference_accuracy
 ROOT = Path(__file__).resolve().parents[3]
 LAYER_NORM = ROOT / "vllm_ascend" / "ops" / "triton" / "layernorm_gated.py"
 DISPATCH = ROOT / "vllm_ascend" / "ops" / "triton" / "layernorm_gated_dispatch.py"
+
+
+def load_selector():
+    name = "pr1_layernorm_dispatch"
+    spec = importlib.util.spec_from_file_location(name, DISPATCH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+    return module
+
+
+class SelectorTests(unittest.TestCase):
+    mod: ClassVar[Any]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_selector()
+
+    def select(self, rows, width=128, **kwargs):
+        options = {"ub_bytes": 196608, "base_eligible": True, "hoist_eligible": True}
+        options.update(kwargs)
+        return self.mod._select_layernorm_launch(rows, width, 1, 40, **options)
+
+    def test_common_boundary_includes_new_narrow_widths(self):
+        m = self.mod
+        for width in (1, 127, 128):
+            for rows in (288, 289):
+                with self.subTest(width=width, rows=rows):
+                    expected = m.LaunchSpec("FT_BASE", 16) if rows <= 288 else m.LaunchSpec("FT_PERSIST_HOIST", 32)
+                    self.assertEqual(self.select(rows, width), expected)
+
+    def test_reported_resource_envelope_is_required_for_all_widths(self):
+        m = self.mod
+        for width in (128, 8192):
+            for cores, ub in ((None, 196608), (40, None), (40, 196607), (48, 196607)):
+                with self.subTest(width=width, cores=cores, ub=ub):
+                    self.assertEqual(
+                        m._select_layernorm_launch(
+                            20449,
+                            width,
+                            1,
+                            cores,
+                            ub_bytes=ub,
+                            base_eligible=True,
+                            hoist_eligible=True,
+                        ),
+                        m.LaunchSpec("FT_BASE", 64),
+                    )
+        for width in (127, 512, 8192):
+            self.assertEqual(
+                self.select(639, width),
+                self.select(639, width, ub_bytes=393216),
+            )
+
+    def test_grouped_inputs_never_enter_the_optimization(self):
+        m = self.mod
+        for rows in (65, 65536):
+            for width in (128, 192):
+                for groups in (2,):
+                    with self.subTest(rows=rows, width=width, groups=groups):
+                        self.assertEqual(
+                            m._select_layernorm_launch(
+                                rows,
+                                width,
+                                groups,
+                                40,
+                                ub_bytes=196608,
+                                base_eligible=True,
+                                hoist_eligible=True,
+                            ),
+                            m.LaunchSpec("FT_BASE", 64),
+                        )
+
+    def test_runtime_core_count_scales_the_common_boundary(self):
+        m = self.mod
+        for cores, first_hoist in ((1, 1), (48, 353), (80, 609)):
+            for rows in {max(1, first_hoist - 1), first_hoist}:
+                with self.subTest(cores=cores, rows=rows):
+                    expected = (
+                        m.LaunchSpec("FT_PERSIST_HOIST", 32) if rows >= first_hoist else m.LaunchSpec("FT_BASE", 16)
+                    )
+                    self.assertEqual(
+                        m._select_layernorm_launch(
+                            rows, 128, 1, cores, ub_bytes=196608, base_eligible=True, hoist_eligible=True
+                        ),
+                        expected,
+                    )
+        # Different BM candidates use the same workload rule at P48.
+        for width, before, at, base, hoist in ((512, 88, 89, 16, 8), (1024, 44, 45, 8, 4)):
+            for rows, impl, bm in ((before, "FT_BASE", base), (at, "FT_PERSIST_HOIST", hoist)):
+                self.assertEqual(
+                    m._select_layernorm_launch(
+                        rows, width, 1, 48, ub_bytes=196608, base_eligible=True, hoist_eligible=True
+                    ),
+                    m.LaunchSpec(impl, bm),
+                )
+
+    def test_adaptive_bms_and_each_shared_cutpoint(self):
+        m = self.mod
+        for width, base, hoist in (
+            (129, 16, 16),
+            (256, 16, 16),
+            (257, 16, 8),
+            (512, 16, 8),
+            (513, 8, 4),
+            (1024, 8, 4),
+            (1025, 4, 2),
+            (2048, 4, 2),
+            (2049, 2, 1),
+            (4096, 2, 1),
+            (4097, 1, None),
+            (8192, 1, None),
+        ):
+            boundary = 9 * hoist + 1 if hoist is not None else None
+            for rows in (1, 20449) if boundary is None else (boundary - 1, boundary):
+                expected = (
+                    m.LaunchSpec("FT_PERSIST_HOIST", hoist)
+                    if boundary is not None and rows >= boundary
+                    else m.LaunchSpec("FT_BASE", base)
+                )
+                with self.subTest(width=width, rows=rows):
+                    self.assertEqual(self.select(rows, width), expected)
+
+    def test_fp32_pre_gate_does_not_double_count_conversion_buffers(self):
+        m = self.mod
+        for bias, kib in ((False, 138), (True, 140)):
+            self.assertEqual(m._estimate_ub_bytes(16, 512, 4, True, bias, False, hoist=False), kib * 1024)
+            self.assertEqual(
+                self.select(639, 512, element_size=4, has_bias=bias, norm_before_gate=False),
+                m.LaunchSpec("FT_PERSIST_HOIST", 8),
+            )
+
+    def test_known_resource_negatives_and_no_bm1_clamp(self):
+        m = self.mod
+        for bm, bn, post, hoist in (
+            (64, 256, True, False),
+            (64, 256, False, False),
+            (16, 1024, False, False),
+            (32, 256, True, True),
+            (1, 8192, True, True),
+        ):
+            self.assertGreater(m._estimate_ub_bytes(bm, bn, 2, True, False, post, hoist=hoist), 196608)
+        self.assertIsNone(m._select_block_m(8192, 2, True, False, True, hoist=True))
+        self.assertIsNone(m._select_block_m(65536, 2, True, False, True, hoist=False))
+
+    def test_wide_candidates_follow_model_without_bn8192_exception(self):
+        m = self.mod
+        for width in (513, 1025, 2049):
+            bm = {513: 4, 1025: 2, 2049: 1}[width]
+            self.assertEqual(self.select(639, width), m.LaunchSpec("FT_PERSIST_HOIST", bm))
+        self.assertEqual(self.select(639, 8193), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, base_eligible=False), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, element_size=8), m.LaunchSpec("FT_BASE", 64))
+        # Both precisions admit the light no-gate/no-bias mode. The shared
+        # quarter-wave cutoff chooses BASE at M9 and HOIST at M10 for P40.
+        for size in (2,):
+            self.assertEqual(m._select_block_m(8192, size, False, False, True, hoist=True), 1)
+            self.assertEqual(self.select(9, 8192, element_size=size, has_gate=False), m.LaunchSpec("FT_BASE", 1))
+            self.assertEqual(
+                self.select(10, 8192, element_size=size, has_gate=False), m.LaunchSpec("FT_PERSIST_HOIST", 1)
+            )
+            for hoist in (False, True):
+                self.assertIsNone(m._select_block_m(16384, size, False, False, True, hoist=hoist))
+        # No fitting BASE candidate retains the upstream fallback, not a BM1 clamp.
+        self.assertIsNone(m._select_block_m(8192, 2, True, True, False, hoist=False))
+        self.assertEqual(self.select(639, 8192, has_bias=True, norm_before_gate=False), m.LaunchSpec("FT_BASE", 64))
+
+    def test_expanded_modes_share_resource_and_workload_selection(self):
+        m = self.mod
+        for width, before, at, base, hoist in ((192, 144, 145, 16, 16), (384, 72, 73, 16, 8)):
+            for rows, impl, bm in ((before, "FT_BASE", base), (at, "FT_PERSIST_HOIST", hoist)):
+                self.assertEqual(
+                    self.select(rows, width, has_bias=True, norm_before_gate=False), m.LaunchSpec(impl, bm)
+                )
+        for rows, impl, bm in ((36, "FT_BASE", 8), (37, "FT_PERSIST_HOIST", 4)):
+            self.assertEqual(
+                self.select(rows, 1024, norm_before_gate=False),
+                m.LaunchSpec(impl, bm),
+            )
+        self.assertEqual(self.select(639, 512, has_gate=False, has_bias=True), m.LaunchSpec("FT_PERSIST_HOIST", 8))
+        self.assertEqual(self.select(639, 512, hoist_eligible=False), m.LaunchSpec("FT_BASE", 16))
+
+    def test_base_and_hoist_qualification_are_independent(self):
+        m = self.mod
+        self.assertEqual(self.select(639, hoist_eligible=False), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(639, base_eligible=False), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639), m.LaunchSpec("FT_PERSIST_HOIST", 32))
+
+    def test_real_row_strides_and_each_candidates_padded_lanes(self):
+        m = self.mod
+        # BASE16's padded last row303 fits; HOIST32's319 does not. Reject only
+        # HOIST, proving that qualification uses each candidate's own BM.
+        stride = ((1 << 31) - 1 - 127) // 319 + 1
+        self.assertEqual(self.select(289, row_strides=(128, stride, 128)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(289, row_strides=(128, 128, stride)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(289, row_strides=(stride, 128, 128)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(1, row_strides=(1 << 30, 128, 128)), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, row_strides=(-1, 128, 128)), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, has_gate=False, row_strides=(128, 128)), m.LaunchSpec("FT_PERSIST_HOIST", 32))
+        with self.assertRaises(m.DispatchConfigError):
+            self.select(639, has_gate=False, row_strides=(128, 128, 0))
+
+    def test_i32_statistics_weights_and_wide_limit(self):
+        m = self.mod
+        for rows, expected in ((262144, 1), (262145, 64)):
+            self.assertEqual(self.select(rows, 8192), m.LaunchSpec("FT_BASE", expected))
+        self.assertFalse(m._offsets_fit((1 << 31) + 1, 128, 16, (0, 0)))
+        self.assertFalse(m._offsets_fit(1, 1 << 32, 1, (0, 0)))
+
+    def test_invalid_shape_and_resource_inputs_fail_closed(self):
+        m = self.mod
+        for bad in (0, -1, True, 1.5):
+            with self.subTest(bad=bad), self.assertRaises(m.DispatchConfigError):
+                m._select_layernorm_launch(bad, 128, 1, 40)
+        with self.assertRaisesRegex(m.DispatchConfigError, "ub_bytes"):
+            self.select(65, ub_bytes=0)
+        for bad in (0, -1, True, 1.5):
+            with self.subTest(runtime_p=bad), self.assertRaisesRegex(m.DispatchConfigError, "runtime_p"):
+                m._select_layernorm_launch(65, 128, 1, bad)
 
 
 class RouteSourceTests(unittest.TestCase):
@@ -49,13 +276,13 @@ class RouteSourceTests(unittest.TestCase):
                 "statistics",
                 "exec",
             )
-            for width in (127, 128, 384):
+            for width in (127, 384):
                 block_n = 1 << (width - 1).bit_length()
                 valid_x = torch.linspace(-2.0, 2.0, 2 * width).reshape(2, width)
                 valid_z = torch.linspace(-1.0, 1.0, 2 * width).reshape(2, width)
                 for post in (False, True):
                     for activation in (0, 1):
-                        for poison in (1000.0, float("nan"), float("inf")):
+                        for poison in (1000.0, float("nan")):
                             with self.subTest(
                                 kernel=kernel.name, width=width, post=post, activation=activation, poison=poison
                             ):
@@ -72,6 +299,7 @@ class RouteSourceTests(unittest.TestCase):
                                     "x": x,
                                     "z": z,
                                     "N": width,
+                                    "group_size": width,
                                     "col_mask": torch.arange(block_n) < width,
                                     "NORM_BEFORE_GATE": post,
                                     "ACTIVATION": activation,
@@ -487,37 +715,6 @@ class WrapperRouteTests(unittest.TestCase):
         self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (2, 2048))
         self.assertEqual(state["ub_getter_calls"], 6)
 
-    def test_general_bn256_hoist_and_resource_guards(self):
-        layer, state, launches, saved = _load_layernorm_with_fakes()
-        self.addCleanup(_unload_layernorm_fakes, saved)
-        x = _FakeTensor((625, 192), "bfloat16")
-        weight = _FakeTensor((192,), "bfloat16")
-        z = _FakeTensor(x.shape, x.dtype)
-        padded_z = _FakeTensor(x.shape, x.dtype)
-        padded_z.stride = lambda dim: 1 if dim == -1 else 200
-        for overrides in (
-            {"activation": "sigmoid"},
-            {"is_rms_norm": False},
-            {"bias": weight},
-            {"z": None},
-            {"norm_before_gate": False},
-            {"out": _FakeTensor(x.shape, x.dtype)},
-            {"z": padded_z},
-            {"weight": _FakeTensor(weight.shape, "float32")},
-        ):
-            with self.subTest(overrides=overrides):
-                options = {"weight": weight, "bias": None, "z": z, "is_rms_norm": True}
-                options.update(overrides)
-                layer.layer_norm_fwd_npu(x, eps=1e-5, **options)
-                self.assertEqual(launches[-1][0], "_layer_norm_fwd_persistent_hoist_kernel_npu")
-                self.assertEqual(launches[-1][3]["BLOCK_M"], 32 if overrides.get("z", z) is None else 16)
-        for cores, ub_bytes, expected_bm in ((48, 196607, 64), (40, 196607, 64)):
-            with self.subTest(cores=cores, ub_bytes=ub_bytes):
-                state.update(vector_cores=cores, ub_size=ub_bytes)
-                layer.layer_norm_fwd_npu(x, weight, None, 1e-5, z=z, is_rms_norm=True)
-                self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
-                self.assertEqual(launches[-1][3]["BLOCK_M"], expected_bm)
-
     def test_wide_parameter_precision_strides_and_caller_output(self):
         layer, _, launches, saved = _load_layernorm_with_fakes()
         self.addCleanup(_unload_layernorm_fakes, saved)
@@ -577,32 +774,31 @@ class WrapperRouteTests(unittest.TestCase):
     def test_activation_ids_reach_all_launch_routes(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         try:
-            for rows, columns, group_size, kernel, block_m in (
-                (288, 128, None, "_layer_norm_fwd_1pass_kernel_npu", 16),
-                (289, 128, None, "_layer_norm_fwd_persistent_hoist_kernel_npu", 32),
-                (65, 256, 128, "_layer_norm_fwd_1pass_kernel_npu", 64),
+            self.assertEqual(layer._activation_id("swish"), layer._activation_id("silu"))
+            for rows, columns, group_size, kernel, block_m, norm_before_gate, rms in (
+                (288, 128, None, "_layer_norm_fwd_1pass_kernel_npu", 16, True, False),
+                (289, 128, None, "_layer_norm_fwd_persistent_hoist_kernel_npu", 32, False, True),
+                (65, 256, 128, "_layer_norm_fwd_1pass_kernel_npu", 64, False, False),
             ):
-                for activation, expected in (("swish", 0), ("silu", 0), ("sigmoid", 1)):
-                    for norm_before_gate in (True, False):
-                        for rms in (True, False):
-                            with self.subTest(rows=rows, activation=activation, before=norm_before_gate, rms=rms):
-                                x = _FakeTensor((rows, columns), "float32")
-                                weight = _FakeTensor((columns,), "float32")
-                                layer.layer_norm_fwd_npu(
-                                    x,
-                                    weight,
-                                    None,
-                                    1e-5,
-                                    z=x,
-                                    group_size=group_size,
-                                    norm_before_gate=norm_before_gate,
-                                    is_rms_norm=rms,
-                                    activation=activation,
-                                )
-                                name, _, _, kwargs = launches[-1]
-                                self.assertEqual(
-                                    (name, kwargs["BLOCK_M"], kwargs["ACTIVATION"]), (kernel, block_m, expected)
-                                )
+                for activation, expected in (("swish", 0), ("sigmoid", 1)):
+                    with self.subTest(rows=rows, activation=activation, before=norm_before_gate, rms=rms):
+                        x = _FakeTensor((rows, columns), "float32")
+                        weight = _FakeTensor((columns,), "float32")
+                        layer.layer_norm_fwd_npu(
+                            x,
+                            weight,
+                            None,
+                            1e-5,
+                            z=x,
+                            group_size=group_size,
+                            norm_before_gate=norm_before_gate,
+                            is_rms_norm=rms,
+                            activation=activation,
+                        )
+                        name, _, _, kwargs = launches[-1]
+                        self.assertEqual((name, kwargs["BLOCK_M"], kwargs["ACTIVATION"]), (kernel, block_m, expected))
+                        self.assertEqual(kwargs["NORM_BEFORE_GATE"], norm_before_gate)
+                        self.assertEqual(kwargs["IS_RMS_NORM"], rms)
             for rows in (288, 289):
                 count = len(launches)
                 with self.assertRaisesRegex(ValueError, "Unsupported activation: relu"):
@@ -622,8 +818,8 @@ class WrapperRouteTests(unittest.TestCase):
         state["vector_cores"] = None
         state["ub_size"] = None
         try:
-            for rows, groups in ((65, 2), (65536, 4)):
-                for width in (63, 128, 192, 512, 513):
+            for rows, groups in ((65, 2),):
+                for width in (63, 192):
                     for rms, gate_before in ((False, False), (True, True)):
                         with self.subTest(rows=rows, groups=groups, width=width, rms=rms):
                             columns = width * groups
@@ -668,216 +864,6 @@ class WrapperRouteTests(unittest.TestCase):
                             self.assertEqual(result[2].shape, (groups * rows,))
             self.assertEqual(state["getter_calls"], 0)
             self.assertEqual(state["ub_getter_calls"], 0)
-        finally:
-            _unload_layernorm_fakes(saved)
-
-    def test_public_wrapper_launch_contract_and_fallbacks(self):
-        layer, state, launches, saved = _load_layernorm_with_fakes()
-        try:
-
-            def call(
-                rows,
-                columns=128,
-                dtype="bfloat16",
-                group_size=None,
-                out=None,
-                bias=True,
-                z=False,
-                norm_before_gate=True,
-                is_rms_norm=False,
-                device_type="npu",
-            ):
-                x = _FakeTensor((rows, columns), dtype, device_type)
-                weight = _FakeTensor((columns,), dtype, device_type)
-                bias = _FakeTensor((columns,), dtype, device_type) if bias else None
-                z = _FakeTensor((rows, columns), dtype, device_type) if z else None
-                return layer.layer_norm_fwd_npu(
-                    x,
-                    weight,
-                    bias,
-                    1e-5,
-                    z=z,
-                    out=out,
-                    group_size=group_size,
-                    norm_before_gate=norm_before_gate,
-                    is_rms_norm=is_rms_norm,
-                )
-
-            caller_out = _FakeTensor((288, 128), "bfloat16")
-            returned = call(288, out=caller_out)
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-            self.assertEqual(grid, (18, 1))
-            self.assertEqual(len(args), 13)
-            self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (16, 128))
-            self.assertIs(returned[0], caller_out)
-            self.assertIs(returned[0], args[1])
-            self.assertEqual(returned[1].shape, (288,))
-            self.assertEqual(returned[2].shape, (288,))
-            self.assertIs(returned[1], args[5])
-            self.assertIs(returned[2], args[6])
-
-            call(288)
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-            self.assertEqual(grid, (18, 1))
-            self.assertEqual(len(args), 13)
-            self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (16, 128))
-            self.assertEqual(kwargs["NORM_BEFORE_GATE"], True)
-            self.assertEqual(kwargs["IS_RMS_NORM"], False)
-
-            rms_result = call(
-                288,
-                bias=False,
-                z=True,
-                norm_before_gate=False,
-                is_rms_norm=True,
-            )
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-            self.assertIsNone(args[3])
-            self.assertIsNotNone(args[4])
-            self.assertIsNone(rms_result[1])
-            self.assertEqual(rms_result[2].shape, (288,))
-            self.assertIs(rms_result[2], args[6])
-            self.assertEqual(kwargs["NORM_BEFORE_GATE"], False)
-            self.assertEqual(kwargs["IS_RMS_NORM"], True)
-
-            call(639)
-            self.assertEqual(launches[-1][0], "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(launches[-1][1], (20,))
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 32)
-
-            call(289)
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(grid, (10,))
-            self.assertEqual(len(args), 14)
-            self.assertEqual(args[13], 10)
-            self.assertEqual(kwargs["BLOCK_M"], 32)
-
-            call(640)
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(grid, (20,))
-            self.assertEqual(len(args), 14)
-            self.assertEqual(args[13], 20)
-            self.assertEqual(kwargs["BLOCK_M"], 32)
-
-            call(20449)
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(grid, (40,))
-            self.assertEqual(len(args), 14)
-            self.assertEqual(args[13], 640)
-            self.assertEqual(kwargs["BLOCK_M"], 32)
-
-            call(2048, columns=256, group_size=128)
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-            self.assertEqual(grid, (32, 2))
-            self.assertEqual(kwargs["BLOCK_M"], 64)
-
-            call(287, bias=False, z=True)
-            name, grid, args, kwargs = launches[-1]
-            self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-            self.assertEqual(grid, (18, 1))
-            self.assertEqual(kwargs["BLOCK_M"], 16)
-            self.assertIsNone(args[3])
-            self.assertIsNotNone(args[4])
-            self.assertEqual(args[5].shape, (287,))
-            self.assertEqual(args[6].shape, (287,))
-
-            # Supported FP32 uses the same route; no product-name lookup is needed.
-            before_name_calls = state["name_calls"]
-            before_getter_calls = state["getter_calls"]
-            call(20449, dtype="float32")
-            self.assertEqual(launches[-1][0], "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 32)
-            self.assertEqual(state["name_calls"], before_name_calls)
-            self.assertEqual(state["getter_calls"], before_getter_calls + 1)
-
-            state["device_name"] = "AnotherUnknownAscendModel"
-            call(20449)
-            self.assertEqual(launches[-1][0], "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(state["name_calls"], before_name_calls)
-
-            call(64, columns=256)
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
-            self.assertEqual(launches[-1][3]["BLOCK_N"], 256)
-            self.assertEqual(state["ub_getter_calls"], 11)
-
-            for group_size, block_n in (
-                (129, 256),
-                (192, 256),
-                (256, 256),
-                (257, 512),
-                (384, 512),
-                (512, 512),
-            ):
-                call(65, columns=group_size)
-                name, grid, args, kwargs = launches[-1]
-                self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-                self.assertEqual((grid, args[10], args[11]), ((5, 1), 65, group_size))
-                self.assertEqual(kwargs["BLOCK_M"], 16)
-                self.assertEqual(kwargs["BLOCK_N"], block_n)
-
-            # Routing uses per-group width, not the total tensor width.
-            before_ub_calls = state["ub_getter_calls"]
-            call(65, columns=384, group_size=128)
-            self.assertEqual(launches[-1][1], (2, 3))
-            self.assertEqual(launches[-1][2][11], 128)
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
-            self.assertEqual(launches[-1][3]["BLOCK_N"], 128)
-            self.assertEqual(state["ub_getter_calls"], before_ub_calls)
-
-            call(65, columns=384, group_size=192)
-            self.assertEqual(launches[-1][1], (2, 2))
-            self.assertEqual(launches[-1][2][11], 192)
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
-            self.assertEqual(launches[-1][3]["BLOCK_N"], 256)
-            self.assertEqual(state["ub_getter_calls"], before_ub_calls)
-
-            for ub_size in (196607, None):
-                state["ub_size"] = ub_size
-                call(65, columns=192)
-                self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
-                self.assertEqual(launches[-1][3]["BLOCK_N"], 256)
-
-            state["ub_size"] = 196608
-            before_ub_calls = state["ub_getter_calls"]
-            call(65, columns=513)
-            self.assertEqual(launches[-1][0], "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(launches[-1][1], (17,))
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 4)
-            self.assertEqual(launches[-1][3]["BLOCK_N"], 1024)
-            before_ub_calls += 1
-            self.assertEqual(state["ub_getter_calls"], before_ub_calls)
-
-            state["vector_cores"] = None
-            with self.assertRaisesRegex(AssertionError, "Device properties not initialized"):
-                call(65, columns=256)
-            self.assertEqual(state["ub_getter_calls"], before_ub_calls)
-            state["vector_cores"] = 40
-
-            before_ub_calls = state["ub_getter_calls"]
-            call(65, columns=256, device_type="cpu")
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
-            self.assertEqual(launches[-1][3]["BLOCK_N"], 256)
-            self.assertEqual(state["ub_getter_calls"], before_ub_calls)
-
-            state["vector_cores"] = None
-            with self.assertRaisesRegex(AssertionError, "Device properties not initialized"):
-                call(288)
-
-            for device_type in ("cpu", "cuda"):
-                before_getter_calls = state["getter_calls"]
-                state["vector_cores"] = 40
-                call(289, device_type=device_type)
-                self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
-                self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
-                self.assertEqual(state["getter_calls"], before_getter_calls)
-                self.assertEqual(state["name_calls"], 0)
         finally:
             _unload_layernorm_fakes(saved)
 

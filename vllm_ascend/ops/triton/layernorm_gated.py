@@ -123,32 +123,32 @@ def _layer_norm_fwd_1pass_kernel_npu(
     tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 
 
-@triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
-@triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
+@triton.heuristics({"HAS_BIAS": lambda args: args["bias_ptr"] is not None})
+@triton.heuristics({"HAS_Z": lambda args: args["gate_ptr"] is not None})
 @triton.jit(
     do_not_specialize=[
         "stride_x_row",
         "stride_y_row",
         "stride_z_row",
-        "M",
-        "N",
+        "num_rows",
+        "group_size",
         "eps",
         "num_m_blocks",
     ]
 )
 def _layer_norm_fwd_persistent_hoist_kernel_npu(
-    X,
-    Y,
-    W,
-    B,
-    Z,
-    Mean,
-    Rstd,
+    input_ptr,
+    output_ptr,
+    weight_ptr,
+    bias_ptr,
+    gate_ptr,
+    mean_ptr,
+    rstd_ptr,
     stride_x_row,
     stride_y_row,
     stride_z_row,
-    M,
-    N,
+    num_rows,
+    group_size,
     eps,
     num_m_blocks,
     BLOCK_M: tl.constexpr,
@@ -162,18 +162,18 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
     cols = tl.arange(0, BLOCK_N)
-    col_mask = cols < N
-    w = tl.load(W + cols, mask=col_mask).to(tl.float32)
+    col_mask = cols < group_size
+    w = tl.load(weight_ptr + cols, mask=col_mask).to(tl.float32)
     if HAS_BIAS:
-        b = tl.load(B + cols, mask=col_mask).to(tl.float32)
+        b = tl.load(bias_ptr + cols, mask=col_mask).to(tl.float32)
 
     for tile_id in range(pid, num_m_blocks, num_programs):
         rows = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
-        row_mask = rows < M
-        x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :]
+        row_mask = rows < num_rows
+        x_ptrs = input_ptr + rows[:, None] * stride_x_row + cols[None, :]
         x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         if HAS_Z:
-            z_ptrs = Z + rows[:, None] * stride_z_row + cols[None, :]
+            z_ptrs = gate_ptr + rows[:, None] * stride_z_row + cols[None, :]
             z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
             if not NORM_BEFORE_GATE:
                 if ACTIVATION == 0:
@@ -183,15 +183,15 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
 
         if not IS_RMS_NORM:
             # Mask after pre-gating so invalid columns cannot affect the mean.
-            mean = tl.sum(tl.where(col_mask[None, :], x, 0.0), axis=1) / N
+            mean = tl.sum(tl.where(col_mask[None, :], x, 0.0), axis=1) / group_size
             xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
-            var = tl.sum(xbar * xbar, axis=1) / N
-            tl.store(Mean + rows, mean, mask=row_mask)
+            var = tl.sum(xbar * xbar, axis=1) / group_size
+            tl.store(mean_ptr + rows, mean, mask=row_mask)
         else:
             xbar = tl.where(col_mask[None, :], x, 0.0)
-            var = tl.sum(xbar * xbar, axis=1) / N
+            var = tl.sum(xbar * xbar, axis=1) / group_size
         rstd = 1.0 / tl.sqrt(var + eps)
-        tl.store(Rstd + rows, rstd, mask=row_mask)
+        tl.store(rstd_ptr + rows, rstd, mask=row_mask)
         if not IS_RMS_NORM:
             x_hat = (x - mean[:, None]) * rstd[:, None]
         else:
@@ -204,7 +204,7 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
                 y *= z * tl.sigmoid(z)
             else:
                 y *= tl.sigmoid(z)
-        y_ptrs = Y + rows[:, None] * stride_y_row + cols[None, :]
+        y_ptrs = output_ptr + rows[:, None] * stride_y_row + cols[None, :]
         tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 
 
