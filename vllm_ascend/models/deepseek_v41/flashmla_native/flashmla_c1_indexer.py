@@ -98,6 +98,8 @@ def select_c1(
     metadata,
     max_context,
     shared,
+    *,
+    plan=None,
 ):
     import deep_select
 
@@ -138,11 +140,12 @@ def select_c1(
             lengths,
             ratio=1,
             return_rows=True,
+            plan=plan,
         )
         compact = _make_candidates(scores, visible, candidates, block_size)
         _topk(scores, visible, output)
         # Save the live table and the per-forward candidate order, then snapshot K on first use.
-        shared.flashmla_c1_plan = key, (visible, owners, pages, compact, None)
+        shared.flashmla_c1_plan = key, (visible, owners, pages, compact, None), plan is not None
     else:
         state = shared.flashmla_c1_plan
         if state is None:
@@ -162,6 +165,7 @@ def select_c1(
                 output,
                 lengths,
             ),
+            state[2],
         )
     if layer not in _observed:
         _observed.add(layer)

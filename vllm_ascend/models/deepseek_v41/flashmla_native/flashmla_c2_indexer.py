@@ -3,6 +3,7 @@
 """Use the existing V4.1 split MXFP4 index pages with the #35 paged MQA ABI."""
 
 import logging
+from dataclasses import dataclass
 
 import torch
 import triton
@@ -154,21 +155,8 @@ def supports_paged_inputs(query, scale, weights, positions, slots, metadata):
     )
 
 
-def paged_logits(
-    views, query, scale, weights, positions, slots, metadata, max_context, topk, lengths, *, ratio=2, return_rows=False
-):
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
-
-    deep_gemm = load_deepgemm()
-
-    tokens, heads, _ = query.shape
-    if (
-        not supports_paged_inputs(query, scale, weights, positions, slots, metadata)
-        or (lengths is not None and (not lengths.is_contiguous() or lengths.numel() != tokens))
-        or max_context < topk
-    ):
-        return None
-
+def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows):
+    tokens = positions.numel()
     pages = metadata.block_table.shape[1]
     ends = metadata.query_start_loc[1 : metadata.num_reqs + 1]
     owners = ends.new_empty(tokens, dtype=torch.int32)
@@ -193,11 +181,115 @@ def paged_logits(
         topk,
         lengths is not None,
         ratio,
-        views.shape[1],
+        page_rows,
     )
+    return visible, owners, table
+
+
+@dataclass
+class DenseMQAPlan:
+    group_id: int
+    inputs: tuple | None = None
+    topk_lengths: torch.Tensor | None = None
+
+
+def prepare_mqa_sources(attn_metadata, group_id, heads, topk):
+    # Each capture gets its own holders. The captured producer refreshes the
+    # actual values on every replay, even when all tensor addresses stay fixed.
+    planes = {}
+    for name, index in attn_metadata.items():
+        if not name.endswith(".indexer.k_cache"):
+            continue
+        swa = attn_metadata.get(name.removesuffix(".indexer.k_cache") + ".swa_cache")
+        if swa is None or swa.positions is None:
+            continue
+        if (
+            index.global_metadata is not None
+            or index.cache_seq_lens is None
+            or not index.num_reqs
+            or not index.num_input_tokens
+        ):
+            continue
+        slots = swa.flat_slot_mapping
+        positions = swa.positions[: index.num_input_tokens]
+        if slots is None or not positions.is_contiguous() or not slots.is_contiguous():
+            continue
+        # The sign of the original SWA slot defines a live query. A real C2
+        # query can have no compressed write slot on this token.
+        row_key = (
+            positions.data_ptr(),
+            positions.numel(),
+            slots.data_ptr(),
+            index.query_start_loc.data_ptr(),
+            index.num_reqs,
+            index.cache_seq_lens.data_ptr(),
+            index.compress_ratio,
+        )
+        table = index.block_table
+        plane_key = row_key, table.data_ptr(), table.shape, table.stride(), index.storage_block_size
+        if plane_key not in planes:
+            planes[plane_key] = (DenseMQAPlan(group_id), positions, slots, index)
+        if swa.flashmla_mqa_plans is None:
+            swa.flashmla_mqa_plans = {}
+        swa.flashmla_mqa_plans[name] = planes[plane_key][0]
+
+    if not planes:
+        return None
+
+    def prepare():
+        from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+        deep_gemm = load_deepgemm()
+        schedules = {}
+        for key, (plan, positions, slots, index) in planes.items():
+            lengths = torch.empty_like(positions, dtype=torch.int32)
+            visible, owners, pages = build_mqa_rows(
+                positions, slots, index, topk, lengths, index.compress_ratio, index.storage_block_size
+            )
+            row_key = key[0]
+            if row_key not in schedules:
+                schedules[row_key] = deep_gemm.get_paged_mqa_logits_metadata(visible.unsqueeze(1), heads, owners)
+            plan.inputs = visible, owners, pages, schedules[row_key]
+            plan.topk_lengths = lengths
+
+    return prepare
+
+
+def paged_logits(
+    views,
+    query,
+    scale,
+    weights,
+    positions,
+    slots,
+    metadata,
+    max_context,
+    topk,
+    lengths,
+    *,
+    ratio=2,
+    return_rows=False,
+    plan=None,
+):
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    deep_gemm = load_deepgemm()
+    tokens, heads, _ = query.shape
+    if (
+        not supports_paged_inputs(query, scale, weights, positions, slots, metadata)
+        or (lengths is not None and (not lengths.is_contiguous() or lengths.numel() != tokens))
+        or max_context < topk
+    ):
+        return None
+    if plan is None:
+        visible, owners, table = build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, views.shape[1])
+        schedule = deep_gemm.get_paged_mqa_logits_metadata(visible.unsqueeze(1), heads, owners)
+    else:
+        visible, owners, table, schedule = plan.inputs
+        if lengths is not None:
+            lengths.copy_(plan.topk_lengths.view_as(lengths))
     bounds = visible.unsqueeze(1)
     packed_scale = scale.view(torch.int16).view(tokens * heads, 2).t().contiguous().t()
-    schedule = deep_gemm.get_paged_mqa_logits_metadata(bounds, heads, owners)
     scores = deep_gemm.fp8_fp4_paged_mqa_logits(
         (query.view(torch.int8).unsqueeze(1), packed_scale),
         views,
@@ -212,14 +304,16 @@ def paged_logits(
     return (scores, visible, owners, table) if return_rows else (scores, visible)
 
 
-def select(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths):
+def select(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
     import deep_select
 
     topk = output.shape[1]
     out_alignment = deep_select.get_stride_requirement()[1]
     if output.dtype != torch.int32 or output.stride(1) != 1 or output.stride(0) * output.element_size() % out_alignment:
         return None
-    result = paged_logits(views, query, scale, weights, positions, slots, metadata, max_context, topk, lengths)
+    result = paged_logits(
+        views, query, scale, weights, positions, slots, metadata, max_context, topk, lengths, plan=plan
+    )
     if result is None:
         return None
     scores, visible = result

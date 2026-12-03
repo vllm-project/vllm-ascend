@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -229,6 +229,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     is_prefilling: torch.Tensor | None = None
     causal: bool | torch.Tensor = True
     ori_sparse_indices: torch.Tensor | None = None
+    flashmla_mqa_plans: dict | None = None
     ori_topk_length: torch.Tensor | None = None
     ori_mask_mode: int = 4
     ori_win_left: int = 0
@@ -685,8 +686,6 @@ class AscendDSAV41Impl:
 
     @staticmethod
     def _mqa_decode_batch(swa):
-        from vllm.config import CUDAGraphMode
-
         return get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL or (
             swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
         )
@@ -712,10 +711,15 @@ class AscendDSAV41Impl:
         if (
             self.enable_deepgemm_mqa_indexer
             and prepared_indexer.quantized_query is not None
+            and metadata.indexer is not None
             and metadata.indexer.cache.num_reqs
             and self._mqa_decode_batch(metadata.swa)
         ):
             slots = metadata.swa.flat_slot_mapping
+            plans = metadata.swa.flashmla_mqa_plans
+            plan = plans.get(self.index_k_source_prefix) if plans else None
+            if plan is not None:
+                wait_for_device_metadata(DeviceMetadataStage.INDEXER, plan.group_id)
             query, sf, weights = (
                 prepared_indexer.quantized_query,
                 prepared_indexer.query_scale,
@@ -738,6 +742,7 @@ class AscendDSAV41Impl:
                     metadata.indexer.cache,
                     attn.indexer.mqa_context,
                     shared,
+                    plan=plan,
                 )
             else:
                 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import page_view, select
@@ -753,6 +758,7 @@ class AscendDSAV41Impl:
                     attn.indexer.mqa_context // 2,
                     shared.topk_indices[:num_tokens],
                     None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens],
+                    plan=plan,
                 )
             if selected is None:
                 raise RuntimeError(f"MQA input contract failed for layer {self.role.layer_idx}")
@@ -1811,6 +1817,32 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
 class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     """Indexer: QLI queries and compressed index-cache writes, without SMLA."""
+
+    def prepare_step_metadata(self, attn_metadata, layer_names, rows, prepared_metadata_ids):
+        # Target MRV2 captures this producer and its event in the same graph as
+        # the consumer. Other runners keep their existing per-layer ABI.
+        if not self._device_metadata_in_graph or not get_ascend_config().enable_deepgemm_mqa_indexer:
+            return
+        parallel = self.vllm_config.parallel_config
+        if (
+            parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+        ):
+            return
+        if id(attn_metadata) in prepared_metadata_ids:
+            return
+        prepared_metadata_ids.add(id(attn_metadata))
+        from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import prepare_mqa_sources
+
+        config = self.vllm_config.model_config.hf_text_config
+        # Separate from the legacy QLI event on the same INDEXER stream.
+        group = id(self)
+        prepare = prepare_mqa_sources(
+            attn_metadata, group, int(_config_value(config, "index_n_heads")), int(_config_value(config, "index_topk"))
+        )
+        if prepare is not None:
+            self._device_metadata_tasks += (DeviceMetadataTask(DeviceMetadataStage.INDEXER, prepare, group),)
 
     def build_req_metadata(
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
