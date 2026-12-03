@@ -128,7 +128,7 @@ There are several principles to follow when writing unit tests:
 - The test file path should be consistent with the source file and start with the `test_` prefix, such as: `vllm_ascend/worker/device_metadata.py` --> `tests/ut/worker/test_device_metadata.py`
 - The vLLM Ascend test uses unittest framework. See [the Python unittest documentation](https://docs.python.org/3/library/unittest.html#module-unittest) to understand how to write unit tests.
 - All unit tests can be run on CPUs, so you must mock the device-related functions on the host.
-- Example: [tests/ut/test_ascend_config.py](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/test_ascend_config.py).
+- Example: `tests/ut/config/test_ascend_config.py`.
 - You can run the unit tests using `pytest`:
 
 === "Local (CPU)"
@@ -147,7 +147,7 @@ There are several principles to follow when writing unit tests:
     pytest -sv tests/ut
 
     # Run single test
-    pytest -sv tests/ut/test_ascend_config.py
+    pytest -sv tests/ut/config/test_ascend_config.py
     ```
 
 === "Multi-card"
@@ -158,7 +158,7 @@ There are several principles to follow when writing unit tests:
     pytest -sv tests/ut
 
     # Run single test
-    pytest -sv tests/ut/test_ascend_config.py
+    pytest -sv tests/ut/config/test_ascend_config.py
     ```
 
 ### E2E test
@@ -178,28 +178,28 @@ You can run tests with `pytest` as well. Typical examples:
 
     ```bash
     cd /vllm-workspace/vllm-ascend/
-    # Run all single-card tests
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/one_card/
+    # Run all tests in a feature directory
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/attention/
 
     # Run a certain test script
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py
 
     # Run a certain case in test script
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py::test_qwen3_dense_graph_mode
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py::test_qwen3_dense_graph_mode
     ```
 
 === "Multi-card"
 
     ```bash
     cd /vllm-workspace/vllm-ascend/
-    # Run all multi-card tests
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/
+    # Run all tests in a feature directory
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/
 
     # Run a certain test script
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py
 
     # Run a certain case in test script
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_eplb
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_eplb
     ```
 
 This will reproduce the E2E test behavior.
@@ -240,7 +240,7 @@ For running nightly multi-node model test cases locally, refer to the `Running L
 
 #### E2E test examples
 
-- Offline test example: [`tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py)
+- Offline test example: `tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py`
 
 ### Csrc incremental build cache checks
 
@@ -281,7 +281,7 @@ You can preview locally which runners a set of tests would be routed to:
 
 ```bash
 python3 .github/workflows/scripts/select_tests.py \
-  --explicit-e2e-tests tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py
+  --explicit-e2e-tests tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py
 
 # Full suite routing (mirrors the main2main full-suite mode)
 python3 .github/workflows/scripts/select_tests.py --all-tests

@@ -74,11 +74,9 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
                                          │
                               select_tests.py --test-list-file
                                          │
-                            runner_mapping regex routing
+                            e2e_runners.yaml per-file routing
                                          │
-                              default partition
-                                         │
-                            pinned_routes (optional)
+                              logical partition
                                          │
                             partition runner_label
                                          │
@@ -93,18 +91,17 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 |------|------|
 | `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
-| `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, partitions |
+| `.github/workflows/scripts/e2e_runners.yaml` | Per-file e2e runner manifest (test path → logical partition) |
 | `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
 | `.github/workflows/scripts/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
-`runner_mapping` maps test paths to default logical partitions such as
-`a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
-deduplication, `pinned_routes` can move selected files into dedicated logical
-partitions without changing their technical directory structure. A file-level
-pin also applies when only one of its `::nodeid` targets is selected. If both a
-bare file and one of its nodeids are selected, the bare file wins to prevent
-duplicate execution. Each entry in `partition` selects an exact key from
-`runner_label.json` and sets the load-balanced group count.
+`e2e_runners.yaml` maps every e2e test file to a logical partition such as
+`a3-2` or `a3-4`. The e2e tree mirrors the `vllm_ascend/` source layout, so
+the runner (chip type + card count) is declared per file in the manifest
+instead of being derived from the path. After selection, skip filtering, and
+containment-aware deduplication, each entry in `partition` selects an exact
+key from `runner_label.json` and sets the load-balanced group count.
 Logical partition names are display aliases such as `a3-2` and `a3-4`; each
 maps to an exact `runner_label.json` key (now `linux-aarch64-a3-800i-N`).
 GitHub jobs render them as `a3-2 card-(part 1-3)` while the numeric
@@ -137,70 +134,59 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 |-------|-------------|
 | `curated_tests` | Named test lists selected via `--curated <name>` |
 | `skip_tests` | Test files removed from any selection after scanning |
-| `runner_mapping` | Regex patterns mapping test paths to logical partitions |
-| `pinned_routes` | Files moved to dedicated partitions after selection |
 | `partition` | Logical partition → runner label + load-balanced group count |
 
+`e2e_runners.yaml` holds the per-file e2e runner assignment and
 `estimated_times.yaml` holds per-test estimated seconds for load-balanced
-partitioning. It is a separate file so timing-only PRs do not trigger the
-full suite; changes to `test_config.yaml` still do.
+partitioning. They are separate files so routing- and timing-only PRs do not
+trigger the full suite; changes to `test_config.yaml` still do.
 
 ## Runner Routing
 
 ### UT Routing
 
-No decorator is needed. UT runner routing is determined by path:
-
-| Directory pattern | Runner |
-|-------------------|--------|
-| `tests/ut/<module>/` | CPU |
-| `tests/ut/<module>/a2/` | A2 NPU x1 |
-| `tests/ut/<module>/a2_2/` | A2 NPU x2 |
-| `tests/ut/<module>/a3_2/` | A3 NPU x2 |
-| `tests/ut/<module>/a3_4/` | A3 NPU x4 |
-| `tests/ut/<module>/310p/` | 310P NPU x1 |
-
-`tests/ut/_310p/` is intentionally not treated as `310p/`; it runs on CPU in mock mode.
+All unit tests run on CPU with device functions mocked. No decorator or
+routing configuration is needed: `select_tests.py` picks up every test file
+under `tests/ut/` into the CPU batch. `tests/ut/_310p/` holds 310P-specific
+unit tests, which also run on CPU in mock mode.
 
 ### E2E Routing
 
-All E2E tests run on NPU. E2E routing is determined by directory:
+All E2E tests run on NPU. The e2e tree under `tests/e2e/pull_request/`
+mirrors the `vllm_ascend/` source layout; the runner for each test file is
+declared in `.github/workflows/scripts/e2e_runners.yaml`:
 
-| Pattern | Runner |
-|---------|--------|
-| `tests/e2e/pull_request/one_card/` | A2 NPU x1 |
-| `tests/e2e/pull_request/two_card/` | A3 NPU x2 |
-| `tests/e2e/pull_request/four_card/` | A3 NPU x4 |
-| `tests/e2e/pull_request/eight_card/` | A3 NPU x8 |
-| `tests/e2e/pull_request/one_card/_310p/` | 310P NPU x1 |
-| `tests/e2e/pull_request/two_card/_310p/` | 310P NPU x2 |
-| `tests/e2e/pull_request/four_card/_310p/` | 310P NPU x4 |
+| Partition | Runner |
+|-----------|--------|
+| `a2-1` | A2 NPU x1 |
+| `a3-2` | A3 NPU x2 |
+| `a3-4` | A3 NPU x4 |
+| `a5-4` | A5 NPU x4 |
+| `310p-1` | 310P NPU x1 |
+| `310p-2` | 310P NPU x2 |
+| `310p-4` | 310P NPU x4 |
 
 ## Adding a New UT Test
 
-1. Put the test in the right directory:
+1. Put the test in the directory that mirrors the source module it covers:
+   `tests/ut/<module>/test_foo.py` (e.g. `vllm_ascend/worker/worker.py` -->
+   `tests/ut/worker/test_worker.py`).
 
-   - CPU: `tests/ut/<module>/test_foo.py`
-   - A2 x1: `tests/ut/<module>/a2/test_foo.py`
-   - A2 x2: `tests/ut/<module>/a2_2/test_foo.py`
-   - A3 x2: `tests/ut/<module>/a3_2/test_foo.py`
-   - A3 x4: `tests/ut/<module>/a3_4/test_foo.py`
-   - 310P x1: `tests/ut/<module>/310p/test_foo.py`
-
-The directory determines the runner. No configuration change is needed: the
-precision-testing recommendation and `--all-tests` mode pick the file up
-automatically from the test tree.
+No configuration change is needed: the precision-testing recommendation and
+`--all-tests` mode pick the file up automatically from the test tree.
 
 ## Adding a New E2E Test
 
-1. Put the test under the correct card directory:
+1. Put the test in the directory that mirrors the source module it covers,
+   e.g. `tests/e2e/pull_request/attention/test_new_feature.py` for
+   `vllm_ascend/attention/`. 310P-specific tests keep the `_310p/` directory
+   and the `_310p` filename suffix.
 
-   - 1-card: `tests/e2e/pull_request/one_card/test_new_feature.py`
-   - 2-card: `tests/e2e/pull_request/two_card/test_new_feature.py`
-   - 4-card: `tests/e2e/pull_request/four_card/test_new_feature.py`
-   - 8-card: `tests/e2e/pull_request/eight_card/test_new_feature.py`
-
-The directory determines the runner. No configuration change is needed.
+2. Register the file in `.github/workflows/scripts/e2e_runners.yaml` with the
+   partition matching the runner it needs (chip type + card count), and add
+   its estimated runtime to `estimated_times.yaml`. `select_tests.py` fails
+   if a test file has no manifest entry, and `coverage.py` flags stale
+   entries.
 
 ## Adding a Curated Suite
 
@@ -209,7 +195,7 @@ Add a named list to `curated_tests` in `.github/workflows/scripts/test_config.ya
 ```yaml
 curated_tests:
   a5:
-    - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
+    - tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
 ```
 
 Then run it with `select_tests.py --curated a5` (optionally combined with
@@ -219,18 +205,18 @@ Then run it with `select_tests.py --curated a5` (optionally combined with
 
 ```bash
 # Route based on a recommended test list (mirrors the PR precision flow)
-printf 'tests/ut/test_envs.py\ntests/e2e/pull_request/one_card/test_foo.py\n' > /tmp/recommended.txt
+printf 'tests/ut/config/test_envs.py\ntests/e2e/pull_request/attention/test_mla_precision.py\n' > /tmp/recommended.txt
 python3 .github/workflows/scripts/select_tests.py --test-list-file /tmp/recommended.txt
 
 # Run a specific subset of e2e tests (mirrors the /e2e slash command)
 python3 .github/workflows/scripts/select_tests.py \
-  --explicit-e2e-tests tests/e2e/pull_request/one_card/test_foo.py \
-                        tests/e2e/pull_request/two_card/test_bar.py
+  --explicit-e2e-tests tests/e2e/pull_request/attention/test_mla_precision.py \
+                        tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
 
 # Run a single test method (supports the same ::nodeid syntax as pytest)
 python3 .github/workflows/scripts/select_tests.py \
   --explicit-e2e-tests \
-    tests/e2e/pull_request/one_card/test_foo.py::TestClass::test_method
+    tests/e2e/pull_request/attention/test_mla_precision.py::TestClass::test_method
 
 # Run the full suite (mirrors main2main PRs and scheduled scans)
 python3 .github/workflows/scripts/select_tests.py --all-tests

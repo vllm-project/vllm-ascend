@@ -6,31 +6,25 @@ vLLM Ascend supports slash commands in pull request comments to trigger CI workf
 
 ### /e2e
 
-Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path.
+Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the per-file runner manifest (`.github/workflows/scripts/e2e_runners.yaml`).
 
 **Examples:**
 
 ```text
-# Run a single test on the default runner (a2 single card)
-/e2e tests/e2e/pull_request/one_card/test_attention.py
+# Run a single test
+/e2e tests/e2e/pull_request/attention/test_mla_precision.py
 
 # Run multiple tests across different runners
-/e2e tests/e2e/pull_request/one_card/test_attention.py tests/e2e/pull_request/two_card/test_parallel.py
+/e2e tests/e2e/pull_request/attention/test_mla_precision.py tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
 
 # Run tests on 310P
-/e2e tests/e2e/pull_request/one_card/_310p/test_310p_ops.py
+/e2e tests/e2e/pull_request/_310p/test_dense_model_310p.py
 ```
 
-**Routing rules** (matched in order):
-
-| Test path contains | Runner |
-|---|---|
-| `four_card/_310p` | 310P 4-card |
-| `two_card/_310p` | 310P 2-card |
-| `one_card/_310p` | 310P single card |
-| `four_card` | A3 4-card |
-| `two_card` | A3 2-card |
-| Others (e.g. `one_card`) | A2 single card |
+**Routing rules**: the test tree mirrors the `vllm_ascend/` source layout; each
+test file's runner (chip type + card count) is declared in
+`.github/workflows/scripts/e2e_runners.yaml` (e.g. `a2-1`, `a3-2`, `a3-4`,
+`a5-4`, `310p-1`, `310p-2`, `310p-4`).
 
 > Only test paths under `tests/e2e/pull_request/` are supported. Tests in `tests/e2e/nightly/`, `tests/e2e/models/`, or `tests/e2e/doctests/` are not accepted by `/e2e`. Use `/nightly` for nightly tests.
 

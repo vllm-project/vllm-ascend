@@ -283,10 +283,11 @@ jobs:
               # CI pipeline files: a PR that touches the test selection or
               # execution pipeline itself selects the full suite, with or
               # without a run-enabling label, because the precise-selection
-              # result can no longer be trusted. estimated_times.yaml is
-              # intentionally omitted: it only affects load-balanced
-              # partitioning, not which tests are recommended, so timing-only
-              # PRs keep the recommendation.
+              # result can no longer be trusted. estimated_times.yaml and
+              # e2e_runners.yaml are intentionally omitted: they only affect
+              # load-balanced partitioning and runner assignment, not which
+              # tests are recommended, so routing-only PRs keep the
+              # recommendation.
               # test_selector.py is listed under src instead: a label is
               # required, and ready-precise keeps the precise path.
             ci_pipeline:

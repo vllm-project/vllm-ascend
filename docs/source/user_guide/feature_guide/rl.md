@@ -527,7 +527,7 @@ python -m pytest -q \
     tests/ut/distributed/weight_transfer/test_hccl_engine.py
 ASCEND_RT_VISIBLE_DEVICES=0,1 VLLM_RL_TEST_DEVICE_INDEX=0 \
 python -m pytest -sv -ra \
-    tests/e2e/pull_request/two_card/rlhf/state_transitions/test_weight_checker.py
+    tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_weight_checker.py
 ```
 
 The unit tests cover worker integration and mocked HCCL behavior. The E2E
