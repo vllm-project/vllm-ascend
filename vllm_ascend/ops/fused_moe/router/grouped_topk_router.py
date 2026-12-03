@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn.functional as F
 from vllm.distributed.eplb.eplb_state import EplbLayerState
@@ -7,8 +10,13 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
+
 
 class AscendGroupedTopKRouter(BaseRouter):
+    center_expert_pool: "CenterExpertPool | None" = None
+
     def __init__(
         self,
         top_k: int,
@@ -55,28 +63,109 @@ class AscendGroupedTopKRouter(BaseRouter):
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
         return topk_weights
 
+    @staticmethod
+    def _expert_group_mask(
+        scores: torch.Tensor,
+        num_expert_group: int,
+        topk_group: int,
+        *,
+        sum_top_two: bool = False,
+    ) -> torch.Tensor:
+        rows, experts = scores.shape
+        grouped = scores.reshape(rows, num_expert_group, experts // num_expert_group)
+        if sum_top_two and grouped.shape[-1] >= 2:
+            group_scores = grouped.topk(2, dim=-1, sorted=False).values.sum(dim=-1)
+        else:
+            group_scores = grouped.max(dim=-1).values
+        group_ids = group_scores.to(torch.float32).topk(topk_group, dim=-1, sorted=False).indices
+        mask = torch.zeros_like(group_scores)
+        mask.scatter_(1, group_ids, 1)
+        return mask.unsqueeze(-1).expand_as(grouped).reshape_as(scores).bool()
+
     def _native_grouped_topk(
         self,
         topk_weights: torch.Tensor,
     ):
         topk_group = 0 if self.topk_group is None else self.topk_group
         num_expert_group = 0 if self.num_expert_group is None else self.num_expert_group
+        mask = self._expert_group_mask(topk_weights, num_expert_group, topk_group)
+        return topk_weights.masked_fill(~mask, 0.0)
 
-        num_token = topk_weights.shape[0]
-        grouped_weights = topk_weights.view(num_token, num_expert_group, -1).max(dim=-1).values
-        topk_group_indices = torch.topk(grouped_weights.to(torch.float32), k=topk_group, dim=-1, sorted=False)[1]
-        topk_group_mask = torch.zeros_like(grouped_weights)
-        topk_group_mask.scatter_(1, topk_group_indices, 1)
-        topk_weight_mask = (
-            topk_group_mask.unsqueeze(-1)
-            .expand(num_token, num_expert_group, topk_weights.shape[-1] // num_expert_group)
-            .reshape(num_token, -1)
+    def _glm_pool_group_mask(self, scores: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        num_groups = self.num_expert_group or 1
+        topk_group = self.topk_group or 1
+        if not self.use_grouped_topk or topk_group == num_groups:
+            return torch.ones_like(scores, dtype=torch.bool)
+        return self._expert_group_mask(scores, num_groups, topk_group)
+
+    def _apply_glm_expert_pool(
+        self,
+        router_logits: torch.Tensor,
+        native_weights: torch.Tensor,
+        native_ids: torch.Tensor,
+        suffix_experts: int,
+        *,
+        contributors: torch.Tensor,
+        restricted: torch.Tensor,
+        hidden_states: torch.Tensor,
+        reduce_votes: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows, experts = router_logits.shape
+        native_compatible = native_ids.shape == (rows, self.top_k) and native_weights.shape == native_ids.shape
+        raw_scores = router_logits.float().sigmoid()
+        bias = self.e_score_correction_bias
+        scores = raw_scores if bias is None else raw_scores + bias.float()
+        eligible = self._glm_pool_group_mask(scores, hidden_states) & torch.isfinite(scores)
+
+        votes = torch.zeros(experts, dtype=torch.int32, device=router_logits.device)
+        if native_compatible:
+            # The anchor votes for the experts it actually selected. A suffix
+            # votes for its best E eligible candidates before testing the pool.
+            native_valid = (native_ids >= 0) & (native_ids < experts)
+            anchor_votes = contributors & native_valid
+            anchor_ids = native_ids.clamp(0, experts - 1).to(torch.int64).flatten()
+            votes.scatter_add_(0, anchor_ids, anchor_votes.int().flatten())
+            if suffix_experts:
+                proposed = scores.masked_fill(~eligible, -torch.inf).topk(suffix_experts, dim=-1, sorted=False).indices
+                suffix_votes = restricted & eligible.gather(1, proposed)
+                votes.scatter_add_(0, proposed.flatten(), suffix_votes.int().flatten())
+
+        # A shard without local votes still participates in the TP reduction.
+        if reduce_votes is not None:
+            votes = reduce_votes(votes)
+        if not native_compatible:
+            return native_weights, native_ids
+
+        eligible = eligible & (votes > 0)
+        ids = scores.masked_fill(~eligible, -torch.inf).topk(self.top_k, dim=-1, sorted=False).indices
+        use_pool = restricted & eligible.gather(1, ids).all(dim=-1, keepdim=True)
+        weights = raw_scores.gather(1, ids)
+        if self.renormalize:
+            denom = weights.sum(dim=-1, keepdim=True)
+            normalizable = denom > 0
+            use_pool = use_pool & normalizable
+            weights = weights / torch.where(normalizable, denom, 1.0)
+        weights = weights * self.routed_scaling_factor
+        return (
+            torch.where(use_pool, weights.to(native_weights.dtype), native_weights),
+            torch.where(use_pool, ids.to(native_ids.dtype), native_ids),
         )
-        topk_weights = topk_weights.masked_fill(~topk_weight_mask.bool(), 0.0)
-
-        return topk_weights
 
     def _compute_routing(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+        *,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.center_expert_pool is not None:
+            routed = self.center_expert_pool.select(self, hidden_states, router_logits, input_ids)
+            if routed is not None:
+                return routed
+        return self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+
+    def _compute_native_routing(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,

@@ -412,23 +412,51 @@ class NPUModelRunner(GPUModelRunner):
         if pool_config.enabled:
             from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
             from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+            from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 
+            glm_pool = pool_config.is_glm_model(self.vllm_config.model_config)
+            if glm_pool and self.model_state.num_new_sampled_tokens_per_step != 1:
+                raise ValueError("GLM expert pooling requires one anchor token per verification request")
             self.center_expert_pool = CenterExpertPool(
                 pool_config,
                 self.device,
                 self.max_num_tokens,
                 self.decode_query_len,
                 self.vllm_config.parallel_config.tensor_parallel_size,
+                glm=glm_pool,
             )
             self.model_state.center_expert_pool = self.center_expert_pool
+            router_type = AscendGroupedTopKRouter if glm_pool else AscendFusedTopKRouter
+            attached_routers = 0
+            fused_pool_routers = 0
             for layer in self.model.modules():
-                if (
-                    isinstance(layer, AscendRoutedExperts)
-                    and isinstance(layer.router, AscendFusedTopKRouter)
-                    and layer.log2phy is None
-                    and not layer.mix_placement
-                ):
-                    layer.router.center_expert_pool = self.center_expert_pool
+                if not isinstance(layer, AscendRoutedExperts) or layer.mix_placement:
+                    continue
+                router = layer.router
+                if not isinstance(router, router_type) or router.eplb_state is not None:
+                    continue
+                if glm_pool:
+                    if router.scoring_func != "sigmoid" or (
+                        isinstance(router, AscendFusedTopKRouter)
+                        and (router.tid2eid is not None or router.bias_vl is not None or router.custom_routing_function)
+                    ):
+                        continue
+                    if pool_config.suffix_experts > router.top_k:
+                        raise ValueError("expert_pool_config.suffix_experts exceeds the GLM router Top-K")
+                fused_pool_routers += self.center_expert_pool.reserve_triton_scratch(router)
+                router.center_expert_pool = self.center_expert_pool
+                attached_routers += 1
+            if glm_pool and attached_routers == 0:
+                raise ValueError("expert_pool_config found no compatible GLM sigmoid router in the target model")
+            if glm_pool:
+                logger.info(
+                    "Attached GLM P%dE%d expert pooling to %d target routers in the TP%d group (%d Triton-compatible)",
+                    pool_config.protected_positions,
+                    pool_config.suffix_experts,
+                    attached_routers,
+                    self.center_expert_pool.tp_size,
+                    fused_pool_routers,
+                )
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -795,12 +823,14 @@ class NPUModelRunner(GPUModelRunner):
 
         eplb = getattr(self, "eplb", None)
         suppress_eplb = eplb.suppress() if eplb is not None else nullcontext()
+        pool = self.center_expert_pool
+        capture_pool = pool.capture_glm() if pool is not None and pool.glm else nullcontext()
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
         # Suppress EPLB here as well so standalone recaptures (e.g. RL sleep/wake)
         # never record dummy capture-warmup counts into expert_load_pass.
-        with suppress_eplb, torch_cuda_wrapper(), communicator_switch():
+        with suppress_eplb, torch_cuda_wrapper(), communicator_switch(), capture_pool:
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
@@ -840,6 +870,9 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
+        pool = self.center_expert_pool
+        if (dummy_run or is_profile) and pool is not None and pool.glm:
+            pool.clear_glm_roles()
         # Reduced LMHead padding needs synchronized token buckets for V2,
         # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
         # DCP>1 retains full capacity and the original coordination policy.
@@ -1294,7 +1327,7 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
         if self.center_expert_pool is not None:
-            self.center_expert_pool.prepare(batch)
+            self.center_expert_pool.prepare(batch, adaptive_verification=self.adaptive_verification is not None)
         return batch
 
     def prepare_dummy_attn(

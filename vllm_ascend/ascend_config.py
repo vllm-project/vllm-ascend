@@ -38,7 +38,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import valida
 from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
@@ -509,45 +509,82 @@ class ExpertOffloadConfig:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertPoolConfig:
-    """Opt-in global expert pooling for resident TP8 DSpark target routing."""
+    """Opt-in expert pooling for resident speculative target routing."""
 
     enabled: bool = False
     protected_positions: int = Field(default=1, ge=1)
-    suffix_experts: int = Field(default=1, ge=0, le=6)
+    suffix_experts: int = Field(default=1, ge=0)
+
+    @staticmethod
+    def is_glm_model(model_config: ModelConfig | None) -> bool:
+        text_config = getattr(model_config, "hf_text_config", None)
+        model_types = ("glm4_moe", "glm4_moe_lite", "glm_moe_dsa", "glm5_next", "glm5_next_text")
+        return (
+            getattr(text_config, "model_type", None) in model_types
+            or getattr(type(text_config), "model_type", None) in model_types
+        )
 
     def validate_runtime(self, vc: VllmConfig, ascend_config: AscendConfig) -> None:
         from vllm.config.compilation import CUDAGraphMode
 
         from vllm_ascend.utils import is_deepseek_v41
 
+        model_config = vc.model_config
         spec = vc.speculative_config
-        if (
-            not vc.use_v2_model_runner
-            or vc.model_config is None
-            or not is_deepseek_v41(vc.model_config.hf_config)
-            or spec is None
-            or spec.method != "dspark"
-            or spec.enable_adaptive_verification
-            or not spec.num_speculative_tokens
-            or self.protected_positions > spec.num_speculative_tokens + 1
+        # The runner selector was removed when V2 became the only model runner.
+        use_v2_model_runner = getattr(vc, "use_v2_model_runner", True)
+        if not use_v2_model_runner or model_config is None or spec is None or not spec.num_speculative_tokens:
+            raise ValueError("expert_pool_config requires MRV2 and a positive speculative verification width")
+        if self.protected_positions > spec.num_speculative_tokens + 1:
+            raise ValueError("expert_pool_config.protected_positions must not exceed num_speculative_tokens + 1")
+
+        is_glm = self.is_glm_model(model_config)
+        if is_glm:
+            if getattr(model_config.hf_text_config, "scoring_func", "sigmoid") != "sigmoid":
+                raise ValueError("expert_pool_config requires sigmoid routing for GLM")
+            if spec.prefill_context_kv_only:
+                raise ValueError("expert_pool_config for GLM requires speculative target verification")
+        elif (
+            not is_deepseek_v41(model_config.hf_config) or spec.method != "dspark" or spec.enable_adaptive_verification
         ):
             raise ValueError("expert_pool_config requires DeepSeek-V4.1, MRV2 and fixed-width DSpark")
+        top_k = model_config.get_num_experts_per_tok()
+        if top_k <= 0:
+            raise ValueError("expert_pool_config requires a model with a positive routed Top-K")
+        if self.suffix_experts > top_k:
+            raise ValueError(f"expert_pool_config.suffix_experts must be in [0, {top_k}]")
+
         parallel = vc.parallel_config
         if (
-            parallel.tensor_parallel_size != 8
-            or parallel.data_parallel_size != 1
-            or parallel.pipeline_parallel_size != 1
+            parallel.pipeline_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or not parallel.enable_expert_parallel
             or parallel.enable_eplb
             or parallel.enable_dbo
-            or ascend_config.enable_fused_mc2 != 1
-            or ascend_config._megamoe_supported
             or ascend_config.expert_offload_config.enabled
             or ascend_config.mix_placement
             or ascend_config.enable_force_eplb
             or vc.lora_config is not None
+        ):
+            raise ValueError("expert_pool_config requires resident EP with PP, PCP and DCP set to 1 and no remapping")
+        if is_glm:
+            ep_world_size = parallel.world_size_across_dp // parallel.pipeline_parallel_size
+            if (
+                ascend_config.enable_fused_mc2 != 1
+                or not ascend_config._megamoe_supported
+                or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
+                # Keep the native MegaMoE range used by use_cann_megamoe.
+                or not 1 < ep_world_size <= 64
+            ):
+                raise ValueError("expert_pool_config for GLM requires resident CANN MegaMoE with EP size in [2, 64]")
+            return
+
+        if (
+            parallel.tensor_parallel_size != 8
+            or parallel.data_parallel_size != 1
+            or ascend_config.enable_fused_mc2 != 1
+            or ascend_config._megamoe_supported
         ):
             raise ValueError("expert_pool_config requires resident TP8/EP dispatch-FFN-combine without remapping")
         if vc.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
