@@ -175,8 +175,9 @@ def prepare_ascend_kernel_block_sizes(
         )
     )
     kernel_block_sizes = []
+    release = vllm_version_is("0.34.0")
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        if vllm_version_is("0.34.0"):
+        if release:
             spec = group.kv_cache_spec
             if isinstance(spec, UniformTypeKVCacheSpecs):
                 spec = next(iter(spec.kv_cache_specs.values()))
@@ -206,6 +207,9 @@ def prepare_ascend_kernel_block_sizes(
                 manager_block_size,
                 [attn_group.backend for attn_group in attn_groups[group_id]],
                 [attn_group.kv_cache_spec for attn_group in attn_groups[group_id]],
+                **(
+                    {} if release else {"layer_names": [attn_group.layer_names for attn_group in attn_groups[group_id]]}
+                ),
             )
         kernel_block_sizes.append(kernel_block_size)
     return kernel_block_sizes

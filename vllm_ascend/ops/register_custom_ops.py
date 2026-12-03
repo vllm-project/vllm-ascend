@@ -181,6 +181,18 @@ def _maybe_all_reduce_shared_expert_impl(
     return shared_output
 
 
+def _maybe_all_reduce_tensor_model_parallel_npu(states: torch.Tensor, layer_name: str) -> torch.Tensor:
+    # Keep the replay-time reduction choice and satisfy the functional schema
+    # when dispatch already reduced the tensor or the TP group has one rank.
+    result = _maybe_all_reduce_tensor_model_parallel_impl(states, layer_name)
+    return result.clone() if result is states else result
+
+
+def _maybe_all_reduce_shared_expert_npu(shared_output: torch.Tensor, layer_name: str) -> torch.Tensor:
+    result = _maybe_all_reduce_shared_expert_impl(shared_output, layer_name)
+    return result.clone() if result is shared_output else result
+
+
 def _maybe_all_gather_and_maybe_unpad_fake(x: torch.Tensor) -> torch.Tensor:
     forward_context = get_forward_context()
     ep_group = get_ep_group()
@@ -223,6 +235,26 @@ def _quantize_impl_fake(
     return torch_npu.npu_quantize(in_tensor, input_scale_reciprocal, input_offset, torch.qint8, -1, False)
 
 
+def _rope_forward_oot_functional(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_size: int,
+    rotary_dim: int,
+    is_neox_style: bool = True,
+    offsets: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # The regular Triton kernel rotates its arguments in place. The FP8
+    # kernel already writes independent outputs.
+    if out_dtype is None:
+        query, key = query.clone(), key.clone()
+    return rope_forward_oot(
+        positions, query, key, cos_sin_cache, head_size, rotary_dim, is_neox_style, offsets, out_dtype
+    )
+
+
 def _rope_forward_oot_impl_fake(
     positions: torch.Tensor,
     query: torch.Tensor,
@@ -236,9 +268,7 @@ def _rope_forward_oot_impl_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if out_dtype is not None and out_dtype != torch.float8_e4m3fn:
         raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
-    if out_dtype is not None:
-        return torch.empty_like(query, dtype=out_dtype), torch.empty_like(key, dtype=out_dtype)
-    return query, key
+    return torch.empty_like(query, dtype=out_dtype), torch.empty_like(key, dtype=out_dtype)
 
 
 def _muls_add_impl_fake(
@@ -267,16 +297,16 @@ direct_register_custom_op(
 
 direct_register_custom_op(
     op_name="maybe_all_reduce_tensor_model_parallel",
-    op_func=_maybe_all_reduce_tensor_model_parallel_impl,
-    fake_impl=lambda states, layer_name: states,
+    op_func=_maybe_all_reduce_tensor_model_parallel_npu,
+    fake_impl=lambda states, layer_name: torch.empty_like(states),
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
 
 direct_register_custom_op(
     op_name="maybe_all_reduce_shared_expert",
-    op_func=_maybe_all_reduce_shared_expert_impl,
-    fake_impl=lambda shared_output, layer_name: shared_output,
+    op_func=_maybe_all_reduce_shared_expert_npu,
+    fake_impl=lambda shared_output, layer_name: torch.empty_like(shared_output),
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
@@ -291,7 +321,7 @@ direct_register_custom_op(
 
 direct_register_custom_op(
     op_name="npu_rotary_embedding",
-    op_func=rope_forward_oot,
+    op_func=_rope_forward_oot_functional,
     fake_impl=_rope_forward_oot_impl_fake,
     mutates_args=[],
     dispatch_key="PrivateUse1",
