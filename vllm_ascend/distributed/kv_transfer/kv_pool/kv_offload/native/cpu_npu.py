@@ -13,7 +13,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from vllm.logger import logger
@@ -49,19 +49,17 @@ class _AclHostRuntime:
     malloc_host: Callable[[int], int]
     free_host: Callable[[int], int]
 
-
-_ACL_HOST_RUNTIME_LOCK = Lock()
-_ACL_HOST_RUNTIME: _AclHostRuntime | None = None
-_ACL_HOST_RUNTIME_LOADED = False
+    _lock: ClassVar[Lock] = Lock()
+    _instance: ClassVar[_AclHostRuntime | None] = None
+    _loaded: ClassVar[bool] = False
 
 
 def _get_acl_host_runtime() -> _AclHostRuntime | None:
     """Lazily resolve aclrtMallocHost / aclrtFreeHost from libascendcl.so."""
-    global _ACL_HOST_RUNTIME, _ACL_HOST_RUNTIME_LOADED
-    with _ACL_HOST_RUNTIME_LOCK:
-        if _ACL_HOST_RUNTIME_LOADED:
-            return _ACL_HOST_RUNTIME
-        _ACL_HOST_RUNTIME_LOADED = True
+    with _AclHostRuntime._lock:
+        if _AclHostRuntime._loaded:
+            return _AclHostRuntime._instance
+        _AclHostRuntime._loaded = True
         try:
             lib = ctypes.CDLL("libascendcl.so")
             c_malloc = lib.aclrtMallocHost
@@ -75,7 +73,7 @@ def _get_acl_host_runtime() -> _AclHostRuntime | None:
                 "libascendcl.so aclrtMallocHost/aclrtFreeHost unavailable; falling back to PyTorch host allocator",
                 exc_info=True,
             )
-            _ACL_HOST_RUNTIME = None
+            _AclHostRuntime._instance = None
             return None
 
         def _malloc_host(num_bytes: int) -> int:
@@ -88,20 +86,25 @@ def _get_acl_host_runtime() -> _AclHostRuntime | None:
         def _free_host(addr: int) -> int:
             return int(c_free(ctypes.c_void_p(addr)))
 
-        _ACL_HOST_RUNTIME = _AclHostRuntime(malloc_host=_malloc_host, free_host=_free_host)
-        return _ACL_HOST_RUNTIME
+        _AclHostRuntime._instance = _AclHostRuntime(malloc_host=_malloc_host, free_host=_free_host)
+        return _AclHostRuntime._instance
 
 
-def _free_exact_pinned_ptr(addr: int, free_host: Callable[[int], int]) -> None:
+def _free_exact_pinned_ptr(
+    addr: int,
+    free_host: Callable[[int], int],
+    _is_finalizing: Callable[[], bool] | None = sys.is_finalizing,
+    _logger=logger,
+) -> None:
     """Release an exact-size ACL pinned host buffer once its last tensor view dies."""
     try:
         rc = int(free_host(addr))
     except Exception:
-        if not sys.is_finalizing():
-            logger.warning("aclrtFreeHost(0x%x) raised during release", addr, exc_info=True)
+        if (_is_finalizing is None or not _is_finalizing()) and _logger is not None:
+            _logger.warning("aclrtFreeHost(0x%x) raised during release", addr, exc_info=True)
         return
-    if rc != 0 and not sys.is_finalizing():
-        logger.warning("aclrtFreeHost(0x%x) failed with error code %d", addr, rc)
+    if rc != 0 and (_is_finalizing is None or not _is_finalizing()) and _logger is not None:
+        _logger.warning("aclrtFreeHost(0x%x) failed with error code %d", addr, rc)
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -257,7 +260,8 @@ def _allocate_private_cpu_tensors(
             "Exact-size aclrtMallocHost allocation failed; falling back to PyTorch pinned allocator",
             exc_info=True,
         )
-        return _allocate_torch_cpu_tensors(num_cpu_blocks, cpu_page_sizes, pin_memory=pin_memory)
+
+    return _allocate_torch_cpu_tensors(num_cpu_blocks, cpu_page_sizes, pin_memory=pin_memory)
 
 
 def _unlink_created_region_files(mmap_region: SharedOffloadRegion | None) -> None:
