@@ -15,6 +15,7 @@ In the unified 3-layer C8 architecture:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -121,12 +122,15 @@ def prepare_int8_qli_schedule(
     *,
     full_graph: bool,
     prepared_this_step: dict[tuple[object, ...], Any],
+    persist_metadata: Callable[[tuple[object, ...], torch.Tensor], torch.Tensor] | None = None,
 ) -> None:
     """Pre-build A2/A3 INT8 QuantLightningIndexerV2 metadata outside captured forward."""
-    del layer, metadata, full_graph, prepared_this_step
+    del layer, metadata, full_graph, prepared_this_step, persist_metadata
     # TODO(A3): Pre-generate `torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata`
-    # (`quant_mode=2`, 32/64 padded query heads) when `HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE`
-    # is supported; A2 falls back to flattened per-row TND metadata (`mask_mode=0`).
+    # (`quant_mode=2`, 32/64 padded query heads) and persist `qsa_c8_qli_inputs`
+    # (`(cu_q, seq_k, res_k)`) via `persist_metadata` when
+    # `HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE` is supported;
+    # A2 falls back to flattened per-row TND metadata (`mask_mode=0`).
     return
 
 

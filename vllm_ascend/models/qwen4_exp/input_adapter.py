@@ -317,7 +317,13 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         indexer_format = _layer_indexer_format(layer)
         if indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
-            prepare_int8_qli_schedule(layer, metadata, full_graph=full_graph, prepared_this_step=prepared_this_step)
+            prepare_int8_qli_schedule(
+                layer,
+                metadata,
+                full_graph=full_graph,
+                prepared_this_step=prepared_this_step,
+                persist_metadata=self._persistent_metadata,
+            )
             return
 
         rows = metadata.num_actual_tokens
@@ -471,7 +477,12 @@ class Qwen4ExpPreparedInputAdapter:
         )
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
-            setattr(main, field, prepared)
+            if is_int8 and isinstance(prepared, tuple):
+                setattr(main, field, prepared[0])
+                main.qsa_c8_used_q = prepared[1]
+                main.qsa_c8_has_visible = prepared[2]
+            else:
+                setattr(main, field, prepared)
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
@@ -529,7 +540,22 @@ class Qwen4ExpPreparedInputAdapter:
             generated if request_layout and graph_cu_q is None else self._persistent_metadata(signature, generated)
         )
         setattr(main, field, prepared)
-        prepared_this_step[signature] = prepared
+        if is_int8:
+            persist_aux = not (request_layout and graph_cu_q is None)
+            cached_used_q = (
+                self._persistent_metadata((*signature, "used_q"), used_q)
+                if persist_aux and used_q is not None
+                else used_q
+            )
+            has_visible = (visible > 0).view(-1, 1, 1)
+            cached_has_visible = (
+                self._persistent_metadata((*signature, "has_visible"), has_visible) if persist_aux else has_visible
+            )
+            main.qsa_c8_used_q = cached_used_q
+            main.qsa_c8_has_visible = cached_has_visible
+            prepared_this_step[signature] = (prepared, cached_used_q, cached_has_visible)
+        else:
+            prepared_this_step[signature] = prepared
 
 
 __all__ = ["Qwen4ExpPreparedInputAdapter"]
