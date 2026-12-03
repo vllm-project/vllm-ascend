@@ -33,7 +33,6 @@
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
-#include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
 #endif
@@ -3344,15 +3343,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         " -> (Tensor y, Tensor y_fp32)"
     );
     ops.impl("npu_rms_norm_cast", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_cast);
-
-    ops.def(
-        "qsa_union_inputs(Tensor compact_indices, Tensor visible_lengths, "
-        "Tensor group_row_map) -> (Tensor union_idx, Tensor union_count, "
-        "Tensor exact_mask)"
-    );
-    ops.impl("qsa_union_inputs", torch::kPrivateUse1,
-             &vllm_ascend::npu_qsa_union_inputs);
-
 
     ops.def(
         "transpose_kv_cache_by_block(Tensor[] kCache, Tensor[] vCache, Tensor blockIDs, int blockSize, int headNum, int headDim, int splitNum, int layerNum) -> ()"

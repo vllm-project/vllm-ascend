@@ -33,7 +33,9 @@ class QSAUnionPreparedBatch:
     cu_q: torch.Tensor
     seq_lens: torch.Tensor
     block_table: torch.Tensor
-    group_row_map: torch.Tensor
+    cu_q_cpu: torch.Tensor
+    seq_lens_cpu: torch.Tensor
+    group_row_map: torch.Tensor | None
     max_query_length: int
 
 
@@ -131,13 +133,8 @@ def prepare_qsa_union_batches(
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
     for batch in request_plan.union_batches:
-        rows = batch.query_end - batch.query_start
-        group_row_map = _union_metadata_tensor(
-            build_qsa_union_group_row_map(batch.query_starts),
-            dtype=torch.int32,
-            device=visible_lengths.device,
-        )
-        cu_q = _union_metadata_tensor(batch.query_starts, dtype=torch.int64, device=visible_lengths.device)
+        cu_q_cpu = torch.tensor(batch.query_starts, dtype=torch.int64, device="cpu")
+        cu_q = cu_q_cpu.to(device=visible_lengths.device)
         request_indices = batch.request_indices
         first = request_indices[0]
         if request_indices == tuple(range(first, first + len(request_indices))):
@@ -147,9 +144,23 @@ def prepare_qsa_union_batches(
             selected = _union_metadata_tensor(request_indices, dtype=torch.int64, device=seq_lens.device)
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
+        # The public CANN API takes CPU lengths and infers bottom-right causal
+        # positions. Check its inferred boundary once per batch, across all layers.
+        seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
+        visible = visible_lengths[batch.query_start : batch.query_end]
+        widths = cu_q_cpu.diff()
+        initial = seq_lens_cpu - widths - cu_q_cpu[:-1] + 1
+        inferred = (initial.repeat_interleave(widths) + torch.arange(visible.numel(), device="cpu")).clamp_min(0)
+        group_row_map = None
+        if not torch.equal(visible.cpu(), inferred):
+            group_row_map = _union_metadata_tensor(
+                build_qsa_union_group_row_map(batch.query_starts), dtype=torch.int32, device=visible.device
+            )
         prepared.append(
             QSAUnionPreparedBatch(
-                visible_lengths=visible_lengths[batch.query_start : batch.query_end],
+                visible_lengths=visible,
+                cu_q_cpu=cu_q_cpu,
+                seq_lens_cpu=seq_lens_cpu,
                 cu_q=cu_q,
                 seq_lens=selected_lengths,
                 block_table=selected_table,
@@ -157,8 +168,6 @@ def prepare_qsa_union_batches(
                 max_query_length=max(b - a for a, b in zip(batch.query_starts, batch.query_starts[1:])),
             )
         )
-        if int(group_row_map.shape[0]) * 8 < rows:
-            raise RuntimeError("Union group map does not cover every query row")
     return replace(request_plan, prepared_union_batches=tuple(prepared))
 
 

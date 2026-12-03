@@ -12,96 +12,51 @@ import torch
 
 UNION_SIZE = 8
 BLOCK_Y = 4
-INVALID_KEY = 1 << 30
 GBSA_PAGE_SIZE = 128
 
 
-def build_qsa_union_inputs_from_compact(
-    compact_indices: torch.Tensor,
-    visible: torch.Tensor,
-    group_row_map: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build Union inputs with the native AscendC operator."""
-    return torch.ops._C_ascend.qsa_union_inputs(
-        compact_indices.contiguous(), visible.contiguous(), group_row_map.contiguous()
+def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Translate Qwen compact rows into the CANN UnionSparseGen input contract."""
+    try:
+        from cann_ops_nn import union_sparse_gen
+    except ModuleNotFoundError as exc:
+        if exc.name != "cann_ops_nn":
+            raise
+        from cann_ops_nn_custom import union_sparse_gen
+
+    # The last three columns are saved residual token positions, not block IDs.
+    blocks = compact_indices[:, :-3]
+    irregular = prepared.group_row_map is not None
+    if irregular:
+        # A request length cannot encode arbitrary per-row visible boundaries.
+        # Select its full blocks and tail explicitly, preserving interior holes.
+        full = prepared.visible_lengths[:, None] // BLOCK_Y
+        blocks = torch.where((blocks >= 0) & (blocks < full), blocks, -1)
+        tail = torch.where(prepared.visible_lengths[:, None] % BLOCK_Y != 0, full, -1)
+        blocks = torch.cat((blocks, tail), dim=1)
+    indices = blocks.contiguous().unsqueeze(0)
+    # CANN ignores negative IDs. Read the full prefix even when holes precede valid IDs.
+    counts = torch.full(indices.shape[:2], indices.shape[2], dtype=torch.int32, device=indices.device)
+    idx, count, mask = union_sparse_gen(
+        indices,
+        counts,
+        cu_sqlen_q=prepared.cu_q_cpu,
+        seq_used_kv=prepared.seq_lens_cpu,
+        block_shape=(1, BLOCK_Y),
+        union_size=UNION_SIZE,
+        mask_type=0 if irregular else 1,
+        residual_block_mode=0 if irregular else 1,
+        is_input_idx_sorted=False,
     )
-
-
-def _build_qsa_union_inputs_torch(
-    sparse_idx: torch.Tensor,
-    sparse_count: torch.Tensor,
-    visible: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Group one request without altering its selected blocks or tail policy."""
-    if sparse_idx.ndim != 3 or sparse_idx.shape[0] != 1:
-        raise ValueError("Union preparation requires one KV head")
-    rows, topk = sparse_idx.shape[1:]
-    groups = (rows + UNION_SIZE - 1) // UNION_SIZE
-    width = UNION_SIZE * (topk + 1)
-    padded = torch.full((groups * UNION_SIZE, topk), INVALID_KEY, dtype=torch.int32, device=sparse_idx.device)
-    columns = torch.arange(topk, device=sparse_idx.device)
-    lanes = torch.arange(rows, dtype=torch.int32, device=sparse_idx.device).remainder(UNION_SIZE)
-    valid = (columns.unsqueeze(0) < sparse_count[0].unsqueeze(1)) & (sparse_idx[0] >= 0)
-    padded[:rows] = torch.where(valid, sparse_idx[0] * UNION_SIZE + lanes.unsqueeze(1), INVALID_KEY)
-    if rows % UNION_SIZE == 0:
-        padded_visible = visible
-    else:
-        padded_visible = torch.zeros(groups * UNION_SIZE, dtype=visible.dtype, device=visible.device)
-        padded_visible[:rows] = visible
-    visible_rows = padded_visible.reshape(groups, UNION_SIZE)
-    tail_length = visible_rows.remainder(BLOCK_Y)
-    tail_key = visible_rows.div(BLOCK_Y, rounding_mode="floor") * UNION_SIZE + torch.arange(
-        UNION_SIZE, dtype=torch.int32, device=sparse_idx.device
-    )
-    tail_key = torch.where(tail_length > 0, tail_key, INVALID_KEY)
-    sorted_keys = torch.cat((padded.reshape(groups, UNION_SIZE * topk), tail_key), dim=1).float().sort(dim=-1).values
-    keys = sorted_keys.to(torch.int32)
-    # Scaling the already-FP32 sort keys by a power of two is exact. All keys
-    # are nonnegative; conversion to int32 therefore gives floor(key / 8).
-    block_id = (sorted_keys * (1.0 / UNION_SIZE)).to(torch.int32)
-    valid = keys < INVALID_KEY
-    previous = torch.nn.functional.pad(keys[:, :-1], (1, 0), value=-1)
-    previous_block = torch.nn.functional.pad(block_id[:, :-1], (1, 0), value=-1)
-    first = valid & (block_id != previous_block)
-    rank = first.cumsum(-1, dtype=torch.int32) - 1
-    union_count = (rank[:, -1] + 1).unsqueeze(0)
-    destinations = torch.where(valid, rank, width).long()
-    table = torch.full((groups, width + 1), -1, dtype=torch.int32, device=sparse_idx.device)
-    # All duplicate destinations have the same block ID. Invalid entries write
-    # only to a discarded sentinel column, never to the last valid union block.
-    table.scatter_(1, destinations, torch.where(valid, block_id, -1))
-    union_idx = table[:, :width].contiguous().unsqueeze(0)
-    query_lane = keys.remainder(UNION_SIZE)
-    query_lane_long = query_lane.long()
-    row_visible = visible_rows.gather(1, query_lane_long)
-    unique = valid & (keys != previous)
-    bit_table = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.int32, device=sparse_idx.device)
-    bit_rows = bit_table.unsqueeze(0).expand(groups, -1).contiguous()
-    bits = bit_rows.gather(1, query_lane_long)
-    # Full 4-token blocks share one bitset. Only the at-most-one partial
-    # block per query requires per-token handling.
-    full = unique & ((block_id + 1) * BLOCK_Y <= row_visible)
-    full_mask = torch.zeros_like(table)
-    full_mask.scatter_add_(1, destinations, torch.where(full, bits, 0))
-    mask = full_mask.unsqueeze(-1).expand(-1, -1, BLOCK_Y).contiguous()
-    mask = mask.reshape(groups, (width + 1) * BLOCK_Y)
-
-    tail_block = visible_rows.div(BLOCK_Y, rounding_mode="floor")
-    tail_key = tail_block * UNION_SIZE + torch.arange(UNION_SIZE, dtype=torch.int32, device=sparse_idx.device)
-    location = torch.searchsorted(keys, tail_key).clamp_max(width - 1)
-    found = keys.gather(1, location) == tail_key
-    tail_rank = rank.gather(1, location)
-    partial = found & (tail_length > 0)
-    token = torch.arange(BLOCK_Y, dtype=torch.int32, device=sparse_idx.device)
-    allowed_tail = partial.unsqueeze(-1) & (token < tail_length.unsqueeze(-1))
-    tail_dest = torch.where(partial, tail_rank, width).long().unsqueeze(-1) * BLOCK_Y + token
-    tail_bits = torch.where(allowed_tail, bit_table.reshape(1, UNION_SIZE, 1), 0)
-    mask.scatter_add_(
-        1, tail_dest.reshape(groups, UNION_SIZE * BLOCK_Y), tail_bits.reshape(groups, UNION_SIZE * BLOCK_Y)
-    )
-    exact = mask[:, : width * BLOCK_Y].contiguous().unsqueeze(0)
-
-    return union_idx, union_count, exact
+    if irregular:
+        # The noncausal mask includes all selected lanes up to the request KV
+        # length. Clear each lane beyond its actual per-row visibility.
+        rows = prepared.group_row_map
+        limits = prepared.visible_lengths[rows.clamp_min(0).long()]
+        positions = (idx.long().unsqueeze(-1) * BLOCK_Y + torch.arange(BLOCK_Y, device=idx.device)).flatten(-2)
+        for lane in range(UNION_SIZE):
+            mask.bitwise_and_(~((positions >= limits[:, lane, None]).to(torch.int32) << lane))
+    return idx, count, mask
 
 
 def _run_union_gbsa(
@@ -190,9 +145,7 @@ def qsa_union_gbsa_attention(
 
     if block_table.shape[1] * GBSA_PAGE_SIZE > (1 << 23):
         raise ValueError("Union index encoding exceeds exact FP32 sort range")
-    union_inputs = build_qsa_union_inputs_from_compact(
-        compact_indices, prepared.visible_lengths, prepared.group_row_map
-    )
+    union_inputs = _cann_union_inputs(compact_indices, prepared)
     cu_q = prepared.cu_q
     selected_lengths = prepared.seq_lens
     selected_table = prepared.block_table
@@ -233,9 +186,7 @@ def qsa_union_gbsa_attention_batch(
         raise ValueError("Each packed query segment must have one request")
     if block_table.shape[1] * GBSA_PAGE_SIZE > (1 << 23):
         raise ValueError("Union index encoding exceeds exact FP32 sort range")
-    union_inputs = build_qsa_union_inputs_from_compact(
-        compact_indices, prepared.visible_lengths, prepared.group_row_map
-    )
+    union_inputs = _cann_union_inputs(compact_indices, prepared)
     cu_q = prepared.cu_q
     table = prepared.block_table
     lengths = prepared.seq_lens
