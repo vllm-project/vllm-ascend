@@ -219,6 +219,7 @@ def _categorical_finalize_kernel(
             ).to(tl.float32)
             greedy_block_max = tl.where(greedy_block_max != greedy_block_max, float("-inf"), greedy_block_max)
             greedy_selected_block = tl.argmax(greedy_block_max, axis=0)
+            greedy_selected_block = tl.minimum(greedy_selected_block, num_blocks - 1)
             greedy_sampled_token = tl.load(
                 local_argmax_ptr + req_idx * local_argmax_stride + greedy_selected_block,
             )
