@@ -22,10 +22,12 @@ _quant_package = ModuleType("vllm_ascend.quantization")
 _quant_package.__path__ = [str(_path.parent)]
 with patch.dict(sys.modules, {"vllm_ascend": _ascend_package, "vllm_ascend.quantization": _quant_package}):
     _spec = spec_from_file_location("vllm_ascend.quantization.compressed_tensors_packed", _path)
+    assert _spec is not None and _spec.loader is not None
     _module = module_from_spec(_spec)
     sys.modules[_spec.name] = _module
     _spec.loader.exec_module(_module)
     _spec = spec_from_file_location("ct_glm_loader_fixture", _path.parents[1] / "models/glm5next/ct_loader.py")
+    assert _spec is not None and _spec.loader is not None
     _glm_module = module_from_spec(_spec)
     _spec.loader.exec_module(_glm_module)
 unpack_packed_moe_weights = _module.unpack_packed_moe_weights
@@ -183,7 +185,7 @@ def test_mlp_only_rejects_non_mlp_quantization(name, integer_weight):
 
 def test_common_conversion_import_keeps_optional_runtimes_unloaded():
     with patch.dict(sys.modules, {"compressed_tensors": None, "vllm": None, "torch_npu": None}):
-        functions = runpy.run_path(_module.__file__)
+        functions = runpy.run_path(str(_path))
         codes = (torch.arange(32).reshape(4, 8) % 16 - 8).to(torch.int8)
         packed = functions["pack_output_int4"](codes)
         assert torch.equal(functions["unpack_output_int4"](packed), codes)

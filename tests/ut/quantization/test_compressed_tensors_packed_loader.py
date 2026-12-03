@@ -117,9 +117,9 @@ def test_native_compact_resident_int4_loads_with_main_tp_ep(tp_size, tp_rank, lo
         "w13_weight_scale": (len(local_ids), 2 * intermediate // tp_size, 1),
         "w2_weight_scale": (len(local_ids), hidden, 1),
     }
-    for name, shape in shapes.items():
+    for name, parameter_shape in shapes.items():
         parameter = torch.nn.Parameter(
-            torch.zeros(shape, dtype=torch.bfloat16 if name.endswith("scale") else torch.int8), False
+            torch.zeros(parameter_shape, dtype=torch.bfloat16 if name.endswith("scale") else torch.int8), False
         )
         parameter.weight_loader = layer.weight_loader
         if name.endswith("scale"):
