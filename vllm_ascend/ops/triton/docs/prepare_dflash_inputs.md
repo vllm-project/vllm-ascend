@@ -110,7 +110,11 @@
 - `block_table` is int32 with shape `[max_num_reqs, max_num_blocks]` and contains manager block IDs; its matching `block_size` must be positive.
 - `query_slot_mapping` and `context_slot_mapping` are int32. Query/context positions and `sample_indices`/`sample_pos` are int64. `sample_idx_mapping` is int32.
 - The legacy DFlash path uses `sample_from_anchor=False` and `num_query_per_req == num_speculative_steps + 1`.
-- `num_reqs * num_query_per_req <= max_num_tokens`.
+- Normally `num_reqs * num_query_per_req <= max_num_tokens`. When `speculative_config.prefill_context_kv_only=True` allows `num_reqs * num_query_per_req > max_num_tokens`, the kernel and launcher enforce an overflow clamp:
+  - Query writes to `input_buffers.input_ids`, `input_buffers.positions`, and `query_slot_mapping` are masked with `query_idx < max_num_tokens`.
+  - Graph-safety padding for `query_slot_mapping` starts at `q_pad_start = min(num_reqs * num_query_per_req, max_num_tokens)` (emitting zero padding writes when saturated).
+  - Host-side `input_buffers.is_padding` marks `[:min(num_reqs * num_query_per_req, max_num_tokens)]` as `False` and `[min(...):max_num_tokens]` as `True`.
+  - The overflow clamp uses runtime scalar comparisons only and introduces `0` new `tl.constexpr` parameters, `0` new kernel arguments, and `0` new JIT specialization variants.
 - The launcher uses fixed vector widths of 256 for Context and 16 for Query/Sample. `workers_per_req` is increased when necessary so every request-local range fits these widths.
 - After `workers_per_req` is selected, `BLOCK_SIZE = min(256, next_power_of_2(max(2, ceil(max_target_query_len / workers_per_req))))`.
 - The operator writes graph-safety padding for fixed-capacity request, sample, and query-slot buffers and is compatible with graph replay/capture paths that consume those buffers.
@@ -153,6 +157,10 @@ The cases cover the captured DFlash inference shapes plus branch-specific cases:
 - DCP with manager `block_size=384`, validating rank 5 ownership and
   matching manager-table lookup around position 2048. The worker entry
   point also checks a physical stride of 768 on vLLM main.
+- query overflow clamping when `num_reqs * num_query_per_req > max_num_tokens`
+  under `prefill_context_kv_only=True`, verifying guard sentinels beyond
+  `max_num_tokens` stay untouched while context, request, sample, and
+  sampling-state outputs remain bit-exact.
 
 The test compares Context mapping, Query construction, Sample mapping, per-request sampling state, and all graph-padding regions against an independent Python reference. Since this operator performs integer indexing and direct state copies, the unified precision requirement is bit-exact (`rtol=0, atol=0`).
 
