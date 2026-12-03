@@ -3,27 +3,21 @@
 
 CANN ``cann_ops_transformer`` MegaMoe 算子的可选替代，由
 ``additional_config.enable_deep_gemm_megamoe`` 开启。之所以需要它：CANN 算子只接受固定的
-若干 ``intermediate_hidden``，DeepSeek V4.1（``2 * moe_intermediate_size = 4608``）这类
-形状会被 ``AscendConfig._is_a5_megamoe_supported_by_config`` 拒绝并退回非融合 MC2 路径。
+若干 ``intermediate_hidden``，其它形状会被 ``_is_megamoe_supported_by_config`` 判为不支持
+并退回非融合 MC2 路径。本模块不含任何模型专用几何：形状由 ``ExpertLayout`` 从调用方取得。
 
 Opt-in alternative to the CANN ``cann_ops_transformer`` MegaMoe operator, selected by
 ``additional_config.enable_deep_gemm_megamoe``.  It exists because the CANN operator
-only accepts a fixed set of ``intermediate_hidden`` sizes; models such as DeepSeek
-V4.1 (``2 * moe_intermediate_size = 4608``) are rejected and would otherwise fall
-back to the non-fused MC2 path.
+only accepts a fixed set of ``intermediate_hidden`` sizes; other shapes are rejected by
+``_is_megamoe_supported_by_config`` and fall back to the non-fused MC2 path.  This
+module encodes no model-specific geometry: the shape comes from ``ExpertLayout``.
 """
+import dataclasses
 import os
 
 import torch
 
 from vllm.logger import logger
-
-# 路由专家几何（DeepSeek V4.1）。主模型与 MTP draft 都能匹配这套几何，专家数不同，
-# 由按几何缓存的 buffer 分别承接。
-# Routed-expert geometry (DeepSeek V4.1).  Both the main model and the MTP draft match
-# it; only the expert count differs, and the per-geometry buffer cache covers that.
-HIDDEN = 5120
-INTER = 2304
 
 # 内核 JIT 需要 GCC 兼容头；仅在内核调用前设置，避免影响 vllm-ascend 自身扩展的编译。
 # 可用 DEEP_GEMM_CXX_SHIM 覆盖，硬编码路径在非 root 镜像中会失效。
@@ -43,10 +37,78 @@ MAX_DECODE_TOKENS = 4096
 # Converted weights are cached on the layer; vLLM's copy is released because both
 # layouts cannot be resident for a 40-layer model.
 _WEIGHTS_ATTR = "_deep_gemm_mega_moe_weights"
+_LAYOUT_ATTR = "mega_moe_expert_layout"
+_SUPPORTED_ATTR = "_deep_gemm_supported"
 
 # 每个几何一个共享 buffer：多加一个就多一个 HCCL 通信域。
 # One shared buffer per geometry: each extra buffer costs one more HCCL communicator.
 _SYMM_BUFFERS = {}
+
+# 内核的 scale 分组：每 MX_SF_DIVISOR 个元素一个 e8m0 指数。
+# The kernel's scale granularity: one e8m0 exponent per MX_SF_DIVISOR elements.
+_MX_SF_DIVISOR = 64
+
+
+@dataclasses.dataclass(frozen=True)
+class ExpertLayout:
+    """专家权重的逻辑几何与落盘朝向，由模型或量化适配层提供。
+
+    后端只按它校验内核约束，不猜测模型形状。``kn_major=True`` 表示张量以
+    ``[E, K/2, N]`` 存放，需要转置成内核要求的 ``[E, N, K/2]``。
+
+    Logical geometry and on-disk orientation of the expert weights, supplied by the
+    model or quantisation adapter so this backend never has to guess a model shape.
+    ``kn_major=True`` means the tensors are stored as ``[E, K/2, N]`` and have to be
+    transposed into the kernel's ``[E, N, K/2]``.
+    """
+
+    hidden: int
+    intermediate: int
+    kn_major: bool = False
+
+    def packed_k(self, gate_up: bool) -> int:
+        """w13 的 K 是 hidden，w2 的 K 是 intermediate（均按 2 个 FP4/字节打包）。
+
+        K is ``hidden`` for w13 and ``intermediate`` for w2, packed two FP4 per byte.
+        """
+        return (self.hidden if gate_up else self.intermediate) // 2
+
+    def packed_n(self, gate_up: bool) -> int:
+        """w13 的 N 是 gate+up（2*inter），w2 的 N 是 hidden。"""
+        return (2 * self.intermediate) if gate_up else self.hidden
+
+
+def layout_of(layer) -> ExpertLayout | None:
+    """取得该层的布局描述：优先用调用方显式设置的，其次用层自身的 moe 配置。
+
+    Resolve the layer's layout: prefer an explicitly supplied descriptor, else derive
+    it from the layer's own MoE config. Returns None when neither is available.
+    """
+    layout = getattr(layer, _LAYOUT_ATTR, None)
+    if layout is not None:
+        return layout
+    config = getattr(layer, "moe_config", None)
+    hidden = getattr(config, "hidden_dim", None)
+    intermediate = getattr(config, "intermediate_size", None)
+    if hidden is None or intermediate is None:
+        return None
+    return ExpertLayout(hidden=int(hidden), intermediate=int(intermediate))
+
+
+def _validate_layout(layout: ExpertLayout) -> bool:
+    """把布局约束到 DeepGEMM 内核能接受的范围内。
+
+    Constrain the layout to what the DeepGEMM kernel accepts.
+    """
+    if layout.hidden <= 0 or layout.intermediate <= 0:
+        return False
+    # l1 的 block 数由 intermediate/(BLOCK_N/2) 推出，且内核要求 intermediate >= 512。
+    # The l1 block count is intermediate/(BLOCK_N/2) and the kernel requires >= 512.
+    if layout.intermediate < 512 or layout.intermediate % 128 != 0:
+        return False
+    # 权重与激活的 scale 都是每 64 个元素一个指数，打包维度必须能整除。
+    # Weight and activation scales are one exponent per 64 elements.
+    return layout.hidden % _MX_SF_DIVISOR == 0 and (2 * layout.intermediate) % _MX_SF_DIVISOR == 0
 
 
 def is_available() -> bool:
@@ -93,6 +155,22 @@ def _linear_placement(layer) -> bool:
         return False
 
 
+def _weight_shape_ok(weight, scale, layout: ExpertLayout | None) -> bool:
+    """只校验形状与 scale 契约，不解释模型语义。/ Check shapes, not model semantics."""
+    if layout is None or not _validate_layout(layout):
+        return False
+    if weight is None or getattr(weight, "dim", None) is None or weight.dim() != 3:
+        return False
+    if scale is None:
+        return False
+    packed_n, packed_k = layout.packed_n(True), layout.packed_k(True)
+    if packed_n == packed_k:
+        # 方形打包维度无法判定朝向，需要调用方换用显式描述。
+        # A square packed shape cannot disambiguate orientation.
+        return False
+    return {int(weight.shape[1]), int(weight.shape[2])} == {packed_n, packed_k}
+
+
 def is_supported_layer(layer) -> bool:
     # 转换后原始张量已释放，缓存本身就是证据；返回 True 不再触任何同步。
     # After conversion the original tensors are gone, so the cache is the evidence;
@@ -102,7 +180,7 @@ def is_supported_layer(layer) -> bool:
     # 结果缓存在 layer 上：该判断在 forward 热路径里每步都会调用，而几何与专家映射不变。
     # Cached on the layer: this is called every step from the forward hot path while
     # the geometry and the expert map do not change.
-    cached = getattr(layer, "_deep_gemm_supported", None)
+    cached = getattr(layer, _SUPPORTED_ATTR, None)
     if cached is not None:
         return cached
     weight = getattr(layer, "w13_weight", None)
@@ -110,32 +188,37 @@ def is_supported_layer(layer) -> bool:
         # 权重尚未加载，不缓存，等加载后再判断。
         # Weights not loaded yet: do not cache, re-evaluate after loading.
         return False
-    # 主模型与 MTP draft 都是打包的 FP4 专家，只有专家数不同；两者最后两维顺序相反，
-    # 所以两种排列都接受。
-    # Both the main model and the MTP draft expose packed FP4 experts; only the count
-    # differs, and they arrive in opposite orientation, so accept either ordering.
-    supported = weight.dim() == 3 and {
-        int(weight.shape[1]), int(weight.shape[2])
-    } == {HIDDEN // 2, 2 * INTER}
+    layout = layout_of(layer)
+    supported = _weight_shape_ok(weight, getattr(layer, "w13_weight_scale", None), layout)
     if supported:
         supported = _linear_placement(layer)
-    setattr(layer, "_deep_gemm_supported", supported)
+    setattr(layer, _SUPPORTED_ATTR, supported)
     return supported
 
 
-def _to_checkpoint_layout(weight: torch.Tensor, scale: torch.Tensor):
-    """把专家张量整理成 MegaMoE transform 期望的布局。
+def _to_checkpoint_layout(weight: torch.Tensor, scale: torch.Tensor, layout: ExpertLayout,
+                          gate_up: bool):
+    """把专家张量整理成内核要求的主机侧布局 ``[E, N, K/2]``。
 
-    Bring the expert tensors into the layout the MegaMoE transform expects.
+    Bring the expert tensors into the host-side layout the kernel wants, ``[E, N, K/2]``.
     """
-    # 统一到 [E, N, K/2]；主模型与 draft 的排列不同。/ Normalise to [E, N, K/2].
-    if int(weight.shape[1]) == HIDDEN // 2 and int(weight.shape[2]) != HIDDEN // 2:
+    packed_n, packed_k = layout.packed_n(gate_up), layout.packed_k(gate_up)
+    # 朝向由调用方给出，不做模型相关推断。/ Orientation comes from the caller.
+    if layout.kn_major:
+        assert int(weight.shape[1]) == packed_k and int(weight.shape[2]) == packed_n, (
+            f"expected [E, {packed_k}, {packed_n}] for the declared kn_major layout, "
+            f"got {tuple(weight.shape)}"
+        )
         weight = weight.transpose(1, 2)
+    assert int(weight.shape[0]) == int(scale.shape[0]), "weight/scale expert count mismatch"
     # scale 末尾的成对维度要先合并，才能 view 成 int16。
     # The scales carry a trailing pair that has to be merged before the int16 view.
     if scale.dim() == 4:
         experts, n, packed, pair = scale.shape
         scale = scale.reshape(experts, n, packed * pair)
+    assert int(scale.shape[-1]) * _MX_SF_DIVISOR == int(weight.shape[-1]) * 2, (
+        f"scale/weight mismatch: {tuple(scale.shape)} vs {tuple(weight.shape)}"
+    )
     return weight.contiguous(), scale.contiguous()
 
 
@@ -149,9 +232,11 @@ def build_and_release(layer) -> tuple:
     cached = getattr(layer, _WEIGHTS_ATTR, None)
     if cached is not None:
         return cached
-    assert is_supported_layer(layer), "only the main model's layers use this backend"
-    w13, s13 = _to_checkpoint_layout(layer.w13_weight.data, layer.w13_weight_scale.data)
-    w2, s2 = _to_checkpoint_layout(layer.w2_weight.data, layer.w2_weight_scale.data)
+    assert is_supported_layer(layer), "this layer is not served by the DeepGemm MegaMoE backend"
+    layout = layout_of(layer)
+    assert layout is not None, "a DeepGEMM MegaMoE layer needs a resolvable ExpertLayout"
+    w13, s13 = _to_checkpoint_layout(layer.w13_weight.data, layer.w13_weight_scale.data, layout, True)
+    w2, s2 = _to_checkpoint_layout(layer.w2_weight.data, layer.w2_weight_scale.data, layout, False)
 
     # transform 要在设备上交错并重排权重，会阻塞 ACL 流，所以每层在主机上做一次。
     # The transform interleaves and re-blocks the weights; doing that on the device
