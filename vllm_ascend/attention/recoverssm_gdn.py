@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cache binding and commit orchestration for GDN RecoverSSM."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -128,39 +128,13 @@ class GDNRecoverSSMCommitPlan:
     final_state_indices: torch.Tensor
     boundary_state_indices: torch.Tensor
     boundary_recovery_lens: torch.Tensor
+    storage: torch.Tensor = field(repr=False)
 
     @classmethod
     def allocate(cls, max_num_reqs: int, device: torch.device) -> "GDNRecoverSSMCommitPlan":
-        # Allocate one reusable contiguous buffer for six per-request plan
-        # arrays: commit length, non-boundary/boundary commit lengths, final and
-        # boundary state indices, and boundary recovery length. The row slices
-        # below are views sharing this allocation. The plan kernel overwrites
-        # every row in [:batch] before use, so uninitialized capacity beyond the
-        # current batch is safe and avoids an unnecessary device-side fill.
-        #
-        #                                        request 0   request 1   request 2   request 3
-        #                                      ┌───────────┬───────────┬───────────┬───────────┐
-        # storage[0] commit_lens               │           │           │           │           │
-        #                                      ├───────────┼───────────┼───────────┼───────────┤
-        # storage[1] state_commit_lens         │           │           │           │           │
-        #                                      ├───────────┼───────────┼───────────┼───────────┤
-        # storage[2] boundary_commit_lens      │           │           │           │           │
-        #                                      ├───────────┼───────────┼───────────┼───────────┤
-        # storage[3] final_state_indices       │           │           │           │           │
-        #                                      ├───────────┼───────────┼───────────┼───────────┤
-        # storage[4] boundary_state_indices    │           │           │           │           │
-        #                                      ├───────────┼───────────┼───────────┼───────────┤
-        # storage[5] boundary_recovery_lens    │           │           │           │           │
-        #                                      └───────────┴───────────┴───────────┴───────────┘
+        # Rows: accepted, ordinary/boundary lengths, final/boundary pages, boundary prefix.
         storage = torch.empty((6, max_num_reqs), dtype=torch.int32, device=device)
-        return cls(
-            commit_lens=storage[0],
-            state_commit_lens=storage[1],
-            boundary_commit_lens=storage[2],
-            final_state_indices=storage[3],
-            boundary_state_indices=storage[4],
-            boundary_recovery_lens=storage[5],
-        )
+        return cls(*storage.unbind(0), storage=storage)
 
     @property
     def capacity(self) -> int:
@@ -234,6 +208,7 @@ class GDNRecoverSSMCommitContext:
     # Device-side int64 table [2, 2, num_layers]: checkpoint/replay,
     # base address/block stride in elements, layer index.
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
+    _commit_step: Callable[..., None] | None = field(default=None, repr=False)
 
     @classmethod
     def create(
@@ -242,6 +217,7 @@ class GDNRecoverSSMCommitContext:
         *,
         spec_query_len: int,
         max_num_reqs: int,
+        bind_commit: Callable[["GDNRecoverSSMCommitContext"], Callable[..., None]] | None = None,
     ) -> "GDNRecoverSSMCommitContext":
         """Bind named layer caches and allocate reusable commit metadata."""
         if not layers or spec_query_len < 1 or max_num_reqs < 1:
@@ -251,7 +227,7 @@ class GDNRecoverSSMCommitContext:
         device = layer_caches[0].checkpoint.device
         if device.type == "npu":
             init_device_properties_triton()
-        return cls(
+        context = cls(
             layer_caches=layer_caches,
             commit_plan=GDNRecoverSSMCommitPlan.allocate(max_num_reqs, device),
             spec_query_len=spec_query_len,
@@ -260,6 +236,9 @@ class GDNRecoverSSMCommitContext:
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
         )
+        if bind_commit is not None:
+            context._commit_step = bind_commit(context)
+        return context
 
     def commit(
         self,
@@ -306,6 +285,47 @@ class GDNRecoverSSMCommitContext:
         if not batch:
             return
 
+        if self._commit_step is not None:
+            self._commit_step(
+                num_accepted_tokens,
+                state_indices,
+                query_start_loc,
+                mapping=request_indices,
+                table=block_table,
+                computed=num_computed_tokens,
+                block_size=mamba_block_size,
+                commit_conv=commit_conv,
+            )
+            return
+        self._commit_with_plan(
+            num_accepted_tokens,
+            state_indices,
+            query_start_loc,
+            request_indices,
+            block_table,
+            num_computed_tokens,
+            mamba_block_size,
+            commit_conv,
+        )
+
+    def _commit_with_plan(
+        self,
+        num_accepted_tokens,
+        state_indices,
+        query_start_loc,
+        request_indices,
+        block_table,
+        num_computed_tokens,
+        mamba_block_size,
+        commit_conv,
+        *,
+        compact=None,
+        commit=None,
+    ) -> None:
+        reference = self.layer_caches[0]
+        align_mode = block_table is not None
+        compact = compact or compact_conv_state
+        commit = commit or gdn_recoverssm_commit
         plan = self.commit_plan
         # 1. Resolve accepted lengths and both destinations once per request.
         prepare_commit_plan(
@@ -327,7 +347,7 @@ class GDNRecoverSSMCommitContext:
         )
         # 2. Copy final and optional boundary convolution histories.
         if commit_conv:
-            compact_conv_state(
+            compact(
                 reference.conv,
                 self._conv_cache_address_stride_table[0],
                 self._conv_cache_address_stride_table[1],
@@ -344,7 +364,7 @@ class GDNRecoverSSMCommitContext:
                 null_block_id=0,
             )
         # 3. Compose accepted records backwards, then merge the checkpoint.
-        gdn_recoverssm_commit(
+        commit(
             reference.checkpoint,
             reference.replay,
             self._state_commit_cache_address_stride_table,
