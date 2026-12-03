@@ -20,6 +20,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 from abc import ABC, abstractmethod
 from typing import Generic
 
@@ -199,13 +200,25 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = token_dispatch_input.routing.mc2_mask
 
+        dispatch_comm_alg = self.mc2_comm_alg
+        if (
+            not dispatch_comm_alg
+            and os.environ.get("VLLM_ASCEND_MC2_DISPATCH_FULLMESH_V2", "0") == "1"
+            and self.global_bs > 0
+            and quant_mode == 4
+            and self.need_shared_expert_args
+            and get_current_hardware_profile().supports(HardwareCapability.MC2_FULLMESH_V2_COMM)
+            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        ):
+            dispatch_comm_alg = "fullmesh_v2"
+
         stage1_kwargs = {
             "scales": None,
             "quant_mode": quant_mode,
             "group_ep": self.moe_all_to_all_group_name,
             "ep_world_size": self.ep_world_size,
             "ep_rank_id": self.ep_rank_id,
-            "comm_alg": self.mc2_comm_alg,
+            "comm_alg": dispatch_comm_alg,
         }
         if self.need_extra_args:
             stage1_kwargs.update(
@@ -333,6 +346,13 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if combine_metadata.quant.dispatch_with_quant:
             tp_recv_counts = torch.empty(1, dtype=torch.int32, device=hidden_states.device)
 
+        combine_comm_alg = (
+            ""
+            if self.mc2_comm_alg == "fullmesh_v2"
+            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            else self.mc2_comm_alg
+        )
+
         stage3_kwargs = {
             "ep_send_counts": ep_recv_counts,
             "group_ep": self.moe_all_to_all_group_name,
@@ -340,7 +360,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             "ep_rank_id": self.ep_rank_id,
             "expand_scales": expand_scales,
             "comm_quant_mode": quant_mode,
-            "comm_alg": self.mc2_comm_alg,
+            "comm_alg": combine_comm_alg,
             "assist_info_for_combine": assist_info_for_combine,
         }
 

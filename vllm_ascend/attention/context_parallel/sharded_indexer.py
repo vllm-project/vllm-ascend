@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exact candidate exchange for token-sharded lightning indexer caches."""
 
+import os
+
 import torch
+
+from vllm_ascend.device.device_config import is_950
 
 MAX_EXACT_FLOAT32_INTEGER = 1 << 24
 MAX_GATHERED_CANDIDATE_BYTES = 256 << 20
@@ -40,9 +44,39 @@ def distributed_topk(
     # The merge may omit local sorts only when pack established their order.
     # This contract depends on shared shapes, never rank-local candidate data.
     presorted = topk == MAX_FUSED_TOPK and local_k <= MAX_FUSED_TOPK
+    use_4b_soa = (
+        os.environ.get("VLLM_ASCEND_ENABLE_DCP_PACK_4B", "0") == "1"
+        and return_local
+        and presorted
+        and local_k == MAX_FUSED_TOPK
+        and visible_lengths is None
+        and indices.dtype == torch.int32
+        and scores.dtype == torch.bfloat16
+        and indices.device.type == "npu"
+        and 1 <= group.world_size <= 16
+        and is_950()
+        and hasattr(torch.ops._C_ascend, "dcp_pack_sorted_4b")
+        and hasattr(torch.ops._C_ascend, "dcp_merge_owner_prefix_4b")
+    )
     query_tile = gathered_candidate_row_tile(rows, group.world_size, local_k)
     for start in range(0, rows, query_tile):
         end = min(start + query_tile, rows)
+        if use_4b_soa:
+            tile_rows = end - start
+            packed_4b = torch.empty((tile_rows, 2, local_k), dtype=torch.int16, device=indices.device)
+            torch.ops._C_ascend.dcp_pack_sorted_4b(indices[start:end], scores[start:end], packed_4b)
+            gathered_4b = group.all_gather(packed_4b, dim=0)
+            local_len = torch.empty((tile_rows,), dtype=torch.int32, device=indices.device)
+            torch.ops._C_ascend.dcp_merge_owner_prefix_4b(
+                gathered_4b,
+                tile_rows,
+                group.world_size,
+                group.rank_in_group,
+                interleave,
+                output[start:end],
+                local_len,
+            )
+            continue
         packed = pack_local_candidates(
             indices[start:end],
             scores[start:end],

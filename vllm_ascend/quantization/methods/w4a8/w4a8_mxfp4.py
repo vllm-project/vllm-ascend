@@ -288,10 +288,22 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     def _is_situ(layer: torch.nn.Module) -> bool:
         return getattr(layer, "activation", None) in (MoEActivation.SITU, "situ")
 
+    @staticmethod
+    def _has_fast_situ_op() -> bool:
+        return getattr(getattr(torch.ops, "_C_ascend", None), "fast_situ_mx_quant", None) is not None
+
+    @classmethod
+    def _needs_semantic_fp4_w13(cls, layer: torch.nn.Module) -> bool:
+        # Fused GroupedMatmulSituQuant requires semantic FP4 dtype metadata.
+        # When the AscendC fast_situ_mx_quant op is available, SiTU takes the
+        # faster unfused npu_grouped_matmul + fast_situ_mx_quant path, which
+        # consumes packed uint8 FRACTAL_NZ weights (matching w2 and MegaMoe).
+        return cls._is_situ(layer) and not cls._has_fast_situ_op()
+
     @classmethod
     def _w13_cast_spec(cls, layer: torch.nn.Module) -> NzCastSpec:
-        # SiTU needs the semantic FP4 dtype; ordinary GMM takes torch_npu's.
-        return fp4_semantic_nz() if cls._is_situ(layer) else fp4_packed_nz()
+        # SiTU fused path needs semantic FP4 dtype; ordinary/unfused GMM takes packed uint8.
+        return fp4_semantic_nz() if cls._needs_semantic_fp4_w13(layer) else fp4_packed_nz()
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
@@ -345,7 +357,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
 
         if self.use_expert_weight_list:
-            is_situ = self._is_situ(layer)
+            needs_semantic_fp4 = self._needs_semantic_fp4_w13(layer)
             # One definition behind both the cast and what get_eplb_weight_views
             # reports, so the two cannot drift apart.
             w13_cast_spec = self._w13_cast_spec(layer)
@@ -354,9 +366,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             for weight in layer.w13_weight.data.unbind(dim=0):
                 # aclnnInplaceCopy does not support DT_FLOAT4_E2M1. Clone the
                 # packed bytes while the tensor is still uint8, then attach
-                # the semantic FP4 dtype required by the SiTU operator.
+                # the semantic FP4 dtype required by the fused SiTU operator.
                 expert_weight = weight.clone()
-                if is_situ:
+                if needs_semantic_fp4:
                     expert_weight = expert_weight.view(torch.float4_e2m1fn_x2)
 
                 layer.w13_weight_list.append(w13_cast_spec.cast(expert_weight))
@@ -377,7 +389,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             # Non-mega path (npu_grouped_matmul): format-cast to FRACTAL_NZ and
             # transpose to (in, out) so the packed FP4 K is interpreted correctly.
             w13 = layer.w13_weight.data
-            if self._is_situ(layer):
+            if self._needs_semantic_fp4_w13(layer):
                 # The native GMSQ schema requires FP4 semantic dtype metadata.
                 w13 = w13.view(torch.float4_e2m1fn_x2)
             layer.w13_weight.data = self._w13_cast_spec(layer).cast(w13)
@@ -401,7 +413,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 2)
-        if getattr(layer, "activation", None) in (MoEActivation.SITU, "situ"):
+        if layer.w13_weight.data.dtype == torch.float4_e2m1fn_x2:
             layer.w13_weight.data = layer.w13_weight.data.view(torch.uint8)
         layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, 2)
         orig_shapes = layer._mxfp4_original_shapes
@@ -436,8 +448,19 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
         assert layer is not None
+        fast_situ_op = getattr(getattr(torch.ops, "_C_ascend", None), "fast_situ_mx_quant", None)
+        w13_probe = layer.w13_weight_list[0] if self.use_expert_weight_list else layer.w13_weight
+        use_fast_unfused_situ = (
+            fast_situ_op is not None
+            and w13_probe.dtype == torch.uint8
+            and mlp_compute_input.activation == MoEActivation.SITU
+            and mlp_compute_input.group_list_type in (0, 1)
+            and mlp_compute_input.group_list.dtype == torch.int64
+            and self.group_size == 32
+        )
         if (
-            mlp_compute_input.activation == MoEActivation.SITU
+            not use_fast_unfused_situ
+            and mlp_compute_input.activation == MoEActivation.SITU
             and mlp_compute_input.group_list_type in (0, 1)
             and self.group_size == 32
             and (mlp_compute_input.activation_situ_linear_beta or 0.0) > 0.0
@@ -484,14 +507,34 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if mlp_compute_input.activation == MoEActivation.SITU:
             # SituAndMul: run the dequantized gmm1 first, then fuse the situ
             # activation with MXFP output quantization (Kimi K3 SITU activation).
-
-            hidden_states, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
-                x=hidden_states,
-                beta=1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta,
-                linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
-                activate_left=True,
-                dst_type=SITU_MX_DST_TYPE_E4M3FN,
+            situ_beta = (
+                1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
             )
+            situ_linear_beta = mlp_compute_input.activation_situ_linear_beta or 0.0
+            if (
+                use_fast_unfused_situ
+                and hidden_states.dim() == 2
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and hidden_states.shape[1] % 128 == 0
+            ):
+                hidden_states, swiglu_out_scale = fast_situ_op(
+                    hidden_states,
+                    mlp_compute_input.group_list.contiguous(),
+                    int(mlp_compute_input.group_list_type),
+                    situ_beta,
+                    situ_linear_beta,
+                    True,
+                    0,
+                )
+            else:
+                hidden_states, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+                    x=hidden_states,
+                    beta=situ_beta,
+                    linear_beta=situ_linear_beta,
+                    activate_left=True,
+                    dst_type=SITU_MX_DST_TYPE_E4M3FN,
+                )
             return hidden_states, maybe_normalize_mxfp_scale_layout(swiglu_out_scale)
 
         # The `group_index` input for the `npu_swiglu_group_quant` operator

@@ -133,3 +133,71 @@ if hasattr(v1_worker_utils.AttentionGroup, "_with_kernel_block_table"):
         return _original_with_kernel_block_table(self, common_attn_metadata, ubatch_idx)
 
     v1_worker_utils.AttentionGroup._with_kernel_block_table = _with_kernel_block_table  # type: ignore[method-assign]
+
+
+if hasattr(v1_worker_utils.AttentionGroup, "map_kv_cache_to_kernel_blocks"):
+    _original_map_kv_cache_to_kernel_blocks = v1_worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks
+
+    def _map_kv_cache_to_kernel_blocks(
+        self: v1_worker_utils.AttentionGroup,
+        kv_cache: torch.Tensor,
+    ):
+        # Ascend HiSparse prepare_kv_cache_views converts C8 indexers to
+        # (key, scale), Mamba caches to [conv, ssm], and single-layer DSpark
+        # draft caches to kernel-granular strided views before bind_kv_caches.
+        if not isinstance(kv_cache, torch.Tensor):
+            return kv_cache
+        if (
+            getattr(self.kv_cache_spec, "is_draft", False)
+            and self.kernel_block_size is not None
+            and kv_cache.ndim >= 2
+            and kv_cache.shape[1] == self.kernel_block_size
+        ):
+            return kv_cache
+        return _original_map_kv_cache_to_kernel_blocks(self, kv_cache)
+
+    v1_worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks = _map_kv_cache_to_kernel_blocks  # type: ignore[method-assign]
+
+
+try:
+    import vllm.v1.hisparse.binding as _hisparse_binding
+
+    if not getattr(_hisparse_binding.allocate_hisparse_kv_caches, "_ascend_draft_slab_wrapped", False):
+        _original_allocate_hisparse_kv_caches = _hisparse_binding.allocate_hisparse_kv_caches
+
+        def _allocate_hisparse_kv_caches(
+            kv_cache_config,
+            device,
+            layout,
+            kernel_block_sizes,
+            host_pool,
+            allocate=None,
+        ):
+            # Single-layer DSpark draft groups pack p kernel slots evenly across
+            # the shared BLHNC slab (slot_stride = block_stride // p). Core's
+            # create_kv_cache_views rejects ratio > 1 when block_stride !=
+            # dense_page_size, so view at manager granularity here and let
+            # AscendHiSparseBackend.prepare_kv_cache_views emit the kernel views.
+            alloc_kernel_sizes = list(kernel_block_sizes)
+            for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+                if (
+                    gid < len(alloc_kernel_sizes)
+                    and not group.host_resident
+                    and len(group.layer_names) == 1
+                    and getattr(group.kv_cache_spec, "is_draft", False)
+                    and alloc_kernel_sizes[gid] != group.kv_cache_spec.block_size
+                ):
+                    alloc_kernel_sizes[gid] = group.kv_cache_spec.block_size
+            return _original_allocate_hisparse_kv_caches(
+                kv_cache_config,
+                device,
+                layout,
+                alloc_kernel_sizes,
+                host_pool,
+                allocate=allocate,
+            )
+
+        _allocate_hisparse_kv_caches._ascend_draft_slab_wrapped = True  # type: ignore[attr-defined]
+        _hisparse_binding.allocate_hisparse_kv_caches = _allocate_hisparse_kv_caches
+except ImportError:
+    pass

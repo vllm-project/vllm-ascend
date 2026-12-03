@@ -3,6 +3,7 @@
 """GLM/KDA RecoverSSM metadata builder."""
 
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import replace
 
 import torch
@@ -82,6 +83,104 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             )
         self._build_conv_metadata(m, metadata, num_decode_draft_tokens_cpu)
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
+        return metadata
+
+    def share_graph_common_buffers_from(self, leader: "AscendKDARecoverSSMMetadataBuilder") -> None:
+        """Alias request-uniform graph staging buffers from ``leader`` before capture.
+
+        In HiSparse shared-slab mode, KDA layers are split into 69 single-layer
+        groups. Every KDA layer still keeps its own distinct persistent
+        ``spec_state_indices_tensor`` (distinct physical slab IDs), while
+        ``spec_query_start_loc`` and ``num_accepted_tokens`` are identical
+        across all KDA layers. Aliasing those two persistent tensors before
+        FULL ACLGraph capture lets layer 0 update them once per step instead of
+        repeating 69 redundant ``copy_`` / ``FillAiCore`` launches.
+        """
+        if leader is self or type(self) is not type(leader):
+            return
+        if (
+            self.spec_query_start_loc.shape != leader.spec_query_start_loc.shape
+            or self.spec_query_start_loc.dtype != leader.spec_query_start_loc.dtype
+            or self.spec_query_start_loc.device != leader.spec_query_start_loc.device
+            or self.num_accepted_tokens.shape != leader.num_accepted_tokens.shape
+            or self.num_accepted_tokens.dtype != leader.num_accepted_tokens.dtype
+            or self.num_accepted_tokens.device != leader.num_accepted_tokens.device
+        ):
+            return
+        self.spec_query_start_loc = leader.spec_query_start_loc
+        self.num_accepted_tokens = leader.num_accepted_tokens
+        if (
+            self.recoverssm_num_accepted_tokens is not None
+            and leader.recoverssm_num_accepted_tokens is not None
+            and self.recoverssm_num_accepted_tokens.shape == leader.recoverssm_num_accepted_tokens.shape
+            and self.recoverssm_num_accepted_tokens.dtype == leader.recoverssm_num_accepted_tokens.dtype
+            and self.recoverssm_num_accepted_tokens.device == leader.recoverssm_num_accepted_tokens.device
+        ):
+            self.recoverssm_num_accepted_tokens = leader.recoverssm_num_accepted_tokens
+        self._shared_common_buffers_leader = leader
+
+    def build_from_leader(
+        self,
+        leader_metadata,
+        block_table_tensor: torch.Tensor,
+        num_reqs: int,
+        *,
+        leader_builder: "AscendKDARecoverSSMMetadataBuilder",
+    ):
+        """Fast-path per-layer KDA metadata clone for homogeneous 1L groups.
+
+        Reuses the leader layer's request classification and shared query-offset
+        / acceptance buffers while staging and binding this layer's own distinct
+        ``spec_state_indices_tensor``, ``recoverssm_commit``, and
+        ``recoverssm_context``. Returns ``None`` whenever any precondition does
+        not hold so the caller falls back cleanly to full ``build()``.
+        """
+        if (
+            type(self) is not type(leader_builder)
+            or not self.use_recoverssm
+            or self.kv_cache_spec.mamba_cache_mode == "align"
+            or leader_metadata.num_prefills != 0
+            or leader_metadata.num_decodes != 0
+            or leader_metadata.num_spec_decodes <= 0
+            or leader_metadata.pcp_context is not None
+            or leader_metadata.recoverssm_commit is None
+            or leader_metadata.spec_decode_metadata is None
+        ):
+            return None
+
+        count = leader_metadata.num_spec_decodes
+        use_staged = (
+            self.use_full_cuda_graph
+            and leader_metadata.num_spec_decode_tokens <= self.decode_cudagraph_max_bs
+            and num_reqs <= min(self.spec_state_indices_tensor.shape[0], self.decode_cudagraph_max_bs)
+        )
+        if use_staged:
+            # Captured FULL graphs require that query_start_loc and
+            # num_accepted_tokens were aliased to leader_builder before capture.
+            if getattr(self, "_shared_common_buffers_leader", None) is not leader_builder:
+                return None
+            states = self.spec_state_indices_tensor[:num_reqs]
+            states[:count].copy_(block_table_tensor[:count, : self.spec_state_slots])
+            if count < num_reqs:
+                states[count:].zero_()
+        else:
+            states = block_table_tensor[:count, : self.spec_state_slots]
+
+        metadata = copy(leader_metadata)
+        metadata.spec_state_indices_tensor = states
+        metadata.recoverssm_commit = replace(
+            leader_metadata.recoverssm_commit,
+            state_indices=states,
+        )
+        metadata.recoverssm_context = self._get_recoverssm_context()
+        metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
+            spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+                query_start_loc=leader_metadata.spec_query_start_loc,
+                cache_indices=states[:, 0],
+                num_accepted_tokens=leader_metadata.num_accepted_tokens,
+            ),
+            actual_seq_lengths=None,
+        )
         return metadata
 
     def _normalize_graph_padding(self, m, num_actual_reqs, num_decode_draft_tokens_cpu):

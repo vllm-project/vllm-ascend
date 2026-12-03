@@ -107,8 +107,13 @@ def use_component_major_mla_pd_layout(vllm_config: VllmConfig) -> bool:
     """Preserve direct connector layouts; single-child wrappers are validated on A3 Kimi DSpark."""
     if not supports_component_major_mla_pd(vllm_config):
         return False
-    if getattr(vllm_config.kv_transfer_config, "kv_connector", None) != "MultiConnector":
+    transfer = vllm_config.kv_transfer_config
+    if getattr(transfer, "kv_connector", None) != "MultiConnector":
         return True
+    extra = getattr(transfer, "kv_connector_extra_config", None)
+    children = extra.get("connectors") if isinstance(extra, dict) else None
+    if not isinstance(children, list) or len(children) != 1:
+        return False
     return (
         vllm_config.model_config.hf_config.model_type == "kimi_k31"
         and vllm_config.speculative_config is not None

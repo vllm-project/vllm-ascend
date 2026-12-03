@@ -5,6 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.sparse_index_remap import _sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -528,6 +529,24 @@ def pack_local_candidates(
     score_bits = 16 if scores.dtype == torch.bfloat16 else 32
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
+        if (
+            sort_candidates
+            and topk == MAX_FUSED_TOPK
+            and visible_lengths is None
+            and indices.dtype == torch.int32
+            and indices.device.type == "npu"
+            and is_950()
+            and hasattr(torch.ops._C_ascend, "dcp_pack_sorted_8b")
+        ):
+            torch.ops._C_ascend.dcp_pack_sorted_8b(
+                indices,
+                scores,
+                int(world_size),
+                int(rank),
+                int(interleave),
+                packed,
+            )
+            return packed
         if sort_candidates and fuse_sort and topk == MAX_FUSED_TOPK:
             init_device_properties_triton()
             cores = get_vectorcore_num()
@@ -611,6 +630,25 @@ def merge_packed_candidates(
         programs = min(rows, cores)
         block = MAX_FUSED_TOPK  # The supported fused shape already is a power of two.
         if presorted and owner_sharded and local_rank is not None and 0 <= local_rank < world_size and local_k == topk:
+            if (
+                packed.dtype == torch.int32
+                and packed.is_contiguous()
+                and output.is_contiguous()
+                and packed.device.type == "npu"
+                and is_950()
+                and hasattr(torch.ops._C_ascend, "dcp_merge_owner_prefix_8b")
+            ):
+                local_len = torch.empty((rows,), dtype=torch.int32, device=packed.device)
+                torch.ops._C_ascend.dcp_merge_owner_prefix_8b(
+                    packed,
+                    int(rows),
+                    int(world_size),
+                    int(local_rank),
+                    int(interleave),
+                    output,
+                    local_len,
+                )
+                return output
             tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
             _merge_owner_prefix[(programs,)](
                 packed,

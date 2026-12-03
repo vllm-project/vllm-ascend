@@ -16,6 +16,11 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.kda.recoverssm_tilelang import (
+    can_use_kda_recoverssm_tl,
+    is_tilelang_recoverssm_available,
+    kda_recoverssm_verify_tl,
+)
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
@@ -758,11 +763,54 @@ def kda_recoverssm_verify(
     if total_tokens == 0:
         return out
 
+    is_a5 = is_950()
+    if (
+        is_a5
+        and is_tilelang_recoverssm_available()
+        and can_use_kda_recoverssm_tl(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            checkpoint_state,
+            correction_cache,
+            kg_cache,
+            state_indices,
+            spec_query_len,
+            decay_cache=decay_cache,
+            normalized_key_cache=normalized_key_cache,
+            out=out,
+        )
+    ):
+        return kda_recoverssm_verify_tl(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            lower_bound,
+            checkpoint_state,
+            correction_cache,
+            kg_cache,
+            query_start_loc,
+            state_indices,
+            spec_query_len,
+            out=out,
+            decay_cache=decay_cache,
+            normalized_key_cache=normalized_key_cache,
+            store_raw_gate=store_raw_gate,
+            null_block_id=NULL_BLOCK_ID,
+        )
+
     block_k = triton.next_power_of_2(key_dim)
     # Grid specialization: large tiles halve redundant K-side loads and win once
     # enough programs keep the NPU busy; below that, smaller tiles keep more
     # programs in flight. Measured crossover: 96 programs (batch*heads*V tiles).
-    is_a5 = is_950()
     block_v = min(triton.next_power_of_2(value_dim), RECOVERSSM_VALUE_TILE)
     if is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and batch * num_heads >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
         large_v = min(triton.next_power_of_2(value_dim), RECOVERSSM_VALUE_TILE_LARGE)
@@ -990,6 +1038,11 @@ class KDARecoverSSMCommitContext:
             decay_base_addrs = _base_addrs(decay_caches)
             normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
+        if any(getattr(layer, "_mega_kda_mix", False) is True for layer in layers) and any(
+            key is None or decay is None for key, decay in zip(normalized_key_caches, decay_caches)
+        ):
+            raise ValueError("MegaRecurrentKda requires normalized key and decay records for each committed layer")
+
         return cls(
             decay_caches=decay_caches,
             decay_base_addrs=decay_base_addrs,
@@ -1120,6 +1173,78 @@ class KDARecoverSSMCommitContext:
         matrix_element_size = correction_ref.element_size()
         is_a5 = is_950()
         align_mode = block_table is not None
+        commit_op = getattr(getattr(torch.ops, "_C_ascend", None), "commit_kda_state_opt", None)
+        kg_ref = self.kg_caches[0]
+        if (
+            is_a5
+            and commit_op is not None
+            and key_dim == 128
+            and value_dim == 128
+            and 0 < self.spec_query_len <= 8
+            and state_ref.dtype == torch.float32
+            and state_ref.stride(2) == 128
+            and state_ref.stride(3) == 1
+            and correction_ref.stride(3) == 1
+            and kg_ref.dtype in (torch.bfloat16, torch.float32)
+            and kg_ref.stride(3) == 1
+            and self.A_log.dtype == torch.float32
+            and self.A_log.is_contiguous()
+            and self.dt_bias.dtype == torch.float32
+            and self.dt_bias.is_contiguous()
+            and state_indices.dtype in (torch.int32, torch.int64)
+        ):
+            commit_op(
+                state_ref,
+                self.state_base_addrs,
+                self.state_block_strides,
+                correction_ref,
+                self.correction_cache_base_addrs,
+                self.correction_cache_block_strides,
+                kg_ref,
+                self.kg_cache_base_addrs,
+                self.kg_cache_block_strides,
+                self.A_log,
+                self.dt_bias,
+                state_indices,
+                self.state_commit_lens if align_mode else self.commit_lens,
+                self.final_state_indices,
+                self.boundary_state_indices,
+                self.boundary_recovery_lens,
+                self.decay_base_addrs,
+                self.normalized_key_base_addrs,
+                int(self.spec_query_len),
+                self.lower_bound is not None,
+                float(self.lower_bound or 0.0),
+                int(NULL_BLOCK_ID),
+                False,
+            )
+            if align_mode:
+                commit_op(
+                    state_ref,
+                    self.state_base_addrs,
+                    self.state_block_strides,
+                    correction_ref,
+                    self.correction_cache_base_addrs,
+                    self.correction_cache_block_strides,
+                    kg_ref,
+                    self.kg_cache_base_addrs,
+                    self.kg_cache_block_strides,
+                    self.A_log,
+                    self.dt_bias,
+                    state_indices,
+                    self.boundary_commit_lens,
+                    self.final_state_indices,
+                    self.boundary_state_indices,
+                    self.boundary_recovery_lens,
+                    self.decay_base_addrs,
+                    self.normalized_key_base_addrs,
+                    int(self.spec_query_len),
+                    self.lower_bound is not None,
+                    float(self.lower_bound or 0.0),
+                    int(NULL_BLOCK_ID),
+                    True,
+                )
+            return
         # Most aligned decode steps do not cross a cache-block boundary. Recover
         # them without boundary matrices; only crossing requests use the full path.
         # Both kernels select requests on-device, without synchronizing graph replay.

@@ -91,6 +91,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.flashmla import split_flashmla_cache
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
@@ -203,6 +204,101 @@ def _use_attn_res_prefill_cache() -> bool:
     return is_950()
 
 
+def _call_attn_res_fwd(
+    prefix: torch.Tensor,
+    addend: torch.Tensor | None,
+    bank: torch.Tensor,
+    proj: torch.Tensor,
+    gamma: torch.Tensor,
+    norm_eps: float,
+    valid: int,
+    out_gamma: torch.Tensor | None = None,
+    out_eps: float = 1e-6,
+    write_idx: int = -1,
+    return_materialized: bool = False,
+    *,
+    optimize_prefill: bool = False,
+    mix: bool = True,
+    addend2: torch.Tensor | None = None,
+    concat_addends: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch dav-3510 FastAttnResFwd v4 when eligible, falling back to attn_res_fwd."""
+    fast_op = getattr(getattr(torch.ops, "_C_ascend", None), "fast_attn_res_fwd", None)
+    if (
+        fast_op is not None
+        and not optimize_prefill
+        and prefix.device.type == "npu"
+        and prefix.dtype == torch.bfloat16
+        and prefix.dim() == 2
+        and prefix.shape[1] % 128 == 0
+        and bank.dim() == 3
+        and bank.is_contiguous()
+        and 0 <= valid <= 8
+        and proj.dtype == torch.bfloat16
+        and gamma.dtype == torch.bfloat16
+        and (out_gamma is None or out_gamma.dtype == torch.bfloat16)
+        and (addend is None or addend.dtype == torch.bfloat16)
+        and (addend2 is None or addend2.dtype == torch.bfloat16)
+    ):
+        return fast_op(
+            prefix,
+            addend,
+            bank,
+            proj,
+            gamma,
+            float(norm_eps),
+            int(valid),
+            out_gamma,
+            float(out_eps),
+            int(write_idx),
+            bool(return_materialized),
+            bool(mix),
+            addend2,
+            bool(concat_addends),
+        )
+    if addend2 is not None:
+        if concat_addends:
+            assert addend is not None
+            addend = torch.cat((addend, addend2), dim=-1)
+        elif addend is not None:
+            addend = addend + addend2
+        else:
+            addend = addend2
+    return torch.ops._C_ascend.attn_res_fwd(
+        prefix,
+        addend,
+        bank,
+        proj,
+        gamma,
+        norm_eps,
+        valid,
+        out_gamma,
+        out_eps,
+        write_idx,
+        return_materialized,
+        optimize_prefill=optimize_prefill,
+    )
+
+
+def _unpack_prefix_delta(
+    prefix_delta: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    if isinstance(prefix_delta, tuple):
+        return prefix_delta[0], prefix_delta[1]
+    return prefix_delta, None
+
+
+def _add_prefix_delta(
+    hidden_states: torch.Tensor,
+    prefix_delta: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+) -> torch.Tensor:
+    if prefix_delta is None:
+        return hidden_states
+    if isinstance(prefix_delta, tuple):
+        return hidden_states + (prefix_delta[0] + prefix_delta[1])
+    return hidden_states + prefix_delta
+
+
 class AscendKimiRoutedOutputTransform(KimiRoutedOutputTransform):
     """Fuse latent RMSNorm with A5 MXFP8 or A3 per-token INT8 quantization."""
 
@@ -293,7 +389,36 @@ class AscendKimiMLP(KimiMLP):
             # All weight shards must operate on the same tokens. Reducing
             # different sequence shards would mix live and padding rows.
             x = sp_all_gather(x)
-        x = super().forward(x)
+        fast_situ_op = (
+            getattr(getattr(torch.ops, "_C_ascend", None), "fast_situ_mx_quant", None)
+            if x.device.type == "npu" and x.dtype == torch.bfloat16
+            else None
+        )
+        down_qm = getattr(getattr(self.down_proj, "quant_method", None), "quant_method", None)
+        down_custom_op = getattr(self.down_proj, "custom_op", None)
+        down_custom_op_ok = down_custom_op is None or (
+            type(down_custom_op).__name__ == "MLPRowParallelOp" and getattr(self.down_proj, "input_is_parallel", False)
+        )
+        if (
+            fast_situ_op is not None
+            and hasattr(self.act_fn, "beta")
+            and type(down_qm).__name__ == "AscendW8A8MXFP8DynamicLinearMethod"
+            and getattr(down_qm, "group_size", 0) == 32
+            and vars(self.down_proj).get("mxfp8_tp_padding", (0, 0)) == (0, 0)
+            and down_custom_op_ok
+        ):
+            gate_up, _ = self.gate_up_proj(x)
+            if gate_up.dim() == 2 and gate_up.dtype == torch.bfloat16 and gate_up.shape[1] % 128 == 0:
+                q_x, q_sc = fast_situ_op(
+                    gate_up.contiguous(),
+                    beta=float(self.act_fn.beta),
+                    linear_beta=float(getattr(self.act_fn, "linear_beta", None) or 0.0),
+                )
+                x = self.down_proj(PreparedLinearInput(q_x, q_sc, gate_up.dtype))[0]
+            else:
+                x = self.down_proj(self.act_fn(gate_up))[0]
+        else:
+            x = super().forward(x)
         if self.use_sequence_parallel:
             x = sp_reduce_scatter(x)
         return x
@@ -487,14 +612,31 @@ class AscendKimiMoE(nn.Module):
         self.n_local_physical_experts = moe_config.num_local_experts
         self.n_redundant_experts = num_redundant_experts
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        defer_shared_add: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-        )
+        if defer_shared_add and getattr(self.experts, "_supports_defer_shared_add", False):
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                defer_shared_add=True,
+            )
+            if isinstance(final_hidden_states, tuple):
+                return (
+                    final_hidden_states[0].view(num_tokens, hidden_size),
+                    final_hidden_states[1].view(num_tokens, hidden_size),
+                )
+        else:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+            )
         return final_hidden_states.view(num_tokens, hidden_size)
 
 
@@ -519,7 +661,7 @@ def store_mla_draft_context_kv(
             if isinstance(cache, torch.Tensor):
                 rank = attn.impl.kv_lora_rank
                 assert rank is not None
-                cache = (cache[..., :rank], cache[..., rank:])
+                cache = split_flashmla_cache(cache, rank)
             if attn.impl._cache_requires_prolog_v3_writer(cache):
                 attn.impl.exec_context_kv_prolog_v3(context_states, cos, sin, cache, slots)
                 continue
@@ -692,20 +834,29 @@ def _make_dsa_gate_projection(g_proj: nn.Module, group: GroupCoordinator, num_he
             # Keep the contiguous send alive through the wait on the consuming stream.
             owner.record_stream(consumer)
             gathered.record_stream(consumer)
-            gate = g_proj(gathered)[0].contiguous()
+            kn_nz_w = getattr(g_proj, "_kn_nz_weight", None)
+            if kn_nz_w is not None and getattr(g_proj, "bias", None) is None:
+                gate = torch.matmul(gathered, kn_nz_w).contiguous()
+            else:
+                gate = g_proj(gathered)[0].contiguous()
             comm_stream.wait_stream(consumer)
             gate.record_stream(comm_stream)
             with npu_stream_switch(comm_stream):
                 received = torch.empty_like(gate)
                 exchange = dist.all_to_all_single(received, gate, group=group.device_group, async_op=True)
 
-            def finish_gate() -> torch.Tensor:
+            def finish_gate_raw() -> tuple[torch.Tensor, int, int]:
                 exchange.wait()
                 consumer = torch.npu.current_stream()
                 gate.record_stream(consumer)
                 received.record_stream(consumer)
-                return layout.restore_gate(received, capacity)
+                return received, capacity, group.world_size
 
+            def finish_gate() -> torch.Tensor:
+                raw_received, raw_capacity, _ = finish_gate_raw()
+                return layout.restore_gate(raw_received, raw_capacity)
+
+            finish_gate.raw = finish_gate_raw  # type: ignore[attr-defined]
             return finish_gate
 
         return project_gate
@@ -917,7 +1068,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
-        prefix_delta: torch.Tensor | None = None,
+        prefix_delta: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
     ):
         if self.use_attn_residuals:
@@ -938,16 +1089,17 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         self,
         prefix_sum: torch.Tensor,
         block_residual: torch.Tensor,
-        addend: torch.Tensor | None = None,
+        addend: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
         return_materialized: bool = False,
         optimize_prefill: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # The previous MLP add is rounded to BF16 before it becomes either a
         # DSpark raw prefix or an AttnRes input. A block boundary stores that
         # same prefix, while the mixture reads only the older valid slots.
-        return torch.ops._C_ascend.attn_res_fwd(
+        addend1, addend2 = _unpack_prefix_delta(addend)
+        return _call_attn_res_fwd(
             prefix_sum,
-            addend,
+            addend1,
             block_residual,
             self.self_attention_res_proj.weight,
             self.self_attention_res_norm.weight,
@@ -958,6 +1110,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             self.block_write_idx if self.is_block_write_layer else -1,
             return_materialized,
             optimize_prefill=optimize_prefill,
+            addend2=addend2,
         )
 
     def forward_attn_residual(
@@ -965,8 +1118,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
-        prefix_delta: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prefix_delta: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
         """Run Kimi attention residuals with Ascend attention and MoE.
 
         Mirrors upstream vLLM main (#50592/#50593): `prefix_delta` is folded
@@ -977,9 +1130,10 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused op returns the new prefix (`prefix + delta`) as its
         # second result, whereas upstream's `_apply_attn_res` mutates
         # `prefix_sum` in place; capture it explicitly to mirror upstream.
-        hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
+        delta1, delta2 = _unpack_prefix_delta(prefix_delta)
+        hidden_states, prefix_sum, _ = _call_attn_res_fwd(
             hidden_states,
-            prefix_delta,
+            delta1,
             block_residual,
             self.self_attention_res_proj.weight,
             self.self_attention_res_norm.weight,
@@ -988,6 +1142,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             self.input_layernorm.weight,
             self.input_layernorm.variance_epsilon,
             self.block_write_idx if self.is_block_write_layer else -1,
+            addend2=delta2,
         )
         if self.is_block_write_layer:
             prefix_sum = None
@@ -1011,7 +1166,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             prefix_delta = hidden_states
 
         mlp_valid_blocks = self.prev_valid_blocks + (1 if self.is_block_write_layer else 0)
-        hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
+        hidden_states, prefix_sum, _ = _call_attn_res_fwd(
             prefix_sum,
             prefix_delta,
             block_residual,
@@ -1022,7 +1177,15 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             self.post_attention_layernorm.weight,
             self.post_attention_layernorm.variance_epsilon,
         )
-        hidden_states = self.mlp(hidden_states)
+        if (
+            isinstance(self.mlp, AscendKimiMoE)
+            and getattr(getattr(torch.ops, "_C_ascend", None), "fast_attn_res_fwd", None) is not None
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            hidden_states = self.mlp(hidden_states, defer_shared_add=True)
+        else:
+            hidden_states = self.mlp(hidden_states)
         return prefix_sum, block_residual, hidden_states
 
 
@@ -1361,7 +1524,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             block_residual[:, : residual.size(1), :].copy_(residual)
         residual = block_residual
 
-        prefix_delta: torch.Tensor | None = None
+        prefix_delta: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
@@ -1370,17 +1533,18 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                 # Capture the layer input before the layer consumes it. This
                 # fused call has no bank writeback, so it has no side effects
                 # on the residual state.
-                prefix_input = hidden_states + prefix_delta if prefix_delta is not None else hidden_states
+                aux_d1, aux_d2 = _unpack_prefix_delta(prefix_delta)
                 aux_hidden_states.append(
-                    torch.ops._C_ascend.attn_res_fwd(
-                        prefix_input,
-                        None,
+                    _call_attn_res_fwd(
+                        hidden_states,
+                        aux_d1,
                         residual,
                         layer.self_attention_res_proj.weight,
                         layer.self_attention_res_norm.weight,
                         layer.self_attention_res_norm.variance_epsilon,
                         layer.prev_valid_blocks,
                         return_materialized=True,
+                        addend2=aux_d2,
                     )[2]
                 )
             hidden_states, residual, prefix_delta = layer(
@@ -1393,12 +1557,12 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                 self._maybe_add_hidden_state(
                     aux_hidden_states,
                     layer_idx + 1,
-                    hidden_states + prefix_delta if prefix_delta is not None else hidden_states,
+                    _add_prefix_delta(hidden_states, prefix_delta),
                     residual,
                 )
 
         if not get_pp_group().is_last_rank and prefix_delta is not None:
-            hidden_states = hidden_states + prefix_delta
+            hidden_states = _add_prefix_delta(hidden_states, prefix_delta)
         if not get_pp_group().is_last_rank:
             if self.use_sequence_parallel:
                 # The next PP rank expects full-sequence tensors; close the
@@ -1413,14 +1577,16 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         # The loop above already captured aux for every ``(layer_idx + 1)``
         # in ``aux_hidden_state_layers``, including ``end_layer``; upstream
         # vLLM main does not add a boundary/final aux slot on top of it.
-        hidden_states, _, _ = torch.ops._C_ascend.attn_res_fwd(
+        out_d1, out_d2 = _unpack_prefix_delta(prefix_delta)
+        hidden_states, _, _ = _call_attn_res_fwd(
             hidden_states,
-            prefix_delta,
+            out_d1,
             residual,
             self.output_attn_res_proj.weight,
             self.output_attn_res_norm.weight,
             self.output_attn_res_norm.variance_epsilon,
             attn_res_block_num,
+            addend2=out_d2,
         )
         if materialized_aux and self.end_layer in self.aux_hidden_state_layers:
             aux_hidden_states.append(hidden_states)

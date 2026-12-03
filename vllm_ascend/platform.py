@@ -678,6 +678,23 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        if (
+            vllm_config.model_config.use_mla
+            and vllm_config.model_config.hf_config.model_type == "kimi_k31"
+            and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        ):
+            # HiSparse owns K3.1's shared-slab HMA geometry with native 128-token
+            # pages and single-layer KDA groups; skip paired-SFA's 12288-token
+            # expansion and mamba_page_size_padded.
+            cache_config = vllm_config.cache_config
+            cache_config.block_size = 128
+            cache_config.mamba_page_size_padded = None
+            if cache_config.mamba_block_size is None:
+                cache_config.mamba_block_size = (
+                    vllm_config.model_config.max_model_len if cache_config.mamba_cache_mode == "none" else 128
+                )
+            return
+
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
         if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -1539,7 +1556,10 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     # Checked here, not in AscendConfig: MultiConnector children re-validate the config
     # with per-child copies that cannot see sibling connectors.
     kv_transfer_config = vllm_config.kv_transfer_config
-    offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
+    offload_missing = kv_transfer_config is None or not (
+        kv_transfer_config.has_connector("PreemptOffloadConnector")
+        or kv_transfer_config.has_connector("DecodeBenchConnector")
+    )
     # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
     ftpc = ascend_config.finegrained_tp_config
     if offload_missing and ftpc.requires_graph(vllm_config):

@@ -71,6 +71,8 @@ _DEVICE_PRINT_OP_REGISTERED = False
 _CURRENT_STREAM = None
 _GLOBAL_STREAM = None
 _SHARED_EXPERTS_CALCULATION_STREAM = None
+_MOE_TOPK_OVERLAP_STREAM = None
+_OPROJ_COMM_OVERLAP_STREAM = None
 _CP_CHUNKEDPREFILL_COMM_STREAM = None
 _CP_DECODE_COMM_STREAM = None
 _ASCEND_CUSTOMOP_IS_REIGISTERED = False
@@ -517,6 +519,22 @@ def maybe_trans_nz_with_scale(
     return weight, weight_scale
 
 
+def ensure_nd_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Safely convert an NPU weight tensor to ND format, including transposed FRACTAL_NZ views.
+
+    Unquantized BF16 linear weights on Ascend 950DT may be stored as a
+    non-contiguous 2-D transpose view over contiguous ``FRACTAL_NZ`` storage
+    (``w_kn_nz.t()``). Calling ``npu_format_cast(w, ACL_FORMAT_FRACTAL_ND)``
+    directly fails on non-contiguous ``FRACTAL_NZ`` views; unwrap via ``.t()``
+    first when ``w.t()`` is contiguous.
+    """
+    if weight.device.type != "npu":
+        return weight
+    if weight.ndim == 2 and not weight.is_contiguous() and weight.stride(0) == 1 and weight.t().is_contiguous():
+        return torch_npu.npu_format_cast(weight.t(), ACL_FORMAT_FRACTAL_ND).t()
+    return torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
+
+
 def _round_up(x: int, align: int):
     # round up x to align, for example, if align is 16, x will be rounded up to 16, 32, 48, etc.
     # input: 15, 16 -> output: 16
@@ -738,6 +756,20 @@ def shared_experts_calculation_stream() -> torch.npu.Stream:
         # we return the default stream.
         _SHARED_EXPERTS_CALCULATION_STREAM = torch_npu.npu.Stream()
     return _SHARED_EXPERTS_CALCULATION_STREAM
+
+
+def moe_topk_overlap_stream() -> torch.npu.Stream:
+    global _MOE_TOPK_OVERLAP_STREAM
+    if _MOE_TOPK_OVERLAP_STREAM is None:
+        _MOE_TOPK_OVERLAP_STREAM = torch_npu.npu.Stream()
+    return _MOE_TOPK_OVERLAP_STREAM
+
+
+def oproj_comm_overlap_stream() -> torch.npu.Stream:
+    global _OPROJ_COMM_OVERLAP_STREAM
+    if _OPROJ_COMM_OVERLAP_STREAM is None:
+        _OPROJ_COMM_OVERLAP_STREAM = torch_npu.npu.Stream()
+    return _OPROJ_COMM_OVERLAP_STREAM
 
 
 def cp_chunkedprefill_comm_stream() -> torch.npu.Stream:

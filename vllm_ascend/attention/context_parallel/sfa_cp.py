@@ -1,3 +1,4 @@
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple, TypeVar
@@ -957,6 +958,56 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 gather_context,
                 keep_view=not enable_sfa_dcp_force_tmajor_restore(),
             )
+        dcp_sfa_op = getattr(getattr(torch.ops, "_C_ascend", None), "dcp_sharedkv_sfa_c8", None)
+        packed_q = packed_query_kwargs.get("packed_query")
+        bt_dcp = dcp_context.block_table
+        max_q_len = getattr(attn_metadata, "max_query_len", None)
+        num_actual_toks = getattr(attn_metadata, "num_actual_tokens", None)
+        # T=1 with u_cap=2048 is mathematically 100% lossless (<=2048 local topk indices).
+        # For T=2..8, u_cap bounds the union per request; keep behind explicit opt-in env flag.
+        allow_multi_t = os.environ.get("VLLM_ASCEND_ENABLE_DCP_SHAREDKV_SFA") == "1"
+        max_pos_limit = 49152 if (bt_dcp is not None and bt_dcp.shape[0] > 32) else 65536
+        if (
+            dcp_sfa_op is not None
+            and packed_q is not None
+            and self.dcp_size >= 4
+            and self.qk_rope_head_dim == 64
+            and getattr(attn_metadata, "num_prefills", 0) == 0
+            and kv_cache[0].dtype == torch.float8_e4m3fn
+            and kv_cache[0].shape[-1] == 656
+            and packed_q.dtype == torch.bfloat16
+            and packed_q.dim() == 3
+            and packed_q.shape[1] == 96
+            and packed_q.shape[2] == 576
+            and bt_dcp is not None
+            and bt_dcp.dim() == 2
+            and 1 <= bt_dcp.shape[0] <= 64
+            and isinstance(max_q_len, int)
+            and (max_q_len == 1 or (allow_multi_t and 2 <= max_q_len <= 8))
+            and packed_q.shape[0] == bt_dcp.shape[0] * max_q_len
+            and num_actual_toks == packed_q.shape[0]
+            and topk_indices.shape[-1] == 2048
+            and bt_dcp.shape[1] * 128 <= max_pos_limit
+        ):
+            u_cap = 2048 if (max_q_len == 1 or self.dcp_size < 8) else 1024
+            sfa_output, lse = dcp_sfa_op(
+                packed_q.contiguous(),
+                kv_cache[0],
+                bt_dcp.contiguous(),
+                topk_indices.contiguous(),
+                getattr(dcp_context, "local_topk_len", None),
+                u_cap,
+                bt_dcp.shape[1] * 128,
+                float(self.scale),
+            )
+            output_dtype = sfa_output.dtype
+            output = self._merge_dcp_outputs(
+                sfa_output,
+                lse.unsqueeze(-1),
+                softmax_sum=None,
+                output_mask=None,
+            )
+            return output.to(output_dtype)
         sfa_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,

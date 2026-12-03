@@ -35,6 +35,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
     FP8_METHOD,
     _should_trans_nz,
@@ -243,6 +244,15 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         if getattr(layer, "_mxfp8_transformed", False):
             return
 
+        if getattr(layer, "_full_kda_prepare", False):
+            from vllm_ascend.ops.full_kda import unpack_mx_qkv
+
+            expanded = unpack_mx_qkv(layer.weight, layer.weight_scale)
+            if hasattr(layer, "_full_kda_weight"):
+                layer._full_kda_weight.copy_(expanded)
+            else:
+                layer.register_buffer("_full_kda_weight", expanded, persistent=False)
+
         # Store the unpadded shapes expected by the checkpoint loader.
         if not hasattr(layer, "_mxfp8_original_shapes"):
             layer._mxfp8_original_shapes = {
@@ -273,38 +283,87 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
         else:
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-        target_scale = reshaped_scale.transpose(0, 1)
+        mega_qkv = getattr(layer, "_mega_kda_mx_qkv", False)
+        if mega_qkv and (
+            self.group_size != 32
+            or padded_weight.dtype != torch.float8_e4m3fn
+            or padded_weight.shape[1] != 7168
+            or padded_weight.shape[0] % 32
+            or k_dim != 7168 // 32
+            or n_dim != padded_weight.shape[0]
+            or layer.weight_scale.dtype != torch.uint8
+        ):
+            raise ValueError("MegaRecurrentKda requires E4M3FN QKV and E8M0 scales grouped by 32 along H=7168")
 
-        transposed_weight = padded_weight.transpose(0, 1).contiguous()
-        layer._mxfp8_gmm_nz_layout = (
-            getattr(layer, "_single_group_gmm_nz", False)
+        # On Ascend 950DT, keeping weight physically in NZ([N, K]) (or NZ([1, N, K])
+        # for single-group GMM) and exposing a non-contiguous transpose view (.T)
+        # with a matching non-contiguous scale transpose view avoids 18-core
+        # split-N / AIV-assisted MIX_AIC fallback in npu_quant_matmul when K >= N,
+        # eliminating the ShExp_GU->gmm1 cross-stream stall while remaining 100%
+        # compatible with npu_grouped_matmul (apply_single_group_gmm).
+        convert_nz = (
+            not mega_qkv
             and not getattr(layer, "_fused_preprocess_managed", False)
-            and _should_trans_nz(transposed_weight)
+            and not getattr(layer, "skip_weight_nz_conversion", False)
         )
-        if layer._mxfp8_gmm_nz_layout:
-            # Add the group dimension before casting: WeightNz GMM needs
-            # physical rank-5 NZ storage, not a view of rank-4 NZ storage.
-            transposed_weight = transposed_weight.unsqueeze(0)
-            target_scale = target_scale.unsqueeze(0)
+        use_nk_nz_t = (
+            convert_nz and padded_weight.shape[1] >= padded_weight.shape[0] and _should_trans_nz(padded_weight)
+        )
+        layer._mxfp8_nk_nz_t_layout = use_nk_nz_t
+        layer._mxfp8_gmm_nz_layout = mega_qkv or (
+            getattr(layer, "_single_group_gmm_nz", False)
+            and convert_nz
+            and _should_trans_nz(padded_weight if use_nk_nz_t else padded_weight.transpose(0, 1))
+        )
 
-        if not hasattr(layer, "_mxfp8_weight_buf"):
-            # First call: allocate the persistent transformed buffers.
-            layer._mxfp8_weight_buf = transposed_weight
-            fused_preprocess_managed = getattr(layer, "_fused_preprocess_managed", False)
-            skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
-            if not fused_preprocess_managed and not skip_weight_nz_conversion:
-                layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
-            layer._mxfp8_scale_buf = target_scale.contiguous()
-        else:
-            # Subsequent calls (RL reload path): copy in place to keep data_ptr stable.
+        if use_nk_nz_t:
+            base_weight = padded_weight.contiguous()
+            base_scale = reshaped_scale.contiguous()
             if layer._mxfp8_gmm_nz_layout:
-                # A5 only supports NZ-to-NZ copies into an internal-format buffer.
-                transposed_weight = maybe_trans_nz(transposed_weight, customize_dtype=torch.float8_e4m3fn)
-            layer._mxfp8_weight_buf.copy_(transposed_weight)
-            layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
+                base_weight = base_weight.unsqueeze(0)
+                base_scale = base_scale.unsqueeze(0)
+            if not hasattr(layer, "_mxfp8_weight_buf"):
+                layer._mxfp8_weight_buf = maybe_trans_nz(base_weight, **mxfp8_nz().cast_kwargs())
+                layer._mxfp8_scale_buf = base_scale
+            else:
+                base_weight = maybe_trans_nz(base_weight, **mxfp8_nz().cast_kwargs())
+                layer._mxfp8_weight_buf.copy_(base_weight)
+                layer._mxfp8_scale_buf.copy_(base_scale)
+            if layer._mxfp8_gmm_nz_layout:
+                layer.weight.data = layer._mxfp8_weight_buf.transpose(1, 2)
+                layer.weight_scale.data = layer._mxfp8_scale_buf.transpose(1, 2)
+            else:
+                layer.weight.data = layer._mxfp8_weight_buf.transpose(0, 1)
+                layer.weight_scale.data = layer._mxfp8_scale_buf.transpose(0, 1)
+        else:
+            target_scale = reshaped_scale.transpose(0, 1)
+            transposed_weight = padded_weight.transpose(0, 1).contiguous()
+            if layer._mxfp8_gmm_nz_layout:
+                # Add the group dimension before casting: WeightNz GMM needs
+                # physical rank-5 NZ storage, not a view of rank-4 NZ storage.
+                transposed_weight = transposed_weight.unsqueeze(0)
+                target_scale = target_scale.unsqueeze(0)
 
-        layer.weight.data = layer._mxfp8_weight_buf
-        layer.weight_scale.data = layer._mxfp8_scale_buf
+            if mega_qkv:
+                # The public MegaRecurrentKda MX ABI uses rank-5 NZ storage on
+                # every A5 worker, independently of the generic matmul NZ policy.
+                transposed_weight = torch_npu.npu_format_cast(transposed_weight, ACL_FORMAT_FRACTAL_NZ)
+            if not hasattr(layer, "_mxfp8_weight_buf"):
+                # First call: allocate the persistent transformed buffers.
+                layer._mxfp8_weight_buf = transposed_weight
+                if convert_nz:
+                    layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
+                layer._mxfp8_scale_buf = target_scale.contiguous()
+            else:
+                # Subsequent calls (RL reload path): copy in place to keep data_ptr stable.
+                if convert_nz:
+                    # A5 only supports NZ-to-NZ copies into an internal-format buffer.
+                    transposed_weight = maybe_trans_nz(transposed_weight, **mxfp8_nz().cast_kwargs())
+                layer._mxfp8_weight_buf.copy_(transposed_weight)
+                layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
+
+            layer.weight.data = layer._mxfp8_weight_buf
+            layer.weight_scale.data = layer._mxfp8_scale_buf
 
         # Mark as transformed
         layer._mxfp8_transformed = True
@@ -340,8 +399,24 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         orig_shapes = layer._mxfp8_original_shapes
         orig_scale_shape = orig_shapes["weight_scale"]
 
-        if getattr(layer, "_mxfp8_gmm_nz_layout", False):
-            restored_weight = torch_npu.npu_format_cast(layer.weight.data, 2, customize_dtype=torch.float8_e4m3fn)
+        if getattr(layer, "_mxfp8_nk_nz_t_layout", False):
+            restored_weight = torch_npu.npu_format_cast(layer._mxfp8_weight_buf, 2, customize_dtype=torch.float8_e4m3fn)
+            restored_scale = layer._mxfp8_scale_buf
+            if getattr(layer, "_mxfp8_gmm_nz_layout", False):
+                restored_weight = restored_weight.squeeze(0)
+                restored_scale = restored_scale.squeeze(0)
+            prefix_padding, suffix_padding = getattr(layer, "mxfp8_tp_padding", (0, 0))
+            if prefix_padding or suffix_padding:
+                restored_weight = restored_weight[:, prefix_padding : prefix_padding + orig_shapes["weight"][1]]
+            layer.weight.data = restored_weight.contiguous()
+            layer.weight_scale.data = restored_scale.reshape(orig_scale_shape[0], -1)[
+                :, : orig_scale_shape[1]
+            ].contiguous()
+            layer._mxfp8_gmm_nz_layout = False
+            layer._mxfp8_nk_nz_t_layout = False
+        elif getattr(layer, "_mxfp8_gmm_nz_layout", False):
+            cast_kwargs = {} if getattr(layer, "_mega_kda_mx_qkv", False) else mxfp8_nz().cast_kwargs()
+            restored_weight = torch_npu.npu_format_cast(layer.weight.data, 2, **cast_kwargs)
             target_weight = restored_weight.squeeze(0).transpose(0, 1).contiguous()
             layer.weight.data = target_weight
             target_scale = layer.weight_scale.data.squeeze(0).transpose(0, 1).reshape(orig_scale_shape).contiguous()
@@ -350,13 +425,13 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             # process_weights_after_loading copies reloaded data into them.
             layer._mxfp8_gmm_nz_layout = False
         else:
-            target_weight = layer.weight.data.transpose(0, 1).contiguous()
-            layer.weight.data = layer.weight.data.transpose(0, 1)
-            layer.weight.data.copy_(target_weight)
-
-            target_scale = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape).contiguous()
-            layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape)
-            layer.weight_scale.data.copy_(target_scale)
+            restored_weight = (
+                torch_npu.npu_format_cast(layer.weight.data, 2, **mxfp8_nz().cast_kwargs())
+                if torch_npu.get_npu_format(layer.weight.data) != 2
+                else layer.weight.data
+            )
+            layer.weight.data = restored_weight.transpose(0, 1).contiguous()
+            layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape).contiguous()
 
         # Mark as not transformed (ready for weight loading)
         layer._mxfp8_transformed = False

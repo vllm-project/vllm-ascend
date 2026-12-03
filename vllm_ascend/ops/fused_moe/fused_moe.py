@@ -44,7 +44,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import moe_topk_overlap_stream, npu_stream_switch, vllm_version_is
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -111,6 +111,8 @@ def _plain_tail_add_enabled() -> bool:
 
 
 class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+    _supports_defer_shared_add = True
+
     # Keeps the graph-safe path for instances built without ``__init__`` (tests
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
@@ -222,7 +224,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        defer_shared_add: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
 
@@ -244,7 +247,50 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # the original hidden states as ``shared_experts_input``; skip the
         # transform in that case so shared experts still see the original input.
         if shared_experts_input is None:
+            overlap_topk = (
+                not self.is_internal_router
+                and not torch.compiler.is_compiling()
+                and self._can_overlap_sp_shared_with(self.routed_input_transform)
+                and self.routed_experts.router is not None
+                and not _EXTRA_CTX.in_profile_run
+                and router_logits.device.type == "npu"
+                and router_logits.shape[0] == hidden_states.shape[0]
+            )
+            topk_stream = None
+            prefetched_topk = None
+            if overlap_topk:
+                # Ensure _EXTRA_CTX.moe_comm_method is populated for the current step
+                # before _select_experts (required by force_eplb / router comm hooks
+                # on layer 1 before routed_experts.forward_impl runs).
+                if _EXTRA_CTX.moe_comm_type is not None:
+                    _EXTRA_CTX.moe_comm_method = get_moe_comm_method(
+                        _EXTRA_CTX.moe_comm_type, self.routed_experts.moe_config
+                    )
+                # Hide Pure-AIV MoeGatingTopK behind Pure-AIC routed_input_transform
+                # (MoE_Down) and Pure-SDMA shared-expert sp_all_gather on disjoint engines.
+                main_stream = torch.npu.current_stream()
+                topk_stream = moe_topk_overlap_stream()
+                ev_router_ready = main_stream.record_event()
+                hidden_states.record_stream(topk_stream)
+                router_logits.record_stream(topk_stream)
+                if input_ids is not None:
+                    input_ids.record_stream(topk_stream)
+                with npu_stream_switch(topk_stream, enabled=True):
+                    topk_stream.wait_event(ev_router_ready)
+                    prefetched_topk = self.routed_experts._select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        enable_force_load_balance=False,
+                        input_ids=input_ids,
+                    )
             hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
+            if topk_stream is not None:
+                main_stream = torch.npu.current_stream()
+                main_stream.wait_stream(topk_stream)
+                if prefetched_topk is not None and prefetched_topk[0] is not None and prefetched_topk[1] is not None:
+                    prefetched_topk[0].record_stream(main_stream)
+                    prefetched_topk[1].record_stream(main_stream)
+                    self.routed_experts._ascend_prefetched_topk = (router_logits, prefetched_topk)
 
         if self._megamoe_shared_expert_fused:
             # The runner owns the effective routed_scaling_factor (with
@@ -326,6 +372,26 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             result = self.apply_routed_output_transform(fused_output, residual=shared_output)
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
+            if (
+                defer_shared_add
+                and shared_output is not None
+                and (
+                    og_hidden_dim_post_xform is None
+                    or og_hidden_dim_post_xform <= 0
+                    or og_hidden_dim_post_xform == fused_output.shape[-1]
+                )
+                and (
+                    self.moe_config.tp_size <= 1
+                    or self.moe_config.is_sequence_parallel
+                    or self._should_reduce_routed_before_combine()
+                )
+                and type(getattr(self, "router", None)).__name__ != "ZeroExpertRouter"
+                and shared_output.shape == fused_output.shape
+                and shared_output.dtype == torch.bfloat16
+                and fused_output.dtype == torch.bfloat16
+            ):
+                return fused_output, shared_output
+
             result = (
                 fused_output
                 if shared_output is None

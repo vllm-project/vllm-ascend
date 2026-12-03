@@ -47,7 +47,13 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
-from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz, vllm_version_is
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    ACL_FORMAT_FRACTAL_NZ,
+    is_internal_npu_format,
+    maybe_trans_nz,
+    vllm_version_is,
+)
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
 
@@ -56,6 +62,14 @@ def unquantized_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if (
+        bias is None
+        and weight.dtype == torch.bfloat16
+        and weight.ndim == 2
+        and not weight.is_contiguous()
+        and weight.stride(0) == 1
+    ):
+        return torch.matmul(x, weight.t())
     return torch.nn.functional.linear(x, weight, bias)
 
 
@@ -134,11 +148,47 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # and keeps the parameter object by default.
             replace_parameter(layer, "weight_fp32", new_fp32)
         if "conv1d" not in layer.prefix and not skip_weight_nz_conversion:
+            from vllm_ascend.ops.oproj_pipeline import prepare_oproj_split_kn_nz
+
+            if prepare_oproj_split_kn_nz(layer):
+                return
             # 310P torch_npu rejects FRACTAL_NZ matmul when the weight-side
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
             if not keep_nd_weight:
-                layer.weight.data = maybe_trans_nz(layer.weight.data)
+                weight = layer.weight.data
+                if (
+                    weight.dtype == torch.bfloat16
+                    and weight.ndim == 2
+                    and weight.shape[0] >= 256
+                    and weight.shape[1] >= 256
+                    and weight.device.type == "npu"
+                    and getattr(layer, "bias", None) is None
+                    and type(getattr(layer, "custom_op", None)).__name__ != "KimiOProjMMReduceScatterOp"
+                    and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+                ):
+                    import torch_npu
+
+                    w_nd = (
+                        torch_npu.npu_format_cast(weight.t(), ACL_FORMAT_FRACTAL_ND).t()
+                        if not weight.is_contiguous() and weight.stride(0) == 1
+                        else torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
+                    )
+                    w_kn_nz = torch_npu.npu_format_cast(w_nd.t().contiguous(), ACL_FORMAT_FRACTAL_NZ)
+                    existing_buf = getattr(layer, "_bf16_kn_nz_buf", None)
+                    if (
+                        existing_buf is not None
+                        and existing_buf.shape == w_kn_nz.shape
+                        and existing_buf.dtype == w_kn_nz.dtype
+                        and existing_buf.device == w_kn_nz.device
+                    ):
+                        existing_buf.copy_(w_kn_nz)
+                        layer.weight.data = existing_buf.t()
+                    else:
+                        layer._bf16_kn_nz_buf = w_kn_nz
+                        layer.weight.data = w_kn_nz.t()
+                else:
+                    layer.weight.data = maybe_trans_nz(weight)
 
     def apply(
         self,
@@ -146,6 +196,11 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        from vllm_ascend.ops.oproj_pipeline import apply_oproj_split_fallback
+
+        split_out = apply_oproj_split_fallback(layer, x, bias)
+        if split_out is not None:
+            return split_out
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
 
