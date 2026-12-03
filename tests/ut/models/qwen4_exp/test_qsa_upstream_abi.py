@@ -767,3 +767,27 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
 
     eligible = qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible(layer, qkv, torch.arange(2))
     assert eligible == (layout == "contiguous")
+
+
+def test_ascend_qsa_builder_drops_amd_work_list(monkeypatch) -> None:
+    metadata = SimpleNamespace(k_work_metadata=torch.ones((4, 2), dtype=torch.int32))
+    monkeypatch.setattr(qsa, "_upstream_qsa_indexer_build", lambda *args, **kwargs: metadata)
+
+    result = qsa._ascend_qsa_indexer_build(object())
+
+    assert result is metadata
+    assert result.k_work_metadata.numel() == 0
+
+
+def test_ascend_build_qsa_metadata_drops_amd_work_list(monkeypatch) -> None:
+    captured = {}
+
+    def fake_builder(*args, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(qsa, "build_qsa_metadata_npu", fake_builder)
+
+    qsa._build_qsa_metadata_ascend(1, 2, k_work_metadata_buffer=torch.ones((2, 2), dtype=torch.int32))
+
+    assert "k_work_metadata_buffer" not in captured

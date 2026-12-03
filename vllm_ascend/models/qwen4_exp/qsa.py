@@ -49,6 +49,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import build_qsa_metadata_npu
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
@@ -789,9 +790,32 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # required before LightningIndexer or the Triton QSA selector consumes them.
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
-# The indexer module selects its Triton metadata builder at import time. The
-# upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+
+# The indexer module selects its Triton metadata builder at import time. Its
+# kernel uses CUDA PDL intrinsics and emits the AMD pre-compression work list,
+# so Ascend installs one fused kernel that builds only the tensors the Ascend
+# indexer reads. The AMD work list has no Ascend consumer: drop the argument
+# before the fused builder and publish an empty metadata field instead of a
+# stale buffer.
+def _build_qsa_metadata_ascend(*args, **kwargs):
+    kwargs.pop("k_work_metadata_buffer", None)
+    return build_qsa_metadata_npu(*args, **kwargs)
+
+
+qsa_indexer.build_qsa_metadata = _build_qsa_metadata_ascend
+
+_upstream_qsa_indexer_build = qsa_indexer.QSAIndexerMetadataBuilder.build
+
+
+def _ascend_qsa_indexer_build(self, *args, **kwargs):
+    metadata = _upstream_qsa_indexer_build(self, *args, **kwargs)
+    k_work_metadata = getattr(metadata, "k_work_metadata", None)
+    if k_work_metadata is not None:
+        metadata.k_work_metadata = k_work_metadata[:0]
+    return metadata
+
+
+qsa_indexer.QSAIndexerMetadataBuilder.build = _ascend_qsa_indexer_build
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
