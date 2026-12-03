@@ -907,7 +907,29 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ) -> GDNAttentionMetadata | None:
         return None
 
-    def _get_decode_layout_key(
+    def _get_decode_layout_key(self, common, draft_tokens, accepted_tokens, num_actual_reqs, shared_layout_cache=None):
+        if shared_layout_cache is None:
+            return self._compute_decode_layout_key(common, draft_tokens, accepted_tokens, num_actual_reqs)
+        if not (self.supports_update_block_table and self.use_full_cuda_graph and self.use_spec_decode):
+            return None
+        if draft_tokens is None or accepted_tokens is None or draft_tokens.device.type != "cpu":
+            return None
+
+        def view_key(t):
+            if t is None:
+                return None
+            return (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype, t.device)
+
+        # Valid only within this invocation; group overrides get distinct keys.
+        key = (self.num_spec, common.num_reqs, num_actual_reqs, common.num_actual_tokens, view_key(draft_tokens),
+               view_key(common.query_start_loc_cpu), view_key(common.is_prefilling),
+               view_key(common.seq_lens_cpu_upper_bound))
+        if key not in shared_layout_cache:
+            shared_layout_cache[key] = self._compute_decode_layout_key(common, draft_tokens, accepted_tokens,
+                                                                       num_actual_reqs)
+        return shared_layout_cache[key]
+
+    def _compute_decode_layout_key(
         self,
         common: CommonAttentionMetadata,
         draft_tokens: torch.Tensor | None,
@@ -948,12 +970,17 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        shared_layout_cache: dict | None = None,
     ) -> GDNAttentionMetadata:
         runtime_batch = num_actual_reqs is not None
         # Normalize FIA's full-width dummy queries before slicing requests:
         # its common token count may still include those inactive rows.
         layout_key = self._get_decode_layout_key(
-            common_attn_metadata, num_decode_draft_tokens_cpu, num_accepted_tokens, num_actual_reqs
+            common_attn_metadata,
+            num_decode_draft_tokens_cpu,
+            num_accepted_tokens,
+            num_actual_reqs,
+            shared_layout_cache,
         )
         # Preserve padding normalization and its current query Tensor before
         # reusing a host layout. Captured inputs can be overwritten by other
@@ -1864,6 +1891,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        shared_layout_cache: dict | None = None,
     ) -> GDNAttentionMetadata:
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
@@ -1874,6 +1902,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             fast_build=fast_build,
             num_actual_reqs=num_actual_reqs,
+            shared_layout_cache=shared_layout_cache,
         )
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata

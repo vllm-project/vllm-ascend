@@ -395,6 +395,9 @@ def initialize_kernel_block_table_buffers(
         group.kernel_block_table = expanded
 
 
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder
+
+
 def build_attn_metadata(
     *,
     attn_groups: list[list[AttentionGroup]],
@@ -489,6 +492,7 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
+    gdn_shared_layout_cache: dict = {}
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
@@ -672,6 +676,9 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                        if type(attn_metadata_builder) in (AscendGDNAttentionMetadataBuilder,
+                                                           AscendGDNHostMetadataBuilder):
+                            attn_metadata_extra_kwargs["shared_layout_cache"] = gdn_shared_layout_cache
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,

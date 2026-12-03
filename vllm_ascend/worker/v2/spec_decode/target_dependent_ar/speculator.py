@@ -23,6 +23,7 @@ from copy import copy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import vllm.v1.worker.gpu.spec_decode.speculator as _base_speculator
 import torch
 from vllm.config import VllmConfig, replace, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -497,15 +498,21 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             assert self.decode_cudagraph_manager is not None
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
-        # vLLM #60335 added `num_speculative_steps` on main.
-        super()._multi_step_decode(
-            num_reqs,
-            skip_attn,
-            batch_desc,
-            num_tokens_across_dp,
-            seq_lens_cpu_upper_bound,
-            num_speculative_steps,
-        )
+        enabled = (self.attn_architecture == "QSA" and not self.use_dcp and batch_desc.cg_mode == CUDAGraphMode.NONE
+                   and self.vllm_config.parallel_config.prefill_context_parallel_size == 1)
+        previous = getattr(self, "_draft_uniform_layout_cache", None)
+        self._draft_uniform_layout_cache = {} if enabled else None
+        try:
+            super()._multi_step_decode(
+                num_reqs,
+                skip_attn,
+                batch_desc,
+                num_tokens_across_dp,
+                seq_lens_cpu_upper_bound,
+                num_speculative_steps,
+            )
+        finally:
+            self._draft_uniform_layout_cache = previous
 
     def _prefill(
         self,
@@ -544,6 +551,81 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 skip_sample,
             )
 
+    def _build_cached_qsa_decode_metadata(
+        self,
+        num_reqs: int,
+        batch_desc: BatchExecutionDescriptor,
+        query_start_loc_np: np.ndarray,
+        seq_lens_cpu_upper_bound: torch.Tensor,
+        step: int,
+        causal: bool | Mapping[int, bool] = True,
+        dcp_local_seq_lens: torch.Tensor | None = None,
+        slot_mappings: torch.Tensor | None = None,
+    ) -> dict[str, Any] | None:
+        # Ascend-local equivalent of the core builder: only the immutable CPU
+        # query layout is reused. Dynamic lengths, tables and positions are rebuilt.
+        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # A FULL graph replays a captured shape whose padded requests each hold
+        # a full query width, so attention must see the padded token count.
+        # PIECEWISE/eager needs the actual token count, because batch_desc may
+        # carry graph or DP padding that no request owns, which would desync it
+        # from query_start_loc.
+        num_tokens = (batch_desc.num_tokens
+                      if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1]))
+        layout_cache = getattr(self, "_draft_uniform_layout_cache", None)
+        layout_key = (num_reqs, num_reqs_padded)
+        cached = None if layout_cache is None else layout_cache.get("query")
+        if cached is not None and cached[0] == layout_key:
+            query_start_loc_cpu, max_query_len = cached[1:]
+        else:
+            query_start_loc_cpu = torch.empty(num_reqs_padded + 1, dtype=torch.int32)
+            query_start_loc_cpu[:num_reqs + 1] = torch.from_numpy(query_start_loc_np[:num_reqs + 1])
+            query_start_loc_cpu[num_reqs:] = query_start_loc_cpu[num_reqs]
+            max_query_len = int((query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max())
+            if layout_cache is not None:
+                # Scope guarantees one token per request and immutable boundaries.
+                layout_cache["query"] = (layout_key, query_start_loc_cpu, max_query_len)
+        block_tables = [x[:num_reqs_padded] for x in self.block_tables.input_block_tables]
+        if slot_mappings is None:
+            slot_mappings = self.block_tables.slot_mappings[:, :num_tokens]
+        draft_seq_lens_cpu_upper_bound = torch.zeros(num_reqs_padded, dtype=torch.int32, device="cpu")
+        torch.add(
+            seq_lens_cpu_upper_bound[:num_reqs],
+            step,
+            out=draft_seq_lens_cpu_upper_bound[:num_reqs],
+        )
+        draft_seq_lens_cpu_upper_bound[:num_reqs].clamp_(max=self.max_model_len)
+        if dcp_local_seq_lens is None and self.dcp_size > 1:
+            # Draft steps advance and rewind their own global sequence lengths,
+            # so the target model's DCP-local lengths may already be stale.
+            dcp_local_seq_lens = _base_speculator.prepare_dcp_local_seq_lens(
+                self.input_buffers.dcp_local_seq_lens,
+                self.input_buffers.seq_lens,
+                num_reqs,
+                self.dcp_size,
+                self.block_tables.cp_rank,
+                self.block_tables.cp_interleave,
+            )
+        attn_metadata = _base_speculator.build_attn_metadata(
+            attn_groups=self.attn_groups,
+            num_reqs=num_reqs_padded,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=self.input_buffers.query_start_loc[:num_reqs_padded + 1],
+            query_start_loc_cpu=query_start_loc_cpu,
+            max_query_len=max_query_len,
+            seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
+            dcp_local_seq_lens=(None if dcp_local_seq_lens is None else dcp_local_seq_lens[:num_reqs_padded]),
+            max_seq_len=min(self.draft_max_seq_len, self.max_model_len),
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=self.kv_cache_config,
+            causal=causal,
+            seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
+            positions=self.input_buffers.positions[:num_tokens],
+            is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
+        )
+        return attn_metadata
+
     def _build_attn_metadata(
         self,
         num_reqs: int,
@@ -572,7 +654,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         elif step > 0:
             # Like upstream, draft decode steps carry no prefilling request, so
             # a PCP draft keeps short extends as decodes.
-            is_prefilling = torch.zeros_like(is_prefilling)
+            cache = getattr(self, "_draft_uniform_layout_cache", None)
+            cached_mask = None if cache is None else cache.get("decode_mask")
+            if cached_mask is None:
+                is_prefilling = torch.zeros_like(is_prefilling)
+                if cache is not None:
+                    cache["decode_mask"] = is_prefilling
+            else:
+                is_prefilling = cached_mask
 
         # Upstream's uniform builder calls self._build_attn_metadata, so this
         # single hook also covers graph capture and eager draft decode.
@@ -587,7 +676,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             parallel_config=self.draft_vllm_config.parallel_config,
             offload_kwargs=offload_kwargs,
         ):
-            attn_metadata = super()._build_attn_metadata(
+            build_metadata = (self._build_cached_qsa_decode_metadata if getattr(
+                self, "_draft_uniform_layout_cache", None) is not None else super()._build_attn_metadata)
+            attn_metadata = build_metadata(
                 num_reqs,
                 batch_desc,
                 query_start_loc_np,
