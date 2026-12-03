@@ -7,10 +7,14 @@
 import base64
 import json
 import os
+import subprocess
 import sys
 import urllib.error
+from pathlib import Path
 
 import pytest
+import regex as re
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -148,7 +152,8 @@ def owner_blocked_jobs():
 def run(conclusion="failure", run_id=100, status="completed"):
     return {
         "id": run_id,
-        "name": "E2E",
+        "name": "[CI] Fix a regression",
+        "path": ".github/workflows/pr_test.yaml",
         "event": "pull_request",
         "status": status,
         "conclusion": conclusion,
@@ -158,6 +163,68 @@ def run(conclusion="failure", run_id=100, status="completed"):
     }
 
 
+def workflow_jq(filename, step_id, variable):
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / filename).read_text())
+    script = next(
+        step["run"] for job in workflow["jobs"].values() for step in job.get("steps", []) if step.get("id") == step_id
+    )
+
+    def assignment(name):
+        match = re.search(
+            rf"^\s*{name}=\$\((?:printf|echo)\b.*?\|\s*jq(?:\s+-\w+)*\s+'(.*?)'\)",
+            script,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert match is not None, name
+        return match.group(1)
+
+    program = assignment(variable)
+    if filename == "pr_run_command.yml":
+        program = f"({assignment('RUNS')}) | ({program})"
+    return program
+
+
+@pytest.mark.parametrize(
+    "filename,step_id,variable,status,expected",
+    [
+        ("pr_run_command.yml", "inflight", "ACTIVE", "in_progress", "1"),
+        ("pr_run_command.yml", "inflight", "AWAITING", "action_required", "1"),
+        ("pr_run_command.yml", "inflight", "LAST_CONCLUSION", "completed", "failure"),
+        ("pr_rerun_command.yml", "rerun", "CANDIDATE_RUNS", "completed", "200|E2E|completed|failure|pull_request"),
+        (
+            "pr_ignore_owner_command.yml",
+            "rerun",
+            "RUN",
+            "completed",
+            '{"id":200,"status":"completed","conclusion":"failure"}',
+        ),
+    ],
+)
+def test_command_selectors_identify_runs_by_path(filename, step_id, variable, status, expected):
+    old = run(conclusion="success")
+    old["name"] = "[CI] Previous title"
+    current = run(run_id=200, status=status)
+    current.update(name="[CI] Current title", created_at="2026-11-18T00:00:00Z", updated_at="2026-11-18T00:00:00Z")
+    ignored = run(conclusion="skipped", run_id=300)
+    ignored.update(
+        name="E2E (ignored label): ai-review-passed",
+        display_title="E2E (ignored label): ai-review-passed",
+        created_at="2026-11-19T00:00:00Z",
+        updated_at="2026-11-19T00:00:00Z",
+    )
+    result = subprocess.run(
+        ["jq", "-r", workflow_jq(filename, step_id, variable)],
+        input=json.dumps({"workflow_runs": [old, current, ignored]}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if variable == "RUN":
+        assert json.loads(result.stdout) == json.loads(expected)
+    else:
+        assert result.stdout.strip() == expected
+
+
 def assert_refused(rerun_env, exit_code, substring):
     assert exit_code == 1
     reason = (rerun_env / "ci_gate_failure_reason.txt").read_text(encoding="utf-8")
@@ -165,6 +232,23 @@ def assert_refused(rerun_env, exit_code, substring):
 
 
 class TestApprovedReview:
+    def test_newer_ignored_label_run_does_not_hide_failed_gate(self, rerun_env, monkeypatch):
+        ignored = run(conclusion="success", run_id=101)
+        ignored.update(display_title="E2E (ignored label): ai-review-passed", created_at="2026-11-18T00:00:00Z")
+        fake = _FakeGitHub(runs=[run(), ignored], jobs_by_run={100: owner_blocked_jobs()})
+        fake.install(monkeypatch)
+        assert rerun.main() == 0
+        assert fake.posts == [("failed-jobs", "https://api.github.com/repos/o/r/actions/runs/100/rerun-failed-jobs")]
+
+    def test_only_ignored_label_run_does_not_count_as_ci(self, rerun_env, monkeypatch):
+        ignored = run(conclusion="success")
+        ignored["display_title"] = "E2E (ignored label): model-dataset-download"
+        fake = _FakeGitHub(runs=[ignored])
+        fake.install(monkeypatch)
+        assert rerun.main() == 0
+        assert fake.posts == []
+        assert "no E2E run for" in (rerun_env / "ci_gate_failure_reason.txt").read_text(encoding="utf-8")
+
     def test_mixed_case_review_state_is_normalized(self, rerun_env, monkeypatch):
         # Real payloads are lowercase ("approved"); the script must normalize
         # before comparing against the uppercase REST API states.
@@ -348,6 +432,23 @@ class TestNoopsAndErrors:
 
 
 class TestHelpers:
+    @pytest.mark.parametrize("name", ["E2E", "E2E: Fix a regression", "[CI] Fix a regression"])
+    def test_latest_run_uses_workflow_path_instead_of_run_name(self, monkeypatch, name):
+        eligible = run()
+        eligible["name"] = name
+        other = run(run_id=101)
+        other.update(name="E2E", path=".github/workflows/other.yaml", created_at="2026-11-18T00:00:00Z")
+        _FakeGitHub(runs=[eligible, other]).install(monkeypatch)
+        assert rerun.latest_pull_request_run("o/r", "t0ken", "abc123") == eligible
+
+    @pytest.mark.parametrize("status", ["queued", "in_progress", "completed", "action_required"])
+    def test_latest_pull_request_run_ignores_unrelated_labels(self, monkeypatch, status):
+        eligible = run()
+        ignored = run(run_id=101, status=status)
+        ignored.update(display_title="E2E (ignored label): ai-review-passed", created_at="2026-11-18T00:00:00Z")
+        _FakeGitHub(runs=[eligible, ignored]).install(monkeypatch)
+        assert rerun.latest_pull_request_run("o/r", "t0ken", "abc123") == eligible
+
     @pytest.mark.parametrize(
         "name,expected",
         [
