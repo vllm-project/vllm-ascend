@@ -21,6 +21,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.metadata import Moo
 from .test_mooncake_sfa_config import config as make_config
 
 
+@pytest.fixture(autouse=True)
+def a3_sparse_config(monkeypatch):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: False)
+
+
 @pytest.mark.parametrize("enabled", [None, False, True])
 @pytest.mark.parametrize("consumer", [False, True])
 @pytest.mark.parametrize("component", ["worker", "scheduler"])
@@ -41,14 +46,8 @@ def test_unified_entry_selects_exactly_one_implementation_before_initialization(
         ),
         speculative_config=None,
     )
-    monkeypatch.setattr(ascend_config, "is_950", lambda: False)
-
-    def validated_config(cfg):
-        settings = {} if enabled is None else {"enabled": enabled}
-        resolved = ascend_config.SparseKVOffloadConfig.from_additional_config(cfg, settings)
-        return SimpleNamespace(sparse_kv_offload_config=resolved)
-
-    monkeypatch.setattr(compatible, "init_ascend_config", validated_config)
+    if enabled is not None:
+        config.additional_config["sparse_kv_offload_config"] = {"enabled": enabled}
     suffix = "Worker" if component == "worker" else "Scheduler"
     original = MagicMock()
     specialized = MagicMock()
@@ -78,10 +77,8 @@ def test_unified_entry_selects_exactly_one_implementation_before_initialization(
 def test_v2_without_sparse_offload_preserves_upstream_pull_push_selection(monkeypatch, enabled, use_layerwise, role):
     config = make_config()
     config.kv_transfer_config.kv_connector_extra_config = {"use_layerwise": use_layerwise}
-    sparse_config = None if enabled is None else SimpleNamespace(enabled=enabled)
-    monkeypatch.setattr(
-        compatible, "init_ascend_config", lambda _config: SimpleNamespace(sparse_kv_offload_config=sparse_config)
-    )
+    if enabled is not None:
+        config.additional_config["sparse_kv_offload_config"] = {"enabled": enabled}
     pull, push = MagicMock(), MagicMock()
     monkeypatch.setattr(ordinary, "MooncakePullConnector", pull)
     monkeypatch.setattr(ordinary, "MooncakePushConnector", push)
@@ -97,13 +94,7 @@ def test_v2_without_sparse_offload_preserves_upstream_pull_push_selection(monkey
 def test_v2_sparse_layerwise_mode_is_rejected_before_component_construction(monkeypatch, role):
     config = make_config()
     config.kv_transfer_config.kv_connector_extra_config = {"use_layerwise": True}
-    monkeypatch.setattr(
-        compatible,
-        "init_ascend_config",
-        lambda _config: SimpleNamespace(
-            sparse_kv_offload_config=SimpleNamespace(enabled=True, use_fused_overlap=False)
-        ),
-    )
+    config.additional_config["sparse_kv_offload_config"] = {"enabled": True}
     ordinary_constructor = MagicMock()
     worker, scheduler = MagicMock(), MagicMock()
     monkeypatch.setattr(compatible, "MooncakeConnectorV2", ordinary_constructor)
@@ -122,13 +113,7 @@ def test_v2_sparse_pull_constructs_only_the_specialized_component(monkeypatch, r
     extra = {} if mode is None else {"pull_transfer_mode": mode}
     config = make_config()
     config.kv_transfer_config.kv_connector_extra_config = extra
-    monkeypatch.setattr(
-        compatible,
-        "init_ascend_config",
-        lambda _config: SimpleNamespace(
-            sparse_kv_offload_config=SimpleNamespace(enabled=True, use_fused_overlap=False)
-        ),
-    )
+    config.additional_config["sparse_kv_offload_config"] = {"enabled": True}
     monkeypatch.setattr(
         ordinary.MooncakeBaseConnector, "__init__", lambda self, *_args: setattr(self, "engine_id", "engine")
     )
@@ -153,12 +138,11 @@ def test_v2_sparse_pull_constructs_only_the_specialized_component(monkeypatch, r
 )
 def test_invalid_sparse_combination_fails_before_component_construction(monkeypatch, role, invalid, match):
     config = make_config()
-    config.speculative_config = SimpleNamespace(method="dspark") if invalid == "dspark" else None
-    config.kv_transfer_config.kv_load_failure_policy = "recompute" if invalid == "recompute" else "fail"
-    sparse = SimpleNamespace(enabled=True, use_fused_overlap=invalid == "overlap")
-    monkeypatch.setattr(
-        compatible, "init_ascend_config", lambda _config: SimpleNamespace(sparse_kv_offload_config=sparse)
+    config.speculative_config = (
+        SimpleNamespace(method="dspark", num_speculative_tokens=1) if invalid == "dspark" else None
     )
+    config.kv_transfer_config.kv_load_failure_policy = "recompute" if invalid == "recompute" else "fail"
+    config.additional_config["sparse_kv_offload_config"] = {"enabled": True, "use_fused_overlap": invalid == "overlap"}
     worker, scheduler = MagicMock(), MagicMock()
     monkeypatch.setattr(sparse_worker, "MooncakeSFAConnectorWorker", worker)
     monkeypatch.setattr(sparse_scheduler, "MooncakeSFAConnectorScheduler", scheduler)
@@ -179,10 +163,8 @@ def test_registered_pull_alias_preserves_ordinary_type_or_rejects_sparse(monkeyp
     config = make_config()
     config.kv_transfer_config.kv_connector = "MooncakePullConnector"
     config.kv_transfer_config.kv_connector_extra_config = {"use_layerwise": use_layerwise}
-    sparse = None if enabled is None else SimpleNamespace(enabled=enabled)
-    monkeypatch.setattr(
-        compatible, "init_ascend_config", lambda _config: SimpleNamespace(sparse_kv_offload_config=sparse)
-    )
+    if enabled is not None:
+        config.additional_config["sparse_kv_offload_config"] = {"enabled": enabled}
     monkeypatch.setattr(
         ordinary.MooncakeBaseConnector, "__init__", lambda self, *_: setattr(self, "engine_id", "engine")
     )
@@ -215,10 +197,10 @@ def test_multi_validates_outer_config_before_expanding_mooncake_children(monkeyp
     config = make_config()
     config.kv_transfer_config.kv_connector = "MultiConnector"
     config.kv_transfer_config.has_connector = lambda name: name == connector
-    sparse = SimpleNamespace(enabled=True)
-    init = MagicMock(return_value=SimpleNamespace(sparse_kv_offload_config=sparse))
+    config.additional_config["sparse_kv_offload_config"] = {"enabled": True}
+    parse = MagicMock(wraps=ascend_config.SparseKVOffloadConfig.from_additional_config)
     expand = MagicMock(return_value=[])
-    monkeypatch.setattr(compatible, "init_ascend_config", init)
+    monkeypatch.setattr(ascend_config.SparseKVOffloadConfig, "from_additional_config", parse)
     monkeypatch.setattr(MultiConnector, "_get_connector_classes_and_configs", expand)
     if connector is not None:
         with pytest.raises(ValueError, match="direct connector"):
@@ -226,7 +208,7 @@ def test_multi_validates_outer_config_before_expanding_mooncake_children(monkeyp
         expand.assert_not_called()
     else:
         assert AscendMultiConnector._get_connector_classes_and_configs(config) == []
-        init.assert_not_called()
+        parse.assert_not_called()
         expand.assert_called_once_with(config)
 
 

@@ -1250,7 +1250,11 @@ def test_v18d2_missing_kv_cache_groups_skips_dump(tmp_path: Path):
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize(
     "job_fields",
-    [{"incident_type": "token_repeat"}, {"incident_type": "manual_trigger", "manager_block_ids_by_group": [[]]}],
+    [
+        {"incident_type": "token_repeat", "manager_block_ids_by_group": [[0]]},
+        {"incident_type": "manual_trigger"},
+        {"incident_type": "manual_trigger", "manager_block_ids_by_group": [[]]},
+    ],
 )
 def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_fields):
     from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
@@ -1287,13 +1291,16 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_field
     jobs = [
         {
             "req_id": "r1",
+            "dump_block_table_wave": 1,
             **job_fields,
         }
     ]
     RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
     shard = tmp_path / "kv_cache" / job_fields["incident_type"] / "r1" / "wave_unknown" / dump_rank_tag(runner)
     assert shard.is_dir()
-    assert list(shard.glob("*.pt"))
+    payload = torch.load(next(shard.glob("*.pt")), weights_only=True)
+    assert payload["dump_block_table_wave"] == (2 if job_fields["incident_type"] == "manual_trigger" else 1)
+    assert payload["dump_copy_wave"] == 2
 
 
 def test_v18e_local_stash_drops_when_dump_inactive():
@@ -1576,6 +1583,7 @@ def _dump_ctx(incident, runtime_config, kv_reader, quota, *, req_ids=None) -> Si
         detail={},
         action_overrides={},
         submit_async=lambda job: None,
+        wave_tracker=None,
     )
 
 
@@ -1809,8 +1817,7 @@ def test_v19d_dump_kv_queues_jobs_on_leader():
     job = guard.queue_kv_dump.call_args[0][0]
     assert job["req_id"] == "r1"
     assert job["incident_type"] == "token_repeat"
-    # Arm freezes block_ids so end-of-wave D2H still works after finish/reap.
-    assert job["block_ids"] == [0]
+    assert job["manager_block_ids_by_group"] == [[0]]
 
 
 def test_v19e_queue_fail_refunds_quota():
@@ -2283,7 +2290,7 @@ def test_v26a_after_sample_cpu_does_not_block_return():
     p = _bare_processor()
     snap = AfterSampleCpuSnapshot(
         req_ids=["r1"],
-        has_nonempty_sampled=True,
+        output_ends={"r1": 1},
         skip_req_ids=None,
     )
     logits = Incident(incident_type="logits_finite", req_id="r1")
