@@ -10,13 +10,10 @@ from vllm import envs as vllm_envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheTensor,
     KVQuantMode,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -25,6 +22,11 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendC8AttentionBackendImpl,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -158,6 +160,7 @@ def test_qwen3_attention_adapter_declares_suffix_fia_cache_opt_in(monkeypatch):
         return impl
 
     def _fake_init(self, *, rotary_emb, impl):
+        torch.nn.Module.__init__(self)
         self.head_dim = 128
         self.q_size = 4096
         self.kv_size = 1024

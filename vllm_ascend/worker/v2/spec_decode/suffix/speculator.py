@@ -690,7 +690,8 @@ class SuffixSpeculator(BaseSpeculator):
         seeded = states.seeds_set[req_indices] & (states.temperature.np[req_indices] != 0.0)
         return seeded if seeded.any() else None
 
-    def add_request(self, req_index: int) -> None:
+    def add_request(self, req_index: int, new_req_data: Any = None) -> None:
+        del new_req_data
         if self.enable_adaptive_verification:
             self.new_slots.append(req_index)
 
