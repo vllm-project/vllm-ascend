@@ -315,7 +315,7 @@ jobs:
               # Routing metadata — test_config.yaml is NOT pure data: it
               # defines curated_tests / skip_tests / runner_mapping /
               # partition and directly controls which tests run and on
-              # which runner. Mis-edits here silently change the selection
+              # which runner. Incorrect edits here silently change the selection
               # strategy, so a regular PR must force MODE=all and require
               # ready-precise. A revert PR of a bad config edit can still
               # waive E2E via WAIVABLE_GITHUB_PATHS (see revert_waiver.py).
