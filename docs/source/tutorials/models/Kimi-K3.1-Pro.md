@@ -2200,278 +2200,280 @@ Prefill retains `--max-model-len 1048576` from the 1M template. The high-through
 
 Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Sections 3 and 4](#3-prerequisites). This Decode configuration receives KV through `MooncakeConnectorV2` and uses `PreemptOffloadConnector` with the recompute scheduler, following the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp). The example reserves 16 GiB of CPU offload memory per rank, or 128 GiB per host. Allow for that capacity in host memory and container shared memory; for example, use `--shm-size=256g` in the 950DT Docker command in [Section 4.1](#41-docker-image-installation). See the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for sizing.
 
-#### 5.4.1 Create the Prefill Script {: #541-create-the-prefill-script}
+#### 5.4.1 Create the Engine Templates {: #541-create-the-engine-templates}
 
-Save the following script as `run_ep64_prefill.sh` on P0-P3. It uses the 950DT 1M Prefill settings from [Section 5.2.1](#521-create-the-engine-templates), with the connector's `decode` topology set to DP64 / TP1 / DCP1 for this deployment. Fill in the Prefill IP, NIC, KV/HCCL ports, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, and use the P0 address and the same master port on all four P hosts.
+=== "Prefill"
 
-```bash
-#!/usr/bin/env bash
-set -e
+    Save the following script as `run_ep64_prefill.sh` on P0-P3. It uses the 950DT 1M Prefill settings from [Section 5.2.1](#521-create-the-engine-templates), with the connector's `decode` topology set to DP64 / TP1 / DCP1 for this deployment. Fill in the Prefill IP, NIC, KV/HCCL ports, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, and use the P0 address and the same master port on all four P hosts.
 
-API_PORT="<PREFILL_API_PORT>"
-NODE_RANK="<PREFILL_NODE_RANK>"
-MASTER_ADDR="<PREFILL_MASTER_IP>"
-MASTER_PORT="<PREFILL_MASTER_PORT>"
+    ```bash
+    #!/usr/bin/env bash
+    set -e
 
-unset ftp_proxy FTP_PROXY
-unset https_proxy HTTPS_PROXY
-unset http_proxy HTTP_PROXY
+    API_PORT="<PREFILL_API_PORT>"
+    NODE_RANK="<PREFILL_NODE_RANK>"
+    MASTER_ADDR="<PREFILL_MASTER_IP>"
+    MASTER_PORT="<PREFILL_MASTER_PORT>"
 
-nic_name="<PREFILL_NIC_NAME>"
-local_ip="<PREFILL_LOCAL_IP>"
-KV_PORT="<PREFILL_KV_PORT>"
-ENGINE_ID="<PREFILL_ENGINE_ID>"
-# Absolute local directory of the target checkpoint; see Section 3.1.
-MODEL_PATH="<YOUR_MODEL_PATH>"
-DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
+    unset ftp_proxy FTP_PROXY
+    unset https_proxy HTTPS_PROXY
+    unset http_proxy HTTP_PROXY
 
-headless_args=()
-if (( NODE_RANK > 0 )); then
-    headless_args=(--headless)
-fi
+    nic_name="<PREFILL_NIC_NAME>"
+    local_ip="<PREFILL_LOCAL_IP>"
+    KV_PORT="<PREFILL_KV_PORT>"
+    ENGINE_ID="<PREFILL_ENGINE_ID>"
+    # Absolute local directory of the target checkpoint; see Section 3.1.
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export HCCL_IF_IP="$local_ip"
-export VLLM_HOST_IP="$local_ip"
-export GLOO_SOCKET_IFNAME="$nic_name"
-export TP_SOCKET_IFNAME="$nic_name"
-export HCCL_SOCKET_IFNAME="$nic_name"
-export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-export VLLM_RPC_TIMEOUT=3600000
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export HCCL_EXEC_TIMEOUT=2040
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_BUFFSIZE=2000
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=10
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export TASK_QUEUE_ENABLE=1
+    headless_args=()
+    if (( NODE_RANK > 0 )); then
+        headless_args=(--headless)
+    fi
 
-SPECULATIVE_CONFIG="$(
-  printf \
-  '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
-  "$DRAFT_MODEL_PATH"
-)"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_IF_IP="$local_ip"
+    export VLLM_HOST_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name"
+    export TP_SOCKET_IFNAME="$nic_name"
+    export HCCL_SOCKET_IFNAME="$nic_name"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export VLLM_RPC_TIMEOUT=3600000
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export HCCL_EXEC_TIMEOUT=2040
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_BUFFSIZE=2000
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export TASK_QUEUE_ENABLE=1
 
-export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-export VLLM_USE_V2_MODEL_RUNNER=1
-export VLLM_PP_LAYER_PARTITION=24,24,24,21
-export VLLM_SSM_CONV_STATE_LAYOUT=SD
+    SPECULATIVE_CONFIG="$(
+      printf \
+      '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+      "$DRAFT_MODEL_PATH"
+    )"
 
-vllm serve "$MODEL_PATH" \
-    --use-replayssm \
-    --host 0.0.0.0 \
-    --port "$API_PORT" \
-    --data-parallel-size "1" \
-    --tensor-parallel-size "1" \
-    --prefill-context-parallel-size 8 \
-    --decode-context-parallel-size 8 \
-    --nnodes 4 \
-    --node-rank "$NODE_RANK" \
-    --master-addr "$MASTER_ADDR" \
-    --master-port "$MASTER_PORT" \
-    --pipeline-parallel-size 4 \
-    "${headless_args[@]}" \
-    --block-size 1536 \
-    --cp-kv-cache-interleave-size 1536 \
-    --served-model-name kimi-k3.1-pro \
-    --allowed-local-media-path / \
-    --trust-remote-code \
-    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-    --enable-expert-parallel \
-    --max-num-seqs 64 \
-    --max-model-len 1048576 \
-    --max-num-batched-tokens 24576 \
-    --gpu-memory-utilization 0.90 \
-    --num-gpu-blocks-override 246 \
-    --enable-prefix-caching \
-    --kv-cache-dtype fp8 \
-    --quantization ascend \
-    --attention_config.indexer_kv_dtype fp8 \
-    --tokenizer-mode kimi_k3 \
-    --enable-auto-tool-choice \
-    --reasoning-parser kimi_k3 \
-    --tool-call-parser kimi_k3 \
-    --mm-processor-cache-gb 0 \
-    --mm-encoder-tp-mode data \
-    --enforce-eager \
-    --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
-    --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
-    --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_role": "kv_producer",
-        "kv_port": "'"$KV_PORT"'",
-        "engine_id": "'"$ENGINE_ID"'",
-        "kv_connector_extra_config": {
-            "prefill": {
-                "pp_size": 4,
-                "pcp_size": 8,
-                "dcp_size": 8,
-                "dp_size": 1,
-                "tp_size": 1
-            },
-            "decode": {
-                "dp_size": 64,
-                "pp_size": 1,
-                "pcp_size": 1,
-                "dcp_size": 1,
-                "tp_size": 1
+    export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_PP_LAYER_PARTITION=24,24,24,21
+    export VLLM_SSM_CONV_STATE_LAYOUT=SD
+
+    vllm serve "$MODEL_PATH" \
+        --use-replayssm \
+        --host 0.0.0.0 \
+        --port "$API_PORT" \
+        --data-parallel-size "1" \
+        --tensor-parallel-size "1" \
+        --prefill-context-parallel-size 8 \
+        --decode-context-parallel-size 8 \
+        --nnodes 4 \
+        --node-rank "$NODE_RANK" \
+        --master-addr "$MASTER_ADDR" \
+        --master-port "$MASTER_PORT" \
+        --pipeline-parallel-size 4 \
+        "${headless_args[@]}" \
+        --block-size 1536 \
+        --cp-kv-cache-interleave-size 1536 \
+        --served-model-name kimi-k3.1-pro \
+        --allowed-local-media-path / \
+        --trust-remote-code \
+        --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+        --enable-expert-parallel \
+        --max-num-seqs 64 \
+        --max-model-len 1048576 \
+        --max-num-batched-tokens 24576 \
+        --gpu-memory-utilization 0.90 \
+        --num-gpu-blocks-override 246 \
+        --enable-prefix-caching \
+        --kv-cache-dtype fp8 \
+        --quantization ascend \
+        --attention_config.indexer_kv_dtype fp8 \
+        --tokenizer-mode kimi_k3 \
+        --enable-auto-tool-choice \
+        --reasoning-parser kimi_k3 \
+        --tool-call-parser kimi_k3 \
+        --mm-processor-cache-gb 0 \
+        --mm-encoder-tp-mode data \
+        --enforce-eager \
+        --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+        --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_producer",
+            "kv_port": "'"$KV_PORT"'",
+            "engine_id": "'"$ENGINE_ID"'",
+            "kv_connector_extra_config": {
+                "prefill": {
+                    "pp_size": 4,
+                    "pcp_size": 8,
+                    "dcp_size": 8,
+                    "dp_size": 1,
+                    "tp_size": 1
+                },
+                "decode": {
+                    "dp_size": 64,
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1,
+                    "tp_size": 1
+                }
             }
-        }
-    }' \
-    --speculative-config "$SPECULATIVE_CONFIG"
-```
+        }' \
+        --speculative-config "$SPECULATIVE_CONFIG"
+    ```
 
-#### 5.4.2 Create the Decode Script {: #542-create-the-decode-script}
+=== "Decode"
 
-Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode coordinator IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
+    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode coordinator IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
+    ```bash
+    #!/usr/bin/env bash
+    set -euo pipefail
 
-NODE_RANK="${1:?Usage: bash run_ep64_decode.sh <node-index-0-7>}"
-if [[ ! "$NODE_RANK" =~ ^[0-7]$ ]]; then
-    printf 'Decode node index must be between 0 and 7.\n' >&2
-    exit 2
-fi
-FIRST_DP_RANK=$((NODE_RANK * 8))
-local_ip="<LOCAL_IP>"
-nic_name="<NIC_NAME>"
-MASTER_ADDR="<DECODE_MASTER_IP>"
-MODEL_PATH="<YOUR_MODEL_PATH>"
-DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
+    NODE_RANK="${1:?Usage: bash run_ep64_decode.sh <node-index-0-7>}"
+    if [[ ! "$NODE_RANK" =~ ^[0-7]$ ]]; then
+        printf 'Decode node index must be between 0 and 7.\n' >&2
+        exit 2
+    fi
+    FIRST_DP_RANK=$((NODE_RANK * 8))
+    local_ip="<LOCAL_IP>"
+    nic_name="<NIC_NAME>"
+    MASTER_ADDR="<DECODE_MASTER_IP>"
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
-unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
-unset ALL_PROXY all_proxy VLLM_PP_LAYER_PARTITION
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export HCCL_IF_IP="$local_ip"
-export VLLM_HOST_IP="$local_ip"
-export GLOO_SOCKET_IFNAME="$nic_name"
-export TP_SOCKET_IFNAME="$nic_name"
-export HCCL_SOCKET_IFNAME="$nic_name"
-export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-export VLLM_RPC_TIMEOUT=3600000
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export VLLM_ENGINE_READY_TIMEOUT_S=7200
-export HCCL_EXEC_TIMEOUT=2040
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_BUFFSIZE=800
-export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=10
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export TASK_QUEUE_ENABLE=1
-export VLLM_USE_V2_MODEL_RUNNER=1
-export VLLM_SSM_CONV_STATE_LAYOUT=SD
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
+    unset ALL_PROXY all_proxy VLLM_PP_LAYER_PARTITION
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_IF_IP="$local_ip"
+    export VLLM_HOST_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name"
+    export TP_SOCKET_IFNAME="$nic_name"
+    export HCCL_SOCKET_IFNAME="$nic_name"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export VLLM_RPC_TIMEOUT=3600000
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_ENGINE_READY_TIMEOUT_S=7200
+    export HCCL_EXEC_TIMEOUT=2040
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_BUFFSIZE=800
+    export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export TASK_QUEUE_ENABLE=1
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_SSM_CONV_STATE_LAYOUT=SD
 
-SPECULATIVE_CONFIG="$(
-    printf \
-    '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
-    "$DRAFT_MODEL_PATH"
-)"
+    SPECULATIVE_CONFIG="$(
+        printf \
+        '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+        "$DRAFT_MODEL_PATH"
+    )"
 
-vllm serve "$MODEL_PATH" \
-    --host 0.0.0.0 \
-    --port 18564 \
-    --distributed-executor-backend mp \
-    --data-parallel-backend mp \
-    --data-parallel-address "$MASTER_ADDR" \
-    --data-parallel-rpc-port 22564 \
-    --data-parallel-size 64 \
-    --data-parallel-size-local 8 \
-    --data-parallel-start-rank "$FIRST_DP_RANK" \
-    --data-parallel-multi-port-external-lb \
-    --api-server-count 1 \
-    --data-parallel-supervisor-port 18572 \
-    --tensor-parallel-size 1 \
-    --decode-context-parallel-size 1 \
-    --prefill-context-parallel-size 1 \
-    --pipeline-parallel-size 1 \
-    --enable-expert-parallel \
-    --enable-ep-weight-filter \
-    --safetensors-load-strategy lazy \
-    --served-model-name kimi-k3.1-pro \
-    --allowed-local-media-path / \
-    --trust-remote-code \
-    --max-num-seqs 8 \
-    --max-model-len 143360 \
-    --max-num-batched-tokens 128 \
-    --kv-cache-memory-bytes 35433480192 \
-    --gpu-memory-utilization 0.93 \
-    --enable-prefix-caching \
-    --block-size 1536 \
-    --cp-kv-cache-interleave-size 1536 \
-    --kv-cache-dtype fp8 \
-    --quantization ascend \
-    --attention-config '{"indexer_kv_dtype":"fp8"}' \
-    --tokenizer-mode kimi_k3 \
-    --mm-processor-cache-gb 0 \
-    --mm-encoder-tp-mode data \
-    --skip-mm-profiling \
-    --no-mm-device-do-normalize \
-    --enable-auto-tool-choice \
-    --reasoning-parser kimi_k3 \
-    --tool-call-parser kimi_k3 \
-    --use-replayssm \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":32}' \
-    --speculative-config "$SPECULATIVE_CONFIG" \
-    --additional-config '{
-        "finegrained_tp_config": {
-            "qkv_iproj_tensor_parallel_size": 8,
-            "gproj_tensor_parallel_size": 8,
-            "oproj_tensor_parallel_size": 8,
-            "mlp_tensor_parallel_size": 8,
-            "embedding_tensor_parallel_size": 8,
-            "lmhead_tensor_parallel_size": 8,
-            "shared_expert_tensor_parallel_size": 8
-        },
-        "enable_mlapo": true,
-        "enable_shared_expert_dp": false,
-        "multistream_overlap_shared_expert": true,
-        "scheduler_config": {
-            "recompute_scheduler_enable": true
-        }
-    }' \
-    --kv-transfer-config '{
-        "kv_connector": "MultiConnector",
-        "kv_role": "kv_consumer",
-        "kv_connector_extra_config": {
-            "connectors": [
-                {
-                    "kv_connector": "MooncakeConnectorV2",
-                    "kv_role": "kv_consumer",
-                    "kv_port": "30300",
-                    "kv_connector_extra_config": {
-                        "prefill": {
-                            "dp_size": 1,
-                            "tp_size": 1,
-                            "pp_size": 4,
-                            "pcp_size": 8,
-                            "dcp_size": 8
-                        },
-                        "decode": {
-                            "dp_size": 64,
-                            "tp_size": 1,
-                            "pp_size": 1,
-                            "pcp_size": 1,
-                            "dcp_size": 1
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port 18564 \
+        --distributed-executor-backend mp \
+        --data-parallel-backend mp \
+        --data-parallel-address "$MASTER_ADDR" \
+        --data-parallel-rpc-port 22564 \
+        --data-parallel-size 64 \
+        --data-parallel-size-local 8 \
+        --data-parallel-start-rank "$FIRST_DP_RANK" \
+        --data-parallel-multi-port-external-lb \
+        --api-server-count 1 \
+        --data-parallel-supervisor-port 18572 \
+        --tensor-parallel-size 1 \
+        --decode-context-parallel-size 1 \
+        --prefill-context-parallel-size 1 \
+        --pipeline-parallel-size 1 \
+        --enable-expert-parallel \
+        --enable-ep-weight-filter \
+        --safetensors-load-strategy lazy \
+        --served-model-name kimi-k3.1-pro \
+        --allowed-local-media-path / \
+        --trust-remote-code \
+        --max-num-seqs 8 \
+        --max-model-len 143360 \
+        --max-num-batched-tokens 128 \
+        --kv-cache-memory-bytes 35433480192 \
+        --gpu-memory-utilization 0.93 \
+        --enable-prefix-caching \
+        --block-size 1536 \
+        --cp-kv-cache-interleave-size 1536 \
+        --kv-cache-dtype fp8 \
+        --quantization ascend \
+        --attention-config '{"indexer_kv_dtype":"fp8"}' \
+        --tokenizer-mode kimi_k3 \
+        --mm-processor-cache-gb 0 \
+        --mm-encoder-tp-mode data \
+        --skip-mm-profiling \
+        --no-mm-device-do-normalize \
+        --enable-auto-tool-choice \
+        --reasoning-parser kimi_k3 \
+        --tool-call-parser kimi_k3 \
+        --use-replayssm \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":32}' \
+        --speculative-config "$SPECULATIVE_CONFIG" \
+        --additional-config '{
+            "finegrained_tp_config": {
+                "qkv_iproj_tensor_parallel_size": 8,
+                "gproj_tensor_parallel_size": 8,
+                "oproj_tensor_parallel_size": 8,
+                "mlp_tensor_parallel_size": 8,
+                "embedding_tensor_parallel_size": 8,
+                "lmhead_tensor_parallel_size": 8,
+                "shared_expert_tensor_parallel_size": 8
+            },
+            "enable_mlapo": true,
+            "enable_shared_expert_dp": false,
+            "multistream_overlap_shared_expert": true,
+            "scheduler_config": {
+                "recompute_scheduler_enable": true
+            }
+        }' \
+        --kv-transfer-config '{
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {
+                "connectors": [
+                    {
+                        "kv_connector": "MooncakeConnectorV2",
+                        "kv_role": "kv_consumer",
+                        "kv_port": "30300",
+                        "kv_connector_extra_config": {
+                            "prefill": {
+                                "dp_size": 1,
+                                "tp_size": 1,
+                                "pp_size": 4,
+                                "pcp_size": 8,
+                                "dcp_size": 8
+                            },
+                            "decode": {
+                                "dp_size": 64,
+                                "tp_size": 1,
+                                "pp_size": 1,
+                                "pcp_size": 1,
+                                "dcp_size": 1
+                            }
+                        }
+                    },
+                    {
+                        "kv_connector": "PreemptOffloadConnector",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {
+                            "cpu_bytes_to_use_per_rank": 17179869184
                         }
                     }
-                },
-                {
-                    "kv_connector": "PreemptOffloadConnector",
-                    "kv_role": "kv_consumer",
-                    "kv_connector_extra_config": {
-                        "cpu_bytes_to_use_per_rank": 17179869184
-                    }
-                }
-            ]
-        }
-    }'
-```
+                ]
+            }
+        }'
+    ```
 
-#### 5.4.3 Start the Engines and Proxy {: #543-start-the-engines-and-proxy}
+#### 5.4.2 Start the Engines and Proxy {: #542-start-the-engines-and-proxy}
 
 Start P0 first, then P1-P3. Run the Prefill script directly on each P host after setting its `NODE_RANK`; P1-P3 automatically use `--headless`, and only P0 exposes the Prefill API.
 
