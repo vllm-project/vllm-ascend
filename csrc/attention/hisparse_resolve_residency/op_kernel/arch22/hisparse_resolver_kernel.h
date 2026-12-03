@@ -1100,7 +1100,7 @@ public:
                             hostTile.SetValue(i, host);
                             count += device >= 0;
                         }
-                        }
+                    }
                     if (!emitInline) continue;
                     Store(d.pointers[8], int64_t(row) * topk + base, outTile, extent);
                     Store(hostOut, int64_t(row) * topk + base, hostTile, extent);
