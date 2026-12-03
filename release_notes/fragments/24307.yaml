@@ -1,0 +1,4 @@
+pr: 24307
+entries:
+  - category: bugfix
+    text: Fixed a missing MTP layer error when GLM-5.3-Flash draft weights are updated in batches over HCCL or NPU IPC.
