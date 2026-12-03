@@ -23,8 +23,6 @@ MAX_FUSED_C8_READ_ROWS = 4096
 MAX_FUSED_C8_WRITE_TOKENS = 4096
 # 512 captured decode tokens with 16 index heads fit in this bound.
 MAX_FUSED_INDEXPOOL_ROWS = 8192
-# Bound the vector kernel to the decode tensor sizes measured on 950DT.
-MAX_FUSED_OUTPUT_GATE_ELEMENTS = 96 * 2048
 # Equal-width CANN shapes verified on 950DT at TP8.
 BATCH_VERIFY_MAX_QUERIES = 6
 BATCH_VERIFY_SWA_SHAPE = (8, 512)

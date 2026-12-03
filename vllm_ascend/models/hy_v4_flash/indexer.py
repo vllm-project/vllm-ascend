@@ -444,12 +444,12 @@ BUDGET = 511
 COPY_GROUPS = 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["end_group"])
 def _refresh_pages(
     cache,
     pages,
     table,
-    END: tl.constexpr,
+    end_group,
     ROW_WIDTH: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     COPY_GROUPS: tl.constexpr = 16,
@@ -458,7 +458,7 @@ def _refresh_pages(
 ):
     group = tl.program_id(0) * COPY_GROUPS + tl.arange(0, COPY_GROUPS)
     lane = tl.arange(0, WIDTH)
-    live = group < END
+    live = group < end_group
     address = pool_key_addresses(table, group, lane, live, ROW_WIDTH, PAGE_SIZE, RATIO, WIDTH // RATIO)
     block = tl.load(table + group // (PAGE_SIZE // RATIO), live, 0).to(tl.int64)
     row = block * (PAGE_SIZE // RATIO) + group % (PAGE_SIZE // RATIO)
@@ -466,22 +466,22 @@ def _refresh_pages(
     tl.store(pages + row[:, None] * WIDTH + lane[None, :], key, live[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["count"])
 def _write_pages(
     keys,
     pages,
     table,
     first,
     end,
-    COUNT: tl.constexpr,
+    count,
     PAGE_SIZE: tl.constexpr,
     COPY_GROUPS: tl.constexpr = 16,
     WIDTH: tl.constexpr = 128,
     RATIO: tl.constexpr = 4,
 ):
-    row = tl.arange(0, COPY_GROUPS)
+    row = tl.program_id(0) * COPY_GROUPS + tl.arange(0, COPY_GROUPS)
     group = tl.load(first) + row
-    live = (row < COUNT) & (group < tl.load(end))
+    live = (row < count) & (group < tl.load(end))
     lane = tl.arange(0, WIDTH)
     block = tl.load(table + group // (PAGE_SIZE // RATIO), live, 0).to(tl.int64)
     target = block * (PAGE_SIZE // RATIO) + group % (PAGE_SIZE // RATIO)
@@ -498,16 +498,21 @@ def refresh_pages(cache, pages, table, block_size, sequence_length):
 
 
 def write_pages(keys, pages, table, first, end, block_size):
-    _write_pages[(1,)](keys, pages, table, first, end, keys.shape[0], block_size, num_warps=1)
+    count = keys.shape[0]
+    if count:
+        _write_pages[(triton.cdiv(count, COPY_GROUPS),)](keys, pages, table, first, end, count, block_size, num_warps=1)
 
 
 def select_pages(query, weights, pages, table, visible, max_groups):
     import cann_ops_transformer  # noqa: F401 - register native operators lazily
 
     batch, queries = visible.shape
-    lengths = visible[:, -1].clamp_min(0).div(RATIO, rounding_mode="floor").to(torch.int32)
-    residual = visible[:, -1].clamp_min(0).remainder(RATIO).to(torch.int32)
-    lengths = lengths.clamp_min(BUDGET + 1)
+    # CANN aligns Q to the right edge of the captured query window. A trailing
+    # padded query still occupies a slot in that window.
+    offsets = torch.arange(queries - 1, -1, -1, device=visible.device)
+    right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
+    lengths = (right_edge // RATIO).to(torch.int32).clamp_min(BUDGET + 1)
+    residual = (right_edge % RATIO).to(torch.int32)
     metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
         16,
         1,

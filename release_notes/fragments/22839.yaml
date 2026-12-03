@@ -14,10 +14,18 @@ entries:
       - 950DT
   - category: performance
     text: >-
-      Supported HY4 Flash PD Decode batches on Ascend 950DT automatically use
+      HY4 Flash PD Decode on Ascend 950DT processes up to eight requests per tile for
       paged IndexPool selection and compact C8 attention to reduce score and
       KV intermediates. Dedicated eager Prefill selects fused input preparation
       and W4A8_MXFP routed-expert activation quantization for eligible batches.
+    model: hy4-flash
+    hardware:
+      - 950DT
+  - category: bugfix
+    text: >-
+      HY4 Flash Decode on Ascend 950DT retains the full sparse index history
+      for live queries when speculative batches end with padding or update
+      more than sixteen index groups at once.
     model: hy4-flash
     hardware:
       - 950DT

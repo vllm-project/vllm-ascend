@@ -60,7 +60,6 @@ from .attention_ops import (
     BF16_QUERY_PROJECTION_LAYER,
     MAX_FUSED_C8_READ_ROWS,
     MAX_FUSED_C8_WRITE_TOKENS,
-    MAX_FUSED_OUTPUT_GATE_ELEMENTS,
     POSITION_LANES,
     _head_bmm,
     fused_output_gate,
@@ -450,8 +449,9 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             and getattr(self.o_proj, "custom_op", None) is None
             and value.device.type == "npu"
             and value.dtype == torch.bfloat16
-            and value.shape[-1] in (1024, 2048)
-            and 0 < value.numel() <= MAX_FUSED_OUTPUT_GATE_ELEMENTS
+            and value.ndim == 2
+            and value.numel() > 0
+            and value.shape[-1] % 64 == 0
         )
 
     def _project_output_gate(self, hidden_states: torch.Tensor, fuse_gate: bool) -> torch.Tensor:

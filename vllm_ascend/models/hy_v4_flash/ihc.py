@@ -128,16 +128,17 @@ def first_ihc_post(hidden, embedding, post):
 
 logger = init_logger_ascend(__name__)
 
-_PRECISE_DECODE_MEAN_GROUPS = {6: 4, 12: 8, 18: 16, 24: 8, 48: 16}
+# CANN 9.3 ReduceMean on contiguous FP32 width 12288 changes reduction
+# order with the number of outer rows. These tile sizes reproduce one row
+# bit for bit on 950DT. Any request count can be composed from them.
+_PRECISE_MEAN_TILE_ROWS = (126, 84, 63, 28, 18, 9, 6, 2, 1)
 _FUSED_PRE_CHANNELS = 4
 _FUSED_PRE_HIDDEN_SIZE = 3072
-_FUSED_PRE_MAX_TOKENS = 48
-_FUSED_PRE_QUERY_COUNT = 6
 _FUSED_PRE_GATE_BLOCK = 128
 _FUSED_PRE_WEIGHT_BLOCK = 1024
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _ihc_pre_gate_logits_kernel(
     mixes,
     inverse_rms,
@@ -145,14 +146,14 @@ def _ihc_pre_gate_logits_kernel(
     bias,
     pre_logits,
     post_logits,
-    TOKENS: tl.constexpr,
+    tokens,
     CHANNELS: tl.constexpr,
     MIX_ROW_STRIDE: tl.constexpr,
     MIX_COL_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    live = offset < TOKENS * CHANNELS
+    live = offset < tokens * CHANNELS
     token = offset // CHANNELS
     channel = offset % CHANNELS
     inverse = tl.load(inverse_rms + token, live, 0.0)
@@ -169,14 +170,14 @@ def _ihc_pre_gate_logits_kernel(
     tl.store(post_logits + offset, post, live)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _ihc_pre_weighted_channels_kernel(
     hidden,
     pre_probability,
     post_probability,
     weighted,
     post_gates,
-    TOKENS: tl.constexpr,
+    tokens,
     CHANNELS: tl.constexpr,
     HIDDEN_SIZE: tl.constexpr,
     MAGNITUDE: tl.constexpr,
@@ -185,15 +186,15 @@ def _ihc_pre_weighted_channels_kernel(
     BLOCK: tl.constexpr,
 ):
     offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    live = offset < TOKENS * CHANNELS * HIDDEN_SIZE
+    live = offset < tokens * CHANNELS * HIDDEN_SIZE
     channel_row = offset // HIDDEN_SIZE
     probability = tl.load(pre_probability + channel_row, live, 0.0)
     value = tl.load(hidden + offset, live, 0.0).to(tl.float32)
     tl.store(weighted + offset, (probability + EPSILON) * value, live)
-    # One program writes each post gate once, outside the hidden-width grid.
-    if tl.program_id(0) == 0:
-        gate = tl.arange(0, GATE_BLOCK)
-        gate_live = gate < TOKENS * CHANNELS
+    gate_start = tl.program_id(0) * GATE_BLOCK
+    if gate_start < tokens * CHANNELS:
+        gate = gate_start + tl.arange(0, GATE_BLOCK)
+        gate_live = gate < tokens * CHANNELS
         post_gate_probability = tl.load(post_probability + gate, gate_live, 0.0)
         tl.store(post_gates + gate, MAGNITUDE * post_gate_probability + EPSILON, gate_live)
 
@@ -235,7 +236,7 @@ def fused_ihc_pre_tail(hidden, mixes, inverse_rms, scales, bias, magnitude, epsi
         width,
         magnitude,
         epsilon,
-        triton.next_power_of_2(tokens * channels),
+        _FUSED_PRE_GATE_BLOCK,
         _FUSED_PRE_WEIGHT_BLOCK,
         num_warps=1,
         enable_fp_fusion=False,
@@ -291,15 +292,21 @@ def _parallel_precise_mean(squares, means, rows, workers):
     """Keep each original single-row CANN mean, using independent output rows."""
     if means is None:
         means = torch.empty((squares.shape[0], 1), dtype=squares.dtype, device=squares.device)
-    count = squares.shape[0]
-    complete_rows = rows == list(range(count))
-    group = _PRECISE_DECODE_MEAN_GROUPS.get(count) if complete_rows and squares.is_contiguous() else None
-    if group is not None:
-        logger.info_once("HYV4 Decode groups precise iHC row reductions.")
-        logger.info_once("HYV4 Decode uses larger exact iHC mean groups on one stream.")
-        for start in range(0, count, group):
-            stop = min(start + group, count)
-            torch.mean(squares[start:stop], dim=-1, keepdim=True, out=means[start:stop])
+    if squares.is_contiguous():
+        # Keep single-row FP32 reduction order, including mixed/padded batches.
+        # Only consecutive precise rows may share a CANN operation.
+        at = 0
+        while at < len(rows):
+            end = at + 1
+            while end < len(rows) and rows[end] == rows[end - 1] + 1:
+                end += 1
+            start, limit = rows[at], rows[end - 1] + 1
+            for size in _PRECISE_MEAN_TILE_ROWS:
+                while start + size <= limit:
+                    stop = start + size
+                    torch.mean(squares[start:stop], dim=-1, keepdim=True, out=means[start:stop])
+                    start = stop
+            at = end
         return means
 
     main = torch.npu.current_stream()
@@ -307,16 +314,10 @@ def _parallel_precise_mean(squares, means, rows, workers):
     for stream in workers:
         stream.wait_stream(main)
     streams = (main, *workers)
-    # These complete-row batches use the same CANN FP32 reduction order as one row.
-    group = 4 if count in (6, 12, 18, 24, 30, 48) and complete_rows else 1
-    if group > 1:
-        logger.info_once("HYV4 Decode groups precise iHC row reductions.")
-    starts = range(0, count, group) if group > 1 else rows
     for offset, stream in enumerate(streams):
         with torch.npu.stream(stream):
-            for start in starts[offset :: len(streams)]:
-                stop = min(start + group, count)
-                torch.mean(squares[start:stop], dim=-1, keepdim=True, out=means[start:stop])
+            for row in rows[offset :: len(streams)]:
+                torch.mean(squares[row : row + 1], dim=-1, keepdim=True, out=means[row : row + 1])
     for stream in workers:
         main.wait_stream(stream)
     return means
@@ -403,8 +404,7 @@ class FlashHCPreLayer(HYV4HCPreLayer):
             or x.ndim != 3
             or not x.is_contiguous()
             or x.shape[1:] != (_FUSED_PRE_CHANNELS, _FUSED_PRE_HIDDEN_SIZE)
-            or not 0 < x.shape[0] <= _FUSED_PRE_MAX_TOKENS
-            or x.shape[0] % _FUSED_PRE_QUERY_COUNT
+            or x.shape[0] == 0
             or self.hc_mult != _FUSED_PRE_CHANNELS
         ):
             return False
