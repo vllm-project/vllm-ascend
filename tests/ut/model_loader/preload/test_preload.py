@@ -842,18 +842,19 @@ def test_copy_release_is_not_counted_as_negative_engine_memory(monkeypatch, resi
 
 
 @pytest.mark.parametrize(
-    "failure,producer_status,observed_release,correction",
+    "failure,producer_status,initial_free,observed_release,correction",
     [
-        ("unavailable", "exited", 300, 300),
-        ("unavailable", "exited", 500, 500),
-        ("unavailable", "zombie", 80, 80),
-        ("unavailable", "exited", 0, 0),
-        ("mismatch", "running", 100, 0),
-        ("mismatch", None, 100, 0),
+        ("unavailable", "exited", 200, 300, 300),
+        ("unavailable", "exited", 200, 500, 500),
+        ("unavailable", "zombie", 600, 80, 80),
+        ("unavailable", "exited", 600, 0, 0),
+        ("mismatch", "running", 600, 0, 0),
+        ("mismatch", "running", 400, 0, 0),
+        ("mismatch", None, 600, 100, 0),
     ],
 )
-def test_zero_copy_fallback_reconciles_only_released_memory(
-    valid_config, monkeypatch, failure, producer_status, observed_release, correction
+def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
+    valid_config, monkeypatch, failure, producer_status, initial_free, observed_release, correction
 ):
     from contextlib import contextmanager, nullcontext
 
@@ -886,7 +887,9 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
     model = torch.nn.Module()
     private_weights = 120
     runtime_memory = 10
-    after_disk_load = SimpleNamespace(non_torch_memory=800)
+    total_memory = 2000
+    initial_non_torch = total_memory - initial_free
+    after_disk_load = SimpleNamespace(non_torch_memory=initial_non_torch)
 
     def disk_load(*args):
         # No release at fallback entry. HBM changes while loading from disk.
@@ -905,7 +908,9 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
     def profile(snapshot, weights_memory):
         yield SimpleNamespace(
             before_profile=SimpleNamespace(torch_peak=private_weights),
-            after_profile=SimpleNamespace(free_memory=200 + observed_release - private_weights - runtime_memory),
+            after_profile=SimpleNamespace(
+                free_memory=initial_free + observed_release - private_weights - runtime_memory
+            ),
             non_torch_increase=after_disk_load.non_torch_memory + runtime_memory - snapshot.non_torch_memory,
             weights_memory=weights_memory,
         )
@@ -917,8 +922,8 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
     valid_config.attention_config = SimpleNamespace(hisparse_config=None)
     valid_config.kv_transfer_config = None
     valid_config.cache_config.kv_cache_memory_bytes = None
-    valid_config.cache_config.gpu_memory_utilization = 0.45
-    valid_config.cache_config.resolved_gpu_memory_utilization = 0.45
+    valid_config.cache_config.gpu_memory_utilization = 0.225
+    valid_config.cache_config.resolved_gpu_memory_utilization = 0.225
     valid_config.cache_config.enable_extensible_kv_cache = False
     instance.vllm_config = valid_config
     instance.parallel_config = valid_config.parallel_config
@@ -937,9 +942,13 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
             is_running=Mock(return_value=producer_status != "exited"), status=Mock(return_value=producer_status)
         )
     instance.init_snapshot = SimpleNamespace(
-        free_memory=200, total_memory=1000, cuda_memory=800, non_torch_memory=800, device_=instance.device
+        free_memory=initial_free,
+        total_memory=total_memory,
+        cuda_memory=initial_non_torch,
+        non_torch_memory=initial_non_torch,
+        device_=instance.device,
     )
-    instance.requested_memory = 150
+    instance.requested_memory = worker.request_memory(instance.init_snapshot, instance.cache_config, external_bytes)
     instance._scale_kv_cache_memory_for_multi_group = lambda size: size
     instance._apply_kv_offload_decode_memory_constraints = lambda size: size
     instance._kvpp_cache_allocation_plan = None
@@ -947,21 +956,33 @@ def test_zero_copy_fallback_reconciles_only_released_memory(
     monkeypatch.setattr(worker, "maybe_apply_startup_plan", lambda _: None)
     monkeypatch.setattr(worker, "memory_profiling", profile)
 
-    instance.load_model()
-    kv_bytes = instance.determine_available_memory()
+    disk_snapshot = SimpleNamespace(
+        free_memory=initial_free + correction, total_memory=total_memory, device_=instance.device
+    )
+    if disk_snapshot.free_memory < 450:
+        with pytest.raises(ValueError, match="Free memory"):
+            worker.request_memory(disk_snapshot, instance.cache_config)
+        with pytest.raises(ValueError, match="Free memory"):
+            instance.load_model()
+        instance.model_runner.profile_run.assert_not_called()
+    else:
+        disk_budget = worker.request_memory(disk_snapshot, instance.cache_config)
+        instance.load_model()
+        kv_bytes = instance.determine_available_memory()
 
-    assert instance.init_snapshot.free_memory == 200 + correction
-    assert instance.init_snapshot.cuda_memory == 800 - correction
-    assert instance.init_snapshot.non_torch_memory == 800 - correction
-    assert instance.requested_memory == 150 + min(external_bytes, correction)
-    assert instance.non_torch_memory == max(0, runtime_memory - observed_release + correction)
-    assert kv_bytes == instance.requested_memory - private_weights - 15 - instance.non_torch_memory
+        assert instance.init_snapshot.free_memory == disk_snapshot.free_memory
+        assert instance.init_snapshot.cuda_memory == initial_non_torch - correction
+        assert instance.init_snapshot.non_torch_memory == initial_non_torch - correction
+        assert instance.requested_memory == disk_budget
+        assert instance.non_torch_memory == max(0, runtime_memory - observed_release + correction)
+        assert kv_bytes == disk_budget - private_weights - 15 - instance.non_torch_memory
     probe.assert_not_called()
     if producer_status in ("exited", "zombie"):
         sample.assert_called_once_with(device=instance.device)
     else:
         sample.assert_not_called()
     assert charges.fallback_bytes == external_bytes
+    assert charges.current_bytes == 0
 
 
 def test_daemon_copy_release_collects_cycles_and_hooks_before_acknowledging(monkeypatch):

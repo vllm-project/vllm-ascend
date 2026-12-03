@@ -479,9 +479,9 @@ class NPUWorker(GPUWorker):
             )
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
-        require_private_weights(self.load_config, "start_weight_update")
         if is_draft:
             raise NotImplementedError("Draft weight updates are not supported on Ascend.")
+        require_private_weights(self.load_config, "start_weight_update")
         # Report a missing engine before checking the Ascend layout.
         self._check_weight_transfer_engine()
         self._check_nz_disabled()
@@ -1043,9 +1043,11 @@ class NPUWorker(GPUWorker):
         external_weight_memory = getattr(self, "_preload_external_weight_memory", 0)
         if external_weight_memory and charges is not None and charges.fallback_bytes:
             self._preload_disk_fallback = True
-            self._reconcile_preload_fallback(
-                min(charges.fallback_bytes, external_weight_memory), external_weight_memory
-            )
+            snapshot = self._preload_fallback_memory_snapshot()
+            # A successful disk fallback drops the worker's charge even if
+            # the daemon or another consumer still holds the weight storage.
+            self.requested_memory = request_memory(snapshot, self.cache_config, charges.current_bytes)
+            self.init_snapshot = snapshot
 
         if copy_cache_memory := getattr(self, "_preload_copy_cache_memory", 0):
             model = self.model_runner.get_model()
@@ -1073,17 +1075,17 @@ class NPUWorker(GPUWorker):
                 self.model_runner.get_model(),
             )
 
-    def _reconcile_preload_fallback(self, fallback_bytes: int, external_weight_memory: int) -> None:
+    def _preload_fallback_memory_snapshot(self) -> MemorySnapshot:
         producer = self._preload_daemon_process
         if producer is None:
-            return
+            return self.init_snapshot
         try:
             if producer.is_running() and producer.status() != psutil.STATUS_ZOMBIE:
-                return
+                return self.init_snapshot
         except psutil.NoSuchProcess:
             pass
         except psutil.AccessDenied:
-            return
+            return self.init_snapshot
 
         # Rebase from the observed device drop, excluding the worker's own
         # allocator reservations. This can include producer runtime memory
@@ -1091,15 +1093,13 @@ class NPUWorker(GPUWorker):
         after_disk_load = MemorySnapshot(device=self.device)
         correction = self.init_snapshot.non_torch_memory - after_disk_load.non_torch_memory
         if correction <= 0:
-            return
+            return self.init_snapshot
 
         snapshot = copy.copy(self.init_snapshot)
         snapshot.free_memory += correction
         snapshot.cuda_memory -= correction
         snapshot.non_torch_memory -= correction
-        remaining_charge = external_weight_memory - min(fallback_bytes, correction)
-        self.requested_memory = request_memory(snapshot, self.cache_config, remaining_charge)
-        self.init_snapshot = snapshot
+        return snapshot
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.

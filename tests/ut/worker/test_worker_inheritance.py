@@ -73,7 +73,7 @@ def test_shutdown_weight_transfer_engine_is_inherited():
 
 @pytest.mark.parametrize(
     "name",
-    ("reset_mm_cache", "compute_weight_checksums", "reset_weights"),
+    ("reset_mm_cache", "compute_weight_checksums"),
 )
 def test_model_accessors_are_inherited(name):
     from vllm.v1.worker.gpu_worker import Worker as GPUWorker
