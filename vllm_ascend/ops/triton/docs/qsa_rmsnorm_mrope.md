@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/linearnorm/qsa_rmsnorm_mrope.py`.
+- **Location**: `vllm_ascend/ops/triton/qwen4_exp/qsa_rmsnorm_mrope.py`.
 - **Function**: Fuses weighted RMS normalization with Qwen3.8-Next QSA rotary position embedding for prefill and decode query projections.
 - **Formula** (per token `t`, head `h`, and channel `d`, with the RMS reduction in fp32):
 
@@ -35,6 +35,7 @@
 | `eps` | Attribute | RMS normalization epsilon | float | Scalar |
 | `mrope_section` | Attribute | Temporal, height, and width MRoPE section sizes | `list[int]` | Three elements for MRoPE |
 | `rope_dim` | Attribute | Even rotary width, no greater than `head_dim` | int | Scalar |
+| `positions` | Optional Input | Token positions `[num_tokens]` or `[3, num_tokens]` when indexing an ungathered `[max_pos, rope_dim]` `cos_sin` table directly inside the kernel (`num_tokens >= 2`) | INT32 / INT64 | Contiguous 1D/2D |
 | Return value | Output | Fused normalized and rotated projection, same shape as `tensor` | BF16 | Same layout as `tensor` |
 
 ## Constraints
