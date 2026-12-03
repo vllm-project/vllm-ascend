@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -328,14 +329,14 @@ def test_kimi_kda_forward_dispatch_and_compiled_boundary(
     context = SimpleNamespace(attn_metadata=None, no_compile_layers={layer.prefix: layer})
     seen_metadata: list[object] = []
 
-    def fake_projections(hidden: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
+    def fake_projections(hidden_states: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
         del positions
         seen_metadata.append(context.attn_metadata)
-        out_rows = (hidden.shape[0] + shard_size - 1) // shard_size
+        out_rows = (hidden_states.shape[0] + shard_size - 1) // shard_size
         if context.attn_metadata is None:
-            return torch.zeros((out_rows, hidden.shape[1]), dtype=hidden.dtype)
+            return torch.zeros((out_rows, hidden_states.shape[1]), dtype=hidden_states.dtype)
         # Deterministic shard-0 slice after zero-padding to TP multiple.
-        padded = torch.nn.functional.pad(hidden, (0, 0, 0, (-hidden.shape[0]) % shard_size))
+        padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, (-hidden_states.shape[0]) % shard_size))
         return padded[:out_rows] * 3.0
 
     layer._forward_projections = fake_projections  # type: ignore[method-assign]
@@ -632,7 +633,17 @@ def _build_kimi_stage_for_compile_test(
             kda._needs_output_buffer = True
             kda._use_compiled_custom_op = True
             kda.output_token_shard_size = shard_size
-            kda._forward_kda = lambda h, positions=None, output_buffer=None, fn=attn_compute: fn(h, output_buffer)  # type: ignore[method-assign]
+
+            def _fake_forward_kda(
+                hidden_states: torch.Tensor,
+                positions: torch.Tensor | None = None,
+                output_buffer: torch.Tensor | None = None,
+                fn: Callable[[torch.Tensor, torch.Tensor | None], None] = attn_compute,
+            ) -> None:
+                del positions
+                fn(hidden_states, output_buffer)
+
+            kda._forward_kda = _fake_forward_kda  # type: ignore[method-assign]
             dec.self_attn = kda
             no_compile_layers[prefix] = kda
 
@@ -647,7 +658,7 @@ def _build_kimi_stage_for_compile_test(
     return model
 
 
-def _make_piecewise_split_backend(splitting_ops: list[str], record: dict[str, object]):
+def _make_piecewise_split_backend(splitting_ops: list[str], record: dict[str, Any]):
     """Real vLLM split_graph + get_fake_args_from_graph + Ascend compile_fx (aot_autograd)."""
 
     def backend(gm: torch.fx.GraphModule, example_inputs: list[object]):
@@ -698,6 +709,7 @@ class _StubForwardContext:
         self.no_compile_layers = no_compile_layers
         self.is_padding: torch.Tensor | None = None
         self.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+        self.additional_kwargs: dict[str, Any] = {}
 
 
 @pytest.mark.parametrize("fuse_o_proj_mm_reduce_scatter", [False, True])
@@ -768,7 +780,7 @@ def test_kimi_model_split_graph_and_aot_piecewise_matches_eager_for_sp_attnres(
         monkeypatch.setattr(sp_ops, "tensor_model_parallel_all_gather", fake_all_gather)
         monkeypatch.setattr(sp_ops, "tensor_model_parallel_reduce_scatter", fake_reduce_scatter)
 
-        split_record: dict[str, object] = {}
+        split_record: dict[str, Any] = {}
         splitting_ops = ["vllm::kimi_kda_forward_with_output", "vllm::mla_forward"]
         backend = _make_piecewise_split_backend(splitting_ops, split_record)
 
@@ -849,7 +861,7 @@ def test_kimi_model_pp_stages_piecewise_split_graph_with_intermediate_tensors_an
         state_box=state_box,
     )
 
-    stages: list[tuple[AscendKimiLinearModel, SimpleNamespace, dict[str, object]]] = []
+    stages: list[tuple[AscendKimiLinearModel, SimpleNamespace, dict[str, Any]]] = []
     for stage_idx, (start_l, end_l) in enumerate(stage_ranges):
         is_first = stage_idx == 0
         is_last = stage_idx == len(stage_ranges) - 1
@@ -1034,16 +1046,22 @@ def test_sfa_nope_piecewise_short_prefill_sharded_and_unsharded_o_proj(
         impl.layer_name = "model.layers.1.self_attn"
         impl.fused_qkv_a_proj = lambda h: (torch.cat([h, h], dim=-1),)
         impl.q_a_layernorm = lambda q: q
-        impl.exec_kv = lambda kv, *args, **kwargs: (None, kv)
-        impl._start_o_proj_weight_gather = lambda: None
-        impl._q_proj_and_k_up_proj = lambda q_c: (q_c.unsqueeze(1).expand(-1, num_heads, -1), None)
-        impl._on_query_ready = lambda *args: None
-        impl._on_kv_cache_written = lambda *args: None
-        impl._get_indexcache_topk_indices = lambda n: torch.zeros((n, 1, 1), dtype=torch.int32)
-        impl._execute_sparse_flash_attention_process = lambda ql_nope, *args: ql_nope[..., :v_head_dim]
-        impl._v_up_proj = lambda attn_out: attn_out.reshape(attn_out.shape[0], o_in_dim)
+        impl.exec_kv = lambda kv, *args, **kwargs: (None, kv)  # type: ignore[method-assign]
+        impl._start_o_proj_weight_gather = lambda: None  # type: ignore[method-assign]
+        impl._q_proj_and_k_up_proj = (  # type: ignore[method-assign]
+            lambda q_c: (q_c.unsqueeze(1).expand(-1, num_heads, -1), None)
+        )
+        impl._on_query_ready = lambda *args: None  # type: ignore[method-assign]
+        impl._on_kv_cache_written = lambda *args: None  # type: ignore[method-assign]
+        impl._get_indexcache_topk_indices = (  # type: ignore[method-assign]
+            lambda num_tokens: torch.zeros((num_tokens, 1, 1), dtype=torch.int32)
+        )
+        impl._execute_sparse_flash_attention_process = (  # type: ignore[method-assign]
+            lambda ql_nope, *args: ql_nope[..., :v_head_dim]
+        )
+        impl._v_up_proj = lambda attn_out: attn_out.reshape(attn_out.shape[0], o_in_dim)  # type: ignore[method-assign]
 
-        o_proj = _FakeShardedOProj(tp_rank) if fused_o_proj else _FakePlainOProj()
+        o_proj: _FakeShardedOProj | _FakePlainOProj = _FakeShardedOProj(tp_rank) if fused_o_proj else _FakePlainOProj()
         impl.o_proj = o_proj
 
         metadata = AscendSFAMetadata(
@@ -1306,9 +1324,20 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
                 kda._needs_output_buffer = True
                 kda._use_compiled_custom_op = True
                 kda.output_token_shard_size = 1
-                kda._forward_kda = (  # type: ignore[method-assign]
-                    lambda h, positions=None, output_buffer=None, s=0.5 + idx: output_buffer.copy_(h * s)
-                )
+
+                def _make_kda_stub(scale: float):
+                    def _stub(
+                        hidden_states: torch.Tensor,
+                        positions: torch.Tensor | None = None,
+                        output_buffer: torch.Tensor | None = None,
+                    ) -> None:
+                        del positions
+                        assert output_buffer is not None
+                        output_buffer.copy_(hidden_states * scale)
+
+                    return _stub
+
+                kda._forward_kda = _make_kda_stub(0.5 + idx)  # type: ignore[method-assign]
                 no_compile_layers[kda_prefix] = kda
                 self.kdas.append(kda)
                 self.moes.append(_build_runner(idx))
@@ -1323,7 +1352,7 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
     net = _TwoLayerKdaAndMoE()
     captured_targets: list[str] = []
     captured_example_types: list[type] = []
-    split_record: dict[str, object] = {}
+    split_record: dict[str, Any] = {}
 
     def _inspect_and_split_backend(gm: torch.fx.GraphModule, example_inputs: list[object]):
         for node in gm.graph.nodes:
@@ -1522,7 +1551,7 @@ def test_kimi_attn_res_readonly_calls_zero_auto_functionalized_and_zero_bank_clo
     )
     pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
     forward_ctx = _StubForwardContext(no_compile_layers)
-    split_record: dict[str, object] = {}
+    split_record: dict[str, Any] = {}
     splitting_ops = ["vllm::kimi_kda_forward_with_output", "vllm::mla_forward"]
     backend = _make_piecewise_split_backend(splitting_ops, split_record)
 
@@ -1574,7 +1603,7 @@ def test_kimi_attn_res_readonly_calls_zero_auto_functionalized_and_zero_bank_clo
     # 1. Inspect every lowered FX subgraph from compile_fx:
     #    - Total auto_functionalized_v2 nodes across all pieces must equal write-layer count (1).
     #    - Every read-only subgraph (subgraphs without a write op) must have 0 auto_functionalized_v2 nodes.
-    compiled_piece_graphs: dict[str, torch.fx.GraphModule] = split_record["compiled_piece_graphs"]  # type: ignore[assignment]
+    compiled_piece_graphs: dict[str, torch.fx.GraphModule] = split_record["compiled_piece_graphs"]
     assert len(compiled_piece_graphs) == 4
     total_auto_func = 0
     readonly_subgraphs_checked = 0
@@ -1622,13 +1651,17 @@ def test_kimi_attn_res_readonly_calls_zero_auto_functionalized_and_zero_bank_clo
         direct_observed.append((int(block_write_idx), int(block_residual.data_ptr())))
         return orig_cpu_impl(*args, **kwargs)
 
+    def _capture_direct_gm(g: torch.fx.GraphModule, _i: Any) -> torch.fx.GraphModule:
+        direct_gms.append(g)
+        return g
+
     def _direct_compile_fx_backend(gm: torch.fx.GraphModule, example_inputs: list[object]):
         fake_args = get_fake_args_from_graph(gm)
         with torch._guards.tracing(None):
             return compile_fx(
                 graph=gm,
                 example_inputs=fake_args,
-                inner_compile=lambda g, _i: direct_gms.append(g) or g,
+                inner_compile=_capture_direct_gm,
                 decompositions={},
             )
 
@@ -1698,8 +1731,8 @@ def test_kimi_kda_forward_local_tp_capacity_and_shard_guard(monkeypatch) -> None
     kda.f_b_proj = lambda x: (x, None)  # type: ignore[assignment]
     kda.b_proj = lambda x: (torch.ones(x.shape[0], 2, dtype=x.dtype), None)  # type: ignore[assignment]
     kda.g_proj = lambda x: (torch.ones(x.shape[0], 8, dtype=x.dtype), None)  # type: ignore[assignment]
-    kda._quantize_fused_qkv = lambda x: x  # type: ignore[method-assign]
-    kda._matmul_fused_qkv = lambda x: x  # type: ignore[method-assign]
+    kda._quantize_fused_qkv = lambda x: x  # type: ignore[method-assign,assignment]
+    kda._matmul_fused_qkv = lambda x: x  # type: ignore[method-assign,assignment]
     kda.o_norm = SimpleNamespace(forward_oot=lambda norm_in, gate, out: out.copy_(norm_in))
 
     def _fake_core(qkv, forget, beta, core_out, launch_gate=None):
@@ -1708,7 +1741,7 @@ def test_kimi_kda_forward_local_tp_capacity_and_shard_guard(monkeypatch) -> None
         core_out.copy_(vals)
         return None
 
-    kda._forward_core = _fake_core  # type: ignore[method-assign]
+    kda._forward_core = _fake_core  # type: ignore[method-assign,assignment]
     kda.gate_layout = SimpleNamespace(group=None)
 
     monkeypatch.setattr(kimi_kda, "_kda_bfg_stream", lambda: SimpleNamespace())
