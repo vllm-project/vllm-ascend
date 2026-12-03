@@ -335,7 +335,10 @@ def test_kpool_dcp_decode_passes_per_query_causal_pool_lengths(monkeypatch, worl
         assert args["pool_size"] == 1 and args["topk"] == 4 and args["return_value"]
         assert args["actual_seq_q"].tolist() == [1, 2, 3, 4, 5, 6]
         assert args["actual_seq_k"].tolist() == expected
-        assert args["block_table"][:, 0].tolist() == [2, 2, 2, 2, 7, 7]
+        expected_table = torch.tensor([[2, 3]] * 4 + [[7, 8]] * 2, dtype=torch.int32)
+        expected_table[torch.tensor(expected) == 0, 0] = 0
+        torch.testing.assert_close(args["block_table"], expected_table)
+        assert metadata.block_table.tolist() == [[2, 3], [7, 8]]
         assert merge.call_args.args[0].shape == merge.call_args.args[1].shape == (6, 1, 4)
         assert merge.call_args.args[2:] == (group, 4, 2)
         assert merge.call_args.kwargs["visible_lengths"].tolist() == expected

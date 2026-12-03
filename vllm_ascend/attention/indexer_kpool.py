@@ -70,6 +70,32 @@ MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK = 1024
 MIN_GLM53_INDEXER_TP_SHARD_COST = 16 * 1024 * 1024
 
 
+def _score_quantized_pool_candidates(
+    query, cache, weights, indices, block_table, q_descale, k_descale, visible_lengths
+):
+    """Score the selected local pool IDs using the same quantized Q and K as selection."""
+    page_size = cache.shape[1]
+    # Bound the FP32 key tile to 16 MiB for large decode and MTP batches.
+    rows_per_tile = max(1, (16 * 1024**2) // (4 * indices.shape[-1] * query.shape[-1]))
+    output = torch.empty_like(indices, dtype=torch.float32)
+    head_weights = weights.float() * q_descale.float()
+    for start in range(0, indices.shape[0], rows_per_tile):
+        rows = slice(start, start + rows_per_tile)
+        ids = indices[rows]
+        valid = (ids >= 0) & (ids < visible_lengths[rows, None])
+        local_ids = ids.masked_fill(~valid, 0).long()
+        pages = block_table[rows].gather(1, local_ids // page_size).masked_fill(~valid, 0).long()
+        offsets = local_ids % page_size
+        # Byte indexing also works for FP8, and reads only the selected pools.
+        keys = cache.view(torch.uint8)[pages, offsets].view(cache.dtype).squeeze(2).float()
+        dots = torch.bmm(keys, query[rows].float().transpose(1, 2))
+        scores = dots.relu_().mul_(head_weights[rows, None]).sum(-1)
+        # The positive head-dimension scale is common to every rank's scores.
+        scores *= k_descale[pages, offsets].squeeze(-1).float()
+        output[rows] = scores.masked_fill_(~valid, -torch.inf)
+    return output
+
+
 def balanced_indexer_row_shard(
     seq_lens_cpu: torch.Tensor,
     query_lens_cpu: torch.Tensor,
@@ -1084,19 +1110,25 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 "the matching CANN ops-transformer operator package and Triton cache/index adapters."
             ) from exc
 
-    def _pool_key_indexer_fp8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, **kwargs):
-        query, q_descale = torch_npu.npu_dynamic_quant(query, dst_type=torch.float8_e4m3fn)
-        # Zero rows, including the sentinel, use a unit descale.
-        q_descale.masked_fill_(q_descale == 0, 1.0)
-        return self._cann_pool_key_indexer(
-            query, *args, q_descale=q_descale, k_descale=k_descale, quant_mode=0, **kwargs
+    def _pool_key_indexer_quantized(self, query, cache, weights, tails, *, k_descale, return_value=False, **kwargs):
+        if cache.dtype == torch.float8_e4m3fn:
+            query, q_descale = torch_npu.npu_dynamic_quant(query, dst_type=torch.float8_e4m3fn)
+            # Zero rows, including the sentinel, use a unit descale.
+            q_descale.masked_fill_(q_descale == 0, 1.0)
+            quant_mode = 0
+        else:
+            query, q_descale = self._symmetric_int8(query)
+            quant_mode = 2
+        indices, values = self._cann_pool_key_indexer(
+            query, cache, weights, tails, q_descale=q_descale, k_descale=k_descale, quant_mode=quant_mode, **kwargs
         )
-
-    def _pool_key_indexer_int8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, **kwargs):
-        query, q_descale = self._symmetric_int8(query)
-        return self._cann_pool_key_indexer(
-            query, *args, q_descale=q_descale, k_descale=k_descale, quant_mode=2, **kwargs
-        )
+        if return_value:
+            # Quantized PoolKeyIndexer on A5 can return FP32 scores that do
+            # not match its IDs. DCP needs paired scores to merge rank-local Top-K.
+            values = _score_quantized_pool_candidates(
+                query, cache, weights, indices, kwargs["block_table"], q_descale, k_descale, kwargs["actual_seq_k"]
+            )
+        return indices, values
 
     def _select_dcp_pools(self, select, query, cache, weights, metadata, **kwargs):
         """Score local completed pools, then merge pool IDs in global order."""
@@ -1113,6 +1145,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         local_pools += (global_pools % cycle - group.rank_in_group * interleave).clamp(0, interleave)
         local_pools.masked_fill_(request_ids == query_ends.numel(), 0)
         block_table = metadata.block_table.index_select(0, request_ids.clamp(max=query_ends.numel() - 1))
+        # The nonempty adapter reads one pool even for an empty rank or padding.
+        block_table[:, 0].masked_fill_(local_pools == 0, 0)
         pool_topk = self.topk_tokens // self.index_kpool
         indices, scores = select(
             query,
@@ -1300,8 +1334,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if fp8 or (int8 and score_local_pools):
             assert indexer_scale_cache is not None
             query = q_values
-            quantized_op = self._pool_key_indexer_fp8 if fp8 else self._pool_key_indexer_int8
-            indexer_op = partial(quantized_op, k_descale=indexer_scale_cache[..., 0])
+            indexer_op = partial(self._pool_key_indexer_quantized, k_descale=indexer_scale_cache[..., 0])
             select = partial(self._pool_key_indexer, indexer_op)
             extra = {}
         elif int8:
