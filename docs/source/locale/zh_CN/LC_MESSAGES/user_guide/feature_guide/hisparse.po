@@ -67,6 +67,12 @@ msgstr ""
 "| 特性互斥 | HiSparse 与 `additional_config.sparse_kv_offload_config.enabled` "
 "不能同时启用。 |"
 
+msgid "| Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |"
+msgstr "| 并发初始化 Host 池 | 在同一台主机上通过 MemFabric 并发初始化多个 HiSparse Host 池时，会竞争连续的 Host 物理页；即使主机显示的可用内存总量充足，`offload.initialize()` 也可能失败。 |"
+
+msgid "If HiSparse Host pool initialization fails with MemFabric logs showing `Try HalMemCreate failed ret:6` and `free -h` shows high `buff/cache` usage, try running `echo 3 > /proc/sys/vm/drop_caches` as `root` on the host before retrying. This drops clean page cache and reclaimable kernel objects across the host, though it does not guarantee contiguous page allocation will succeed."
+msgstr "如果 HiSparse Host Pool初始化失败且 MemFabric 日志显示 `Try HalMemCreate failed ret:6`，同时 `free -h` 显示 `buff/cache` 占用较高，可尝试在重试前以 `root` 身份在宿主机执行 `echo 3 > /proc/sys/vm/drop_caches`。这会清理整台宿主机的干净页缓存和可回收内核对象，但不能保证连续物理页分配一定成功。"
+
 msgid "## Feature Usage"
 msgstr "## 特性使用"
 

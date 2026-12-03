@@ -40,8 +40,11 @@ across requests.
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
+| Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
+
+If HiSparse Host pool initialization fails with MemFabric logs showing `Try HalMemCreate failed ret:6` and `free -h` shows high `buff/cache` usage, try running `echo 3 > /proc/sys/vm/drop_caches` as `root` on the host before retrying. This drops clean page cache and reclaimable kernel objects across the host, though it does not guarantee contiguous page allocation will succeed.
 
 ## Feature Usage
 
