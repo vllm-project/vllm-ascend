@@ -3561,6 +3561,31 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(fia_kwargs["query_quant_mode"], 3)
         torch.testing.assert_close(fia_kwargs["dequant_scale_query"].reshape(B, N), dequant_scale_q_nope)
 
+    def test_projection_container_resolution(self):
+        q_proj = torch.nn.Linear(4, 4, bias=False)
+        o_proj = torch.nn.Linear(4, 4, bias=False)
+        replacement = torch.nn.Linear(4, 4, bias=False)
+        container = torch.nn.ModuleDict({"q_proj": q_proj, "o_proj": o_proj})
+
+        impl = AscendMLAImpl.__new__(AscendMLAImpl)
+        impl.q_lora_rank = None
+        impl._init_projections({"projections": container})
+
+        self.assertIs(impl.q_proj, q_proj)
+        self.assertIs(impl.o_proj, o_proj)
+        self.assertIsNone(impl.g_proj)
+        self.assertNotIn("o_proj", impl.__dict__)
+
+        # The LoRA manager rewrites the shared container in place.
+        container["o_proj"] = replacement
+        self.assertIs(impl.o_proj, replacement)
+
+        # Non-LoRA deployments fall back to a plain dict built from kwargs.
+        impl.q_lora_rank = 8
+        impl._init_projections({"q_b_proj": replacement})
+        self.assertIs(impl.q_proj, replacement)
+        self.assertIsNone(impl.o_proj)
+
 
 def test_mla_nope_decode_preserves_current_kv_contract():
     """DCP needs current KV tensors in addition to the paged NoPE cache."""
