@@ -30,9 +30,11 @@ performance and used in the examples below. The 950DT examples use the
 official MXFP checkpoint.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
-The examples below follow vLLM Ascend `main`. For source builds, use the
-upstream vLLM revision recorded in `.github/vllm-main-verified.commit`
-at the selected vLLM Ascend commit.
+This guide follows the deployment configurations on the vLLM Ascend
+`releases/v0.34.0` branch. The performance enhancements and tuning for this
+model are based on vLLM Ascend v0.34.0rc1. For source builds, use the upstream
+vLLM revision recorded in `.github/vllm-main-verified.commit` at the selected
+vLLM Ascend commit.
 
 ## 2 Supported Features
 
@@ -109,7 +111,7 @@ separate images.
     server.
 
     ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
     export MODEL_ROOT="/data/weights"
 
     docker pull "$IMAGE"
@@ -359,8 +361,8 @@ and [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137).
 For this A3 example, follow [Source Code Installation](#42-source-code-installation)
 and select a vLLM Ascend revision that includes
 [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137), together with
-the upstream vLLM commit recorded at that revision. The older `v0.32.0rc1-a3`
-image does not support this configuration: its V4.1 attention
+the upstream vLLM commit recorded at that revision. The `v0.32.0rc1-a3` image
+from Section 4.1 does not support this configuration: its V4.1 attention
 backend only declares `UNIFORM_BATCH` graph support, so adaptive verification
 fails the variable-length decode graph check at startup.
 
