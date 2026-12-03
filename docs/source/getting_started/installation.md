@@ -250,7 +250,7 @@ On each node, run the checks for the hardware and transports used by your deploy
 
 === "A3"
 
-    A3 servers typically use RoCE for NPU traffic over Ethernet switches. Servers in the same Atlas A3 SuperPoD can use HCCS over the supernode interconnect. Check each transport your deployment uses.
+    A3 servers typically use RoCE for NPU traffic over Ethernet switches. If the servers are all in the same Atlas A3 SuperPoD, they can use HCCS over the supernode interconnect. Please confirm which transport methods your actual deployment uses.
 
     **HCCS.** Check the card and chip IDs with `npu-smi info -m`. The loop checks all 16 compute chips on an A3 node with eight dual-chip cards. Adjust the ranges if your mapping differs.
 
