@@ -36,7 +36,10 @@ _SUPPORTED_CHECKPOINT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
     configs=[triton.Config({"BV": 64}, num_warps=4, num_stages=3)],
     key=["H", "K", "V", "BT"],
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(
+    do_not_specialize=["T"],
+    do_not_specialize_on_alignment=["checkpoint_state", "checkpoint_offsets"],
+)
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda(
     k,
     v,

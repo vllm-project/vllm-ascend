@@ -15,7 +15,7 @@
   1. `chunk_kda` / `chunk_kda_with_fused_gate` expands optional gate fusion (`raw_beta` / `safe_gate`), runs intra-chunk WY/decay stages, and calls `chunk_gated_delta_rule_fwd_h_kda`.
   2. `chunk_gated_delta_rule_fwd_h_kda` validates NPU placement, index/checkpoint dtypes, shapes, and contiguity, then runs the recurrence and stores boundary snapshots when `t * BT == checkpoint_offset[i]`.
   3. `chunk_gla_fwd_o_gk` produces `o` (updating `v` in place).
-- **Supported modes**: Atlas A2 and Atlas A3 inference (eager and piecewise NPU graphs with `@eager_break_during_capture` outermost). 950PR&950DT: N/A.
+- **Supported modes**: General Ascend Triton kernel for eager and piecewise NPU graph inference (with `@eager_break_during_capture` outermost); hardware-verified on Atlas A2 and Atlas A3, with Atlas A5 pending hardware verification.
 
 ## Parameters
 
@@ -42,7 +42,35 @@
 - **Origin**: FLA KDA chunkwise prefill kernels (`vllm/models/kimi_k3/nvidia/ops/third_party/kda/chunk.py`) integrated with `MambaSpec` internal prefill checkpoints.
 - **Differences**: Added `STORE_CHECKPOINT`, `checkpoint_state`/`checkpoint_offsets`, `int64` offsets, dtype rounding at export boundaries, NPU input guards, and `raw_beta`/`safe_gate`/`lower_bound=None` support in `chunk_kda_with_fused_gate`.
 
+## Accuracy
+
+- **Golden reference**:
+  - Base chunkwise KDA output `o` and final state `final_state`: float32 `naive_recurrent_kda` reference in `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_chunk_kda_npu.py` (ported from FLA's naive recurrence).
+  - Checkpoint export and warm resume: split-prefix cold execution vs warm resume initialized from `checkpoint_state` (plus `offset == 0` identity vs checkpoint-disabled baseline).
+- **Accuracy criteria**:
+  - Checkpoint export (`checkpoint_state == prefix_ht.to(ckpt_dtype)`), warm resume (`resume_o == cold_o[:, s:e]` and `resume_ht == cold_ht`), and zero-offset preservation require **bit-exact equality** (`torch.equal`, `rtol=0, atol=0`), because the kernel rounds the recurrent state through `checkpoint_state.dtype` at the export boundary so cold and resumed paths share identical state bits.
+  - Single-operator floating-point comparison against the float32 golden reference follows the Ascend Triton mixed-tolerance standard (`abs(actual - golden) <= atol + rtol * abs(golden)` for `>= 99%` of elements and `max_abs <= cap`), alongside the existing `NPU_RMSE_RATIO_O = NPU_RMSE_RATIO_HT = 0.005` check:
+
+| Output dtype | `rtol` | `atol` | Max abs error cap |
+| --- | --- | --- | --- |
+| FP16 | `2^-9` | `2^-9` | `0.1` |
+| BF16 | `2^-6` | `2^-6` | `1` |
+| FP32 | `2^-10` | `2^-16` | `0.01` |
+
+## JIT Specialization and Autotune
+
+- `@triton.autotune` uses a single static config (`BV=64, num_warps=4, num_stages=3`) keyed on `["H", "K", "V", "BT"]` (fixed per model configuration with `BT=64`), so autotune incurs zero per-request re-tuning during serving.
+- `do_not_specialize=["T"]` prevents sequence-length-driven recompilation across varying prefill lengths.
+- `do_not_specialize_on_alignment=["checkpoint_state", "checkpoint_offsets"]` prevents pointer-alignment specialization variants for checkpoint buffers.
+- `STORE_CHECKPOINT` is a single boolean `tl.constexpr` (`False` when disabled, `True` when enabled), adding at most one compiled variant per active `(H, Hg, K, V, BT, dtype, USE_INITIAL_STATE)` combination with zero serving-phase shape-driven recompilation.
+
 ## Test Cases
+
+The single-card NPU suite covers:
+
+- `test_chunk_kda_checkpoint_resume_equivalence`: single-sequence and packed varlen prefill checkpoints across `(dtype, ckpt_dtype)` pairs `(fp16, fp16)`, `(bf16, bf16)`, and `(bf16, fp32)`, asserting bit-exact `torch.equal` resume outputs.
+- `test_chunk_kda_checkpoint_zero_offset_guard`: mixed zero/non-zero `checkpoint_offsets`, asserting sentinel preservation and bit-exact equivalence to checkpoint-disabled execution when `offset == 0`.
+- `test_chunk_kda_checkpoint_wide_head_dim`: wide head dimensions `D in {192, 256}` verifying bit-exact checkpoint state export and warm resume.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_chunk_kda_npu.py
