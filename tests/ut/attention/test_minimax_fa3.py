@@ -192,15 +192,17 @@ def test_hardware_and_model_routing(selection, device, installed, arch):
         assert "flash_attention_v3" not in actual
 
 
-def test_dspark_loader_retains_target_config(selection, monkeypatch):
+@pytest.mark.parametrize("tag", [None, "backbone", "dspark_head", "other"])
+def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag):
     r = selection
     r.device = r.profiles.AscendDeviceType.A3
-    # This is the actual DSpark loader contract: the current config keeps
-    # the target, while get_model receives draft_model_config separately.
-    r.config.model_config = r.config.speculative_config.target_model_config
-    for tag in ("backbone", "dspark_head"):
-        monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=NS(model_tag=tag)))
-        assert ("flash_attention_v3" in r.select()) == (tag == "dspark_head")
+    backends = NS() if tag is None else NS(model_tag=tag)
+    monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=backends))
+    target = r.config.speculative_config.target_model_config
+    draft = NS(hf_config=NS(architectures=["DSparkMiniMaxDraftModel"]))
+    for model in (target, draft, target):
+        r.config.model_config = model
+        assert ("flash_attention_v3" in r.select()) == (model is draft)
 
 
 @pytest.mark.parametrize(
