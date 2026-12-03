@@ -251,6 +251,7 @@ jobs:
           BISECT_NO_VERIFY_GOOD="false"
           BISECT_NO_VERIFY_BAD="false"
           BISECT_FORCE_INITIAL_BUILD="false"
+          BISECT_ONLY="false"
           PENDING_OPTION=""
           # Preserve slash-command tokens literally; do not expand '*' or '?'
           # against files in the runner workspace.
@@ -260,7 +261,7 @@ jobs:
               --good-commit|--bad-commit|--fail-confirm-retries|--trial-timeout|--barrier-timeout|\
               --no-verify-good|--no-verify-bad|--force-initial-build)
                 if [ "$AOP_ENABLED" != "true" ]; then
-                  echo "ERROR: $WORD must appear after --aop_enabled"
+                  echo "ERROR: $WORD must appear after --aop_enabled or --bisect-only"
                   exit 1
                 fi
                 ;;
@@ -329,6 +330,13 @@ jobs:
                 exit 1
               fi
               AOP_ENABLED="true"
+            elif [ "$WORD" = "--bisect-only" ]; then
+              if [ "$COMMAND" != "nightly" ] || [ -z "$TEST_CASES" ]; then
+                echo "ERROR: --bisect-only must follow a named test case in /nightly"
+                exit 1
+              fi
+              BISECT_ONLY="true"
+              AOP_ENABLED="true"
             elif [ "$WORD" = "--a3-560t" ]; then
               IS_A3_560T="true"
             elif [ "$WORD" = "--presmoke" ]; then
@@ -387,6 +395,16 @@ jobs:
             echo "ERROR: profiling is supported only by Nightly workflows"
             exit 1
           fi
+          if [ "$BISECT_ONLY" = "true" ]; then
+            if [[ ",$TEST_CASES," == *,all,* ]]; then
+              echo "ERROR: --bisect-only requires named test cases"
+              exit 1
+            fi
+            if jq -e '.enabled == true' <<< "$PROFILE_OPTIONS_JSON" >/dev/null; then
+              echo "ERROR: --profile requires the initial Nightly test"
+              exit 1
+            fi
+          fi
           if [ "$IS_PRESMOKE_IMAGE" = "true" ] && [ "$COMMAND" != "nightly" ]; then
             echo "ERROR: --presmoke is supported only by the /nightly command (use /presmoke to build the image)"
             exit 1
@@ -431,7 +449,7 @@ jobs:
 
 
           printf -v BISECT_ARGS_JSON \
-            '{"good_commit":"%s","bad_commit":"%s","fail_confirm_retries":"%s","trial_timeout":"%s","barrier_timeout":"%s","no_verify_good":%s,"no_verify_bad":%s,"force_initial_build":%s}' \
+            '{"good_commit":"%s","bad_commit":"%s","fail_confirm_retries":"%s","trial_timeout":"%s","barrier_timeout":"%s","no_verify_good":%s,"no_verify_bad":%s,"force_initial_build":%s,"bisect_only":%s}' \
             "$BISECT_GOOD_COMMIT" \
             "$BISECT_BAD_COMMIT" \
             "$BISECT_FAIL_CONFIRM_RETRIES" \
@@ -439,7 +457,8 @@ jobs:
             "$BISECT_BARRIER_TIMEOUT" \
             "$BISECT_NO_VERIFY_GOOD" \
             "$BISECT_NO_VERIFY_BAD" \
-            "$BISECT_FORCE_INITIAL_BUILD"
+            "$BISECT_FORCE_INITIAL_BUILD" \
+            "$BISECT_ONLY"
           {
             echo "test_cases=$TEST_CASES"
             echo "branch=$BRANCH"
@@ -536,7 +555,11 @@ jobs:
           export TEST_CASES
           export IS_A3_560T
 
-          python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=dispatch
+          RESOLVE_ARGS=(--mode=dispatch)
+          if [ "$BISECT_ONLY" = "true" ]; then
+            RESOLVE_ARGS+=(--bisect-only)
+          fi
+          python3 .github/workflows/scripts/resolve_nightly_tests.py "${RESOLVE_ARGS[@]}"
 
       - name: Resolve dispatch targets
         id: dispatch_targets
@@ -693,6 +716,9 @@ jobs:
                 -f profile_options_json="$PROFILE_OPTIONS_JSON"
                 -f vllm_ref="$VLLM_REF"
               )
+              if jq -e '.bisect_only == true' <<< "$BISECT_ARGS_JSON" >/dev/null; then
+                ARGS+=(-f bisect_args_json="$BISECT_ARGS_JSON")
+              fi
               ;;
             weekly-a2)
               ARGS=(

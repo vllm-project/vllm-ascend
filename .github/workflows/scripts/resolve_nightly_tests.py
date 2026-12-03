@@ -24,7 +24,7 @@ def _collect_names(node, names):
                 _collect_names(item, names)
 
 
-def parse_nightly_matrix(b64_content, soc):
+def parse_nightly_matrix(b64_content, soc, *, bisect_only=False):
     """Read base64-encoded matrix YAML and return a set of all `name` strings under `soc`."""
     if not b64_content:
         return set()
@@ -32,7 +32,12 @@ def parse_nightly_matrix(b64_content, soc):
         parsed = yaml.safe_load(base64.b64decode(b64_content).decode())
         names = set()
         soc_block = parsed.get(soc, {})
-        if isinstance(soc_block, dict):
+        if bisect_only:
+            for group in ("single_node", "multi_node", "double_node", "multi_card"):
+                for case in _walk(soc_block, f"{group}.test_config") or ():
+                    if isinstance(case, dict) and case.get("config_file_path") and isinstance(case.get("name"), str):
+                        names.add(case["name"])
+        elif isinstance(soc_block, dict):
             _collect_names(soc_block, names)
         return names
     except Exception:
@@ -50,7 +55,7 @@ def _walk(matrix, path):
     return node
 
 
-def cmd_dispatch(_args):
+def cmd_dispatch(args):
     """Resolve /nightly <name> tokens and emit dispatch flags.
 
     Reads NIGHTLY_MATRIX (base64-encoded nightly_config.yaml) and TEST_CASES
@@ -65,16 +70,21 @@ def cmd_dispatch(_args):
     # Prefer NIGHTLY_MATRIX for backward compatibility; fall back to WEEKLY_MATRIX
     # so the same script can resolve test names from either config family.
     matrix_b64 = os.environ.get("NIGHTLY_MATRIX", "") or os.environ.get("WEEKLY_MATRIX", "")
-    a2_names = parse_nightly_matrix(matrix_b64, "a2")
-    a3_names = parse_nightly_matrix(matrix_b64, "a3")
-    a3_560t_names = parse_nightly_matrix(matrix_b64, "a3-560t")
-    _310p_names = parse_nightly_matrix(matrix_b64, "310p")
-    a5_names = parse_nightly_matrix(matrix_b64, "a5")
-
     is_a3_560t = os.environ.get("IS_A3_560T", "") == "true"
-
     raw = os.environ.get("TEST_CASES", "")
     test_cases = [tc.strip() for tc in raw.split(",") if tc.strip()]
+
+    a2_names, a3_names, a3_560t_names, _310p_names, a5_names = (
+        parse_nightly_matrix(matrix_b64, soc, bisect_only=args.bisect_only)
+        for soc in ("a2", "a3", "a3-560t", "310p", "a5")
+    )
+    if args.bisect_only:
+        supported = a3_560t_names if is_a3_560t else a2_names | a3_names | _310p_names | a5_names
+        if not test_cases:
+            raise SystemExit("--bisect-only requires named Nightly YAML cases")
+        unsupported = sorted(set(test_cases) - supported)
+        if unsupported:
+            raise SystemExit(f"--bisect-only requires Nightly YAML cases: {', '.join(unsupported)}")
 
     da2, da3, da3_560t, d310p, da5 = False, False, False, False, False
     transformed = None
@@ -151,6 +161,7 @@ def main():
         "(used by pr_nightly_command.yml). 'matrix' extracts matrix sections per a JSON "
         "spec (used by A2/A3 generate-* jobs). Default: dispatch.",
     )
+    parser.add_argument("--bisect-only", action="store_true", help="Resolve named YAML cases for direct bisect.")
     args = parser.parse_args()
     _MODES[args.mode](args)
 

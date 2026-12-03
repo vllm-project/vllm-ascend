@@ -75,6 +75,10 @@ on:
         required: false
         default: false
         type: boolean
+      bisect_args_json:
+        description: 'JSON object containing optional bisect parameters'
+        default: '{}'
+        type: string
       profile_options_json:
         description: 'JSON profiling options: enabled, start_after or start_after_requests, duration, with_stack, output, benchmark_names'
         type: string
@@ -309,6 +313,15 @@ jobs:
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || '' }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
       aop_single_enabled: ${{ inputs.aop_enabled }}
+      bisect_only: ${{ fromJSON(inputs.bisect_args_json || '{}').bisect_only == true }}
+      bisect_good_commit: ${{ fromJSON(inputs.bisect_args_json || '{}').good_commit || '' }}
+      bisect_bad_commit: ${{ fromJSON(inputs.bisect_args_json || '{}').bad_commit || 'HEAD' }}
+      bisect_fail_confirm_retries: ${{ fromJSON(inputs.bisect_args_json || '{}').fail_confirm_retries || '' }}
+      bisect_trial_timeout: ${{ fromJSON(inputs.bisect_args_json || '{}').trial_timeout || '' }}
+      bisect_barrier_timeout: ${{ fromJSON(inputs.bisect_args_json || '{}').barrier_timeout || '' }}
+      bisect_no_verify_good: ${{ fromJSON(inputs.bisect_args_json || '{}').no_verify_good == true }}
+      bisect_no_verify_bad: ${{ fromJSON(inputs.bisect_args_json || '{}').no_verify_bad == true }}
+      bisect_force_initial_build: ${{ fromJSON(inputs.bisect_args_json || '{}').force_initial_build == true }}
       bisect_config_base_path: ${{ matrix.test_config.config_base_path }}
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
     secrets:

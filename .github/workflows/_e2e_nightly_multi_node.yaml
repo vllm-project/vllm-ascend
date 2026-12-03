@@ -106,6 +106,10 @@ on:
         type: boolean
         default: false
         description: enable Pod AOP pipeline on failure
+      bisect_only:
+        type: boolean
+        default: false
+        description: 'Run bisect directly after environment setup'
       bisect_good_commit:
         required: false
         type: string
@@ -188,7 +192,7 @@ jobs:
     # budget and must also cover checkout, LWS creation, NPU queue wait and log
     # collection/upload, otherwise GitHub cancels the job mid-test.
     timeout-minutes: >-
-      ${{ inputs.request_id != '' &&
+      ${{ inputs.bisect_only && 1560 || inputs.request_id != '' &&
           (inputs.aop_multi_enabled && 1560 || 360) ||
           inputs.job_timeout }}
     # This is the runner with no NPU for k8s controller
@@ -358,7 +362,8 @@ jobs:
             -D pvc_name="${pvc_name:-}" \
             -D benchmark_job_name="$benchmark_job_name" \
             -D runner="$runner" \
-            -D aop_multi_enabled="${{ inputs.aop_multi_enabled }}" \
+            -D aop_multi_enabled="${{ inputs.aop_multi_enabled || inputs.bisect_only }}" \
+            -D bisect_only="${{ inputs.bisect_only }}" \
             -D good_table="/root/.cache/vllm-ascend/${{ inputs.vllm_ascend_branch || 'main' }}/${{ inputs.test_frequency }}/good_table.csv" \
             -D openlibing_secret="${OPENLIBING_SECRET:-}" \
             -D vllm_ascend_branch="${{ inputs.vllm_ascend_branch }}" \
@@ -416,7 +421,7 @@ jobs:
 
       - name: Stream logs
         id: stream_logs
-        timeout-minutes: ${{ inputs.request_id != '' && (inputs.aop_multi_enabled && 1440 || 240) || fromJSON(inputs.testcase_timeout) }}
+        timeout-minutes: ${{ inputs.bisect_only && 1440 || (inputs.request_id != '' && (inputs.aop_multi_enabled && 1440 || 240) || fromJSON(inputs.testcase_timeout)) }}
         run: |
           set -euo pipefail
 
@@ -445,7 +450,7 @@ jobs:
           done
 
           LEADER_TMP=$(mktemp)
-          if [ "${{ inputs.aop_multi_enabled }}" = "true" ]; then
+          if [ "${{ inputs.aop_multi_enabled || inputs.bisect_only }}" = "true" ]; then
             leader_identity() {
               local attempt state
               for ((attempt=0; attempt<3; attempt++)); do
@@ -613,7 +618,7 @@ jobs:
           case-name: ${{ inputs.name }}
 
       - name: Update good_table.csv on success
-        if: ${{ steps.stream_logs.outcome == 'success' && inputs.request_id == '' }}
+        if: ${{ steps.stream_logs.outcome == 'success' && inputs.request_id == '' && !inputs.bisect_only }}
         env:
           TEST_NAME: ${{ inputs.name || inputs.config_file_path }}
           TEST_PATH: ${{ inputs.config_file_path }}
@@ -675,7 +680,7 @@ jobs:
         run: python3 -m tools.profiling.artifacts summary --root "$RUNNER_TEMP/profile_artifact"
 
       - name: Collect AOP bisect diagnostics
-        if: ${{ always() && inputs.aop_multi_enabled }}
+        if: ${{ always() && (inputs.aop_multi_enabled || inputs.bisect_only) }}
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -692,7 +697,7 @@ jobs:
           done
 
       - name: Upload AOP bisect diagnostics (GitHub Artifacts)
-        if: ${{ always() && inputs.aop_multi_enabled }}
+        if: ${{ always() && (inputs.aop_multi_enabled || inputs.bisect_only) }}
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
