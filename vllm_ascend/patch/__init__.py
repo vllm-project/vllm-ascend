@@ -899,23 +899,8 @@
 #
 # ** 18. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   The `bind_kv_cache` / `bind_kv_cache_to_layers` implementations are shared:
-#   `worker/patch_attn_utils.py` rebinds them onto
-#   `vllm.v1.worker.gpu.attn_utils` and onto `vllm.v1.worker.utils`. The
-#   `vllm.v1.worker.utils` binding is consumed by the V1 Model Runner and by the
-#   310P V2 Model Runner (`vllm_ascend/_310p/worker/v2/model_runner.py` imports
-#   `bind_kv_cache` from it by name), so it is installed from
-#   `worker/patch_attn_utils.py`.
-#   1. `vllm.v1.worker.utils.bind_kv_cache`
-#    Why:
-#       'bind_kv_cache' func will raise an exception when current_platform is npu.
-#    How：
-#       Replace with a new bind_kv_cache.
-#       Skip the raise.
-#    Related PR (if no, explain why):
-#       It need discuss.
-#    Future Plan:
-#       Remove this patch after discussing with vllm community and adapting bind_kv_cache to npu.
+#   The standard runner calls bind_kv_cache_to_layers to bind materialized
+#   Ascend caches. The 310P runner binds its own NZ/ND caches by layer name.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1181,26 +1166,12 @@
 #    Future Plan:
 #       Remove this patch once upstream stops treating alias layouts as packed.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils._allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils._reshape_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`,
-#      plus the by-name rebinds in
-#      `vllm.v1.worker.gpu.model_runner.init_kv_cache.__globals__`
-#      (`allocate_kv_cache`, `bind_kv_cache`)
+#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache` and
+#      `bind_kv_cache_to_layers` in gpu.attn_utils and worker.utils
 #    Why:
-#       Ascend allocates per-layer (k, v) KV caches and needs its own
-#       allocate/reshape/bind path; the upstream symbols are GPU-specific.
-#       Upstream has two live variants across versions: vLLM #51718 made
-#       `allocate_kv_cache` the live symbol, and vLLM main (#53781) routes
-#       `init_kv_cache` through `bind_kv_cache_to_layers`, so rebinding both
-#       keeps every supported version covered.
-#    How：
-#       Rebind the upstream allocate/reshape/bind symbols (and the copies already
-#       captured by name inside `init_kv_cache.__globals__`) to the
-#       `vllm_ascend.worker.v2.attn_utils` /
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache` implementations.
+#       Ascend allocates and binds materialized cache components.
+#    How:
+#       Install Ascend's allocation and layer-binding implementations.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/51718
 #       https://github.com/vllm-project/vllm/pull/53781

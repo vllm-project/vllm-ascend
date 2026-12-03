@@ -36,7 +36,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 from vllm.v1.worker.gpu.model_runner import BatchReqState, sort_batch_req_ids
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import bind_kv_cache, copy_kv_cache_blocks_inplace
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
@@ -165,10 +165,13 @@ class NPUModelRunner310V2(NPUModelRunner):
         self._force_eager_pc_batch = False
         self._force_eager_spec_batch = False
         self._spec_dummy_capture = False
-        # Populated in initialize_kv_cache; also set here so UT can call
-        # ``_allocate_kv_cache_tensors`` without going through that path.
         self._attn_kv_copy_params: list[tuple[torch.Tensor, torch.Tensor, int]] = []
-        self._attn_kv_storage_ptrs: set[int] = set()
+        self._mamba_copy_tensors: list[torch.Tensor] = []
+
+    def shutdown(self) -> None:
+        self._attn_kv_copy_params.clear()
+        self._mamba_copy_tensors.clear()
+        super().shutdown()
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
@@ -744,15 +747,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 k_cache[dst_start:dst_end].copy_(k_cache[src_start:src_end])
                 v_cache[dst_start:dst_end].copy_(v_cache[src_start:src_end])
 
-        # Mamba layers store a list[Tensor] per layer (conv/ssm views). Upstream
-        # copy_kv_cache_blocks_inplace expects Iterable[Tensor], not nested lists.
-        mamba_tensors: list[torch.Tensor] = []
-        for entry in self.kv_caches:
-            if isinstance(entry, list):
-                mamba_tensors.extend(t for t in entry if isinstance(t, torch.Tensor))
-        if mamba_tensors:
+        if self._mamba_copy_tensors:
             copy_kv_cache_blocks_inplace(
-                mamba_tensors,
+                self._mamba_copy_tensors,
                 self.kv_cache_config.num_blocks,
                 kv_cache_block_copies,
             )
@@ -875,17 +872,12 @@ class NPUModelRunner310V2(NPUModelRunner):
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
-        self._attn_kv_copy_params = []
-        self._attn_kv_storage_ptrs = set()
         allocation_context = kv_cache_allocation_context or nullcontext()
         with allocation_context:
             kv_caches_dict = self._allocate_kv_cache_tensors(kv_cache_config, shared_layers)
-        self.kv_caches: list[Any] = []
-        bind_kv_cache(
-            kv_caches_dict,
-            self.compilation_config.static_forward_context,
-            self.kv_caches,
-        )
+        forward_context = self.compilation_config.static_forward_context
+        for layer_name, cache in kv_caches_dict.items():
+            forward_context[layer_name].kv_cache = cache
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
@@ -947,11 +939,9 @@ class NPUModelRunner310V2(NPUModelRunner):
         shared_layers: dict[str, str],
     ) -> dict[str, Any]:
         """Allocate attention caches as NZ and hybrid Mamba state as ND."""
-        # UT fixtures may construct via ``object.__new__`` without ``__init__``.
-        if not hasattr(self, "_attn_kv_copy_params"):
-            self._attn_kv_copy_params = []
-        if not hasattr(self, "_attn_kv_storage_ptrs"):
-            self._attn_kv_storage_ptrs = set()
+        self._attn_kv_copy_params = []
+        self._mamba_copy_tensors = []
+        attn_storage_ptrs: set[int] = set()
         layer_specs: dict[str, KVCacheSpec] = {}
         layer_group_ids: dict[str, int] = {}
         for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
@@ -1037,8 +1027,8 @@ class NPUModelRunner310V2(NPUModelRunner):
                         )
                         kv_caches[name] = (k_cache, v_cache)
                         storage_ptr = k_cache.untyped_storage().data_ptr()
-                        if storage_ptr not in self._attn_kv_storage_ptrs:
-                            self._attn_kv_storage_ptrs.add(storage_ptr)
+                        if storage_ptr not in attn_storage_ptrs:
+                            attn_storage_ptrs.add(storage_ptr)
                             self._attn_kv_copy_params.append((k_cache, v_cache, blocks_per_kv_block))
                 elif isinstance(kv_cache_spec, MambaSpec):
                     # Hybrid recurrent state stays ND (int8 raw plus views).
@@ -1082,6 +1072,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                             kv_caches[name] = slot_caches[slot_key]
                             continue
                         kv_caches[name] = allocate_mamba_cache()
+                        self._mamba_copy_tensors.extend(kv_caches[name])
                         if slot_key is not None:
                             slot_caches[slot_key] = kv_caches[name]
                 else:

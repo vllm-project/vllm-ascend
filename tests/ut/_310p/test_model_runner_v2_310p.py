@@ -11,6 +11,7 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
@@ -73,25 +74,6 @@ def _make_vllm_config(**overrides):
     for name, value in overrides.items():
         setattr(config, name, value)
     return config
-
-
-def test_runner_binds_materialized_kv_cache() -> None:
-    from vllm.v1.worker import utils as worker_utils
-
-    from vllm_ascend.patch.worker import patch_attn_utils
-
-    names = ["model.layers.2.self_attn", "model.layers.0.self_attn"]
-    caches = {name: (torch.zeros(2, 4), torch.zeros(2, 4)) for name in names}
-    layers = {name: SimpleNamespace(kv_cache=None) for name in names}
-    runner_caches: list[tuple[torch.Tensor, torch.Tensor]] = []
-
-    assert model_runner_module.bind_kv_cache is worker_utils.bind_kv_cache
-    assert model_runner_module.bind_kv_cache is patch_attn_utils.bind_kv_cache
-    model_runner_module.bind_kv_cache(caches, layers, runner_caches)
-
-    assert runner_caches[0] is caches[names[1]]
-    assert runner_caches[1] is caches[names[0]]
-    assert all(layers[name].kv_cache is cache for name, cache in caches.items())
 
 
 def test_config_accepts_prefix_caching() -> None:
@@ -370,6 +352,18 @@ def test_main_mamba_descriptor_allocates_private_per_layer_pages() -> None:
     assert first_states[0].untyped_storage().data_ptr() != second_states[0].untyped_storage().data_ptr()
     assert first_states[0].untyped_storage().nbytes() == 160
     assert second_states[0].untyped_storage().nbytes() == 160
+
+    runner.kv_cache_config = kv_cache_config
+    k, v = torch.zeros(4, 1), torch.zeros(4, 1)
+    k[:2], v[:2] = 5, 6
+    runner._attn_kv_copy_params = [(k, v, 2)]
+    for i, state in enumerate(first_states + second_states, start=1):
+        state[0].fill_(i)
+    runner._copy_kv_cache_blocks_310p([KVCacheBlockCopy(src_block_id=0, dst_block_id=1)])
+    torch.testing.assert_close(k[2:], k[:2])
+    torch.testing.assert_close(v[2:], v[:2])
+    for state in first_states + second_states:
+        torch.testing.assert_close(state[1], state[0])
 
 
 def test_runner_installs_310p_request_state() -> None:
@@ -751,26 +745,6 @@ def test_config_rejects_out_of_scope_features(field, value, message) -> None:
 def test_config_accepts_lora() -> None:
     """310P MRv2 supports LoRA; gate must not reject lora_config."""
     NPUModelRunner310V2._validate_config(_make_vllm_config(lora_config=object()))
-
-
-def test_copy_kv_cache_blocks_flattens_mamba_lists() -> None:
-    """Prefix-cache CoW must flatten list[Tensor] mamba layers for upstream copy."""
-    runner = object.__new__(NPUModelRunner310V2)
-    runner._attn_kv_copy_params = []
-    t0 = torch.zeros(4, 2)
-    t1 = torch.zeros(4, 2)
-    runner.kv_caches = [[t0, t1], torch.zeros(2)]  # hybrid: mamba list + other
-    runner.kv_cache_config = SimpleNamespace(num_blocks=4)
-    copies = [SimpleNamespace(src_block_id=0, dst_block_id=1)]
-
-    with patch.object(model_runner_module, "copy_kv_cache_blocks_inplace") as mock_copy:
-        NPUModelRunner310V2._copy_kv_cache_blocks_310p(runner, copies)
-
-    mock_copy.assert_called_once()
-    tensors_arg, num_blocks, copies_arg = mock_copy.call_args[0]
-    assert tensors_arg == [t0, t1]
-    assert num_blocks == 4
-    assert copies_arg is copies
 
 
 def test_sampler_accepts_temperature_min_p_penalties_allowed_bias_logprobs() -> None:
@@ -1355,12 +1329,18 @@ def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> 
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
     monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
-    monkeypatch.setattr(model_runner_module, "bind_kv_cache", Mock())
+    names = ["model.layers.0.self_attn", "model.layers.0.linear_attn"]
+    caches = {names[0]: (torch.zeros(2, 4), torch.zeros(2, 4)), names[1]: [torch.zeros(2, 8)]}
+    layers = {name: SimpleNamespace(kv_cache=None) for name in names}
+    runner.compilation_config.static_forward_context = layers
+    runner._allocate_kv_cache_tensors.return_value = caches
     monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
 
     runner.speculator.init_cudagraph_manager.assert_called_once()
+    assert all(layers[name].kv_cache is cache for name, cache in caches.items())
+    model_runner_module.get_kv_connector.assert_called_once_with(runner.vllm_config, caches)
 
 
 def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
