@@ -873,6 +873,12 @@ def _adjust_dsv4_kv_layout(
     return caches
 
 
+def _sfa_mla_plane_major_cache() -> bool:
+    from vllm_ascend import envs
+
+    return envs.VLLM_ASCEND_SFA_MLA_PLANE_MAJOR_CACHE
+
+
 def _reshape_combined_mla_kv_cache(
     raw_cache: torch.Tensor,
     k_shape: tuple[int, ...],
@@ -880,6 +886,7 @@ def _reshape_combined_mla_kv_cache(
     dtype: torch.dtype,
     page_stride_bytes: int,
     num_blocks_per_kv_block: int = 1,
+    plane_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Place both MLA components in each page's kernel slots, preserving shared-pool page addresses."""
     if len(k_shape) != 4 or len(v_shape) != 4 or k_shape[:3] != v_shape[:3]:
@@ -901,16 +908,31 @@ def _reshape_combined_mla_kv_cache(
         raise ValueError("Combined MLA raw cache offset must be dtype-aligned.")
     typed_cache = raw_cache.view(dtype)
 
-    def component_view(shape, offset_bytes):
+    def component_view(shape, offset_bytes, leading_stride):
         dense_strides = [math.prod(shape[dim + 1 :]) for dim in range(len(shape))]
         return torch.as_strided(
             typed_cache,
             size=shape,
-            stride=(slot_stride_bytes // dtype_size, *dense_strides[1:]),
+            stride=(leading_stride, *dense_strides[1:]),
             storage_offset=(storage_offset_bytes + offset_bytes) // dtype_size,
         )
 
-    return component_view(k_shape, 0), component_view(v_shape, k_block_bytes)
+    if plane_major and num_blocks_per_kv_block == 1:
+        # One dense plane per component for the whole layer: K pages first, then
+        # the RoPE pages. Both views become contiguous, which is what the DSL SFA
+        # operator requires and what keeps `prepare_sfa_kv_pair` from copying.
+        k_plane_bytes = k_shape[0] * k_block_bytes
+        if k_plane_bytes + v_shape[0] * v_block_bytes > raw_cache.numel() * raw_cache.element_size():
+            raise ValueError("Plane-major MLA cache planes exceed the layer's raw cache slice.")
+        k_leading = math.prod(k_shape[1:])
+        v_leading = math.prod(v_shape[1:])
+        return (
+            component_view(k_shape, 0, k_leading),
+            component_view(v_shape, k_plane_bytes, v_leading),
+        )
+
+    leading = slot_stride_bytes // dtype_size
+    return component_view(k_shape, 0, leading), component_view(v_shape, k_block_bytes, leading)
 
 
 def _reshape_combined_attention_kv_cache(
@@ -2064,6 +2086,7 @@ def _reshape_kv_cache_v2(
                     kv_cache_spec.dtype,
                     kv_cache_spec.page_size_bytes,
                     kernel_blocks_per_manager,
+                    plane_major=_sfa_mla_plane_major_cache(),
                 )
                 continue
 
@@ -2164,7 +2187,13 @@ def _reshape_kv_cache_v2(
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
                 if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
-                        raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
+                        raw_cache,
+                        k_shape,
+                        v_shape,
+                        k_dtype,
+                        page_stride_bytes,
+                        num_blocks_per_kv_block,
+                        plane_major=_sfa_mla_plane_major_cache(),
                     )
                 else:
                     k_cache, v_cache = _reshape_combined_attention_kv_cache(

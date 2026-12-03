@@ -133,6 +133,74 @@ def kimi_k31_qsfa_dsl(
     return out, softmax_max.clone(), softmax_sum.clone()
 
 
+# Rejected (layout_kv, heads) combinations are remembered so the fallback only
+# pays one failing call, not one per layer and step.
+_DSL_SFA_REJECTED: dict[tuple[str, int], str] = {}
+
+
+def _dsl_sfa_unsupported_reason(layout_kv: str, heads: int) -> str | None:
+    """Mirror the DSL's own validation so the common misses never call it."""
+    if layout_kv != "PA_BSND":
+        return f"layout_kv={layout_kv} is not PA_BSND"
+    if heads not in _DSL_SFA_HEADS:
+        return f"{heads} query heads is not in {tuple(sorted(_DSL_SFA_HEADS))}"
+    return None
+
+
+def _fallback_sparse_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    sparse_indices: torch.Tensor,
+    scale_value: float,
+    sparse_block_size: int,
+    block_table: torch.Tensor,
+    actual_seq_lengths_query: torch.Tensor,
+    actual_seq_lengths_kv: torch.Tensor,
+    layout_query: str,
+    layout_kv: str,
+    sparse_mode: int,
+    attention_mode: int,
+    return_softmax_lse: bool,
+    query_rope: torch.Tensor | None,
+    key_rope: torch.Tensor | None,
+    reason: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Use the repository kernel first: private layouts (PA_KR_BSND) live only there."""
+    logger.warning_once(
+        "Kimi K3.1 SFA: DSL unavailable (%s); falling back to the repository operator",
+        reason,
+        scope="process",
+    )
+    kwargs = dict(
+        query=query,
+        key=key,
+        value=value,
+        sparse_indices=sparse_indices,
+        scale_value=scale_value,
+        sparse_block_size=sparse_block_size,
+        block_table=block_table,
+        actual_seq_lengths_query=actual_seq_lengths_query,
+        actual_seq_lengths_kv=actual_seq_lengths_kv,
+        query_rope=query_rope,
+        key_rope=key_rope,
+        layout_query=layout_query,
+        layout_kv=layout_kv,
+        sparse_mode=sparse_mode,
+        attention_mode=attention_mode,
+        return_softmax_lse=return_softmax_lse,
+    )
+    packet = getattr(torch.ops, "_C_ascend", None)
+    repository_op = getattr(packet, "npu_sparse_flash_attention", None) if packet is not None else None
+    if repository_op is not None:
+        return repository_op(**kwargs)
+    return torch.ops.npu.npu_sparse_flash_attention(
+        query, key, value, sparse_indices, scale_value, **{k: v for k, v in kwargs.items() if k not in (
+            "query", "key", "value", "sparse_indices", "scale_value"
+        )}
+    )
+
+
 @torch.library.custom_op("vllm_ascend::kimi_k31_sfa_dsl", mutates_args=())
 def kimi_k31_sfa_dsl(
     query: torch.Tensor,
@@ -154,53 +222,52 @@ def kimi_k31_sfa_dsl(
     sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     heads = int(query.shape[-2])
-    if heads in _DSL_SFA_HEADS:
-        out, softmax_max, softmax_sum = _dsl_sparse_flash_attention()(
-            query,
-            key,
-            value,
-            sparse_indices,
-            scale_value,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_seq_lengths_query,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
-            query_rope=query_rope,
-            key_rope=key_rope,
-            sinks=sinks,
-            sparse_block_size=sparse_block_size,
-            layout_query=layout_query,
-            layout_kv=layout_kv,
-            sparse_mode=sparse_mode,
-            attention_mode=attention_mode,
-            return_softmax_lse=return_softmax_lse,
-        )
-    else:
-        # Same rationale as the quantized path: the DSL only publishes N64/N96/N128.
-        logger.info_once(
-            "Kimi K3.1 SFA: %d query heads is not in the DSL table %s; using torch_npu",
-            heads,
-            tuple(sorted(_DSL_SFA_HEADS)),
-            scope="process",
-        )
-        out, softmax_max, softmax_sum = torch.ops.npu.npu_sparse_flash_attention(
-            query,
-            key,
-            value,
-            sparse_indices,
-            scale_value,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_seq_lengths_query,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
-            query_rope=query_rope,
-            key_rope=key_rope,
-            sinks=sinks,
-            sparse_block_size=sparse_block_size,
-            layout_query=layout_query,
-            layout_kv=layout_kv,
-            sparse_mode=sparse_mode,
-            attention_mode=attention_mode,
-            return_softmax_lse=return_softmax_lse,
-        )
+    cache_key = (layout_kv, heads)
+    reason = _DSL_SFA_REJECTED.get(cache_key) or _dsl_sfa_unsupported_reason(layout_kv, heads)
+    if reason is None:
+        try:
+            out, softmax_max, softmax_sum = _dsl_sparse_flash_attention()(
+                query,
+                key,
+                value,
+                sparse_indices,
+                scale_value,
+                block_table=block_table,
+                actual_seq_lengths_query=actual_seq_lengths_query,
+                actual_seq_lengths_kv=actual_seq_lengths_kv,
+                query_rope=query_rope,
+                key_rope=key_rope,
+                sinks=sinks,
+                sparse_block_size=sparse_block_size,
+                layout_query=layout_query,
+                layout_kv=layout_kv,
+                sparse_mode=sparse_mode,
+                attention_mode=attention_mode,
+                return_softmax_lse=return_softmax_lse,
+            )
+            return out, softmax_max.clone(), softmax_sum.clone()
+        except (ValueError, RuntimeError, TypeError, AttributeError, ImportError) as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            _DSL_SFA_REJECTED[cache_key] = reason
+    out, softmax_max, softmax_sum = _fallback_sparse_flash_attention(
+        query,
+        key,
+        value,
+        sparse_indices,
+        scale_value,
+        sparse_block_size,
+        block_table,
+        actual_seq_lengths_query,
+        actual_seq_lengths_kv,
+        layout_query,
+        layout_kv,
+        sparse_mode,
+        attention_mode,
+        return_softmax_lse,
+        query_rope,
+        key_rope,
+        reason,
+    )
     return out, softmax_max.clone(), softmax_sum.clone()
 
 

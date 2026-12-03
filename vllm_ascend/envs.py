@@ -85,6 +85,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_KIMI_K3_ATTNRES_FUSED_ENABLED": lambda: _strict_binary_env(
         "VLLM_ASCEND_KIMI_K3_ATTNRES_FUSED_ENABLED", "1"
     ),
+    # Lay the sparse MLA K and RoPE planes out per layer instead of per page.
+    # Dense PA_BSND views let the DSL SFA operator serve DCP runs without a
+    # repacking copy. Default: 0 (keep the per-page fused layout).
+    # Valid values: 0 or 1. This configuration is not sensitive.
+    "VLLM_ASCEND_SFA_MLA_PLANE_MAJOR_CACHE": lambda: _strict_binary_env(
+        "VLLM_ASCEND_SFA_MLA_PLANE_MAJOR_CACHE", "1"
+    ),
     # Emit per-layer KVPool ranged transfer audit events. Default: 0 (disabled).
     # Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_KVPOOL_RANGE_DEBUG": lambda: _strict_binary_env("VLLM_ASCEND_KVPOOL_RANGE_DEBUG"),
