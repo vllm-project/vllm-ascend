@@ -423,10 +423,10 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     batch.input_ids.copy_(torch.arange(1, 3 * query_len + 1, dtype=torch.int32))
     assert captured.padded_gather_idx is None
     builder = Glm5NextGDNHostMetadataBuilder.__new__(Glm5NextGDNHostMetadataBuilder)
-    builder._pcp_size = 2
+    builder.pcp_size = 2
     builder._is_pcp_decode_sharded = True
     builder._pcp_gather_indices = torch.empty(64, dtype=torch.int64)
-    captured = builder._attach_pcp_permutation(SimpleNamespace(pcp_context=captured)).pcp_context
+    captured = builder._attach_pcp(SimpleNamespace(pcp_context=captured), captured).pcp_context
     assert captured.global_batch.num_tokens == 3 * query_len
     assert captured.padded_gather_idx.numel() == 4 * query_len
     # The global capacity is capped at three requests, so rank padding must
@@ -446,7 +446,7 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
         hidden_restore_idx=manager._hidden_restore_idx,
         padded_gather_idx=manager._padded_gather_idx,
     )
-    metadata = builder._attach_pcp_permutation(SimpleNamespace(pcp_context=live))
+    metadata = builder._attach_pcp(SimpleNamespace(pcp_context=live), live)
     assert captured.padded_gather_idx.data_ptr() == metadata.pcp_context.padded_gather_idx.data_ptr()
     assert captured.padded_gather_idx.data_ptr() != manager._padded_gather_idx.data_ptr()
     expected_mapping = torch.cat(
