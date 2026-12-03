@@ -58,6 +58,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool.py
     - tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool_mooncake.py
     - tests/e2e/pull_request/four_card_a5/pool/test_pool_ssd_hit.py
+    - tests/e2e/pull_request/four_card_a5/pool/test_glm5_3_flash_pool.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
