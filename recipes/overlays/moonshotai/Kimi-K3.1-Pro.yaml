@@ -17,12 +17,12 @@ variants:
     extra_args: ['--quantization', ascend]
     install:
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a5
-        note: Pull this Ubuntu-based image on each Ascend 950DT host.
+        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+        note: Pull this v0.34.0 nightly image on each Ascend 950DT host.
       pip: false
     hardware_overrides:
       ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a5
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
         docker_serve_command: vllm serve
 
 strategy_hardware:
@@ -44,7 +44,7 @@ features:
       ascend_950dt:
         args:
           - '--speculative-config'
-          - '{"method":"dspark","model":"/root/.cache/modelscope/kimi-k3.1-pro-dspark","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
 
 presets:
   ascend_a5_mxfp_4p4d:
@@ -216,17 +216,17 @@ presets:
       through `DECODE_NODE_4` to the corresponding data-network IPs.
       Set `IFACE_NAME` to the host's data interface.
 
-      Stage the [950DT target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
-      and a compatible Kimi-K3.1-Pro DSpark draft on all hosts. Place the draft
-      at `~/.cache/modelscope/kimi-k3.1-pro-dspark` on each host so it is visible
-      at the generated path inside the container. For a local target directory,
+      Use the [950DT target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
+      and the `Inferact/Kimi-K3.1-Pro-DSpark` draft on all hosts.
+      For a local target directory,
       mount it at the same container path on every host and use that path in each
       worker command.
 
       The selected variant uses ModelScope for the target checkpoint and
       mounts the ModelScope cache on every worker. Hub selection applies
       to the whole vLLM process, including external drafts and tokenizers.
-      Keep the compatible DSpark draft pre-staged in the local directory above.
+      The speculative configuration resolves `Inferact/Kimi-K3.1-Pro-DSpark`
+      through ModelScope as well.
 
       The four Prefill hosts form one PP4 instance with PCP8, TP1, DCP8,
       and layer partition `24,24,24,21`. Start P0 before the other PP ranks;
