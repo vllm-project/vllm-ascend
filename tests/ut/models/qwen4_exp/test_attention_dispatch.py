@@ -248,3 +248,14 @@ def test_metadata_builder_rejects_unknown_phase_instead_of_guessing():
     builder, _ = load_builder()
     with pytest.raises(ValueError, match="is_prefilling"):
         builder.build(0, SimpleNamespace(is_prefilling=None))
+
+
+@pytest.mark.parametrize(
+    ("starts", "tokens", "covered"),
+    [([0, 2, 4], 4, 4), ([0, 2, 8], 4, 4), ([1, 4], 4, -1), ([0, 2], 4, 2), ([0, 3, 2, 4], 4, -1), ([0, 0], 0, 0)],
+)
+def test_output_row_coverage_is_conservative(implementation, starts, tokens, covered):
+    build = implementation["build_qsa_request_plan"]
+    phases = torch.ones(len(starts) - 1, dtype=torch.bool)
+    plan = build(torch.tensor(starts), tokens, phases)
+    assert plan.covered_rows == covered
