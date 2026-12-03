@@ -263,12 +263,19 @@ class AscendStoreCoordinator:
         cached_block_pool: ExternalCachedBlockPool,
         *,
         hbm_hit_tokens: int,
+        hash_lookahead: int = 0,
     ) -> int:
         """Find a partial hit given the original prompt length."""
         core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
-        if self.num_hash_lookahead_tokens:
-            max_length = self.align_lookup_length(max(0, token_len - self.num_hash_lookahead_tokens))
-            _, hit = self.find_longest_cache_hit(core_hashes, max_length, cached_block_pool)
+        lookahead = self.num_hash_lookahead_tokens or hash_lookahead
+        if lookahead:
+            max_length = self.align_lookup_length(max(0, token_len - lookahead))
+            _, hit = self.find_longest_cache_hit(
+                core_hashes,
+                max_length,
+                cached_block_pool,
+                apply_eagle=not hash_lookahead or hbm_hit_tokens > 0,
+            )
             return hit
 
         _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(token_len), cached_block_pool)
