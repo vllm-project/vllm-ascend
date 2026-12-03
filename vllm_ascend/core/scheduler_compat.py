@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import scheduler_collects_stats, vllm_version_is
 
 
 def get_max_async_kv_loads_per_step(scheduler_config: Any) -> int | None:
@@ -23,7 +23,7 @@ def scheduler_output_version_kwargs(
     """Build version-specific SchedulerOutput keyword arguments."""
     if vllm_version_is("0.34.0"):
         scheduled_encoder_input_stats = None
-        if scheduler.log_stats and scheduler.observability_config.enable_logging_iteration_details:
+        if scheduler_collects_stats(scheduler) and scheduler.observability_config.enable_logging_iteration_details:
             scheduled_encoder_input_stats = scheduler._make_scheduled_encoder_input_stats(scheduled_encoder_inputs)
         return {
             "scheduled_encoder_input_stats": scheduled_encoder_input_stats,

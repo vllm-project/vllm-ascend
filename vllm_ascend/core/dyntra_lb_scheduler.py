@@ -581,7 +581,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         iteration_details = None
         # vLLM v0.34.0 does not define IterationDetails.
         if not vllm_version_is("0.34.0") and (
-            (self.log_stats and self.observability_config.enable_logging_iteration_details)
+            (scheduler_collects_stats(self) and self.observability_config.enable_logging_iteration_details)
             or self.vllm_config.profiler_config.profiler is not None
         ):
             iteration_details = IterationDetails()
@@ -745,7 +745,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 # 2. The encoder budget is exhausted.
                 # 3. The encoder cache is exhausted.
                 # 4. Insufficient budget for a block-aligned chunk in hybrid
-                #    models with mamba cache mode \"align\".
+                #    models with Mamba prefix caching.
                 # 5. Insufficient budget to keep a multi-module MTP prefill
                 #    chunk out of the prefill-lookahead window.
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
@@ -1086,11 +1086,13 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         num_computed_tokens = 0
                         load_kv_async = False
 
-                    # Include encoder inputs needed to replay the prefix tail.
-                    ec_computed_tokens = num_computed_tokens
+                    # Computed tokens after the replay rewind applied later by
+                    # _mark_prefix_replay; must match its calculation.
+                    # Used for the encoder-input and prefill-deferral checks.
+                    effective_computed_tokens = num_computed_tokens
                     if not window_loaded:
-                        ec_computed_tokens = max(0, num_computed_tokens - self.prefix_replay_tokens)
-                    if self._ec_transfer_pending(request, ec_computed_tokens):
+                        effective_computed_tokens = max(0, num_computed_tokens - self.prefix_replay_tokens)
+                    if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
 
@@ -1111,8 +1113,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
+                    effective_computed_tokens = num_computed_tokens
 
-                    if self._ec_transfer_pending(request, num_computed_tokens):
+                    if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
 
@@ -1146,7 +1149,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
-                elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+                elif defer_prefills and effective_computed_tokens < request.num_tokens - 1:
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     break
@@ -1491,7 +1494,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             iteration_details.num_encoder_inputs = num_scheduled_encoder_inputs
             iteration_details.num_encoder_output_tokens = self.max_num_encoder_input_tokens - encoder_compute_budget
 
-        # Mamba "align" boundary states must be handed off with exact block ids;
+        # Mamba boundary states must be handed off with exact block ids;
         # they cannot be reconstructed from a connector's append-only block
         # table. Drained every step so stale offers cannot accumulate.
         boundary_state_offloads = self.kv_cache_manager.take_boundary_state_offloads()

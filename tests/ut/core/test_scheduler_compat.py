@@ -145,7 +145,7 @@ def test_scheduler_output_version_kwargs() -> None:
     sentinel_stats = object()
     sentinel_details = object()
     scheduler = SimpleNamespace(
-        log_stats=True,
+        **{"log_stats" if vllm_version_is("0.34.0") else "collect_stats": True},
         observability_config=SimpleNamespace(enable_logging_iteration_details=True),
         _make_scheduled_encoder_input_stats=lambda inputs: sentinel_stats,
     )

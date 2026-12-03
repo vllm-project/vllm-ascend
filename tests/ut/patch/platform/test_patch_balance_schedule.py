@@ -59,9 +59,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
-from vllm_ascend.utils import vllm_version_is
-
 # NOTE: vllm-ascend applies ALL platform patches at ``vllm_ascend`` import
 # time (the platform-patch registry), which runs BEFORE this test module's
 # body. So by the time we can execute anything, ``EngineCoreProc.run_engine_core``
@@ -82,6 +79,7 @@ from vllm_ascend.utils import vllm_version_is
 #       balance is enabled)
 import vllm_ascend.patch.platform.patch_engine_core as _engine_core_patch  # noqa: E402
 from tests.ut.kv_offload.utils import create_request, create_vllm_config
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
 from vllm_ascend.patch.platform.patch_balance_schedule import (  # noqa: E402
     BalanceScheduler,
