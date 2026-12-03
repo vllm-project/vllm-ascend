@@ -13,6 +13,11 @@ Sources share this module, the seeding scheme and the tensor sampler:
     Derives the geometry from the published checkpoint's safetensors headers,
     because Transformers has no ``deepseek_v41`` to enumerate; see the class
     docstring and ``_dsv41_fetch_header``.
+
+``MXFPWeightSource``
+    Wraps either source above and re-exports its projections as a low-precision
+    ModelSlim checkpoint.  ``MXQuantScheme`` selects the wire format, so one
+    class serves the W8A8-MXFP8 (FP8) and W4A8-MXFP4 (FP4) lanes.
 """
 
 import contextlib
@@ -23,7 +28,7 @@ import os
 import shutil
 import struct
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -313,8 +318,68 @@ class FixedRandomWeightSource(WeightSource):
                 config_path.write_text(json.dumps(config))
 
 
-MXFP8_GROUP_SIZE = 32
+MX_GROUP_SIZE = 32
 QUANT_DESCRIPTION_FILENAME = "quant_model_description.json"
+
+
+def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize along the input dimension to FP8, one E8M0 scale per group."""
+    import torch_npu
+
+    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch.float8_e4m3fn)
+
+
+def _mxfp4_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize to FP4, which packs two values into every byte of the input dimension."""
+    import torch_npu
+
+    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch_npu.float4_e2m1fn_x2)
+
+
+@dataclass(frozen=True)
+class MXQuantScheme:
+    """One low-precision (microscaling) weight export a trainer can ship.
+
+    Both schemes pair the weight with one E8M0 scale per ``MX_GROUP_SIZE`` input
+    elements; only the weight's storage differs. W8A8 keeps one FP8 value per
+    element, while W4A8 packs two FP4 values into one byte and therefore halves
+    the checkpoint's input dimension. Everything that depends on the choice
+    (metadata dtypes, checkpoint shapes, quantization op) is derived from here,
+    so a lane cannot mix a W8A8 recipe with W4A8 payload shapes.
+    """
+
+    name: str
+    """Short identifier for diagnostics, e.g. ``w4a8-mxfp4``."""
+
+    quant_type: str
+    """ModelSlim ``model_quant_type`` the synthetic recipe declares."""
+
+    weight_dtype: torch.dtype
+    """Storage dtype of the exported weight tensor."""
+
+    weight_pack_factor: int
+    """Weight elements stored per element of ``weight_dtype``."""
+
+    quantize: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    """Quantize one BF16 projection into ``(packed weight, E8M0 scales)``."""
+
+
+MXFP8_SCHEME = MXQuantScheme(
+    name="w8a8-mxfp8",
+    quant_type="W8A8_MXFP8",
+    weight_dtype=torch.float8_e4m3fn,
+    weight_pack_factor=1,
+    quantize=_mxfp8_dynamic_quant,
+)
+
+
+MXFP4_SCHEME = MXQuantScheme(
+    name="w4a8-mxfp4",
+    quant_type="W4A8_MXFP",
+    weight_dtype=torch.uint8,
+    weight_pack_factor=2,
+    quantize=_mxfp4_dynamic_quant,
+)
 
 
 def write_msmodelslim_quant_config(
@@ -322,8 +387,14 @@ def write_msmodelslim_quant_config(
     directory: str | Path,
     *,
     source: FixedRandomWeightSource | None = None,
+    scheme: MXQuantScheme = MXFP8_SCHEME,
 ) -> Path:
-    """Write a synthetic MXFP8 recipe beside a temporary random checkpoint.
+    """Write a synthetic ModelSlim recipe beside a temporary random checkpoint.
+
+    ``scheme`` selects the export format: the recipe declares the scheme's
+    ``model_quant_type`` for the checkpoint as a whole and for every projection
+    weight, so one builder describes both a W8A8-MXFP8 and a W4A8-MXFP4
+    checkpoint.
 
     The source applies hf_overrides before constructing a meta model and
     expanding experts. Reading metadata never materializes random weights.
@@ -333,8 +404,8 @@ def write_msmodelslim_quant_config(
         source = FixedRandomWeightSource(case, torch.device("cpu"))
     description = {
         "quant_method": "ascend",
-        "model_quant_type": "W8A8_MXFP8",
-        "group_size": MXFP8_GROUP_SIZE,
+        "model_quant_type": scheme.quant_type,
+        "group_size": MX_GROUP_SIZE,
     }
     float_modules = {
         "embed_tokens",
@@ -349,20 +420,22 @@ def write_msmodelslim_quant_config(
             continue
         module = param.name.removesuffix(".weight").rsplit(".", 1)[-1]
         quantized = len(param.shape) == 2 and module not in float_modules and "norm" not in module
-        description[param.name] = "W8A8_MXFP8" if quantized else "FLOAT"
-    if not any(name.endswith(".weight") and value == "W8A8_MXFP8" for name, value in description.items()):
-        raise ValueError(f"{case.id}: no projection weights selected for MXFP8")
+        description[param.name] = scheme.quant_type if quantized else "FLOAT"
+    if not any(name.endswith(".weight") and value == scheme.quant_type for name, value in description.items()):
+        raise ValueError(f"{case.id}: no projection weights selected for {scheme.quant_type}")
     path = Path(directory) / QUANT_DESCRIPTION_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(description, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
 
 
-class MXFP8WeightSource(WeightSource):
-    """Simulate a trainer exporting BF16 master weights as FP8 weights/scales.
+class MXFPWeightSource(WeightSource):
+    """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
-    Metadata describes the wire representation. The exact same iterator writes
-    the fresh-load checkpoint and supplies HCCL. No rollout quantizer is used.
+    ``scheme`` selects the export format (``MXFP8_SCHEME`` / ``MXFP4_SCHEME``),
+    so one class carries both a W8A8-MXFP8 and a W4A8-MXFP4 lane. Metadata
+    describes the wire representation. The exact same iterator writes the
+    fresh-load checkpoint and supplies HCCL. No rollout quantizer is used.
     """
 
     def __init__(
@@ -371,14 +444,15 @@ class MXFP8WeightSource(WeightSource):
         device: torch.device,
         *,
         seed: int = FIXED_WEIGHT_SEED,
+        scheme: MXQuantScheme = MXFP8_SCHEME,
         weight_multiplier: float = 1.0,
     ) -> None:
         self._source = FixedRandomWeightSource(case, device, seed=seed)
         self._case = case
-        self._device = device
+        self._scheme = scheme
         self._weight_multiplier = weight_multiplier
-        with tempfile.TemporaryDirectory(prefix="mxfp8-recipe-") as directory:
-            path = write_msmodelslim_quant_config(case, directory, source=self._source)
+        with tempfile.TemporaryDirectory(prefix=f"mx-recipe-{scheme.name}-") as directory:
+            path = write_msmodelslim_quant_config(case, directory, source=self._source, scheme=scheme)
             self.quant_description = json.loads(path.read_text())
 
     @property
@@ -389,34 +463,34 @@ class MXFP8WeightSource(WeightSource):
     def metadata(self) -> list[ParamMeta]:
         result = []
         for param in self._source.metadata:
-            if self.quant_description.get(param.name) == "W8A8_MXFP8":
-                groups = math.ceil(param.shape[-1] / MXFP8_GROUP_SIZE)
-                result.append(ParamMeta(param.name, torch.float8_e4m3fn, param.shape))
-                result.append(ParamMeta(param.name + "_scale", torch.uint8, (*param.shape[:-1], groups)))
-            else:
+            if self.quant_description.get(param.name) != self._scheme.quant_type:
                 result.append(param)
+                continue
+            if param.shape[-1] % self._scheme.weight_pack_factor:
+                raise ValueError(f"{param.name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
+            groups = math.ceil(param.shape[-1] / MX_GROUP_SIZE)
+            shape = (*param.shape[:-1], param.shape[-1] // self._scheme.weight_pack_factor)
+            result.append(ParamMeta(param.name, self._scheme.weight_dtype, shape))
+            result.append(ParamMeta(param.name + "_scale", torch.uint8, (*param.shape[:-1], groups)))
         return result
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
-        import torch_npu
-
         with torch.no_grad():
             for name, tensor in self._source:
-                if self.quant_description.get(name) != "W8A8_MXFP8":
+                if self.quant_description.get(name) != self._scheme.quant_type:
                     yield name, tensor
                     continue
                 # The constructor fixes this source's payload; HCCL selects
                 # independent sources rather than mutating a revision counter.
                 if self._weight_multiplier != 1.0:
                     tensor = tensor * self._weight_multiplier
-                weight, scale = torch_npu.npu_dynamic_mx_quant(
-                    tensor.to(torch.bfloat16).contiguous(),
-                    axis=-1,
-                    dst_type=torch.float8_e4m3fn,
-                )
-                groups = math.ceil(tensor.shape[-1] / MXFP8_GROUP_SIZE)
-                yield name, weight
-                yield name + "_scale", scale.flatten(-2, -1)[..., :groups].contiguous()
+                weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
+                groups = math.ceil(tensor.shape[-1] / MX_GROUP_SIZE)
+                shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
+                # FP4 packs two values per byte, so its weight arrives as a
+                # packed tensor that the checkpoint stores as plain uint8.
+                yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
+                yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         yield from self

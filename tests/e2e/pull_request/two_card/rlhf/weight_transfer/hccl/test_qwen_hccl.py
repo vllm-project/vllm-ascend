@@ -9,8 +9,8 @@ from tests.e2e.common.rlhf.weight_transfer.case import (
     PACKED_LANE_SKIP_REASON,
     QWEN3_DFLASH_CASE,
     QWEN3_EAGLE3_CASE,
-    QWEN35_W8A8_MXFP_CASE,
     QWEN_CASES,
+    QWEN_QUANT_CASES,
     WeightUpdateModelCase,
     pytest_reload_cases,
 )
@@ -26,13 +26,14 @@ def test_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: b
     run_hccl_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
 
 
-@pytest.mark.skipif(not is_950(), reason="MXFP8 weight transfer requires Ascend 950")
+@pytest.mark.skipif(not is_950(), reason="MXFP weight transfer requires Ascend 950")
 @pytest.mark.parametrize(
     ("case", "packed", "reload_mode"),
-    pytest_reload_cases("hccl", model_cases=(QWEN35_W8A8_MXFP_CASE,), packed=True),
+    pytest_reload_cases("hccl", model_cases=QWEN_QUANT_CASES, packed=True),
 )
 def test_hccl_quant_weight_transfer(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
-    # Packed HCCL preserves FP8 weight/scale dtypes through opaque byte buffers.
+    # Packed HCCL preserves the low-precision weight/scale dtypes (FP8 or FP4)
+    # through opaque byte buffers.
     run_hccl_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
 
 

@@ -135,20 +135,37 @@ QWEN_CASES = (QWEN35_CASE,)
 
 def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
     # Lazy imports avoid a cycle: weight_source imports the case descriptions.
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8WeightSource
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
 
     # The HCCL B source uses seed=1. Magnify and flip its quantized weights so
     # both FP8 values and E8M0 scales change relative to A.
     alternate_weight_multiplier = -8.0
-    return MXFP8WeightSource(
-        case, device, seed=seed, weight_multiplier=alternate_weight_multiplier if seed == 1 else 1.0
+    return MXFPWeightSource(
+        case,
+        device,
+        seed=seed,
+        scheme=MXFP8_SCHEME,
+        weight_multiplier=alternate_weight_multiplier if seed == 1 else 1.0,
     )
 
 
-def _mxfp8_weight_update_audit() -> WeightUpdateAudit:
-    from tests.e2e.common.rlhf.weight_transfer.reference_check import MXFP8WeightUpdateAudit
+def _mxfp4_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP4_SCHEME, MXFPWeightSource
 
-    return MXFP8WeightUpdateAudit()
+    alternate_weight_multiplier = -8.0
+    return MXFPWeightSource(
+        case,
+        device,
+        seed=seed,
+        scheme=MXFP4_SCHEME,
+        weight_multiplier=alternate_weight_multiplier if seed == 1 else 1.0,
+    )
+
+
+def _mx_weight_update_audit() -> WeightUpdateAudit:
+    from tests.e2e.common.rlhf.weight_transfer.reference_check import MXWeightUpdateAudit
+
+    return MXWeightUpdateAudit()
 
 
 QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
@@ -156,7 +173,7 @@ QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
     model="Qwen/Qwen3.5-35B-A3B",
     full_transfer_matrix=True,
     weight_source_factory=_mxfp8_weight_source,
-    weight_update_audit_factory=_mxfp8_weight_update_audit,
+    weight_update_audit_factory=_mx_weight_update_audit,
     hf_overrides={
         "architectures": ["Qwen3_5MoeForCausalLM"],
         "text_config": {
@@ -178,6 +195,38 @@ QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
         "tests.e2e.common.rlhf.weight_transfer.reference_check.MXFP8AuditWorker",
     ),
 )
+
+
+QWEN35_W4A8_MXFP_CASE = WeightUpdateModelCase(
+    id="qwen35-quant-mxfp4",
+    model="Qwen/Qwen3.5-35B-A3B",
+    full_transfer_matrix=True,
+    weight_source_factory=_mxfp4_weight_source,
+    weight_update_audit_factory=_mx_weight_update_audit,
+    hf_overrides={
+        "architectures": ["Qwen3_5MoeForCausalLM"],
+        "text_config": {
+            "num_hidden_layers": 4,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+            ],
+        },
+    },
+    meta_config_attribute="text_config",
+    checkpoint_model_prefix="model.language_model.",
+    extra_server_args=(
+        "--quantization",
+        "ascend",
+        "--worker-extension-cls",
+        "tests.e2e.common.rlhf.weight_transfer.reference_check.MXFP4AuditWorker",
+    ),
+)
+
+
+QWEN_QUANT_CASES = (QWEN35_W8A8_MXFP_CASE, QWEN35_W4A8_MXFP_CASE)
 
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(

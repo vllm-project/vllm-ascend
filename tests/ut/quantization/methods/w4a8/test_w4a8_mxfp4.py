@@ -20,6 +20,12 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         mx_profile.start().return_value.supports_weight_format.return_value = True
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW4A8MXFPDynamicLinearMethod()
+        # NZ recipes call this module's torch_npu reference, not the scheme's.
+        nz_cast = patch(
+            "vllm_ascend.quantization.nz.torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor
+        )
+        nz_cast.start()
+        self.addCleanup(nz_cast.stop)
 
     def test_get_weight_various_input_sizes(self):
         for input_size in [64, 128, 256, 512]:
@@ -61,7 +67,7 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         self.assertTrue(hasattr(layer, "_mxfp4_original_shapes"))
         self.assertEqual(layer._mxfp4_original_shapes["weight"], (128, 128))
         self.assertEqual(layer._mxfp4_original_shapes["weight_scale"], (128, 8))
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
     def test_process_is_idempotent(self, mock_npu):
@@ -90,7 +96,7 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         self.assertEqual(layer.weight.shape, original_weight_shape)
         self.assertEqual(layer.weight_scale.shape, original_scale_shape)
         self.assertEqual(layer.weight.dtype, torch.uint8)
-        self.assertFalse(layer._mxfp4_transformed)
+        self.assertFalse(layer._already_called_process_weights_after_loading)
 
     def test_restore_without_process_is_noop(self):
         layer = self._make_linear_layer()
@@ -99,7 +105,7 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(layer.weight.shape, original_weight_shape)
         self.assertEqual(layer.weight_scale.shape, original_scale_shape)
-        self.assertFalse(hasattr(layer, "_mxfp4_transformed"))
+        self.assertFalse(hasattr(layer, "_already_called_process_weights_after_loading"))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
     def test_refit_cycle_restore_then_process_round_trips(self, mock_npu):
@@ -114,7 +120,7 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         self.assertEqual(layer.weight.shape, inference_weight_shape)
         self.assertEqual(layer.weight_scale.shape, inference_scale_shape)
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
     def test_apply_with_prequantized_input(self, mock_npu):
@@ -440,7 +446,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.assertEqual(layer._mxfp4_original_shapes["w13_weight_scale"], (8, 256, 4))
         self.assertEqual(layer._mxfp4_original_shapes["w2_weight"], (8, 128, 128))
         self.assertEqual(layer._mxfp4_original_shapes["w2_weight_scale"], (8, 128, 8))
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
@@ -479,14 +485,14 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.assertEqual(tuple(layer.w13_weight_scale.shape), original_scale_shapes[0])
         self.assertEqual(tuple(layer.w2_weight_scale.shape), original_scale_shapes[1])
         self.assertEqual(layer.w13_weight.dtype, torch.uint8)
-        self.assertFalse(layer._mxfp4_transformed)
+        self.assertFalse(layer._already_called_process_weights_after_loading)
 
     def test_restore_without_process_is_noop(self):
         layer = self._make_moe_layer()
         original_shape = tuple(layer.w13_weight.shape)
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(tuple(layer.w13_weight.shape), original_shape)
-        self.assertFalse(hasattr(layer, "_mxfp4_transformed"))
+        self.assertFalse(hasattr(layer, "_already_called_process_weights_after_loading"))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
@@ -505,7 +511,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         for k, shape in inference_shapes.items():
             self.assertEqual(tuple(getattr(layer, k).shape), shape)
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX")

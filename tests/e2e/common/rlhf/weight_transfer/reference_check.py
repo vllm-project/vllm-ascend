@@ -409,20 +409,54 @@ def assert_weight_update_matches_reference(
         )
 
 
-class MXFP8AuditWorker:
-    """Inspect representative dense/MoE layers without changing reload behavior."""
+def _mx_buffer_bytes(tensor: torch.Tensor) -> bytes:
+    """Copy one MX inference buffer off the device and return its raw bytes.
 
-    def _mxfp8_tensors(self):
+    The MXFP4 kernels consume a transposed FRACTAL_NZ view, and CANN cannot copy
+    that non-contiguous internal format to the host (nor clone it on-device).
+    Undo the view before copying so the source of the copy is contiguous, then
+    restore the logical host layout: every round then hashes the same buffer the
+    kernel reads, in a layout the device copy actually supports.
+    """
+    value = tensor.detach()
+    untransposed = value.ndim >= 2 and not value.is_contiguous() and value.transpose(-1, -2).is_contiguous()
+    if untransposed:
+        value = value.transpose(-1, -2)
+    if value.dtype == torch.float4_e2m1fn_x2:
+        # The semantic FP4 dtype has no host copy; hash its packed bytes instead.
+        value = value.view(torch.uint8)
+    value = value.cpu()
+    if untransposed:
+        value = value.transpose(-1, -2)
+    return value.contiguous().view(torch.uint8).numpy().tobytes()
+
+
+class _MXAuditWorker:
+    """Inspect representative MX dense/MoE layers without changing reload behavior."""
+
+    original_shapes_attribute: str
+
+    @property
+    def weight_dtypes(self) -> tuple[torch.dtype, ...]:
+        """Dtypes the served weight may hold, resolved on use.
+
+        A subclass names the FP4 dtype only when the audit runs, so importing
+        this module needs neither torch_npu nor a torch build that carries it.
+        """
+        raise NotImplementedError
+
+    def _mx_tensors(self):
         """Yield the same inference buffers for content and address checks."""
         kinds = set()
         for prefix, layer in self.model_runner.model.named_modules():
-            if not hasattr(layer, "_mxfp8_original_shapes"):
+            original_shapes = getattr(layer, self.original_shapes_attribute, None)
+            if original_shapes is None:
                 continue
-            kind = "moe" if "w13_weight" in layer._mxfp8_original_shapes else "linear"
+            kind = "moe" if "w13_weight" in original_shapes else "linear"
             if kind in kinds:
                 continue
             assert getattr(layer, "_already_called_process_weights_after_loading", False), (
-                f"{prefix}: MXFP8 post-processing was skipped"
+                f"{prefix}: MX post-processing was skipped"
             )
             kinds.add(kind)
             for name in ("w13_weight", "w2_weight") if kind == "moe" else ("weight",):
@@ -435,9 +469,7 @@ class MXFP8AuditWorker:
                         tensor = values[0]
                     elif kind == "moe":
                         tensor = tensor[0]
-                    expected_dtypes = (
-                        (torch.float8_e4m3fn,) if tensor_name == name else (torch.uint8, torch.float8_e8m0fnu)
-                    )
+                    expected_dtypes = self.weight_dtypes if tensor_name == name else (torch.uint8, torch.float8_e8m0fnu)
                     assert tensor.dtype in expected_dtypes, (prefix, tensor_name, tensor.dtype)
                     assert tensor.element_size() == 1, (
                         prefix,
@@ -445,12 +477,12 @@ class MXFP8AuditWorker:
                         tensor.dtype,
                     )
                     yield prefix + "." + tensor_name, tensor
-        assert kinds == {"linear", "moe"}, f"Missing MXFP8 layer types: {kinds}"
+        assert kinds == {"linear", "moe"}, f"Missing MX layer types: {kinds}"
 
-    def mxfp8_snapshot(self):
+    def mx_snapshot(self):
         tensors = {}
-        for name, tensor in self._mxfp8_tensors():
-            raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        for name, tensor in self._mx_tensors():
+            raw = _mx_buffer_bytes(tensor)
             tensors[name] = {
                 "shape": list(tensor.shape),
                 "dtype": str(tensor.dtype),
@@ -458,13 +490,33 @@ class MXFP8AuditWorker:
             }
         return tensors
 
-    def mxfp8_pointers(self):
-        return {name: tensor.data_ptr() for name, tensor in self._mxfp8_tensors()}
+    def mx_pointers(self):
+        return {name: tensor.data_ptr() for name, tensor in self._mx_tensors()}
+
+
+class MXFP8AuditWorker(_MXAuditWorker):
+    """W8A8-MXFP8 layers keep FP8 weights and uint8 E8M0 scales."""
+
+    original_shapes_attribute = "_mxfp8_original_shapes"
+
+    @property
+    def weight_dtypes(self) -> tuple[torch.dtype, ...]:
+        return (torch.float8_e4m3fn,)
+
+
+class MXFP4AuditWorker(_MXAuditWorker):
+    """W4A8-MXFP4 layers keep packed uint8 or semantic FP4 weights and uint8 scales."""
+
+    original_shapes_attribute = "_mxfp4_original_shapes"
+
+    @property
+    def weight_dtypes(self) -> tuple[torch.dtype, ...]:
+        return (torch.uint8, torch.float4_e2m1fn_x2)
 
 
 def capture_quantized_pointers(server):
     """Capture live receiver addresses without running dummy-weight inference."""
-    return post_control(server, "collective_rpc", json={"method": "mxfp8_pointers"}).json()["results"]
+    return post_control(server, "collective_rpc", json={"method": "mx_pointers"}).json()["results"]
 
 
 def assert_quantized_storage_unchanged(initial, updates, case):
@@ -492,12 +544,12 @@ def assert_quantized_updates(references, updates, case):
             assert rank_a[name]["sha256"] != rank_b[name]["sha256"], f"{name}: A/B value unchanged"
 
 
-class MXFP8WeightUpdateAudit:
-    """Keep MXFP8-specific RPCs and assertions outside the transport runner."""
+class MXWeightUpdateAudit:
+    """Keep MX RPCs and assertions outside the transport runner."""
 
     @staticmethod
     def capture_tensors(server):
-        return post_control(server, "collective_rpc", json={"method": "mxfp8_snapshot"}).json()["results"]
+        return post_control(server, "collective_rpc", json={"method": "mx_snapshot"}).json()["results"]
 
     @staticmethod
     def capture_state(server):
