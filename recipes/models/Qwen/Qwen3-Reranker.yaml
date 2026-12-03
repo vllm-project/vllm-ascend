@@ -4,9 +4,9 @@ meta:
   title: "Qwen3-Reranker (Ascend)"
   slug: "qwen3-reranker"
   provider: "Qwen"
-  description: "Qwen3 Reranker (0.6B / 4B / 8B) on Ascend with pooling runner and /v1/rerank. Verified on Atlas 800 A3."
+  description: "Qwen3 Reranker (0.6B / 4B / 8B) on Ascend with pooling runner and /v1/rerank. Verified on Atlas 800 A3 (single NPU)."
   date_added: "2026-11-04"
-  date_updated: "2026-11-30"
+  date_updated: "2026-12-03"
   tasks:
     - embedding
   performance_headline: "A3 single-NPU Qwen3-Reranker 0.6B/4B/8B with pooling runner and /v1/rerank"
@@ -49,7 +49,7 @@ variants:
   default:
     precision: bf16
     vram_minimum_gb: 2
-    description: "BF16 Qwen3-Reranker-0.6B, single NPU, Atlas 800 A3"
+    description: "BF16 Qwen3-Reranker-0.6B, single NPU, Atlas 800 A3 (verified)"
     supported_hardware: [ascend_910c]
     hardware_overrides:
       ascend_910c:
@@ -59,7 +59,7 @@ variants:
     model_id: "Qwen/Qwen3-Reranker-4B"
     precision: bf16
     vram_minimum_gb: 10
-    description: "BF16 Qwen3-Reranker-4B"
+    description: "BF16 Qwen3-Reranker-4B, single NPU, Atlas 800 A3 (verified)"
     supported_hardware: [ascend_910c]
     hardware_overrides:
       ascend_910c:
@@ -69,7 +69,7 @@ variants:
     model_id: "Qwen/Qwen3-Reranker-8B"
     precision: bf16
     vram_minimum_gb: 18
-    description: "BF16 Qwen3-Reranker-8B"
+    description: "BF16 Qwen3-Reranker-8B, single NPU, Atlas 800 A3 (verified)"
     supported_hardware: [ascend_910c]
     hardware_overrides:
       ascend_910c:
@@ -87,9 +87,15 @@ guide: |
   ## Overview
 
   Qwen3-Reranker on Ascend Atlas 800 A3 with the pooling runner and
-  `/v1/rerank`. LightFight1 verified `Qwen/Qwen3-Reranker-0.6B` on A3:
-  `/v1/models` and `/v1/rerank` HTTP 200; Beijing score ~0.99946 vs gravity
-  ~4.44e-06.
+  `/v1/rerank`. LightFight1 verified **0.6B / 4B / 8B** on A3 single NPU
+  (`TP=1`): `/v1/models` and `/v1/rerank` HTTP 200 with the official Instruct
+  templates.
+
+  | Model | Beijing | Gravity |
+  |---|---|---|
+  | `Qwen3-Reranker-0.6B` | ~0.99946 | ~4.44e-06 |
+  | `Qwen3-Reranker-4B` | ~0.99809 | ~5.58e-07 |
+  | `Qwen3-Reranker-8B` | ~0.99458 | ~6.23e-07 |
 
   ## Launch (A3 single NPU)
 
@@ -108,12 +114,36 @@ guide: |
     --port 8000
   ```
 
-  Replace the model id with `Qwen/Qwen3-Reranker-4B` or `Qwen/Qwen3-Reranker-8B` as needed.
+  Replace the model id / `--served-model-name` with `Qwen/Qwen3-Reranker-4B`
+  or `Qwen/Qwen3-Reranker-8B` as needed (still single NPU).
 
   ## Smoke
 
+  Use the official Instruct templates (required for sharp 4B/8B scores):
+
   ```bash
-  curl http://127.0.0.1:8000/v1/rerank \
-    -H "Content-Type: application/json" \
-    -d '{"model":"Qwen/Qwen3-Reranker-0.6B","query":"What is the capital of China?","documents":["The capital of China is Beijing.","Gravity is a force."]}'
+  python3 - <<'PY'
+  import json, urllib.request
+  prefix = '<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>\n<|im_start|>user\n'
+  suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  instruction = "Given a web search query, retrieve relevant passages that answer the query"
+  query = "What is the capital of China?"
+  docs = [
+      "The capital of China is Beijing.",
+      "Gravity is a force that attracts two bodies towards each other. It gives weight to physical objects and is responsible for the movement of planets around the sun.",
+  ]
+  body = {
+      "model": "Qwen/Qwen3-Reranker-0.6B",
+      "query": f"{prefix}<Instruct>: {instruction}\n<Query>: {query}\n",
+      "documents": [f"<Document>: {d}{suffix}" for d in docs],
+  }
+  req = urllib.request.Request(
+      "http://127.0.0.1:8000/v1/rerank",
+      data=json.dumps(body).encode(),
+      headers={"Content-Type": "application/json"},
+  )
+  print(urllib.request.urlopen(req).read().decode())
+  PY
   ```
+
+  For 4B/8B, change `"model"` to the matching served model name.
