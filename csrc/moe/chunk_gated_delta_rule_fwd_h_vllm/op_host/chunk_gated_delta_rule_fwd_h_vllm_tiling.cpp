@@ -141,16 +141,17 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdHVllm(gert::TilingContext *context)
     if (is310P) {
         constexpr int64_t alignment = 16;
         constexpr int64_t maxChunkSize = 64;
+        constexpr int64_t maxKeyDim = 256;
         constexpr int64_t halfBytes = sizeof(uint16_t);
         constexpr int64_t floatBytes = sizeof(float);
-        // Match the fixed 310P kernel scratch layout. K is never tiled.
+        // Wide K is prefetched in panels while the resident state spans the full K dimension.
         constexpr int64_t prefetchSlot = 24 * 1024;
         constexpr int64_t residentStateSlot = 48 * 1024;
         constexpr int64_t valueWorkSlot = 32 * 1024;
         constexpr int64_t updateWorkSlot = 96 * 1024;
         const int64_t kDim = tilingCtx.kHeadDim;
         if (chunkSize <= 0 || chunkSize > maxChunkSize || chunkSize % alignment != 0 ||
-            kDim <= 0 || kDim > prefetchSlot / (maxChunkSize * halfBytes) ||
+            kDim <= 0 || kDim > maxKeyDim ||
             kDim % alignment != 0 || vTileDim <= 0 || vTileDim % alignment != 0) {
             OP_LOGE(context->GetNodeName(), "Unsupported 310P FwdH shape: chunk=%ld K=%ld V=%ld.",
                     chunkSize, kDim, vTileDim);
