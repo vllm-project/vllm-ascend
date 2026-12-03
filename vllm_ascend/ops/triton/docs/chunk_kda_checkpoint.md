@@ -45,11 +45,11 @@
 ## Accuracy
 
 - **Golden reference**:
-  - Base chunkwise KDA output `o` and final state `final_state`: float32 `naive_recurrent_kda` reference in `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_chunk_kda_npu.py` (ported from FLA's naive recurrence).
-  - Checkpoint export and warm resume: split-prefix cold execution vs warm resume initialized from `checkpoint_state` (plus `offset == 0` identity vs checkpoint-disabled baseline).
+    - Base chunkwise KDA output `o` and final state `final_state`: float32 `naive_recurrent_kda` reference in `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_chunk_kda_npu.py` (ported from FLA's naive recurrence).
+    - Checkpoint export and warm resume: split-prefix cold execution vs warm resume initialized from `checkpoint_state` (plus `offset == 0` identity vs checkpoint-disabled baseline).
 - **Accuracy criteria**:
-  - Checkpoint export (`checkpoint_state == prefix_ht.to(ckpt_dtype)`), warm resume (`resume_o == cold_o[:, s:e]` and `resume_ht == cold_ht`), and zero-offset preservation require **bit-exact equality** (`torch.equal`, `rtol=0, atol=0`), because the kernel rounds the recurrent state through `checkpoint_state.dtype` at the export boundary so cold and resumed paths share identical state bits.
-  - Single-operator floating-point comparison against the float32 golden reference follows the Ascend Triton mixed-tolerance standard (`abs(actual - golden) <= atol + rtol * abs(golden)` for `>= 99%` of elements and `max_abs <= cap`), alongside the existing `NPU_RMSE_RATIO_O = NPU_RMSE_RATIO_HT = 0.005` check:
+    - Checkpoint export (`checkpoint_state == prefix_ht.to(ckpt_dtype)`), warm resume (`resume_o == cold_o[:, s:e]` and `resume_ht == cold_ht`), and zero-offset preservation require **bit-exact equality** (`torch.equal`, `rtol=0, atol=0`), because the kernel rounds the recurrent state through `checkpoint_state.dtype` at the export boundary so cold and resumed paths share identical state bits.
+    - Single-operator floating-point comparison against the float32 golden reference follows the Ascend Triton mixed-tolerance standard (`abs(actual - golden) <= atol + rtol * abs(golden)` for `>= 99%` of elements and `max_abs <= cap`), alongside the existing `NPU_RMSE_RATIO_O = NPU_RMSE_RATIO_HT = 0.005` check:
 
 | Output dtype | `rtol` | `atol` | Max abs error cap |
 | --- | --- | --- | --- |
