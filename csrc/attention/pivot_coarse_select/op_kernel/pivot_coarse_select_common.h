@@ -68,6 +68,11 @@ struct RunInfo {
     bool pairedRows = false;
     uint32_t vectorLane = 0;
     uint32_t scoreOffset = 0;
+    bool splitS2Aiv = false;
+    bool isFirstAivLoop = false;
+    bool isLastAivLoop = false;
+    bool aivIsTail = false;
+    bool aivRowS2End = false;
 };
 
 // The native LightningIndexer score workspace uses two Cube output slots.

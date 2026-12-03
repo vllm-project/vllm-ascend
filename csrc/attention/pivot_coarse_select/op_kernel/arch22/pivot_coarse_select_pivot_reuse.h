@@ -2,10 +2,6 @@
 #ifndef PIVOT_COARSE_SELECT_PIVOT_REUSE_H
 #define PIVOT_COARSE_SELECT_PIVOT_REUSE_H
 
-#ifndef PIVOT_REUSE_DEBUG
-#define PIVOT_REUSE_DEBUG 0
-#endif
-
 namespace PivotCoarseSelectKernelImpl {
 constexpr uint32_t PIVOT_READY_EVENT = 7;
 
@@ -14,34 +10,6 @@ struct PivotProxyType : LIType<typename LIT::queryType, typename LIT::keyType,
     typename LIT::outputType, true, LI_LAYOUT::TND, LI_LAYOUT::PA_BSND, LIT::weightsTypeFlag> {
     static constexpr bool pivotReuse = true;
 };
-
-template <typename LIT>
-__aicore__ inline void PivotReuseProbe(__gm__ const char *flag, int stage, bool pivot,
-    const PivotCoarseSelectTilingData &tiling, uint32_t batch, uint32_t rows, uint32_t keys, uint32_t groups)
-{
-#if PIVOT_REUSE_DEBUG
-    if ASCEND_IS_AIV {
-        if (GetBlockIdx() == 0) {
-            AscendC::printf("[PIVOT_REUSE] %s stage=%d pivot=%d bSize=%d batch=%d rows=%d keys=%d groups=%d\n",
-                flag, stage, static_cast<int>(pivot), static_cast<int>(tiling.bSize), static_cast<int>(batch),
-                static_cast<int>(rows), static_cast<int>(keys), static_cast<int>(groups));
-            AscendC::printf("[PIVOT_REUSE] %s gSize=%d sparseCount=%d sparseMode=%d s1Size=%d s2Size=%d\n",
-                flag, static_cast<int>(tiling.gSize), static_cast<int>(tiling.sparseCount),
-                static_cast<int>(tiling.sparseMode), static_cast<int>(tiling.s1Size),
-                static_cast<int>(tiling.s2Size));
-        }
-    }
-#else
-    (void)flag;
-    (void)stage;
-    (void)pivot;
-    (void)tiling;
-    (void)batch;
-    (void)rows;
-    (void)keys;
-    (void)groups;
-#endif
-}
 
 template <typename T, bool BulkCopy = true>
 __aicore__ inline void PivotMeanRows(__gm__ uint8_t *input, __gm__ uint8_t *output,
@@ -115,7 +83,6 @@ __aicore__ inline bool TryPivotReuse(__gm__ uint8_t *query, __gm__ uint8_t *key,
     using Q = typename LIT::queryType;
     using W = typename std::conditional<LIT::weightsTypeFlag, float, Q>::type;
     if constexpr (!LIT::pageAttention || LIT::keyLayout != LI_LAYOUT::PA_BSND) {
-        PivotReuseProbe<LIT>("flag1", 1, false, original, 0, 0, 0, 0);
         return false;
     }
     const uint32_t topk = original.sparseCount;
@@ -125,7 +92,6 @@ __aicore__ inline bool TryPivotReuse(__gm__ uint8_t *query, __gm__ uint8_t *key,
         original.sparseMode != 3 || original.returnValue || original.usedCoreNum == 0 ||
         queryLengths == nullptr || keyLengths == nullptr ||
         (LIT::layout != LI_LAYOUT::TND && original.bSize != 1)) {
-        PivotReuseProbe<LIT>("flag2", 2, false, original, 0, 0, 0, 0);
         return false;
     }
     const uint32_t groupSize = original.modifyLocalwindow ? original.groupSize : PIVOT_GROUP_SIZE;
@@ -144,7 +110,6 @@ __aicore__ inline bool TryPivotReuse(__gm__ uint8_t *query, __gm__ uint8_t *key,
         uint32_t keys = klen.GetValue(b);
         uint32_t rows = end >= rowStart ? end - rowStart : 0;
         if (end < rowStart || (keys != 0 && keys < rows)) {
-            PivotReuseProbe<LIT>("flag3", 3, false, original, b, rows, keys, totalGroups);
             return false;
         }
         PivotGeometry geometry(rows, keys, groupSize);
@@ -153,10 +118,8 @@ __aicore__ inline bool TryPivotReuse(__gm__ uint8_t *query, __gm__ uint8_t *key,
         rowStart = end;
     }
     if (!pooled || (LIT::layout == LI_LAYOUT::BSND && rowStart != original.s1Size)) {
-        PivotReuseProbe<LIT>("flag4", 4, false, original, original.bSize, rowStart, 0, totalGroups);
         return false;
     }
-    PivotReuseProbe<LIT>("flag5", 5, true, original, original.bSize, rowStart, 0, totalGroups);
 
     PivotWorkspace offsets(totalGroups, original.bSize, topk, heads);
     auto groups = reinterpret_cast<__gm__ PivotGroup *>(workspace + offsets.groups);

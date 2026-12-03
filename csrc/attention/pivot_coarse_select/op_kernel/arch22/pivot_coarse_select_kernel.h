@@ -940,9 +940,65 @@ __aicore__ inline void PivotCoarseSelectKernel<LIT>::ProcessMain()
         }
         for (uint32_t gS1LoopIdx = splitCoreInfo.gS1Start; gS1LoopIdx <= tempLoopInfo.gS1LoopEnd; gS1LoopIdx++) {
             CalcS2LoopParams(bN2LoopIdx, gS1LoopIdx);
-            for (int s2LoopIdx = splitCoreInfo.s2Start; s2LoopIdx <= tempLoopInfo.s2LoopEnd; s2LoopIdx++) {
-                ProcessBaseBlock(gloop, s2LoopIdx, runInfo);
-                ++gloop;
+            const uint32_t s2Start = splitCoreInfo.s2Start;
+            const uint32_t s2End = tempLoopInfo.s2LoopEnd;
+            const uint32_t s2Count = (s2End >= s2Start) ? (s2End - s2Start + 1U) : 0U;
+            constexpr uint32_t MIN_SPLIT_S2_AIV_TILES = 12U;
+            constexpr uint32_t MIN_SPLIT_S2_ROW_TILES = 32U;
+            const uint32_t s2BlockNum = PivotCoarseSelectCommon::CeilDiv(tempLoopInfo.actS2Size, constInfo.s2BaseSize);
+            const bool isMultiCoreRow = (s2Start > 0U) || (s2End + 1U < s2BlockNum);
+            const bool canSplitS2Aiv = constInfo.splitWideRows && isMultiCoreRow &&
+                (s2BlockNum >= MIN_SPLIT_S2_ROW_TILES) && (s2Count >= MIN_SPLIT_S2_AIV_TILES);
+            if (canSplitS2Aiv) {
+                const uint32_t mid = s2Start + PivotCoarseSelectCommon::CeilDiv(s2Count, 2U);
+                for (uint32_t step = 0; step < s2Count; ++step) {
+                    const uint32_t lane = step & 1U;
+                    const uint32_t s2LoopIdx = (lane == 0U) ? (s2Start + step / 2U) : (mid + step / 2U);
+                    CalcRunInfo(gloop, s2LoopIdx, runInfo);
+                    runInfo.isFirstS2InnerLoop = (step == 0U);
+                    runInfo.isLastS2InnerLoop = (step + 1U == s2Count);
+                    runInfo.splitS2Aiv = true;
+                    runInfo.isFirstAivLoop = (step < 2U);
+                    runInfo.isLastAivLoop = (step + 2U >= s2Count);
+                    runInfo.aivIsTail = (s2Start == 0U);
+                    runInfo.aivRowS2End = (s2End + 1U == s2BlockNum);
+                    if ASCEND_IS_AIC {
+                        matmulService.PrefetchFirstKey(runInfo);
+                        CrossCoreWaitFlag(constInfo.syncV1C1);
+                        matmulService.template ComputeMm1<true>(runInfo);
+                        CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_FIX>(
+                            constInfo.syncC1V1);
+                    } else {
+                        CrossCoreWaitFlag(constInfo.syncC1V1);
+                        if ((tmpBlockIdx % 2U) == lane) {
+                            vectorService.ProcessVec(runInfo);
+                        } else {
+                            CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(
+                                constInfo.syncV1C1);
+                        }
+                    }
+                    ++gloop;
+                }
+                constexpr uint16_t WIDE_LOCAL_AIV_TO_AIC = 3;
+                constexpr uint16_t WIDE_LOCAL_AIC_TO_AIV = 4;
+                if ASCEND_IS_AIC {
+                    CrossCoreWaitFlag(WIDE_LOCAL_AIV_TO_AIC);
+                    CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_FIX>(
+                        WIDE_LOCAL_AIC_TO_AIV);
+                } else {
+                    CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(
+                        WIDE_LOCAL_AIV_TO_AIC);
+                    CrossCoreWaitFlag(WIDE_LOCAL_AIC_TO_AIV);
+                    if ((tmpBlockIdx % 2U) == 0U) {
+                        vectorService.MergeLocalWidePeer(s2Start == 0U, tempLoopInfo.bN2Idx,
+                            indiceOutCoreOffset, (s2End + 1U == s2BlockNum));
+                    }
+                }
+            } else {
+                for (int s2LoopIdx = splitCoreInfo.s2Start; s2LoopIdx <= tempLoopInfo.s2LoopEnd; s2LoopIdx++) {
+                    ProcessBaseBlock(gloop, s2LoopIdx, runInfo);
+                    ++gloop;
+                }
             }
             splitCoreInfo.s2Start = 0;
         }
@@ -965,15 +1021,16 @@ template <typename LIT>
 __aicore__ inline void PivotCoarseSelectKernel<LIT>::ProcessBaseBlock(uint32_t loop,
                                                          uint64_t s2LoopIdx, PivotCoarseSelectCommon::RunInfo &runInfo)
 {
+    runInfo.splitS2Aiv = false;
     CalcRunInfo(loop, s2LoopIdx, runInfo);
     if ASCEND_IS_AIC {
+        matmulService.PrefetchFirstKey(runInfo);
         CrossCoreWaitFlag(constInfo.syncV1C1);
-        matmulService.ComputeMm1(runInfo);
+        matmulService.template ComputeMm1<true>(runInfo);
         CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_FIX>(constInfo.syncC1V1);
     } else {
         CrossCoreWaitFlag(constInfo.syncC1V1);
         vectorService.ProcessVec(runInfo);
-        CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
     }
 }
 
@@ -991,6 +1048,11 @@ __aicore__ inline void PivotCoarseSelectKernel<LIT>::ProcessDecode()
                 vectorService.ProcessLD();
             }
         }
+    } else if (splitCoreInfo.isLD && constInfo.splitWideRows) {
+        constexpr uint16_t WIDE_LD_AIV_TO_AIC = 5;
+        constexpr uint16_t WIDE_LD_AIC_TO_AIV = 6;
+        CrossCoreWaitFlag(WIDE_LD_AIV_TO_AIC);
+        CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_FIX>(WIDE_LD_AIC_TO_AIV);
     }
 }
 } // namespace PivotCoarseSelectKernelImpl

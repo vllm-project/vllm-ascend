@@ -68,6 +68,7 @@ public:
         const PivotCoarseSelectCommon::RunInfo *next = nullptr, bool prefetched = false);
     __aicore__ inline void ProcessLD();
     __aicore__ inline void ProcessWideSplitLD();
+    __aicore__ inline void MergeLocalWidePeer(bool isTail, uint32_t bN2Idx, uint64_t outOffset, bool isRowEnd);
     __aicore__ inline void StorePairedPartial();
     __aicore__ inline void MergePairedPartials(uint32_t firstCore, uint32_t count, uint32_t lane, uint32_t row);
     __aicore__ inline void InitBuffers(TPipe *pipe);
@@ -402,19 +403,33 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
     int32_t cuS1ProcNum =
         cuS1BeginIdxPerAiv + s1BaseSize_ > info.actS1Size ? info.actS1Size % s1BaseSize_ : s1BaseSize_;
     // cuS1ProcNumPerAiv: 每个AIv的S1计算量
-    int32_t cuS1ProcNumPerAiv = rowLane == 0 ? CeilDiv(cuS1ProcNum, 2) : (cuS1ProcNum / 2);
-    cuS1BeginIdxPerAiv += (rowLane) * CeilDiv(cuS1ProcNum, 2);
+    int32_t cuS1ProcNumPerAiv = info.splitS2Aiv ? 1 : (rowLane == 0 ? CeilDiv(cuS1ProcNum, 2) : (cuS1ProcNum / 2));
+    if (!info.splitS2Aiv) {
+        cuS1BeginIdxPerAiv += (rowLane) * CeilDiv(cuS1ProcNum, 2);
+        // 基本块基地址偏移奇数核加一个S1地址偏移
+        weightGmOffset += (rowLane) * CeilDiv(cuS1ProcNum, 2) * kHeadNum_ * gSize_;
+        mmGmOffset += (rowLane) * CeilDiv(cuS1ProcNum, 2) * gSize_ * info.actualSingleProcessSInnerSizeAlign;
+    }
 
     mmGmOffset += info.scoreOffset;
-    // 基本块基地址偏移奇数核加一个S1地址偏移
-    weightGmOffset += (rowLane) * CeilDiv(cuS1ProcNum, 2) * kHeadNum_ * gSize_;
-    mmGmOffset += (rowLane) * CeilDiv(cuS1ProcNum, 2) * gSize_ * info.actualSingleProcessSInnerSizeAlign;
+
+    if (cuS1ProcNumPerAiv == 0) {
+        if constexpr (!PREFETCH_SCORES) {
+            CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo_.syncV1C1);
+        }
+    }
 
     // cut G
     int32_t outerG = CeilDiv(gSize_, groupInner_);
 
     // 非首个基本块, M(S1)轴发生切换需要初始化
-    if (info.loop != 0 && info.s2Idx == 0) {
+    if (info.splitS2Aiv) {
+        if (info.isFirstAivLoop) {
+            InitSortOutBuf(globalTopkUb_, CeilDiv(s1BaseSize_, 2) * virTopK * 2);
+            blockS2StartIdx_ = info.s2Idx;
+            pendingTiles_ = 0;
+        }
+    } else if (info.loop != 0 && info.s2Idx == 0) {
         // globalTopkUb_ value,index=-inf,-1
         InitSortOutBuf(globalTopkUb_, CeilDiv(s1BaseSize_, 2) * virTopK * 2);
         blockS2StartIdx_ = 0;
@@ -491,6 +506,9 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                         stagedNext = true;
                     }
                 }
+            } else if (innerS1Idx + 1 == cuS1ProcNumPerAiv) {
+                CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(
+                    constInfo_.syncV1C1);
             }
 
             int32_t gRedCnt = groupInner_ > gSize_ ? gSize_ : groupInner_;
@@ -518,7 +536,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
             LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
             if (constInfo_.batchWideMerge) {
                 AccumulateWideTile(sortScoreUb, sortIndiceUbInt.template ReinterpretCast<uint32_t>(),
-                    tmpSortBuf, isS2End || info.isLastS2InnerLoop);
+                    tmpSortBuf, isS2End || (info.splitS2Aiv ? info.isLastAivLoop : info.isLastS2InnerLoop));
             } else if (info.actS1Size > 4 || constInfo_.isSparseCountOver2K) {
                 // info.actS1Size > 4 则单个vector核内处理的 s1>2，缓存方案无法处理
                 PivotCoarseSelectVec::SortAll(reduceOutBuff, tmpSortBuf,
@@ -565,10 +583,10 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
             if constexpr (STORE_PARTIAL) {
                 continue;
             }
-            bool needCopyOutGm = blockS2StartIdx_ == 0 && isS2End;
+            bool needCopyOutGm = !info.splitS2Aiv && blockS2StartIdx_ == 0 && isS2End;
 
             // 中间结果保存
-            bool needCopyWsGm = info.isAllLoopEnd || isS2End;
+            bool needCopyWsGm = info.splitS2Aiv ? (info.isLastAivLoop && (blockId_ % 2 == 1)) : (info.isAllLoopEnd || isS2End);
 
             if (needCopyOutGm) {
                 int64_t offset = (constInfo_.sparseCount <= SPARSE_COUNT_4K) ? virTopK : constInfo_.sparseCount / 2;
@@ -621,7 +639,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                 tmpiBuff.SetValue(1, static_cast<int64_t>(cuRealAcSeq));
                 tmpiBuff.SetValue(2, static_cast<int64_t>(blockS2StartIdx_));
                 tmpiBuff.SetValue(3, static_cast<int64_t>(cuBaseS2Idx + cuS2Len));
-                tmpiBuff.SetValue(LD_ROW_END, static_cast<int64_t>(isS2End));
+                tmpiBuff.SetValue(LD_ROW_END, static_cast<int64_t>(info.splitS2Aiv ? (info.aivRowS2End ? 1 : 0) : isS2End));
                 tmpiBuff.SetValue(LD_ROW, static_cast<int64_t>(info.bN2Idx));
                 tmpiBuff.SetValue(6, static_cast<int64_t>(cuS1Idx));
                 tmpiBuff.SetValue(7, static_cast<int64_t>(cuS1ProcNum));
@@ -630,7 +648,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                 // [head, tail]
                 // head: 与前面规约，与前后规约
                 // tail: 与后面规约
-                bool isTailReduce = blockS2StartIdx_ == 0; // 一定是isLastTile
+                bool isTailReduce = info.splitS2Aiv ? info.aivIsTail : (blockS2StartIdx_ == 0); // 一定是isLastTile
                 // WS偏移规则 blockS2StartIdx_ != 0
                 // 跟前面块做规约 写到0偏移 不用做计算 blockS2StartIdx_ == 0 and !isS2End
                 // 跟后面块做规约 写到1偏移  需要 + s1BaseSize_, partialWidth*2
@@ -638,14 +656,29 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                     wsInfoOffset += paramNum_;
                     wsOffset += 2 * partialWidth;
                 }
-                SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
-                PivotCoarseSelectVec::CopyOut(vec1ParamGm[wsInfoOffset], tmpiBuff, 16);
+                if (!info.splitS2Aiv) {
+                    SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                    PivotCoarseSelectVec::CopyOut(vec1ParamGm[wsInfoOffset], tmpiBuff, 16);
+                }
                 SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
                 PivotCoarseSelectVec::CopyOut(vec1ResGm[wsOffset], globalTopkUb_[innerS1Idx * partialWidth * 2], 2 * partialWidth);
                 SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
             }
         } else if (cuRealAcSeq <= 0) {
             CleanInvalidOutput(info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount);
+            if constexpr (!PREFETCH_SCORES) {
+                if (innerS1Idx + 1 == cuS1ProcNumPerAiv) {
+                    CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(
+                        constInfo_.syncV1C1);
+                }
+            }
+        } else {
+            if constexpr (!PREFETCH_SCORES) {
+                if (innerS1Idx + 1 == cuS1ProcNumPerAiv) {
+                    CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(
+                        constInfo_.syncV1C1);
+                }
+            }
         }
     }
 
@@ -720,45 +753,136 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergePairedPartials(
 }
 
 template <typename LIT>
+__aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergeLocalWidePeer(
+    bool isTail, uint32_t bN2Idx, uint64_t outOffset, bool isRowEnd)
+{
+    const uint32_t core = blockId_ / 2;
+    const uint32_t slotsPerCore = s1BaseSize_ * 2;
+    const uint32_t aiv0Slot = core * slotsPerCore + (isTail ? 1U : 0U);
+    const uint32_t aiv1Slot = core * slotsPerCore + 2U + (isTail ? 1U : 0U);
+    const uint32_t pairsPerList = virTopK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
+    const uint32_t tilePairs = BASE_TOPK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
+    const uint64_t peerOffset = static_cast<uint64_t>(aiv1Slot) * pairsPerList;
+    LocalTensor<float> incoming = outQueue_.AllocTensor<float>();
+
+    WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
+    for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
+        DataCopy(incoming, vec1ResGm[peerOffset + chunk], tilePairs);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
+        PivotCoarseSelectVec::MergeSort(globalTopkUb_, virTopK, incoming, BASE_TOPK, tmpUb_);
+    }
+    SetFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
+    outQueue_.FreeTensor(incoming);
+
+    LocalTensor<int64_t> tmpiBuff = paramBuf_.Get<int64_t>();
+    SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+    tmpiBuff.SetValue(LD_STATUS, LD_SLOT_READY);
+    tmpiBuff.SetValue(LD_ROW_END, static_cast<int64_t>(isRowEnd ? 1 : 0));
+    tmpiBuff.SetValue(LD_ROW, static_cast<int64_t>(bN2Idx));
+    tmpiBuff.SetValue(6, static_cast<int64_t>(0));
+    tmpiBuff.SetValue(7, static_cast<int64_t>(1));
+    tmpiBuff.SetValue(LD_DST, static_cast<int64_t>(outOffset));
+    SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+    PivotCoarseSelectVec::CopyOut(vec1ParamGm[static_cast<uint64_t>(aiv0Slot) * paramNum_], tmpiBuff, 16);
+    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    PivotCoarseSelectVec::CopyOut(vec1ResGm[static_cast<uint64_t>(aiv0Slot) * pairsPerList], globalTopkUb_, pairsPerList);
+    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+}
+
+template <typename LIT>
 __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::ProcessWideSplitLD()
 {
-    // The normalized grouped layout has one query per table row, handled by the even AIV.
-    if (blockId_ % 2 != 0) {
-        return;
-    }
+    constexpr uint16_t WIDE_LD_AIV_TO_AIC = 5;
+    constexpr uint16_t WIDE_LD_AIC_TO_AIV = 6;
+    constexpr uint32_t MAX_WIDE_PARTIALS = 48;
     const uint32_t core = blockId_ / 2;
+    const uint32_t lane = blockId_ % 2;
     const uint32_t slotsPerCore = s1BaseSize_ * 2; // Head and tail for each query slot.
     const uint32_t tail = core * slotsPerCore + 1;
     if (vec1ParamGm.GetValue(tail * paramNum_ + LD_STATUS) != LD_SLOT_READY) {
+        CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(WIDE_LD_AIV_TO_AIC);
+        CrossCoreWaitFlag(WIDE_LD_AIC_TO_AIV);
         return;
     }
     const uint64_t row = vec1ParamGm.GetValue(tail * paramNum_ + LD_ROW);
     const uint64_t outputOffset = vec1ParamGm.GetValue(tail * paramNum_ + LD_DST);
+
+    uint32_t partialSlots[MAX_WIDE_PARTIALS];
+    uint32_t partialCount = 0;
+    partialSlots[partialCount++] = tail;
+    const uint32_t aiv1Tail = core * slotsPerCore + 3;
+    if (vec1ParamGm.GetValue(aiv1Tail * paramNum_ + LD_STATUS) == LD_SLOT_READY &&
+        static_cast<uint64_t>(vec1ParamGm.GetValue(aiv1Tail * paramNum_ + LD_ROW)) == row) {
+        partialSlots[partialCount++] = aiv1Tail;
+    }
+    if (vec1ParamGm.GetValue(tail * paramNum_ + LD_ROW_END) != 1) {
+        for (uint32_t next = core + 1; next < GetBlockNum() && partialCount + 2 <= MAX_WIDE_PARTIALS; ++next) {
+            const uint32_t head = next * slotsPerCore;
+            const uint32_t metadata = head * paramNum_;
+            if (vec1ParamGm.GetValue(metadata + LD_STATUS) != LD_SLOT_READY ||
+                static_cast<uint64_t>(vec1ParamGm.GetValue(metadata + LD_ROW)) != row) {
+                break;
+            }
+            partialSlots[partialCount++] = head;
+            const uint32_t aiv1Head = head + 2;
+            if (vec1ParamGm.GetValue(aiv1Head * paramNum_ + LD_STATUS) == LD_SLOT_READY &&
+                static_cast<uint64_t>(vec1ParamGm.GetValue(aiv1Head * paramNum_ + LD_ROW)) == row) {
+                partialSlots[partialCount++] = aiv1Head;
+            }
+            if (vec1ParamGm.GetValue(metadata + LD_ROW_END) == 1) {
+                break;
+            }
+        }
+    }
+
     const uint32_t pairsPerList = virTopK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     const uint32_t tilePairs = BASE_TOPK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     auto accumulator = ldToBeMrgBuf_.Get<float>();
     auto incoming = accumulator[pairsPerList];
     auto scratch = ldTmpBuf_.Get<float>();
-    DataCopy(accumulator, vec1ResGm[static_cast<uint64_t>(tail) * pairsPerList], pairsPerList);
-    SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
 
-    for (uint32_t next = core + 1; next < GetBlockNum(); ++next) {
-        const uint32_t head = next * slotsPerCore;
-        const uint32_t metadata = head * paramNum_;
-        if (vec1ParamGm.GetValue(metadata + LD_STATUS) != LD_SLOT_READY ||
-            static_cast<uint64_t>(vec1ParamGm.GetValue(metadata + LD_ROW)) != row) {
-            break;
+    const uint32_t mid = (partialCount + 1U) / 2U;
+    if (partialCount == 1U) {
+        CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(WIDE_LD_AIV_TO_AIC);
+        CrossCoreWaitFlag(WIDE_LD_AIC_TO_AIV);
+        if (lane != 0U) {
+            return;
         }
-        const uint64_t offset = static_cast<uint64_t>(head) * pairsPerList;
-        // Feed bounded runs to the four-input merge, whose single-run limit is below 4096.
+        DataCopy(accumulator, vec1ResGm[static_cast<uint64_t>(partialSlots[0]) * pairsPerList], pairsPerList);
+        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+    } else {
+        const uint32_t begin = (lane == 0U) ? 0U : mid;
+        const uint32_t end = (lane == 0U) ? mid : partialCount;
+        DataCopy(accumulator, vec1ResGm[static_cast<uint64_t>(partialSlots[begin]) * pairsPerList], pairsPerList);
+        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        for (uint32_t idx = begin + 1U; idx < end; ++idx) {
+            const uint64_t offset = static_cast<uint64_t>(partialSlots[idx]) * pairsPerList;
+            // Feed bounded runs to the four-input merge, whose single-run limit is below 4096.
+            for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
+                DataCopy(incoming, vec1ResGm[offset + chunk], tilePairs);
+                SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                PivotCoarseSelectVec::MergeSort(accumulator, virTopK, incoming, BASE_TOPK, scratch);
+                SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+            }
+        }
+        const uint64_t peerOffset = static_cast<uint64_t>(partialSlots[mid]) * pairsPerList;
+        if (lane == 1U) {
+            SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+            DataCopy(vec1ResGm[peerOffset], accumulator, pairsPerList);
+            CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(WIDE_LD_AIV_TO_AIC);
+            CrossCoreWaitFlag(WIDE_LD_AIC_TO_AIV);
+            return;
+        }
+        CrossCoreSetFlag<PivotCoarseSelectCommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(WIDE_LD_AIV_TO_AIC);
+        CrossCoreWaitFlag(WIDE_LD_AIC_TO_AIV);
         for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
-            DataCopy(incoming, vec1ResGm[offset + chunk], tilePairs);
+            DataCopy(incoming, vec1ResGm[peerOffset + chunk], tilePairs);
             SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
             PivotCoarseSelectVec::MergeSort(accumulator, virTopK, incoming, BASE_TOPK, scratch);
             SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-        }
-        if (vec1ParamGm.GetValue(metadata + LD_ROW_END) == 1) {
-            break;
         }
     }
 
