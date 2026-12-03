@@ -11,7 +11,6 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-import regex as re
 import torch
 
 from .partition import partition_units
@@ -27,12 +26,12 @@ _shared_clients: dict[tuple[str, str, str], list] = {}
 _shared_clients_lock = threading.Lock()
 
 
-def _acquire_shared_client(endpoint, identity, device):
+def _acquire_shared_client(endpoint, identity, device, timeout_seconds=None):
     key = (endpoint, identity, str(device))
     with _shared_clients_lock:
         item = _shared_clients.get(key)
         if item is None:
-            item = [SharedPoolClient(endpoint, identity, device=device), 0]
+            item = [SharedPoolClient(endpoint, identity, device=device, timeout_seconds=timeout_seconds), 0]
             _shared_clients[key] = item
         item[1] += 1
         return key, item[0]
@@ -98,32 +97,13 @@ def has_ple_checkpoint(root):
     return any(".ple.ple_embedding.ngram_embedding.shard_" in name for name in mapping)
 
 
-def checkpoint_identity(root, *, revision=None):
-    """Hash metadata, optionally bound to an immutable checkpoint revision.
-
-    Omitting ``revision`` preserves the legacy shared-pool identity. Passing it
-    requires a full commit SHA or release digest; local files must belong to
-    that declared immutable release. Tensor payloads are not read here.
-    """
+def checkpoint_identity(root):
+    """Hash config and index, not tensor payloads; use with an immutable model ref."""
     root = Path(root)
     digest = hashlib.sha256()
-    index_files = tuple(name for name in _PLE_INDEX_NAMES if (root / name).is_file())
-    if revision is not None:
-        # ResolvedRevision is a str whose value can still be a mutable branch.
-        revision = getattr(revision, "resolved", revision)
-        if not isinstance(revision, str) or re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", revision) is None:
-            raise ValueError(
-                "MemFabric Engram offload requires an immutable checkpoint revision: "
-                "set --revision to the full commit SHA or trusted release digest, "
-                "including for local checkpoint directories"
-            )
-        digest.update(b"checkpoint_revision\0")
-        digest.update(revision.lower().encode())
-        if not index_files:
-            raise ValueError("MemFabric Engram offload requires an indexed safetensors checkpoint")
-    for name in ("config.json", *index_files):
+    for name in ("config.json", *_PLE_INDEX_NAMES):
         path = root / name
-        if revision is not None or path.is_file():
+        if path.is_file():
             digest.update(name.encode())
             digest.update(path.read_bytes())
     return digest.hexdigest()
@@ -396,13 +376,15 @@ class SharedPoolOwner:
 
 
 class SharedPoolClient:
-    def __init__(self, endpoint, identity, *, device):
+    def __init__(self, endpoint, identity, *, device, timeout_seconds=None):
         self.endpoint = endpoint
         self.buffers, self.views = {}, []
         self.closed = False
         self.device = device
         self.runtime = None
-        self._conn = socket.create_connection(parse_endpoint(endpoint), timeout=30)
+        self._conn = socket.create_connection(
+            parse_endpoint(endpoint), timeout=30 if timeout_seconds is None else timeout_seconds
+        )
         self._wire = self._conn.makefile("rwb", buffering=0)
         try:
             _send(self._wire, dict(op="attach", identity=identity))
@@ -492,7 +474,7 @@ class ShardedPoolSlice:
 
 
 class ShardedPoolClient:
-    def __init__(self, endpoints, identity, *, device):
+    def __init__(self, endpoints, identity, *, device, timeout_seconds=None):
         if len(endpoints) < 2:
             raise ValueError("sharded Engram requires at least two owners")
         self.closed = False
@@ -503,7 +485,7 @@ class ShardedPoolClient:
         self._packed_mapping = None
         try:
             for index, endpoint in enumerate(endpoints):
-                key, client = _acquire_shared_client(endpoint, identity, device)
+                key, client = _acquire_shared_client(endpoint, identity, device, timeout_seconds)
                 self._shared_keys.append(key)
                 self.clients.append(client)
                 manifest = client.manifest

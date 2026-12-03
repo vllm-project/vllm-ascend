@@ -195,11 +195,19 @@
 #       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
 #       the elastic-EP restrictions. Skip this patch when vLLM does not provide
 #       EngramConfig.
+#   2. `vllm.config.vllm.VllmConfig._resolve_and_verify_engram_config`
+#    Why:
+#       Ascend's unified additional_config.engram_config must be resolved before
+#       upstream applies defaults, validates Engram, and computes config hashes.
+#    How:
+#       Normalize generic fields and embedded/standalone pool settings into the
+#       existing typed configs, then call the upstream resolver unchanged.
 #    Related PR (if no, explain why):
 #       No, Ascend-specific PCP topology support.
 #    Future Plan:
 #       Remove this patch once upstream natively supports Engram PCP, including
 #       DP x PCP groups and parallel validation.
+#       Remove the input adapter when upstream accepts the unified configuration.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

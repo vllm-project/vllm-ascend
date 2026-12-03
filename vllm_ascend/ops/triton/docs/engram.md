@@ -10,8 +10,8 @@ table layout or arithmetic.
 | --- | --- |
 | `engram_lookup.py` | Gather global hash IDs from a local vocabulary shard. Device tables and registered host tables support BF16, INT8/FP32 scales and MXFP8/E8M0 scales. Each program writes one token/head row; out-of-shard IDs produce zeros and head padding remains untouched. |
 | `engram_lookup.py`: `_decode_e8m0` | Decode unsigned exponent bytes. Code 0 represents `2^-127`, and 255 represents NaN. Mask sign extension before constructing FP32 bits. |
-| `engram_lookup.py`: `_engram_offload_encode_kernel` | Encode global hash IDs into MemFabric rank-slot entry IDs and publish the current chunk count. Invalid IDs reference a reserved zero row. |
-| `engram_lookup.py`: `_engram_offload_decode_kernel` | Read rows staged by native `entry_gather`, dequantize them and scatter into the token/head output. |
+| `engram_lookup.py`: `encode_engram_offload` | Encode global hash IDs into MemFabric rank-slot entry IDs and publish the current chunk count. Invalid IDs reference a reserved zero row. |
+| `engram_lookup.py`: `decode_engram_offload` | Read rows staged by native `entry_gather`, dequantize them and scatter into the token/head output. |
 | `engram_lookup.py`: `_mapped_engram_gather_dequant_kernel` | Resolve each global hash ID against owner base addresses, read the packed mapped row and dequantize directly into the output. |
 | `engram_hash.py` | Map tokens to requests, read preceding tokens from the current chunk, lookback window or slot cache, then calculate per-layer n-gram hashes. Image/dead tokens stop valid history. Empty requests must not steal another request's tokens. |
 | `engram_lookback.py` | Gather the tokens preceding each request's chunk from device token history. Respect request-state reordering and fill missing history and padded requests with `-1`. |
@@ -56,6 +56,11 @@ E4M3FN with E8M0 scale bytes. At width 256, the corresponding row sizes are
 512, 288 and 264 bytes. Decode writes BF16 output, zeros invalid entries and
 leaves padded heads untouched.
 
+Model code calls `encode_engram_offload()` and `decode_engram_offload()` with
+preallocated buffers. These wrappers derive strides, dtype flags and launch
+grids; they do not allocate output storage or synchronize streams. The model
+retains chunking and stream ordering around native `entry_gather`.
+
 ### Mapped gather and dequantization
 
 `mapped_engram_gather_dequant()` receives an INT64 device vector of table base
@@ -82,9 +87,12 @@ decoding is shared through `_decode_e8m0`.
 These values describe the configured table layout, dtype and TP head partition;
 changing them can compile another kernel variant. `GROUP` is fixed at 32 by the
 storage format, and encode uses a block size of 128. IDs and count contents
-remain device data and do not specialize the kernels. Token count controls
-the launch grid; runtime scalar arguments such as strides and offsets retain
-Triton's normal specialization rules. No new warmup registry is added here.
+remain device data and do not specialize the kernels. Encode's `size` and
+`row_offset`, and decode's `row_offset`, use `do_not_specialize` to avoid
+value/alignment variants for request sizes and chunk offsets. Runtime ID
+strides and vocabulary bounds retain Triton's normal specialization rules.
+Argument types, tensor dtypes/alignment and constexpr values can still create
+variants. No new warmup registry is added here.
 
 ## Memory and synchronization
 
@@ -179,3 +187,17 @@ noncontiguous token strides, owner boundaries, invalid IDs, padded heads, and
 changing ID contents between graph replays. They use synthetic owner buffers;
 real MemFabric registration and cross-node connectivity require integration
 tests in addition to these kernel tests.
+
+Run the native encode/decode accuracy test on an NPU:
+
+```bash
+python -m pytest -q \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_offload_lookup.py
+```
+
+It executes the production native lookup with synthetic owner slots, checks
+encoded IDs and counts exactly, and compares decoded BF16 results with PyTorch.
+Cases cover nonconsecutive owner ranks, table offsets, the reserved zero row,
+a partial final shard, noncontiguous token strides, and chunk boundaries within
+a token's heads. BF16 and INT8 run on supported NPUs; native MXFP8 cases require
+the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA.

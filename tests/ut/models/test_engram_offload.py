@@ -9,16 +9,16 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 import torch
 from safetensors.torch import save_file
+from vllm.config import ParallelConfig
 
 from vllm_ascend.ascend_config import AscendConfig, EngramOffloadConfig, SparseKVOffloadConfig
 from vllm_ascend.models.deepseek_v41.engram.embedding import AscendParallelEngramEmbedding
 from vllm_ascend.models.deepseek_v41.engram.offload import EngramOffloadPool, make_offload_tables
-from vllm_ascend.models.deepseek_v41.engram.shared_pool import checkpoint_identity
 
 
 def test_global_layout_independent_of_tp_and_zero_capacity_readers():
@@ -38,78 +38,6 @@ def test_global_layout_independent_of_tp_and_zero_capacity_readers():
     weight, scale = pool.weights(0)
     assert scale is not None
     assert weight.shape == (0, 64) and scale.shape == (0, 2)
-
-
-@pytest.mark.parametrize(
-    "consumer_load_format,consumer_revision", [("auto", "b" * 40), ("dummy", None), ("auto", None)]
-)
-def test_model_rejects_same_layout_different_revision_before_native_init(
-    monkeypatch, tmp_path, consumer_load_format, consumer_revision
-):
-    from vllm_ascend.models.deepseek_v41.engram import offload as implementation
-
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
-    setup = next(
-        node
-        for node in ast.walk(ast.parse(path.read_text()))
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "offload_config is not None"
-        and any(
-            isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "EngramOffloadPool"
-            for child in ast.walk(node)
-        )
-    )
-    setup_code = compile(ast.Module(body=[setup], type_ignores=[]), str(path), "exec")
-    config = EngramOffloadConfig(store_url="tcp://127.0.0.1:8500", world_size=2, contribute=False)
-    for name in ("config.json", "quant_model_weights.safetensors.index.json"):
-        (tmp_path / name).write_text("{}")
-    factory = Mock()
-    namespace = dict(
-        self=SimpleNamespace(engram_weight_root=tmp_path, engram_layout=SimpleNamespace(primes=[[[19]], [[23]]])),
-        config=SimpleNamespace(engram_layer_ids=[0, 1], engram_num_embeddings=[19, 23], engram_head_dim=64),
-        vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(revision="a" * 40),
-            load_config=SimpleNamespace(load_format="auto"),
-            parallel_config=None,
-        ),
-        offload_config=config,
-        storage_dtypes={0: torch.int8, 1: torch.int8},
-        checkpoint_identity=checkpoint_identity,
-        EngramOffloadPool=factory,
-        torch=SimpleNamespace(device=lambda *args: torch.device("cpu"), npu=SimpleNamespace(current_device=lambda: 0)),
-        json=json,
-        rollback=Mock(),
-    )
-    exec(setup_code, namespace)
-    contributor_identity = factory.call_args.args[-1]
-    namespace["vllm_config"].model_config.revision = consumer_revision
-    namespace["vllm_config"].load_config.load_format = consumer_load_format
-    namespace["EngramOffloadPool"] = EngramOffloadPool
-    native = Mock()
-    native.join.side_effect = RuntimeError("layout/checkpoint differs")
-    native.uninitialize.return_value = 0
-    binding = SimpleNamespace(
-        OffloadConfig=SimpleNamespace,
-        Offload=Mock(return_value=native),
-        Scene=SimpleNamespace(SHARED=0),
-        Executor=SimpleNamespace(AICPU=1),
-    )
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid", SimpleNamespace(offload=binding))
-    monkeypatch.setattr(implementation, "get_ascend_device_type", lambda: implementation.AscendDeviceType.A2)
-    monkeypatch.setattr(torch.npu, "synchronize", lambda *args: None)
-    missing_revision = consumer_revision is None and consumer_load_format != "dummy"
-    with pytest.raises(
-        ValueError if missing_revision else RuntimeError,
-        match="immutable checkpoint revision" if missing_revision else "layout/checkpoint differs",
-    ):
-        exec(setup_code, namespace)
-    native.initialize.assert_not_called()
-    if missing_revision:
-        binding.Offload.assert_not_called()
-    else:
-        identity = json.loads(native.join.call_args.args[2])
-        assert identity[0] != contributor_identity
-        native.uninitialize.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -165,8 +93,11 @@ def test_pool_routes_and_loads_owned_rows(monkeypatch, rank, mapping, owner_rank
     native.join.return_value = (rank, owner_ranks)
     monkeypatch.setattr(torch.npu, "Stream", lambda **kwargs: Mock())
     monkeypatch.setattr(torch.npu, "synchronize", lambda *args: None)
-    pool = EngramOffloadPool(config, [19, 23], 64, torch.int8, torch.device("cpu"), "checkpoint")
+    pool = EngramOffloadPool(config, [19, 23], 64, torch.int8, torch.device("cpu"))
     try:
+        native.join.assert_called_once_with(
+            native.initialize.call_args.args[0], config.contribute, config.timeout_seconds
+        )
         assert native.initialize.call_args.args[0].executor == (1 if device_type in ("A2", "A5") else 0)
         owners = owner_ranks
         assert pool.owners.tolist() == list(owners)
@@ -275,10 +206,9 @@ def test_load_readiness_propagates_native_failure():
 def test_lookup_bounds_each_chunk(monkeypatch, rows):
     from vllm_ascend.models.deepseek_v41.engram import offload as implementation
 
-    monkeypatch.setattr(implementation, "init_device_properties_triton", lambda: None)
-    monkeypatch.setattr(implementation, "triton", SimpleNamespace(cdiv=lambda a, b: -(-a // b)))
-    monkeypatch.setattr(implementation, "_engram_offload_encode_kernel", MagicMock())
-    monkeypatch.setattr(implementation, "_engram_offload_decode_kernel", MagicMock())
+    encode, decode = Mock(), Mock()
+    monkeypatch.setattr(implementation, "encode_engram_offload", encode)
+    monkeypatch.setattr(implementation, "decode_engram_offload", decode)
     caller = Mock()
     monkeypatch.setattr(torch.npu, "current_stream", lambda _: caller)
     monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
@@ -293,6 +223,12 @@ def test_lookup_bounds_each_chunk(monkeypatch, rows):
     pool.pool.entry_gather.return_value = 0
     pool._lookup_native(0, torch.zeros((rows, 1), dtype=torch.int64), torch.empty((rows, 1, 64)), 0, 1, 0, rows)
     chunks = [min(65536, rows - offset) for offset in range(0, rows, 65536)]
+    assert [(call.args[4], call.args[5]) for call in encode.call_args_list] == [
+        (size, offset) for size, offset in zip(chunks, range(0, rows, 65536))
+    ]
+    assert [(call.args[0].shape[0], call.args[4]) for call in decode.call_args_list] == [
+        (size, offset) for size, offset in zip(chunks, range(0, rows, 65536))
+    ]
     assert len(pool.pool.entry_gather.call_args_list) == len(chunks)
     for call, size in zip(pool.pool.entry_gather.call_args_list, chunks):
         assert call.args[0].shape == (size, 72)
@@ -376,7 +312,7 @@ def test_pool_constructor_preserves_initial_failure(monkeypatch, stage, cleanup_
     monkeypatch.setattr(implementation.atexit, "register", register)
     config = EngramOffloadConfig(store_url="tcp://127.0.0.1:8500", world_size=2, contribute=False)
     with pytest.raises(type(failure), match=stage) as raised:
-        EngramOffloadPool(config, [19], 64, torch.int8, torch.device("cpu"), "checkpoint")
+        EngramOffloadPool(config, [19], 64, torch.int8, torch.device("cpu"))
     assert raised.value is failure
     register.assert_not_called()
     assert native.uninitialize.call_count == (0 if cleanup_fails else 1)
@@ -421,6 +357,18 @@ def test_model_constructor_rolls_back_pool_at_every_wrapper(filename, classname,
     pool.close.assert_called_once()
 
 
+@pytest.fixture
+def offload_config_check():
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ascend_config.py"
+    module = ast.parse(source.read_text())
+    cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendConfig")
+    derive = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "derive_and_validate")
+    check = next(
+        n for n in derive.body if isinstance(n, ast.If) and ast.unparse(n.test) == "offload_config is not None"
+    )
+    return compile(ast.Module(body=[check], type_ignores=[]), str(source), "exec")
+
+
 @pytest.mark.parametrize(
     "load_format,strategy",
     [
@@ -434,19 +382,19 @@ def test_model_constructor_rolls_back_pool_at_every_wrapper(filename, classname,
     ],
 )
 @pytest.mark.parametrize("sleep", [False, True])
-def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(load_format, strategy, sleep):
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ascend_config.py"
-    module = ast.parse(source.read_text())
-    cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendConfig")
-    derive = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "derive_and_validate")
-    check = next(
-        n for n in derive.body if isinstance(n, ast.If) and ast.unparse(n.test) == "offload_config is not None"
-    )
-    code = compile(ast.Module(body=[check], type_ignores=[]), str(source), "exec")
+def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(
+    offload_config_check, load_format, strategy, sleep
+):
     vc = SimpleNamespace(
         model_config=SimpleNamespace(enable_sleep_mode=sleep),
         load_config=SimpleNamespace(load_format=load_format, safetensors_load_strategy=strategy),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1, world_size=2, data_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=1,
+            world_size=2,
+            data_parallel_size=1,
+        ),
     )
     namespace = dict(
         vc=vc,
@@ -455,9 +403,36 @@ def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(load
     )
     if sleep or (load_format != "dummy" and (load_format == "pt" or strategy == "eager")):
         with pytest.raises(ValueError, match="sleep mode" if sleep else "lazy safetensors"):
-            exec(code, namespace)
+            exec(offload_config_check, namespace)
     else:
-        exec(code, namespace)
+        exec(offload_config_check, namespace)
+
+
+@pytest.mark.parametrize("backend", ["mp", "external_launcher"])
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_memfabric_pool_counts_workers_once(offload_config_check, monkeypatch, backend, pcp_size):
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        prefill_context_parallel_size=pcp_size,
+        distributed_executor_backend=backend,
+    )
+    pool = SimpleNamespace(world_size=8 * pcp_size)
+    namespace = dict(
+        vc=SimpleNamespace(
+            model_config=SimpleNamespace(enable_sleep_mode=False),
+            load_config=SimpleNamespace(load_format="auto", safetensors_load_strategy="lazy"),
+            parallel_config=parallel_config,
+        ),
+        engram_config=SimpleNamespace(cpu_offload=True),
+        offload_config=pool,
+    )
+    exec(offload_config_check, namespace)
+    pool.world_size -= 1
+    with pytest.raises(ValueError, match="engine worker count exceeds the pool world size"):
+        exec(offload_config_check, namespace)
 
 
 def test_loader_finalization_uses_ascend_storage_lifecycle_without_upstream_peers():

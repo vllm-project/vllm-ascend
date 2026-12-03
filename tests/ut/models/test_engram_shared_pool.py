@@ -58,43 +58,6 @@ def free_endpoint():
         return f"127.0.0.1:{sock.getsockname()[1]}"
 
 
-@pytest.mark.parametrize("index", ["quant_model_weights.safetensors.index.json", "model.safetensors.index.json"])
-def test_checkpoint_identity_binds_metadata_to_revision(pool_module, tmp_path, index):
-    first, second = tmp_path / "first", tmp_path / "second"
-    for root in (first, second):
-        root.mkdir()
-        (root / "config.json").write_text('{"hidden_size":64}')
-        (root / index).write_text('{"weight_map":{"engram.weight":"weights.safetensors"}}')
-        (root / "weights.safetensors").write_bytes(b"weights-a")
-    identity = pool_module.checkpoint_identity(first, revision="a" * 40)
-    # The release assertion is independent of deployment paths and hex case.
-    assert identity == pool_module.checkpoint_identity(second, revision="A" * 40)
-    (second / "weights.safetensors").write_bytes(b"weights-b")
-    assert identity != pool_module.checkpoint_identity(second, revision="b" * 40)
-    (second / "config.json").write_text('{"hidden_size":128}')
-    assert identity != pool_module.checkpoint_identity(second, revision="a" * 40)
-
-
-def test_checkpoint_identity_uses_resolved_commit_not_branch(pool_module, tmp_path):
-    class Revision(str):
-        resolved = "a" * 40
-
-    (tmp_path / "config.json").write_text("{}")
-    (tmp_path / "quant_model_weights.safetensors.index.json").write_text("{}")
-    assert pool_module.checkpoint_identity(tmp_path, revision=Revision("main")) == pool_module.checkpoint_identity(
-        tmp_path, revision="a" * 40
-    )
-    assert pool_module.checkpoint_identity(tmp_path, revision="a" * 64) != pool_module.checkpoint_identity(
-        tmp_path, revision="a" * 40
-    )
-
-
-@pytest.mark.parametrize("revision", ["", "main", "v1.0", "abc1234", "g" * 40, "a" * 41])
-def test_checkpoint_identity_rejects_mutable_or_missing_revision(pool_module, tmp_path, revision):
-    with pytest.raises(ValueError, match="immutable checkpoint revision"):
-        pool_module.checkpoint_identity(tmp_path, revision=revision)
-
-
 @pytest.mark.parametrize(
     "indices",
     [
@@ -508,6 +471,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         vllm_config=vc,
         shared_pool_endpoint=["pool"],
         shared_pool_identity="model-a",
+        shared_config=types.SimpleNamespace(timeout_seconds=None),
         offload_config=None,
         cpu_offload=True,
         torch=torch,
@@ -908,7 +872,10 @@ def test_invalid_bm_object_rejected_before_mapping(pool_module, owner):
         client.close()
 
 
-def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(pool_module, monkeypatch):
+@pytest.mark.parametrize("timeout_seconds", [None, 300])
+def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(
+    pool_module, monkeypatch, timeout_seconds
+):
     pool = pool_module
     monkeypatch.setattr(pool, "CHUNK_ROWS", 4)
     monkeypatch.setattr(pool, "GIB", 4)
@@ -924,7 +891,8 @@ def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(
     monkeypatch.setattr(pool.MemfabricRuntime, "acquire", lambda *args, **kwargs: runtime)
 
     class Client:
-        def __init__(self, endpoint, identity, *, device):
+        def __init__(self, endpoint, identity, *, device, timeout_seconds):
+            self.timeout_seconds = timeout_seconds
             i = int(endpoint)
             rows = 4 if i == 0 else 7
             self.manifest = {
@@ -970,8 +938,9 @@ def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(
 
     monkeypatch.setattr(pool, "SharedPoolClient", Client)
     monkeypatch.setattr(pool, "MappedHostBuffer", Buffer)
-    first = pool.ShardedPoolClient(["0", "1"], "model", device="cpu")
-    second = pool.ShardedPoolClient(["0", "1"], "model", device="cpu")
+    first = pool.ShardedPoolClient(["0", "1"], "model", device="cpu", timeout_seconds=timeout_seconds)
+    second = pool.ShardedPoolClient(["0", "1"], "model", device="cpu", timeout_seconds=timeout_seconds)
+    assert [client.timeout_seconds for client in first.clients] == [timeout_seconds] * 2
     assert first.clients[0] is second.clients[0]
     view = first.view("layer1", 3, 10, rows=11, width=1, dtype=torch.int8)
     other = second.view("layer2", 3, 10, rows=11, width=1, dtype=torch.int8)
@@ -998,7 +967,7 @@ def test_sharded_client_rejects_wrong_group_and_releases_leases(pool_module, mon
     closed = []
 
     class Client:
-        def __init__(self, endpoint, identity, *, device):
+        def __init__(self, endpoint, identity, *, device, timeout_seconds):
             i = int(endpoint)
             self.manifest = {"generation": str(i), "memfabric": {}, "shard": {"index": i, "count": 2}}
 

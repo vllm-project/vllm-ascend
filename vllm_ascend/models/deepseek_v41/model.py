@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
@@ -1340,6 +1339,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 library_path=remote_engram.library_path,
                 listen_port=remote_engram.listen_port,
                 local_comm_res=remote_engram.local_comm_res,
+                timeout_seconds=remote_engram.timeout_seconds,
             )
             if len(remote_engram.endpoints) > 1:
                 remote_reader = ShardedRemoteReader(self.engram_weight_root, remote_engram.endpoints, **reader_kwargs)
@@ -1382,20 +1382,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 if offload_config is not None:
                     if len(set(storage_dtypes.values())) != 1:
                         raise ValueError("Engram offload requires a uniform storage dtype across tables")
-                    offload_identity = (
-                        "dummy"
-                        if vllm_config.load_config.load_format == "dummy"
-                        else checkpoint_identity(
-                            self.engram_weight_root, revision=vllm_config.model_config.revision or ""
-                        )
-                    )
                     self.engram_offload_pool = EngramOffloadPool(
                         offload_config,
                         list(config.engram_num_embeddings),
                         config.engram_head_dim,
                         next(iter(storage_dtypes.values())),
                         torch.device("npu", torch.npu.current_device()),
-                        json.dumps((offload_identity, config.engram_layer_ids, self.engram_layout.primes)),
                     )
                     self.engram_dp_shared_memory = True
                 for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
@@ -1418,6 +1410,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             offload_pool=self.engram_offload_pool,
                             remote_reader=remote_reader,
                             shared_pool_endpoint=shared_pool_endpoint,
+                            shared_pool_timeout=shared_config.timeout_seconds if shared_config is not None else None,
                             shared_pool_identity=shared_pool_identity,
                             shared_pool_key=f"layers.{layer_id}.engram.embed" if shared_pool_endpoint else None,
                             dummy=is_dummy_load,

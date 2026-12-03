@@ -128,6 +128,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         checkpoint_layer_id: int | None = None,
         dummy: bool = False,
         offload_pool: "EngramOffloadPool | None" = None,
+        shared_pool_timeout: int | None = None,
     ) -> None:
         if offload_pool is not None and (local_vmm or remote_reader is not None or shared_pool_endpoint):
             raise ValueError("MemFabric Engram cannot be combined with another host storage backend")
@@ -141,6 +142,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         ):
             raise ValueError("Remote Engram requires INT8 or FP8 cpu_offload with dp_shared_memory")
         self._shared_pool_spec = (shared_pool_endpoint, shared_pool_identity, shared_pool_key)
+        self._shared_pool_timeout = shared_pool_timeout
         self._shared_pool_client: SharedPoolClient | ShardedPoolClient | None = None
         if shared_pool_endpoint and (
             not cpu_offload or storage_dtype != torch.int8 or not shared_pool_identity or not shared_pool_key
@@ -275,9 +277,13 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             warmup_shared_engram_aicpu()
             client: SharedPoolClient | ShardedPoolClient
             if len(pool_endpoint) > 1:
-                client = ShardedPoolClient(pool_endpoint, identity, device=device)
+                client = ShardedPoolClient(
+                    pool_endpoint, identity, device=device, timeout_seconds=self._shared_pool_timeout
+                )
             else:
-                client = SharedPoolClient(pool_endpoint[0], identity, device=device)
+                client = SharedPoolClient(
+                    pool_endpoint[0], identity, device=device, timeout_seconds=self._shared_pool_timeout
+                )
                 if client.manifest.get("shard", {"index": 0, "count": 1}) != {"index": 0, "count": 1}:
                     client.close()
                     raise ValueError("single-owner Engram endpoint points to a sharded owner")

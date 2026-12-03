@@ -136,7 +136,7 @@ def test_hixl_engine_passes_explicit_options_to_native(rdma, monkeypatch):
 def test_reader_sends_physical_device_id(rdma, monkeypatch):
     client, server = socket.socketpair()
     monkeypatch.setattr(rdma.socket, "create_connection", lambda *args: client)
-    monkeypatch.setattr(rdma, "_configure_socket", lambda wire: None)
+    monkeypatch.setattr(rdma, "_configure_socket", lambda wire, timeout=120: None)
     monkeypatch.setattr(rdma, "checkpoint_metadata", lambda model: {"id": "checkpoint"})
     monkeypatch.setattr(rdma, "_physical_device_id", lambda logical: {0: 7}[logical])
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
@@ -155,6 +155,29 @@ def test_reader_sends_physical_device_id(rdma, monkeypatch):
     assert not worker.is_alive()
     assert captured[0]["physical_device"] == 7
     assert "device" not in captured[0]
+
+
+@pytest.mark.parametrize("timeout_seconds", [None, 300])
+def test_reader_preserves_control_socket_timeout(rdma, monkeypatch, timeout_seconds):
+    expected = 120 if timeout_seconds is None else timeout_seconds
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as wire:
+
+        def connect(address, timeout):
+            assert timeout == expected
+            wire.settimeout(timeout)
+            return wire
+
+        def attach(wire, message):
+            assert wire.gettimeout() == expected
+            assert wire.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+            raise RuntimeError("stop after socket setup")
+
+        monkeypatch.setattr(rdma.socket, "create_connection", connect)
+        monkeypatch.setattr(rdma, "_send", attach)
+        monkeypatch.setattr(rdma, "_physical_device_id", lambda device: device)
+        monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
+        with pytest.raises(RuntimeError, match="stop after socket setup"):
+            rdma.RemoteReader("model", "owner:123", capacity=1, metadata={}, timeout_seconds=timeout_seconds)
 
 
 def test_same_nic_reader_uses_another_owner_device(rdma, monkeypatch):
@@ -675,8 +698,9 @@ def test_shard_ranges_cover_uneven_table(rdma):
 
 def _fake_remote_reader_factory(events, engine, metadata, *, shard_count=3, fail_ack_at=None):
     class FakeReader:
-        def __init__(self, index, transport):
+        def __init__(self, index, transport, timeout_seconds):
             events.append(("attach", index, transport is not None))
+            self.timeout_seconds = timeout_seconds
             self.index = index
             self.shard = {"index": index, "count": shard_count}
             self.metadata = metadata
@@ -694,18 +718,20 @@ def _fake_remote_reader_factory(events, engine, metadata, *, shard_count=3, fail
             events.append(("retire", self.index))
             self.closed = True
 
-    def reader(model, endpoint, *, capacity, library_path, listen_port, local_comm_res, transport):
-        return FakeReader(int(endpoint), transport)
+    def reader(model, endpoint, *, capacity, library_path, listen_port, local_comm_res, transport, timeout_seconds):
+        return FakeReader(int(endpoint), transport, timeout_seconds)
 
     return reader
 
 
-def test_multi_owner_reuses_transport_and_retires_all_leases(rdma, monkeypatch):
+@pytest.mark.parametrize("timeout_seconds", [None, 300])
+def test_multi_owner_reuses_transport_and_retires_all_leases(rdma, monkeypatch, timeout_seconds):
     events: list[Any] = []
     engine = SimpleNamespace(close=lambda: events.append("engine-close"))
     metadata = {"identity": "checkpoint", "tables": {}}
     monkeypatch.setattr(rdma, "RemoteReader", _fake_remote_reader_factory(events, engine, metadata))
-    multi = rdma.ShardedRemoteReader("model", ["0", "1", "2"], capacity=16)
+    multi = rdma.ShardedRemoteReader("model", ["0", "1", "2"], capacity=16, timeout_seconds=timeout_seconds)
+    assert [reader.timeout_seconds for reader in multi.readers] == [timeout_seconds] * 3
     multi.close()
     multi.close()
     assert events[:3] == [("attach", 0, False), ("attach", 1, True), ("attach", 2, True)]

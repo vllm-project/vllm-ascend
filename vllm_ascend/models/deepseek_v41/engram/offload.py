@@ -4,7 +4,6 @@
 
 import atexit
 import ctypes
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -13,17 +12,15 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import EngramOffloadConfig
 from vllm_ascend.ops.triton.engram_lookup import (
-    _engram_offload_decode_kernel,
-    _engram_offload_encode_kernel,
+    decode_engram_offload,
+    encode_engram_offload,
     mapped_engram_gather_dequant,
 )
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton, triton
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 _GIB = 1 << 30
 _MAX_GATHER_ROWS = 65536
 _SCALE_GROUP = 32
-_ENCODE_BLOCK = 128
 
 
 @dataclass(frozen=True)
@@ -57,7 +54,6 @@ class EngramOffloadPool:
         dim: int,
         dtype: torch.dtype,
         device: torch.device,
-        checkpoint_identity: str,
     ) -> None:
         # Import only in the NPU worker; native MemFabric owns process/device state.
         from memfabric_hybrid import offload
@@ -87,12 +83,7 @@ class EngramOffloadPool:
         self.mapped_bases = []
         self.lookup: Callable[[int, torch.Tensor, torch.Tensor, int, int, int, int], None] = self._lookup_native
         try:
-            rank, owners = self.pool.join(
-                native,
-                config.contribute,
-                json.dumps((checkpoint_identity, rows, dim, str(dtype))),
-                config.timeout_seconds,
-            )
+            rank, owners = self.pool.join(native, config.contribute, config.timeout_seconds)
             self.rank = rank
             self.tables, self.rows_per_slot = make_offload_tables(rows, len(owners))
             if self.row_bytes > 65536 or config.world_size * self.rows_per_slot > 1 << 32:
@@ -207,7 +198,6 @@ class EngramOffloadPool:
         vocab_start: int,
         vocab_end: int,
     ) -> None:
-        init_device_properties_triton()
         table = self.tables[slot]
         encoded, count, staging = self.buffers[slot]
         codes = staging[:, : self.weight_bytes].view(self.dtype)
@@ -219,46 +209,36 @@ class EngramOffloadPool:
             with torch.npu.stream(self.stream):
                 for offset in range(0, indices.shape[0] * local_heads, _MAX_GATHER_ROWS):
                     size = min(_MAX_GATHER_ROWS, indices.shape[0] * local_heads - offset)
-                    _engram_offload_encode_kernel[(triton.cdiv(size, _ENCODE_BLOCK),)](
+                    encode_engram_offload(
                         indices,
                         self.owners,
                         encoded,
                         count,
                         size,
                         offset,
-                        indices.stride(0),
+                        table.rows_per_owner,
+                        self.rows_per_slot,
+                        table.offset,
+                        head_start,
+                        local_heads,
                         vocab_start,
                         vocab_end,
-                        ROWS_PER_OWNER=table.rows_per_owner,
-                        ROWS_PER_SLOT=self.rows_per_slot,
-                        TABLE_OFFSET=table.offset,
-                        HEAD_START=head_start,
-                        LOCAL_HEADS=local_heads,
-                        BLOCK=_ENCODE_BLOCK,
                     )
                     # The registered range's remaining bytes bound the native descriptor capacity.
                     self._check(
                         self.pool.entry_gather(staging[-size:], encoded, count, self.device),
                         "entry_gather",
                     )
-                    _engram_offload_decode_kernel[(size,)](
+                    decode_engram_offload(
                         codes[-size:],
                         scales[-size:],
                         indices,
                         out,
                         offset,
-                        indices.stride(0),
+                        head_start,
+                        local_heads,
                         vocab_start,
                         vocab_end,
-                        CODE_STRIDE=codes.stride(0),
-                        SCALE_STRIDE=scales.stride(0),
-                        WIDTH=self.dim,
-                        GROUP=_SCALE_GROUP,
-                        HEAD_START=head_start,
-                        LOCAL_HEADS=local_heads,
-                        PAD_HEADS=out.shape[1],
-                        QUANTIZED=self.dtype != torch.bfloat16,
-                        MXFP8=self.dtype == torch.float8_e4m3fn,
                     )
         finally:
             caller.wait_stream(self.stream)

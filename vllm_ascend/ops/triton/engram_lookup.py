@@ -8,6 +8,7 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 _SCALE_GROUP = 32
+_ENCODE_BLOCK = 128
 
 
 @triton.jit
@@ -59,7 +60,7 @@ def dequantize_packed_engram(packed, output, rows, row_bytes, scale_dtype, code_
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["size", "row_offset"])
 def _engram_offload_encode_kernel(
     ids,
     owners,
@@ -94,7 +95,43 @@ def _engram_offload_encode_kernel(
         tl.store(count, size)
 
 
-@triton.jit
+def encode_engram_offload(
+    ids,
+    owners,
+    encoded,
+    count,
+    size,
+    row_offset,
+    rows_per_owner,
+    rows_per_slot,
+    table_offset,
+    head_start,
+    local_heads,
+    vocab_start,
+    vocab_end,
+):
+    """Write one chunk of rank-slot entry IDs and its count into caller-owned buffers."""
+    init_device_properties_triton()
+    _engram_offload_encode_kernel[(triton.cdiv(size, _ENCODE_BLOCK),)](
+        ids,
+        owners,
+        encoded,
+        count,
+        size,
+        row_offset,
+        ids.stride(0),
+        vocab_start,
+        vocab_end,
+        ROWS_PER_OWNER=rows_per_owner,
+        ROWS_PER_SLOT=rows_per_slot,
+        TABLE_OFFSET=table_offset,
+        HEAD_START=head_start,
+        LOCAL_HEADS=local_heads,
+        BLOCK=_ENCODE_BLOCK,
+    )
+
+
+@triton.jit(do_not_specialize=["row_offset"])
 def _engram_offload_decode_kernel(
     codes,
     scales,
@@ -128,6 +165,30 @@ def _engram_offload_decode_kernel(
             scale = _decode_e8m0(scale)
         value = value * scale
     tl.store(output + (token * PAD_HEADS + head) * WIDTH + col, tl.where(valid, value, 0).to(tl.bfloat16))
+
+
+def decode_engram_offload(codes, scales, ids, output, row_offset, head_start, local_heads, vocab_start, vocab_end):
+    """Dequantize a staged chunk into the caller's token/head output, preserving padding."""
+    init_device_properties_triton()
+    _engram_offload_decode_kernel[(codes.shape[0],)](
+        codes,
+        scales,
+        ids,
+        output,
+        row_offset,
+        ids.stride(0),
+        vocab_start,
+        vocab_end,
+        CODE_STRIDE=codes.stride(0),
+        SCALE_STRIDE=scales.stride(0),
+        WIDTH=codes.shape[1],
+        GROUP=_SCALE_GROUP,
+        HEAD_START=head_start,
+        LOCAL_HEADS=local_heads,
+        PAD_HEADS=output.shape[1],
+        QUANTIZED=codes.dtype != torch.bfloat16,
+        MXFP8=codes.dtype == torch.float8_e4m3fn,
+    )
 
 
 @triton.jit
