@@ -12,6 +12,7 @@ from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.utils import PROMPTS_SHORT
+from vllm_ascend.utils import vllm_version_is
 
 TARGET_MODEL = "Qwen/Qwen3.8-27B"
 DRAFT_MODEL = "tencent-community/Qwen3.8-27B-DSpine-b16"
@@ -19,6 +20,7 @@ NUM_SPECULATIVE_TOKENS = 15
 MAX_TOKENS = 64
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM 0.34.0 lacks DSpine")
 @pytest.mark.e2e_model(TARGET_MODEL, DRAFT_MODEL)
 @pytest.mark.parametrize(
     "enforce_eager",
