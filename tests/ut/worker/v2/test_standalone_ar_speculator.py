@@ -85,8 +85,10 @@ def test_capture_passes_expanded_slot_mappings_and_multi_step_decode():
     speculator.kv_cache_config = object()
     expanded_slots = torch.arange(4)
 
-    prefill_calls = []
-    decode_calls = []
+    from typing import Any
+
+    prefill_calls: list[Any] = []
+    decode_calls: list[Any] = []
     speculator.prefill_cudagraph_manager = SimpleNamespace(
         use_breakable_cg=True,
         init_breakable_cg_runner=lambda model: prefill_calls.append(("init_breakable", model)),
