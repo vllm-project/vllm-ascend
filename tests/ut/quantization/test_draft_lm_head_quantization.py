@@ -15,7 +15,6 @@ import torch
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead, VocabParallelMode, VocabParallelPlan
-from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
 from vllm_ascend.quantization.methods.registry import get_scheme_class
@@ -42,13 +41,12 @@ def _profile(family):
         (DeviceAdaptorFamily.COMPATIBILITY, "none"),
     ],
 )
-@pytest.mark.parametrize("config", [AscendOnlineQuantizationConfig, AscendModelSlimConfig])
-def test_config_formats_follow_hardware_family(config, family, available):
+def test_config_formats_follow_hardware_family(family, available):
     with (
         patch("vllm_ascend.quantization.draft_lm_head.get_current_hardware_profile", return_value=_profile(family)),
         pytest.raises(ValueError) as exc,
     ):
-        config.get_draft_lm_head_quantization_method("fp8")
+        AscendOnlineQuantizationConfig.get_draft_lm_head_quantization_method("fp8")
     assert str(exc.value) == (
         f"Unsupported draft_lm_head_quantization 'fp8'; supported formats on this platform: {available}"
     )

@@ -15,7 +15,6 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD
 
-from ..draft_lm_head import AscendDraftLMHeadQuantizationMixin
 from ..methods import get_scheme_class
 from ..utils import is_fused_moe_layer
 
@@ -81,7 +80,7 @@ def _use_native_fp8(weight_block_size: tuple[int, int] | None, *, is_moe: bool =
 
 
 @register_quantization_config(FP8_METHOD)
-class AscendFp8Config(AscendDraftLMHeadQuantizationMixin, Fp8Config):
+class AscendFp8Config(Fp8Config):
     """Serve checkpoints published under the generic HF ``fp8`` quant method.
 
     Only the block-wise flavour is supported: weights in ``float8_e4m3fn`` paired
@@ -195,7 +194,7 @@ class AscendFp8Config(AscendDraftLMHeadQuantizationMixin, Fp8Config):
 
 
 @register_quantization_config("deepseek_v4_fp8")
-class AscendDeepseekV4FP8Config(AscendDraftLMHeadQuantizationMixin, DeepseekV4FP8Config):
+class AscendDeepseekV4FP8Config(DeepseekV4FP8Config):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.quant_description = {}

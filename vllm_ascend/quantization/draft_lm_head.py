@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
 
 
-class AscendDraftLMHeadQuantizationMixin:
+class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     """Select the online draft-head method supported by the Ascend device."""
 
     @classmethod
@@ -32,10 +32,6 @@ class AscendDraftLMHeadQuantizationMixin:
         raise ValueError(
             f"Unsupported draft_lm_head_quantization {quantization!r}; supported formats on this platform: {formats}"
         )
-
-
-class AscendOnlineQuantizationConfig(AscendDraftLMHeadQuantizationMixin, OnlineQuantizationConfig):
-    """Use the Ascend draft-head methods with floating-point checkpoints."""
 
 
 def create_mxfp8_lm_head_method() -> AscendEmbeddingMethod:

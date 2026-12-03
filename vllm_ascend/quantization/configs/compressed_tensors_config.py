@@ -36,7 +36,6 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD
 
-from ..draft_lm_head import AscendDraftLMHeadQuantizationMixin
 from ..methods import AscendLinearScheme, AscendMoEScheme
 from ..utils import is_fused_moe_layer
 
@@ -44,7 +43,7 @@ QUANTIZATION_SCHEME_MAP_TYPE = dict[str, dict[str, "QuantizationArgs"] | None]
 
 
 @register_quantization_config(COMPRESSED_TENSORS_METHOD)
-class AscendCompressedTensorsConfig(AscendDraftLMHeadQuantizationMixin, QuantizationConfig):
+class AscendCompressedTensorsConfig(QuantizationConfig):
     """Config class for LLM-Compressor (compressed_tensors) quantization on Ascend.
 
     This class adapts the compressed_tensors format to work with Ascend's
