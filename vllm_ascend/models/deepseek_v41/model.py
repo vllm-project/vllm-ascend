@@ -660,6 +660,8 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
     )
 
 
+_HC_MAX_LOCAL_ROWS = 65536
+
 CANDIDATES = "pp_transport_v41_candidates"
 CANDIDATE_LENGTHS = "pp_transport_v41_candidate_lengths"
 TOPK = "pp_transport_v41_topk"
@@ -1130,7 +1132,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         norm = self.post_attention_layernorm
         if (
             self.use_fused_hc
-            and 1 <= x.shape[0] <= 4096
+            and 1 <= x.shape[0] <= _HC_MAX_LOCAL_ROWS
             and x.dtype == torch.bfloat16
             and residual.dtype == x.dtype
             and norm.weight.dtype == x.dtype

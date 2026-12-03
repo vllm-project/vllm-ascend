@@ -6,7 +6,8 @@ using namespace pto;
 constexpr int D = 5120;
 // Unified buffer layout in bytes. The 4 FP32 accumulators share this allocation
 // with the BF16 residuals, temporary vectors, and reduction workspace.
-constexpr int kAttention = 40960, kAccumulators = 51200, kInputFloat = 133120, kTemporary = 153600;
+constexpr int kAttention = 0, kResiduals = D * sizeof(bfloat16_t), kAccumulators = 51200,
+              kInputFloat = 133120, kTemporary = 153600;
 constexpr int kNormWeight = 174080, kComb = 184320, kReductionLanes = 187392, kReductionSum = 187648,
               kOne = 187680;
 #ifdef __CCE_AICORE__
@@ -52,7 +53,7 @@ __aicore__ inline void activation_rows(__gm__ bfloat16_t *a, __gm__ bfloat16_t *
     V<bfloat16_t, 4 * D> residuals;
     V<bfloat16_t, D> attn, source, weight;
     V<float, D> channels, fp, tmp;
-    TASSIGN(residuals, 0);
+    TASSIGN(residuals, kResiduals);
     TASSIGN(attn, kAttention);
     TASSIGN(fp, kInputFloat);
     TASSIGN(tmp, kTemporary);
@@ -77,27 +78,34 @@ __aicore__ inline void activation_rows(__gm__ bfloat16_t *a, __gm__ bfloat16_t *
             TMULS(channels, fp, post[row * 4 + o]);
         }
         VB;
-        for (int i = 0; i < 4; i++) {
-            TASSIGN(source, i * D * 2);
+        // The attention and the first BF16 residual are both dead after
+        // the first source conversion. Their adjacent storage holds product 2.
+        V<float, D> secondProduct, secondChannel;
+        TASSIGN(secondProduct, kAttention);
+        for (int i = 0; i < 4; ++i) {
+            TASSIGN(source, kResiduals + i * D * sizeof(bfloat16_t));
             TCVT(fp, source, pto::RoundMode::CAST_NONE);
             VB;
-            for (int o = 0; o < 4; o++) {
-                TASSIGN(channels, kAccumulators + o * 4 * D);
+            for (int o = 0; o < 4; o += 2) {
+                TASSIGN(channels, kAccumulators + o * D * sizeof(float));
+                TASSIGN(secondChannel, kAccumulators + (o + 1) * D * sizeof(float));
                 TMULS(tmp, fp, mat.GetValue(4 * i + o));
+                TMULS(secondProduct, fp, mat.GetValue(4 * i + o + 1));
                 VB;
                 TADD(channels, channels, tmp);
+                TADD(secondChannel, secondChannel, secondProduct);
                 VB;
             }
         }
         for (int o = 0; o < 4; o++) {
             TASSIGN(channels, kAccumulators + o * 4 * D);
-            TASSIGN(source, o * D * 2);
+            TASSIGN(source, kResiduals + o * D * 2);
             TCVT(source, channels, pto::RoundMode::CAST_RINT);
         }
         VB;
         for (int o = 0; o < 4; o++) {
             TASSIGN(channels, kAccumulators + o * 4 * D);
-            TASSIGN(source, o * D * 2);
+            TASSIGN(source, kResiduals + o * D * 2);
             TCVT(channels, source, pto::RoundMode::CAST_NONE);
         }
         VB;

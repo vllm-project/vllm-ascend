@@ -90,6 +90,16 @@ def test_hc_post_pre_norm(rows):
     check_outputs(fused(args), native(args))
 
 
+@pytest.mark.parametrize("rows", [5121, 65536])
+def test_large_local_rows(rows):
+    args = inputs(rows, 341)
+    actual, expected = fused(args), native(args)
+    # Bound the comparison workspace while checking every element of all five outputs.
+    for start in range(0, rows, 1024):
+        chunk = slice(start, start + 1024)
+        check_outputs([x[chunk] for x in actual], [x[chunk] for x in expected])
+
+
 @pytest.mark.parametrize("kind", ["near_eps", "zeros", "onehot", "outliers"])
 @pytest.mark.parametrize("rows", [127, 257, 1025, 2049, 4096])
 def test_graph_replay_with_changed_inputs(kind, rows):
@@ -117,6 +127,8 @@ def test_invalid_input():
     attention, *rest = inputs(1, 341)
     with pytest.raises(RuntimeError, match="Unexpected HC input"):
         fused((attention[:, :-1], *rest))
+    with pytest.raises(RuntimeError, match="65536 local rows"):
+        fused((attention.expand(65537, -1), *rest))
 
 
 def elapsed_us(call, repetitions):

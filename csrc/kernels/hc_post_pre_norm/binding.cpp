@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ATen/ATen.h>
 #include <acl/acl_rt.h>
+#include <algorithm>
+#include <limits>
 #include <c10/core/DeviceGuard.h>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -8,9 +10,12 @@
 #include "aclrtlaunch_hc_post_pre_norm.h"
 
 namespace {
+constexpr int64_t kMaxLocalRows = 65536;
 constexpr int kWidth = 5120;
 constexpr int kChannels = 4;
 constexpr int kMixes = 24;
+// The activation kernel indexes typed GM pointers in elements using a signed int.
+static_assert(kMaxLocalRows * kChannels * kWidth <= std::numeric_limits<int>::max());
 using Outputs = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
 
 void check_tensor(const at::Tensor &tensor, at::Device device, at::ScalarType dtype, at::IntArrayRef shape) {
@@ -34,8 +39,8 @@ Outputs run(const at::Tensor &a, const at::Tensor &r, const at::Tensor &ap, cons
         checked_device = a.device().index();
     }
     auto n = a.size(0);
-    TORCH_CHECK(n >= 1 && n <= 4096,
-                "npu_hc_post_pre_norm supports 1..4096 local rows");
+    TORCH_CHECK(n >= 1 && n <= kMaxLocalRows,
+                "npu_hc_post_pre_norm supports 1..", kMaxLocalRows, " local rows");
     auto device = a.device();
     check_tensor(a, device, at::kBFloat16, {n, kWidth});
     check_tensor(r, device, at::kBFloat16, {n, kChannels, kWidth});
@@ -49,7 +54,7 @@ Outputs run(const at::Tensor &a, const at::Tensor &r, const at::Tensor &ap, cons
     auto h = at::empty_like(r), y = at::empty_like(a);
     auto post = at::empty_like(ap), comb = at::empty_like(ac), pre = at::empty_like(am);
     // Upper bounds of the ping-pong activation tile, Cube partials, and per-row squared norms.
-    auto groups = (n + 255) / 256;
+    auto groups = std::min(cores, (n + 255) / 256);
     if (cores / groups == 1)
         groups = cores;
     while (cores % groups)
