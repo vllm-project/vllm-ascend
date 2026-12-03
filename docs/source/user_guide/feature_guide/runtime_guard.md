@@ -40,6 +40,12 @@ Edit the live `runtime_config.json` (JSONC comments/trailing commas OK) and set:
 - `detector.<name>.enabled`: `true`
 - `detector.<name>.on_trigger`: `["report", "dump_kv"]`
 - `dump.auto_max_times`: e.g. `3` (required for auto dump quota)
+- To include the request’s prompt and generated token IDs in `request_info.json`, set `report.save_sensitive_info` to `true`. Each rank’s layer files carry the same `req_id` and record the wave when KV was copied.
+- With `dump_kv.scope=all_requests`, each request’s JSON contains its own token counts and optional token IDs. For a peer request, `detail.trigger_req_id` identifies the request that raised the alert. A `token_repeat` report’s output ends at the sample that triggered it, even if later samples arrived while detection was queued.
+
+An alert from wave 32 can reach the dump action after the request's blocks change. If the action reads the new block table in wave 33 and copies those pages in wave 34, the files stay in `wave_32/`. Both `request_info.json` and the tensor shards record `dump_arm_wave=32` and `dump_block_table_wave=33`. Each shard also records `dump_copy_wave=34`.
+
+The table wave is recorded per request. If the read spans a wave boundary, `dump_block_table_end_wave` gives the last wave of the read. A retained row with unknown read time has `dump_block_table_wave: null`. If a manual dump finds no pages at first, the request metadata describes that empty lookup and each shard records the wave when its rank found pages.
 
 **Manual one-shot dump (watermark):** start the server with `runtime_config_hot_reload=true` first (startup overwrites the JSON from defaults/overlay). Then edit the live file: set `dump.manual_dump` to `1`. After it fires, raise to `2`, `3`, … for another capture. Setting a large `N` while `done` is still `0` catch-up-dumps across that many later waves — prefer bumping by 1. See [runtime_config.md](../configuration/runtime_config.md#dump).
 
@@ -95,7 +101,7 @@ All detectors default to **disabled**. Enable individually under `detector.<name
 
 Online KV / position meta detectors are **not** in this release; use `dump_kv` for KV capture (offline compare tooling ships later).
 
-> **Wiring (v2 only):** `@runtime_guard_sample_tokens` covers post-pre-sample hooks (`mark_finished` / `check_after_spec` / waves / `check_after_sample` when host ids are ready). Pre-sample `check_before_sample` is on the compute_logits wrap inside the sample decorator (before grammar; `logits_finite` only — default async gate D2H there, wait in after-sample; `item_sync: true` for blocking `.item()`). After-sample for async scheduling **and** for v2 `AsyncOutput` (even under sync scheduling) runs in `AscendAsyncOutput.get_output()` after D2H + `num_sampled` trim — do not append padded `AsyncOutput.sampled_token_ids` in the sync hook (W2-3 / D-11). Then drain `logits_finite` incidents and enqueue CPU detector (`token_repeat`) on `ActionQueue` (finish does not wait). `dump_kv` may still arm after `mark_finished` (finish can precede after-sample); reports / `request_info` / `.pt` set `request_finished_at_dump: true` in that case — KV may already be freed or reused, so treat tensors as suspect. Reaped ids are refused at arm.
+> **Wiring (v2 only):** `@runtime_guard_sample_tokens` covers post-pre-sample hooks (`mark_finished` / `check_after_spec` / waves / `check_after_sample` when host ids are ready). Pre-sample `check_before_sample` is on the compute_logits wrap inside the sample decorator (before grammar; `logits_finite` only — default async gate D2H there, wait in after-sample; `item_sync: true` for blocking `.item()`). After-sample for async scheduling **and** for v2 `AsyncOutput` (even under sync scheduling) runs in `AscendAsyncOutput.get_output()` after D2H + `num_sampled` trim — do not append padded `AsyncOutput.sampled_token_ids` in the sync hook (W2-3 / D-11). Then drain `logits_finite` incidents and enqueue CPU detector (`token_repeat`) on `ActionQueue` (finish does not wait). `dump_kv` may still arm after `mark_finished` (finish can precede after-sample); reports / `request_info` / `.pt` set `request_finished_at_dump: true` in that case. At copy time, pages must still occupy the saved logical positions for the request. Reaped ids are refused at arm.
 
 ## Actions
 
@@ -145,9 +151,9 @@ Code-path analysis and live verification are tracked separately; Status below re
 | PCP | Partial | Detection must use the post-`restore_for_sampling` batch (see [#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)). Dump path tags need `pcp_manager.pcp_rank` ([#22028](https://github.com/vllm-project/vllm-ascend/issues/22028)). |
 | DCP / CP interleave | Partial | Each rank dumps its **local dense shard**; no CP stitch in-tree. Treat `.pt` as per-rank shards. |
 | Spec / MTP / adaptive | Partial | `spec_acceptance` needs real draft lengths, not padded row width ([#22027](https://github.com/vllm-project/vllm-ascend/issues/22027)). |
-| Hybrid / multi KV group / draft KV | Partial | `request_info.json` records the frozen scheduler block IDs in `manager_block_ids_by_group`. Each layer shard lists the physical pages copied in `block_ids` and records `dump_arm_wave` and `dump_copy_wave`. KV contents reflect the copy wave. A manual dump armed before any blocks exist resolves its rows at copy time. |
+| Hybrid / multi KV group / draft KV | Partial | The dump includes draft layers registered by name on the runner, using each layer's own group's blocks. `request_info.json` records scheduler block IDs in `manager_block_ids_by_group`. Each layer shard lists the physical pages copied in `block_ids`. KV contents reflect `dump_copy_wave`. |
 | C8 (INT8 KV cache) / TQ4 (quantized sparse flash-attention KV) / kernel pages | Partial | Prefer forward-context tuple KV; expand manager→kernel ids when `blocks_per_kv_block > 1` ([#22025](https://github.com/vllm-project/vllm-ascend/issues/22025)). |
-| Prefix cache / APC | Caveat | Finish / +1-wave dump may see freed or reused pages (`request_finished_at_dump`). |
+| Prefix cache / APC | Caveat | Before D2H, each rank checks the saved block rows against the request’s current rows. Released or remapped rows produce `dump_skipped.json` with reason `request_blocks_unverified`. Once TP0 creates the shard directory, the automatic dump counts toward `dump.auto_max_times` even if it writes only the skip marker. Shared pages can still contain writes from another request. |
 | KV Pool / Offload / PD disagg | Caveat | Dump reads **device** `kv_caches` only; not a first-class offload/remote source. |
 | Grammar / structured output | Supported | `logits_finite` default async gate may observe post-grammar logits; use `item_sync: true` for sync kind. |
 
