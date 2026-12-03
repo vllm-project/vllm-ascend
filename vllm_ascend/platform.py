@@ -829,11 +829,14 @@ class NPUPlatform(Platform):
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
-        from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
+        from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging, file_log_section
 
         # 1.Configure logging
         additional_config = vllm_config.additional_config or {}
-        configure_ascend_file_logging(additional_config.get("ascend_log_path"))
+        configure_ascend_file_logging(
+            additional_config.get("ascend_log_path"),
+            file_log_section(additional_config),
+        )
         configure_ascend_logging()
 
         # 2.Early exit checks and validate parallel config

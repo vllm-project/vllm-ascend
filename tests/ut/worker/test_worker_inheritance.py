@@ -341,7 +341,7 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
         is_driver_worker=True,
     )
     setup.executor_factory.assert_called_once_with(worker)
-    setup.file_logging.assert_called_once_with(setup.ascend_config.ascend_log_path)
+    setup.file_logging.assert_called_once_with(setup.ascend_config.ascend_log_path, {})
     assert worker.vllm_config is config
     assert worker.model_config is config.model_config
     assert worker.parallel_config is config.parallel_config
