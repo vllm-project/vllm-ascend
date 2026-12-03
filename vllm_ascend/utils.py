@@ -2058,7 +2058,8 @@ def get_rotation_path(vllm_config: VllmConfig, *, resolve_remote: bool = False) 
     from vllm_ascend.quantization.utils import get_model_file
 
     revision = getattr(vllm_config.model_config, "revision", None)
-    resolved_path = get_model_file(target_model_path, rotation_relative_path, revision=revision)
+    cache_dir = getattr(getattr(vllm_config, "load_config", None), "download_dir", None)
+    resolved_path = get_model_file(target_model_path, rotation_relative_path, revision=revision, cache_dir=cache_dir)
     if resolved_path is None:
         raise FileNotFoundError(
             f"Could not resolve QuaRot global rotation {rotation_relative_path!r} "

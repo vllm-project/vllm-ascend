@@ -22,12 +22,17 @@ from vllm_ascend.worker.v2.spec_decode.dspark import speculator as shared
 
 def test_align_draft_projection_with_cached_remote_quarot_matrix(tmp_path, monkeypatch):
     rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]])
-    cached_file = tmp_path / "quarot.safetensors"
+    monkeypatch.setattr("vllm_ascend.quantization.utils.envs.VLLM_USE_MODELSCOPE", False)
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    cache_dir = tmp_path / "download-cache"
+    revision = "a" * 40
+    snapshot = cache_dir / "models--example--quarot-checkpoint" / "snapshots" / revision
+    cached_file = snapshot / "optional" / "quarot.safetensors"
+    cached_file.parent.mkdir(parents=True)
     save_file({"global_rotation": rotation}, cached_file)
-    download = MagicMock(return_value=cached_file)
-    monkeypatch.setattr("vllm_ascend.quantization.utils.get_model_file", download)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(model="example/quarot-checkpoint", revision="test-revision", hf_text_config=None),
+        model_config=SimpleNamespace(model="example/quarot-checkpoint", revision=revision, hf_text_config=None),
+        load_config=SimpleNamespace(download_dir=str(cache_dir)),
         quant_config=SimpleNamespace(
             quant_description={
                 "optional": {"quarot": {"rotation_map": {"global_rotation": "optional/quarot.safetensors"}}}
@@ -41,9 +46,6 @@ def test_align_draft_projection_with_cached_remote_quarot_matrix(tmp_path, monke
     quarot_utils.align_draft_weights(model, projection, config)
 
     torch.testing.assert_close(projection.weight, original @ torch.block_diag(rotation, rotation))
-    download.assert_called_once_with(
-        "example/quarot-checkpoint", "optional/quarot.safetensors", revision="test-revision"
-    )
 
 
 @pytest.mark.parametrize("fail", [False, True])
