@@ -261,6 +261,14 @@ def compile_hybrid(
     return ComposedKernel(abi_program(cfg), target="ascend", execution_backend="cython")
 
 
+@lru_cache(maxsize=8)
+def compile_short_output(tokens):
+    from tilelang.jit.kernel import JITKernel
+
+    projection = program(8192, 4096, 16, 128, 512, tokens=tokens)
+    return JITKernel(projection, target="ascend", execution_backend="cython")
+
+
 class WholeKDA:
     """Bind a fused BF16 KDA middle stage and separate endpoint projections.
 
@@ -423,8 +431,13 @@ class WholeKDA:
 
         compile_hybrid(*schedule, vector_checkpoint=vector_checkpoint, part="middle")(*args)
 
+        # Keep the staggered output schedule for two six-token requests.
+        short_output = self.atlas_850e and m == 16 and batch <= 10 and tokens <= 8 and (batch, tokens) != (2, 6)
         if self._vendor_gemm:
             torch.mm(y[:rows], self._output_weight_t, out=out[:rows])
+        elif short_output:
+            # The minimum M tile leaves room for longer double-buffered K panels.
+            compile_short_output(tokens)(y, self.wo, out, metadata[2])
         else:
             compile_hybrid(*schedule, vector_checkpoint=vector_checkpoint, part="output")(*args)
         return out[:rows]

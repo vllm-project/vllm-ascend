@@ -64,7 +64,11 @@ def operator(kda):
         (1, 2, False, 16, False, False, False, False, 0),
         (2, 1, False, 16, False, False, True, False, 0),
         (10, 1, True, 16, True, False, True, False, 4),
+        (11, 1, True, 16, True, False, False, False, 0),
         (1, 6, True, 16, False, False, False, False, 4),
+        (2, 6, True, 16, False, False, False, True, 4),
+        (2, 8, True, 16, False, False, False, False, 0),
+        (3, 6, True, 32, False, False, False, True, 4),
         (6, 6, True, 48, False, False, False, True, 4),
         (7, 6, True, 64, True, True, True, False, 1),
         (9, 6, True, 64, True, True, True, False, 1),
@@ -96,15 +100,20 @@ def test_whole_kda_dispatch(
     op = operator
     op.atlas_850e = atlas_850e
     workspace = None if workspace_size is None else op.allocate(x)[:workspace_size]
-    with patch.object(kda, "compile_hybrid") as compile_kernel:
+    with (
+        patch.object(kda, "compile_hybrid") as compile_kernel,
+        patch.object(kda, "compile_short_output") as compile_output,
+    ):
         result = op(x, metadata, workspace)
     schedule = (*op.config, tile_rows, batch == 1, simd, paired, diagonal, strided, tokens, output_k_group)
     vector_checkpoint = atlas_850e and batch == 1 and tokens in (1, 2, 3, 4)
     first = "balanced_input" if paired and batch == 7 else "input"
+    short_output = atlas_850e and rows <= 16 and batch <= 10 and tokens <= 8 and (batch, tokens) != (2, 6)
+    parts = (first, "middle") if short_output else (first, "middle", "output")
     assert compile_kernel.call_args_list == [
-        call(*schedule, vector_checkpoint=vector_checkpoint, part=part) for part in (first, "middle", "output")
+        call(*schedule, vector_checkpoint=vector_checkpoint, part=part) for part in parts
     ]
-    assert compile_kernel.return_value.call_count == 3
+    assert compile_kernel.return_value.call_count == len(parts)
     args = compile_kernel.return_value.call_args.args
     assert args[0] is x and args[10] is metadata
     buffers = (args[4], args[14], args[3], args[16], args[17])
@@ -116,13 +125,21 @@ def test_whole_kda_dispatch(
         assert all(actual is expected for actual, expected in zip(buffers, workspace))
     assert result.shape == (rows, 4096)
     assert result._base is buffers[2]
+    if short_output:
+        compile_output.assert_called_once_with(tokens)
+        compile_output.return_value.assert_called_once()
+        normalized, weight, output, accepted = compile_output.return_value.call_args.args
+        assert normalized is buffers[1] and weight is op.wo and output is buffers[2]
+        assert accepted._base is metadata and accepted.storage_offset() == 2 * batch
+    else:
+        compile_output.assert_not_called()
 
 
 def test_vendor_projections_wrap_the_fused_middle(kda, operator):
     operator._vendor_gemm = True
     operator._input_weight_t = object()
     operator._output_weight_t = object()
-    x = torch.empty(20, 4096, dtype=torch.bfloat16, device="meta")
+    x = torch.empty(8, 4096, dtype=torch.bfloat16, device="meta")
     metadata = torch.empty(3, 2, dtype=torch.int32, device="meta")
     workspace = operator.allocate(x)
     launched = []
@@ -151,7 +168,10 @@ def test_each_window_length_dispatches_three_stages(kda, operator, tokens):
     rows = batch * tokens
     x = torch.empty(rows, 4096, dtype=torch.bfloat16, device="meta")
     metadata = torch.empty(3, batch, dtype=torch.int32, device="meta")
-    with patch.object(kda, "compile_hybrid") as compile_kernel:
+    with (
+        patch.object(kda, "compile_hybrid") as compile_kernel,
+        patch.object(kda, "compile_short_output") as compile_output,
+    ):
         assert operator(x, metadata).shape == x.shape
     schedule = (
         *operator.config,
@@ -164,10 +184,9 @@ def test_each_window_length_dispatches_three_stages(kda, operator, tokens):
         tokens,
         {1: 4, 6: 1, 10: 4}.get(tokens, 0),
     )
-    assert compile_kernel.call_args_list == [
-        call(*schedule, vector_checkpoint=False, part=part) for part in ("input", "middle", "output")
-    ]
-    assert compile_kernel.return_value.call_count == 3
+    parts = ("input", "middle") if tokens == 1 else ("input", "middle", "output")
+    assert compile_kernel.call_args_list == [call(*schedule, vector_checkpoint=False, part=part) for part in parts]
+    assert compile_kernel.return_value.call_count + compile_output.return_value.call_count == 3
 
 
 @pytest.mark.parametrize(("tokens", "separate_gates"), [(8, False), (9, True), (16, True)])
