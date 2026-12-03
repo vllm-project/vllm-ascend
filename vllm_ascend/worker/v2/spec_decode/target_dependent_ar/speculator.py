@@ -60,15 +60,22 @@ from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSampl
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import AutoRegressiveSpeculator
+
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    _AscendAutoRegressiveMixinBase = AutoRegressiveSpeculator
+else:
+    _AscendAutoRegressiveMixinBase = object
 
 logger = logging.getLogger(__name__)
 
 
-class AscendAutoRegressiveGraphMixin:
+class AscendAutoRegressiveGraphMixin(_AscendAutoRegressiveMixinBase):
     """Shared Ascend ACLGraph, DCP, and attention-metadata mixin for AR speculators."""
 
     model_state: "AscendModelState"
+    update_stream: Any
     _decode_seq_len_step_offset: int = 0
 
     def supports_batch_sharded_draft_logits(self) -> bool:
