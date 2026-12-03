@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Qwen3.8-27B-w8a8 KV pool A/B on a single-node PD deployment.
-
-P10 (``four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py``) covers
-the same model with one PP2xTP2 engine. Here P and D are separate DP1xTP2
-servers on the same four-card node: leg A adds the mooncake pool, leg B is the
-identical PD deployment without it.
-"""
+"""Qwen3.8-27B-w8a8 KV pool A/B on a single-node PD deployment."""
 
 from __future__ import annotations
 
@@ -44,13 +38,9 @@ POOL_MODEL = os.environ.get("QWEN38_PD_MODEL_PATH", "Eco-Tech/Qwen3.8-27B-w8a8")
 SERVED_MODEL = "qwen38-27b"
 
 TP_SIZE = 2
-# P10 measured 896-token KV cache groups for this model on A3.
 BLOCK_SIZE = 896
 LCM_BLOCK_SIZE = 896
 PROMPT_TOKENS = 16388
-# Perf prompt: exactly 10 lcm blocks. The hybrid MTP checkpoint drops one block
-# and the trailing block is never locally reusable, so both legs hit 9 x 896 =
-# 8,064 tokens (90%) and prefill the same 896-token tail.
 PERF_PROMPT_TOKENS = 10 * LCM_BLOCK_SIZE
 MAX_MODEL_LEN = max(PROMPT_TOKENS, PERF_PROMPT_TOKENS) + 128
 PREFILL_MAX_NUM_SEQS = 16
@@ -82,11 +72,7 @@ MTP_CONFIG = {"method": "qwen3_5_mtp", "num_speculative_tokens": 3}
 COMPILATION_CONFIG = {"cudagraph_mode": "FULL_DECODE_ONLY"}
 
 SERVER_ENV = {
-    # Expose /reset_prefix_cache so the perf phase can clear the prefill node's
-    # local blocks before each pool-leg wave.
     "VLLM_SERVER_DEV_MODE": "1",
-    # MooncakeConnectorV2 transfers HND pages; the worker resolves the layout
-    # on its own, so pin HND instead of the default NHD for this GQA model.
     "VLLM_KV_CACHE_LAYOUT": "HND",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
@@ -253,8 +239,6 @@ class _PDRunner:
                 continue
             name, _, value = line.rpartition(" ")
             name = name.split("{", 1)[0]
-            # Prometheus renders counters with a ``_total`` suffix while the
-            # engine metrics API uses the bare name.
             if name.endswith("_total"):
                 name = name[: -len("_total")]
             try:
@@ -265,16 +249,12 @@ class _PDRunner:
 
     def _snapshot(self) -> dict[str, float]:
         metrics = self._scrape(self._prefill)
-        # Either engine may serve the prompt from its local prefix cache.
         decode = self._scrape(self._decode)
         name = "vllm:prefix_cache_hits"
         metrics[name] = metrics.get(name, 0.0) + decode.get(name, 0.0)
         return metrics
 
     def get_metrics(self) -> dict[str, float]:
-        # The engine publishes counters to the API server's Prometheus registry
-        # one step after the HTTP response, so settle before the hit gates read
-        # the snapshot taken right after a request.
         counters = ("vllm:prefix_cache_hits", "vllm:prefix_cache_queries", "vllm:external_prefix_cache_hits")
         previous = self._snapshot()
         deadline = time.monotonic() + METRIC_SETTLE_TIMEOUT_S
@@ -368,7 +348,6 @@ def test_qwen38_w8a8_pd_mooncake_pool_ab() -> None:
             prompt_ids=prompt_ids,
             lcm_block_size=LCM_BLOCK_SIZE,
             answer_secret=POOL_SECRET,
-            # MTP cold-vs-hit outputs are not guaranteed bit-identical.
             check_output=False,
             tag="qwen38-pd-mooncake",
         )
@@ -382,8 +361,6 @@ def test_qwen38_w8a8_pd_mooncake_pool_ab() -> None:
         perf_prompt_tokens=PERF_PROMPT_TOKENS,
         token_identity=False,
         trim_perf_waves=True,
-        # Keep the timed waves pool-only on A and compare the same 90% prefix
-        # hit count on both legs.
         perf_reset_local=True,
         perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
