@@ -100,6 +100,36 @@ def test_pooled_hisparse_scope(monkeypatch, model_type, pool_size, hisparse_enab
     assert hisparse.supports_pooled_hisparse(config) is expected
 
 
+@pytest.mark.parametrize(
+    ("native_int8", "model_type", "indexer_dtype", "expected"),
+    [
+        (True, "glm5_next_text", "auto", True),
+        (True, "glm5_next_text", "bf16", True),
+        (True, "glm5_next_text", "int8", False),
+        (True, "other_pooled_model", "bf16", False),
+        (False, "glm5_next_text", "bf16", False),
+    ],
+)
+def test_a3_pooled_hisparse_scope(monkeypatch, native_int8, model_type, indexer_dtype, expected):
+    from vllm_ascend import hisparse
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+
+    config = NS(
+        model_config=NS(hf_text_config=NS(model_type=model_type, index_kpool=4, qk_rope_head_dim=0)),
+        attention_config=NS(hisparse_config=NS(), indexer_kv_dtype=indexer_dtype),
+        cache_config=NS(cache_dtype="int8"),
+        parallel_config=NS(
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+    )
+    profile = NS(supports=lambda cap: native_int8 and cap is HardwareCapability.NATIVE_INT8_SPARSE)
+    monkeypatch.setattr(hisparse, "get_current_hardware_profile", lambda: profile)
+    assert hisparse.supports_pooled_hisparse(config) is expected
+
+
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
 def prepare_workspaces(request):
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager

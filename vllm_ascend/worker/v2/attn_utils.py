@@ -223,7 +223,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         require_hybrid_hisparse_core()
         if not supports_pooled_hisparse(vllm_config):
             raise ValueError(
-                "Pooled HiSparse requires A5 FP8 NoPE main KV, FP8 indexer KV, "
+                "Pooled HiSparse requires A5 FP8 or GLM-5.3-Flash A3 INT8 NoPE with BF16 indexer KV, "
                 "pool size 4 and DP, PP, PCP and DCP set to 1."
             )
     packed_sources: dict[str, int] = {}
