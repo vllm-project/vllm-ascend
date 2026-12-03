@@ -133,7 +133,7 @@ def _c2_mqa_rows(
             tl.store(lengths + row, tl.minimum(bound, TopK))
 
 
-def supports_paged_inputs(query, scale, weights, positions, slots, metadata):
+def supports_paged_inputs(query, scale, weights, positions, slots, metadata, *, dense=True):
     tokens, heads, width = query.shape
     return (
         width == 64
@@ -142,9 +142,19 @@ def supports_paged_inputs(query, scale, weights, positions, slots, metadata):
         and tokens > 0
         and positions.numel() == tokens
         and slots.numel() >= tokens
-        and scale.shape in ((tokens, heads, 4), (tokens, heads, 2, 2))
-        and scale.is_contiguous()
-        and scale.dtype == torch.uint8
+        and (
+            (
+                scale.shape in ((tokens, heads, 4), (tokens, heads, 2, 2))
+                and scale.is_contiguous()
+                and scale.dtype == torch.uint8
+            )
+            or (
+                dense
+                and scale.shape == (tokens * heads, 2)
+                and scale.stride() == (1, tokens * heads)
+                and scale.dtype == torch.int16
+            )
+        )
         and 4 <= heads <= 64
         and not heads % 4
         and weights.shape == (tokens, heads)
@@ -289,7 +299,9 @@ def paged_logits(
         if lengths is not None:
             lengths.copy_(plan.topk_lengths.view_as(lengths))
     bounds = visible.unsqueeze(1)
-    packed_scale = scale.view(torch.int16).view(tokens * heads, 2).t().contiguous().t()
+    packed_scale = (
+        scale if scale.dtype == torch.int16 else scale.view(torch.int16).view(tokens * heads, 2).t().contiguous().t()
+    )
     scores = deep_gemm.fp8_fp4_paged_mqa_logits(
         (query.view(torch.int8).unsqueeze(1), packed_scale),
         views,

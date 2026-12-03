@@ -292,6 +292,7 @@ class DeepseekV41PreparedIndexer:
     quantized_query: torch.Tensor | None = None
     query_scale: torch.Tensor | None = None
     quantize_done: Any = None
+    dense_mqa_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def compressed_slot_mapping(slot_mapping: torch.Tensor, ratio: int) -> torch.Tensor:
@@ -650,9 +651,22 @@ class AscendDSAV41Impl:
                 source_cos = fallback_cos[attn.rotary_emb.layername]
                 source_sin = fallback_sin[attn.rotary_emb.layername]
 
-        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+        dense_indexer = None
+        if (
+            prepared_indexer is not None
+            and self.enable_deepgemm_mqa_indexer
+            and prepared_indexer.quantized_query is not None
+            and prepared_indexer.quantize_done is None
+            and not self.role.uses_candidate_filter
+            and local_metadata.indexer.cache.num_reqs
+            and self._mqa_decode_batch(local_metadata.swa)
+        ):
+            # Fused QW produced both activations on the current stream. The
+            # auxiliary quantizer's output would need a new stream wait here.
+            dense_indexer = prepared_indexer
+        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata, dense_indexer)
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata):
+    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, dense_indexer=None):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
@@ -661,12 +675,16 @@ class AscendDSAV41Impl:
         source_sin = source_sin[:num_tokens]
         index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
         long_slots = compressor_metadata.cache.slot_mapping[:num_tokens]
-        attn.indexer.update_keys(
-            latent,
-            index_slots,
-            source_cos,
-            source_sin,
-        )
+        if dense_indexer is None:
+            attn.indexer.update_keys(latent, index_slots, source_cos, source_sin)
+        else:
+            dense_indexer.dense_mqa_inputs = attn.indexer.update_keys(
+                latent,
+                index_slots,
+                source_cos,
+                source_sin,
+                dense_query=(dense_indexer.query_scale, dense_indexer.weights),
+            )
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         backend = getattr(attn, "packed_cache_ops", None)
@@ -725,6 +743,8 @@ class AscendDSAV41Impl:
                 prepared_indexer.query_scale,
                 prepared_indexer.weights,
             )
+            if prepared_indexer.dense_mqa_inputs is not None:
+                sf, weights = prepared_indexer.dense_mqa_inputs
             if self.role.compress_ratio == 1:
                 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c1_indexer import select_c1
 

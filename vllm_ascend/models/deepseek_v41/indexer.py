@@ -147,7 +147,7 @@ class DeepseekV41Indexer(nn.Module):
         output = linear(value)
         return output[0] if isinstance(output, tuple) else output
 
-    def update_keys(self, latent, slots, cos, sin):
+    def update_keys(self, latent, slots, cos, sin, *, dense_query=None):
         """Publish source-owned index K before latent is RoPE'd as long KV."""
         if not self.owns_k or latent.shape[0] == 0:
             return
@@ -156,10 +156,16 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.packed_cache_ops is not None:
-            self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            if dense_query is None:
+                self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+                dense_inputs = None
+            else:
+                dense_inputs = self.packed_cache_ops.write_index_cache(
+                    (k_cache, scale_cache), slots, key, dense_query=dense_query
+                )
             if self.k_cache_folded is not None:
                 fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache, slots)
-            return
+            return dense_inputs
         quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         scatter_cache_sk(k_cache, slots, quantized)
         scatter_cache_sk(

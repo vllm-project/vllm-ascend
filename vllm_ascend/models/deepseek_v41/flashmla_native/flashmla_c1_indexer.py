@@ -109,7 +109,7 @@ def select_c1(
     if query is None or scale is None or slots is None:
         return None
     view = audited_page_view(source_cache[:2], source, ratio=1)
-    if view is None or not supports_paged_inputs(query, scale, weights, positions, slots, metadata):
+    if view is None or not supports_paged_inputs(query, scale, weights, positions, slots, metadata, dense=produce):
         return None
     candidates = shared.candidates[:tokens, 0, :]
     output = shared.topk_indices[:tokens]
