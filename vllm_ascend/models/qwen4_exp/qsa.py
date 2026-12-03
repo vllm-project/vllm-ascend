@@ -646,7 +646,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
     ) -> torch.Tensor:
         """Dispatch prefill with a request plan (Union) and decode through format-selected GBSA."""
         num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
+        if num_tokens < output.shape[0]:
+            output[num_tokens:].zero_()
         if num_tokens == 0:
             return output
         selected_indices = layer.topk_indices_buffer[:num_tokens]
