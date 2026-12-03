@@ -619,6 +619,17 @@ class AscendModelSlimConfig(QuantizationConfig):
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
+        if self.enable_qfa_int8_quant and self.enable_fa_quant:
+            # Same conflict as the MXFP8 case above: a ModelSlim fa3
+            # checkpoint declares fa_quant_type (FAKQuant legacy), which
+            # installs the fa_* -> MLA submodule regex renames that this
+            # dense GQA model has no consumer for. QFA INT8 owns fa_v.scale
+            # through the suffix map; stand FAKQuant down.
+            logger.warning_once(
+                "[quantization] fa_quant_type=%s is declared alongside the int8_qfa KV cache; ignoring FAKQuant.",
+                self.quant_description.get("fa_quant_type", ""),
+            )
+            self.enable_fa_quant = False
         if self.enable_c8_quant:
             suffix_map.update(
                 {
