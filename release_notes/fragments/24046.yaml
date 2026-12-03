@@ -1,0 +1,7 @@
+pr: 24046
+entries:
+  - category: feature
+    text: >-
+      Base and nightly container images now include the installed software versions,
+      including PyTorch and vLLM, at `/usr/share/vllm-ascend/build-info.json`.
+      The same information appears in the image build log.

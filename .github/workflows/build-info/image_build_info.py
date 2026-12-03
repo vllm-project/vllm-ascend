@@ -11,7 +11,7 @@ import regex as re
 
 CONTEXT_DIR = Path(__file__).resolve().parent
 OUTPUT_PATH = Path("/usr/share/vllm-ascend/build-info.json")
-NOT_INSTALLED = 3
+NOT_FOUND = 3
 PROBE_TIMEOUT_SECONDS = 30
 
 
@@ -41,8 +41,8 @@ def run_probe(command: list[str]) -> dict[str, str]:
         )
     except (OSError, subprocess.TimeoutExpired):
         return {"status": "unknown"}
-    if result.returncode == NOT_INSTALLED:
-        return {"status": "not_installed"}
+    if result.returncode == NOT_FOUND:
+        return {"status": "not found"}
     value = result.stdout.strip()
     if result.returncode or not value:
         return {"status": "unknown"}

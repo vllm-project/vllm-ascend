@@ -6,6 +6,8 @@ import platform
 import sys
 from pathlib import Path
 
+NOT_FOUND = 3
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -20,14 +22,14 @@ def main() -> int:
     for path in paths:
         try:
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+        except FileNotFoundError:
             continue
         for line in lines:
             key, _, value = line.partition("=")
             if key.strip().lower() == "version" and value.strip():
                 print(value.strip())
                 return 0
-    return 1
+    return NOT_FOUND
 
 
 if __name__ == "__main__":

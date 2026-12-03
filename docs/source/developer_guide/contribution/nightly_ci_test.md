@@ -123,18 +123,20 @@ Actions UI (where `request_id` is also empty) does not cancel PR runs. Without
 
 ## Inspecting image build versions
 
-The Base and Nightly Dockerfiles record the installed versions in their final
-build step. Read the snapshot without starting vLLM or attaching an NPU:
+The Base and Nightly Dockerfiles save the installed versions in the image and
+print the same snapshot in the build log. Read the saved snapshot without
+starting vLLM or attaching an NPU:
 
 ```bash
 docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
 ```
 
-The snapshot includes CANN, TorchNPU (FrameworkPTAdapter), Triton Ascend,
-Mooncake, memfabric, memcache, and FLA NPU. Nightly images also report the
-AISBench package version and source commit. Each architecture reports its own
-installed versions. A component can report `not_installed` or `unknown` when
-its version is unavailable.
+The snapshot includes CANN, PyTorch, TorchNPU (FrameworkPTAdapter), vLLM,
+Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. Nightly images also
+report the AISBench package version and source commit. Each architecture
+reports its own installed versions. The collector reports `not found` when a
+probe confirms that the component or its version is missing. Other probe
+failures report `unknown`.
 
 Maintain the probes in `.github/workflows/build-info/commands.json`. Each probe
 has a `key` and an `argv` array. The collector loads `general` first and then
@@ -144,7 +146,7 @@ before commands run. A Dockerfile with no matching rule uses `general` alone.
 Each `argv` is a standalone command that runs with `build-info` as its working
 directory. Define custom scripts under `build-info/probes/` and reference them
 with a path such as `probes/cann_version.py`. Probes print the value on standard
-output, or exit with status `3` for an uninstalled component.
+output, or exit with status `3` when the component or its version is missing.
 
 ## Test Matrix Data Source
 

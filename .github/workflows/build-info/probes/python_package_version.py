@@ -5,7 +5,7 @@ import argparse
 import sys
 from importlib.metadata import PackageNotFoundError, version
 
-NOT_INSTALLED = 3
+NOT_FOUND = 3
 
 
 def main() -> int:
@@ -15,7 +15,7 @@ def main() -> int:
     try:
         print(version(args.distribution))
     except PackageNotFoundError:
-        return NOT_INSTALLED
+        return NOT_FOUND
     return 0
 
 
