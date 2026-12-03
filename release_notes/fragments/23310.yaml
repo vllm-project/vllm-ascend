@@ -1,0 +1,4 @@
+pr: 23310
+entries:
+  - category: feature
+    text: Added Qwen4Exp RecoverSSM with optional TileLang execution, persistent-state Mooncake transfer, and opt-in synchronous recovery graphs with startup memory reservation.

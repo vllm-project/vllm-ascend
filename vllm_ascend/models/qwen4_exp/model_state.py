@@ -51,6 +51,15 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if (
+            vllm_config.cache_config.use_replayssm
+            and get_ascend_config().gdn_recoverssm_execution_config.capture_commit
+        ):
+            from .recoverssm_graph import GDNCommitGraphs, NextRecoverSSMState
+
+            self.recoverssm = NextRecoverSSMState(GDNCommitGraphs(self.max_num_reqs))
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
@@ -133,6 +142,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             history = req_states.all_token_ids.gpu[requests, indices.clamp_min(0)]
             context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
         return context
+
+    def release_recoverssm_graphs(self) -> None:
+        from .recoverssm_graph import NextRecoverSSMState
+
+        if isinstance(self.recoverssm, NextRecoverSSMState):
+            self.recoverssm.executor.close()
 
     def initialize_spec_cpu_length_sync(self, runner: Any) -> None:
         """Bind length consumers once, after target and draft KV initialization."""

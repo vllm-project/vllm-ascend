@@ -754,6 +754,14 @@ class NPUWorker(GPUWorker):
         num_blocks = plan.get_num_blocks(available_bytes)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
 
+    def _reserve_gdn_recovery_memory(self, available: int) -> int:
+        if not get_ascend_config().gdn_recoverssm_execution_config.capture_commit:
+            return available
+        from vllm_ascend.models.qwen4_exp.recoverssm_graph import reserve_gdn_recovery_memory
+
+        with set_current_vllm_config(self.vllm_config):
+            return reserve_gdn_recovery_memory(self.model_runner, available)
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -794,6 +802,7 @@ class NPUWorker(GPUWorker):
             # Explicit and startup-plan budgets are physical bytes too. Apply
             # the same private multi-group allocation correction as profiling
             # before the offload and KVPP budget conversions.
+            kv_cache_memory_bytes = self._reserve_gdn_recovery_memory(kv_cache_memory_bytes)
             kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
             return self._apply_kvpp_memory_budget(
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
@@ -829,6 +838,7 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        self.available_kv_cache_memory_bytes = self._reserve_gdn_recovery_memory(self.available_kv_cache_memory_bytes)
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1108,6 +1118,11 @@ class NPUWorker(GPUWorker):
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
+        if get_ascend_config().gdn_recoverssm_execution_config.capture_commit:
+            from vllm_ascend.models.qwen4_exp.recoverssm_graph import capture_gdn_recovery_graphs
+
+            with set_current_vllm_config(self.vllm_config):
+                npugraph_memory_bytes += capture_gdn_recovery_graphs(self.model_runner)
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
