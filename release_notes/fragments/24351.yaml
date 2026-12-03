@@ -1,0 +1,6 @@
+pr: 24351
+entries:
+  - category: performance
+    text: >-
+      Reduced DeepSeek V4.1 Flash W4A8 prefill communication and graph launch overhead
+      on Ascend A2 with Model Runner V2, TP1/PCP4/DP2, and bounded SWA replay.

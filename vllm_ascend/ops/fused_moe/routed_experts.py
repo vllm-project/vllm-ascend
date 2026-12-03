@@ -649,9 +649,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             weights, ids = self.router._compute_native_routing(
                 hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
             )
-            prepare_output = moe_comm_method.prepare_finalize.prepare_owner_routes(
-                hidden_states, weights, ids
-            )
+            prepare_output = moe_comm_method.prepare_finalize.prepare_owner_routes(hidden_states, weights, ids)
         else:
             prepare_output = moe_comm_method.prepare(
                 hidden_states=hidden_states,

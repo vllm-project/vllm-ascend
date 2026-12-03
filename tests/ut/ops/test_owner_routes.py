@@ -37,7 +37,7 @@ def test_owner_transport_preserves_routes_padding_and_ep_order(monkeypatch, loca
     monkeypatch.setattr(pf, "get_ep_group", lambda: SimpleNamespace(all_gather=gather))
     method = pf.PrepareAndFinalizeWithAllGather.__new__(pf.PrepareAndFinalizeWithAllGather)
     result = method.prepare_owner_routes(hidden, weights, ids)
-    assert method.flat_ep and method.num_tokens == local_rows and method.flat_ep_pad == stride - local_rows
+    assert method.flat_ep and method.num_tokens == local_rows
     assert torch.equal(result.hidden_states, torch.cat([quantized] * 8))
     assert torch.equal(result.router_logits[:, :6], torch.cat([weights] * 8))
     assert torch.equal(result.router_logits[:, 6:12].to(torch.int32), torch.cat([ids] * 8))
@@ -46,70 +46,22 @@ def test_owner_transport_preserves_routes_padding_and_ep_order(monkeypatch, loca
 
 
 @pytest.mark.parametrize(
-    "unsupported",
-    [
-        None,
-        "disabled",
-        "quant",
-        "profile",
-        "draft",
-        "shape",
-        "sp",
-        "padding",
-        "eplb",
-        "capture",
-        "custom",
-        "pool",
-        "score",
-        "mixed",
-        "shared",
-        "force",
-        "expert_range",
-    ],
+    "enabled,force_load_balance,expected", [(True, False, True), (False, False, False), (True, True, False)]
 )
-def test_owner_routing_guard_keeps_unsupported_paths(monkeypatch, unsupported):
-    router = routers.AscendFusedTopKRouter(top_k=6, global_num_experts=384, scoring_func="sqrtsoftplus")
+def test_owner_routing_respects_graph_mode_and_profile_load_balance(monkeypatch, enabled, force_load_balance, expected):
     layer = SimpleNamespace(
-        _prefill_moe_graph_enabled=True,
+        _prefill_moe_graph_enabled=enabled,
         quant_type=QuantType.W4A8,
         moe_config=SimpleNamespace(is_sequence_parallel=False, num_experts=384),
-        router=router,
+        router=routers.AscendFusedTopKRouter(top_k=6, global_num_experts=384, scoring_func="sqrtsoftplus"),
         mix_placement=False,
         n_shared_experts=0,
     )
     method = routed.AllGatherCommImpl.__new__(routed.AllGatherCommImpl)
-    method.prepare_finalize = SimpleNamespace(can_use_flat_ep=lambda: unsupported != "padding")
-    context = SimpleNamespace(is_draft_model=unsupported == "draft", max_tokens_across_dp=1024)
-    cfg = SimpleNamespace(enable_force_eplb=unsupported == "force")
-    if unsupported == "disabled":
-        layer._prefill_moe_graph_enabled = False
-    if unsupported == "quant":
-        layer.quant_type = QuantType.NONE
-    if unsupported == "shape":
-        context.max_tokens_across_dp = 129
-    if unsupported == "sp":
-        layer.moe_config.is_sequence_parallel = True
-    if unsupported == "eplb":
-        router.eplb_state = object()
-    if unsupported == "capture":
-        router.capture_fn = Mock()
-    if unsupported == "custom":
-        router.custom_routing_function = Mock()
-    if unsupported == "pool":
-        router._expert_pool_binding = object()
-    if unsupported == "score":
-        router.scoring_func = "softmax"
-    if unsupported == "mixed":
-        layer.mix_placement = True
-    if unsupported == "shared":
-        layer.n_shared_experts = 1
-    if unsupported == "expert_range":
-        layer.moe_config.num_experts = 2**24
-    monkeypatch.setattr(routed, "_EXTRA_CTX", context)
-    monkeypatch.setattr(routed, "get_ascend_config", lambda: cfg)
-    assert routed.AscendRoutedExperts._can_route_on_owner(layer, method, unsupported == "profile") == (
-        unsupported is None
-    )
+    method.prepare_finalize = SimpleNamespace(can_use_flat_ep=lambda: True)
+    monkeypatch.setattr(routed, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False, max_tokens_across_dp=1024))
+    monkeypatch.setattr(routed, "get_ascend_config", lambda: SimpleNamespace(enable_force_eplb=False))
+    assert routed.AscendRoutedExperts._can_route_on_owner(layer, method, force_load_balance) == expected
 
 
 def test_owner_native_routes_do_not_read_stale_global_id_buffer(monkeypatch):

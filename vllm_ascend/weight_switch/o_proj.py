@@ -99,7 +99,6 @@ class ParallelOProjection:
 
         self.cache_full_weights = (
             hasattr(vllm_config, "parallel_config")
-            and getattr(vllm_config.model_config, "enforce_eager", False)
             and bool(prefill_moe_graph_sizes(vllm_config))
             and getattr(vllm_config, "weight_transfer_config", None) is None
             and not getattr(vllm_config.model_config, "enable_sleep_mode", False)
@@ -149,10 +148,6 @@ class ParallelOProjection:
         if self.cache_full_weights:
             self._install_cache_invalidation()
 
-    def invalidate_full_weights(self) -> None:
-        self.wait_for_weights()
-        self._full_weights_cached = False
-
     def _install_cache_invalidation(self) -> None:
         from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
@@ -164,7 +159,8 @@ class ParallelOProjection:
                 loader = getattr(parameter, "weight_loader", default_weight_loader)
 
                 def load(*args, _loader=loader, **kwargs):
-                    self.invalidate_full_weights()
+                    self.wait_for_weights()
+                    self._full_weights_cached = False
                     return _loader(*args, **kwargs)
 
                 parameter.weight_loader = load

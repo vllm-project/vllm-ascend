@@ -216,3 +216,35 @@ def test_dcp_budget_still_covers_prefill_graph():
     config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
     config.compilation_config.prefill_cudagraph_capture_token_sizes = [4096]
     assert get_pcp_profile_num_tokens(config, runner.max_num_tokens, runner.max_num_reqs) == 4096
+
+
+def test_mrv2_prewarms_bounded_moe_graphs_before_measuring_pool_slack():
+    runner = make_runner()
+    runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    runner.device = SimpleNamespace(index=0)
+    runner._dummy_run = Mock()
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=None),
+        patch("vllm_ascend.worker.v2.model_runner.override_mrv2_in_profile_run", return_value=nullcontext()),
+        patch.object(GPUModelRunner, "profile_run"),
+        patch("vllm_ascend.ops.fused_moe.prefill_graph.prefill_moe_graph_sizes", return_value=(1024, 128)),
+        patch(
+            "torch.npu.memory_snapshot",
+            return_value=[
+                dict(device=0, segment_pool_id=(0, 0), total_size=1000, allocated_size=800),
+                dict(device=0, segment_pool_id=(0, 1), total_size=900, allocated_size=300),
+                dict(device=0, segment_pool_id=(0, 1), total_size=200, allocated_size=100),
+                dict(device=1, segment_pool_id=(0, 2), total_size=500, allocated_size=50),
+            ],
+        ) as snapshot,
+    ):
+        snapshot.side_effect = lambda: (
+            snapshot.return_value if runner._dummy_run.call_count == 2 else pytest.fail("graphs not prewarmed")
+        )
+        runner.profile_run()
+    assert [call.args for call in runner._dummy_run.call_args_list] == [(1024,), (128,)]
+    assert all(
+        call.kwargs == dict(skip_attn=True, is_profile=True, skip_eplb=True)
+        for call in runner._dummy_run.call_args_list
+    )
+    assert runner.prefill_moe_graph_pool_slack == 700

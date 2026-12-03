@@ -58,9 +58,7 @@ class PrefillMoEGraphs:
             return None
         index = int(parts[1].split(".", 1)[0])
         if (
-            stride not in self.sizes
-            or (stride == self.sizes[0] and index > self.cut)
-            or (stride == self.sizes[1] and index <= self.cut)
+            stride != self.sizes[1 if index > self.cut else 0]
             or _EXTRA_CTX.is_draft_model
             or _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER
             or layer.quant_type != QuantType.W4A8
@@ -69,6 +67,10 @@ class PrefillMoEGraphs:
             return None
         n = hidden_states.shape[0]
         key = stride, hidden_states.dtype, router_logits.dtype, input_ids.dtype if input_ids is not None else None
+        graph_key = layer.layer_name, key
+        # Runtime misses must not allocate beyond the profiled memory budget.
+        if graph_key not in self.graphs and not _EXTRA_CTX.in_profile_run:
+            return None
         if key not in self.buffers:
             self.buffers[key] = (
                 hidden_states.new_empty((stride, hidden_states.shape[-1])),
@@ -85,13 +87,7 @@ class PrefillMoEGraphs:
         logits[:n].copy_(router_logits)
         if ids is not None:
             ids[:n].copy_(input_ids)
-        graph_key = layer.layer_name, key
         if graph_key not in self.graphs:
-            # All intended shapes are prewarmed before KV memory planning.
-            # A new graph after that point would invalidate its memory budget.
-            if not _EXTRA_CTX.in_profile_run:
-                return None
-            profile = _EXTRA_CTX.in_profile_run
             _EXTRA_CTX.in_profile_run = False
             try:
                 layer._forward_impl_eager(hidden_states=x, router_logits=logits, input_ids=ids)
@@ -100,7 +96,7 @@ class PrefillMoEGraphs:
                 with torch.npu.graph(graph, pool=self.pool):
                     result = layer._forward_impl_eager(hidden_states=x, router_logits=logits, input_ids=ids)
             finally:
-                _EXTRA_CTX.in_profile_run = profile
+                _EXTRA_CTX.in_profile_run = True
             self.graphs[graph_key] = graph, result
             logger.info("Captured eager-prefill MoE subgraph: layer=%s tokens=%d", layer.layer_name, stride)
         graph, result = self.graphs[graph_key]

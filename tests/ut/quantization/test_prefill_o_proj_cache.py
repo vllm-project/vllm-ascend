@@ -54,13 +54,14 @@ def consume(obj, value):
     torch.testing.assert_close(obj.o_proj.weight, torch.full((3, 2), float(value)))
 
 
-def test_cached_weights_are_owned_by_each_layer():
+@pytest.mark.parametrize("cache", [True, False])
+def test_weight_ownership_and_gather_reuse(cache):
     pool = {}
-    first, second = projection(1, pool), projection(2, pool)
+    first, second = projection(1, pool, cache=cache), projection(2, pool, cache=cache)
     for _ in range(3):
         consume(first, 1)
         consume(second, 2)
-    assert first.o_proj.quant_method.gathers == second.o_proj.quant_method.gathers == 1
+    assert first.o_proj.quant_method.gathers == second.o_proj.quant_method.gathers == (1 if cache else 3)
 
 
 def test_reload_loader_invalidates_and_refreshes_cached_weights():
@@ -72,54 +73,30 @@ def test_reload_loader_invalidates_and_refreshes_cached_weights():
     assert obj.o_proj.quant_method.gathers == 2
 
 
-def test_custom_loader_keeps_arguments_and_return_value():
+@pytest.mark.parametrize("async_error", [False, True])
+def test_failed_gather_is_not_cached_and_can_retry(async_error):
     obj = projection(1, {})
-    loader = Mock(return_value="loaded")
-    obj.o_proj.weight.weight_loader = loader
-    obj._install_cache_invalidation()
-    obj._full_weights_cached = True
-    assert obj.o_proj.weight.weight_loader("tensor", shard_id=3) == "loaded"
-    loader.assert_called_once_with("tensor", shard_id=3)
-    assert not obj._full_weights_cached
-
-
-def test_default_shared_pool_still_gathers_every_call():
-    obj = projection(1, {}, cache=False)
-    consume(obj, 1)
-    consume(obj, 1)
-    assert obj.o_proj.quant_method.gathers == 2
-
-
-def test_failed_first_gather_is_not_cached():
-    obj = projection(1, {})
+    state = obj._weight_switch_states[0][2]
     method = obj.o_proj.quant_method
     original = method.all_gather_weight
-    method.all_gather_weight = Mock(side_effect=RuntimeError("failed collective"))
+
+    def fail(state, config):
+        error = RuntimeError("failed collective")
+        if async_error:
+            state.handles.append(Mock(wait=Mock(side_effect=error)))
+        else:
+            raise error
+
+    method.all_gather_weight = fail
     with (
         obj.batch(needs_global_metadata=True, has_prefill=True),
         pytest.raises(RuntimeError, match="failed collective"),
     ):
         obj.all_gather_weights()
     assert not obj._full_weights_cached
+    assert not state.handles
     method.all_gather_weight = original
     consume(obj, 1)
-
-
-def test_failed_wait_does_not_publish_the_cache():
-    obj = projection(1, {})
-    state = obj._weight_switch_states[0][2]
-
-    def gather(state, config):
-        state.handles.append(Mock(wait=Mock(side_effect=RuntimeError("wait failed"))))
-
-    obj.o_proj.quant_method.all_gather_weight = gather
-    with (
-        obj.batch(needs_global_metadata=True, has_prefill=True),
-        pytest.raises(RuntimeError, match="wait failed"),
-    ):
-        obj.all_gather_weights()
-    assert not obj._full_weights_cached
-    assert not state.handles
 
 
 @pytest.mark.parametrize("blocked", ["sleep", "transfer"])

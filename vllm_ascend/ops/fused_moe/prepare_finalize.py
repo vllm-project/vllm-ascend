@@ -445,9 +445,9 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         """Quantize and gather owner-computed routes and hidden states."""
         self.flat_ep = True
         self.num_tokens = hidden_states.shape[0]
-        self.flat_ep_pad = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
-        if self.flat_ep_pad > 0:
-            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, self.flat_ep_pad))
+        pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
+        if pad_size > 0:
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
         count = hidden_states.shape[0]
         # Reuse init-routing's quantizer to preserve its BF16 rounding.
         hidden_states, _, _, pertoken_scale = torch_npu.npu_moe_init_routing_v2(
@@ -558,20 +558,6 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # Keep the hierarchical path when PCP requires additional padding or
         # LoRA owns metadata aligned with the hierarchical layout.
         self.flat_ep = self.can_use_flat_ep()
-        if self.flat_ep:
-            self.num_tokens = hidden_states.shape[0]
-            self.flat_ep_pad = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
-            if self.flat_ep_pad > 0:
-                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, self.flat_ep_pad))
-                router_logits = nn.functional.pad(router_logits, (0, 0, 0, self.flat_ep_pad))
-            return MoEPrepareOutput(
-                hidden_states=get_ep_group().all_gather(hidden_states, dim=0),
-                router_logits=get_ep_group().all_gather(router_logits, dim=0),
-                mc2_mask=None,
-                padded_hidden_states_shape=None,
-                pertoken_scale=None,
-            )
-
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
@@ -581,12 +567,12 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
-            # All-gather across DP group
-            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
-            router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
+            group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
+            hidden_states = group.all_gather(hidden_states, 0)
+            router_logits = group.all_gather(router_logits, 0)
 
         pertoken_scale = None
-        if self.moe_config.pcp_size > 1:
+        if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
 
             self.num_tokens_pcp = hidden_states.shape[0]
@@ -637,20 +623,16 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         if self._use_ep_sequence_parallel():
             return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_ids)
 
-        if self.flat_ep:
-            if self.flat_ep_pad > 0:
-                input_ids = nn.functional.pad(input_ids, (0, self.flat_ep_pad))
-            return get_ep_group().all_gather(input_ids, dim=0)
-
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
             pad_size = max_tokens_across_dp - self.num_tokens
             if pad_size > 0:
                 input_ids = nn.functional.pad(input_ids, (0, pad_size))
 
-            input_ids = self.moe_config.dp_group.all_gather(input_ids, 0)
+            group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
+            input_ids = group.all_gather(input_ids, 0)
 
-        if self.moe_config.pcp_size > 1:
+        if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
             pad_size = max_tokens_across_pcp - self.num_tokens_pcp
             if pad_size > 0:
