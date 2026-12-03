@@ -229,6 +229,8 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
     impl.use_pcp = False
     impl.use_dcp = impl_type is AscendMlaDCPImpl
     impl.is_pcp_decode_sharded = False
+    impl.is_draft_model = False
+    impl._pcp_decode_workspace = None
     impl.speculative_config = None
     impl._prolog_v3_weights = None
     impl._dcp_current_kv_buffers = None
@@ -332,21 +334,24 @@ def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
 
 
 @pytest.mark.parametrize("support_fp8_attention", [False, True])
-def test_pcp_static_w8a8_prepares_decode_writer_without_additional_config(monkeypatch, support_fp8_attention):
+@pytest.mark.parametrize("is_draft_model", [False, True], ids=["target", "draft"])
+def test_pcp_static_w8a8_prepares_decode_writer_for_target_only(monkeypatch, support_fp8_attention, is_draft_model):
     impl = _make_post_load_impl(monkeypatch)
     impl.use_pcp = impl.is_pcp_decode_sharded = True
     impl.support_fp8_attention = support_fp8_attention
-    impl.use_dcp = impl.is_draft_model = False
-    impl._pcp_decode_workspace = None
-    impl.W_UV = torch.empty(1)
+    impl.is_draft_model = is_draft_model
     impl.vllm_config.compilation_config.cudagraph_capture_sizes = [8]
     impl.vllm_config.parallel_config.prefill_context_parallel_size = 2
     impl.vllm_config.parallel_config.decode_context_parallel_size = 1
 
-    impl._prepare_prolog_v3_weights_after_loading()
+    impl.process_weights_after_loading(torch.bfloat16)
 
-    assert impl._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod
-    assert impl._pcp_decode_workspace is not None
+    if is_draft_model:
+        assert impl._prolog_v3_weights is None
+        assert impl._pcp_decode_workspace is None
+    else:
+        assert impl._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod
+        assert impl._pcp_decode_workspace is not None
 
 
 @pytest.mark.parametrize("free_source_weights", [False, True])
@@ -415,7 +420,6 @@ def test_post_load_offloader_keeps_prolog_weights_lazy(monkeypatch, offloader_ty
         "fp16",
         "no_rope",
         "pcp",
-        "sharded_pcp",
         "nz",
         "indexer",
         "sparse_offload",
@@ -437,8 +441,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
         impl.use_mla_rope = False
     elif excluded_path == "pcp":
         impl.use_pcp = True
-    elif excluded_path == "sharded_pcp":
-        impl.is_pcp_decode_sharded = True
     elif excluded_path == "nz":
         impl.enable_kv_nz = True
     elif excluded_path == "indexer":
