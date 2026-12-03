@@ -6,10 +6,12 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 _NUM_AICORE = -1
 _NUM_VECTORCORE = -1
 _UB_SIZE_BYTES = -1
+# Same process/initialization lifetime as the cached properties above.
+_UB_SIZE_DETECTED = False
 _extension_module = None
 
-# Safe default for Ascend 910B (A2) and 910C (A3), both have 192 KB UB.
-# Used when device properties do not expose UB size and no env override is set.
+# Compatibility default for existing callers when UB capacity is unavailable.
+# It must not be treated as a detected device capacity.
 DEFAULT_UB_SIZE_BYTES = 192 * 1024
 
 # Minimum plausible UB size in bytes. Some Ascend driver versions return
@@ -67,7 +69,7 @@ else:
 
 
 def init_device_properties_triton():
-    global _NUM_AICORE, _NUM_VECTORCORE, _UB_SIZE_BYTES
+    global _NUM_AICORE, _NUM_VECTORCORE, _UB_SIZE_BYTES, _UB_SIZE_DETECTED
     if _NUM_AICORE == -1 and HAS_TRITON:
         device_properties: dict[str, Any] = triton.runtime.driver.active.utils.get_device_properties(
             torch.npu.current_device()
@@ -80,10 +82,12 @@ def init_device_properties_triton():
         # Reject values below _MIN_UB_SIZE_BYTES: some driver versions return
         # sentinels (e.g., 1) when UB info is unavailable, which would produce
         # absurdly small tiles and kernel compilation failures.
+        _UB_SIZE_DETECTED = False
         for key in _UB_SIZE_PROPERTY_KEYS:
             value = device_properties.get(key)
             if isinstance(value, (int, float)) and value >= _MIN_UB_SIZE_BYTES:
                 _UB_SIZE_BYTES = int(value)
+                _UB_SIZE_DETECTED = True
                 break
         # Fall back to safe default if not found or invalid.
         if _UB_SIZE_BYTES <= 0:
@@ -96,20 +100,27 @@ def get_aicore_num():
     return _NUM_AICORE
 
 
-def get_vectorcore_num():
+def get_vectorcore_num(*, allow_uninitialized: bool = False):
+    """Read the cached core count; optionally return None before initialization."""
     global _NUM_VECTORCORE
+    if allow_uninitialized and _NUM_VECTORCORE <= 0:
+        return None
     assert _NUM_VECTORCORE > 0, "Device properties not initialized. Please call init_device_properties_triton() first."
     return _NUM_VECTORCORE
 
 
-def get_ub_size_bytes():
+def get_ub_size_bytes(*, require_detected: bool = False):
     """Return the Unified Buffer (UB) size in bytes for the current NPU.
 
     Used by Triton kernels to dynamically size tiles so they fit within UB.
     The value is auto-detected from device properties during
-    ``init_device_properties_triton()``, with a safe fallback of 192 KB
-    (covering Ascend 910B/A3).
+    ``init_device_properties_triton()``, with a compatibility fallback of 192 KiB.
+    With ``require_detected=True``, return None
+    before initialization or when the compatibility default was used. Neither
+    read mode initializes properties or queries the device.
     """
     global _UB_SIZE_BYTES
+    if require_detected and not _UB_SIZE_DETECTED:
+        return None
     assert _UB_SIZE_BYTES > 0, "Device properties not initialized. Please call init_device_properties_triton() first."
     return _UB_SIZE_BYTES

@@ -241,9 +241,10 @@ def layer_norm_fwd_npu(
     base_eligible = False
     hoist_eligible = False
     if ngroups == 1 and getattr(getattr(x, "device", None), "type", None) == "npu":
-        # Reuse the worker's existing property initialization contract.
-        runtime_p = get_vectorcore_num()
-        ub_bytes = get_ub_size_bytes()
+        # Read existing caches only. A fresh caller or compatibility-default UB
+        # retains the upstream launch rather than qualifying an adaptive route.
+        runtime_p = get_vectorcore_num(allow_uninitialized=True)
+        ub_bytes = get_ub_size_bytes(require_detected=True)
         activations_eligible = (
             x.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and (z is None or z.dtype == x.dtype)
