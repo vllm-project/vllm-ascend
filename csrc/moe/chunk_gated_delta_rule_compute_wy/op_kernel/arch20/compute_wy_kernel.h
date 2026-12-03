@@ -855,6 +855,89 @@ class KernelComputeWy {
     return true;
   }
 
+  // One refinement using the original FP32 negative strictly-lower matrix A.
+  // T (in half NZ) is reused for the initial solve and the residual correction.
+  __aicore__ inline void ApplyCorrectedFastSolve(LocalTensor<float> a, LocalTensor<float> rhs,
+                                                uint32_t width, uint32_t ld) {
+    LocalTensor<float> original = mmLocalWsBuf_.Get<uint8_t>().ReinterpretCast<float>();
+    LocalTensor<float> nz = original[ATTEN_ELEMS];
+    LocalTensor<float> residual = tmpBuf_.Get<float>();
+    LocalTensor<half> feed = halfBuf_.Get<half>();
+    LocalTensor<float> correction = feed.ReinterpretCast<float>();
+    LocalTensor<half> qHalf = qHalfBuf_.Get<half>();
+    LocalTensor<half> inverse = qHalf[ATTEN_ELEMS];
+    const uint8_t stride = static_cast<uint8_t>(ld / FLOAT_PER_BLOCK);
+    for (uint32_t column = 0; column < width; column += FIXED_CHUNK_SIZE) {
+      Muls(original, rhs[column], 1.0f, static_cast<uint64_t>(64), 64, {1, 1, 8, stride});
+      PipeBarrier<PIPE_V>();
+      Cast(feed, original, RoundMode::CAST_NONE, ATTEN_ELEMS);
+      PipeBarrier<PIPE_V>();
+      microMm_.MmANz(rhs[column], inverse, feed, nz, FIXED_CHUNK_SIZE, ld);
+
+      IrNdToNz(nz, a, FIXED_CHUNK_SIZE);
+      IrNdToNz(residual, rhs, ld, column);
+      microMm_.MmNz2(nz, nz, residual, qHalf, correction);
+      IrNzToNd(residual, nz);
+      const BinaryRepeatParams residualParams{1, 1, 1, 8, 8, stride};
+      Sub(residual, residual, rhs[column], static_cast<uint64_t>(64), 64, residualParams);
+      PipeBarrier<PIPE_V>();
+      Add(residual, residual, original, ATTEN_ELEMS);
+      PipeBarrier<PIPE_V>();
+      Cast(feed, residual, RoundMode::CAST_NONE, ATTEN_ELEMS);
+      PipeBarrier<PIPE_V>();
+      microMm_.MmANz(correction, inverse, feed, nz, FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
+
+      const BinaryRepeatParams updateParams{1, 1, 1, stride, stride, 8};
+      Add(rhs[column], rhs[column], correction, static_cast<uint64_t>(64), 64, updateParams);
+      PipeBarrier<PIPE_V>();
+    }
+  }
+
+  __aicore__ inline void ProcessCorrectedFastTask(uint32_t b, uint32_t kHeadIdx, uint32_t vHeadIdx,
+                                                 uint32_t tokenStart) {
+    LocalTensor<float> a = attnBuf_.Get<float>();
+    LocalTensor<float> rhs = rhsBuf_.Get<float>();
+    LocalTensor<float> scratch = tmpBuf_.Get<float>();
+    LocalTensor<float> aCopy = mmLocalWsBuf_.Get<uint8_t>().ReinterpretCast<float>();
+    LocalTensor<float> cubeScratch = aCopy[ATTEN_ELEMS];
+    LocalTensor<half> qHalf = qHalfBuf_.Get<half>();
+    // The host gives the library matmul 32 KiB of local workspace. The Gram
+    // has finished, so use its two 16 KiB regions to save A and stage Cube C.
+    Adds(aCopy, a, 0.0f, ATTEN_ELEMS);
+    PipeBarrier<PIPE_V>();
+    BuildTMat(a, scratch, cubeScratch, qHalf, qHalf[ATTEN_ELEMS], cubeScratch);
+    Adds(a, aCopy, 0.0f, ATTEN_ELEMS);
+    PipeBarrier<PIPE_V>();
+
+    // The W solve only uses halfBuf_ for staging. Prefetch V into the output
+    // slot now and do not wait for MTE2 until we need V to build the U RHS.
+    LocalTensor<half> output = storeBuf_.Get<half>();
+    LocalTensor<half> wOutput = halfBuf_.Get<half>();
+    SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+    LoadBthdChunk(vGm_, output, b, tokenStart, vHeadIdx, vNumHead_, vHeadDim_, alignV_);
+    ApplyCorrectedFastSolve(a, rhs, kHeadDim_, alignK_);
+    Cast(wOutput, rhs, RoundMode::CAST_NONE, chunkKElems_);
+    SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    StoreBhtdChunk(wKernelGm_, wOutput, b, vHeadIdx, tokenStart, vNumHead_, kHeadDim_, alignK_);
+
+    SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+    Cast(rhs, output, RoundMode::CAST_NONE, chunkVElems_);
+    PipeBarrier<PIPE_V>();
+    BroadcastMulRowsFloat(rhs, rhs, rowBuf_.Get<float>(), scratch, FIXED_CHUNK_SIZE,
+                          vHeadDim_, alignV_, alignV_);
+    // Reuse the W output slot only after MTE3 has consumed its contents.
+    SyncEvent<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+    ApplyCorrectedFastSolve(a, rhs, vHeadDim_, alignV_);
+    Cast(output, rhs, RoundMode::CAST_NONE, chunkVElems_);
+    SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    StoreBhtdChunk(uKernelGm_, output, b, vHeadIdx, tokenStart, vNumHead_, vHeadDim_, alignV_);
+    SyncEvent<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+    if ((vHeadIdx % headGroups_) == 0) {
+      StoreQKKernel(b, kHeadIdx, tokenStart, qHalf);
+    }
+    PipeBarrier<PIPE_ALL>();
+  }
+
   __aicore__ inline void ProcessOneTask(uint32_t b, uint32_t kHeadIdx, uint32_t vHeadIdx, uint32_t chunkIdx) {
     // The compensated doubling can overflow half range on rare tasks whose T
     // outgrows the row-sum gate's estimate (real model data overflows below
@@ -910,20 +993,21 @@ class KernelComputeWy {
     SyncEvent<HardEvent::V_MTE2>(HardEvent::V_MTE2);
     BuildCumulativeG(b, vHeadIdx, tokenStart, gLocal, expGLocal, reduceScratch, attnLocal, ATTEN_ELEMS);
 
-    // Cube: G = Kβ @ K^T → attnLocal; then A = −strictlower(G ⊙ Λ).
-    CastFloatRowsToHalf(qHalf, rhs, FIXED_CHUNK_SIZE, kHeadDim_, alignK_);
+    // Scale the FP32 Gram by beta after the Cube accumulation.
     // halfLocal already holds the full-width K half block from the slice loads.
     if (kHeadDim_ >= 128) {
-      microMm_.GramAcc(attnLocal, qHalf, halfLocal, storeBuf_.Get<half>().ReinterpretCast<float>(), kHeadDim_,
+      microMm_.GramAcc(attnLocal, halfLocal, halfLocal, storeBuf_.Get<half>().ReinterpretCast<float>(), kHeadDim_,
                        kHeadDim_, alignK_);
     } else {
       // kHeadDim<128: the micro gram's rounding shifts the fallback-gate
       // boundary on weak-decay data (battery K=64 shape drops to cos 0.978);
       // the library gram keeps it at 0.9995. Cost: 2 lib calls on small dims.
-      cubeGemm_.GemmATransB(attnLocal, qHalf, halfLocal, scratch, storeBuf_.Get<half>(), kHeadDim_, kHeadDim_,
+      cubeGemm_.GemmATransB(attnLocal, halfLocal, halfLocal, scratch, storeBuf_.Get<half>(), kHeadDim_, kHeadDim_,
                             alignK_);
     }
     SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+    BroadcastMulRowsFloat(attnLocal, attnLocal, betaLocal, scratch, FIXED_CHUNK_SIZE,
+                          FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE, FIXED_CHUNK_SIZE);
     Muls(attnLocal, attnLocal, -1.0f, ATTEN_ELEMS);
     PipeBarrier<PIPE_V>();
     ApplyLambdaNegStrictLower(attnLocal, gLocal, scratch);
@@ -943,6 +1027,10 @@ class KernelComputeWy {
     }
     if (allowCompDoubling && useFp32ForwardSubstitution && kHeadDim_ == 128 && vHeadDim_ == 128) {
       return ProcessRefinedTask(b, kHeadIdx, vHeadIdx, tokenStart);
+    }
+    if (!useFp32ForwardSubstitution) {
+      ProcessCorrectedFastTask(b, kHeadIdx, vHeadIdx, tokenStart);
+      return true;
     }
     // Gate-tripped tasks on the all-micro path take the compensated doubling
     // (hi+lo split matmuls) instead of the ~50x slower scalar substitution;

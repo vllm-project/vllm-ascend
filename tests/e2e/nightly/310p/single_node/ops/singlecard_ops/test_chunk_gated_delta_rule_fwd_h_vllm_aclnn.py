@@ -189,6 +189,8 @@ class TestChunkGatedDeltaRuleFwdHVllm310:
             (2, 2, 4, 192, 256, 64, torch.float32),
             (2, 1, 3, 128, 144, 64, torch.float32),
             (1, 1, 2, 128, 256, 32, torch.float32),
+            (1, 1, 2, 256, 128, 64, torch.float32),
+            (1, 1, 1, 256, 64, 64, torch.float16),
         ],
     )
     def test_value_tiles_match_cpu_reference(
@@ -224,6 +226,18 @@ class TestChunkGatedDeltaRuleFwdHVllm310:
         torch.testing.assert_close(v_new.cpu().float(), expected_v, atol=0.001, rtol=0.01)
         torch.testing.assert_close(final.cpu().float(), expected_h[-1], atol=0.001, rtol=0.01)
 
+    def test_decay_multiplies_state_before_fp16_rounding(self):
+        k = torch.zeros(1, 1, CHUNK_SIZE, 128, dtype=torch.float16)
+        w = torch.zeros_like(k)
+        u = torch.zeros_like(k)
+        g = torch.linspace(0.0, -18.0, CHUNK_SIZE, dtype=torch.float32).reshape(1, 1, -1)
+        state = torch.full((1, 1, 128, 128), 32.0, dtype=torch.float32)
+        _, _, final = npu_chunk_gdr_fwd_h(
+            k.npu(), w.npu(), u.npu(), g.npu(), initial_state=state.npu(), output_final_state=True
+        )
+        expected_h, _ = cpu_reference(k, w, u, g, state)
+        torch.testing.assert_close(final.cpu(), expected_h[-1], atol=1e-9, rtol=1e-3)
+
     def test_no_nan(self):
         torch.manual_seed(42)
         B, Hg, HV, T, K, V = 1, 1, 1, 128, 128, 128
@@ -249,28 +263,64 @@ class TestChunkGatedDeltaRuleFwdHVllm310:
         assert torch.isinf(vn_out.cpu()).sum() == 0, "vn_out has Inf"
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_gdn_prefill_with_wide_values(packed):
-    from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import (
-        chunk_gated_delta_rule_310,
-        chunk_gated_delta_rule_pytorch,
-    )
+@pytest.mark.parametrize(
+    "key_dim,value_dim,layout,uses_torch",
+    [
+        (128, 256, "dense", False),
+        (128, 256, "packed", False),
+        (256, 128, "dense", False),
+        (256, 128, "packed", False),
+        (272, 128, "dense", True),
+        (128, 384, "packed", True),
+        (113, 129, "tnd", True),
+        (128, 128, "empty_sequence", True),
+    ],
+)
+def test_gdn_prefill_shape_dispatch(monkeypatch, key_dim, value_dim, layout, uses_torch):
+    import vllm_ascend._310p.ops.fla.chunk_gated_delta_rule as gdn
 
     torch.manual_seed(313)
-    tokens, key_heads, value_heads, key_dim, value_dim = 128, 1, 2, 128, 256
+    tokens, key_heads, value_heads = 128, 1, 2
     q = torch.nn.functional.normalize(torch.randn(1, tokens, key_heads, key_dim), dim=-1).half()
     k = torch.nn.functional.normalize(torch.randn_like(q).float(), dim=-1).half()
     v = (torch.randn(1, tokens, value_heads, value_dim) * 0.2).half()
     g = -torch.rand(1, tokens, value_heads) * 0.025
     beta = (0.1 + torch.rand_like(g) * 0.8).half()
-    cu_seqlens = torch.tensor([0, 65, tokens], dtype=torch.int64) if packed else None
-    state = torch.randn(2 if packed else 1, value_heads, value_dim, key_dim) * 0.02
-    npu_inputs = [x.npu() for x in (q, k, v, g, beta)]
-    output, final = chunk_gated_delta_rule_310(
-        *npu_inputs, initial_state=state.npu(), output_final_state=True, cu_seqlens=cu_seqlens
+    cu_seqlens = None if layout == "dense" else torch.tensor([0, 65, tokens], dtype=torch.int64)
+    if layout == "empty_sequence":
+        cu_seqlens = torch.tensor([0, 65, 65, tokens], dtype=torch.int64)
+    state_count = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
+    state = torch.randn(state_count, value_heads, value_dim, key_dim) * 0.02
+    inputs = (q, k, v, g, beta)
+    if layout == "tnd":
+        inputs = tuple(x[0] for x in inputs)
+    npu_inputs = [x.npu() for x in inputs]
+    reference = gdn.chunk_gated_delta_rule_pytorch
+
+    def unexpected_native_wy(*args, **kwargs):
+        pytest.fail("A full Torch fallback must bypass native pipeline preparation")
+
+    def unexpected_torch_gdn(*args, **kwargs):
+        pytest.fail("A supported shape must keep the native FwdH/FwdO pipeline")
+
+    if uses_torch:
+        monkeypatch.setattr(gdn, "_compute_kernel_inputs_from_npu_wy", unexpected_native_wy)
+    else:
+        monkeypatch.setattr(gdn, "chunk_gated_delta_rule_pytorch", unexpected_torch_gdn)
+    norm_qk = layout == "tnd"
+    output, final = gdn.chunk_gated_delta_rule_310(
+        *npu_inputs,
+        initial_state=state.npu(),
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=norm_qk,
     )
-    expected, expected_final = chunk_gated_delta_rule_pytorch(
-        q, k, v, g, beta, initial_state=state, output_final_state=True, cu_seqlens=cu_seqlens
+    expected, expected_final = reference(
+        *inputs,
+        initial_state=state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=norm_qk,
     )
     assert final is not None and expected_final is not None
     torch.testing.assert_close(output.cpu().float(), expected.float(), atol=0.001, rtol=0.01)

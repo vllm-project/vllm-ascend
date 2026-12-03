@@ -25,6 +25,8 @@ from vllm_ascend.utils import enable_custom_op
 
 CHUNK_SIZE = 64
 SUPPORTED_COMPUTE_WY_HEAD_DIMS = (64, 128)
+NATIVE_GDN_HEAD_ALIGNMENT = 16
+NATIVE_GDN_MAX_HEAD_DIM = 256
 
 
 def _expand_qk_to_v_heads(x: torch.Tensor, num_v_heads: int) -> torch.Tensor:
@@ -85,6 +87,11 @@ def _normalize_chunk_inputs(
     return q, k, v, g, beta, input_was_tnd
 
 
+def _torch_l2norm(x: torch.Tensor) -> torch.Tensor:
+    value = x.float()
+    return (value * torch.rsqrt(value.square().sum(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+
+
 def _torch_chunk_gated_delta_rule_chunked(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -109,8 +116,8 @@ def _torch_chunk_gated_delta_rule_chunked(
     """
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
-        query = l2norm_310p(query)
-        key = l2norm_310p(key)
+        query = _torch_l2norm(query)
+        key = _torch_l2norm(key)
 
     query, key, value, beta, g = [
         x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
@@ -189,19 +196,13 @@ def _ceil_div(value: int, divisor: int) -> int:
     return (value + divisor - 1) // divisor
 
 
-def _require_ascend_chunk_ops(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
+def _require_ascend_chunk_ops() -> None:
     custom_ops_enabled = enable_custom_op()
     ascend_ops = getattr(torch.ops, "_C_ascend", None)
     has_fwd_h = ascend_ops is not None and hasattr(ascend_ops, "chunk_gated_delta_rule_fwd_h_vllm")
     has_fwd_o = ascend_ops is not None and hasattr(ascend_ops, "chunk_fwd_o_vllm")
     if not custom_ops_enabled or not has_fwd_h or not has_fwd_o:
         raise RuntimeError("310P chunk-gdr requires enabled AscendC FwdH and FwdO custom ops.")
-    if q.device.type != "npu":
-        raise RuntimeError("310P chunk_gated_delta_rule requires NPU AscendC kernels.")
-    if q.dtype != torch.float16 or k.dtype != q.dtype or v.dtype != q.dtype:
-        raise TypeError(f"q/k/v must share float16 dtype on 310P, got {q.dtype}, {k.dtype}, {v.dtype}.")
-    if v.shape[-1] < 128 or v.shape[-1] % 128 != 0:
-        raise ValueError(f"v head dim must be >=128 and a multiple of 128, got {v.shape[-1]}.")
 
 
 def _maybe_l2norm(x: torch.Tensor, enabled: bool) -> torch.Tensor:
@@ -546,11 +547,8 @@ def chunk_gated_delta_rule_pytorch(
     use_qk_l2norm_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
-    Reference-only implementation with vLLM-compatible interface.
-    Internal math follows Transformers torch_chunk_gated_delta_rule flow.
-
-    The 310P production path must use the AscendC chunk-gdr kernels and does
-    not fall back to this implementation.
+    PyTorch GDN implementation with a vLLM-compatible interface.
+    Also used when the 310P AscendC pipeline cannot handle the input shape.
     """
     if head_first:
         raise DeprecationWarning("head_first=True is not supported in the reference implementation.")
@@ -627,9 +625,8 @@ def chunk_gated_delta_rule_310(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """310P chunk GDN path backed by AscendC fwd_h/fwd_o kernels.
 
-    Triton is unavailable on 310P, so the local WY preparation is done with
-    torch ops and the inter-chunk state/output matmuls are delegated to the
-    custom AscendC kernels.
+    Native FwdH and FwdO share a shape contract. WY can use Torch inside the
+    native pipeline, and shapes outside that contract use Torch for all stages.
     """
     if head_first:
         raise DeprecationWarning("head_first=True is not supported in 310P chunk path.")
@@ -641,35 +638,87 @@ def chunk_gated_delta_rule_310(
         raise ValueError("Variable-length mode expects batch size B=1.")
     if k.shape != q.shape:
         raise ValueError("q and k shapes must match.")
+    if v.shape[:2] != q.shape[:2]:
+        raise ValueError("v must share batch and token dimensions with q.")
     if g.shape != beta.shape or g.shape[:2] != q.shape[:2] or g.shape[2] != v.shape[2]:
         raise ValueError("g/beta must have shape [B, T, Hv] matching v.")
+    if q.device.type != "npu":
+        raise RuntimeError("310P chunk_gated_delta_rule requires NPU inputs.")
+    if q.dtype != torch.float16 or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise TypeError(f"q/k/v must share float16 dtype on 310P, got {q.dtype}, {k.dtype}, {v.dtype}.")
+    key_heads, key_dim = q.shape[-2:]
+    value_heads, value_dim = v.shape[-2:]
+    if key_heads <= 0 or value_heads <= 0 or value_heads % key_heads != 0:
+        raise ValueError(f"Invalid grouped heads: Hqk={key_heads}, Hv={value_heads}.")
+    if key_dim <= 0 or value_dim <= 0:
+        raise ValueError(f"Head dimensions must be positive, got K={key_dim}, V={value_dim}.")
 
-    _require_ascend_chunk_ops(q, k, v)
-
-    q = _maybe_l2norm(q, use_qk_l2norm_in_kernel)
-    k = _maybe_l2norm(k, use_qk_l2norm_in_kernel)
-
-    original_tokens = v.shape[1]
-    if cu_seqlens is None:
-        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = _pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
-        cu_list = None
-        chunk_indices_list = None
-        num_states = q.shape[0]
-    else:
-        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = _pad_varlen_to_chunk(
-            q, k, v, g, beta, cu_seqlens.to(torch.int64).cpu(), CHUNK_SIZE
-        )
-        assert cu_kernel is not None
-        cu_list = cu_kernel.tolist()
-        chunk_indices_list = _prepare_chunk_indices_list(cu_kernel, CHUNK_SIZE)
-        num_states = cu_seqlens.numel() - 1
-
-    expected_state_shape = (num_states, v.shape[2], v.shape[-1], k.shape[-1])
+    if cu_seqlens is not None:
+        cu_seqlens = cu_seqlens.to(device="cpu", dtype=torch.int64)
+    num_states = q.shape[0] if cu_seqlens is None else cu_seqlens.numel() - 1
+    expected_state_shape = (num_states, value_heads, value_dim, key_dim)
     if initial_state is not None:
         if initial_state.device != q.device:
             raise RuntimeError(f"initial_state must be on {q.device}, got {initial_state.device}.")
         if tuple(initial_state.shape) != expected_state_shape:
             raise ValueError(f"initial_state must have shape {expected_state_shape}, got {tuple(initial_state.shape)}.")
+
+    original_tokens = v.shape[1]
+    if original_tokens == 0:
+        return (v[0] if input_was_tnd else v), (initial_state if output_final_state else None)
+
+    # Match both native tilers for the fixed 64-token chunk. Empty packed
+    # sequences also need Torch so their initial states survive untouched.
+    native_shape = all(
+        dim <= NATIVE_GDN_MAX_HEAD_DIM and dim % NATIVE_GDN_HEAD_ALIGNMENT == 0 for dim in (key_dim, value_dim)
+    )
+    has_empty_sequence = cu_seqlens is not None and (cu_seqlens[1:] == cu_seqlens[:-1]).any().item()
+    if not native_shape or has_empty_sequence:
+        # Keep the Torch NPU matmuls and packed-state strides aligned as well.
+        # Zero padding leaves the recurrence unchanged at the original widths.
+        key_padding = -key_dim % NATIVE_GDN_HEAD_ALIGNMENT
+        value_padding = -value_dim % NATIVE_GDN_HEAD_ALIGNMENT
+        fallback_state = initial_state
+        if key_padding or value_padding:
+            q = F.pad(q, (0, key_padding))
+            k = F.pad(k, (0, key_padding))
+            v = F.pad(v, (0, value_padding))
+            if initial_state is not None:
+                fallback_state = F.pad(initial_state, (0, key_padding, 0, value_padding))
+        out, final_state = chunk_gated_delta_rule_pytorch(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=key_dim**-0.5 if scale is None else scale,
+            initial_state=fallback_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        out = out[..., :value_dim].contiguous()
+        if final_state is not None:
+            final_state = final_state[..., :value_dim, :key_dim].contiguous()
+            if initial_state is not None:
+                final_state = final_state.to(initial_state.dtype)
+        return (out[0] if input_was_tnd else out), final_state
+
+    _require_ascend_chunk_ops()
+    q = _maybe_l2norm(q, use_qk_l2norm_in_kernel)
+    k = _maybe_l2norm(k, use_qk_l2norm_in_kernel)
+
+    if cu_seqlens is None:
+        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = _pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
+        cu_list = None
+        chunk_indices_list = None
+    else:
+        q_pad, k_pad, v_pad, g_pad, beta_pad, seq_ranges, cu_kernel = _pad_varlen_to_chunk(
+            q, k, v, g, beta, cu_seqlens, CHUNK_SIZE
+        )
+        assert cu_kernel is not None
+        cu_list = cu_kernel.tolist()
+        chunk_indices_list = _prepare_chunk_indices_list(cu_kernel, CHUNK_SIZE)
 
     if q_pad.shape[1] == 0:
         empty_out = v.new_empty((0, *v.shape[2:])) if input_was_tnd else v.new_empty(v.shape)

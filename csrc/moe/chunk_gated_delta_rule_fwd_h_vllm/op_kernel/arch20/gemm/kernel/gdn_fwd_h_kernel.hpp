@@ -170,15 +170,14 @@ public:
     // (MTE3) and deformats an f16 ND copy only for the gmH output store.
     // Chunk 0 of a task bootstraps the bank straight from gmH with the same
     // Nd2Nz the old GM path used.
-    static constexpr uint32_t HRES_L1_SLOT   = 48 * 1024;   // zN(192,128) f16 max
+    static constexpr uint32_t HRES_L1_SLOT   = 48 * 1024;   // zN(K,tileV) f16
     static constexpr uint32_t HRES_L1_OFFSET = 128 * 1024;
     // Update-phase UB map (all below vnew's pong region lifetimes):
-    // Single-tile update (m = kHeadDim <= 192): the h_work stage grows to
-    // 96 KB at [0,96K); the resident h tile sits above it. No f32 calc buffer:
-    // Axpy fuses h*scale straight into the stage. [144K,192K) is scratch for
-    // the (rare) final_state deformats.
+    // h_work occupies [0,96K), the f16 state tile sits above it, and
+    // [144K,192K) is reused for FP32 decay and final-state output.
     static constexpr uint32_t UB_UPD_H16   = 96 * 1024;   // f16 tile, <=48 KB
     static constexpr uint32_t UB_UPD_NDOUT = 144 * 1024;  // final-state + exp(g_last) scratch
+    static constexpr uint32_t UB_DECAY_ELEMS = 48 * 1024 / sizeof(float);
 
     // ---- hand-rolled GM->L1 NZ staging --------------------------------------
     // Staged through the LOW half of the cube's own staging window, which is
@@ -209,7 +208,7 @@ public:
     // so a partial tile's NZ padding is deterministic rather than whatever the
     // previous task left in the slot.
     __aicore__ inline void PrefetchTileNZ(
-        AscendC::GlobalTensor<half> src, uint32_t rows, uint32_t cols,
+        AscendC::GlobalTensor<half> src, uint32_t rows, uint32_t cols, uint32_t srcStride,
         uint32_t l1Offset, uint32_t pfSlot) {
         const uint32_t mAl = M200Gemm::HmRoundUp16(rows);
         auto scratch = resource.ubBuf.template GetBufferByByte<half>(
@@ -217,8 +216,16 @@ public:
         auto dst = resource.l1Buf.template GetBufferByByte<half>(l1Offset);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID6);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID6);
-        // GM rows are contiguous (ld == cols), so the valid part is one burst.
-        AscendC::DataCopy(scratch, src, rows * cols);
+        if (srcStride == cols) {
+            AscendC::DataCopy(scratch, src, rows * cols);
+        } else {
+            AscendC::DataCopyParams panel;
+            panel.blockCount = static_cast<uint16_t>(rows);
+            panel.blockLen = static_cast<uint16_t>(cols / 16);
+            panel.srcStride = static_cast<uint16_t>((srcStride - cols) / 16);
+            panel.dstStride = 0;
+            AscendC::DataCopy(scratch, src, panel);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID6);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID6);
         if (mAl != rows) {
@@ -310,19 +317,74 @@ public:
     }
 
     __aicore__ inline void StoreFinalState(
-        const GDNFwdHOffsets &offsets, AscendC::LocalTensor<ElementFinalState> state) {
-        auto dst = gmFinalState[offsets.finalStateOffset + offsets.vTileStart];
+        const GDNFwdHOffsets &offsets, AscendC::LocalTensor<ElementFinalState> state,
+        uint32_t rowStart, uint32_t rowCount) {
+        auto dst = gmFinalState[offsets.finalStateOffset + rowStart * vHeadDim + offsets.vTileStart];
         const uint32_t tileV = offsets.vTileDim;
         if (tileV == vHeadDim) {
-            AscendC::DataCopy(dst, state, kHeadDim * tileV);
+            AscendC::DataCopy(dst, state, rowCount * tileV);
             return;
         }
         AscendC::DataCopyParams rows;
-        rows.blockCount = static_cast<uint16_t>(kHeadDim);
+        rows.blockCount = static_cast<uint16_t>(rowCount);
         rows.blockLen = static_cast<uint16_t>(tileV * sizeof(ElementFinalState) / 32);
         rows.srcStride = 0;
         rows.dstStride = static_cast<uint16_t>((vHeadDim - tileV) * sizeof(ElementFinalState) / 32);
         AscendC::DataCopy(dst, state, rows);
+    }
+
+    __aicore__ inline void UpdateStatePanel(
+        const GDNFwdHOffsets &offsets, uint32_t rowStart, uint32_t rowCount, float decayScale) {
+        const uint32_t tileV = offsets.vTileDim;
+        const uint32_t nFr = tileV / 16;
+        const uint32_t elems = rowCount * tileV;
+        ExtractResidentH(offsets.slot, kHeadDim, rowStart, rowCount, nFr);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_V>(EVENT_ID5);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_V>(EVENT_ID5);
+
+        auto stage = resource.ubBuf.template GetBufferByByte<float>(HM_STAGE_OFFSET);
+        auto h16 = resource.ubBuf.template GetBufferByByte<half>(UB_UPD_H16);
+        auto decay = resource.ubBuf.template GetBufferByByte<float>(UB_UPD_NDOUT);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t pos = 0; pos < elems; pos += UB_DECAY_ELEMS) {
+            const uint32_t count = Min(UB_DECAY_ELEMS, elems - pos);
+            AscendC::Cast(decay, h16[pos], AscendC::RoundMode::CAST_NONE, count);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(decay, decay, decayScale, count);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(stage[pos], stage[pos], decay, count);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Cast(h16, stage, AscendC::RoundMode::CAST_NONE, elems);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+        WritebackResidentH(offsets.slot, kHeadDim, rowStart, rowCount, nFr);
+        if (offsets.isFinalState && storeFinalState) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
+            if constexpr (std::is_same<ElementFinalState, float>::value) {
+                DeformatNzToNd<float>(UB_UPD_H16, HM_STAGE_OFFSET, rowCount, tileV);
+            } else {
+                DeformatNzToNd<half>(UB_UPD_NDOUT, UB_UPD_H16, rowCount, tileV);
+            }
+            constexpr uint32_t ndOffset =
+                std::is_same<ElementFinalState, float>::value ? UB_UPD_H16 : UB_UPD_NDOUT;
+            auto ndState = resource.ubBuf.template GetBufferByByte<ElementFinalState>(ndOffset);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
+            StoreFinalState(offsets, ndState, rowStart, rowCount);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
+        } else {
+            // Complete each V panel at its full-K stride in the zN image.
+            AscendC::DataCopyParams copy;
+            copy.blockCount = static_cast<uint16_t>(nFr);
+            copy.blockLen = static_cast<uint16_t>(rowCount);
+            copy.srcStride = 0;
+            copy.dstStride = static_cast<uint16_t>(kHeadDim - rowCount);
+            const uint32_t hOffset = offsets.hDstOffset + kHeadDim * offsets.vTileStart + rowStart * 16;
+            AscendC::DataCopy(gmH[hOffset], h16, copy);
+        }
     }
 
     __aicore__ inline void ProcessUnifiedCore() {
@@ -334,6 +396,8 @@ public:
         if (AscendC::GetSubBlockIdx() != 0) {
             return;
         }
+        constexpr uint32_t maxPrefetchKeys = UB_PF_SLOT / (64 * sizeof(half));
+        const uint32_t kTile = kHeadDim <= maxPrefetchKeys ? kHeadDim : 128;
         EpilogueGDNFwdHVnew epilogueGDNFwdHVnew(resource);
         while (cubeBlockScheduler.isRunning) {
             cubeBlockScheduler.InitTask();
@@ -364,9 +428,15 @@ public:
                 // C0Stride matches -- HandMmad would have used
                 // l1aC0Stride = mR = HmRoundUp16(blockTokens), which is exactly
                 // the blockCount PrefetchTileNZ writes.
-                PrefetchTileNZ(gmW[stage1Offsets.wOffset],
-                               stage1Offsets.blockTokens, kHeadDim,
-                               HM_L1A_OFFSET, /*pfSlot=*/0);
+                // Assemble the full W operand in L1 from bounded K panels.
+                // Cube1 still accumulates the complete reduction in FP32.
+                const uint32_t wPanelStride = M200Gemm::HmRoundUp16(stage1Offsets.blockTokens) * sizeof(half);
+                for (uint32_t keyStart = 0; keyStart < kHeadDim; keyStart += kTile) {
+                    const uint32_t keyCount = Min(kTile, kHeadDim - keyStart);
+                    PrefetchTileNZ(gmW[stage1Offsets.wOffset + keyStart],
+                                   stage1Offsets.blockTokens, keyCount, kHeadDim,
+                                   HM_L1A_OFFSET + keyStart * wPanelStride, /*pfSlot=*/0);
+                }
                 M200Gemm::HandMmad<ArchTag, /*B_COL_MAJOR=*/false, /*A_FROM_L1=*/true,
                                    /*A_COL_MAJOR=*/false, /*B_FROM_L1=*/true,
                                    /*LEAN_TAIL=*/true, /*NO_MTE1_MTE2=*/true, /*NO_M_MTE1=*/true>(
@@ -394,10 +464,7 @@ public:
             if (cubeBlockScheduler.iterId > 1) {
                 GDNFwdHOffsets& stage2Offsets = cubeBlockScheduler.GetStage2Offsets();
 
-                // CUBE2 + VEC2, single fused m=192 tile. h_work never touches
-                // GM: mmad -> NZ stage (96 KB) -> Axpy(stage += scale*h16) ->
-                // cast -> bank writeback + strided zN h store. One tile means
-                // half the fences and descriptors the m-loop paid.
+                // CUBE2 + VEC2 update one panel of K rows at a time.
                 if (cubeBlockScheduler.NeedProcessStage2()) {
                     const uint32_t tileV = stage2Offsets.vTileDim;
                     // v_update and the epilogue outputs are MTE3-written just
@@ -427,88 +494,28 @@ public:
                         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
                         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
                     }
-                    // v_update (B) loaded once. Hand-rolled: the Nd2NzParams form
-                    // this replaced was the 26-42x dav_m200 emulation, and its
-                    // dstNzC0Stride was (blockTokens+15)/16*16 == the mAl
-                    // blockCount PrefetchTileNZ writes, so the L1 image is
-                    // byte-identical.
+                    // The same V update is consumed by every panel of K rows.
                     PrefetchTileNZ(gmVUpdateWorkspace[stage2Offsets.vWorkOffset],
-                                   stage2Offsets.blockTokens, tileV,
-                                   HM_L1B_OFFSET, /*pfSlot=*/1);
-                    // A (k, read column-major as k.T) hand-rolled too, now that
-                    // HandMmad allows A_FROM_L1 together with A_COL_MAJOR. The
-                    // col-major path wants the zN image of the stored [k, m]
-                    // block at l1aC0Stride = kR = HmRoundUp16(blockTokens),
-                    // which is exactly what PrefetchTileNZ writes for
-                    // rows = blockTokens: same bytes the Nd2Nz produced, without
-                    // the 64Bx64B emulation.
-                    PrefetchTileNZ(gmK[stage2Offsets.wkOffset],
-                                   stage2Offsets.blockTokens, kHeadDim,
-                                   HM_L1A_OFFSET, /*pfSlot=*/0);
-                    M200Gemm::HandMmad<ArchTag, /*B_COL_MAJOR=*/false,
-                                       /*A_FROM_L1=*/true, /*A_COL_MAJOR=*/true,
-                                       /*B_FROM_L1=*/true,
-                                       /*LEAN_TAIL=*/true, /*NO_MTE1_MTE2=*/true, /*NO_M_MTE1=*/true>(
-                        resource,
-                        gmK[stage2Offsets.wkOffset], kHeadDim,
-                        gmVUpdateWorkspace[stage2Offsets.vWorkOffset], tileV,
-                        kHeadDim, tileV, stage2Offsets.blockTokens,
-                        HM_L1A_OFFSET, HM_L1B_OFFSET, HM_STAGE_OFFSET, 0);
-                    uint32_t kR = (kHeadDim + 15) / 16 * 16;
-                    uint32_t nFr = tileV / 16;
-                    uint32_t elems = kHeadDim * tileV;
-                    uint32_t slot2 = stage2Offsets.slot;
-                    // (V_MTE1 + MTE3_MTE1 pairs dropped: reduce_flags proves the
-                    // extract is ordered through the mmad's kept M/V chain and
-                    // the stage-top MTE3_MTE2 drain.)
-                    ExtractResidentH(slot2, kR, 0, kHeadDim, nFr);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_V>(EVENT_ID5);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_V>(EVENT_ID5);
-                    AscendC::LocalTensor<float> stageT =
-                        resource.ubBuf.template GetBufferByByte<float>(HM_STAGE_OFFSET);
-                    AscendC::LocalTensor<half> h16 =
-                        resource.ubBuf.template GetBufferByByte<half>(UB_UPD_H16);
-                    // h_new = h_work + scale * h  (f32 dst, f16 src, fused)
-                    AscendC::Axpy(stageT, h16, (half)hDecayScale, elems);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Cast(h16, stageT, AscendC::RoundMode::CAST_NONE, elems);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
-                    WritebackResidentH(slot2, kR, 0, kHeadDim, nFr);
-                    if (stage2Offsets.isFinalState && storeFinalState) {
-                        if constexpr (std::is_same<ElementFinalState, float>::value) {
-                            // ND f32 from the (still-live) f32 stage, staged over
-                            // the h16 scratch after the writeback consumed it.
-                            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-                            DeformatNzToNd<float>(UB_UPD_H16, HM_STAGE_OFFSET, kHeadDim, tileV);
-                            AscendC::LocalTensor<float> ndF =
-                                resource.ubBuf.template GetBufferByByte<float>(UB_UPD_H16);
-                            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
-                            StoreFinalState(stage2Offsets, ndF);
-                            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-                        } else {
-                            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-                            DeformatNzToNd<half>(UB_UPD_NDOUT, UB_UPD_H16, kHeadDim, tileV);
-                            AscendC::LocalTensor<ElementFinalState> ndH =
-                                resource.ubBuf.template GetBufferByByte<ElementFinalState>(UB_UPD_NDOUT);
-                            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
-                            StoreFinalState(stage2Offsets, ndH);
-                            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
+                                   stage2Offsets.blockTokens, tileV, tileV, HM_L1B_OFFSET, /*pfSlot=*/1);
+                    for (uint32_t rowStart = 0; rowStart < kHeadDim; rowStart += kTile) {
+                        if (rowStart != 0) {
+                            // Drain the preceding panel's reads of the h16 scratch before reuse.
+                            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
                         }
-                    } else {
-                        // gmH zN image: strided store straight from the tile.
-                        AscendC::DataCopyParams hp;
-                        hp.blockCount = static_cast<uint16_t>(nFr);
-                        hp.blockLen = static_cast<uint16_t>(kHeadDim);
-                        hp.srcStride = 0;
-                        hp.dstStride = static_cast<uint16_t>(kR - kHeadDim);
-                        AscendC::DataCopy(gmH[stage2Offsets.hDstOffset + kHeadDim * stage2Offsets.vTileStart], h16, hp);
+                        const uint32_t rowCount = Min(kTile, kHeadDim - rowStart);
+                        const auto kPanel = gmK[stage2Offsets.wkOffset + rowStart];
+                        PrefetchTileNZ(kPanel, stage2Offsets.blockTokens, rowCount, kHeadDim,
+                                       HM_L1A_OFFSET, /*pfSlot=*/0);
+                        M200Gemm::HandMmad<ArchTag, /*B_COL_MAJOR=*/false,
+                                           /*A_FROM_L1=*/true, /*A_COL_MAJOR=*/true,
+                                           /*B_FROM_L1=*/true,
+                                           /*LEAN_TAIL=*/true, /*NO_MTE1_MTE2=*/true, /*NO_M_MTE1=*/true>(
+                            resource, kPanel, kHeadDim,
+                            gmVUpdateWorkspace[stage2Offsets.vWorkOffset], tileV,
+                            rowCount, tileV, stage2Offsets.blockTokens,
+                            HM_L1A_OFFSET, HM_L1B_OFFSET, HM_STAGE_OFFSET, 0);
+                        UpdateStatePanel(stage2Offsets, rowStart, rowCount, hDecayScale);
                     }
                 }
             }
