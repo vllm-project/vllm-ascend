@@ -60,7 +60,16 @@
           "candidate": 15.176572392882331,
           "change_percent": 9.436522367484091
         },
-        "output_equal_requests": 6
+        "output_equal_requests": 6,
+        "input_tokens_per_second": {
+          "baseline": 22721.20464957905,
+          "candidate": 24865.29620849841,
+          "change_percent": 9.436522367484091
+        },
+        "wall_s": {
+          "baseline": 4.3265311639988795,
+          "candidate": 3.953461852041073
+        }
       },
       {
         "concurrency": 8,
@@ -85,7 +94,16 @@
           "candidate": 24.85920656637037,
           "change_percent": 8.645755019201108
         },
-        "output_equal_requests": 24
+        "output_equal_requests": 24,
+        "input_tokens_per_second": {
+          "baseline": 37488.18721094355,
+          "candidate": 40729.32403834122,
+          "change_percent": 8.645755019201129
+        },
+        "wall_s": {
+          "baseline": 10.489064136054367,
+          "candidate": 9.654370881034993
+        }
       },
       {
         "concurrency": 32,
@@ -110,9 +128,23 @@
           "candidate": 25.47562772394583,
           "change_percent": 9.246143403993656
         },
-        "output_equal_requests": 96
+        "output_equal_requests": 96,
+        "input_tokens_per_second": {
+          "baseline": 38206.6287764141,
+          "candidate": 41739.26846291285,
+          "change_percent": 9.246143403993635
+        },
+        "wall_s": {
+          "baseline": 41.16730657406151,
+          "candidate": 37.683075384935364
+        }
       }
-    ]
+    ],
+    "input_throughput_scope": "Aggregate complete PD service, not per-device or standalone P-node prefill throughput",
+    "input_throughput_formula": "requests * input_tokens / wall_s",
+    "wall_time_definition": "last measured response completion minus first measured request start",
+    "standalone_prefill_throughput_measured": false,
+    "input_throughput_derived_from_existing_run": true
   },
   "profiling": {
     "rank_count": 1,

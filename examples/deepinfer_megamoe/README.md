@@ -152,11 +152,15 @@ variant had two warmup requests, followed by 6/24/96 measured requests at
 concurrency 1/8/32, respectively. There was one A/B round per concurrency.
 Input hashes and API usage were checked; profiling was collected separately.
 
-| Concurrency | TTFT CANN / DeepInfer (s) | E2E CANN / DeepInfer (s) | Output throughput CANN / DeepInfer (tokens/s) | Throughput change |
+The table reports **aggregate input throughput for the complete PD service**, calculated from the original records as `measured requests * 16,384 / wall_s`. The timing window runs from the first measured request start to the last response completion. It includes the full request lifecycle, including KV transfer and decode; it is neither per-device throughput nor isolated P-node prefill throughput.
+
+**Standalone P-node prefill throughput was not measured in this experiment.** Only the P-side MegaMoE backend changed; decode remained unchanged. Input and output throughput have the same relative improvement because both token counts per request are fixed and both metrics use the same wall-clock window. These input rates are derived from the existing run, not a new benchmark.
+
+| Concurrency | Input throughput CANN / DeepInfer (tokens/s) | Input throughput change | TTFT CANN / DeepInfer (s) | E2E CANN / DeepInfer (s) |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 0.628748 / 0.565294 | 0.719880 / 0.657617 | 13.867923 / 15.176572 | +9.44% |
-| 8 | 2.908634 / 2.662056 | 2.999720 / 2.755431 | 22.880974 / 24.859207 | +8.65% |
-| 32 | 11.430971 / 10.453732 | 11.520970 / 10.545780 | 23.319476 / 25.475628 | +9.25% |
+| 1 | 22,721.20 / 24,865.30 | +9.44% | 0.628748 / 0.565294 | 0.719880 / 0.657617 |
+| 8 | 37,488.19 / 40,729.32 | +8.65% | 2.908634 / 2.662056 | 2.999720 / 2.755431 |
+| 32 | 38,206.63 / 41,739.27 | +9.25% | 11.430971 / 10.453732 | 11.520970 / 10.545780 |
 
 All 126 performance-request outputs matched. TPOT was approximately 10 ms
 and increased by 1.31%/2.51%/2.28%; no decode speedup is claimed. Multiple
