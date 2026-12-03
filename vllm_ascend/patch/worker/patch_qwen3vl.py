@@ -8,7 +8,7 @@ from vllm.model_executor.models.qwen3_vl import (
     pos_embed_interpolate_native,
 )
 
-from vllm_ascend.ops.helper.qknorm_rope_fusion import maybe_fused_qknorm_rope, prepare_qknorm_rope_fusion
+from vllm_ascend.model_executor.fusion.fused_qknorm_rope import maybe_fused_qknorm_rope, prepare_qknorm_rope_fusion
 from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
 from vllm_ascend.utils import enable_sp
 
