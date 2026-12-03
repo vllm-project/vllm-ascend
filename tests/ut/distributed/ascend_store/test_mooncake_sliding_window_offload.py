@@ -164,6 +164,7 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
         _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
         _make_layerwise_full_key=lambda group, key: key,
     )
 
@@ -335,7 +336,7 @@ def test_aligned_prefill_saves_live_window_outside_public_store_mask():
     hashes = [index.to_bytes(2, "big") for index in range(256)]
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
     view = NS(transfer=NS())
-    saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "incarnation")
+    saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "incarnation", {})
     assert view.partial_block_index is None
     assert set(snapshots) == {252, 253, 254}
     assert saved == [*((snapshots[index].key, index) for index in range(252, 255)), (hashes[255].hex(), 255)]
@@ -373,7 +374,7 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
     hashes = [index.to_bytes(2, "big") for index in range(hit_pages + 1)]
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
     view = NS(transfer=NS())
-    saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "scope")
+    saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "scope", {})
 
     expected_public: list[tuple[str, int | None]] = (
         [(key.hex(), index) for index, key in enumerate(hashes[:hit_pages])] if last_chunk else []

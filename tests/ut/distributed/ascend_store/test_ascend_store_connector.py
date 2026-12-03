@@ -147,7 +147,7 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         worker.dcp_size = 2
         worker.sharded_mamba_group_ids = set()
         worker.group_uses_align_state = [False]
-        self.assertEqual(factor(worker, 0), 2)
+        self.assertEqual(factor(worker, 0), 1)
 
         worker.use_kvpp = True
         self.assertEqual(factor(worker, 0), 1)

@@ -56,7 +56,7 @@ def worker():
     w.group_uses_align_state = [False]
     w.cacheable_group_ids = {0}
     w.cache_coordinator = None
-    w.dcp_size = 1
+    w.pcp_size = w.dcp_size = 1
     w.cache_transfer_granularity = 128
     w.token_database = SimpleNamespace(load_mask=lambda *_: None, store_mask=lambda *_: None)
     w.vllm_config = SimpleNamespace(speculative_config=None)
