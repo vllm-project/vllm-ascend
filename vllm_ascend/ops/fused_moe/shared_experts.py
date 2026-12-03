@@ -920,8 +920,7 @@ class AscendSharedExperts:
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
         input_ready = torch.npu.current_stream().record_event()
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
-            torch.npu.current_stream().wait_event(input_ready)
+        with self._shared_stream_after_input(input_ready):
             # Keep TP padding across the custom-op boundary; the shared MLP
             # trims it before computation.
             if self.parallel_mode() is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
@@ -966,6 +965,17 @@ class AscendSharedExperts:
             is_gathered=True,
         )
 
+    def _shared_stream_after_input(self, input_ready: torch.npu.Event | None):
+        shared_stream = shared_experts_calculation_stream()
+        if self.multistream_overlap:
+            if input_ready is None:
+                raise RuntimeError("Missing shared_input_ready event while shared-expert multistream is enabled.")
+            # Submit the fork while the capturing stream is still current. On
+            # torch-npu 2.13.0 this lets the allocator see the shared stream
+            # in the graph pool before its first allocation.
+            shared_stream.wait_event(input_ready)
+        return npu_stream_switch(shared_stream, enabled=self.multistream_overlap)
+
     def _wait_for_milestone(
         self,
         event: torch.npu.Event | None,
@@ -997,13 +1007,8 @@ class AscendSharedExperts:
     def _prepare_execution_input(
         self,
         prepared_input: PreparedSharedExpertInput,
-        milestones: RoutedMoEMilestones,
         mode: SharedExpertParallelMode,
     ) -> tuple[torch.Tensor, tuple[int, int] | None]:
-        self._wait_for_milestone(
-            milestones.shared_input_ready,
-            "shared_input_ready",
-        )
         hidden_states = prepared_input.hidden_states
         local_dp_metadata = None
         if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
@@ -1046,13 +1051,8 @@ class AscendSharedExperts:
             return None
 
         mode = self.parallel_mode()
-        milestones = RoutedMoEMilestones(shared_input_ready=shared_input_ready)
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
-            hidden_states, local_dp_metadata = self._prepare_execution_input(
-                prepared_input,
-                milestones,
-                mode,
-            )
+        with self._shared_stream_after_input(shared_input_ready):
+            hidden_states, local_dp_metadata = self._prepare_execution_input(prepared_input, mode)
             gate_up_input = self._prepare_gate_up_input(hidden_states)
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
@@ -1418,12 +1418,8 @@ class AscendSharedExperts:
             )
         mode = self.parallel_mode()
         if submitted_gate_up is None:
-            with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-                hidden_states, local_dp_metadata = self._prepare_execution_input(
-                    prepared_input,
-                    milestones,
-                    mode,
-                )
+            with self._shared_stream_after_input(milestones.shared_input_ready):
+                hidden_states, local_dp_metadata = self._prepare_execution_input(prepared_input, mode)
                 gate_up_input = self._prepare_gate_up_input(hidden_states)
             prepared_execution = PreparedSharedExpertExecution(
                 hidden_states=hidden_states,

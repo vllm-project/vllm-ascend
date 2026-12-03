@@ -1308,6 +1308,8 @@ def test_fused_routed_backend_without_stage_events_runs_shared_mlp(monkeypatch):
     main_stream = MagicMock()
     auxiliary_stream = MagicMock()
     stream_state = {"current": main_stream}
+    wait_callers = []
+    auxiliary_stream.wait_event.side_effect = lambda event: wait_callers.append(stream_state["current"])
 
     @contextmanager
     def switch_stream(stream, enabled):
@@ -1333,6 +1335,7 @@ def test_fused_routed_backend_without_stage_events_runs_shared_mlp(monkeypatch):
         shared_input_ready,
         router_output_ready,
     ]
+    assert wait_callers == [main_stream, auxiliary_stream]
     main_stream.wait_stream.assert_called_once_with(auxiliary_stream)
 
 
