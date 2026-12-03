@@ -1,5 +1,5 @@
 [build-system]
-# Should be mirrored in requirements.txt
+# Dependencies installed in the isolated build environment.
 requires = [
     "attrs",
     "cmake>=3.26",
@@ -20,7 +20,7 @@ requires = [
     "transformers==5.19.0",
     "torch-npu==2.10.0.post7",
     "torch==2.10.0",
-    "torchvision",
+    "torchvision==0.25.0",
     "wheel",
     "msgpack",
     "quart",

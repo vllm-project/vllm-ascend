@@ -8,7 +8,7 @@ from pathlib import Path
 import regex as re
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CORE_DEPENDENCIES = ("torch", "torch-npu", "triton-ascend")
+CORE_DEPENDENCIES = ("torch", "torch-npu", "torchvision", "triton-ascend")
 PINNED_FRAMEWORK_DEPENDENCIES = (
     "torch",
     "torch-npu",
@@ -34,10 +34,14 @@ def _requirements_versions() -> dict[str, str]:
 
 
 def _pyproject_versions() -> dict[str, str]:
+    build_system = re.search(r"(?ms)^\[build-system\][ \t]*$(.*?)(?=^\[|\Z)", _read("pyproject.toml"))
+    if build_system is None:
+        raise AssertionError("Missing [build-system] in pyproject.toml")
+
     versions = {}
     for name, version in re.findall(
-        r'"(torch|torch-npu|triton-ascend)==([^";]+)"',
-        _read("pyproject.toml"),
+        r'"(torch|torch-npu|torchvision|triton-ascend)==([^";]+)"',
+        build_system.group(1),
     ):
         versions[name] = version
     return versions
