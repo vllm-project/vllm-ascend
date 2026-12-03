@@ -632,6 +632,32 @@ class TestNPUWorker(TestBase):
         mock_allocator.wake_up.assert_called_once_with(["kv_cache"])
         mock_synchronize_device.assert_called_once_with()
 
+    def test_execute_model_only_quarantines_execution_failures(self):
+        from threading import RLock
+
+        from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = NPUWorker.__new__(NPUWorker)
+        manager = SleepWakeupManager.__new__(SleepWakeupManager)
+        manager.transition_lock = RLock()
+        manager.graph_reuse = MagicMock(state="PARTIAL")
+        worker.sleep_wakeup_manager = manager
+        worker.log_memory_stats = MagicMock(side_effect=RuntimeError("execution failed"))
+        with patch("vllm_ascend.worker.sentinel.npu_worker_sentinel._sentinel") as sentinel:
+            sentinel.worker_faulted = False
+            with self.assertRaisesRegex(RuntimeError, "sleep graph state PARTIAL"):
+                worker.execute_model(MagicMock())
+            self.assertFalse(sentinel.worker_faulted)
+            sentinel.reset_device.assert_not_called()
+            worker.log_memory_stats.assert_not_called()
+
+            manager.graph_reuse.state = "READY"
+            with self.assertRaisesRegex(RuntimeError, "worker faulted.*execution failed"):
+                worker.execute_model(MagicMock())
+            self.assertTrue(sentinel.worker_faulted)
+            sentinel.reset_device.assert_called_once_with()
+
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_restore_error_stops_every_rank_before_graph_recovery(self, config):
         from threading import RLock
