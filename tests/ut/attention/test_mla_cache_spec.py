@@ -264,7 +264,10 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
     assert owner_spec.head_size == (C8_ROW_BYTES if use_c8 else 576)
     assert owner_spec.dtype == (torch.int8 if use_c8 else torch.bfloat16)
 
-    customized = customize_attention_spec(AscendSFABackend, owner_spec)
+    if vllm_version_is("0.34.0"):
+        customized = customize_attention_spec(AscendSFABackend, owner_spec)
+    else:
+        customized = customize_attention_spec(AscendSFABackend, owner_spec, "layer_0")
     assert type(customized) is MLAAttentionSpec
     assert customized.block_stride_alignment == (MultipleOf(PA_BLOCK_ALIGNMENT) if use_c8 else 1)
 
