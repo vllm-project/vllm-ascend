@@ -1,0 +1,7 @@
+pr: 23807
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure when combining multi-port external load balancing
+      with prefill context parallelism. Each local data-parallel rank now
+      receives the full set of NPUs it needs.
