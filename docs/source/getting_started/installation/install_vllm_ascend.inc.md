@@ -209,9 +209,7 @@ After completing any of the three installation methods, install the kernel packa
     pip uninstall -y triton triton-ascend
     ```
 
-    vLLM Ascend also enforces this at runtime: a 310P build never imports or
-    launches Ascend Triton kernels, even if a Triton package is accidentally
-    present in the Python environment. Features that require Triton are
-    disabled when a native fallback exists; configurations without a 310P
-    fallback fail during initialization with guidance to select a supported
-    alternative.
+    Installing Triton does not make 310P support it. The hardware-aware
+    capability gate keeps migrated worker and operator paths on their native
+    implementations. Follow the documented 310P build and model support;
+    additional call sites are being migrated separately.
