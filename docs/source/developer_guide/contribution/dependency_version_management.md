@@ -30,7 +30,6 @@ and main2main CI apply the launcher fix as part of installation. Follow
 [Triton Ascend #1411](https://github.com/triton-lang/triton-ascend/issues/1411)
 for the upstream C++20 support.
 
-
 ## Example: changing a version
 
 Every version pin each file contains, so a version change is one pass per
