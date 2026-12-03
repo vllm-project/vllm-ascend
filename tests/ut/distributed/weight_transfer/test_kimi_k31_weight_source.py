@@ -46,9 +46,17 @@ def test_kimi_k31_unpacked_checkpoint_matches_transfer(tmp_path):
 
     asset = tmp_path / "asset"
     asset.write_text("{}", encoding="utf-8")
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
     target = tmp_path / "reference"
-    with patch("huggingface_hub.hf_hub_download", return_value=str(asset)):
+    with (
+        patch(
+            "tests.e2e.common.rlhf.weight_transfer.weight_source._resolve_checkpoint_asset_dir", return_value=tmp_path
+        ),
+        patch("huggingface_hub.hf_hub_download", return_value=str(asset)),
+    ):
         source.write_checkpoint(target)
+    assert (target / "config.json").is_file()
+    assert (target / "tiktoken.model").is_file()
     reference = load_file(str(target / "model.safetensors"))
     assert len(reference) == len(source.metadata) == 183
     assert reference.keys() == {meta.name for meta in source.metadata}

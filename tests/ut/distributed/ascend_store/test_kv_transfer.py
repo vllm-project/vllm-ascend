@@ -61,6 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     LayerBatchBuilder,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.utils import vllm_version_is
 
 
 class FakeStore:
@@ -1462,7 +1463,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
 
         def sdk_get(keys, addresses, sizes, direction):
             batches.append((direction, len(keys)))
-            if len(batches) == 3:
+            if len(batches) == 4:
                 return [-3106]
             dst = host if direction == MmcDirect.COPY_G2H.value else device
             data = expected[0 if dst is host else 1]
@@ -1474,8 +1475,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
 
         backend.store.batch_get_into_layers.side_effect = sdk_get
         with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend."
-            "_HISPARSE_HOST_GET_MAX_BYTES",
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend._HISPARSE_GET_MAX_BYTES",
             16,
         ):
             for req_id in ("failed", "retry"):
@@ -1500,9 +1500,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
                 else:
                     assert host.raw[16:] == expected[0]
 
-        assert (
-            batches == [(MmcDirect.COPY_G2L.value, 2), (MmcDirect.COPY_G2H.value, 1), (MmcDirect.COPY_G2H.value, 1)] * 2
-        )
+        expected_batches = [(MmcDirect.COPY_G2L.value, 1)] * 2 + [(MmcDirect.COPY_G2H.value, 1)] * 2
+        assert batches == expected_batches * 2
         assert thread.request_queue.unfinished_tasks == 0
 
     def test_hybrid_receive_results_wait_for_all_ranks_and_report_once(self):
@@ -1555,6 +1554,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.connector = multi
         scheduler.requests = {"r1": request}
+        if not vllm_version_is("0.34.0"):
+            hisparse.connector_scheduler.requests = {"r1": request}
         scheduler._aborted_kv_loads = set()
         scheduler.deferred_loads = {}
         scheduler.finished_recving_kv_req_ids = set()
@@ -1652,6 +1653,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         if abort:
             with patch.object(scheduler, "_connector_finished", return_value=(False, None)):
                 scheduler.finish_requests("r1", RequestStatus.FINISHED_ABORTED)
+            if not vllm_version_is("0.34.0"):
+                hisparse.request_finished_all_groups(request, ([2], [3]))
             assert scheduler._aborted_kv_loads == {"r1"}
             cache_manager.free.assert_not_called()
             assert pool._async_loading_req_ids == {"r1"}
@@ -1664,8 +1667,10 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             scheduler._update_from_kv_xfer_finished(result)
         if any(rank_failures):
             publish.assert_not_called()
-        else:
+        elif vllm_version_is("0.34.0"):
             publish.assert_called_once_with("r1", 16)
+        else:
+            publish.assert_called_once_with("r1", 16, restore=not abort)
         assert not pool._async_loading_req_ids
         assert pool._failed_external_load_req_ids == ({"r1"} if any(rank_failures) and not abort else set())
         assert not coordinator._pending_imports
