@@ -311,7 +311,7 @@ def _projector(
     def exchange(destination, source, *, group):
         events.append("exchange")
         assert group is projector._parallel_o_proj.config.group.device_group
-        assert source.data_ptr() == projector._parallel_o_proj.all_gather_input.data_ptr()
+        assert source.data_ptr() == projector.peer_inputs[rank].data_ptr()
         assert destination.data_ptr() == projector._parallel_o_proj.all_gather_output.data_ptr()
         peers = projector.peer_inputs
         torch.testing.assert_close(source, peers[rank])
@@ -320,7 +320,7 @@ def _projector(
     def scatter(destination, source, *, group):
         events.append("scatter")
         assert group is projector._parallel_o_proj.config.group.device_group
-        assert source.data_ptr() == projector._parallel_o_proj.reduce_scatter_input.data_ptr()
+        assert source.data_ptr() == projector.last_partial_output.data_ptr()
         assert destination.data_ptr() == projector._parallel_o_proj.reduce_scatter_output.data_ptr()
         destination.copy_(reduce(source).chunk(world)[rank])
 
@@ -334,7 +334,13 @@ def _projector(
     monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", exchange)
     monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor", scatter)
     monkeypatch.setattr(dsa_cp.dsa_v1, "oproj_tp_enable", lambda: False)
-    monkeypatch.setattr(torch.ops.vllm, "unquantized_gemm", torch.nn.functional.linear, raising=False)
+
+    def project_output(value, weight, bias=None):
+        result = torch.nn.functional.linear(value, weight, bias)
+        projector.last_partial_output = result
+        return result
+
+    monkeypatch.setattr(torch.ops.vllm, "unquantized_gemm", project_output, raising=False)
     if sharding and decode_sharded:
         projector._parallel_o_proj._prepare_exchange_buffers(projector.vllm_config)
     return projector
