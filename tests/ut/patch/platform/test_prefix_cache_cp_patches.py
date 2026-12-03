@@ -1769,6 +1769,7 @@ def test_native_hybrid_cache_lookup_uses_mamba_group_dcp_size() -> None:
         block_hashes=hashes,
         num_prompt_tokens=mamba_block_size + 1,
         shared_prefix_boundary=None,
+        status=RequestStatus.RUNNING,
     )
     for manager in coordinator.single_type_managers:
         manager.allocate_new_blocks(request.request_id, mamba_block_size, mamba_block_size)
