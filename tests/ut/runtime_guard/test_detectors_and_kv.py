@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 from vllm_ascend.observability.runtime_guard.action.actions import ActionContext
@@ -233,18 +234,56 @@ def test_w1_1_run_after_sample_cpu_folds_store_only(tmp_path: Path):
     io.append_batch([rid], [[7]])
     snap = AfterSampleCpuSnapshot(
         req_ids=[rid],
-        has_nonempty_sampled=True,
+        output_ends={rid: 1},
         skip_req_ids=None,
     )
     mgr.run_after_sample_cpu(snap)
     # A second append is kept. The CPU path folds Store only, so seen matches.
     io.append_batch([rid], [[7]])
+    snap.output_ends = {rid: 2}
     mgr.run_after_sample_cpu(snap)
 
     st = RequestGuardStore.get().get_state(rid)
     assert st is not None
     assert len(st.output_token_ids) == 2
     assert mgr.get("token_repeat")._states[rid].content_tokens_seen == 2  # type: ignore[attr-defined]
+
+
+def test_delayed_repeat_job_only_scores_tokens_through_its_sample(tmp_path):
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+    RequestGuardStore.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c.json",
+        report_dir=tmp_path / "r",
+        ensure_file=True,
+        hot_reload=False,
+        startup_overlay={"detector": {"token_repeat": {"enabled": True}}},
+    )
+    runner = SimpleNamespace(tp_rank=0, requests={"A": SimpleNamespace(prompt_token_ids=[2], block_ids=([3],))})
+    mgr = DetectorManager(runtime_config=cfg, runner=runner)
+    mgr.apply_runtime_config()
+    samples = []
+    for token in [41] * 32 + [99]:
+        _, snap = mgr.after_sample_hot_path([[token]], ["A"])
+        assert snap is not None
+        samples.append(snap)
+    for snap in samples[:31]:
+        assert mgr.run_after_sample_cpu(snap) == []
+    (alert,) = mgr.run_after_sample_cpu(samples[31])
+    assert alert.req_id == "A" and alert.detail["content_tokens_seen"] == 32
+    proc = object.__new__(RuntimeGuardProcessor)
+    proc.runner = runner
+    proc.runtime_config = _dump_rc(tmp_path, report_save_sensitive_info=lambda: True)
+    proc._last_input_batch = None
+    proc._scheduler_output_for_step = None
+    proc.action_executor = MagicMock()
+    proc.wave_tracker = SimpleNamespace(current_wave=lambda: 33)
+    proc._handle_alert(alert, arm_wave=32)
+    detail = proc.action_executor.handle.call_args.kwargs["detail"]
+    assert detail["output_token_ids"] == [41] * 32
+    assert detail["output_token_count"] == 32
 
 
 def test_slice_blocks_selects_requested_and_empty():
@@ -349,7 +388,7 @@ def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path):
     assert rows == [[1], [2, 3, 4, 5], []]
     estimate = reader.estimate_dump_bytes(manager_block_ids_by_group=rows)
     state.block_ids[0].append(6)
-    state.block_ids[1].clear()
+    state.block_ids[1].append(7)
     state.block_ids[2].append(7)
     proc = SimpleNamespace(
         runner=runner,
@@ -367,6 +406,187 @@ def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path):
     assert values == {"A": [1], "B": [102, 103, 104, 105]}
     info = json.loads(next(tmp_path.rglob("request_info.json")).read_text(encoding="utf-8"))
     assert info["manager_block_ids_by_group"] == rows
+
+    # A flat group-0 record cannot establish which other groups were armed.
+    flat_job = {**job, "wave": 8, "block_ids": [1]}
+    del flat_job["manager_block_ids_by_group"]
+    RuntimeGuardProcessor._run_kv_dumps(proc, [flat_job])
+    shard_dir = tmp_path / "token_repeat" / "r1" / "wave_8"
+    assert not list(shard_dir.rglob("*.pt"))
+    skipped = json.loads(next(shard_dir.rglob("dump_skipped.json")).read_text(encoding="utf-8"))
+    assert skipped["reason"] == "empty_block_ids"
+
+
+@pytest.mark.parametrize("cross_wave", [False, True])
+def test_delayed_dump_records_when_each_block_table_was_read(tmp_path, monkeypatch, cross_wave):
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.dump import request_manager_blocks
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.state import WaveTracker
+
+    tracker = WaveTracker()
+    for _ in range(32):
+        tracker.advance()
+    state = SimpleNamespace(block_ids=([1], [3]))
+    runner = SimpleNamespace(
+        requests={"A": state},
+        runtime_guard=MagicMock(),
+        block_tables=SimpleNamespace(blocks_per_kv_block=1),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=[n]) for n in ("target", "draft")]
+        ),
+        kv_caches={"target": torch.tensor([[0], [111], [222]]), "draft": torch.arange(5).reshape(5, 1)},
+    )
+    reader = KvCacheReader(runner)
+    alert = Incident(incident_type="token_repeat", req_id="A", wave=tracker.current_wave(), block_ids=[1])
+    tracker.advance()
+    state.block_ids = ([2], [4])
+    if cross_wave:
+
+        def read_across_wave(*args, **kwargs):
+            rows = request_manager_blocks(*args, **kwargs)
+            tracker.advance()
+            return rows
+
+        monkeypatch.setattr(
+            "vllm_ascend.observability.runtime_guard.action.actions.request_manager_blocks", read_across_wave
+        )
+    ctx = _dump_ctx(tmp_path=tmp_path, incident=alert, runner=runner, kv_reader=reader)
+    ctx.wave_tracker = tracker
+    DumpKvAction().run(ctx)
+    job = runner.runtime_guard.queue_kv_dump.call_args.args[0]
+    tracker.advance()
+    proc = SimpleNamespace(
+        runner=runner,
+        runtime_config=ctx.runtime_config,
+        quota=ctx.quota,
+        wave_tracker=tracker,
+        action_executor=SimpleNamespace(_kv_reader=reader, submit_heavy=None),
+    )
+    RuntimeGuardProcessor._run_kv_dumps(proc, [job])
+    directory = tmp_path / "token_repeat" / "A" / "wave_32"
+    info = json.loads((directory / "request_info.json").read_text(encoding="utf-8"))
+    assert (info["dump_arm_wave"], info["dump_block_table_wave"], info["manager_block_ids_by_group"]) == (
+        32,
+        33,
+        [[2], [4]],
+    )
+    assert info["detail"]["block_ids"] == info["block_ids"] == [2]
+    assert info.get("dump_block_table_end_wave") == (34 if cross_wave else None)
+    shards = [torch.load(path, weights_only=True) for path in directory.rglob("*.pt")]
+    assert {s["layer"]: (s["block_ids"], s["tensor"].item()) for s in shards} == {
+        "target": ([2], 222),
+        "draft": ([4], 4),
+    }
+    for shard in shards:
+        assert (shard["dump_arm_wave"], shard["dump_block_table_wave"]) == (32, 33)
+        assert shard.get("dump_block_table_end_wave") == info.get("dump_block_table_end_wave")
+        assert shard["dump_copy_wave"] == (35 if cross_wave else 34)
+
+
+def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(tmp_path):
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    pages = torch.arange(6).reshape(6, 1)
+    batch = SimpleNamespace(req_ids=["B", "A"], idx_mapping_np=[0, 1])
+    states = SimpleNamespace(
+        req_id_to_index={"B": 0, "A": 1},
+        prompt_len=SimpleNamespace(np=[1, 1]),
+        total_len=SimpleNamespace(gpu=torch.tensor([33, 33])),
+        all_token_ids=SimpleNamespace(gpu=torch.tensor([[201] + [77] * 32, [101] + [41] * 32])),
+    )
+    runner = SimpleNamespace(
+        req_states=states,
+        block_tables=SimpleNamespace(
+            blocks_per_kv_block=1,
+            num_blocks=SimpleNamespace(np=torch.ones((1, 2), dtype=torch.int32)),
+            block_tables=[SimpleNamespace(np=torch.tensor([[4], [2]]))],
+        ),
+        kv_caches={"L0": pages},
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["L0"])]),
+        runtime_guard=MagicMock(),
+    )
+    # A was batch row 0 when it triggered. The next batch already has B there.
+    alert = TokenRepeatDetector().check_one(0, "A", [41] * 32)
+    assert alert is not None
+    proc = object.__new__(RuntimeGuardProcessor)
+    proc.runner = runner
+    proc._last_input_batch = batch
+    proc._scheduler_output_for_step = None
+    proc.runtime_config = _dump_rc(tmp_path, report_save_sensitive_info=lambda: True)
+    proc.wave_tracker = SimpleNamespace(current_wave=lambda: 8)
+    reader = KvCacheReader(runner)
+    proc.action_executor = MagicMock()
+    proc.action_executor._kv_reader = reader
+    proc.action_executor.submit_heavy = None
+    proc.quota = MagicMock()
+    proc._handle_alert(alert, arm_wave=7)
+    detail = proc.action_executor.handle.call_args.kwargs["detail"]
+    DumpKvAction().run(
+        _dump_ctx(
+            tmp_path=tmp_path,
+            runner=runner,
+            incident=alert,
+            kv_reader=reader,
+            detail=detail,
+            rc=proc.runtime_config,
+            quota=proc.quota,
+        )
+    )
+    queued = runner.runtime_guard.queue_kv_dump.call_args.args[0]
+    proc._run_kv_dumps([queued, {**queued, "wave": 8}])
+    arm_dir = tmp_path / "token_repeat" / "A" / "wave_7"
+    info = json.loads((arm_dir / "request_info.json").read_text(encoding="utf-8"))
+    shard = torch.load(next(arm_dir.rglob("*.pt")), weights_only=True)
+    assert len(list((arm_dir.parent / "wave_8").rglob("*.pt"))) == 1
+    assert (info["req_id"], shard["req_id"]) == ("A", "A")
+    assert (
+        info["detail"]["prompt_token_ids"],
+        info["detail"]["output_token_ids"],
+        shard["block_ids"],
+        shard["tensor"].flatten().tolist(),
+    ) == ([101], [41] * 32, [2], [2])
+    assert info["detail"]["recent_token_ids"] == [41] * 32
+    assert info["manager_block_ids_by_group"] == [[2]]
+    assert (shard["dump_arm_wave"], shard["dump_copy_wave"]) == (7, 8)
+
+    # Between arm and D2H, A can keep its request id but lose these pages
+    # after preemption, or finish and have its persistent slot reused.
+    runner.block_tables.block_tables[0].np[1, 0] = 3
+    pages[2] = 99
+    proc._run_kv_dumps([{**queued, "wave": 9}])
+    del states.req_id_to_index["A"]
+    proc._run_kv_dumps([{**queued, "wave": 10}])
+    for wave in (9, 10):
+        directory = tmp_path / "token_repeat" / "A" / f"wave_{wave}"
+        assert not list(directory.rglob("*.pt"))
+        skipped = json.loads(next(directory.rglob("dump_skipped.json")).read_text(encoding="utf-8"))
+        assert skipped["reason"] == "request_blocks_unverified"
+
+
+def test_released_request_cannot_dump_a_reused_state_slot():
+    from vllm_ascend.observability.runtime_guard.dump import block_ids_for_request
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(
+            req_id_to_index={"live": 0},
+            prompt_len=SimpleNamespace(np=[1]),
+            all_token_ids=SimpleNamespace(gpu=torch.tensor([[73, 74]])),
+            total_len=SimpleNamespace(gpu=torch.tensor([2])),
+        ),
+        block_tables=SimpleNamespace(
+            num_blocks=SimpleNamespace(np=torch.tensor([[1]])),
+            block_tables=[SimpleNamespace(np=torch.tensor([[4]]))],
+        ),
+    )
+    retired = SimpleNamespace(req_ids=["retired"], idx_mapping_np=[0])
+    assert block_ids_for_request(runner, "retired", 0, input_batch=retired) == []
+    snap = RequestIoSnapshotManager.get().snapshot(runner, "retired", 0, include_token_ids=True, use_cache=False)
+    assert (snap.prompt_token_count, snap.output_token_count) == (0, 0)
 
 
 def test_draft_layer_in_non_zero_group_uses_that_group(tmp_path: Path):
@@ -698,6 +918,38 @@ def test_kv_source_prefers_forward_context_tuple_parts(tmp_path: Path):
     assert torch.equal(snaps[0].payload["tensor"][0], k[1])
 
 
+def test_partial_forward_context_dumps_draft_from_named_cache(tmp_path: Path):
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    target = torch.arange(16).reshape(4, 4)
+    draft_k, draft_v = target + 100, target + 200
+    runner = SimpleNamespace(
+        requests={"A": SimpleNamespace(block_ids=([0], [3]))},
+        compilation_config=SimpleNamespace(static_forward_context={"target.attn": SimpleNamespace(kv_cache=target)}),
+        kv_caches_by_layer={"target.attn": target, "draft.attn": (draft_k, draft_v)},
+        kv_caches=[target, draft_k, draft_v],
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["target.attn"]), SimpleNamespace(layer_names=["draft.attn"])]
+        ),
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1, 1]),
+    )
+    reader = KvCacheReader(runner)
+    snapshots = reader.snapshot_request_blocks(req_id="A", block_ids=[0], out_dir=tmp_path)
+    expected = {
+        "target.attn": ("static_forward_context", 0, 0, target),
+        "draft.attn[0]": ("kv_caches_by_layer", 1, 3, draft_k),
+        "draft.attn[1]": ("kv_caches_by_layer", 1, 3, draft_v),
+    }
+    assert len(snapshots) == len(expected)
+    assert {snap.payload["layer"] for snap in snapshots} == expected.keys()
+    for snap in snapshots:
+        data = snap.payload
+        source, group, block, tensor = expected[data["layer"]]
+        assert (data["req_id"], data["source"]) == ("A", source)
+        assert (data["kv_cache_group"], data["block_ids"]) == (group, [block])
+        assert torch.equal(data["tensor"], tensor[block : block + 1])
+
+
 def test_snapshot_skips_empty_block_ids(tmp_path: Path):
     runner = SimpleNamespace(
         kv_caches={"layers.0": torch.randn(8, 16, 4)},
@@ -875,6 +1127,7 @@ def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
                 req_id="r1",
                 block_ids=[0],
                 wave=3,
+                block_ids_read_waves=(4, 4),
             ),
             runner=runner,
             rank_tag="dp0_tp0_pp0_pcp0_dcp0",
@@ -884,7 +1137,8 @@ def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
         guard.queue_kv_dump.assert_called_once()
         job = guard.queue_kv_dump.call_args.args[0]
         assert job["request_finished_at_dump"] is True
-        assert job["block_ids"] == [0]
+        assert job["dump_block_table_wave"] == 4
+        assert job["manager_block_ids_by_group"] == [[0]]
         info = tmp_path / "token_repeat" / "r1" / "wave_3" / "request_info.json"
         assert info.is_file()
         data = json.loads(info.read_text(encoding="utf-8"))
@@ -1041,8 +1295,8 @@ def test_dump_kv_writes_skipped_when_no_targets(tmp_path, monkeypatch):
         RequestGuardStore.reset_for_tests()
 
 
-def test_dump_kv_all_requests_enumerates_local_batch(tmp_path, monkeypatch):
-    """scope=all_requests lists live reqs via iter_local_request_rows."""
+def test_dump_kv_all_requests_enumerates_local_batch(tmp_path):
+    """Each target's JSON and tensor shards must describe the same request."""
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
@@ -1057,21 +1311,25 @@ def test_dump_kv_all_requests_enumerates_local_batch(tmp_path, monkeypatch):
             dcp_size=1,
             runtime_guard=guard,
             input_batch=SimpleNamespace(req_ids=["r1", "r2"]),
-        )
-        monkeypatch.setattr(
-            "vllm_ascend.observability.runtime_guard.dump.block_ids_for_request",
-            lambda _runner, req_id, req_idx=None, **kw: [0] if req_id == "r1" else [1, 2],
+            requests={
+                "r1": SimpleNamespace(prompt_token_ids=[101], output_token_ids=[11], block_ids=([1],)),
+                "r2": SimpleNamespace(prompt_token_ids=[202], output_token_ids=[22, 23], block_ids=([2],)),
+            },
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["L0"])]),
+            kv_caches={"L0": torch.tensor([[0], [11], [22]])},
+            block_tables=SimpleNamespace(blocks_per_kv_block=1),
         )
         ctx = _dump_ctx(
             tmp_path=tmp_path,
             incident=Incident(
                 incident_type="token_repeat",
                 req_id="r1",
-                block_ids=[0],
+                block_ids=[1],
                 consume_quota=True,
             ),
             runner=runner,
-            detail={"repeat_sum": 1},
+            rc=_dump_rc(tmp_path, report_save_sensitive_info=lambda: True),
+            detail={"repeat_sum": 1, "prompt_token_ids": [101], "output_token_ids": [11], "recent_token_ids": [11]},
             action_overrides={"dump_kv": {"scope": "all_requests"}},
         )
         DumpKvAction().run(ctx)
@@ -1080,8 +1338,27 @@ def test_dump_kv_all_requests_enumerates_local_batch(tmp_path, monkeypatch):
         assert req_ids == {"r1", "r2"}
         arm_ids = {c.args[0]["arm_id"] for c in guard.queue_kv_dump.call_args_list}
         assert len(arm_ids) == 1
-        assert (tmp_path / "token_repeat" / "r1" / "wave_unknown" / "request_info.json").is_file()
-        assert (tmp_path / "token_repeat" / "r2" / "wave_unknown" / "request_info.json").is_file()
+        from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+        proc = SimpleNamespace(
+            runner=runner,
+            runtime_config=ctx.runtime_config,
+            quota=ctx.quota,
+            action_executor=SimpleNamespace(_kv_reader=KvCacheReader(runner), submit_heavy=None),
+            wave_tracker=SimpleNamespace(current_wave=lambda: 1),
+        )
+        RuntimeGuardProcessor._run_kv_dumps(proc, [c.args[0] for c in guard.queue_kv_dump.call_args_list])
+        for rid, prompt, output, page in (("r1", [101], [11], 1), ("r2", [202], [22, 23], 2)):
+            directory = tmp_path / "token_repeat" / rid / "wave_unknown"
+            info = json.loads((directory / "request_info.json").read_text(encoding="utf-8"))
+            shard = torch.load(next(directory.rglob("*.pt")), weights_only=True)
+            assert info["req_id"] == shard["req_id"] == rid
+            assert shard["block_ids"] == [page]
+            assert shard["tensor"].item() == output[0]
+            assert info["detail"]["prompt_token_ids"] == prompt
+            assert info["detail"]["output_token_ids"] == output
+            if rid == "r2":
+                assert "repeat_sum" not in info["detail"] and "recent_token_ids" not in info["detail"]
     finally:
         RequestGuardStore.reset_for_tests()
 

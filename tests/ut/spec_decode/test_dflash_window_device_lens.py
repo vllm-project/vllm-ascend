@@ -48,6 +48,7 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
     layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendMLABackend)
 
     spec = _spec([0])
+    spec.context_kv_only = False
     spec.device = torch.device("cpu")
     spec.max_num_tokens = 8
     spec.draft_kv_cache_group_ids = [0]
@@ -65,16 +66,18 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
         ]
         for name, state in states.items()
     ]
-    monkeypatch.setattr(dflash_speculator_module, "detect_draft_attn_architecture", lambda _: ("MLA", band, False))
+    monkeypatch.setattr(
+        dflash_speculator_module, "detect_draft_attn_architecture", lambda _groups, **_kwargs: ("MLA", band, False)
+    )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[*layers, "target"])])
-    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *args: None)
+    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(dflash_speculator_module, "get_layers_from_vllm_config", lambda *args: layers)
 
     if error:
         with pytest.raises(ValueError, match=error):
-            spec.set_attn(None, cache, None, None, None)
+            spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
     else:
-        spec.set_attn(None, cache, None, None, None)
+        spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
         assert spec._windowed_fia_layers == (() if band else ("window",))
         assert spec._windowed_flashmla_builders == ((states["window"],) if band else ())
 
