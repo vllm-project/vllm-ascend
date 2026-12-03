@@ -185,11 +185,6 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
-        set +u
-        source /usr/local/Ascend/cann/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-        set -u
-
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
@@ -199,7 +194,6 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -238,7 +232,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --served-model-name kimi-k3.1-pro \
             --max-model-len 204800 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 12 \
+            --max-num-seqs 32 \
             --enforce-eager \
             --trust-remote-code \
             --gpu-memory-utilization 0.90 \
@@ -310,11 +304,6 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
 
-        set +u
-        source /usr/local/Ascend/cann/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-        set -u
-
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
@@ -322,7 +311,6 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export HCCL_BUFFSIZE=1024
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -357,7 +345,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --served-model-name kimi-k3.1-pro \
             --max-model-len 204800 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 2 \
+            --max-num-seqs 32 \
             --trust-remote-code \
             --gpu-memory-utilization 0.80 \
             --kv-cache-dtype int8 \
@@ -750,7 +738,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | `--block-size` | `768` | `768` |
     | `--cp-kv-cache-interleave-size` | `768` | `768` |
     | `--max-num-batched-tokens` | `8192` | `8192` |
-    | `--max-num-seqs` | `12` | `2` |
+    | `--max-num-seqs` | `32` | `32` |
     | `HCCL_BUFFSIZE` | `2048` | `1024` |
     | `HCCL_OP_EXPANSION_MODE` | Unset | `AIV` |
     | `--max-model-len` | `204800` | `204800` |
@@ -894,11 +882,6 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
-        set +u
-        source /usr/local/Ascend/cann/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-        set -u
-
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
@@ -908,7 +891,6 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -947,7 +929,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 12 \
+            --max-num-seqs 32 \
             --enforce-eager \
             --trust-remote-code \
             --gpu-memory-utilization 0.90 \
@@ -1011,11 +993,6 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
 
-        set +u
-        source /usr/local/Ascend/cann/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-        set -u
-
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
@@ -1023,7 +1000,6 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         export HCCL_BUFFSIZE=1024
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -1058,7 +1034,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 2 \
+            --max-num-seqs 32 \
             --trust-remote-code \
             --gpu-memory-utilization 0.80 \
             --kv-cache-dtype int8 \
@@ -1365,7 +1341,7 @@ Both pooled examples use one Prefill instance on P0–P3 and one Decode instance
 
 The pooling flow differs by platform: A3 uses a separate MetaService, eight standalone MemCache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
 
-The supplied A3 reference uses **DP1 / PP4 / PCP16 / TP1 / DCP16** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark, and layerwise pool transfer (`use_layerwise=true`). The pooled example uses a separate MetaService host and one 1 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
+The supplied A3 reference uses **DP1 / PP4 / PCP16 / TP1 / DCP16** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, and DSpark. Layerwise pool transfer is enabled on Prefill (`use_layerwise=true`) and disabled on Decode (`use_layerwise=false`). The pooled example uses a separate MetaService host and one 1 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
 
 These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the [pooled PD engine templates in the Kimi K3 guide](Kimi-K3.md#545-create-the-pooled-vllm-engine-templates) are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
 
@@ -1570,11 +1546,6 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
-        set +u
-        source /usr/local/Ascend/cann/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-        set -u
-
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
@@ -1584,7 +1555,6 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
         source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
         export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
@@ -1694,11 +1664,6 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
 
-        set +u
-        source /usr/local/Ascend/cann/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-        set -u
-
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
@@ -1706,7 +1671,6 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export HCCL_OP_EXPANSION_MODE=AIV
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
         source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
         export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
@@ -1790,7 +1754,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                     "kv_connector_extra_config": {
                       "backend": "memcache",
                       "lookup_rpc_port": "<DECODE_LOOKUP_RPC_PORT>",
-                      "use_layerwise": true
+                      "use_layerwise": false
                     }
                   }
                 ]
@@ -2146,10 +2110,10 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     | Shared-expert DP | `false` | Not explicitly set |
     | Shared-expert overlap / MLAPO | `false` / not explicitly set | `true / true` |
     | Allocator expandable segments | `True` | `False` |
-    | Pool backend / layerwise | `memcache / true` | `memcache / true` |
+    | Pool backend / layerwise | `memcache / true` | `memcache / false` |
     | Pool role | `kv_producer` | `kv_consumer` |
 
-    The pooled reference has different sequence limits from the basic A3 templates. Keep the pooled template's settings together rather than replacing only the connector in [Section 5.1](#51-pd-deployment).
+    Use the pooled template's engine and connector settings together when adapting the basic deployment in [Section 5.1](#51-pd-deployment).
 
 === "950DT Products"
 
@@ -2181,7 +2145,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     For the eight-provider 1 GiB reference, expect eight DRAM segments of 1GiB and a total of 8GiB. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
 
-    After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, `use_layerwise=true`, and the client `MMC_LOCAL_CONFIG_PATH`. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
+    After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, and the client `MMC_LOCAL_CONFIG_PATH`. Confirm `use_layerwise=true` on Prefill and `use_layerwise=false` on Decode. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
 
     Validate model-side pool reuse, output correctness, and accuracy before recording the deployment as accepted. Measure performance separately with the same runtime, topology, and cache state. Starting the provider or passing `bash -n` does not establish those results.
 
