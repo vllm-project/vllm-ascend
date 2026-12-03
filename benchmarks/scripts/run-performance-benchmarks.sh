@@ -72,6 +72,7 @@ stop_benchmark_server() {
 
 wait_for_server() {
   local server_pid=$1
+  local server_port=$2
   local waited=0
   local timeout_sec=1200
 
@@ -80,7 +81,7 @@ wait_for_server() {
       echo "vLLM server exited before becoming healthy." >&2
       return 1
     fi
-    if curl --fail --silent --max-time 1 http://localhost:8000/health > /dev/null; then
+    if curl --fail --silent --max-time 1 "http://localhost:${server_port}/health" > /dev/null; then
       return 0
     fi
     echo "Waiting for vllm server to start..."
@@ -230,6 +231,8 @@ run_serving_tests() {
     # get client and server arguments
     server_params=$(echo "$params" | jq -r '.server_parameters')
     client_params=$(echo "$params" | jq -r '.client_parameters')
+    local server_port
+    server_port=$(jq -r '.port // 8000' <<< "$server_params")
     server_args=$(json2args "$server_params")
     client_args=$(json2args "$client_params")
     qps_list=$(echo "$params" | jq -r '.qps_list')
@@ -255,7 +258,7 @@ run_serving_tests() {
     server_pid=$!
 
     # wait until the server is alive
-    if wait_for_server "$server_pid"; then
+    if wait_for_server "$server_pid" "$server_port"; then
       echo ""
       echo "vllm server is up and running."
     else
