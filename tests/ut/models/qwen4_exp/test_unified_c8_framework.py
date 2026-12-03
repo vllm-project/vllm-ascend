@@ -276,3 +276,118 @@ def test_mxfp8_owner_and_reassigned_page_v_scale_restore(monkeypatch) -> None:
     builder.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False))
     assert builder.uses_c8_cache() and builder.uses_prefill_union()
     assert KVCacheGroupSpec(["a"], builder.kv_cache_spec).layer_names == ["a"]
+
+
+def test_a3_int8_c8_framework_hooks_and_todo_stubs(monkeypatch) -> None:
+    from vllm_ascend.models.qwen4_exp import int8_c8_backend as backend
+    from vllm_ascend.models.qwen4_exp import lightning_indexer as li_mod
+    from vllm_ascend.models.qwen4_exp import qsa, union_layout
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
+    from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
+        materialize_int8_union_pages,
+        uses_request_superset_pages,
+    )
+
+    # 1. Step-level Union superset bounds & cross-layer step_layouts cache on padded block_table.
+    lengths_cpu = torch.tensor([131072] * 20, dtype=torch.int32)
+    cols, superset_ok = union_layout.active_superset_page_bounds(lengths_cpu, 20, 1120)
+    assert cols == 1024 and superset_ok is True
+    padded_table = torch.zeros(20, 1120, dtype=torch.int32)
+    large_indices = torch.zeros(635, 515, dtype=torch.int32)
+    tiny_indices = torch.zeros(8, 515, dtype=torch.int32)
+    assert uses_request_superset_pages(large_indices, padded_table, 0, superset_page_budget_ok=True) is True
+    assert uses_request_superset_pages(tiny_indices, padded_table, 0, superset_page_budget_ok=True) is False
+
+    monkeypatch.setattr(
+        union_layout,
+        "prepare_union_pages",
+        lambda num_pages, slots, *a, **kw: (
+            torch.tensor([0], dtype=torch.int64),
+            torch.zeros(slots.numel(), dtype=torch.int64),
+            torch.zeros(num_pages, dtype=torch.int32),
+        ),
+    )
+    plan = build_qsa_request_plan(torch.tensor([0, 635], dtype=torch.int32), 635, torch.tensor([True]))
+    step_layouts: dict = {}
+    slots = torch.arange(635, dtype=torch.int64)
+    pos_req = torch.zeros(635, dtype=torch.int32)
+    l1 = union_layout.prepare_union_layout(
+        1024,
+        slots,
+        large_indices,
+        pos_req,
+        lengths_cpu[:1],
+        pos_req,
+        padded_table[:1],
+        plan,
+        None,
+        step_layouts=step_layouts,
+        active_table_cols=cols,
+        superset_page_budget_ok=True,
+    )
+    l2 = union_layout.prepare_union_layout(
+        1024,
+        slots,
+        large_indices,
+        pos_req,
+        lengths_cpu[:1],
+        pos_req,
+        padded_table[:1],
+        plan,
+        None,
+        step_layouts=step_layouts,
+        active_table_cols=cols,
+        superset_page_budget_ok=True,
+    )
+    assert l1 is l2
+
+    # 2. MetadataBuilder wires step_layouts bounds on prefill and skips single-token qsa_request_cu_q on decode.
+    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    builder.kv_cache_spec = QSAInt8C8Spec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.int8)
+    builder.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False))
+    monkeypatch.setattr(
+        qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda self, *a, **k: SimpleNamespace(block_table=padded_table, num_actual_tokens=635),
+    )
+    prefill_common = SimpleNamespace(
+        pcp_context=None,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([True] * 20),
+        query_start_loc_cpu=torch.linspace(0, 635, 21, dtype=torch.int32),
+        num_actual_tokens=635,
+        num_reqs=20,
+        seq_lens_cpu_upper_bound=lengths_cpu,
+    )
+    pmeta = builder.build(0, cast(Any, prefill_common))
+    assert pmeta.qsa_step_union_layouts == {}
+    assert pmeta.qsa_step_union_active_cols == 1024
+    assert pmeta.qsa_step_union_superset_ok is True
+
+    monkeypatch.setattr(
+        qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda self, *a, **k: SimpleNamespace(block_table=torch.zeros(2, 4, dtype=torch.int32), num_actual_tokens=2),
+    )
+    decode_common = SimpleNamespace(
+        pcp_context=None,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([False, False]),
+        query_start_loc_cpu=torch.tensor([0, 1, 2], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        num_actual_tokens=2,
+        num_reqs=2,
+    )
+    dmeta = builder.build(0, cast(Any, decode_common))
+    assert not hasattr(dmeta, "qsa_request_cu_q")
+
+    # 3. Kernel/operator implementation entry points remain explicit TODO(A2/A3) stubs.
+    t = torch.zeros(1)
+    with pytest.raises(NotImplementedError, match="TODO"):
+        backend.store_qsa_int8_c8_kv_rows(t, t, t, t, t, t, t)
+    with pytest.raises(NotImplementedError, match="TODO"):
+        backend.qsa_int8_c8_attention(t, t, t, t, t, t, t, t, t, t, t, key_scales=t)
+    with pytest.raises(NotImplementedError, match="TODO"):
+        li_mod.qsa_select_paged_tokens_int8_v2(t, t, cast(Any, decode_common), 2048, 4)
+    with pytest.raises(NotImplementedError, match="TODO"):
+        materialize_int8_union_pages((t, t, t), (t, t), t, t, v_scale=t)

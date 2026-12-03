@@ -4,6 +4,13 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+_SPARSE_MARK_ELEMENT_THRESHOLD = 16384
+_REQUEST_SUPERSET_PAGE_LIMIT = 4096
+# Prefix-cached 128K prefill batches can schedule 16-32 requests whose logical
+# page sums exceed 4096 while their shared prefix deduplicates to ~1K-3K
+# physical pages inside `_mark_request_pages`.
+_ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT = 32768
+
 
 @triton.jit
 def _mark_pages(
@@ -112,13 +119,48 @@ def _scatter_current(destinations, k, v, out_k, out_v, kr, vr, kc, vc, DIM: tl.c
     tl.store(out_v + dest * DIM + col, tl.load(v + row * vr + col * vc, mask, other=0), mask)
 
 
-def prepare_union_pages(num_pages, slots, indices, positions, lengths, requests, table, request_page_limit):
+def uses_request_superset_pages(
+    indices: torch.Tensor,
+    table: torch.Tensor,
+    request_page_limit: int = 0,
+    *,
+    superset_page_budget_ok: bool = False,
+) -> bool:
+    """Return whether union page marking ignores per-layer sparse indices."""
+    groups = indices.shape[1] - 3
+    return bool(request_page_limit) or (
+        indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD
+        and (superset_page_budget_ok or 0 < table.shape[0] * table.shape[1] <= _REQUEST_SUPERSET_PAGE_LIMIT)
+    )
+
+
+def prepare_union_pages(
+    num_pages,
+    slots,
+    indices,
+    positions,
+    lengths,
+    requests,
+    table,
+    request_page_limit,
+    *,
+    active_table_cols: int = 0,
+    superset_page_budget_ok: bool = False,
+):
     if num_pages <= 0:
         raise ValueError("Union page pool must be nonempty")
     groups = indices.shape[1] - 3
     used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)
-    if request_page_limit:
-        cols = min(request_page_limit, table.shape[1])
+    use_request_superset = uses_request_superset_pages(
+        indices,
+        table,
+        request_page_limit,
+        superset_page_budget_ok=superset_page_budget_ok,
+    )
+    if use_request_superset:
+        cols = min(request_page_limit, table.shape[1]) if request_page_limit else table.shape[1]
+        if active_table_cols > 0:
+            cols = min(cols, active_table_cols)
         if table.shape[0] > 0 and cols > 0:
             _mark_request_pages[(table.shape[0], triton.cdiv(cols, 64))](
                 table,
@@ -131,9 +173,8 @@ def prepare_union_pages(num_pages, slots, indices, positions, lengths, requests,
                 TILE=64,
             )
     elif indices.shape[0] > 0 and table.shape[0] > 0 and table.shape[1] > 0 and groups > 0:
-        # TODO(A2/A3): For large sparse prefill chunks without host_block_geometry
-        # (rows * groups >= 16384), add bounded request-superset / vectorized page
-        # marking fallback from #23497 to avoid conflicting GM scatters on A2/A3.
+        # TODO(A2/A3): Add non-conflicting sparse fallback for extreme batches
+        # exceeding `_ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT` without `host_block_geometry`.
         _mark_pages[(indices.shape[0],)](
             indices,
             positions.contiguous(),

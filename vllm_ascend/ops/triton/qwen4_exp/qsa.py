@@ -418,6 +418,9 @@ def can_fuse_qsa_compress_norm_store(
     """
     if raw_keys.dtype != torch.bfloat16:
         return False
+    # TODO(A2/A3): Extend `compressed_cache` check to accept 132-byte `torch.int8`
+    # indexer pages (`(1, _FUSED_INDEX_HEAD_DIM + INT8_C8_SCALE_BYTES)`) once
+    # `_compress_qsa_groups_kernel(..., FUSE_C8_STORE=True)` is filled in.
     return (
         raw_keys.ndim == 3
         and raw_keys.shape[1:] == (1, _FUSED_INDEX_HEAD_DIM)

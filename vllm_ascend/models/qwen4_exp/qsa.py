@@ -88,7 +88,7 @@ from .lightning_indexer import (
     quantize_indexer_rows,
 )
 from .topk_buffer import share_topk_buffer
-from .union_layout import fits_dense_page_budget, prepare_union_layout
+from .union_layout import active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 from .union_page_map import IncompleteUnionPageTable, collect_union_pages
 
 if TYPE_CHECKING:
@@ -460,9 +460,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             getattr(self, "qsa_indexer_format", None) is QSAIndexerFormat.INT8_DYNAMIC
             or compressed_cache.dtype == torch.int8
         )
-        if not (fp8_quantized or int8_quantized) and self._fused_norm_rope_eligible(
-            token_k, positions, compressed_cache
-        ):
+        if not fp8_quantized and self._fused_norm_rope_eligible(token_k, positions, compressed_cache):
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(token_k)  # noqa: SLF001
             qsa_compress_groups_with_ratio(
                 token_k[:num_tokens],
@@ -665,6 +663,14 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             if kv_format in (QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8):
                 if current_kv is None:
                     raise ValueError("C8 Union prefill requires current K/V")
+                layout_kwargs: dict[str, Any] = {
+                    "step_layouts": getattr(attn_metadata, "qsa_step_union_layouts", None),
+                }
+                active_table_cols = getattr(attn_metadata, "qsa_step_union_active_cols", 0)
+                if active_table_cols:
+                    layout_kwargs["active_table_cols"] = active_table_cols
+                if getattr(attn_metadata, "qsa_step_union_superset_ok", False):
+                    layout_kwargs["superset_page_budget_ok"] = True
                 layout = prepare_union_layout(
                     kv_cache[0].shape[0],
                     attn_metadata.slot_mapping,
@@ -676,6 +682,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     request_plan,
                     getattr(attn_metadata, "qsa_dense_page_layouts", None),
                     getattr(attn_metadata, "qsa_host_pages", None),
+                    **layout_kwargs,
                 )
                 table, request_plan = layout.block_table, layout.request_plan
                 v_scale = layer.fa_v.scale if kv_format is QSAKVCacheFormat.INT8_C8 else None
@@ -702,6 +709,10 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             reuse_selection = getattr(layer.indexer, "skip_topk", False)
             prepared_metadata = None if reuse_selection else getattr(attn_metadata, "qsa_c8_gbsa_metadata", None)
             cu_q = getattr(attn_metadata, "qsa_request_cu_q", None) if prepared_metadata is not None else None
+            used_q = getattr(attn_metadata, "qsa_c8_used_q", None) if prepared_metadata is not None else None
+            has_visible = getattr(attn_metadata, "qsa_c8_has_visible", None) if prepared_metadata is not None else None
+            if has_visible is not None and has_visible.shape[0] != num_tokens:
+                has_visible = None
             return qsa_int8_c8_attention(
                 query[:num_tokens],
                 key_cache,
@@ -719,6 +730,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 prepared_metadata=prepared_metadata,
                 query_start_loc=cu_q,
                 max_query_len=max(getattr(attn_metadata, "max_query_len", 1), 1) if cu_q is not None else 1,
+                used_q=used_q,
+                has_visible=has_visible,
             )
 
         scales: dict[str, torch.Tensor] = {}
@@ -933,6 +946,18 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             # pages. The indexer and the Union mask still select the exact groups.
             n = common_attn_metadata.num_reqs
             lengths_bound = common_attn_metadata.seq_lens_cpu_upper_bound
+            if pcp_context is None:
+                metadata.qsa_step_union_layouts = {}
+            if n == metadata.block_table.shape[0]:
+                active_cols, superset_ok = active_superset_page_bounds(
+                    lengths_bound,
+                    n,
+                    metadata.block_table.shape[1],
+                )
+                if active_cols > 0:
+                    metadata.qsa_step_union_active_cols = active_cols
+                if superset_ok:
+                    metadata.qsa_step_union_superset_ok = True
             if (
                 pcp_context is None
                 and n == metadata.block_table.shape[0]
@@ -969,7 +994,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None),
             )
         # A packed query segment is the causal suffix of its request. Graph
-        # padding and PCP sharding can break that relationship.
+        # padding, PCP sharding, and single-token draft loops must not freeze a
+        # temporary int64 `query_start_loc` tensor.
         elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
             n = common_attn_metadata.num_reqs
             starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
