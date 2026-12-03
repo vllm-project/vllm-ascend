@@ -158,6 +158,27 @@ def test_tp_aware_norm_preserves_residual_interface(norm_config):
     rms_norm.assert_not_called()
 
 
+@pytest.mark.parametrize("kwargs", [{"hidden_size": 0, "has_weight": False}, {"hidden_size": 8, "var_hidden_size": 4}])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_tp_aware_norm_keeps_native_for_unsupported_kernel_inputs(norm_config, kwargs, with_residual):
+    norm = upstream_norm.TPAwareRMSNorm(**kwargs)
+    norm.tp_size = 2
+    x = torch.randn(2, 8)
+    residual = torch.randn_like(x) if with_residual else None
+    expected = (torch.ones_like(x), torch.ones_like(x)) if with_residual else torch.ones_like(x)
+    with (
+        patch.object(upstream_norm.RMSNorm, "forward_native", return_value=expected) as native,
+        patch("torch_npu.npu_rms_norm") as kernel,
+        patch("torch_npu.npu_add_rms_norm", create=True) as add_kernel,
+        patch.object(upstream_norm, "tensor_model_parallel_all_gather") as gather,
+    ):
+        assert norm(x, residual) is expected
+    native.assert_called_once_with(x, residual)
+    kernel.assert_not_called()
+    add_kernel.assert_not_called()
+    gather.assert_not_called()
+
+
 def test_tp_aware_norm_selects_hardware_implementation():
     if get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS):
         from vllm_ascend._310p.ops.transformers_rms_norm import AscendTPAwareRMSNorm310
