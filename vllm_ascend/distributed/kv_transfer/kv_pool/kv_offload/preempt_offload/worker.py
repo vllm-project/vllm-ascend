@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side handler for Ascend PreemptOffloadConnector."""
 
+import logging
 import math
 import time
 from collections.abc import Callable
@@ -248,9 +249,10 @@ def _build_batch_descriptors(
     dst_arr = batch_dst.numpy()
     size_arr = batch_sizes.numpy()
 
-    run_src_arr = np.fromiter((r[0] for r in runs), dtype=np.int64, count=num_runs)
-    run_dst_arr = np.fromiter((r[1] for r in runs), dtype=np.int64, count=num_runs)
-    run_len_arr = np.fromiter((r[2] for r in runs), dtype=np.int64, count=num_runs)
+    runs_arr = np.asarray(runs, dtype=np.int64).reshape(-1, 3)
+    run_src_arr = runs_arr[:, 0]
+    run_dst_arr = runs_arr[:, 1]
+    run_len_arr = runs_arr[:, 2]
     pair_src_arr: np.ndarray | None = None
     pair_dst_arr: np.ndarray | None = None
 
@@ -339,6 +341,14 @@ class PreemptOffloadWorker:
 
         self._load_events: list[tuple[int, torch.npu.Event]] = []
         self._load_event_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._cached_batch_plan: (
+            tuple[
+                tuple[int, int, bool],
+                list[_BatchCopyTensorSpec],
+                list[tuple[torch.Tensor, torch.Tensor, int]],
+            ]
+            | None
+        ) = None
         self._load_hwm: int = -1
 
         self._connector_metadata: PreemptOffloadMetadata | None = None
@@ -479,6 +489,7 @@ class PreemptOffloadWorker:
 
         self.gpu_kv_caches = unique_gpu_caches
         self.cpu_kv_caches = {}
+        self._cached_batch_plan = None
         interleaved_pairs = _find_interleaved_gpu_pairs(
             unique_gpu_caches,
             self.block_size_scale,
@@ -664,6 +675,33 @@ class PreemptOffloadWorker:
                 else:
                     gpu_tensor[dst_block_id].copy_(cpu_tensor[src_block_id], non_blocking=True)
 
+    def _get_batch_copy_plan(
+        self,
+        has_batch_op: bool,
+    ) -> tuple[list[_BatchCopyTensorSpec], list[tuple[torch.Tensor, torch.Tensor, int]]]:
+        """Resolve and cache merged batch DMA specs for the registered KV caches."""
+        assert self.gpu_kv_caches is not None
+        assert self.cpu_kv_caches is not None
+        cache_key = (id(self.gpu_kv_caches), id(self.cpu_kv_caches), has_batch_op)
+        cached = getattr(self, "_cached_batch_plan", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
+
+        batch_specs: list[_BatchCopyTensorSpec] = []
+        fallback_tensors: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+        for name, gpu_tensor in self.gpu_kv_caches.items():
+            cpu_tensor = self.cpu_kv_caches[name]
+            scale = self.block_size_scale[name]
+            spec = _resolve_batch_copy_spec(gpu_tensor, cpu_tensor, scale) if has_batch_op else None
+            if spec is not None:
+                batch_specs.append(spec)
+            else:
+                fallback_tensors.append((gpu_tensor, cpu_tensor, scale))
+        if batch_specs:
+            batch_specs = _merge_adjacent_batch_specs(batch_specs)
+        self._cached_batch_plan = (cache_key, batch_specs, fallback_tensors)
+        return batch_specs, fallback_tensors
+
     def _submit_transfer(
         self,
         src_block_ids: list[int],
@@ -696,24 +734,17 @@ class PreemptOffloadWorker:
         assert stream is not None
         torch.npu.synchronize()
 
-        t_start = time.perf_counter()
+        debug_enabled = sync and logger.isEnabledFor(logging.DEBUG)
+        t_start = time.perf_counter() if debug_enabled else 0.0
         batch_op = _get_swap_blocks_batch_op() if src_block_ids else None
         batch_specs: list[_BatchCopyTensorSpec] = []
         fallback_tensors: list[tuple[torch.Tensor, torch.Tensor, int]] = []
         if src_block_ids:
-            for name, gpu_tensor in self.gpu_kv_caches.items():
-                cpu_tensor = self.cpu_kv_caches[name]
-                scale = self.block_size_scale[name]
-                spec = _resolve_batch_copy_spec(gpu_tensor, cpu_tensor, scale) if batch_op is not None else None
-                if spec is not None:
-                    batch_specs.append(spec)
-                else:
-                    fallback_tensors.append((gpu_tensor, cpu_tensor, scale))
+            batch_specs, fallback_tensors = self._get_batch_copy_plan(batch_op is not None)
 
         batch_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         batch_total_bytes = 0
         if batch_specs and batch_op is not None:
-            batch_specs = _merge_adjacent_batch_specs(batch_specs)
             runs = _coalesce_block_pairs(src_block_ids, dst_block_ids)
             batch_src, batch_dst, batch_sizes, batch_total_bytes = _build_batch_descriptors(
                 batch_specs,
@@ -748,7 +779,7 @@ class PreemptOffloadWorker:
 
         if sync:
             event.synchronize()
-            if batch_buffers is not None:
+            if batch_buffers is not None and debug_enabled:
                 elapsed_ms = (time.perf_counter() - t_start) * 1e3
                 logger.debug(
                     "PreemptOffload batch %s event=%d blocks=%d ops=%d bytes=%d elapsed=%.3f ms",
