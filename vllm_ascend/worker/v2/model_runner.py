@@ -836,6 +836,7 @@ class NPUModelRunner(GPUModelRunner):
             or self.model_config.enforce_eager
             or not self.is_last_pp_rank
             or self._is_diffusion_gemma
+            or (not vllm_version_is("0.34.0") and getattr(self, "masked_token_ids", None) is not None)
             or self.cudagraph_manager is None
             or not self.cudagraph_manager.needs_capture()
         ):
@@ -1412,7 +1413,8 @@ class NPUModelRunner(GPUModelRunner):
         """
         if not lmhead_tp_enable():
             graph_runner = getattr(self, "_target_sampling_graph_runner", None)
-            if graph_runner is not None:
+            masked_tokens = not vllm_version_is("0.34.0") and getattr(self, "masked_token_ids", None) is not None
+            if graph_runner is not None and not masked_tokens:
                 draft_logits = self.speculator.draft_logits if self.speculator is not None else None
                 if graph_runner.can_replay(
                     hidden_states=hidden_states,
