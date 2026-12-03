@@ -31,9 +31,7 @@ hardware_notes:
       Mount the checkpoint at the same absolute path on both nodes and use
       that path in both serving commands. Check the required driver and verify
       that `cann_ops_transformer` and `fastokens>=0.3.5` are available in
-      both worker containers. Export
-      `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on both hosts before
-      using the generated Docker commands.
+      both worker containers.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
       href: https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L148-L184
@@ -229,7 +227,6 @@ variants:
           OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-          ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
 presets:
   ascend_a2_w4a8_pd:
     label: Ascend A2 W4A8 PD (1P + 1D)
