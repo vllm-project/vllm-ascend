@@ -31,9 +31,10 @@ official MXFP checkpoint.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
 This guide follows the deployment configurations on the vLLM Ascend
-`releases/v0.34.0` branch, which include performance enhancements and tuning
-for the model. For source builds, use the upstream vLLM revision recorded in
-`.github/vllm-main-verified.commit` at the selected vLLM Ascend commit.
+`releases/v0.34.0` branch. The performance enhancements and tuning for this
+model are based on vLLM Ascend v0.34.0rc1. For source builds, use the upstream
+vLLM revision recorded in `.github/vllm-main-verified.commit` at the selected
+vLLM Ascend commit.
 
 ## 2 Supported Features
 
