@@ -135,7 +135,7 @@ BANDED_HEADS = 16
 BANDED_FUSED_HEADS = 4 * BANDED_HEADS
 BANDED_MIN_QUERIES = 512
 BANDED_MAX_QUERIES = 4096
-C8_DENSE_NATIVE_HEADS = 32
+C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
 
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
@@ -152,7 +152,9 @@ def _pack_c8_pages(cache, block_table, block_size, num_pages):
     return selected_pages[..., :C8_ROW_BYTES].contiguous()
 
 
-def attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink, scale, *, compact_prefix):
+def attend_c8_v2(
+    query, cache, block_table, block_size, selected, seq_len, sink, scale, *, compact_prefix, packed_pages=None
+):
     # The native paging layout requires a dense C8 row. HY4 caches with
     # appended state need packing, shared by all head groups in this chunk.
     num_pages = (seq_len + block_size - 1) // block_size
@@ -178,8 +180,9 @@ def attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink,
     if direct_paged:
         packed = cache.view(-1, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
     else:
-        packed = _pack_c8_pages(cache, block_table, block_size, num_pages)
-        packed = packed.view(num_pages, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+        if packed_pages is None:
+            packed_pages = _pack_c8_pages(cache, block_table, block_size, num_pages)
+        packed = packed_pages.view(num_pages, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
     context = []
     if compact_prefix:
         early_kv_len = seq_len - query.size(0) + compact_prefix
@@ -197,20 +200,19 @@ def attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink,
             query.device.type == "npu"
             and query.dtype == torch.bfloat16
             and sink.dtype == torch.float32
-            and query.size(0) <= BANDED_MAX_QUERIES
             and is_950()
         )
-        max_heads = C8_DENSE_NATIVE_HEADS if native_dense else C8_PREFILL_MAX_HEADS
         dense_kv = packed.view(-1, 1, C8_ROW_BYTES)[:seq_len].unsqueeze(0) if dense_shape else None
         paged_layout = None
         outputs = []
         head_start = 0
         while head_start < query.size(1):
             remaining = query.size(1) - head_start
-            # Use full native groups and pass the final group to the existing
-            # paged layout when its head count is ineligible for dense BSND.
-            heads = max_heads if remaining >= max_heads else min(remaining, C8_PREFILL_MAX_HEADS)
-            use_dense = dense_kv is not None and heads in (8, 16, max_heads)
+            heads = min(remaining, C8_PREFILL_MAX_HEADS)
+            if native_dense:
+                heads = next((group for group in C8_DENSE_NATIVE_HEAD_GROUPS if group <= remaining), heads)
+            native_group = native_dense and heads in C8_DENSE_NATIVE_HEAD_GROUPS
+            use_dense = dense_kv is not None and (native_group or heads in (8, 16))
             head_stop = head_start + heads
             q = query[:, head_start:head_stop].contiguous()
             if use_dense:
@@ -230,24 +232,35 @@ def attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink,
                     )
                 kv = packed
                 layout = paged_layout
-            partial, _, _ = kv_quant_sparse_flash_attention(
-                q.unsqueeze(0) if use_dense else q,
-                kv,
-                kv,
-                indices.unsqueeze(0) if use_dense else indices,
-                scale,
-                2,
-                2,
-                sparse_block_size=1,
-                sparse_mode=0,
-                attention_mode=2,
-                quant_scale_repo_mode=1,
-                tile_size=128,
-                rope_head_dim=64,
-                sinks=sink[head_start:head_stop].contiguous(),
-                **layout,
-            )
-            outputs.append(partial.squeeze(0) if use_dense else partial)
+            # Explicit sparse indices make query rows independent. Reuse the
+            # same packed KV while keeping each native head group within the query tile limit.
+            tiles = 1
+            if native_group:
+                tiles = (q.size(0) + BANDED_MAX_QUERIES - 1) // BANDED_MAX_QUERIES
+            query_tiles = q.tensor_split(tiles) if tiles > 1 else (q,)
+            index_tiles = indices.tensor_split(tiles) if tiles > 1 else (indices,)
+            head_sink = sink[head_start:head_stop].contiguous()
+            partials = []
+            for q_tile, indices_tile in zip(query_tiles, index_tiles):
+                partial, _, _ = kv_quant_sparse_flash_attention(
+                    q_tile.unsqueeze(0) if use_dense else q_tile,
+                    kv,
+                    kv,
+                    indices_tile.unsqueeze(0) if use_dense else indices_tile,
+                    scale,
+                    2,
+                    2,
+                    sparse_block_size=1,
+                    sparse_mode=0,
+                    attention_mode=2,
+                    quant_scale_repo_mode=1,
+                    tile_size=128,
+                    rope_head_dim=64,
+                    sinks=head_sink,
+                    **layout,
+                )
+                partials.append(partial.squeeze(0) if use_dense else partial)
+            outputs.append(partials[0] if len(partials) == 1 else torch.cat(partials, dim=0))
             head_start = head_stop
         context.append(outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1))
     return context[0] if len(context) == 1 else torch.cat(context, dim=0)

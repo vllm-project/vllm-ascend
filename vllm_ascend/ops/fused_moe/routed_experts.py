@@ -31,10 +31,12 @@ from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
 from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
 from vllm_ascend.lora.fused_moe import sync_lora_context
+from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
@@ -47,9 +49,14 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+
+
+_MIN_GENERIC_DP_LOCAL_TOPK_TOKENS = 8192
+_MIN_GENERIC_DP_LOCAL_TOPK_EXPERTS_PER_RESULT = 16
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -404,6 +411,8 @@ class EplbExpertTensorList(list[torch.Tensor]):
 
 
 class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
+    _can_pack_dp_topk = False
+
     """Ascend-owned routed expert container.
 
     This keeps Ascend quant-method selection with the expert weight owner,
@@ -430,6 +439,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
         self._use_v2_model_runner = bool(vllm_config.use_v2_model_runner)
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        self._can_pack_dp_topk = (
+            vllm_config.model_config is not None
+            and transfer is not None
+            and transfer.kv_role == "kv_producer"
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.speculative_config is None
+            and is_950()
+            and vllm_config.lora_config is None
+            and not vllm_config.parallel_config.enable_eplb
+            and not vllm_config.parallel_config.enable_dbo
+            and not ascend_config.enable_force_eplb
+            and not self.mix_placement
+        )
+        self._use_hy4_dp_local_topk = self._can_pack_dp_topk and uses_eager_prefill_fusions(vllm_config)
         self.dynamic_eplb = False
         self.multi_stage = False
         self.load_counter = None
@@ -687,6 +711,20 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
+    def _supports_generic_dp_local_topk(self, hidden_states, router_logits) -> bool:
+        router = self.router
+        # Use the DP-wide maximum so all ranks enter the same collectives, including empty ranks.
+        return (
+            _EXTRA_CTX.max_tokens_across_dp >= _MIN_GENERIC_DP_LOCAL_TOPK_TOKENS
+            and hidden_states.dtype == torch.bfloat16
+            and router_logits.dtype == torch.float32
+            and router_logits.shape[-1] >= _MIN_GENERIC_DP_LOCAL_TOPK_EXPERTS_PER_RESULT * router.top_k
+            and router.scoring_func in ("softmax", "sigmoid")
+            and router.num_expert_group in (None, 1)
+            and router.topk_group in (None, 1)
+            and router.is_fused_supported(hidden_states)
+        )
+
     def forward_impl(
         self,
         *,
@@ -712,26 +750,61 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
-        prepare_output = moe_comm_method.prepare(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            # The SP model wrapper already shards and gathers the MoE sequence.
-            replace_allreduce=self.moe_config.is_sequence_parallel,
-            quant_type=self.quant_type,
-        )
-        hidden_states = prepare_output.hidden_states
-        router_logits = prepare_output.router_logits
-        mc2_mask = prepare_output.mc2_mask
-        padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
-        pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
+
+        prepare = moe_comm_method.prepare_finalize if self._can_pack_dp_topk else None
+        if (
+            self._can_pack_dp_topk
+            and not enable_force_load_balance
+            and isinstance(self.router, AscendFusedTopKRouter)
+            and self.router.tid2eid is None
+            and self.router.bias_vl is None
+            and self.router.custom_routing_function is None
+            and isinstance(prepare, PrepareAndFinalizeWithAllGather)
+            and self.moe_config.dp_size > 1
+            and self.moe_config.pcp_size == 1
+            and not self.moe_config.is_sequence_parallel
+            and not prepare._use_ep_sequence_parallel()
+            and (
+                self._use_hy4_dp_local_topk
+                or self._supports_generic_dp_local_topk(hidden_states, router_logits)
+            )
+        ):
+            def select_local(input_: torch.Tensor, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                return self._select_experts(input_, logits, enable_force_load_balance=False, input_ids=input_ids)
+
+            quantize_activations = (
+                self._use_hy4_dp_local_topk
+                and self.quant_type == QuantType.W4A8MXFP
+                and hidden_states.dtype == torch.bfloat16
+                and not self.apply_router_weight_on_input
+                and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE)
+            )
+            hidden_states, topk_weights, topk_ids, pertoken_scale = prepare.prepare_dp_local_topk(
+                hidden_states, router_logits, select_local, quantize_activations=quantize_activations
+            )
+            mc2_mask = None
+            padded_hidden_states_shape = None
+        else:
+            prepare_output = moe_comm_method.prepare(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                # The SP model wrapper already shards and gathers the MoE sequence.
+                replace_allreduce=self.moe_config.is_sequence_parallel,
+                quant_type=self.quant_type,
+            )
+            hidden_states = prepare_output.hidden_states
+            router_logits = prepare_output.router_logits
+            mc2_mask = prepare_output.mc2_mask
+            padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
+            pertoken_scale = prepare_output.pertoken_scale
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
