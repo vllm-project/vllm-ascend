@@ -507,6 +507,21 @@ class ExpertOffloadConfig:
 
 
 @config
+class GDNPrefillConfig:
+    """Opt-in precompiled A3 fused ChunkGDN backend."""
+
+    backend: Literal["auto", "tilelang_fused"] = "auto"
+    artifact_dir: str | None = None
+    fuse_norm: bool = True
+
+    @model_validator(mode="after")
+    def validate_artifact_dir(self):
+        if self.backend == "tilelang_fused" and not self.artifact_dir:
+            raise ValueError("gdn_prefill_config.artifact_dir is required for tilelang_fused")
+        return self
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -734,6 +749,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    gdn_prefill_config: GDNPrefillConfig = dataclasses.field(default_factory=GDNPrefillConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
