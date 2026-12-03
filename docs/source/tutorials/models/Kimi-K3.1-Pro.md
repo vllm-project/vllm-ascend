@@ -16,7 +16,7 @@ Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonsh
 
 This guide provides eight-node 4P4D basic and 1M configurations for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
 
-This guide is based on **vLLM-Ascend 0.30.0**, which introduces experimental support for Kimi K3.1 Pro for evaluation and validation with the configurations provided here. Supported scenarios, performance, and configuration interfaces may evolve in later releases.
+Kimi K3.1 Pro support is experimental. The A3 reference uses **vLLM-Ascend 0.30.0**. The 950DT Products templates use **vLLM v0.34.0** with **vLLM-Ascend from `releases/v0.34.0`**, as packaged in the A5 nightly images in [Section 4.1](#41-docker-image-installation). Supported scenarios, performance, and configuration interfaces may evolve in later releases.
 
 ## 2 Supported Features {: #2-supported-features}
 
@@ -37,7 +37,9 @@ The target checkpoint directory must contain the model configuration, tokenizer,
 
 For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
-**Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on 950DT Products. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the compatible DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
+**Target model paths:** Download the complete target checkpoint for your platform from the table above. A3 commands use `/root/.cache/Kimi-K3.1-Pro-w4a8` as an example; update the `vllm serve` path in each A3 template if you choose another directory. In the 950DT Products templates, `<YOUR_MODEL_PATH>` denotes the absolute local directory containing the downloaded W4A8_MXFP target checkpoint. Replace it in each template's `MODEL_PATH` assignment, for example `MODEL_PATH="/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp"`. The command `vllm serve "$MODEL_PATH"` reads that variable.
+
+**Draft model paths:** `<YOUR_DRAFT_MODEL_PATH>` denotes the absolute local directory of a compatible DSpark draft checkpoint. Set `DRAFT_MODEL_PATH` to that directory in the 950DT Products templates, or replace the placeholder in the A3 speculative configuration. Use the same target and draft paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
 ### 3.2 Verify Multi-node Communication {: #32-verify-multi-node-communication}
 
@@ -125,7 +127,7 @@ The containers above use host networking and writable host mounts, and are inten
 
 If you do not use the Docker images above, you can build from source. Follow the [installation guide](../../getting_started/installation.md) to install vLLM-Ascend and prepare the same runtime environment on every deployment node.
 
-Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and tool-call parsing are registered by vLLM-Ascend. Use vLLM and vLLM-Ascend source revisions compatible with **vLLM-Ascend 0.30.0**, the version used in this guide.
+Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and tool-call parsing are registered by vLLM-Ascend. For 950DT Products, use **vLLM v0.34.0** and the **vLLM-Ascend `releases/v0.34.0` branch**, matching the A5 nightly images in [Section 4.1](#41-docker-image-installation). For the A3 reference, use vLLM and vLLM-Ascend revisions compatible with **vLLM-Ascend 0.30.0**. Keep the same platform-specific runtime versions on every node.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment}
 
@@ -414,6 +416,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -530,6 +533,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1068,6 +1072,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1184,6 +1189,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1741,6 +1747,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1880,6 +1887,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
