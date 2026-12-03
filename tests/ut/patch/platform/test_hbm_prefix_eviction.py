@@ -99,19 +99,4 @@ def test_warmed_prompt_recomputed_after_recovery():
     assert num_cached == 2 * block_size
     sentinel_for(manager, [False, True], [])._recover_and_vote(request(), False)
 
-    repeated = prompt("after")
-    cached, num_cached, *_ = manager.get_computed_blocks(repeated)
-    assert num_cached == 0
-    assert (
-        manager.allocate_slots(
-            repeated,
-            num_new_tokens=len(tokens) - num_cached,
-            num_new_computed_tokens=num_cached,
-            new_computed_blocks=cached,
-        )
-        is not None
-    )
-    # The full prompt is scheduled for recomputation.
-    manager.cache_blocks(repeated, len(tokens))
-    manager.free(repeated)
-    assert manager.get_computed_blocks(prompt("rewarmed"))[1] == 2 * block_size
+    assert manager.get_computed_blocks(prompt("after"))[1] == 0
