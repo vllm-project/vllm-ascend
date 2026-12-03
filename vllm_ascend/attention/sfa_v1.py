@@ -74,6 +74,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.serial_mla_prolog import serial_mla_prolog
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
@@ -1321,6 +1322,23 @@ class AscendSFAImpl(MLAAttentionImpl):
         if qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8:
             # Slice logical ND weights to avoid unsupported INT8 NZ TransData.
             fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
+        self._serial_down_weight = None
+        self._serial_down_scale = None
+        if (
+            get_ascend_config().enable_serial_mla_prolog
+            and get_current_hardware_profile().supports(HardwareCapability.SERIAL_MLA_PROLOG)
+            and hasattr(torch.ops._C_ascend, "serial_mla_norm")
+            and (self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim) == (1536, 512, 64)
+            and self.W_UK_T.dtype == torch.bfloat16
+            and self.qk_nope_head_dim == 128
+            and 0 < self.local_num_heads <= 128
+            and (qt is None or (qt is AscendW8A8DynamicLinearMethod and not self.use_rope))
+            and (not self.enable_sparse_sfa_c8 or self.c8_cache_dtype == torch.int8)
+        ):
+            # Keep the complete down projection before the normal split and layer disposal.
+            self._serial_down_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND).contiguous()
+            if qt is AscendW8A8DynamicLinearMethod:
+                self._serial_down_scale = self.fused_qkv_a_proj.weight_scale.reshape(-1).float().contiguous()
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()
         if qt is not None:
@@ -1789,18 +1807,50 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
-            token_x=token_x,
-            rope_sin=sin,
-            rope_cos=cos,
-            kv_cache=kv_cache_nope,
-            kr_cache=kr_cache,
-            cache_index=cache_index,
-            kv_cache_quant_mode=3 if use_c8 else 0,
-            **common,
-            **branch,
-            **extra_kwargs,
-        )
+        if (
+            getattr(self, "_serial_down_weight", None) is not None
+            and 0 < token_x.shape[0] <= 65536
+            and kv_cache_nope.is_contiguous()
+            and kv_cache_nope.ndim == 4
+            and kv_cache_nope.shape[-2:] == (1, 656 if use_c8 else 512)
+            and kr_cache is not None
+            and kr_cache.is_contiguous()
+            and (not use_c8 or (kr_cache.numel() == 0 and self.sfa_qsfa_tile_size == 128))
+            and (use_c8 or kr_cache.shape == (*kv_cache_nope.shape[:-1], 64))
+        ):
+            ql_nope, q_pe, _, q_c, q_c_scale = serial_mla_prolog(
+                token_x,
+                self._serial_down_weight,
+                self.weight_uq_qr,
+                self.W_UK_T,
+                self.q_a_layernorm.weight.data,
+                self.kv_a_layernorm.weight.data,
+                kv_cache_nope,
+                kr_cache,
+                cache_index,
+                sin,
+                cos,
+                self.q_a_layernorm.variance_epsilon,
+                self.kv_a_layernorm.variance_epsilon,
+                self._serial_down_scale,
+                branch["dequant_scale_x"],
+                branch["dequant_scale_w_uq_qr"],
+                extra_kwargs.get("k_nope_clip_alpha"),
+                common["query_norm_flag"],
+            )
+        else:
+            ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
+                token_x=token_x,
+                rope_sin=sin,
+                rope_cos=cos,
+                kv_cache=kv_cache_nope,
+                kr_cache=kr_cache,
+                cache_index=cache_index,
+                kv_cache_quant_mode=3 if use_c8 else 0,
+                **common,
+                **branch,
+                **extra_kwargs,
+            )
         num_h = self.local_num_heads
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
