@@ -143,7 +143,13 @@ class FlashDFlySpeculator(DraftModelSpeculator):
         return draft
 
     def set_attn(
-        self, model_state, kv_cache_config, block_tables, target_input_buffers, target_attn_groups, kernel_block_sizes=None
+        self,
+        model_state,
+        kv_cache_config,
+        block_tables,
+        target_input_buffers,
+        target_attn_groups,
+        kernel_block_sizes=None,
     ):
         # Each draft layer reads its bound target's physical KV tensor and uses
         # that tensor's page size in _query_attention_state.

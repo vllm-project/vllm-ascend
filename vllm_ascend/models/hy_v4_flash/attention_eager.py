@@ -16,6 +16,7 @@ from vllm_ascend.models.hy_v4_flash.reference import (
     sparse_candidates,
     window_candidates,
 )
+from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 from . import ops as triton_ops
 from .attention_ops import (
@@ -30,6 +31,7 @@ from .attention_ops import (
 )
 from .c8_attention import attend_c8_v2, attend_c8_window, supports_c8_prefill_heads
 from .cache import supports_c8_qk_heads
+from .prefill_ops.cache import copy_paged_cache_lanes, supports_paged_cache_copy
 
 logger = init_logger_ascend(__name__)
 
@@ -377,6 +379,28 @@ class EagerAttentionMixin:
                     )
                     prefill_c8_v2_rows.append(selected)
                     processed_until += full_recall_rows
+            packed_pages = None
+            if (
+                use_cann_sparse
+                and all_prefill
+                and processed_until < loop_stop
+                and first_position >= (self.indexer.budget + 1) * self.indexer.ratio
+                and supports_paged_cache_copy(cache, block_table, block_size)
+            ):
+                num_pages = (seq_len + block_size - 1) // block_size
+                if 0 < num_pages <= block_table.numel():
+                    # The current step's KV write runs on main. The pack can
+                    # overlap index selection once its source pages are ready.
+                    compute_stream = torch.npu.current_stream(cache.device)
+                    copy_stream = attention_calculation_stream()
+                    copy_stream.wait_stream(compute_stream)
+                    with npu_stream_switch(copy_stream, enabled=True):
+                        cache.record_stream(copy_stream)
+                        block_table.record_stream(copy_stream)
+                        packed_pages = copy_paged_cache_lanes(
+                            cache, block_table, num_pages * block_size, 0, C8_ROW_BYTES
+                        )
+
             for lo in range(processed_until, loop_stop, chunk):
                 if lo < processed_until:
                     continue
@@ -513,6 +537,9 @@ class EagerAttentionMixin:
                 selected = (
                     prefill_c8_v2_rows[0] if len(prefill_c8_v2_rows) == 1 else torch.cat(prefill_c8_v2_rows, dim=0)
                 )
+                if packed_pages is not None:
+                    compute_stream.wait_stream(copy_stream)
+                    packed_pages.record_stream(compute_stream)
                 context = attend_c8_v2(
                     query[start:stop],
                     cache,
@@ -529,6 +556,7 @@ class EagerAttentionMixin:
                             self.indexer.budget * self.indexer.ratio - (seq_len - num_queries),
                         ),
                     ),
+                    packed_pages=packed_pages,
                 )
                 if snapshot is not None:
                     snapshot[start:stop, : selected.size(-1)].copy_(selected)

@@ -105,10 +105,12 @@ def test_hy4_linear_rope_matches_position_table():
         reqs = tensors(mapping)
         query_starts = tensors([0, *accumulate(lengths)])
         count = sum(lengths)
-        batch_positions = torch.cat([
-            torch.arange(computed[req], computed[req] + length, dtype=torch.int64, device=device)
-            for req, length in zip(mapping, lengths)
-        ])
+        batch_positions = torch.cat(
+            [
+                torch.arange(computed[req], computed[req] + length, dtype=torch.int64, device=device)
+                for req, length in zip(mapping, lengths)
+            ]
+        )
         args = (reqs, query_starts, states.prefill_len.gpu, batch_positions)
         reference.prepare_positions(*args)
         expected = reference.get_positions(count).cpu()

@@ -22,9 +22,9 @@ from functools import wraps
 
 # Older vLLM builds have no Engram config to patch.
 if importlib.util.find_spec("vllm.config.engram") is not None:
-    from vllm.config.engram import EngramConfig
-
     from dataclasses import replace
+
+    from vllm.config.engram import EngramConfig
 
     _verify_model_config = EngramConfig.verify_model_config
 

@@ -133,6 +133,7 @@ def test_draft_preserves_native_fp8_exclusions(tmp_path):
 
 def test_prepared_mxfp_linear_input_preserves_scale_pair():
     from vllm.model_executor.layers.linear import apply_flattened
+
     from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
     for shape in ((4, 32), (2, 2, 32)):
