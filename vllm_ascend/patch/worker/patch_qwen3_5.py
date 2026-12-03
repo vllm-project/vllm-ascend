@@ -38,7 +38,6 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
 from vllm_ascend.attention.gdn import (
     AscendGatedDeltaNetAttention,
-    gdn_prepare_warmup_descriptor,
     initialize_packed_conv_weight,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -49,7 +48,6 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.ops.triton.fla.fused_gdn_prepare import register_gdn_prepare_warmup
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -425,9 +423,6 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
-        descriptor = gdn_prepare_warmup_descriptor(self)
-        if descriptor is not None:
-            register_gdn_prepare_warmup(descriptor)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward

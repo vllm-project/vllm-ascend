@@ -171,6 +171,27 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
+def _register_gdn_prepare_warmup(worker: NPUWorker) -> None:
+    """Register final target/draft GDN layouts after all projection sharding."""
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+
+    from vllm_ascend.attention.gdn import gdn_prepare_warmup_descriptor
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+    from vllm_ascend.ops.triton.fla.fused_gdn_prepare import register_gdn_prepare_warmup
+
+    if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+        return
+    # Target and draft layers publish themselves here during model loading.
+    # At this point PCP has replaced the projections with their final layout.
+    with worker.model_runner.jit_warmup_registry.activate():
+        for layer in worker.vllm_config.compilation_config.static_forward_context.values():
+            if not isinstance(layer, QwenGatedDeltaNetAttention):
+                continue
+            descriptor = gdn_prepare_warmup_descriptor(layer)
+            if descriptor is not None:
+                register_gdn_prepare_warmup(descriptor)
+
+
 def _prune_unlaunchable_registrations(registry) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
@@ -218,6 +239,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
                 if isinstance(indexer, AscendSFAIndexerBackend):
                     indexer.register_k_cache_warmup()
 
+        _register_gdn_prepare_warmup(worker)
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)

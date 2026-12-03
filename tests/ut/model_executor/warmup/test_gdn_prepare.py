@@ -2,27 +2,30 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for GDN model registration and shared warmup/runtime launches."""
 
-import ast
+import importlib
 import inspect
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 from vllm.model_executor.layers.mamba import mamba_mixer2
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 from vllm_ascend.attention import gdn
+from vllm_ascend.device import hardware_profile
 from vllm_ascend.ops import head_parallel
 from vllm_ascend.ops.triton.fla import fused_gdn_prepare as ops
+
+kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
 
 def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     config = make_mock_vllm_config(dtype=dtype, max_num_batched_tokens=maximum)
-    return SimpleNamespace(
+    return Mock(
+        spec=QwenGatedDeltaNetAttention,
         vllm_config=config,
         key_dim=2048,
         value_dim=4096,
@@ -46,41 +49,17 @@ def descriptor(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     )
 
 
-def model_warmup_scope():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/patch/worker/patch_qwen3_5.py"
-    nodes = [n for n in ast.walk(ast.parse(source.read_text())) if isinstance(n, ast.FunctionDef)]
-    gdn_source = source.parents[2] / "attention/gdn.py"
-    descriptor_node = next(
-        n
-        for n in ast.parse(gdn_source.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "gdn_prepare_warmup_descriptor"
-    )
-    initializer_node = next(
-        n
-        for n in nodes
-        if n.name == "_gdn_init_with_packed_weight"
-        and any(isinstance(x, ast.Name) and x.id == "initialize_gdn_checkpoints" for x in ast.walk(n))
-    )
-    initializer_node.decorator_list = []
-    scope: dict[str, Any] = {
-        name: Mock()
-        for name in (
-            "_GDN_ORIGINAL_INIT",
-            "initialize_packed_conv_weight",
-            "initialize_gdn_checkpoints",
-            "_uses_gdn_recoverssm",
-        )
-    }
-    scope["GdnPrepareWarmupDescriptor"] = ops.GdnPrepareWarmupDescriptor
-    scope["register_gdn_prepare_warmup"] = ops.register_gdn_prepare_warmup
-    exec(compile(ast.Module(body=[descriptor_node, initializer_node], type_ignores=[]), str(source), "exec"), scope)
-    return scope
+def worker_for_layers(*layers):
+    config = layers[0].vllm_config
+    config.compilation_config.static_forward_context = dict(enumerate(layers))
+    registry = make_registry(config)
+    return SimpleNamespace(vllm_config=config, model_runner=SimpleNamespace(jit_warmup_registry=registry)), registry
 
 
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_model_descriptor_carries_tp_local_projection_metadata(tp):
     model = layer(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
-    describe = model_warmup_scope()["gdn_prepare_warmup_descriptor"]
+    describe = gdn.gdn_prepare_warmup_descriptor
     assert describe(model) == descriptor(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
 
 
@@ -99,7 +78,7 @@ def test_keys_cover_runtime_thresholds_without_duplicate_tiles(tp, dtype):
 def test_scheduler_capture_and_pcp_bounds_limit_keys():
     owner = ops.GdnPrepareKernel()
     model = layer(tp=4, maximum=15)
-    describe = model_warmup_scope()["gdn_prepare_warmup_descriptor"]
+    describe = gdn.gdn_prepare_warmup_descriptor
     assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1]
     model.vllm_config.compilation_config.cudagraph_capture_sizes = [16, 4096]
     assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1, 16]
@@ -120,7 +99,7 @@ def test_unsupported_model_paths_have_no_keys(case):
         model.num_v_heads = 4096
     else:
         model.vllm_config.model_config.dtype = torch.int8
-    descriptor = model_warmup_scope()["gdn_prepare_warmup_descriptor"](model)
+    descriptor = gdn.gdn_prepare_warmup_descriptor(model)
     if case in ("separate", "interleaved", "replicated"):
         assert descriptor is None
     else:
@@ -128,20 +107,39 @@ def test_unsupported_model_paths_have_no_keys(case):
         assert ops.GdnPrepareKernel().get_warmup_keys(descriptor) == []
 
 
-def test_model_initializer_registers_only_in_active_window():
-    scope = model_warmup_scope()
-    model = layer()
+@pytest.mark.parametrize("enabled", [False, True])
+def test_late_registration_collects_target_and_draft_before_compilation(enabled, monkeypatch):
+    target = layer()
+    duplicate = layer()
+    draft = layer(tp=8, dtype=torch.float16, ba_dtype=torch.float32)
+    worker, registry = worker_for_layers(target, duplicate, draft)
+    target.vllm_config.kernel_config.enable_jit_warmup = enabled
+    target.vllm_config.compilation_config.static_forward_context["unrelated"] = SimpleNamespace()
     owner = ops.GdnPrepareKernel()
-    registry = make_registry(model.vllm_config)
-    with patch.object(ops, "_GDN_PREPARE_KERNEL", owner), patch.object(owner, "get_warmup_keys") as expand:
-        scope["_gdn_init_with_packed_weight"](model)
-        assert len(registry) == 0
-        with registry.activate():
-            scope["_gdn_init_with_packed_weight"](model)
-            scope["_gdn_init_with_packed_weight"](model)
-        assert len(registry) == 1
-        assert len(registry._registrations[owner]) == 1
-        expand.assert_not_called()
+    monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
+    monkeypatch.setattr(kw, "HAS_TRITON", True)
+    monkeypatch.setattr(kw, "_register_dcp_warmup", Mock())
+    monkeypatch.setattr(kw, "_register_dspark_swa_indices_warmup", Mock(return_value=0))
+    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: Mock(supports=lambda _: True))
+
+    def compile_registered():
+        assert registry._registrations[owner] == [
+            ((gdn.gdn_prepare_warmup_descriptor(target),), {}),
+            ((gdn.gdn_prepare_warmup_descriptor(draft),), {}),
+        ]
+
+    registry.warmup = Mock(side_effect=compile_registered)
+    assert len(registry) == 0
+    kw.kernel_warmup(worker)
+    assert registry.warmup.call_count == int(enabled)
+    assert len(registry) == 2 * int(enabled)
+
+
+def test_late_registration_skips_hardware_without_standard_worker_patches(monkeypatch):
+    worker, registry = worker_for_layers(layer())
+    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: Mock(supports=lambda _: False))
+    kw._register_gdn_prepare_warmup(worker)
+    assert len(registry) == 0
 
 
 @pytest.mark.parametrize("tp", [2, 8])
@@ -210,9 +208,8 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     model.dt_bias = torch.zeros(32)
     model.A_log = torch.zeros(32)
     model.out_proj.reduce_results = True
-    scope = model_warmup_scope()
     owner = ops.GdnPrepareKernel()
-    registry = make_registry(model.vllm_config)
+    worker, registry = worker_for_layers(model)
 
     def projection(*args, **kwargs):
         return SimpleNamespace(
@@ -228,10 +225,12 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     monkeypatch.setattr(mamba_mixer2, "mamba_v2_sharded_weight_loader", lambda *args: Mock())
     monkeypatch.setattr(gdn, "initialize_packed_conv_weight", Mock())
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
+    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: Mock(supports=lambda _: True))
     with registry.activate():
-        scope["_gdn_init_with_packed_weight"](model)
-        assert len(registry) == 0  # The base constructor has not sharded the heads.
+        assert len(registry) == 0
         gdn.shard_gdn_heads_over_pcp(model, parallel)
+        assert len(registry) == 0  # Sharding also leaves registration to orchestration.
+    kw._register_gdn_prepare_warmup(worker)
     assert len(registry) == 1
     final_descriptor = gdn.gdn_prepare_warmup_descriptor(model)
     assert final_descriptor == descriptor(tp=tp * pcp, maximum=8192 * pcp)
