@@ -433,7 +433,7 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha }}
       base_ref: ${{ github.base_ref }}
       base_sha: ${{ needs.select-tests.outputs.base_sha }}
-      test_groups: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && github.event.label.name == 'ci-run' && needs.select-tests.outputs.focus_cpu || needs.select-tests.outputs.ut_test_groups }}
+      test_groups: ${{ needs.select-tests.outputs.ut_test_groups }}
       enable-coverage: false
 
   recommend-tests:
@@ -629,7 +629,6 @@ jobs:
       test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.noop.outputs.test_groups }}
       has_ut: ${{ steps.scope-rec.outputs.has_ut || steps.scope-all.outputs.has_ut || steps.noop.outputs.has_ut }}
       ut_test_groups: ${{ steps.scope-rec.outputs.ut_test_groups || steps.scope-all.outputs.ut_test_groups || steps.noop.outputs.ut_test_groups }}
-      focus_cpu: ${{ steps.focus-cpu.outputs.groups }}
       matched_modules: ${{ steps.scope-rec.outputs.matched_modules || steps.scope-all.outputs.matched_modules || steps.noop.outputs.matched_modules }}
       csrc_cache_target_ids: ${{ steps.cache-targets.outputs.target_ids }}
       base_sha: ${{ steps.source-snapshot.outputs.base_sha }}
@@ -771,31 +770,6 @@ jobs:
             --all-tests \
             --separate-cpu-ut \
             --skip-a5
-
-      - name: Select the affected #22176 CPU files
-        id: focus-cpu
-        if: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && github.event.label.name == 'ci-run' && steps.decide.outputs.mode == 'all' }}
-        env:
-          ALL_UT_TEST_GROUPS: ${{ steps.scope-all.outputs.ut_test_groups }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-
-          remaining = set(json.loads('["tests/ut/attention/test_glm_cache_views.py","tests/ut/core/test_dyntra_lb_scheduler.py","tests/ut/core/test_paired_sfa_cache.py","tests/ut/kv_offload/test_ascend_multi_connector.py","tests/ut/models/test_qwen4_exp_cache_config.py"]'))
-          selected = []
-          for group in json.loads(os.environ["ALL_UT_TEST_GROUPS"]):
-              tests = [path for path in group["tests"].split() if path in remaining]
-              if tests:
-                  remaining.difference_update(tests)
-                  selected.append({**group, "tests": " ".join(tests)})
-          if remaining:
-              raise SystemExit(f"Missing affected CPU files: {sorted(remaining)}")
-          for group in selected:
-              print(f"Targeted CPU: {group['tests']}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"groups={json.dumps(selected, separators=(',', ':'))}", file=output)
-          PY
 
       - name: Set no-tests output when no tests selected
         id: noop
