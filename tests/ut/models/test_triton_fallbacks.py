@@ -15,8 +15,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.mark.parametrize("model", ["deepseek_v4", "deepseek_v41"])
 @pytest.mark.parametrize("triton_supported", [False, True])
-@pytest.mark.parametrize("scale", [0.0, -2.5, 0.125])
-def test_moe_scaled_sum_preserves_operand_order(model, triton_supported, scale):
+@pytest.mark.parametrize("scale", [0.0, -2.5, 0.125, 0.3])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_moe_scaled_sum_preserves_operand_order(model, triton_supported, scale, dtype):
     # Isolate the model helper from model registration and device initialization.
     # This also lets the no-Triton case reject imports before a package can load.
     source = REPO_ROOT / f"vllm_ascend/models/{model}/model.py"
@@ -37,11 +38,12 @@ def test_moe_scaled_sum_preserves_operand_order(model, triton_supported, scale):
         "__builtins__": {**vars(builtins), "__import__": guarded_import},
     }
     exec(compile(ast.Module(body=[helper], type_ignores=[]), str(source), "exec"), namespace)
-    x = torch.tensor([[2.0, -4.0], [8.0, 16.0]])
-    y = torch.tensor([[3.0, 5.0], [-7.0, 11.0]])
+    x = torch.linspace(-5, 5, 1024, dtype=dtype).reshape(32, 32)
+    y = torch.linspace(3, -3, 1024, dtype=dtype).reshape(32, 32)
     x_before, y_before = x.clone(), y.clone()
     result = namespace["_muls_add"](x, y, scale)
-    torch.testing.assert_close(result, torch.add(y, x, alpha=scale))
+    expected = x_before * scale + y_before
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
     torch.testing.assert_close(x, x_before)
     torch.testing.assert_close(y, y_before)
     if triton_supported:

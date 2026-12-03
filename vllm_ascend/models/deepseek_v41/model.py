@@ -184,7 +184,9 @@ def _muls_add(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Tensor:
         from vllm_ascend.ops.triton.mul_add import muls_add_triton
 
         return muls_add_triton(x, y, scale)
-    return x * scale + y
+    # Preserve the multiply-then-add rounding while reusing the private result.
+    result = x * scale
+    return result.add_(y)
 
 
 class DeepseekV41MLP(nn.Module):
