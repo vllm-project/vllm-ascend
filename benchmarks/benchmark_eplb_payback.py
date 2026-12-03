@@ -80,21 +80,23 @@ def timestamped_eplb_records(path):
         raise ValueError("empty or untimestamped server log")
 
 
-def migrations(path, start, end):
+def migrations(path, start, duration):
+    end = start + duration
     events = []
     windows = []
     for stamp, message in timestamped_eplb_records(path):
+        if stamp < start:
+            continue
         if "EPLB load window:" in message:
             windows.append(stamp - start)
             continue
-        if start <= stamp <= end:
+        if stamp <= end:
             _, found, value = message.partition(" rank_transfers=")
             if not found:
                 raise ValueError("cycle log has no transfer count; use a STAIR run with explicit sources")
-            events.append({"elapsed_s": stamp - start, "rank_transfers": int(value.split()[0])})
-        elif stamp < start:
-            # Windows preceding an earlier commit belong to an earlier cycle.
-            windows.clear()
+            # Subtracting a Unix timestamp can round an in-range commit past the last token.
+            elapsed = min(stamp - start, duration)
+            events.append({"elapsed_s": elapsed, "rank_transfers": int(value.split()[0])})
     return events, windows
 
 
@@ -153,7 +155,7 @@ def compare(fixed, dynamic, log):
     # Positive lead means dynamic delivered token k to every choice earlier.
     lead = [a - b for a, b in zip(fixed_frontier, dynamic_frontier, strict=True)]
     start = dynamic["utc_start"]
-    cycles, windows = migrations(log, start, start + dynamic_frontier[-1])
+    cycles, windows = migrations(log, start, dynamic_frontier[-1])
     moved = [event for event in cycles if event["rank_transfers"] > 0]
     same_tokens = fixed["token_ids"] == dynamic["token_ids"]
     if same_tokens:

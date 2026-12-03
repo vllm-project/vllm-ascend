@@ -47,6 +47,31 @@ def test_mismatched_output_and_payload(tmp_path):
         compare(fixed, dynamic, log)
 
 
+def test_previous_wave_window_does_not_hide_first_cycle(tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text(
+        "2025-12-31T23:59:59Z EPLB load window: 32 slots collected\n"
+        "2026-01-01T00:00:01.300000Z EPLB load window: 32 slots collected\n"
+        "2026-01-01T00:00:02.500000Z Ascend async EPLB cycle committed: model=test rank_transfers=1\n"
+    )
+    measured = trace([1.0, 2.0, 3.0, 4.0])
+    cycle = compare(measured, measured, log)["cycles"][0]
+    assert cycle["matched_window"]["baseline_token"] == 1
+    assert cycle["matched_window"]["commit_token"] == 3
+
+
+def test_commit_at_last_token_stays_within_the_measured_wave(tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text(
+        "2026-01-01T00:00:00.200000Z Ascend async EPLB cycle committed: model=test rank_transfers=1\n"
+        "2026-01-01T00:00:00.200001Z Ascend async EPLB cycle committed: model=test rank_transfers=2\n"
+    )
+    measured = trace([0.05, 0.1, 0.15, 0.2])
+    result = compare(measured, measured, log)
+    assert result["first_positive_commit_by_token"] == 4
+    assert result["cycles"] == [{"elapsed_s": 0.2, "rank_transfers": 1}]
+
+
 def test_cycle_excludes_existing_deficit_and_next_planning_window():
     cycles = [{"elapsed_s": 3.2, "rank_transfers": 2}]
     cycle_deltas(cycles, [1.3, 4.9], [1, 2.2, 3.5, 4.7, 5.0], [-0.5, -0.7, -0.5, -0.2, -1.0])
