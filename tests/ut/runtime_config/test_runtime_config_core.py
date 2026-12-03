@@ -282,7 +282,7 @@ def test_ascend_log_file_is_not_a_runtime_config_key():
     from vllm_ascend.observability.runtime_config.config import validate_runtime_config
 
     data = deepcopy(_DEFAULTS)
-    data["ascend_log"]["file"] = {"enabled": False, "enable_clear": True}
+    data["ascend_log"]["file"] = {"enabled": False, "enable_prune": True}
     with pytest.raises(ValueError, match="unknown key"):
         validate_runtime_config(data)
 

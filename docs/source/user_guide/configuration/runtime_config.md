@@ -63,8 +63,6 @@ NPU `block_ids` are always included in report detail. Decoding token ids to text
 | `debug` | list[str] | `[]` | Module path prefixes forced to DEBUG under `vllm_ascend` |
 | `modules` | object | `{}` | Per-logger overrides, e.g. `{"vllm.worker": "WARNING"}` |
 
-File-sink options are not part of this JSON. Set them on `--additional-config` under `ascend_log.file`; see [unified_output_directory.md](unified_output_directory.md).
-
 ## metrics
 
 | Key | Type | Default | Description |
