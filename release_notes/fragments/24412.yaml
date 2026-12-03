@@ -1,0 +1,10 @@
+pr: 24412
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in DeepGEMM MegaMoE backend for routed experts, so MoE layers whose
+      expert shape the CANN MegaMoe operator cannot serve (for example
+      moe_intermediate_size=2304) can still run on the fused, expert-parallel MoE path.
+      Enable it with additional_config.enable_deep_gemm_megamoe (default false); it
+      requires the deep_gemm package and keeps max_num_batched_tokens within 4096, and
+      layers with non-linear expert placement keep using the previous path.
