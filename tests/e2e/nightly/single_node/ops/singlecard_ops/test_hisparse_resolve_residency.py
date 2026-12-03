@@ -332,29 +332,38 @@ def test_hisparse_resolve_residency_matches_torch_reference_all_resident(attenti
         assert_matches_reference(actual, expected)
 
 
-@_a5_only
+@pytest.mark.usefixtures("resolver")
+@pytest.mark.skipif(
+    DEVICE_TYPE not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="The Flash MTP5 resolver test targets Ascend A3/A5",
+)
 @pytest.mark.e2e_coverage(
     arch="",
     feature="",
     parallel="",
     deploy="",
-    hardware="A5",
+    hardware="A3,A5",
     quantization="",
     graph_mode="eager",
 )
-@pytest.mark.parametrize("cold", [False, True])
-def test_flash_resident_rows_and_cold_fallback(cold):
+@pytest.mark.parametrize("mode", ["resident", "mixed", "full_cold"])
+def test_flash_resident_rows_and_cold_fallback(mode):
     block, topk, hot_size, stride = 128, 2176, 15232, 1152
     rows, valid_rows = 7, 6
-    logical = torch.arange(rows * topk, dtype=torch.int32).view(rows, topk) % 4096
-    logical[:, 1::31] = -1
+    union_rows = valid_rows * topk
+    torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union_rows)
+    full_cold = mode == "full_cold"
+    columns = rows * topk // block if full_cold else 32
+    logical = torch.arange(rows * topk, dtype=torch.int32).view(rows, topk) % (columns * block)
+    if not full_cold:
+        logical[:, 1::31] = -1
     requests = torch.zeros(rows, dtype=torch.int32)
     states = torch.zeros(1, dtype=torch.int32)
-    source = torch.arange(1, 33, dtype=torch.int32)[None]
-    resident = source.clone()
-    if cold:
+    source = torch.arange(1, columns + 1, dtype=torch.int32)[None]
+    resident = torch.zeros_like(source) if full_cold else source.clone()
+    if mode == "mixed":
         resident[0, 1] = 0
-    hot_table = torch.arange(33, 33 + hot_size // block, dtype=torch.int32)[None]
+    hot_table = torch.arange(columns + 1, columns + 1 + hot_size // block, dtype=torch.int32)[None]
     tags = torch.full((1, hot_size), -1, dtype=torch.int32)
     lru = torch.arange(hot_size, dtype=torch.int16)[None]
     live_requests = requests.clone()
@@ -370,20 +379,24 @@ def test_flash_resident_rows_and_cold_fallback(cold):
         tags,
         lru,
         block=block,
-        union_rows=topk * valid_rows,
-        host_rows=33 * block,
-        attention_capacity=160 * stride,
+        union_rows=union_rows,
+        host_rows=(columns + 1) * block,
+        attention_capacity=0 if full_cold else 160 * stride,
         attention_block_stride=stride,
+        attention_output=True,
         valid_rows=valid_rows,
     )
     assert_matches_reference(actual, expected)
-    mapped = expected[0].clone()
-    for row in mapped:
-        active = row[row >= 0]
-        row.fill_(-1)
-        row[: active.numel()] = active // block * stride + active % block
+    physical = expected[0]
+    mapped = torch.where(physical >= 0, physical // block * stride + physical % block, -1)
+    if not full_cold:
+        for row in mapped:
+            active = row[row >= 0]
+            row.fill_(-1)
+            row[: active.numel()] = active
     torch.testing.assert_close(attention.cpu(), mapped)
-    assert bool(actual[-1][1].item()) == cold
+    expected_misses = {"resident": 0, "mixed": block, "full_cold": union_rows}
+    assert actual[-1][1].item() == expected_misses[mode]
 
 
 @_a5_only
