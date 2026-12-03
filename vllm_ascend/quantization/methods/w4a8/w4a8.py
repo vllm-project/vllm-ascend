@@ -309,7 +309,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         )
         return weight.view(torch.int32).contiguous()
 
-
     def _pack_int4_to_int8(self, weight: torch.Tensor) -> torch.Tensor:
         shape = weight.shape
         weight = weight.reshape(-1, _INT4_VALUES_PER_BYTE)

@@ -10,7 +10,7 @@ import unittest
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -60,6 +60,8 @@ def extract_scheme(*extra_methods, **bindings):
         "process_weights_after_loading_compressed_tensors",
         "supports_fused_activation",
         "_pack_int4_to_int8",
+        "_process_scale",
+        "w13_scale_to_runtime",
         *extra_methods,
     }
     cls.body = [
@@ -79,6 +81,7 @@ def extract_scheme(*extra_methods, **bindings):
     cls.decorator_list = []
     scope = dict(
         torch=torch,
+        np=np,
         Any=object,
         MoEActivation=MoEActivation,
         get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda capability: True),
@@ -88,7 +91,13 @@ def extract_scheme(*extra_methods, **bindings):
         _INT4_VALUES_PER_BYTE=2,
     )
     scope.update(bindings)
-    tree = ast.fix_missing_locations(ast.Module(body=[base, cls], type_ignores=[]))
+    utils_source = ast.parse((ROOT / "vllm_ascend/utils.py").read_text(encoding="utf-8"))
+    transpose = next(
+        n
+        for n in utils_source.body
+        if isinstance(n, ast.FunctionDef) and n.name == "transpose_expert_weight_last_two_dims"
+    )
+    tree = ast.fix_missing_locations(ast.Module(body=[transpose, base, cls], type_ignores=[]))
     exec(compile(tree, str(path), "exec"), scope)
     return scope[cls.name]()
 
@@ -185,6 +194,7 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         self.assertEqual(packed["w13_weight"].shape, (3, 16, 32))
         self.assertEqual(packed["w2_weight"].shape, (3, 16, 16))
 
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     def test_a2_ct_postload_requires_nz_even_when_general_policy_disables_it(self):
         format_cast = Mock(side_effect=lambda value, fmt: value)
         general_policy = Mock(side_effect=AssertionError("CT INT4 must not depend on the general NZ policy"))
@@ -202,8 +212,6 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         method.use_expert_weight_list = False
         method.is_ct_packed = True
         method.ct_packed_output = True
-        method._process_scale = lambda t: t.transpose(1, 2).contiguous().view(torch.int32).to(torch.int64)
-        method.maybe_squeeze_per_channel_weight_scale = lambda t: t.squeeze(1)
         layer = torch.nn.Module()
         for projection in ("w13", "w2"):
             codes = torch.arange(2 * 64 * 32).reshape(2, 64, 32).remainder(16).sub(8).to(torch.int8)
@@ -220,6 +228,7 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         self.assertEqual(layer.w13_weight_scale.shape, (2, 64))
         self.assertEqual(layer.w2_weight_scale.shape, (2, 1, 64))
 
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     def test_actual_postload_method_both_layouts(self):
         torch.manual_seed(47)
         for packed_output in (False, True):
@@ -227,8 +236,6 @@ class TestW4A8LoadingMemory(unittest.TestCase):
             method = extract_scheme(process_expert_matrix=bounded_process)
             method.is_ct_packed = packed_output
             method.ct_packed_output = packed_output
-            method._process_scale = lambda t: t.transpose(1, 2).contiguous().view(torch.int32).to(torch.int64)
-            method.maybe_squeeze_per_channel_weight_scale = lambda t: t.squeeze(1)
             layer = torch.nn.Module()
             originals = {}
             for name, n, k in (("w13", 32, 16), ("w2", 16, 16)):
