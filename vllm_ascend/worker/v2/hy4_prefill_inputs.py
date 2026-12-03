@@ -11,9 +11,8 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import _load_ptr
 
 from vllm_ascend.models.hy_v4_flash.prefill_rope import has_prefill_rope_row, prefill_rope_position
+from vllm_ascend.ops.triton.block_table.compute_slot_mappings import _slots_from_positions
 from vllm_ascend.ops.triton.hy4_vocab_lookup import rank_local_vocab_index
-
-from .hy4_prefill_slot_mappings import compute_prefill_slot_mappings
 
 
 @triton.jit
@@ -210,6 +209,54 @@ def _gather_prefill_block_table(
 
 
 @triton.jit
+def _prefill_slot_mappings(
+    group,
+    row,
+    mapping,
+    starts,
+    num_computed,
+    source_tables,
+    table_strides,
+    block_sizes,
+    slot_mappings,
+    slot_mapping_enabled,
+    REQS: tl.constexpr,
+    SLOT_STRIDE: tl.constexpr,
+    SLOT_CAPACITY: tl.constexpr,
+    PAD_ID: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SLOT_WINDOW: tl.constexpr,
+):
+    slots = slot_mappings + group * SLOT_STRIDE
+    lanes = tl.arange(0, BLOCK)
+    if row == tl.num_programs(1) - 1:
+        start = tl.load(starts + REQS)
+        for i in range(start, SLOT_CAPACITY, BLOCK):
+            tl.store(slots + i + lanes, PAD_ID, i + lanes < SLOT_CAPACITY)
+    else:
+        start = tl.load(starts + row)
+        end = tl.load(starts + row + 1)
+        if tl.load(slot_mapping_enabled + group):
+            req = tl.load(mapping + row)
+            real = req >= 0
+            # Positions for this row are produced by a different program in the same launch.
+            first = tl.load(num_computed + req, mask=real, other=0).to(tl.int32)
+            stride = tl.load(table_strides + group)
+            table = _load_ptr(source_tables + group, tl.int32) + req * stride
+            size = tl.load(block_sizes + group)
+            window = tl.arange(0, SLOT_WINDOW)
+            for i in range(start, end, BLOCK):
+                offset = i + lanes
+                valid = offset < end
+                slot = _slots_from_positions(table, stride, size, first + offset - start, valid, True, real, window)
+                tl.store(slots + offset, tl.where(real, slot, PAD_ID), valid)
+        else:
+            # Circular-buffer groups have state slots rather than token-position block tables.
+            for i in range(start, end, BLOCK):
+                tl.store(slots + i + lanes, PAD_ID, i + lanes < end)
+
+
+@triton.jit
 def _hy4_prepare_prefill_entry_kernel(
     input_ids,
     positions,
@@ -230,7 +277,6 @@ def _hy4_prepare_prefill_entry_kernel(
     block_sizes,
     slot_mappings,
     slot_mapping_enabled,
-    dcp_sharded,
     rope_positions,
     rope_source,
     rope_delta,
@@ -323,28 +369,23 @@ def _hy4_prepare_prefill_entry_kernel(
                 BLOCK,
             )
         if row < REQS or row == tl.num_programs(1) - 1:
-            # Derive positions without reading the output of another program.
-            compute_prefill_slot_mappings(
-                SLOT_CAPACITY,
+            _prefill_slot_mappings(
+                group,
+                row,
                 mapping,
                 starts,
-                positions,
+                num_computed,
                 source_tables,
                 table_strides,
                 block_sizes,
                 slot_mappings,
+                slot_mapping_enabled,
+                REQS,
                 SLOT_STRIDE,
-                0,
-                CP_SIZE=1,
-                CP_INTERLEAVE=1,
-                PAD_ID=PAD_ID,
-                TRITON_BLOCK_SIZE=BLOCK,
-                BLOCK_TABLE_WINDOW_SIZE=SLOT_WINDOW,
-                slot_mapping_enabled=slot_mapping_enabled,
-                HAS_SLOT_MAPPING_ENABLED=True,
-                dcp_sharded=dcp_sharded,
-                num_computed=num_computed,
-                PREFILL_REQS=REQS,
+                SLOT_CAPACITY,
+                PAD_ID,
+                BLOCK,
+                SLOT_WINDOW,
             )
 
 
@@ -423,7 +464,6 @@ def prepare_hy4_prefill_inputs(
             tables.block_sizes_tensor,
             tables.slot_mappings,
             tables.slot_mapping_enabled.view(torch.uint8),
-            tables.dcp_sharded.view(torch.uint8),
             *rope_tensors,
             vocab_indices,
             VOCAB_START=vocab_start,
@@ -498,10 +538,7 @@ def try_prepare_hy4_prefill_batch(
     num_tokens = batch_req_state.num_tokens
     lookback_depth = getattr(model_state.model, "token_lookback_depth", 0)
     fuse_cache_mapping = (
-        pcp_manager is None
-        and dcp_size == 1
-        and block_tables.num_kv_cache_groups > 0
-        and block_tables.cp_size == 1
+        pcp_manager is None and dcp_size == 1 and block_tables.num_kv_cache_groups > 0 and block_tables.cp_size == 1
     )
     rope = model_state.rope_state if fuse_cache_mapping else None
     vocab = model_state.prefill_vocab_parameters() if fuse_cache_mapping else None

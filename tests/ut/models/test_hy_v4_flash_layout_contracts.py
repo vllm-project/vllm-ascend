@@ -11,23 +11,21 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash import attention, attention_decode, c8_attention
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
 from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
-from vllm_ascend.models.hy_v4_flash.fia_lengths import CompactFIAKV, PackedC8KV
+from vllm_ascend.models.hy_v4_flash.fia_lengths import PackedC8KV
 from vllm_ascend.models.hy_v4_flash.rope_layout import pack_rope_inputs
 
 
-@pytest.mark.parametrize("layout", ["dense", "compact", "packed"])
+@pytest.mark.parametrize("layout", ["dense", "packed"])
 def test_native_fia_adapter_accepts_shared_compaction_layout(layout):
     from vllm_ascend.models.hy_v4_flash.attention_ops import _fia_kv_inputs
-    from vllm_ascend.models.hy_v4_flash.cache import CompactKV, compact_kv_rows
+    from vllm_ascend.models.hy_v4_flash.cache import compact_kv_rows
 
     selected = torch.tensor([[-1, 3, -1, 7]])
     values = torch.arange(4 * 576).reshape(1, 4, 576).float()
     query = torch.zeros(1, 2, 576, dtype=torch.bfloat16)
     nope, rope = compact_kv_rows(selected, values[:, :, None, :512], values[:, :, None, 512:])
     mask = torch.tensor([[[[False, False, True, True]]]])
-    if layout == "compact":
-        rows = CompactKV(nope, rope, mask)
-    elif layout == "packed":
+    if layout == "packed":
         rows = PackedC8KV(torch.cat((nope[:, :, 0], rope[:, :, 0]), -1).bfloat16(), mask)
     else:
         rows = values
@@ -143,25 +141,34 @@ def test_packed_c8_keeps_mask_and_precomputed_score_permutation(with_scores, emp
     if empty_row:
         mask.fill_(True)
     values.masked_fill_(mask.reshape(1, 4, 1), 0)
-    old = CompactFIAKV(values[:, :, None, :512].contiguous(), values[:, :, None, 512:].contiguous(), mask)
+    dense = torch.zeros_like(values)
+    dense[:, 1::2] = values[:, :2]
     packed = PackedC8KV(values, mask)
     query = torch.randn(1, 2, 576, generator=generator)
     sink = torch.randn(2, generator=generator)
     scores = torch.randn(1, 2, 4, generator=generator) if with_scores else None
     kwargs = dict(length_provider=None, metadata=None, scores=scores)
-    expected = native_mla_context(query, selected, old, sink, 576**-0.5, **kwargs)
+    expected = native_mla_context(query, selected, dense, sink, 576**-0.5, **kwargs)
     actual = native_mla_context(query, selected, packed, sink, 576**-0.5, **kwargs)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_attention_reader_selection_keeps_original_fallback(enabled):
-    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
-    torch.nn.Module.__init__(layer)
-    layer.fuse_decode_c8_layout = enabled
-    allocate, read = layer._decode_c8_reader()
-    assert allocate is (cache_ops.empty_packed_c8_rows if enabled else cache_ops.empty_compact_c8_rows)
-    assert read is (cache_ops.gather_compact_c8_packed_rows if enabled else cache_ops.gather_compact_c8_rows)
+def test_packed_c8_fallback_gathers_strided_rows_and_zeroes_padding():
+    # The second logical page precedes the first in physical memory.
+    latent = torch.arange(4, dtype=torch.float32)[:, None].expand(4, 512).contiguous()
+    rope = (latent[:, :64] + 10).to(torch.bfloat16)
+    scales = torch.full((4, 4), 0.5)
+    payload = torch.cat(
+        (latent.to(torch.float8_e4m3fn).view(torch.uint8), rope.view(torch.uint8), scales.view(torch.uint8)), dim=1
+    )
+    cache = torch.zeros(4, payload.shape[1] * 2, dtype=torch.uint8)[:, ::2]
+    cache.copy_(payload)
+    selected = torch.tensor([[-1, 3, 3, 0], [-1, -1, -1, -1]])
+    rows = cache_ops.gather_compact_c8_packed_rows(cache, torch.tensor([1, 0]), 2, selected)
+    expected = torch.zeros_like(rows.values)
+    expected[0, :3] = torch.cat((latent * 0.5, rope.float()), dim=1)[[1, 1, 2]].bfloat16()
+    torch.testing.assert_close(rows.values, expected, rtol=0, atol=0)
+    assert rows.mask.reshape(2, 4).tolist() == [[False, False, False, True], [True] * 4]
 
 
 def test_packed_c8_rejects_invalid_output_without_launching():

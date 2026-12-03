@@ -20,6 +20,8 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.hy_v4_flash.nvidia.engram import FlashNgramHashState as UpstreamFlashNgramHashState
+from vllm.models.hy_v4_flash.nvidia.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
@@ -54,110 +56,13 @@ def _engram_inverse_rms(value, weight, epsilon, use_cann, *, layer_name=None):
     return (value.square().mean(-1, keepdim=True) + epsilon).rsqrt()
 
 
-class FlashEngramLayout:
-    def __init__(self, config):
-        self.layer_ids = tuple(config.engram_layer_ids or ())
-        self.max_ngram_size = config.engram_max_ngram_size
-        self.n_heads = config.engram_n_head_per_ngram
-        self.head_dim = config.engram_n_embed_per_ngram // self.n_heads
-        self.pad_token_id = config.engram_pad_id
-        self.vocab_size = config.vocab_size
-        self.seed = config.engram_seed
-        self.lookup_table = None
-        if not 0 <= self.pad_token_id < self.vocab_size:
-            raise ValueError("engram_pad_id is outside the vocabulary")
-        groups = config.engram_layer_head_vocab_sizes
-        self.primes = tuple(groups.get(str(layer), groups.get(layer)) for layer in self.layer_ids)
-        flat = [[p for order in group for p in order] for group in self.primes]
-        self.offsets = np.array([np.cumsum([0, *sizes[:-1]]) for sizes in flat], dtype=np.int64)
-        if any(sum(sizes) > np.iinfo(np.int32).max for sizes in flat):
-            raise ValueError("Engram flattened bucket offsets must fit int32")
-
-    def load_lookup(self, value):
-        if value.dtype not in (torch.int32, torch.int64) or value.ndim != 1 or not 0 < value.numel() <= self.vocab_size:
-            raise ValueError("Invalid frozen Engram token map")
-        lookup = value.detach().cpu().numpy()
-        if np.any(lookup < 0) or np.any(lookup > np.iinfo(np.int32).max):
-            raise ValueError("Invalid frozen Engram token map")
-        if self.lookup_table is not None:
-            if not np.array_equal(self.lookup_table, lookup):
-                raise ValueError("Engram layers must share the same token map")
-            return False
-        self.compressed_vocab_size = int(lookup.max()) + 1
-        self.lookup_table = lookup.copy()
-        self.token_map = lookup.tolist()
-        self.token_map.extend(range(len(self.token_map), self.vocab_size))
-        bound = max(1, (np.iinfo(np.int64).max // self.compressed_vocab_size) // 2)
-        self.multipliers = np.stack(
-            [
-                np.random.default_rng(self.seed + 10007 * layer).integers(
-                    0, bound, size=self.max_ngram_size, dtype=np.int64
-                )
-                * 2
-                + 1
-                for layer in self.layer_ids
-            ]
-        )
-
-        return True
-
-
-def head_range(sizes, tp, rank):
-    if not 1 <= tp <= len(sizes) or not 0 <= rank < tp:
-        raise ValueError("Engram requires at least one complete hash head per TP rank")
-    prefix = np.cumsum([0, *sizes]).tolist()
-    boundaries = [0]
-    for r in range(1, tp):
-        target = prefix[-1] * r / tp
-        candidates = range(boundaries[-1] + 1, len(sizes) - (tp - r) + 1)
-        boundaries.append(min(candidates, key=lambda i: abs(prefix[i] - target)))
-    boundaries.append(len(sizes))
-    return boundaries[rank], boundaries[rank + 1]
-
-
-class FlashNgramHashState(nn.Module):
+class FlashNgramHashState(UpstreamFlashNgramHashState):
     use_fused_prefill = False
 
     def __init__(self, config, *, dummy=False):
-        super().__init__()
-        layout = FlashEngramLayout(config)
-        self.layout = layout
-        self.lookback_depth = self.layout.max_ngram_size - 1
-        self.pad_id = 0
-        self.visual_token_ids: tuple[int, ...] = ()
-        self.register_buffer(
-            "token_map",
-            torch.zeros(config.vocab_size, dtype=torch.int32),
-            persistent=False,
-        )
-        self.register_buffer(
-            "multipliers",
-            torch.zeros(
-                len(self.layout.layer_ids),
-                self.layout.max_ngram_size,
-                dtype=torch.int64,
-            ),
-            persistent=False,
-        )
-        for name, values in (
-            ("primes", self.layout.primes),
-            ("offsets", self.layout.offsets),
-        ):
-            self.register_buffer(name, torch.tensor(values, dtype=torch.int64), persistent=False)
-        if dummy:
-            self.load_lookup(torch.arange(config.vocab_size, device="cpu"))
-
-    def load_lookup(self, value):
-        if self.layout.load_lookup(value):
-            self.token_map.copy_(
-                torch.as_tensor(
-                    self.layout.token_map,
-                    dtype=torch.int32,
-                    device=self.token_map.device,
-                )
-            )
-            self.multipliers.copy_(torch.as_tensor(self.layout.multipliers, device=self.multipliers.device))
-            self.pad_id = self.layout.token_map[self.layout.pad_token_id]
+        super().__init__(config, dummy=dummy)
+        # Ascend hashes index bucket primes by n-gram order and head.
+        self.primes = self.primes.unflatten(1, (self.lookback_depth, self.layout.n_heads))
 
     def prepare_hashes_with_output(self, input_ids, lookback, layer_name, output):
         metadata = get_forward_context().attn_metadata

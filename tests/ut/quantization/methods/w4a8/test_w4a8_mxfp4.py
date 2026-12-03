@@ -6,7 +6,7 @@ import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import create_mock_ascend_config, create_mock_vllm_config
+from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicFusedMoEMethod,
@@ -200,10 +200,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                 config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
                 config.quant_config.quant_description = {"group_size": group_size}
                 config.kv_transfer_config = SimpleNamespace(kv_role=kv_role) if kv_role else None
-                with (
-                    patch.object(w4a8_mxfp4, "get_current_vllm_config", return_value=config),
-                    patch.object(w4a8_mxfp4, "get_ascend_config", return_value=create_mock_ascend_config()),
-                ):
+                with patch.object(w4a8_mxfp4, "get_current_vllm_config", return_value=config):
                     self.assertEqual(AscendW4A8MXFPDynamicFusedMoEMethod().fused_clamped_silu, expected)
 
     def test_hy4_clamped_silu_fusion_passes_token_counts_and_quantization_options(self):

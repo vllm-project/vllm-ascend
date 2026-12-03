@@ -23,7 +23,6 @@ from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.buffer_utils import FusedStagedWriter, StagedWriteTensor
 
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
@@ -1467,8 +1466,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     )
     ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
     input_buffers = "buf"
-    apply_write = StagedWriteTensor.apply_write
-    fused_apply = FusedStagedWriter.apply
     if hy4_prefill:
         vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
         vllm_config.model_config = SimpleNamespace(
@@ -1478,8 +1475,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         input_buffers = SimpleNamespace(is_padding=torch.zeros(8, dtype=torch.bool))
         monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.HAS_TRITON", True)
         monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.is_950", lambda: True)
-        monkeypatch.setattr(StagedWriteTensor, "apply_write", apply_write)
-        monkeypatch.setattr(FusedStagedWriter, "apply", fused_apply)
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1547,8 +1542,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.req_states == "req"
     assert runner.input_buffers == input_buffers
     assert runner._use_hy4_prefill_fusions is hy4_prefill
-    assert StagedWriteTensor.apply_write is apply_write
-    assert FusedStagedWriter.apply is fused_apply
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}

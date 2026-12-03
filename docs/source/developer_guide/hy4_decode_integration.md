@@ -51,35 +51,20 @@ Paged IndexPool selection and compact C8 sparse/sliding-window attention are
 selected automatically for supported PD Decode batches. Remove the retired
 `hy4flash_cann_indexer_decode`, `hy4flash_cann_c8_decode` and
 `hy4flash_cann_c8_swa_decode` keys from existing launch configurations; they
-are no longer accepted. See the [C8 Decode guide](hy4_decode_c8.md) for shape
-guards and cache lifetime.
-Unsupported shapes and layouts retain their fallbacks. Explicit eager mode
-wins over Draft graph capture. Other former HY4 per-operator booleans and
-experiment environment aliases are removed; use the supported keys above
-with generic vLLM/Ascend settings.
+are no longer accepted. Eager mode disables draft graph capture.
 
-## Code layout
+The CANN Decode paths target TP1/DP4, PCP1 and DFly 5 with six verification
+slots. Sparse attention uses 32 local heads and 2,048 candidates.
+Sliding attention uses 64 local heads and a 512-token window. The paged
+IndexPool path uses 64-token cache blocks, 16 heads, pooling ratio 4,
+history budget 511 and rank batches of 2, 4 or 8. Other shapes use the
+general attention path.
 
-| Module | Responsibility |
-| --- | --- |
-| `attention.py` | Backend metadata, projections, cache writes and shared output arithmetic. |
-| `attention_eager.py` | Eager Prefill and Decode, including mixed batches. |
-| `attention_decode.py` | Paged Decode selection, graph execution and incremental IndexPool. |
-| `attention_ops.py` | Shared geometry, projections, output gates and FP32 Decode attention. |
-| `cache.py`, `c8_attention.py` | Packed C8 cache reads/writes, stable compaction and CANN attention adapters. |
-| `cache_config.py` | Lightweight cache layout and transfer descriptors used by the common planner and Mooncake. |
-| `indexer.py` | IndexPool cache, FP8 encoding, selection and paged Decode updates. |
-| `engram.py`, `engram_hash.py`, `engram_ops.py` | Engram layers, hashes, CPU staging and row kernels. |
-| `dfly.py`, `dfly_speculator.py`, `dfly_ops.py` | Draft model, speculative execution and input preparation kernels. |
-| `ihc.py` | HyperConnection layers and fused first-layer preparation. |
-| `model_state.py`, `config.py` | Runner state, graph dispatch, embedding preparation and DFly configuration. |
-| `ops.py`, `prefill_ops/` | Decode and Prefill operator interfaces; Prefill kernels are grouped into cache, Indexer and fusion modules. |
-
-The FP32 fallback retains KV and learned-sink normalization through softmax/PV
-before the final cast. Stable compaction keeps valid rows and scores aligned.
-CANN C8 scaling and rounded MoE/iHC boundaries are preserved. Experimental
-prolog, FIA post-correction and alternate GPU scaling implementations have
-been deleted.
+IndexPool pages are derived from the packed KV cache. Decode refreshes them
+when a request acquires pages through prefix caching or KV transfer and
+writes newly completed groups to both layouts. Short queries retain all
+visible history. Compact attention keeps valid rows together and supplies
+device lengths and the learned sink to CANN. Empty rows produce zero output.
 
 ## Validation
 

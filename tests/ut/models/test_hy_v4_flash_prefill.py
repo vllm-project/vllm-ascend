@@ -10,8 +10,8 @@ import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
 from vllm_ascend.models.hy_v4_flash import attention, attention_metadata
-from vllm_ascend.models.hy_v4_flash import cache as hy4_cache
 from vllm_ascend.models.hy_v4_flash import c8_attention as c8_attention
+from vllm_ascend.models.hy_v4_flash import cache as hy4_cache
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
 
 
@@ -140,7 +140,6 @@ def test_prefill_history_reuse_preserves_candidates_and_outputs(
     model.ops = attention.triton_ops
     model.use_cann_prefill = False
     model.use_pd_decode = False
-    model.bulk_c8_decode_reads = False
     model.fuse_c8_prefill_window = False
     model.fuse_prefill_causal_prefix = False
     model.latent_dim = latent
@@ -386,9 +385,7 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
         return q[..., :1], None, None
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(kv_quant_sparse_flash_attention=sparse))
-    context = c8_attention.attend_c8_v2(
-        query, cache, table, block_size, selected, length, sink, 1.0, compact_prefix=0
-    )
+    context = c8_attention.attend_c8_v2(query, cache, table, block_size, selected, length, sink, 1.0, compact_prefix=0)
     torch.testing.assert_close(context, query[..., :1])
     expected_heads = [16, 16] if heads == 32 else [heads]
     assert [call[0] for call in calls] == expected_heads

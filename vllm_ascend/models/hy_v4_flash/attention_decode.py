@@ -23,6 +23,7 @@ from .attention_ops import (
     native_mla_context,
     prepare_indexpool_selection,
 )
+from .cache import empty_packed_c8_rows, gather_compact_c8_packed_rows
 from .indexer import select_pool_candidates, write_pool_scores
 
 logger = init_logger_ascend(__name__)
@@ -74,8 +75,7 @@ class DecodeAttentionMixin:
         if self.topk_snapshot is not None:
             self.topk_snapshot[start:stop, : selected.shape[-1]].copy_(selected)
         if self._can_gather_decode_rows(cache, query.dtype):
-            _, gather_rows = self._decode_c8_reader()
-            rows = gather_rows(cache, table, block_size, selected)
+            rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
         else:
             rows = self._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)
         context = native_mla_context(
@@ -187,12 +187,11 @@ class DecodeAttentionMixin:
                 snapshot[:num_tokens, :window].copy_(selected)
             direct_rows = self._can_gather_decode_rows(cache, query.dtype)
             if direct_rows:
-                allocate_rows, gather_rows = self._decode_c8_reader()
-                rows = allocate_rows(num_tokens, window, query.device)
+                rows = empty_packed_c8_rows(num_tokens, window, query.device)
                 for request in range(batch_size):
                     start = request * num_queries
                     stop = start + num_queries
-                    gather_rows(
+                    gather_compact_c8_packed_rows(
                         cache,
                         meta.block_table[request],
                         block_size,
@@ -407,8 +406,7 @@ class DecodeAttentionMixin:
                 continue
             q = query[start:stop]
             if self._can_gather_decode_rows(cache, q.dtype):
-                _, gather_rows = self._decode_c8_reader()
-                rows = gather_rows(cache, table, block_size, selected)
+                rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
             elif shared_positions is None:
                 rows = self._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)
             else:

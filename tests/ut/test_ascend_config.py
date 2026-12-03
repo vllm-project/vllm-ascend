@@ -2478,35 +2478,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_removed_hy4_controls_are_rejected(self, mock_fix):
-        keys = (
-            "cann_indexer_decode",
-            "cann_c8_decode",
-            "cann_c8_swa_decode",
-            "decode_native_fusions",
-            "decode_rms",
-            "decode_rope_cache",
-            "decode_rope",
-            "decode_mhc_pre",
-            "decode_mhc_head",
-            "decode_add_rms_norm",
-            "decode_short_indexpool",
-            "decode_attention",
-            "decode_indexer",
-            "dfly_add_rms_norm",
-            "dfly_q_norm_quant",
-            "dfly_swiglu_quant",
-            "dfly_c8_attention",
-            "decode_data_fusions",
-            "cann_engram_rms",
-            "fused_ihc_pre_tail",
-            "fused_ihc_post",
-            "bulk_c8_decode_reads",
-            "gpu_c8_scale",
-            "precise_decode",
-            "triton_mla_logits",
-            "cannbot_mla_prolog",
-            "swa_cache",
-        )
+        keys = ("cann_indexer_decode", "cann_c8_decode", "cann_c8_swa_decode")
         for suffix in keys:
             for enabled in (False, True):
                 with self.subTest(control=suffix, enabled=enabled):
@@ -2769,8 +2741,7 @@ class TestEngramSharedMemoryDefaults(TestBase):
                     config.parallel_config.data_parallel_size = dp
                     config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=False)
                     ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
-                    with patch.object(_VllmConfig, "use_v2_model_runner", new_callable=PropertyMock, return_value=True):
-                        ascend_config.derive_and_validate(config)
+                    ascend_config.derive_and_validate(config)
                     self.assertFalse(config.engram_config.dp_shared_memory)
 
     def test_no_engram_config_is_preserved(self):

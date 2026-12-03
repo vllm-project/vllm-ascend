@@ -1,7 +1,0 @@
-pr: 16
-entries:
-  - category: bugfix
-    text: Fixed HY4 Flash W4A8 Prefill startup on Ascend 950DT with four pipeline stages and one tensor-parallel rank.
-    model: hy4-flash
-    hardware:
-      - 950DT

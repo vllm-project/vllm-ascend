@@ -21,12 +21,11 @@ def test_engram_cpu_fallback(shape, enabled, monkeypatch):
     op.assert_not_called()
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("pd_decode", [False, True])
 @pytest.mark.parametrize("rows", [1, attention.MAX_FUSED_C8_READ_ROWS, attention.MAX_FUSED_C8_READ_ROWS + 1])
-def test_bulk_c8_boundary_and_padding(enabled, rows, monkeypatch):
+def test_bulk_c8_boundary_and_padding(pd_decode, rows, monkeypatch):
     spec = object.__new__(attention.AscendHYV4FlashAttention)
-    spec.use_pd_decode = True
-    spec.bulk_c8_decode_reads = enabled
+    spec.use_pd_decode = pd_decode
     spec.use_fp8_cache = True
     spec.use_cann_prefill = False
     spec.kv_storage_width = 4
@@ -46,7 +45,7 @@ def test_bulk_c8_boundary_and_padding(enabled, rows, monkeypatch):
     spec._gather = gather
     monkeypatch.setattr(attention, "dequantize_c8_rows", lambda x: x)
     result = spec._gather_attention_rows(cache, None, 16, positions, mask_padding=True)
-    if enabled and rows > attention.MAX_FUSED_C8_READ_ROWS:
+    if pd_decode and rows > attention.MAX_FUSED_C8_READ_ROWS:
         fused.assert_not_called()
         assert gathered[0][0] == 0
         assert torch.equal(result[0], torch.zeros(4))

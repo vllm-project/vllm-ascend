@@ -1,4 +1,0 @@
-pr: 14
-entries:
-  - category: bugfix
-    text: Fixed HY4 Flash requests stalling during disaggregated serving when prefill uses pipeline parallelism.
