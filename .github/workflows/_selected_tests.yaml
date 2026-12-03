@@ -518,26 +518,6 @@ jobs:
         run: |
           pip uninstall -y triton-ascend triton
 
-      - name: Compare the previous MemCache runtime for the #22176 DP probe
-        if: >-
-          ${{ github.repository == 'vllm-project/vllm-ascend' &&
-            github.event.pull_request.number == 22176 &&
-            github.event.label.name == 'ci-run' &&
-            inputs.vllm == 'v0.34.0' &&
-            endsWith(matrix.group.partition, '-dp-prev-memcache') }}
-        run: |
-          set -euo pipefail
-          uv pip install --no-deps --force-reinstall \
-            'memfabric-hybrid==1.5.0.dev20261128' 'memcache-hybrid==1.5.0.dev20261128'
-          python3 - <<'PY'
-          from importlib.metadata import version
-
-          for name in ("memfabric-hybrid", "memcache-hybrid"):
-              installed = version(name)
-              print(f"{name} {installed}")
-              assert installed == "1.5.0.dev20261128", installed
-          PY
-
       - name: Run selected tests with device
         id: tests-with-device
         if: ${{ matrix.group.npu_type != 'cpu' }}

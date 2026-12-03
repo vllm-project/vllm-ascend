@@ -829,12 +829,6 @@ jobs:
                       if pool_probe in tests:
                           # The DP timeout blocked other paths in both original shards.
                           selected.append({**group, "partition": f"{group['partition']}-dp", "tests": pool_probe})
-                          if lane == "release":
-                              selected.append({
-                                  **group,
-                                  "partition": f"{group['partition']}-dp-prev-memcache",
-                                  "tests": pool_probe,
-                              })
                           tests.remove(pool_probe)
                       if tests:
                           selected.append({**group, "tests": " ".join(tests)})
