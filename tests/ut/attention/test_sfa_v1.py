@@ -1038,15 +1038,19 @@ class TestAscendSFAMetadataBuilder(TestBase):
 class TestAscendSFAImpl(TestBase):
     @patch("vllm.distributed.parallel_state._TP", new_callable=lambda: MagicMock(spec=GroupCoordinator))
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
+    @patch("vllm_ascend.attention.sfa_v1.enable_sp")
     @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
     def setUp(
         self,
         mock_get_ascend_config,
+        mock_enable_sp,
         mock_get_current_vllm_config,
         mock_tp,
     ):
         mock_tp.world_size = 1
         mock_tp.device_group = MagicMock()
+
+        mock_enable_sp.return_value = False
 
         # Default ascend config (non-MLAPO, non-C8)
         mock_ascend_config = MagicMock()

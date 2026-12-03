@@ -801,7 +801,7 @@ def test_sfa_pcp_dcp_native_cache_write_uses_full_dcp_slots():
         patch.object(sparse_mla, "all_gather_async", side_effect=lambda value, _: (value.repeat(2, 1), None)) as gather,
         patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_kv_rmsnorm_rope_cache", create=True) as write,
     ):
-        assert impl.exec_kv(kv, rope, rope, cache, torch.tensor([-1, -1]), metadata) is None
+        assert impl.exec_kv(kv, rope, rope, cache, torch.tensor([-1, -1]), metadata) == (None, None)
     assert gather.call_count == 3
     for call, expected in zip(gather.call_args_list, (kv, rope, rope)):
         torch.testing.assert_close(call.args[0], expected)
@@ -859,7 +859,7 @@ def test_sfa_gathers_main_kv_only_when_pcp_enabled(
         ) as gather,
         patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_kv_rmsnorm_rope_cache", create=True) as write,
     ):
-        assert impl.exec_kv(kv, cos, sin, cache, slots, metadata) is None
+        assert impl.exec_kv(kv, cos, sin, cache, slots, metadata) == (None, None)
     torch.testing.assert_close(write.call_args.args[0].flatten(1), expected_values[0])
     torch.testing.assert_close(write.call_args.args[2], expected_values[1])
     torch.testing.assert_close(write.call_args.args[3], expected_values[2])
@@ -883,7 +883,7 @@ def test_sfa_pcp_replicated_draft_decode_skips_kv_gather() -> None:
         patch("vllm_ascend.attention.sfa_v1.all_gather_async") as gather,
         patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_scatter_nd_update_", create=True) as write,
     ):
-        assert impl.exec_kv(local, None, None, (torch.empty(8, 1),), slots, metadata) is None
+        assert impl.exec_kv(local, None, None, (torch.empty(8, 1),), slots, metadata) == (None, None)
     gather.assert_not_called()
     torch.testing.assert_close(write.call_args.args[2], local)
     torch.testing.assert_close(write.call_args.args[1].flatten(), slots)
@@ -907,7 +907,7 @@ def test_sfa_pcp_gathers_nope_kv_without_rope() -> None:
         patch.object(sparse_mla, "all_gather_async", side_effect=lambda value, _: (group.all_gather(value, 0), None)),
         patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_scatter_nd_update_", create=True) as write,
     ):
-        assert impl.exec_kv(local, None, None, (torch.empty(8, 3),), slots, metadata) is None
+        assert impl.exec_kv(local, None, None, (torch.empty(8, 3),), slots, metadata) == (None, None)
     group.all_gather.assert_called_once()
     torch.testing.assert_close(group.all_gather.call_args.args[0], local[1:])
     torch.testing.assert_close(write.call_args.args[2], torch.cat((local[:1], remote)))
@@ -2175,7 +2175,7 @@ def test_sfa_pcp_nope_gathers_latent_kv_without_rope(dcp_enabled, mode):
         patch.object(sparse_mla, "all_gather_async", side_effect=lambda value, _: (group.all_gather(value, 0), None)),
         patch("torch_npu.npu_scatter_nd_update_", side_effect=scatter),
     ):
-        assert impl.exec_kv(inputs, None, None, (cache,), slots, metadata) is None
+        assert impl.exec_kv(inputs, None, None, (cache,), slots, metadata) == (None, None)
 
     expected = torch.full((5, 2), -99.0)
     expected[:2] = inputs * 2
@@ -2272,6 +2272,7 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
         ),
         patch("vllm_ascend.attention.sfa_v1.is_rl_weight_update_enabled", return_value=False),
         patch("vllm_ascend.attention.sfa_v1.is_mtp_layer", return_value=False),
+        patch("vllm_ascend.attention.sfa_v1.enable_sp", return_value=False),
         patch("vllm_ascend.attention.sfa_v1.enable_pcp_o_proj_weight_sharding", return_value=True),
         patch("vllm_ascend.attention.sfa_v1.get_pcp_group", return_value=pcp_group) as get_pcp,
         patch("vllm_ascend.attention.sfa_v1.get_tp_group", return_value=tp_group),
@@ -2471,7 +2472,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
             events.append("kv_preprocess" if packed_cache else "cache_write")
             if packed_cache:
                 return torch.ones(2, 1), torch.ones(2, 1), torch.ones(2, 1)
-            return None
+            return None, None
 
         return finish if defer_wait else finish()
 

@@ -62,7 +62,7 @@ def test_nope_exec_kv_preserves_padding_and_special_values(block_size, dtype, sl
     native = sparse_mla.torch_npu.npu_scatter_nd_update_
     with patch.object(sparse_mla.torch_npu, "npu_scatter_nd_update_", wraps=native) as scatter:
         result = AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
-    assert result is None
+    assert result == (None, None)
     scatter.assert_called_once()
     indices = scatter.call_args.args[1]
     assert indices.dtype == slot_dtype
@@ -333,6 +333,7 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         # the predicate reading the real (uninitialised) config.
         patch("vllm_ascend.utils.get_ascend_config", return_value=ascend_config),
         patch.object(sparse_mla, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(sparse_mla, "enable_sp", return_value=False),
         patch.object(
             sparse_mla,
             "get_current_hardware_profile",
@@ -581,7 +582,7 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     impl.fused_qkv_a_proj = MagicMock(return_value=(torch.zeros(4, 4),))
     impl.q_a_layernorm = lambda value: value
     # Cache exchange itself is covered by test_pcp_main_kv_overlap.
-    impl.exec_kv = MagicMock(return_value=lambda: None)
+    impl.exec_kv = MagicMock(return_value=lambda: (None, torch.zeros(4, 2)))
     impl._q_proj_and_k_up_proj = MagicMock(return_value=(torch.zeros(4, 1, 2), None))
     impl._record_dcp_kv_gather_context = MagicMock()
     impl._prepare_indexer_metadata = MagicMock()

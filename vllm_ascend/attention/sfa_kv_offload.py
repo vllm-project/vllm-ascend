@@ -973,7 +973,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 has_prefill=False,
                 capturing=self._in_graph_runtime(),
             )
-            return None
+            return k_pe, k_nope
 
         # Prefill / mixed batch (colocate debug only): stage in the NPU paged
         # main cache as usual, then commit the written rows D2H into the

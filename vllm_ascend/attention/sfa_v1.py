@@ -89,6 +89,7 @@ from vllm_ascend.utils import (
     dispose_layer,
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
+    enable_sp,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -1030,6 +1031,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         self.enable_mlapo = bool(get_ascend_config().enable_mlapo)
 
+        self.enable_sp = enable_sp()
         self._initialize_pcp_o_proj()
 
     def _initialize_pcp_o_proj(self) -> None:
@@ -1470,8 +1472,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M,
         *,
         defer_wait: bool = False,
-    ) -> tuple | Callable[[], tuple | None] | None:
-        """Prepare KV, optionally deferring completion until after Q projection."""
+    ) -> tuple | Callable[[], tuple]:
+        """Prepare KV once; optionally defer completion until after Q projection."""
         gather_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
         if gather_kv and self.qk_rope_head_dim == 0:
             # NoPE projects actual tokens, but slots retain the padded rank stride.
@@ -1541,7 +1543,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         kv_cache: tuple,
         slots: torch.Tensor,
         attn_metadata: M,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ):
         """Process and write KV whose PCP exchange has already completed."""
         if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
@@ -1567,7 +1569,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # same shared physical page, so the MLA block stride is
                 # larger than the HIF8 payload.
                 write_dsa_cache(cache, values, write_slots)
-            return None
+            return None, None
         B = kv_no_split.shape[0]
         N = self.num_kv_heads
         S = 1
@@ -1618,7 +1620,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             epsilon=self.kv_a_layernorm.variance_epsilon,  # type: ignore[union-attr]
             cache_mode=cache_mode,
         )
-        return None
+        return None, None
 
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x):
@@ -2393,8 +2395,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
 
             if self.uses_packed_sfa_main_cache:
-                assert kv_outputs is not None
-                k_pe, k_nope, knope_scale = kv_outputs
+                k_pe, k_nope = kv_outputs[:2]
+                knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
                 self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
             self._on_kv_cache_written(kv_cache, attn_metadata)
 

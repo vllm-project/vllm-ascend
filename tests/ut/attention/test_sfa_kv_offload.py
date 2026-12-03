@@ -39,7 +39,8 @@ def test_exec_kv_offload_always_completes_compute_and_cache_write(defer_wait):
     with patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager") as get_manager:
         manager = get_manager.return_value
         result = impl.exec_kv(k_nope, k_pe, k_pe, (), slots, metadata, defer_wait=defer_wait)
-        assert result is None
+        assert isinstance(result, tuple)
+        assert result[0] is k_pe and result[1] is k_nope
         impl._compute_kv_only.assert_called_once_with(k_nope, k_pe, k_pe)
         manager.offload_new_kv.assert_called_once()
         assert manager.offload_new_kv.call_args.kwargs["slot_mapping"] is slots
