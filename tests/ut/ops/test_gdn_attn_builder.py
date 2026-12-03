@@ -2995,3 +2995,376 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
     assert metadata.num_prefills == len(expected_rows)
     assert metadata.prefill_state_indices.numel() == len(expected_rows)
     assert metadata.prefill_query_start_loc.tolist() == expected_starts
+
+
+def test_gdn_meta_key_tracks_request_identity_and_block_boundary() -> None:
+    """The GDN metadata cache must only hit for an unchanged decode batch."""
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder
+
+    def make_metadata(seq_lens: tuple[int, ...] = (10, 20)):
+        num_reqs = len(seq_lens)
+        return SimpleNamespace(
+            num_reqs=num_reqs,
+            num_actual_tokens=5 * num_reqs,
+            max_query_len=5,
+            seq_lens_cpu_upper_bound=torch.tensor(seq_lens, dtype=torch.int32),
+            query_start_loc_cpu=torch.tensor([0, 5, 10], dtype=torch.int32),
+            is_prefilling=torch.zeros(num_reqs, dtype=torch.bool),
+        )
+
+    builder.set_current_batch_req_ids(("req-a", "req-b"))
+    base = builder.gdn_meta_key(make_metadata(), 2, None, 128)
+    assert base is not None
+    assert builder.gdn_meta_key(make_metadata(), 2, None, 128) == base
+    assert builder.gdn_meta_key(make_metadata((11, 21)), 2, None, 128) == base
+    assert builder.gdn_meta_key(make_metadata((200, 210)), 2, None, 128) != base
+    builder.set_current_batch_req_ids(("req-a", "req-c"))
+    assert builder.gdn_meta_key(make_metadata(), 2, None, 128) != base
+
+
+def test_gdn_meta_key_requires_request_identity() -> None:
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder
+
+    metadata = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=5,
+        max_query_len=5,
+        seq_lens_cpu_upper_bound=torch.tensor([10], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 5], dtype=torch.int32),
+        is_prefilling=torch.zeros(1, dtype=torch.bool),
+    )
+    builder.set_current_batch_req_ids(None)
+    assert builder.gdn_meta_key(metadata, 1, None, 128) is None
+
+
+def test_gdn_meta_cache_hit_refreshes_nested_spec_accepted_tokens() -> None:
+    """A cache hit must refresh the nested spec-decode accepted-token view."""
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    graph_requests = 4
+    spec_rows = 3
+    builder = object.__new__(builder_module.AscendGDNAttentionMetadataBuilder)
+    builder.num_accepted_tokens = torch.zeros(graph_requests, dtype=torch.int32)
+    builder.spec_sequence_indices = torch.arange(graph_requests, dtype=torch.int32)
+    builder._gdn_meta_cache = None
+    builder._gdn_meta_cache_stats_enabled = False
+
+    nested = SimpleNamespace(num_accepted_tokens=None)
+    metadata = SimpleNamespace(
+        num_accepted_tokens=None,
+        num_prefills=0,
+        num_spec_decodes=spec_rows,
+        num_decode_tokens=0,
+        spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=nested),
+    )
+    key = ("reqs", graph_requests, 12, graph_requests, 5, (0, 3, 6, 9, 12), (), (), (), None, None)
+
+    metadata.num_accepted_tokens = builder_module._materialize_graph_request_tensor(
+        builder.num_accepted_tokens,
+        torch.tensor([1, 1, 1], dtype=torch.int32),
+        spec_rows,
+        graph_requests,
+        builder_module._GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT,
+    )
+    nested.num_accepted_tokens = metadata.num_accepted_tokens[:spec_rows]
+    builder._gdn_meta_cache_store(key, metadata, torch.zeros((graph_requests, 1), dtype=torch.int32), None)
+    assert nested.num_accepted_tokens.tolist() == [1, 1, 1]
+
+    hit = builder._gdn_meta_cache_lookup(key, torch.tensor([2, 3, 1, 1], dtype=torch.int32))
+    assert hit is metadata
+    assert metadata.num_accepted_tokens[:spec_rows].tolist() == [2, 3, 1]
+    assert nested.num_accepted_tokens.tolist() == [2, 3, 1]
+
+    # Cache-enabled result must match a build that used the same counts from
+    # the start (a "fresh build"): the nested view must carry the new counts
+    # and share the stable buffer with the refreshed top-level tensor.
+    fresh = builder_module._materialize_graph_request_tensor(
+        builder.num_accepted_tokens,
+        torch.tensor([2, 3, 1, 1], dtype=torch.int32),
+        spec_rows,
+        graph_requests,
+        builder_module._GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT,
+    )
+    assert nested.num_accepted_tokens.tolist() == fresh[:spec_rows].tolist()
+    assert nested.num_accepted_tokens.data_ptr() == metadata.num_accepted_tokens.data_ptr()
+
+    # Later in-place updates of the stable buffer must keep flowing through.
+    metadata.num_accepted_tokens[:spec_rows].copy_(torch.tensor([4, 5, 6], dtype=torch.int32))
+    assert nested.num_accepted_tokens.tolist() == [4, 5, 6]
+
+
+def test_gdn_meta_cache_pure_spec_batches_ignore_stale_sequence_indices() -> None:
+    """All-spec batches must not index accepted counts with the shared buffer.
+
+    In the pure speculative branch `build()` never calls
+    `_copy_sequence_indices_to_device()`, so `self.spec_sequence_indices` can be
+    empty/stale. A cache hit must fall back to the identity order instead of
+    gathering with that buffer (which raises IndexError or reorders counts).
+    """
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    graph_requests = 4
+    spec_rows = 3
+    builder = object.__new__(builder_module.AscendGDNAttentionMetadataBuilder)
+    builder.num_accepted_tokens = torch.zeros(graph_requests, dtype=torch.int32)
+    # Mimic the pure-spec build: the shared buffer was never filled.
+    builder.spec_sequence_indices = torch.empty(0, dtype=torch.int64)
+    builder._gdn_meta_cache = None
+    builder._gdn_meta_cache_stats_enabled = False
+
+    nested = SimpleNamespace(num_accepted_tokens=None)
+    metadata = SimpleNamespace(
+        num_accepted_tokens=torch.zeros(graph_requests, dtype=torch.int32),
+        num_prefills=0,
+        num_spec_decodes=spec_rows,
+        num_decode_tokens=0,
+        spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=nested),
+    )
+    metadata.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens = metadata.num_accepted_tokens[:spec_rows]
+    key = ("reqs", graph_requests, 15, graph_requests, 5, (0, 5, 10, 15), (), (), (), None, None)
+    builder._gdn_meta_cache_store(key, metadata, torch.zeros((graph_requests, 1), dtype=torch.int32), None)
+
+    hit = builder._gdn_meta_cache_lookup(key, torch.tensor([2, 3, 1, 1], dtype=torch.int32))
+    assert hit is metadata
+    assert metadata.num_accepted_tokens[:spec_rows].tolist() == [2, 3, 1]
+    assert nested.num_accepted_tokens.tolist() == [2, 3, 1]
+
+
+def test_gdn_meta_cache_mixed_batch_refresh_uses_stored_indices() -> None:
+    """Mixed batches must refresh counts through the stored spec indices."""
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    graph_requests = 4
+    spec_rows = 3
+    builder = object.__new__(builder_module.AscendGDNAttentionMetadataBuilder)
+    builder.num_accepted_tokens = torch.zeros(graph_requests, dtype=torch.int32)
+    builder.spec_sequence_indices = torch.empty(0, dtype=torch.int64)
+    builder._gdn_meta_cache = None
+    builder._gdn_meta_cache_stats_enabled = False
+
+    nested = SimpleNamespace(num_accepted_tokens=None)
+    metadata = SimpleNamespace(
+        num_accepted_tokens=torch.zeros(graph_requests, dtype=torch.int32),
+        num_prefills=0,
+        num_spec_decodes=spec_rows,
+        num_decode_tokens=0,
+        spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=nested),
+    )
+    metadata.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens = metadata.num_accepted_tokens[:spec_rows]
+    key = ("reqs", graph_requests, 15, graph_requests, 5, (0, 5, 10, 15), (), (), (), None, None)
+    spec_indices = torch.tensor([2, 0, 1], dtype=torch.int64)
+    builder._gdn_meta_cache_store(key, metadata, torch.zeros((graph_requests, 1), dtype=torch.int32), spec_indices)
+
+    hit = builder._gdn_meta_cache_lookup(key, torch.tensor([10, 20, 30, 40], dtype=torch.int32))
+    assert hit is metadata
+    assert metadata.num_accepted_tokens[:spec_rows].tolist() == [30, 10, 20]
+
+
+def test_gdn_meta_cache_block_table_mismatch_is_reported() -> None:
+    """The diagnostics matcher must flag an in-place block-table remap.
+
+    `mamba_cache_mode="none"` returns the live input tensor, so the cache entry
+    has to keep an independent snapshot; otherwise an in-place update of the
+    live table would still compare equal and stale state indices would be served.
+    """
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    builder = object.__new__(builder_module.AscendGDNAttentionMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(mamba_cache_mode="none", enable_prefix_caching=False)
+    )
+    builder.kv_cache_spec = SimpleNamespace(block_size=128, num_speculative_blocks=0)
+    # Keep the diagnostics check independent of vLLM version differences in the
+    # upstream block-table helper signature.
+    builder._get_mamba_block_table = lambda block_table, seq_lens, cache_mode: block_table
+    builder._gdn_meta_cache = None
+    builder._gdn_meta_cache_stats_enabled = True
+
+    live_table = torch.tensor([[10], [20]], dtype=torch.int32)
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=2, num_decode_tokens=0)
+    live_common = SimpleNamespace(block_table_tensor=live_table, seq_lens=torch.tensor([10, 10], dtype=torch.int32))
+    builder._gdn_meta_cache_store(
+        ("reqs", 2, 10, 2, 5, (0, 5, 10), (), (), (), None, None),
+        metadata,
+        live_table,  # store the live tensor, as build() does
+        None,
+    )
+    assert builder._gdn_meta_cache_block_table_matches(live_common) is True
+
+    # In-place remap of the live buffer must be detected.
+    live_table[0, 0] = 110
+    assert builder._gdn_meta_cache_block_table_matches(live_common) is False
+
+
+def test_gdn_meta_cache_switches_use_validated_config(monkeypatch) -> None:
+    """String switches must be coerced, and validated config wins when available."""
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    # AscendConfig validated path is preferred.
+    monkeypatch.setattr(
+        builder_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_gdn_meta_cache=False, enable_gdn_meta_cache_stats=True),
+    )
+    assert builder_module._gdn_meta_cache_switches(SimpleNamespace(additional_config={})) == (False, True)
+
+    # Fallback for unit tests that never initialise the global config:
+    # bool("false") is True, so a strict parse is required.
+    def _raise():
+        raise RuntimeError("Ascend config is not initialized.")
+
+    monkeypatch.setattr(builder_module, "get_ascend_config", _raise)
+    cfg = SimpleNamespace(additional_config={"enable_gdn_meta_cache": "false", "enable_gdn_meta_cache_stats": "false"})
+    assert builder_module._gdn_meta_cache_switches(cfg) == (False, False)
+
+
+def test_gdn_meta_cache_detects_in_place_block_table_remap() -> None:
+    """Two build() calls over a live block table must detect an in-place remap.
+
+    With ``mamba_cache_mode="none"`` the block-table tensor handed to ``build()``
+    is the live input buffer and does not take part in the cache key, so the
+    diagnostics snapshot has to be an independent clone; otherwise a remap that
+    keeps ``seq_lens`` unchanged silently reuses stale state indices.
+    """
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        mamba_cache_mode="none",
+        num_speculative_blocks=3,
+    )
+    builder._gdn_meta_cache_enabled = True
+    builder._gdn_meta_cache_stats_enabled = True
+
+    common = create_common_attn_metadata(BatchSpec([64, 64], [4, 4]), 16, torch.device("cpu"))
+    live_block_table = torch.tensor([list(range(10, 18)), list(range(20, 28))], dtype=torch.int32)
+    common.block_table_tensor = live_block_table
+    accepted = torch.tensor([1, 1], dtype=torch.int32)
+    draft_counts = torch.full((2,), 3, dtype=torch.int32)
+
+    builder_module.set_current_batch_req_ids(["req-a", "req-b"])
+    try:
+        first = builder.build(0, common, accepted, draft_counts)
+        hit = builder.build(0, common, accepted, draft_counts)
+        assert hit is first, "identical decode builds should hit the cache"
+
+        # Remap the live buffer in place while seq_lens (and the cache key) stay
+        # unchanged; the diagnostics snapshot must catch it and force a rebuild.
+        live_block_table[0, 0] = 110
+        rebuilt = builder.build(0, common, accepted, draft_counts)
+        assert rebuilt is not first
+    finally:
+        builder_module.set_current_batch_req_ids(None)
+
+
+def test_gdn_meta_key_rejects_ambiguous_device_block_boundary() -> None:
+    """A loose host bound must not collapse two real KV blocks into one key.
+
+    Paths that skip exact CPU-length synchronization provide an upper bound
+    only; with speculative decoding the device length can be smaller by the
+    admitted draft tokens. When that window spans a block ("has state") edge,
+    the key cannot describe the batch and caching must be skipped.
+    """
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    def make(lengths, drafts):
+        common = SimpleNamespace(
+            num_reqs=len(lengths),
+            num_actual_tokens=len(lengths),
+            max_query_len=1,
+            seq_lens_cpu_upper_bound=torch.tensor(lengths, dtype=torch.int32),
+            query_start_loc_cpu=torch.tensor(list(range(len(lengths) + 1)), dtype=torch.int32),
+            is_prefilling=None,
+        )
+        return common, (None if drafts is None else torch.tensor(drafts, dtype=torch.int32))
+
+    builder_module.set_current_batch_req_ids(["req"])
+    try:
+        # Bound 17 with 4 admitted drafts covers device lengths 13..17, i.e. KV
+        # blocks 0 and 1: no single key describes them.
+        common, drafts = make([17], [4])
+        assert builder_module.gdn_meta_key(common, 1, drafts, 16) is None
+
+        # Every admissible length stays in one block -> the key is usable.
+        common, drafts = make([20], [2])
+        assert builder_module.gdn_meta_key(common, 1, drafts, 16) is not None
+
+        # Same check for the "sequence has state" flag (1 vs 2).
+        common, drafts = make([2], [1])
+        assert builder_module.gdn_meta_key(common, 1, drafts, 16) is None
+
+        # Graph-padding rows carry draft=-1 and a fixed zero length: they must
+        # not disable caching for the whole batch.
+        common, drafts = make([20, 0], [2, -1])
+        assert builder_module.gdn_meta_key(common, 2, drafts, 16) is not None
+
+        # A live row with an unknown draft count cannot be bounded -> skip.
+        common, drafts = make([20], [-1])
+        assert builder_module.gdn_meta_key(common, 1, drafts, 16) is None
+    finally:
+        builder_module.set_current_batch_req_ids(None)
+
+
+def test_gdn_meta_cache_drops_entry_on_miss_before_layout_reuse() -> None:
+    """A different batch must not leave the previous entry servable.
+
+    Batches A -> B -> A of the same shape reproduce a stale hit: B misses the
+    key and returns through the decode-layout shortcut, which overwrites the
+    shared graph buffers that A's cached tensors alias. The final A must
+    rebuild instead of hitting the stale entry.
+    """
+    from vllm_ascend.attention import gdn_attn_builder as builder_module
+
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        num_speculative_blocks=3,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder._gdn_meta_cache_enabled = True
+
+    def make(req_ids, block_rows):
+        common = create_common_attn_metadata(BatchSpec([64, 64], [4, 4]), 16, torch.device("cpu"))
+        common.is_prefilling.zero_()
+        common.block_table_tensor = torch.tensor(block_rows, dtype=torch.int32)
+        builder_module.set_current_batch_req_ids(req_ids)
+        return common
+
+    accepted = torch.tensor([1, 1], dtype=torch.int32)
+    drafts = torch.tensor([3, 3], dtype=torch.int32)
+
+    try:
+        common_a = make(["a", "b"], [[10, 11, 12, 13], [20, 21, 22, 23]])
+        first = builder.build(0, common_a, accepted, drafts)
+        assert builder._gdn_meta_cache is not None
+        assert builder._decode_layout_metadata is not None
+
+        # Same host layout, different request set: the metadata key misses and
+        # the layout shortcut returns before the store call at the end.
+        common_b = make(["c", "d"], [[110, 111, 112, 113], [120, 121, 122, 123]])
+        builder.build(0, common_b, accepted, drafts)
+        assert builder._gdn_meta_cache is None
+
+        rebuilt = builder.build(0, common_a, accepted, drafts)
+        assert rebuilt is not first
+    finally:
+        builder_module.set_current_batch_req_ids(None)
