@@ -17,7 +17,7 @@
 #
 """Qwen3.6-27B BF16 EAGLE3 acceptance on MRV2 over two NPUs.
 
-Run "pytest tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_5_eagle3.py".
+Run "pytest tests/e2e/pull_request/worker/v2/test_qwen3_5_eagle3.py".
 """
 
 import os

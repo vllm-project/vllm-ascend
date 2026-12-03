@@ -4,8 +4,8 @@
 """Weight Checker end-to-end tests on Ascend NPU.
 
 Single-card scenarios run on the inference device alone; multi-rank
-scenarios use the inference and trainer devices together. This file lives
-in the two_card lane so the CI runner always provides both cards. Covered:
+scenarios use the inference and trainer devices together. This file runs in
+the a3-2 (two-card) lane so the CI runner always provides both cards. Covered:
 request validation, digest stability, key coverage, the reset ->
 checkpoint-reload recovery, the NPU IPC transfer round trip, TP2/DP2 rank
 coverage with missing-rank detection, and the cross-NPU HCCL round trip.

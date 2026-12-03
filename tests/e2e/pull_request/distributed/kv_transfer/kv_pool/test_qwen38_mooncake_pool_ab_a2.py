@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.e2e.pull_request.one_card.kv_pool.kv_pool_helpers import MODEL, run
+from tests.e2e.pull_request.distributed.kv_transfer.kv_pool.kv_pool_helpers import MODEL, run
 
 
 @pytest.mark.e2e_model(MODEL)

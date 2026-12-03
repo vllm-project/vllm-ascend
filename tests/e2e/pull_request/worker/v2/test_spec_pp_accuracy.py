@@ -14,12 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
-# Adapted from tests/e2e/pull_request/eight_card/model_runner_v2/test_spec_pp_accuracy.py
+# Adapted from tests/e2e/pull_request/worker/v2/test_spec_pp_accuracy.py
 #
 
 """DeepSeek-V4 DSpark speculative decoding accuracy on TP2xPP2 with four NPUs.
 
-Four-card variant of tests/e2e/pull_request/eight_card/model_runner_v2/
+Four-card variant of tests/e2e/pull_request/worker/v2/
 test_spec_pp_accuracy.py: the model runs full-layer (no hf_overrides) with
 tensor_parallel_size=2 and pipeline_parallel_size=2. The W4A8 checkpoint is
 ~168 GiB, so two cards cannot hold it even without a KV cache. Greedy GSM8K

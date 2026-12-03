@@ -17,7 +17,7 @@
 #
 """Verify MoE serving with xlite graph mode on two NPU cards.
 
-Run `pytest tests/e2e/pull_request/two_card/test_xlite.py`.
+Run `pytest tests/e2e/pull_request/xlite/test_xlite_parallel.py`.
 """
 
 import os

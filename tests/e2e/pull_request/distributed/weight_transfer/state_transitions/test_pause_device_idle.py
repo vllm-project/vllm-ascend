@@ -40,7 +40,7 @@ from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.v1.engine.async_llm import AsyncLLM
 
-from tests.e2e.pull_request.one_card.rlhf.state_transitions.npu_stream_busy import (
+from tests.e2e.pull_request.distributed.weight_transfer.state_transitions.npu_stream_busy import (
     enqueue_npu_busy_work,
     npu_stream_idle,
 )

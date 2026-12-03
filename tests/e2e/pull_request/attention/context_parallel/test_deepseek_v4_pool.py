@@ -3,7 +3,7 @@
 """Pool hit watch for DeepSeek-V4 DSA-PCP MTP on four A3 dies.
 
 The upstream DSA-PCP acceptance case in
-``four_card/context_parallel/test_deepseek_v4.py`` stays untouched. This file
+``attention/context_parallel/test_deepseek_v4.py`` stays untouched. This file
 rebuilds both legs itself with TP2 x PCP2 + EP, so the control leg is our own
 bare engine instead of the online test.
 
@@ -33,8 +33,8 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_ab,
     run_pool_hit_sequence,
 )
-from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
 from tests.e2e.pull_request.utils import PROMPTS_SHORT
+from tests.e2e.pull_request.worker.v2.utils import calculate_acceptance_per_pos
 
 MODEL = os.environ.get(
     "DEEPSEEK_V4_MTP_MODEL_PATH",
