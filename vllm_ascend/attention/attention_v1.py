@@ -570,6 +570,8 @@ class PAParamProvider:
 
 
 class AscendAttentionBackendImpl(AttentionImpl):
+    supports_suffix_fia_cache: bool = False
+
     def __init__(
         self,
         num_heads: int,
@@ -648,6 +650,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+        # Models opt in explicitly from their attention adapter when their
+        # attention implementation supports the qualified suffix split-K/V path.
+        self.supports_suffix_fia_cache: bool = False
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name

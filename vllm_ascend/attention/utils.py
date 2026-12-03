@@ -355,11 +355,8 @@ def is_suffix_fia_cache_enabled(vllm_config: VllmConfig, impl) -> bool:
         parallel = vllm_config.parallel_config
         cache = vllm_config.cache_config
         ascend = get_ascend_config()
-        hf_config = getattr(model, "hf_text_config", None) or getattr(model, "hf_config", None)
-        if hf_config is None:
-            return False
         return (
-            hf_config.model_type == "qwen3"
+            getattr(impl, "supports_suffix_fia_cache", False) is True
             and model.runner_type == "generate"
             and model.dtype == torch.bfloat16
             and model.use_mla is False

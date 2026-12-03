@@ -44,6 +44,9 @@ def _qwen3_attn_init_with_qkv_rope_cache(self, *args, **kwargs):
     q_norm = getattr(self, "q_norm", None)
     k_norm = getattr(self, "k_norm", None)
     attn = getattr(self, "attn", None)
+    impl = getattr(attn, "impl", None) if attn is not None else None
+    if type(self) is Qwen3Attention and not isinstance(rotary_emb, AscendMRotaryEmbedding) and impl is not None:
+        impl.supports_suffix_fia_cache = True
     attn_type = getattr(attn, "attn_type", None) if attn is not None else None
     if (
         attn is not None

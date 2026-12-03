@@ -89,6 +89,7 @@ def suffix_domain(monkeypatch):
     impl.kv_sharing_target_layer_name = None
     impl.kv_cache_layout = None
     impl.num_heads, impl.num_kv_heads, impl.head_size = 32, 8, 128
+    impl.supports_suffix_fia_cache = True
     layer = SimpleNamespace(
         layer_name="model.layers.0.self_attn.attn",
         kv_sharing_target_layer_name=None,
@@ -132,11 +133,71 @@ def test_suffix_policy_rejects_unqualified_hardware(suffix_domain, monkeypatch, 
     assert not attention_utils.is_suffix_fia_cache_enabled(suffix_domain.config, suffix_domain.impl)
 
 
-def test_suffix_policy_falls_back_to_hf_config(suffix_domain):
+def test_suffix_policy_requires_model_opt_in_not_hf_model_type(suffix_domain):
+    # Shared policy checks the adapter's opt-in declaration, not hf_config.model_type.
     del suffix_domain.config.model_config.hf_text_config
-    assert attention_utils.is_suffix_fia_cache_enabled(suffix_domain.config, suffix_domain.impl)
     del suffix_domain.config.model_config.hf_config
-    assert not attention_utils.is_suffix_fia_cache_enabled(suffix_domain.config, suffix_domain.impl)
+    assert attention_utils.is_suffix_fia_cache_enabled(suffix_domain.config, suffix_domain.impl)
+
+    default_impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    default_impl.__dict__.update(vars(suffix_domain.impl))
+    del default_impl.supports_suffix_fia_cache
+    suffix_domain.config.model_config.hf_config = SimpleNamespace(model_type="qwen3")
+    assert default_impl.supports_suffix_fia_cache is False
+    assert not attention_utils.is_suffix_fia_cache_enabled(suffix_domain.config, default_impl)
+
+
+def test_qwen3_attention_adapter_declares_suffix_fia_cache_opt_in(monkeypatch):
+    from vllm.model_executor.models.qwen3 import Qwen3Attention
+
+    from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
+    from vllm_ascend.patch.worker import patch_qwen3vl
+
+    def _make_impl():
+        impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        impl.supports_suffix_fia_cache = False
+        return impl
+
+    def _fake_init(self, *, rotary_emb, impl):
+        self.head_dim = 128
+        self.q_size = 4096
+        self.kv_size = 1024
+        self.rotary_emb = rotary_emb
+        self.q_norm = None
+        self.k_norm = None
+        self.attn = SimpleNamespace(impl=impl, layer_name="model.layers.0.self_attn.attn", attn_type="decoder")
+
+    monkeypatch.setattr(patch_qwen3vl, "_orig_qwen3_attn_init", _fake_init)
+
+    qwen3_impl = _make_impl()
+    qwen3_attn = Qwen3Attention.__new__(Qwen3Attention)
+    patch_qwen3vl._qwen3_attn_init_with_qkv_rope_cache(
+        qwen3_attn,
+        rotary_emb=SimpleNamespace(rotary_dim=128, is_neox_style=True),
+        impl=qwen3_impl,
+    )
+    assert qwen3_impl.supports_suffix_fia_cache is True
+
+    mrope_impl = _make_impl()
+    mrope_attn = Qwen3Attention.__new__(Qwen3Attention)
+    patch_qwen3vl._qwen3_attn_init_with_qkv_rope_cache(
+        mrope_attn,
+        rotary_emb=AscendMRotaryEmbedding.__new__(AscendMRotaryEmbedding),
+        impl=mrope_impl,
+    )
+    assert mrope_impl.supports_suffix_fia_cache is False
+
+    class _DerivedQwen3Attention(Qwen3Attention):
+        pass
+
+    derived_impl = _make_impl()
+    derived_attn = _DerivedQwen3Attention.__new__(_DerivedQwen3Attention)
+    patch_qwen3vl._qwen3_attn_init_with_qkv_rope_cache(
+        derived_attn,
+        rotary_emb=SimpleNamespace(rotary_dim=128, is_neox_style=True),
+        impl=derived_impl,
+    )
+    assert derived_impl.supports_suffix_fia_cache is False
 
 
 @pytest.mark.parametrize(
@@ -149,7 +210,9 @@ def test_suffix_policy_falls_back_to_hf_config(suffix_domain):
         ("config.speculative_config.enable_adaptive_verification", True),
         ("config.speculative_config.num_speculative_tokens_per_batch_size", [(1, 128, 4)]),
         ("config.speculative_config.num_speculative_tokens_per_batch_size", []),
-        ("config.model_config.hf_text_config.model_type", "qwen3_moe"),
+        ("impl.supports_suffix_fia_cache", False),
+        ("impl.supports_suffix_fia_cache", 1),
+        ("impl.supports_suffix_fia_cache", "qwen3"),
         ("config.model_config.hf_text_config.index_topk", 2048),
         ("config.model_config.runner_type", "pooling"),
         ("config.model_config.dtype", torch.float16),
@@ -205,7 +268,7 @@ def test_suffix_policy_rejects_unsupported_domain(suffix_domain, path, value):
         "config.use_v2_model_runner",
         "config.speculative_config.enable_adaptive_verification",
         "config.speculative_config.num_speculative_tokens_per_batch_size",
-        "config.model_config.hf_text_config.model_type",
+        "impl.supports_suffix_fia_cache",
         "config.model_config.quantization",
         "config.quant_config",
         "config.kv_transfer_config",
@@ -363,7 +426,7 @@ def test_suffix_allocation_and_views_share_exact_raw_storage(suffix_domain, monk
         ("config.speculative_config.method", "ngram"),
         ("config.speculative_config.num_speculative_tokens", 2),
         ("config.speculative_config.enable_adaptive_verification", True),
-        ("config.model_config.hf_text_config.model_type", "qwen2"),
+        ("impl.supports_suffix_fia_cache", False),
         ("config.parallel_config.tensor_parallel_size", 2),
         ("config.cache_config.cache_dtype", "fp8"),
         ("ascend.pa_shape_list", [32]),
