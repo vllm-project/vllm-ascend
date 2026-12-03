@@ -977,10 +977,10 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
         --enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": false,
+            "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 3
+            "enable_fused_mc2": 0
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1081,10 +1081,10 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": false,
+            "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 3
+            "enable_fused_mc2": 0
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1184,10 +1184,10 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": false,
+            "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 3
+            "enable_fused_mc2": 0
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1905,10 +1905,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": false,
+            "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 3
+            "enable_fused_mc2": 0
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2033,10 +2033,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": false,
+            "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 3
+            "enable_fused_mc2": 0
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2160,10 +2160,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": false,
+            "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 3
+            "enable_fused_mc2": 0
         }' \
         --speculative-config '{
             "method":"dspark",
