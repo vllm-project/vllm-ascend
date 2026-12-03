@@ -76,6 +76,17 @@ def build_metadata(config, names, builder_cls=builders.AscendGDNAttentionMetadat
     return builder_cls(spec, names, config, torch.device("cpu"))
 
 
+def registered_descriptor(model):
+    """Observe the descriptor passed by the real metadata builder."""
+    worker, registry = worker_for_layers(model)
+    with patch.object(ops, "register_gdn_prepare_warmup") as register, registry.activate():
+        build_metadata(worker.vllm_config, ["0"])
+    if not register.called:
+        return None
+    register.assert_called_once()
+    return register.call_args.args[0]
+
+
 @pytest.fixture(autouse=True)
 def standard_hardware(monkeypatch):
     monkeypatch.setattr(builders, "get_current_hardware_profile", lambda: Mock(supports=lambda _: True))
@@ -84,7 +95,7 @@ def standard_hardware(monkeypatch):
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_model_descriptor_carries_tp_local_projection_metadata(tp):
     model = layer(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
-    describe = gdn.gdn_prepare_warmup_descriptor
+    describe = registered_descriptor
     assert describe(model) == descriptor(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
 
 
@@ -103,7 +114,7 @@ def test_keys_cover_runtime_thresholds_without_duplicate_tiles(tp, dtype):
 def test_scheduler_capture_and_pcp_bounds_limit_keys():
     owner = ops.GdnPrepareKernel()
     model = layer(tp=4, maximum=15)
-    describe = gdn.gdn_prepare_warmup_descriptor
+    describe = registered_descriptor
     initial = describe(model)
     assert initial is not None
     assert [k.tokens for k in owner.get_warmup_keys(initial)] == [1]
@@ -130,7 +141,7 @@ def test_unsupported_model_paths_have_no_keys(case):
         model.num_v_heads = 4096
     else:
         model.vllm_config.model_config.dtype = torch.int8
-    descriptor = gdn.gdn_prepare_warmup_descriptor(model)
+    descriptor = registered_descriptor(model)
     if case in ("separate", "interleaved", "replicated"):
         assert descriptor is None
     else:
@@ -156,8 +167,8 @@ def test_builder_registration_collects_target_and_draft_before_compilation(enabl
 
     def compile_registered():
         assert registry._registrations[owner] == [
-            ((gdn.gdn_prepare_warmup_descriptor(target),), {}),
-            ((gdn.gdn_prepare_warmup_descriptor(draft),), {}),
+            ((descriptor(),), {}),
+            ((descriptor(tp=8, dtype=torch.float16, ba_dtype=torch.float32),), {}),
         ]
 
     registry.warmup = Mock(side_effect=compile_registered)
@@ -202,8 +213,8 @@ def test_runner_cache_window_collects_target_and_draft_builders(monkeypatch):
     monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", initialize_cache)
     runner._initialize_kv_cache_upstream(Mock(), None)
     assert registry._registrations[owner] == [
-        ((gdn.gdn_prepare_warmup_descriptor(target),), {}),
-        ((gdn.gdn_prepare_warmup_descriptor(draft),), {}),
+        ((descriptor(),), {}),
+        ((descriptor(tp=8, dtype=torch.float16),), {}),
     ]
     # The runner closes its window; later unrelated registrations are ignored.
     ops.register_gdn_prepare_warmup(descriptor(tp=16))
@@ -229,7 +240,7 @@ def test_builder_registers_only_selected_layers_in_active_window(active, builder
     with registry.activate() if active else nullcontext():
         build_metadata(worker.vllm_config, ["0", "2"], builder_cls)
     if active:
-        assert registry._registrations[owner] == [((gdn.gdn_prepare_warmup_descriptor(selected),), {})]
+        assert registry._registrations[owner] == [((descriptor(),), {})]
     else:
         assert len(registry) == 0
 
@@ -326,8 +337,7 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     with registry.activate():
         build_metadata(worker.vllm_config, ["0"], builders.AscendGDNPCPMetadataBuilder)
     assert len(registry) == 1
-    final_descriptor = gdn.gdn_prepare_warmup_descriptor(model)
-    assert final_descriptor == descriptor(tp=tp * pcp, maximum=8192 * pcp)
+    final_descriptor = descriptor(tp=tp * pcp, maximum=8192 * pcp)
     assert registry._registrations[owner] == [((final_descriptor,), {})]
     registered_descriptor = registry._registrations[owner][0][0][0]
     keys = owner.get_warmup_keys(registered_descriptor)

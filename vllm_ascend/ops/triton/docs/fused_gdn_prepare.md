@@ -118,7 +118,7 @@ The worker's `kernel_warmup` only compiles the collected registrations before
 graph capture; it has no GDN-specific registration list. Neither the model
 patch nor the PCP head-sharding function registers kernels.
 
-The model-side helper checks the projection layout and returns a
+The metadata builder checks each selected layer's projection layout and constructs a
 `GdnPrepareWarmupDescriptor` containing local QKV width, value-head count and
 dimension, activation and BA dtypes, and the maximum reachable token count.
 Separate projections, interleaved layouts and replicated BA paths do not
