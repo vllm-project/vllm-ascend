@@ -10,6 +10,7 @@ the import itself must be rejected before vLLM resolves the model class.
 
 from collections.abc import Iterable
 from functools import wraps
+from typing import Any
 
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -38,9 +39,11 @@ TRITON_ONLY_ARCHITECTURES = frozenset(
 )
 
 
-def _unsupported_architectures(architectures: Iterable[str]) -> tuple[str, ...]:
+def _unsupported_architectures(architectures: Iterable[str] | str) -> tuple[str, ...]:
     if get_current_hardware_profile().supports(HardwareCapability.TRITON_KERNELS):
         return ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
     return tuple(
         dict.fromkeys(
             architecture
@@ -50,7 +53,7 @@ def _unsupported_architectures(architectures: Iterable[str]) -> tuple[str, ...]:
     )
 
 
-def validate_architectures_triton_compatibility(architectures: Iterable[str]) -> None:
+def validate_architectures_triton_compatibility(architectures: Iterable[str] | str) -> None:
     """Reject Triton-only architectures before the lazy registry imports them."""
     unsupported = _unsupported_architectures(architectures)
     if not unsupported:
@@ -79,7 +82,7 @@ def install_model_registry_gate(registry) -> None:
     Remove this wrapper when vLLM's inspection path invokes the platform's
     ``verify_model_arch`` hook before importing a lazy model.
     """
-    registry_type = type(registry)
+    registry_type: Any = registry if isinstance(registry, type) else type(registry)
     original = registry_type.inspect_model_cls
     if getattr(original, "_ascend_triton_gate", False) is True:
         return
