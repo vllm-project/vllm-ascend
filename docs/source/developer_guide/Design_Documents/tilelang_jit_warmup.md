@@ -64,7 +64,7 @@ If a new initialization path runs outside an active window, enclose it in `with 
 
 ## Example: CopyKernel
 
-`CopyKernel` in `tests/e2e/pull_request/one_card/test_tilelang_integration.py` illustrates the minimal Ascend wrapper contract:
+`CopyKernel` in `tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py` illustrates the minimal Ascend wrapper contract:
 
 ```python
 import torch
@@ -147,7 +147,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_as
 - On 950PR&950DT Products, run the infrastructure integration smoke test covering compilation, cache reuse, persistent workspace, non-default streams, ACL Graph replay, and `torch.compile` FakeTensor integration:
 
 ```bash
-pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
+pytest -q tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py
 ```
 
 - For production operators, follow the [TileLang testing guidance](../contribution/contributing_tilelang_operators.md#testing) and place single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/`. Verify cold compilation and second-process persistent-cache reuse when changing compiler integration or dependencies.
