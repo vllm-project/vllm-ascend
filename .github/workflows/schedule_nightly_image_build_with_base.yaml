@@ -71,11 +71,31 @@ on:
         required: false
         default: ''
         type: string
+      extra_prs:
+        description: "Comma-separated fix PRs applied on top of the base ref, in order (e.g. 24160,24162). Fetched as refs/pull/<n>/head; a conflict fails the run."
+        required: false
+        default: ''
+        type: string
+      extra_commits:
+        description: "Comma-separated commit SHAs applied on top of the base ref, in order. Applied after extra_prs when both are set."
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: "Only meaningful with extra_prs/extra_commits. false (default) builds an isolated -presmoke pair; true uses the normal upload path with a unique tag suffix, never overwriting the standard nightly tags."
+        required: false
+        default: false
+        type: boolean
+      publish_tag_suffix:
+        description: "Tag suffix used when publish=true, must start with '-'. Defaults to -fix<first 8 chars of the composed SHA>."
+        required: false
+        default: ''
+        type: string
 
 permissions:
   actions: read
   packages: write
-  contents: read
+  contents: write
 
 jobs:
   setup-matrix:
@@ -83,7 +103,59 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       has_matrix: ${{ steps.matrix.outputs.has_matrix }}
+      composed_ref: ${{ steps.compose.outputs.pushed_ref }}
+      composed_sha: ${{ steps.compose.outputs.composed_sha }}
+      fix_suffix: ${{ steps.compose_suffix.outputs.fix_suffix }}
+      fix_base_suffix: ${{ steps.compose_suffix.outputs.fix_base_suffix }}
     steps:
+      - name: Checkout base for composition
+        if: ${{ inputs.extra_prs != '' || inputs.extra_commits != '' }}
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.source_ref || inputs.vllm_ascend_branch }}
+
+      - name: Compose extra PRs / commits
+        id: compose
+        if: ${{ inputs.extra_prs != '' || inputs.extra_commits != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .github/workflows/scripts/compose_extra_refs.py \
+            --base-ref HEAD \
+            --extra-prs "${{ inputs.extra_prs }}" \
+            --extra-commits "${{ inputs.extra_commits }}" \
+            --push-ref "refs/heads/presmoke-fix/${{ github.run_id }}-${{ github.run_attempt }}" \
+            --output compose-plan.json \
+            --github-output "$GITHUB_OUTPUT"
+          {
+            echo "### Composed source"
+            echo '```json'
+            cat compose-plan.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compute publish tag suffix
+        id: compose_suffix
+        if: ${{ inputs.publish && (inputs.extra_prs != '' || inputs.extra_commits != '') }}
+        env:
+          COMPOSED_SHA: ${{ steps.compose.outputs.composed_sha }}
+          REQUESTED_SUFFIX: ${{ inputs.publish_tag_suffix }}
+        run: |
+          SUFFIX="$REQUESTED_SUFFIX"
+          if [ -z "$SUFFIX" ]; then
+            SUFFIX="-fix${COMPOSED_SHA:0:8}"
+          fi
+          case "$SUFFIX" in
+            -*) ;;
+            *)
+              echo "::error::publish_tag_suffix must start with '-' (got '$SUFFIX')"
+              exit 1
+              ;;
+          esac
+          echo "fix_suffix=$SUFFIX" >> "$GITHUB_OUTPUT"
+          echo "fix_base_suffix=${SUFFIX#-}" >> "$GITHUB_OUTPUT"
+
       - name: Filter build matrix by chips
         id: matrix
         run: |
@@ -120,13 +192,18 @@ jobs:
       os: ${{ matrix.os }}
       soc: ${{ matrix.soc }}
       dockerfile: ${{ matrix.dockerfile }}
-      suffix: ${{ matrix.suffix }}
+      # A published fix build also suffixes the base image tag so the nightly
+      # Dockerfile FROM resolves to the composed base.
+      suffix: ${{ needs.setup-matrix.outputs.fix_base_suffix != '' && (matrix.suffix != '' && format('{0}-{1}', matrix.suffix, needs.setup-matrix.outputs.fix_base_suffix) || needs.setup-matrix.outputs.fix_base_suffix) || matrix.suffix }}
+      fix_suffix: ${{ needs.setup-matrix.outputs.fix_suffix }}
       vllm_ascend_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
       base_image_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
-      source_ref: ${{ inputs.source_ref }}
-      # The standard nightly pipeline builds both architectures for every OS,
-      # keeping the fixed runner mapping (and therefore the build cache).
-      isolated_build: ${{ inputs.isolated_build }}
+      source_ref: ${{ needs.setup-matrix.outputs.composed_ref || inputs.source_ref }}
+      source_sha: ${{ needs.setup-matrix.outputs.composed_sha }}
+      # With extra fixes, publish decides the repository; without fixes the
+      # existing isolated_build input keeps its meaning. publish=true must win
+      # even when /presmoke passes isolated_build=true.
+      isolated_build: ${{ ((inputs.extra_prs != '' || inputs.extra_commits != '') && !inputs.publish) || ((inputs.extra_prs == '' && inputs.extra_commits == '') && inputs.isolated_build) }}
       should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       skip_base: ${{ inputs.skip_base || false }}
       swr_registry: 'swr.cn-north-12.myhuaweicloud.com'
@@ -144,7 +221,7 @@ jobs:
     # missing nightly reports still make the collector fail.
     # Isolated builds (published to the '-presmoke' repositories) are not part of
     # the standard nightly artifacts and must not be collected.
-    if: ${{ always() && needs.setup-matrix.result == 'success' && needs.setup-matrix.outputs.has_matrix == 'true' && github.repository == 'vllm-project/vllm-ascend' && !inputs.isolated_build }}
+    if: ${{ always() && needs.setup-matrix.result == 'success' && needs.setup-matrix.outputs.has_matrix == 'true' && github.repository == 'vllm-project/vllm-ascend' && !inputs.isolated_build && inputs.extra_prs == '' && inputs.extra_commits == '' }}
     uses: ./.github/workflows/_collect_build_info.yaml
     with:
       branch: ${{ inputs.vllm_ascend_branch }}
@@ -157,3 +234,17 @@ jobs:
     secrets:
       BUILD_INFO_OBS_AK: ${{ secrets.OBS_ACCESS_KEY_PRECISION }}
       BUILD_INFO_OBS_SK: ${{ secrets.OBS_SECRET_ACCESS_KEY_PRECISION }}
+
+  cleanup-extra-ref:
+    name: Delete temporary compose ref
+    needs: [setup-matrix, build-image]
+    if: ${{ always() && needs.setup-matrix.outputs.composed_ref != '' }}
+    runs-on: linux-amd64-cpu-1-hk
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Delete the temporary composed ref
+        run: git push origin --delete "${{ needs.setup-matrix.outputs.composed_ref }}" || true
