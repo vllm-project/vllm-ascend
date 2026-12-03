@@ -850,8 +850,8 @@ jobs:
       - cpu-ut
       - select-tests
       - prepare-csrc-cache
-    # For the scoped diagnostic pass, run NPU even if CPU UT failed.
-    # A selection with no UT skips cpu-ut and
+    # When the selection includes UT, require every CPU UT version to succeed
+    # before allocating NPU runners. A selection with no UT skips cpu-ut and
     # still runs E2E. !cancelled() overrides transitive skip-propagation from
     # recommend-tests (skipped under main2main) through select-tests, and from
     # a skipped cpu-ut job, without running after workflow cancel. An unlabeled
@@ -864,8 +864,7 @@ jobs:
         needs.prepare-csrc-cache.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
-          needs.cpu-ut.result == 'success' ||
-          (github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && needs.cpu-ut.result == 'failure')
+          needs.cpu-ut.result == 'success'
         ) &&
         (
           contains(github.event.pull_request.labels.*.name, 'main2main') ||

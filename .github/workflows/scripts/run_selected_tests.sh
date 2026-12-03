@@ -15,10 +15,6 @@ while [ "$#" -gt 0 ]; do
       enable_coverage=true
       shift
       ;;
-    --continue-on-error)
-      continue_on_error=true
-      shift
-      ;;
     *)
       break
       ;;
@@ -26,7 +22,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$#" -lt 4 ]; then
-  echo "Usage: $0 [--enable-coverage] [--continue-on-error] <npu_type> <num_npus> <with-device|without-device> [--timing] <test> [test ...]"
+  echo "Usage: $0 [--enable-coverage] <npu_type> <num_npus> <with-device|without-device> [--timing] <test> [test ...]"
   exit 1
 fi
 
