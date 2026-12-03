@@ -406,14 +406,6 @@ class AisbenchRunner:
         with open(result_json_file, encoding="utf-8") as f:
             self.result_json = json.load(f)
         self.result = [self.result_csv, self.result_json]
-        totals = pd.DataFrame.from_dict(self.result_json, orient="index").rename_axis("Metric")
-        summary = (
-            f"AISBench performance: {self.benchmark_name}\n\n"
-            f"{self.result_csv.to_string()}\n\n"
-            f"AISBench run summary\n{totals.to_string()}\n"
-        )
-        print(summary, end="", flush=True)
-        (self.work_dir / "performance_summary.txt").write_text(summary, encoding="utf-8")
 
     def _get_result_accuracy(self):
         acc_file = self._result_path(re.search(r"write csv to (.*)", self.result_line).group(1))
