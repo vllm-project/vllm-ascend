@@ -29,6 +29,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.moe_utils import enable_fusion_gmmswigluquant
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
@@ -513,7 +514,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
         if not super().supports_fused_activation(activation):
             return False
-        if MoEActivation(activation) == MoEActivation.SITU:
+        activation = MoEActivation(activation)
+        if activation == MoEActivation.SILU and not enable_fusion_gmmswigluquant():
+            return False
+        if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
         return True
 
