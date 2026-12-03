@@ -33,7 +33,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
@@ -487,6 +487,7 @@ class SharedEngramConfig:
     library_path: str | None = None
     listen_port: int | None = None
     local_comm_res: str | None = None
+    timeout_seconds: int | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -510,7 +511,51 @@ class SharedEngramConfig:
             raise ValueError("shared Engram listen_port must be in [1, 65535]")
         if self.listen_port is not None and self.local_comm_res:
             raise ValueError("listen_port and local_comm_res are mutually exclusive")
+        if self.timeout_seconds is not None and self.timeout_seconds <= 0:
+            raise ValueError("shared Engram timeout_seconds must be positive")
         return self
+
+
+def normalize_engram_config(vllm_config: VllmConfig) -> None:
+    """Resolve the unified input before upstream Engram validation and hashing."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict) or "engram_config" not in additional:
+        return
+
+    from vllm.config.engram import EngramConfig
+
+    options = TypeAdapter(dict[str, Any]).validate_python(additional["engram_config"])
+    embedded = options.pop("embedded_pool", None)
+    standalone = options.pop("standalone_pool", None)
+    if sum(pool is not None for pool in (embedded, standalone, additional.get("shared_engram"))) > 1:
+        raise ValueError("Configure only one shared pool")
+
+    upstream = vllm_config.engram_config
+    values = dataclasses.asdict(upstream) if upstream is not None else {}
+    engram = EngramConfig(**(values | options))
+
+    pool = None
+    if embedded is not None:
+        pool = TypeAdapter(EngramOffloadConfig).validate_python(embedded)
+    elif standalone is not None:
+        owner = TypeAdapter(dict[str, Any]).validate_python(standalone)
+        if "endpoint" in owner and "endpoints" in owner:
+            raise ValueError("set only one of standalone_pool endpoint or endpoints")
+        if "endpoints" in owner:
+            endpoints = TypeAdapter(list[str]).validate_python(owner.pop("endpoints"))
+            if len(endpoints) != 1:
+                raise ValueError("standalone_pool currently requires one owner; multi-owner support is not merged")
+            owner["endpoint"] = endpoints[0]
+        backend = get_ascend_device_type().name.lower()
+        if owner.setdefault("backend", backend) != backend:
+            raise ValueError("standalone_pool backend must match the detected device")
+        pool = TypeAdapter(SharedEngramConfig).validate_python(owner)
+
+    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
+    if pool is not None:
+        resolved["shared_engram"] = dataclasses.asdict(pool)
+    vllm_config.engram_config = engram
+    vllm_config.additional_config = resolved
 
 
 @config(config=ConfigDict(frozen=True))

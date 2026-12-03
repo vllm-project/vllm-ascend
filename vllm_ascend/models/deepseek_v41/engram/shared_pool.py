@@ -264,13 +264,15 @@ class SharedPoolOwner:
 
 
 class SharedPoolClient:
-    def __init__(self, endpoint, identity, *, device):
+    def __init__(self, endpoint, identity, *, device, timeout_seconds=None):
         self.endpoint = endpoint
         self.buffers, self.views = {}, []
         self.closed = False
         self.device = device
         self.runtime = None
-        self._conn = socket.create_connection(parse_endpoint(endpoint), timeout=30)
+        self._conn = socket.create_connection(
+            parse_endpoint(endpoint), timeout=30 if timeout_seconds is None else timeout_seconds
+        )
         self._wire = self._conn.makefile("rwb", buffering=0)
         try:
             _send(self._wire, dict(op="attach", identity=identity))

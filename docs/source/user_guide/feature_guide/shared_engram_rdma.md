@@ -28,6 +28,11 @@ When the owner advertises batch lookup and both layers' selected rows fit within
 
 ## Build and start
 
+Consumers can use the unified input
+`--additional-config '{"engram_config":{"cpu_offload":true,"standalone_pool":{"endpoints":["OWNER_IP:29500"]}}}'`.
+The installed device selects A2/A5 automatically; owner launch commands remain
+unchanged. See [Engram configuration](../configuration/additional_config.md#engram_config).
+
 The native adapter uses the installed CANN HIXL headers and library rather than the HIXL Python extension. The CMake build includes `libengram_hixl.so` when the HIXL library is present. For a standalone build against an installed SDK:
 
 ```bash
@@ -47,22 +52,25 @@ python -m vllm_ascend.shared_engram \
   --ready-file /path/to/owner-ready.json
 ```
 
-Wait for `POOL_READY` from this owner process. Enable consumers with `cpu_offload=true` and `dp_shared_memory=true` in `--engram-config`, and merge the following into their existing `--additional-config`:
+Wait for `POOL_READY` from this owner process, and merge the following into each consumer's existing `--additional-config`:
 
 ```json
 {
-  "shared_engram": {
-    "backend": "a2",
-    "endpoint": "OWNER_IP:29500",
-    "capacity": 65536,
-    "library_path": "/absolute/path/libengram_hixl.so"
+  "engram_config": {
+    "cpu_offload": true,
+    "dp_shared_memory": true,
+    "standalone_pool": {
+      "endpoints": ["OWNER_IP:29500"],
+      "capacity": 65536,
+      "library_path": "/absolute/path/libengram_hixl.so"
+    }
   }
 }
 ```
 
-For A5, use `--backend a5` for the owner and `"backend": "a5"` for consumers. Select the owner transport explicitly with `--fabric ub` or `--fabric roce` as appropriate.
+For A5, use `--backend a5` for the owner; consumers detect the device automatically. Select the owner transport explicitly with `--fabric ub` or `--fabric roce` as appropriate.
 
-Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `shared_engram`; these options are mutually exclusive and omitted by default. Rebuild the native adapter when updating this code.
+Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `engram_config.standalone_pool`; these options are mutually exclusive and omitted by default. Rebuild the native adapter when updating this code.
 
 `capacity` is a minimum number of selected rows in one lookup, not a token count. The consumer chooses the larger of 65536, configured capacity, and the maximum batch or graph size multiplied by the largest per-TP single-layer head count, then sends that capacity to the owner on attach. The supported limit is 262144 rows; configurations requiring more fail at startup. Two-layer batches may fall back to per-layer lookup. A single-layer lookup exceeding the negotiated capacity fails locally without retiring the reader and is not split automatically. The consumer allocates a bounded packed-row HBM buffer; the owner allocates a pinned stage of the same capacity per connected reader. Other Engram result/exchange buffers remain additional allocations.
 

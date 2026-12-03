@@ -495,6 +495,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         vllm_config=vc,
         shared_pool_endpoint="pool",
         shared_pool_identity="model-a",
+        shared_config=types.SimpleNamespace(timeout_seconds=None),
         offload_config=None,
         cpu_offload=True,
         torch=torch,

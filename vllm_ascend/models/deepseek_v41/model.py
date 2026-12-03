@@ -1299,6 +1299,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 library_path=remote_engram.library_path,
                 listen_port=remote_engram.listen_port,
                 local_comm_res=remote_engram.local_comm_res,
+                timeout_seconds=remote_engram.timeout_seconds,
             )
         self._engram_remote_reader = remote_reader
         shared_pool_endpoint = (
@@ -1369,6 +1370,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             offload_pool=self.engram_offload_pool,
                             remote_reader=remote_reader,
                             shared_pool_endpoint=shared_pool_endpoint,
+                            shared_pool_timeout=shared_config.timeout_seconds if shared_config is not None else None,
                             shared_pool_identity=shared_pool_identity,
                             shared_pool_key=f"layers.{layer_id}.engram.embed" if shared_pool_endpoint else None,
                         )

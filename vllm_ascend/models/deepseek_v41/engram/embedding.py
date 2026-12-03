@@ -126,6 +126,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_key: str | None = None,
         checkpoint_layer_id: int | None = None,
         offload_pool: "EngramOffloadPool | None" = None,
+        shared_pool_timeout: int | None = None,
     ) -> None:
         if offload_pool is not None and (local_vmm or remote_reader is not None or shared_pool_endpoint):
             raise ValueError("MemFabric Engram cannot be combined with another host storage backend")
@@ -139,6 +140,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         ):
             raise ValueError("Remote Engram requires INT8 or FP8 cpu_offload with dp_shared_memory")
         self._shared_pool_spec = (shared_pool_endpoint, shared_pool_identity, shared_pool_key)
+        self._shared_pool_timeout = shared_pool_timeout
         self._shared_pool_client: SharedPoolClient | None = None
         if shared_pool_endpoint and (
             not cpu_offload or storage_dtype != torch.int8 or not shared_pool_identity or not shared_pool_key
@@ -267,7 +269,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
             assert identity is not None and key is not None
             warmup_shared_engram_aicpu()
-            client = SharedPoolClient(pool_endpoint, identity, device=device)
+            client = SharedPoolClient(pool_endpoint, identity, device=device, timeout_seconds=self._shared_pool_timeout)
             self._shared_pool_client = client
             try:
                 self._codes_uva = codes = client.view(

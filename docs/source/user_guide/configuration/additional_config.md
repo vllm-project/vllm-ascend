@@ -74,7 +74,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
-| `shared_engram` | dict | `None` | Share DeepSeek-V4.1 Host DRAM tables. Use `store_url`, `world_size`, and `contribute` for a MemFabric worker pool; existing independent-owner `backend` / `endpoint` settings remain supported. See <a href="#shared_engram">shared_engram</a>. |
+| `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
@@ -120,15 +120,55 @@ profiling, and incompatible routers use native routing.
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
 
-<span id="shared_engram"></span>**shared_engram: MemFabric worker pools**
+<span id="engram_config"></span>**engram_config: local storage and shared pools**
 
-Enable `--engram-config '{"cpu_offload":true}'` and configure `shared_engram`
-in `--additional-config`. Serving workers contribute table shards directly;
+Configure Engram in one `--additional-config` object. Generic storage options
+reuse vLLM's `EngramConfig` defaults and validation. For example,
+`{"engram_config":{"cpu_offload":true}}` retains Host UVA, while
+`cpu_offload=false` selects HBM. Neither form creates a shared pool.
+
+Choose at most one pool, with `cpu_offload=true`:
+
+- `embedded_pool`: serving workers contribute table shards directly. Its fields
+  are `store_url`, `world_size`, `contribute`, and optional `timeout_seconds`;
+  their semantics are documented below. A2/A3/A5 select their own data paths.
+- `standalone_pool`: connect to an independently launched owner. Supply
+  `endpoints: ["OWNER_HOST:29500"]`; the installed device selects the existing
+  owner backend. This branch supports one owner; multi-owner execution requires
+  the separate multi-owner implementation. On A2/A5, consumers still require
+  the existing node-local DP/PCP sharing topology. Advanced owner-client options
+  (`capacity`, `library_path`, `listen_port`, `local_comm_res`) remain
+  available. Optional `timeout_seconds` controls the owner control-socket
+  connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
+  A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+
+```bash
+# Local Host UVA, without a shared pool:
+--additional-config '{"engram_config":{"cpu_offload":true}}'
+
+# MemFabric embedded pool consumer (contributors set contribute=true):
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":false}}}'
+
+# Independent owner consumer; start the owner using its existing launch command:
+--additional-config '{"engram_config":{"cpu_offload":true,"standalone_pool":{"endpoints":["OWNER_HOST:29500"]}}}'
+```
+
+Generic options inherit the upstream Engram configuration; explicitly supplied
+fields in this object take precedence. Inputs are normalized before upstream
+Engram validation. Only one shared pool may be configured per instance; model
+and backend requirements continue to use their existing validation. Other
+additional configuration keys are preserved.
+
+**embedded_pool: MemFabric worker pools**
+
+Set `cpu_offload=true` and configure `embedded_pool` inside
+`additional_config.engram_config`. Serving workers contribute table shards directly;
 no separate owner process is required. The hardware selects A2 AICPU RDMA,
 A5 AICPU URMA, or A3 mapped lookup with fused dequantization. The existing
 [independent-owner configuration](../feature_guide/shared_engram.md) remains
-available; do not mix its `backend` / `endpoint` fields with worker-pool fields.
-With no explicit `shared_engram`, CPU offload continues to use HostRegister UVA.
+available through `standalone_pool`; do not mix standalone-pool fields with
+worker-pool fields. With neither pool selected, CPU offload continues to use
+HostRegister UVA.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
@@ -155,12 +195,10 @@ For **2P1D with P1=4, P2=4, D=8 workers**, D contributes the complete table:
 
 ```bash
 # Both P instances (same settings, regardless of which host runs them):
---engram-config '{"cpu_offload":true}' \
---additional-config '{"shared_engram":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":false,"timeout_seconds":2400}}'
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":false,"timeout_seconds":2400}}}'
 
 # D instance:
---engram-config '{"cpu_offload":true}' \
---additional-config '{"shared_engram":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":true,"timeout_seconds":2400}}'
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":true,"timeout_seconds":2400}}}'
 ```
 
 Use a reachable address of D in place of `D_HOST`. Merge these keys into any
@@ -178,7 +216,7 @@ with strategy `lazy` or unset); sleep mode and PP > 1 are unsupported.
 
 Start participating engines concurrently: membership and table readiness wait
 for all `world_size` workers. For staggered P/D startup, set
-`shared_engram.timeout_seconds=2400` on each engine. This is passed to the native
+`engram_config.embedded_pool.timeout_seconds=2400` on each engine. This is passed to the native
 Offload group for membership, metadata exchange and table-load synchronization;
 the framework does not create a second store. The default is 1800 seconds.
 

@@ -231,7 +231,16 @@ class RemoteReader:
     """One rank's reusable connection and finite HBM receive buffer."""
 
     def __init__(
-        self, model, endpoint, *, capacity, library_path=None, listen_port=None, local_comm_res=None, metadata=None
+        self,
+        model,
+        endpoint,
+        *,
+        capacity,
+        library_path=None,
+        listen_port=None,
+        local_comm_res=None,
+        metadata=None,
+        timeout_seconds=None,
     ):
         if not 0 < capacity <= MAX_ROWS:
             raise ValueError("invalid remote Engram row capacity")
@@ -243,7 +252,7 @@ class RemoteReader:
         self.buffer = None
         metadata = checkpoint_metadata(model) if metadata is None else metadata
         host, port = endpoint.rsplit(":", 1)
-        self.wire = socket.create_connection((host, int(port)), 120)
+        self.wire = socket.create_connection((host, int(port)), 120 if timeout_seconds is None else timeout_seconds)
         _configure_socket(self.wire)
         try:
             _send(
