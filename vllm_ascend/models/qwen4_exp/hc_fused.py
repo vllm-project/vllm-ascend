@@ -51,6 +51,11 @@ _HC_DECOMPOSED_MAX_ROWS = 256
 
 
 def _hc_decomposed_scope_active() -> bool:
+    # Dynamo traces the graph implementation, not the host capture lifecycle.
+    # The caller already checks shape, dtype and prepared NZ weights. Keep the
+    # decomposed implementation traceable without reading host ContextVars.
+    if torch.compiler.is_compiling():
+        return True
     return _in_aclgraph_capture_or_warmup()
 
 

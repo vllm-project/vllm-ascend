@@ -77,6 +77,13 @@ class SharedExpertParallelMode(Enum):
     FINE_GRAINED_TENSOR_PARALLEL = auto()  # DP-local tokens, DP-axis weight shards.
 
 
+def shared_expert_gate_add_is_local(mode: SharedExpertParallelMode, tp_size: int) -> bool:
+    """Whether shared and routed outputs already have the same local tokens."""
+    return mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
+        mode is SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
+    )
+
+
 class SharedExpertMLPPath(Enum):
     """Shared MLP implementation selected for a quantization scenario."""
 
@@ -1426,8 +1433,8 @@ class AscendSharedExperts:
 
         routed_ready = torch.npu.current_stream().record_event() if routed_output is not None else None
         if routed_output is not None:
-            if mode is not SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP:
-                raise ValueError("Gate/add fusion requires token-local replicated shared experts")
+            if not shared_expert_gate_add_is_local(mode, self.moe_config.tp_group.world_size):
+                raise ValueError("Gate/add fusion requires complete token-local shared experts")
             submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):

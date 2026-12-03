@@ -104,7 +104,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor._wait_for_routed_stage = Mock()
         self.executor._wait_for_milestone = Mock()
         self.events = SimpleNamespace(shared_activation_overlap_start="activation", routed_combine_start="combine")
-        self.submitted = SimpleNamespace(hidden_states="input", gate_up=self.gate_up)
+        self.submitted = SimpleNamespace(hidden_states="input", gate_up=self.gate_up, routed_output=None)
 
     def load_ast(self, source, nodes):
         module = ast.Module(

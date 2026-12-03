@@ -3427,3 +3427,30 @@ def test_runner_preserves_native_routed_scale_mode(monkeypatch, mode_name, dtype
     torch.testing.assert_close(fused, torch.full_like(fused, 3.0 if divides else 6.0), rtol=0, atol=0)
     if shared is not None:
         torch.testing.assert_close(shared, torch.full_like(shared, 1.0 if divides else 2.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tp_size,expected", [(1, True), (2, False), (4, False)])
+def test_shared_gate_add_tp_mode_requires_a_single_physical_rank(monkeypatch, tp_size, expected):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.ascend_shared_experts = SimpleNamespace(
+        layer=SimpleNamespace(expert_gate=object()),
+        parallel_mode=lambda: shared_experts_module.SharedExpertParallelMode.TENSOR_PARALLEL,
+    )
+    runner._plain_tail_add = True
+    runner.routed_scaling_factor = 1
+    runner.routed_output_transform = None
+    runner.moe_config = SimpleNamespace(
+        hidden_dim=128, hidden_dim_unpadded=128, tp_group=SimpleNamespace(world_size=tp_size)
+    )
+    monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
+    assert runner._shared_gate_add_enabled is expected
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("mode", list(shared_experts_module.SharedExpertParallelMode))
+def test_runner_and_shared_execution_use_one_local_gate_contract(tp_size, mode):
+    expected = mode is shared_experts_module.SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
+        mode is shared_experts_module.SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
+    )
+    assert shared_experts_module.shared_expert_gate_add_is_local(mode, tp_size) is expected

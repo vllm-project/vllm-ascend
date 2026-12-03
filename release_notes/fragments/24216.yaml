@@ -9,3 +9,17 @@ entries:
       collectives, including for unaligned short batches. GDN normalization also
       writes directly into the context-parallel scatter layout, avoiding a
       separate token-reordering step.
+  - category: performance
+    text: >-
+      Compatible Qwen4Exp MXFP8 models now load QKV and indexer weights into
+      one projection, sharing activation quantization and reducing two input
+      matrix multiplications to one. Other compatible MXFP8 layouts retain
+      fused preparation after separate projections, and dense multihead KV
+      layouts avoid separate cache writes. GDN preparation and shared-expert
+      gate/add fusion also cover tensor-parallel size one configurations.
+      No additional configuration is required.
+  - category: bugfix
+    text: >-
+      Fixed Qwen4Exp HC scope selection during graph compilation.
+      Empty, padded, or partially covered QSA attention output
+      rows remain initialized while fully written live rows avoid clearing.

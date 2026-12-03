@@ -41,6 +41,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     PreparedSharedExpertExecution,
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
+    shared_expert_gate_add_is_local,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -346,7 +347,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared is not None
             and not self._megamoe_shared_expert_fused
             and self._plain_tail_add
-            and shared.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP
+            and shared_expert_gate_add_is_local(
+                shared.parallel_mode(), getattr(getattr(self.moe_config, "tp_group", None), "world_size", 0)
+            )
             and getattr(shared.layer, "expert_gate", None) is not None
             and self.routed_scaling_factor == 1
             and self.routed_output_transform is None

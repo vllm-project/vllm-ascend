@@ -72,8 +72,12 @@ def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
     projected_hidden, projected_positions = layer.project_qk.call_args.args
     torch.testing.assert_close(projected_hidden, hidden_states[:2])
     torch.testing.assert_close(projected_positions, positions[:2])
-    layer._update_and_compress.assert_called_once_with(keys, projected_positions, metadata, metadata)
-    layer._select.assert_called_once_with(query, metadata, selected)
+    layer._update_and_compress.assert_called_once_with(keys, projected_positions, metadata, metadata, pcp_payload=None)
+    layer._select.assert_called_once()
+    selected_query, selected_metadata, selected_out = layer._select.call_args.args
+    torch.testing.assert_close(selected_query, query)
+    assert selected_metadata is metadata and selected_out is selected
+    assert all(value is None for value in layer._select.call_args.kwargs.values())
     torch.testing.assert_close(gate, torch.full_like(gate, 7.0))
 
 
@@ -156,25 +160,31 @@ def test_main_falls_back_when_fused_projection_abi_is_not_satisfied(monkeypatch)
     upstream_projection.assert_called_once_with(qkv, positions)
 
 
-def test_indexer_query_falls_back_when_fused_abi_is_not_satisfied(monkeypatch) -> None:
-    upstream_projection = Mock(return_value=("query", "key"))
-    monkeypatch.setattr(
-        qsa.upstream_indexer.QSAIndexer,
-        "project_qk",
-        upstream_projection,
-    )
+def test_indexer_query_reuses_projection_when_fused_abi_is_not_satisfied(monkeypatch) -> None:
+    normalize = Mock(side_effect=lambda norm, tensor: tensor)
+    rotary = Mock(side_effect=lambda embedding, positions, tensor: tensor)
+    monkeypatch.setattr(qsa.upstream_indexer, "apply_qsa_rmsnorm", normalize)
+    monkeypatch.setattr(qsa.upstream_indexer, "apply_qsa_rope", rotary)
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     layer.index_n_heads = 2
     layer.index_head_dim = 4
     layer.index_kv_heads = 1
-    layer.index_qk_proj = Mock(return_value=(torch.empty((2, 12)), None))
+    projection = torch.arange(24, dtype=torch.float32).reshape(2, 12)
+    layer.index_qk_proj = Mock(return_value=(projection, None))
+    layer.q_layernorm = SimpleNamespace()
+    layer.rotary_emb = SimpleNamespace()
+    layer.indexer_dtype = projection.dtype
     layer._fused_norm_rope_eligible = Mock(return_value=False)
     hidden_states = torch.empty((2, 8))
     positions = torch.arange(2)
 
-    assert layer.project_qk(hidden_states, positions) == ("query", "key")
-    upstream_projection.assert_called_once_with(hidden_states, positions)
+    query, key = layer.project_qk(hidden_states, positions)
+    torch.testing.assert_close(query, projection[:, :8].reshape(2, 2, 4))
+    torch.testing.assert_close(key, projection[:, 8:].reshape(2, 1, 4))
+    layer.index_qk_proj.assert_called_once_with(hidden_states)
+    normalize.assert_called_once()
+    rotary.assert_called_once()
 
 
 def test_indexer_compressed_key_falls_back_when_fused_abi_is_not_satisfied(monkeypatch) -> None:
@@ -350,7 +360,7 @@ def test_pcp_row_map_keeps_full_graph_padding_slots_as_destinations(monkeypatch)
     )
 
     assert rows is gathered_rows
-    assert source_row_map is restore_idx
+    torch.testing.assert_close(source_row_map, restore_idx)
     assert source_row_map.shape == (6,)
     torch.testing.assert_close(source_row_map[-2:], torch.zeros(2, dtype=torch.int64))
 
@@ -792,7 +802,7 @@ def test_pcp_indexer_projects_padding_for_collective_but_selects_only_live_queri
     indexer._metadata = lambda: (raw, raw)
     indexer.project_qk = lambda hidden, positions: (hidden, hidden)
     indexer._update_and_compress = Mock()
-    indexer._select = lambda query, metadata, out: query
+    indexer._select = lambda query, metadata, out, **kwargs: query
     hidden = torch.arange(3).view(3, 1)
     positions = torch.arange(3)
 
@@ -813,7 +823,7 @@ def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch) -> None
     def store(cache_view, slot_mapping, flat_rows):
         cache_view[slot_mapping // 4, slot_mapping % 4, 0] = flat_rows
 
-    monkeypatch.setattr(qsa, "qsa_store_cache_rows", store)
+    monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
     qsa._store_qsa_cache_rows(cache, slots, rows)
 
     torch.testing.assert_close(cache[1, 1], rows[0])
@@ -927,7 +937,8 @@ def test_main_qkv_projection_falls_back_when_fused_abi_is_ineligible(
 
 
 @pytest.mark.parametrize("layout", ["contiguous", "row_stride", "column_stride"])
-def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
+def test_main_fused_norm_rope_requires_contiguous_qkv(monkeypatch, layout) -> None:
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     layer = SimpleNamespace(
         attn_output_gate=True,
         q_size=512,

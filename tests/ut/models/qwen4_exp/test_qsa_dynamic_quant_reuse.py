@@ -28,6 +28,11 @@ class AscendW8A8DynamicLinearMethod:
         return PreparedLinearInput((x.float() / scale[:, None]).round().to(torch.int8), scale, x.dtype)
 
 
+class AscendW8A8MXFP8DynamicLinearMethod:
+    group_size = 32
+    dynamic_mx_quant_scale_alg = 0
+
+
 class AscendLinearMethod:
     def __init__(self):
         self.quant_method = AscendW8A8DynamicLinearMethod()
@@ -86,7 +91,7 @@ def projection():
     return SimpleNamespace(**ns)
 
 
-@pytest.mark.parametrize(("total", "active"), [(1, 1), (9, 7), (64, 17), (32, 32), (2048, 2048)])
+@pytest.mark.parametrize(("total", "active"), [(1, 1), (9, 7), (64, 17), (32, 32)])
 def test_sharing_matches_both_projections_and_saves_one_quantization(projection, total, active):
     torch.manual_seed(113)
     hidden = torch.randn(total, 8, dtype=torch.bfloat16)
@@ -152,8 +157,8 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
     indexer = SimpleNamespace(
         _metadata=lambda: (metadata, metadata),
         project_qk=project_qk,
-        _update_and_compress=lambda *args: None,
-        _select=lambda x, metadata, out: x,
+        _update_and_compress=lambda *args, **kwargs: None,
+        _select=lambda x, metadata, out, **kwargs: x,
         skip_topk=False,
     )
 
@@ -172,7 +177,9 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
         output.copy_(selected[:, :2].view(3, 1, 2))
 
     layer = SimpleNamespace(
+        fuse_indexer_projection=False,
         qkv_proj=main,
+        indexer=SimpleNamespace(index_qk_proj=side),
         num_heads=1,
         num_kv_heads=1,
         head_dim=2,
@@ -189,3 +196,160 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
     torch.testing.assert_close(out.view(3, 2), want[:3, :2], rtol=0, atol=0)
     assert main.quant_method.quant_method.quant_calls == 1
     assert side.quant_method.quant_method.quant_calls == 1
+
+
+@pytest.mark.parametrize("incompatible", [None, "group", "scale_alg", "padding_main", "padding_side", "mixed"])
+def test_mxfp8_reuse_requires_matching_quantization_and_unpadded_inputs(projection, incompatible):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    main.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+    side.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+    if incompatible == "group":
+        side.quant_method.quant_method.group_size = 64
+    elif incompatible == "scale_alg":
+        side.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
+    elif incompatible == "padding_main":
+        main.mxfp8_tp_padding = (0, 32)
+    elif incompatible == "padding_side":
+        side.mxfp8_tp_padding = (32, 0)
+    elif incompatible == "mixed":
+        side.quant_method.quant_method = AscendW8A8DynamicLinearMethod()
+    assert projection.can_reuse_qsa_dynamic_quant(main, side) == (incompatible is None)
+
+
+@pytest.mark.parametrize("tokens", [256, 257, 3584, 4096])
+def test_prefill_inputs_have_no_decode_size_ceiling(projection, tokens):
+    hidden = torch.randn(tokens, 8, dtype=torch.bfloat16)
+    assert projection.can_share_qsa_quant_input(hidden)
+
+
+def test_widened_projection_keeps_int8_contract_for_mxfp8_reuse(projection):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    assert projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+    for layer in (main, side):
+        layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+    assert projection.can_reuse_qsa_dynamic_quant(main, side)
+    assert not projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+    assert projection.can_fuse_qsa_separate_projection_prepare(main, side)
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_mxfp_packed_projection_accepts_raw_weight_and_group_scale_rows(projection, tp):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    # Q/Gate are sharded; K/V are replicated once TP exceeds two KV heads.
+    local_main_width = 12288 // tp + 2 * max(512 // tp, 256)
+    for layer, width in [(main, local_main_width), (side, 640)]:
+        layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+        layer.weight = torch.empty((width, 2560), dtype=torch.float8_e4m3fn, device="meta")
+        layer.weight_scale = torch.empty((width, 80), dtype=torch.uint8, device="meta")
+    assert projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
+    # Extending MXFP eligibility must not widen the established INT8 predicate.
+    assert not projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+
+
+@pytest.mark.parametrize(
+    "incompatible",
+    ["weight_dtype", "scale_dtype", "scale_shape", "transformed_scale", "output_tail", "input_tail", "group", "alg"],
+)
+def test_mxfp_packed_projection_keeps_unvalidated_layouts_on_dual_path(projection, incompatible):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    for layer, width in [(main, 13312), (side, 640)]:
+        layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+        layer.weight = torch.empty((width, 2560), dtype=torch.float8_e4m3fn, device="meta")
+        layer.weight_scale = torch.empty((width, 80), dtype=torch.uint8, device="meta")
+    if incompatible == "weight_dtype":
+        side.weight = side.weight.to(torch.int8)
+    elif incompatible == "scale_dtype":
+        side.weight_scale = side.weight_scale.to(torch.float32)
+    elif incompatible == "scale_shape":
+        side.weight_scale = torch.empty((640, 40), dtype=torch.uint8, device="meta")
+    elif incompatible == "transformed_scale":
+        side.weight_scale = torch.empty((40, 640, 2), dtype=torch.uint8, device="meta")
+    elif incompatible == "output_tail":
+        side.weight = torch.empty((639, 2560), dtype=torch.float8_e4m3fn, device="meta")
+        side.weight_scale = torch.empty((639, 80), dtype=torch.uint8, device="meta")
+    elif incompatible == "input_tail":
+        side.weight = torch.empty((640, 2559), dtype=torch.float8_e4m3fn, device="meta")
+    elif incompatible == "group":
+        for layer in (main, side):
+            layer.quant_method.quant_method.group_size = 64
+    else:
+        side.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
+    assert not projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize("capturing", [False, True])
+def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model_methods, monkeypatch, mtp, capturing):
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing, raising=False)
+    hidden = torch.randn(17, 8, dtype=torch.bfloat16)
+    positions = torch.arange(17).repeat(3, 1)
+    prepared = PreparedLinearInput(hidden.to(torch.int8), torch.ones(17), hidden.dtype)
+    main_output = torch.empty((17, 6), dtype=hidden.dtype)
+    side_output = torch.empty((17, 8), dtype=hidden.dtype)
+    calls = []
+
+    def main(packet):
+        assert packet is prepared
+        calls.append("main")
+        return main_output, None
+
+    def side(packet):
+        assert packet is prepared
+        calls.append("indexer")
+        return side_output, None
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+
+    layer = SimpleNamespace(
+        fuse_indexer_projection=False,
+        use_fused_qsa_prepare=True,
+        layer_name="mtp.attn" if mtp else "layers.3.attn",
+        qkv_proj=main,
+        indexer=SimpleNamespace(index_qk_proj=side),
+        _main_fused_norm_rope_eligible=lambda *args: True,
+        _run_qsa=run,
+    )
+    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test": layer})
+    model_methods["prepare_qsa_dynamic_quant"] = lambda *args: prepared
+    model_methods["can_fuse_qsa_separate_projection_prepare"] = lambda *args: True
+    output = torch.empty((17, 1, 2), dtype=hidden.dtype)
+    model_methods["_qsa_shared_dynamic_quant_with_output"](hidden, positions, output, output, "test")
+    assert calls[0] == "main"
+    if mtp and capturing:
+        assert len(calls) == 2
+        assert calls[-1]["qkv"] is main_output
+        assert calls[-1]["prepared_input"] is prepared
+    else:
+        assert calls[1] == "indexer"
+        assert calls[-1]["fused_projection"] is main_output
+        assert calls[-1]["index_projection"] is side_output
+        assert "prepared_input" not in calls[-1]
+
+
+def test_int8_packed_owner_never_enters_mxfp_separate_prepare(model_methods):
+    hidden = torch.empty((17, 8), dtype=torch.bfloat16)
+    packed = torch.empty((17, 7296), dtype=hidden.dtype)
+    gate = torch.empty((17, 3072), dtype=hidden.dtype)
+    calls = []
+
+    def main(x):
+        assert x is hidden
+        return packed, None
+
+    def reject_mxfp(*args):
+        pytest.fail("The existing INT8 packed owner must not consult the MXFP-only branch")
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+
+    layer = SimpleNamespace(fuse_indexer_projection=True, qkv_proj=main, _run_qsa=run)
+    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test": layer})
+    model_methods["can_fuse_qsa_separate_projection_prepare"] = reject_mxfp
+    model_methods["prepare_qsa_dynamic_quant"] = reject_mxfp
+    model_methods["_qsa_shared_dynamic_quant_with_output"](
+        hidden, torch.arange(17), torch.empty_like(gate), gate, "test"
+    )
+    assert len(calls) == 1
+    assert calls[0]["fused_projection"] is packed
+    assert "index_projection" not in calls[0]

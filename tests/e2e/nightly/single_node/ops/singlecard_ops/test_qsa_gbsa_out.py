@@ -9,11 +9,12 @@ import vllm_ascend.vllm_ascend_C  # noqa: F401
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
 
 
+@pytest.mark.parametrize("empty_selection", [False, True])
 @pytest.mark.parametrize("tokens", [1, 32])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("mask_mode", [1, 3])
 @torch.inference_mode()
-def test_qsa_gbsa_out_and_replay(tokens, dtype, mask_mode):
+def test_qsa_gbsa_out_and_replay(tokens, dtype, mask_mode, empty_selection):
     # One compressed group exposes the first four KV tokens to each query.
     heads, dim = 12, 256
     q = torch.randn(tokens, heads, dim, device="npu", dtype=dtype)
@@ -41,6 +42,10 @@ def test_qsa_gbsa_out_and_replay(tokens, dtype, mask_mode):
         attrs.update(cu_seqlens_q=cu_q, seqused_kv=used_kv)
         block_shape = [8, 4]
         max_query_len = tokens
+    if empty_selection:
+        count.zero_()
+        if mask is not None:
+            mask.zero_()
     attrs["mask_mode"] = mask_mode
     metadata = generic_block_sparse_attention_metadata(
         idx,
@@ -53,8 +58,8 @@ def test_qsa_gbsa_out_and_replay(tokens, dtype, mask_mode):
         max_seqlen_kv=128,
         **attrs,
     )
-    output = torch.empty_like(q)
-    assert hasattr(torch.ops._C_ascend, "npu_qsa_gbsa_out"), "Rebuild the v3 C++ extension first"
+    output = torch.full_like(q, float("nan"))
+    assert hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"), "Rebuild the v3 C++ extension first"
 
     def run():
         result, _ = generic_block_sparse_attention(
@@ -74,6 +79,10 @@ def test_qsa_gbsa_out_and_replay(tokens, dtype, mask_mode):
         assert result is output
 
     def check():
+        assert torch.isfinite(output).all(), "native output left unwritten elements"
+        if empty_selection:
+            torch.testing.assert_close(output, torch.zeros_like(output), rtol=0, atol=0)
+            return
         scores = torch.einsum("thd,kd->thk", q.float(), k[0, :4, 0].float()) * dim**-0.5
         expected = torch.einsum("thk,kd->thd", scores.softmax(-1), v[0, :4, 0].float()).to(dtype)
         torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)

@@ -65,7 +65,7 @@ def _fused_gdn_projection_prepare_rows_kernel(
     tl.store(qkv + row[:, None] * QKV_WIDTH + feature[None, :], values, qkv_mask)
     # Initialize all rows, including padding, just as the original kernel does.
     tl.store(core + row[:, None] * CORE_WIDTH + feature[None, :], 0.0, valid_row & (feature[None, :] < CORE_WIDTH))
-    head = tl.arange(0, 32)
+    head = tl.arange(0, triton.next_power_of_2(V_HEADS))
     ba_mask = valid_row & (head[None, :] < V_HEADS) & (tl.program_id(1) == 0)
     b_values = tl.load(ba + row[:, None] * BA_STRIDE + head[None, :], ba_mask, 0)
     a_values = tl.load(ba + row[:, None] * BA_STRIDE + V_HEADS + head[None, :], ba_mask, 0)
@@ -125,7 +125,7 @@ def fused_gdn_prepare(
         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
 
     if num_tokens > 0:
-        if num_tokens >= 32 and qkv_width == 5120 and num_v_heads == 24 and head_v_dim == 128:
+        if num_tokens >= 32 and (qkv_width, num_v_heads) in ((5120, 24), (10240, 48)) and head_v_dim == 128:
             _fused_gdn_projection_prepare_rows_kernel[(triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))](
                 mixed_qkv,
                 b,

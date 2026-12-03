@@ -7,14 +7,13 @@ import torch
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare
 
 
-@pytest.mark.parametrize("num_tokens", [0, 1, 4, 16, 128])
+@pytest.mark.parametrize("num_tokens", [0, 1, 4, 16, 31, 32, 33, 128, 307, 3584])
+@pytest.mark.parametrize("qkv_width,num_v_heads", [(5120, 24), (10240, 48)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_fused_gdn_prepare(num_tokens: int, dtype: torch.dtype):
+def test_fused_gdn_prepare(num_tokens: int, dtype: torch.dtype, qkv_width: int, num_v_heads: int):
     torch.manual_seed(0)
     device = "npu"
-    num_v_heads = 24
     head_v_dim = 128
-    qkv_width = 5120
     z_width = num_v_heads * head_v_dim
 
     mixed_qkvz = torch.randn(

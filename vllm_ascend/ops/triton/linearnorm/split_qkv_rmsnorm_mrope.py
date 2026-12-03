@@ -105,6 +105,9 @@ def split_qkv_rmsnorm_mrope_kernel(
     cache_stride,
     cache_rows,
     GATHER_CACHE: tl.constexpr,
+    index_projection_ptr=None,
+    INDEX_INPUT_ROW_SIZE: tl.constexpr = 0,
+    SEPARATE_INDEXER_INPUT: tl.constexpr = False,
 ):
     block_idx = tl.program_id(0)
 
@@ -170,7 +173,10 @@ def split_qkv_rmsnorm_mrope_kernel(
         in_v_tensor = tl.load(in_v_offset + tl.arange(0, KV_SIZE))
 
         if HAS_INDEXER:
-            index_q_offset = in_q_offset + Q_SIZE + GATE_SIZE + 2 * KV_SIZE
+            if SEPARATE_INDEXER_INPUT:
+                index_q_offset = index_projection_ptr + token_id * INDEX_INPUT_ROW_SIZE
+            else:
+                index_q_offset = in_q_offset + Q_SIZE + GATE_SIZE + 2 * KV_SIZE
             index_q_tensor = (
                 tl.load(index_q_offset + tl.arange(0, INDEX_Q_SIZE))
                 .to(tl.float32)
@@ -683,16 +689,29 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
     index_eps: float,
     mrope_section: list[int],
     rope_dim: int,
+    index_projection: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Prepare main Q/K/V and Indexer Q/K from one packed projection."""
+    """Prepare QKV, Indexer QK and PCP payloads from packed or separate projections.
+
+    Separate BF16 projection outputs let MXFP callers retain their original
+    weight/scaling ABI without concatenating activations before this launch.
+    The caller-provided gate buffer is written in place.
+    """
     q_size = num_q_heads * head_size
     kv_size = num_kv_heads * head_size
     index_q_size = index_num_q_heads * index_head_size
     index_k_size = index_head_size
     main_width = 2 * q_size + 2 * kv_size
-    expected_width = main_width + index_q_size + index_k_size
+    expected_width = main_width if index_projection is not None else main_width + index_q_size + index_k_size
     if projection.ndim != 2 or not projection.is_contiguous() or projection.shape[1] != expected_width:
         raise ValueError("Fused QSA projection has an invalid packed width")
+    if index_projection is not None and (
+        index_projection.shape != (projection.shape[0], index_q_size + index_k_size)
+        or index_projection.dtype != projection.dtype
+        or index_projection.device != projection.device
+        or not index_projection.is_contiguous()
+    ):
+        raise ValueError("Separate QSA Indexer projection has an incompatible shape, dtype or layout")
     if (
         positions.ndim not in (1, 2)
         or positions.shape[-1] != projection.shape[0]
@@ -780,6 +799,9 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
         cache_stride=cos_sin.stride(0),
         cache_rows=cos_sin.shape[0],
         GATHER_CACHE=True,
+        index_projection_ptr=index_projection if index_projection is not None else projection,
+        INDEX_INPUT_ROW_SIZE=index_projection.shape[1] if index_projection is not None else 0,
+        SEPARATE_INDEXER_INPUT=index_projection is not None,
     )
     return q_output, kv_output, index_q_output, index_k_output, index_payload
 
@@ -801,8 +823,20 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(
     index_eps: float,
     mrope_section: list[int],
     rope_dim: int,
+    index_projection: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del q_weight, k_weight, index_q_weight, cos_sin, positions, eps, index_eps, mrope_section, rope_dim
+    del (
+        q_weight,
+        k_weight,
+        index_q_weight,
+        cos_sin,
+        positions,
+        eps,
+        index_eps,
+        mrope_section,
+        rope_dim,
+        index_projection,
+    )
     rows = projection.shape[0]
     q = projection.new_empty((rows, num_q_heads * head_size))
     kv = projection.new_empty((rows, 2, num_kv_heads * head_size))
