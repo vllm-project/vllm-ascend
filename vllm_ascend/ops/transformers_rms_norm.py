@@ -15,8 +15,11 @@ class AscendTPAwareRMSNorm(TPAwareRMSNorm, AscendRMSNorm):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # The fuser uses hidden_size=0 for weightless norms. Ascend's kernel
-        # needs a full-width weight and does not support a variance override.
+        # The Ascend kernel requires a full-width weight and computes the
+        # statistic over that width. vLLM's RMSNorm.forward_native handles
+        # custom variance widths and the fuser's empty weights (hidden_size=0).
         if self.weight.numel() == 0 or self.variance_size_override is not None:
             return self.forward_native(x, residual)
+        # The TP wrapper defines forward(). The next forward_oot() in Python's
+        # method resolution order belongs to AscendRMSNorm (AscendRMSNorm310 on 310P).
         return super().forward_oot(x, residual)
