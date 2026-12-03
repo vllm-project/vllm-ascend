@@ -354,6 +354,108 @@ def test_runner_reduction_contract(monkeypatch, moe_comm_type, is_sequence_paral
     assert runner._maybe_reduce_shared_expert_output(shared_output) is shared_output
 
 
+def _make_scale_sync_runner(router_factor, runner_factor):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    runner.routed_scaling_factor = runner_factor
+    runner._router_routed_scaling_factor = router_factor
+    runner.router = SimpleNamespace(routed_scaling_factor=router_factor)
+    runner.routed_experts = SimpleNamespace()
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("router_factor", "runner_factor", "shared_fused", "expected_router", "expected_fold"),
+    [
+        # apply_routed_scale_to_output=True: the router is built with 1.0 and
+        # the runner owns the real factor, so the gating kernel must apply the
+        # product while the comm-layer fold is switched off.
+        (1.0, 2.5, True, 2.5, 1.0),
+        (1.0, 2.5, False, 1.0, None),
+        # RoutedScaleMode.ROUTER: the router already owns the factor, so the
+        # product must stay 2.5 and no extra multiply may be emitted.
+        (2.5, 1.0, True, 2.5, 1.0),
+        (2.5, 1.0, False, 2.5, None),
+        # A router without a gating-kernel factor keeps the comm-layer fold.
+        (None, 2.5, True, None, 2.5),
+        (None, 2.5, False, None, None),
+    ],
+)
+def test_router_scale_sync_hands_factor_to_gating_kernel(
+    router_factor,
+    runner_factor,
+    shared_fused,
+    expected_router,
+    expected_fold,
+):
+    runner = _make_scale_sync_runner(router_factor, runner_factor)
+
+    runner._sync_router_routed_scaling_factor(shared_fused)
+
+    if expected_router is not None:
+        assert runner.router.routed_scaling_factor == expected_router
+    assert getattr(runner.routed_experts, "ascend_megamoe_fold_scale", None) == expected_fold
+
+
+def test_router_scale_sync_does_not_accumulate_across_steps():
+    runner = _make_scale_sync_runner(router_factor=1.0, runner_factor=2.5)
+
+    # The value is recomputed from the construction-time snapshot, so repeated
+    # fused steps stay at 2.5 instead of compounding to 6.25 / 15.625.
+    for _ in range(3):
+        runner._sync_router_routed_scaling_factor(True)
+        assert runner.router.routed_scaling_factor == 2.5
+
+    # A runtime fallback out of shared fusion restores the router value and
+    # lets the output-side scaling apply the factor exactly once.
+    runner._sync_router_routed_scaling_factor(False)
+    assert runner.router.routed_scaling_factor == 1.0
+    runner._sync_router_routed_scaling_factor(True)
+    assert runner.router.routed_scaling_factor == 2.5
+
+
+def test_router_scale_sync_defaults_to_comm_fold_without_init():
+    # ``__new__``-built runners (as used by these tests) keep the class-level
+    # default, which routes the factor through the comm-layer fold.
+    assert AscendMoERunner._router_routed_scaling_factor is None
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    runner.routed_scaling_factor = 2.5
+    runner.routed_experts = SimpleNamespace()
+
+    runner._sync_router_routed_scaling_factor(True)
+
+    assert runner.routed_experts.ascend_megamoe_fold_scale == 2.5
+
+
+def test_gating_kernel_applies_routed_scaling_factor():
+    torch_npu = pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU to run the gating kernel")
+
+    torch.manual_seed(0)
+    num_tokens, num_experts, top_k = 16, 128, 4
+    logits = torch.randn(num_tokens, num_experts, dtype=torch.float32, device="npu")
+    bias = torch.randn(num_experts, dtype=torch.float32, device="npu")
+    kernel_kwargs = dict(
+        k=top_k,
+        k_group=4,
+        group_count=8,
+        group_select_mode=1,
+        norm_type=1,
+        renorm=1,
+        out_flag=False,
+        eps=1e-20,
+        bias=bias,
+    )
+
+    ref_weights, ref_ids, _ = torch_npu.npu_moe_gating_top_k(logits, routed_scaling_factor=1.0, **kernel_kwargs)
+    weights, ids, _ = torch_npu.npu_moe_gating_top_k(logits, routed_scaling_factor=2.5, **kernel_kwargs)
+
+    # Folding the factor into the kernel is exact: same routing decision, and
+    # the weights are the unscaled ones times the factor.
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights * 2.5, rtol=0, atol=1e-6)
+
+
 @pytest.mark.parametrize(
     ("is_sequence_parallel", "output_is_reduced", "should_reduce"),
     [
