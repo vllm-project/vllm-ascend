@@ -49,7 +49,7 @@ def test_qwen_pooling_classify_correctness(monkeypatch) -> None:
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
     worker_module = "tests.e2e.pull_request.one_card.pooling.qwen_norm_worker"
     workers = ["DefaultWorker", "NormOnlyWorker", "FusedWorker"]
-    comparisons = []
+    failed_outputs = 0
     device_identity = None
     for round_id, order in enumerate((workers, workers[::-1]), start=1):
         for worker in order:
@@ -71,6 +71,14 @@ def test_qwen_pooling_classify_correctness(monkeypatch) -> None:
                     batches.append(outputs)
             # Compare outside the timing region. Keep measuring after a numerical
             # failure so one failed arm does not hide the other two.
+            failures_by_prompt = [0] * len(prompts)
+            examples = {}
+            for batch in batches:
+                for index, (hf_output, vllm_output) in enumerate(zip(hf_outputs, batch, strict=True)):
+                    if not torch.allclose(torch.tensor(hf_output), torch.tensor(vllm_output), 1e-2):
+                        failures_by_prompt[index] += 1
+                        examples.setdefault(prompts[index], vllm_output)
+            failed_outputs += sum(failures_by_prompt)
             summary = {
                 **info,
                 "round": round_id,
@@ -78,15 +86,9 @@ def test_qwen_pooling_classify_correctness(monkeypatch) -> None:
                 "samples_ms": times_ms,
                 "hf": hf_outputs,
                 "first_batch": batches[0],
+                "failures_by_prompt": dict(zip(prompts, failures_by_prompt, strict=True)),
+                "first_failing_probs": examples,
             }
             print("QWEN_NORM_RESULT", json.dumps(summary), flush=True)
-            for batch_index, batch in enumerate(batches):
-                for prompt, hf_output, vllm_output in zip(prompts, hf_outputs, batch, strict=True):
-                    comparisons.append((worker, round_id, batch_index, prompt, hf_output, vllm_output))
 
-    failures = []
-    for worker, round_id, batch_index, prompt, hf_output, vllm_output in comparisons:
-        if not torch.allclose(torch.tensor(hf_output), torch.tensor(vllm_output), 1e-2):
-            failures.append((worker, round_id, batch_index, prompt, hf_output, vllm_output))
-    print("QWEN_NORM_FAILURES", len(failures), failures[:1], flush=True)
-    assert not failures, failures[:4]
+    assert failed_outputs == 0, f"{failed_outputs} outputs failed the original allclose check; see QWEN_NORM_RESULT"
