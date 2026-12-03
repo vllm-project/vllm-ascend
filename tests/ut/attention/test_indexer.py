@@ -539,7 +539,8 @@ def test_c4_cache_write_preserves_packed_bytes(monkeypatch):
 
 
 @pytest.mark.parametrize("contiguous_cache,scale_tail_stride", [(False, 1), (False, 7), (True, 1)])
-def test_c8_fp8_cache_write_uses_strided_store(monkeypatch, contiguous_cache, scale_tail_stride):
+@pytest.mark.parametrize("supported", [False, True])
+def test_c8_fp8_cache_write_uses_strided_store(monkeypatch, contiguous_cache, scale_tail_stride, supported):
     block_size, width = _KERNEL_BLOCK_SIZE, 128
     page_stride = block_size * (width + 4)
     raw = torch.zeros(2 * page_stride, dtype=torch.uint8)
@@ -556,15 +557,20 @@ def test_c8_fp8_cache_write_uses_strided_store(monkeypatch, contiguous_cache, sc
     scales = torch.ones(3, 1, dtype=torch.float32)
     slots = torch.tensor([0, block_size + 1, -1], dtype=torch.int32)
     store, scatter = Mock(), Mock()
-    monkeypatch.setattr(indexer_module, "HAS_TRITON", True)
-    monkeypatch.setattr(indexer_module, "store_indexer_key_scale", store)
+    monkeypatch.setattr(indexer_module, "supports_triton", lambda: supported)
     monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", scatter)
+    ops: Any = ModuleType("vllm_ascend.ops.triton.sfa_indexer_store")
+    ops.store_indexer_key_scale = store
+    scatter_indices = torch.tensor([[0, 0], [1, 1], [-1, -1]], dtype=torch.int32)
 
-    indexer.write_cache(key_bytes.view(torch.float8_e4m3fn), scales, slots)
+    with patch.dict("sys.modules", {ops.__name__: ops if supported else None}):
+        indexer.write_cache(key_bytes.view(torch.float8_e4m3fn), scales, slots, scatter_indices)
 
-    if contiguous_cache:
+    if contiguous_cache or not supported:
         store.assert_not_called()
         assert scatter.call_count == 2
+        if not contiguous_cache:
+            assert all(call.args[1] is scatter_indices for call in scatter.call_args_list)
         return
     store.assert_called_once()
     key_arg, scale_arg, slots_arg, cache_arg, scale_cache_arg = store.call_args.args
