@@ -282,7 +282,7 @@ class EagerAttentionMixin:
                     and cache.shape[-1] >= C8_ROW_BYTES
                     and cache.shape[-1] % 4 == 0
                     and cache.storage_offset() % 4 == 0
-                    and block_size == 64
+                    and block_size > 0
                     and block_table.ndim == 1
                     and block_table.is_contiguous()
                     and block_table.device == cache.device

@@ -229,20 +229,29 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                 self.assertIs(output, quantized)
                 self.assertIs(output_scale, scale)
 
-    def test_hy4_clamped_silu_unhandled_group_list_preserves_unfused_activation(self):
+    def test_hy4_clamped_silu_unsupported_group_list_preserves_unfused_activation(self):
         self.scheme.fused_clamped_silu = True
-        inputs = SimpleNamespace(activation=MoEActivation.SILU, swiglu_limit=10.0, group_list_type=2)
-        hidden, activated, result = object(), object(), object()
-        with (
-            patch.object(self.scheme, "apply_gmm1", return_value=hidden),
-            patch("vllm_ascend.ops.fused_moe.moe_mlp._unified_apply_activation", return_value=activated) as activate,
-            patch.object(self.scheme, "apply_act_quant", return_value=result) as quantize,
-            patch.object(w4a8_mxfp4.torch_npu, "npu_swiglu_mx_quant") as fused,
-        ):
-            self.assertIs(self.scheme.apply_gmm1_act_quant(inputs), result)
-        activate.assert_called_once_with(inputs, hidden, self.scheme)
-        quantize.assert_called_once_with(inputs, activated)
-        fused.assert_not_called()
+        for group_list_type, group_list in ((2, None), (1, torch.ones(512, dtype=torch.int64))):
+            with self.subTest(group_list_type=group_list_type):
+                inputs = SimpleNamespace(
+                    activation=MoEActivation.SILU,
+                    swiglu_limit=10.0,
+                    group_list_type=group_list_type,
+                    group_list=group_list,
+                )
+                hidden, activated, result = object(), object(), object()
+                with (
+                    patch.object(self.scheme, "apply_gmm1", return_value=hidden),
+                    patch(
+                        "vllm_ascend.ops.fused_moe.moe_mlp._unified_apply_activation", return_value=activated
+                    ) as activate,
+                    patch.object(self.scheme, "apply_act_quant", return_value=result) as quantize,
+                    patch.object(w4a8_mxfp4.torch_npu, "npu_swiglu_mx_quant") as fused,
+                ):
+                    self.assertIs(self.scheme.apply_gmm1_act_quant(inputs), result)
+                activate.assert_called_once_with(inputs, hidden, self.scheme)
+                quantize.assert_called_once_with(inputs, activated)
+                fused.assert_not_called()
 
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()

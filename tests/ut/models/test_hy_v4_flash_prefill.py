@@ -10,8 +10,51 @@ import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
 from vllm_ascend.models.hy_v4_flash import attention, attention_metadata
+from vllm_ascend.models.hy_v4_flash import cache as hy4_cache
 from vllm_ascend.models.hy_v4_flash import c8_attention as c8_attention
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
+
+
+@pytest.mark.parametrize("block_size", [64, 128])
+@pytest.mark.parametrize("table_size", [2, 3])
+def test_banded_c8_reader_uses_runtime_page_size(monkeypatch, block_size, table_size):
+    device = SimpleNamespace(type="npu")
+    cache = SimpleNamespace(
+        device=device,
+        dtype=torch.uint8,
+        shape=(5 * block_size, c8_attention.C8_ROW_BYTES + 32),
+        is_contiguous=lambda: True,
+        storage_offset=lambda: 0,
+    )
+    table = SimpleNamespace(
+        device=device, dtype=torch.int32, ndim=1, is_contiguous=lambda: True, numel=lambda: table_size
+    )
+    seq_len = 2 * block_size + 17
+    packed = torch.zeros((table_size, block_size, c8_attention.C8_ROW_BYTES), dtype=torch.uint8)
+    direct = (torch.empty(0), torch.empty(0))
+
+    def read(rows, pages, size, count):
+        assert rows is cache and pages is table
+        assert (size, count) == (block_size, seq_len)
+        assert table_size == 3
+        return direct
+
+    def fallback(rows, pages, size, count):
+        assert rows is cache and pages is table
+        assert (size, count) == (block_size, 3)
+        assert table_size == 2
+        return packed
+
+    monkeypatch.setattr(c8_attention, "HAS_TRITON", True)
+    monkeypatch.setattr(hy4_cache, "read_c8_banded", read)
+    monkeypatch.setattr(c8_attention, "_pack_c8_pages", fallback)
+    result = c8_attention._prepare_banded_c8(cache, table, block_size, seq_len)
+    if table_size == 3:
+        assert result is direct
+    else:
+        key, value = result
+        assert key.shape == (2 * block_size, 576)
+        assert value.shape == (2 * block_size, 512)
 
 
 @pytest.mark.parametrize("full_graph", [False, True])
