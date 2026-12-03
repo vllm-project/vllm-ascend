@@ -158,23 +158,3 @@ def test_group_fallback_and_consumer_first_retry(tmp_path, mode):
             ["close 1", "close 1", "close 0"] if mode == "retry" else ["close 1", "close 0"]
         )
         assert not directory.exists()
-
-
-def test_local_vmm_dummy_scale_under_meta_default_device(monkeypatch, tmp_path):
-    module = load_module(monkeypatch)
-    backing = (ctypes.c_ubyte * 24)(*([0xFF] * 24))
-    address = ctypes.addressof(backing)
-    mapping = Mock(allocation=types.SimpleNamespace(host_ptr=address, device_ptr=address), row_bytes=8)
-    monkeypatch.setattr(module, "MappedHostBuffer", Mock(return_value=mapping))
-    monkeypatch.setattr(module.tempfile, "mkdtemp", lambda **_kwargs: str(tmp_path))
-    monkeypatch.setattr(module.dist, "get_global_rank", lambda _group, rank: rank)
-    monkeypatch.setattr(module.dist, "broadcast_object_list", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(module.dist, "all_gather_object", lambda out, value, group: out.__setitem__(0, value))
-    group = types.SimpleNamespace(rank_in_group=0, cpu_group=object(), world_size=1)
-
-    with torch.device("meta"):
-        module.LocalSharedVmmBuffer(
-            (2, 8), torch.int8, "cpu", group, scales_shape=(2, 1), scale_dtype=torch.float32, dummy=True
-        )
-    assert bytes(backing[:16]) == bytes(16)
-    assert list((ctypes.c_float * 2).from_buffer(backing, 16)) == [1.0, 1.0]

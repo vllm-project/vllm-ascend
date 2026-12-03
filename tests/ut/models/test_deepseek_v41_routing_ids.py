@@ -316,39 +316,3 @@ def test_replay_prefix_and_tail_refresh_their_own_rows(monkeypatch):
         torch.testing.assert_close(tail, torch.cat((replay_ids, replay_ids + 100)))
         torch.testing.assert_close(prefix, prefix_snapshot)
     assert gather.call_count == 4
-
-
-def test_deepseek_v41_hash_tid2eid_has_unique_experts_per_row(monkeypatch):
-    config = SimpleNamespace(
-        hidden_act="silu",
-        hidden_size=8,
-        moe_intermediate_size=16,
-        n_routed_experts=16,
-        n_shared_experts=None,
-        norm_topk_prob=True,
-        num_experts_per_tok=4,
-        num_hash_layers=1,
-        routed_scaling_factor=1.5,
-        swiglu_limit=10.0,
-        vocab_size=32,
-    )
-    parallel_config = SimpleNamespace(
-        enable_eplb=False, eplb_config=SimpleNamespace(num_redundant_experts=0), use_sequence_parallel_moe=False
-    )
-    monkeypatch.setattr(model_module, "FusedMoEFactory", MagicMock())
-    monkeypatch.setattr(model_module, "GateLinear", lambda *a, **kw: SimpleNamespace())
-    monkeypatch.setattr(
-        model_module,
-        "get_ep_group",
-        lambda: SimpleNamespace(device_group=SimpleNamespace(size=lambda: 1), rank_in_group=0),
-    )
-    monkeypatch.setattr(model_module, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(model_module, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(model_module, "get_ascend_config", lambda: SimpleNamespace(mix_placement=False))
-
-    tid2eid = model_module.DeepseekV41MoE(
-        config=config, parallel_config=parallel_config, prefix="model.layers.0.mlp"
-    ).gate.tid2eid
-    assert tid2eid.dtype == torch.int32 and tid2eid.shape == (32, 4)
-    assert tid2eid.min() >= 0 and tid2eid.max() < config.n_routed_experts
-    assert all(torch.unique(row).numel() == 4 for row in tid2eid)

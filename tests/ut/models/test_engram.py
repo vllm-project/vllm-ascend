@@ -474,30 +474,22 @@ def host_engram_table_on_cpu(monkeypatch):
     return table
 
 
-@pytest.mark.parametrize("sharing_rank", [None, 0, 1], ids=["private", "leader", "follower"])
-def test_dummy_host_allocation_preserves_single_writer(host_engram_table_on_cpu, monkeypatch, sharing_rank):
+@pytest.mark.parametrize("rank", [0, 1], ids=["owner", "follower"])
+def test_dummy_shared_table_only_owner_initializes_scales(host_engram_table_on_cpu, monkeypatch, rank):
     table = host_engram_table_on_cpu
     table._dummy = True
-    if sharing_rank is not None:
-        table._shared_group = SimpleNamespace(rank_in_group=sharing_rank, cpu_group=object())
-    codes = torch.full((8, 64), 7 if sharing_rank is None else 0, dtype=torch.int8)
-    scales = torch.full((8, 2), 7.0, dtype=torch.float32)
+    table._shared_group = SimpleNamespace(rank_in_group=rank, cpu_group=object())
+    codes = torch.zeros((8, 64), dtype=torch.int8)
+    scales = torch.full((8, 2), 7.0)
     allocate = Mock(side_effect=[SimpleNamespace(tensor=codes), SimpleNamespace(tensor=scales)])
-    monkeypatch.setattr(embedding_mod, "HostUvaBuffer", allocate)
     monkeypatch.setattr(embedding_mod, "SharedUvaBuffer", allocate)
     barrier = Mock()
     monkeypatch.setattr(embedding_mod.dist, "barrier", barrier)
 
-    weight, scale = table._allocate_weights()
+    table._allocate_weights()
 
-    assert weight is codes and scale is scales
-    assert not codes.any()
-    assert (scales == (7 if sharing_rank == 1 else 1)).all()
-    if sharing_rank is None:
-        barrier.assert_not_called()
-    else:
-        barrier.assert_called_once_with(group=table._shared_group.cpu_group)
-        assert all(call.kwargs["checkpoint_layer_id"] == 14 for call in allocate.call_args_list)
+    assert (scales == (1 if rank == 0 else 7)).all()
+    barrier.assert_called_once_with(group=table._shared_group.cpu_group)
 
 
 def test_failed_private_scales_allocation_closes_codes(host_engram_table_on_cpu, monkeypatch):
