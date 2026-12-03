@@ -106,6 +106,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
         enforce_eager=True,
         attention_backend=None,
         kv_cache_dtype="auto",
+        apply_draft_eplb_overrides=lambda config: config,
     )
     # Keep the real V2 loader's config cloning, causality and model-tag scopes.
     fields = {
@@ -178,7 +179,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
 def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
     import sys
 
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
     from vllm_ascend.attention.fa_v1 import (
@@ -186,6 +187,7 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
         AscendFlashAttentionImpl,
         AscendFlashAttentionMetadataBuilder,
     )
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
     num_query = 6
     layer_names = ["draft.layers.0", "draft.layers.1"]
@@ -644,6 +646,7 @@ def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run
 @pytest.mark.parametrize("active_layers", [None, {"draft.1"}])
 def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, active_layers):
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator.context_kv_only = False
     speculator.device = torch.device("cpu")
     speculator.max_num_tokens = 8
     speculator.draft_kv_cache_group_ids = [0, 1]
@@ -657,7 +660,7 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     monkeypatch.setattr(DFlashSpeculator, "set_attn", MagicMock())
     monkeypatch.setattr(dflash_module, "get_layers_from_vllm_config", lambda *args: layers)
 
-    speculator.set_attn(None, cache, None, None, None)
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
 
     assert speculator.attn_backends == {
         name: backend for name, backend in backends.items() if active_layers is None or name in active_layers
@@ -665,3 +668,48 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     assert speculator._context_slot_mappings.shape == (2, 8)
     assert speculator._context_slot_mappings.dtype == torch.int32
     assert torch.count_nonzero(speculator._context_slot_mappings) == 0
+
+
+@pytest.mark.parametrize("windowed", [False, True], ids=["mla", "windowed_flashmla"])
+def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, windowed):
+    layer_name = "draft.0"
+    backend = dflash_module.AscendMLABackend
+    group = AttentionGroup(
+        backend=backend,
+        layer_names=[layer_name],
+        kv_cache_spec=MagicMock(),
+        kv_cache_group_id=0,
+        metadata_builders=[],
+    )
+    speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator.context_kv_only = True
+    speculator.device = torch.device("cpu")
+    speculator.max_num_tokens = 8
+    speculator.draft_kv_cache_group_ids = [0]
+    speculator.draft_attn_layer_names = {layer_name}
+    speculator.attn_groups = [[group]]
+    speculator.vllm_config = SimpleNamespace()
+    speculator.model = SimpleNamespace(
+        get_draft_kv_cache_layer_names=lambda: [layer_name],
+        get_draft_attn_causal=lambda: [True],
+    )
+    impl = MagicMock(
+        spec=dflash_module.AscendMLAImpl,
+        sliding_window=128 if windowed else None,
+        use_flashmla=windowed,
+    )
+    layer = SimpleNamespace(get_attn_backend=lambda: backend, impl=impl)
+    cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[layer_name])])
+    monkeypatch.setattr("vllm_ascend.attention.mla_v1.is_dcp_enabled", lambda: False)
+    monkeypatch.setattr(DFlashSpeculator, "set_attn", MagicMock())
+    monkeypatch.setattr(dflash_module, "get_layers_from_vllm_config", lambda *_args: {layer_name: layer})
+    monkeypatch.setattr(dflash_module, "vllm_version_is", lambda _version: False)
+    monkeypatch.setattr(dflash_module, "install_ascend_dflash_input_preparation", MagicMock())
+
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+
+    assert speculator.attn_backends == {layer_name: backend}
+    assert speculator.attn_architecture == "MLA"
+    assert not speculator.use_flashmla
+    assert not speculator.use_a3_mla_sink
+    assert speculator._windowed_flashmla_builders == ()

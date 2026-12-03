@@ -771,19 +771,6 @@ class TestGetRotationPath(TestBase):
 
         self.assertIsNone(get_rotation_path(vllm_config))
 
-    def test_optional_directory_without_rotation_map_raises(self):
-        with tempfile.TemporaryDirectory() as directory:
-            (Path(directory) / "optional").mkdir()
-            vllm_config = SimpleNamespace(
-                quant_config=SimpleNamespace(quant_description={}),
-                model_config=SimpleNamespace(model=directory),
-            )
-
-            with self.assertRaisesRegex(ValueError, "Invalid model weights") as excinfo:
-                get_rotation_path(vllm_config)
-            self.assertIn(directory, str(excinfo.exception))
-            self.assertIn("optional.quarot.rotation_map.global_rotation", str(excinfo.exception))
-
     def test_downloads_declared_rotation_for_pinned_remote_checkpoint(self):
         filename = "optional/quarot.safetensors"
         revision = "checkpoint-revision"

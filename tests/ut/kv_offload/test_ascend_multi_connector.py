@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa
     AscendMultiConnector,
     MultiConnector,
 )
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 
 def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
@@ -513,6 +514,13 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._connectors = [chosen, sibling]
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
+    if not vllm_version_is("0.34.0"):
+        offloading_scheduler._req_status = {request.request_id: SimpleNamespace(num_locally_computed_tokens=0)}
+        offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
+        offloading_scheduler._group_configs_by_id = {
+            group_id: SimpleNamespace(sliding_window_size_in_chunks=None, tokens_per_block=16)
+            for group_id in offloading_scheduler._groups_sharing_offload_pool
+        }
     blocks = KVCacheBlocks(
         blocks=(
             [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],

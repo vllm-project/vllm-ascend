@@ -53,7 +53,9 @@ from xlite._C import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec, get_group_layout
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.xlite.utils import (
     _DUMMY_TENSOR,
     WeightGetterConfig,
@@ -839,14 +841,13 @@ class HybridXliteBase(StandardXliteModel):
 
     def _resolve_attn_group_ids(self, kv_cache_groups: Sequence[Any]) -> tuple[int, list[int]]:
         """Resolve the main full-attention group id and extra Mamba/kpool family group ids."""
-        from vllm.v1.kv_cache_interface import MambaSpec
-
-        groups = list(enumerate(kv_cache_groups))
+        layouts = [get_group_layout(group) for group in kv_cache_groups]
+        groups = list(enumerate(layouts))
         main_gid = next(
-            (gid for gid, group in groups if not isinstance(group.kv_cache_spec, MambaSpec)),
+            (gid for gid, spec in groups if not isinstance(spec, LegacyMambaSpec)),
             groups[0][0],
         )
-        extra_gids = [gid for gid, group in groups if isinstance(group.kv_cache_spec, MambaSpec)]
+        extra_gids = [gid for gid, spec in groups if isinstance(spec, LegacyMambaSpec)]
         return main_gid, extra_gids
 
     # ---- structured KV cache ---------------------------------------------------------------
@@ -1814,11 +1815,16 @@ class XliteWrapper:
         return common.block_table_tensor
 
     @staticmethod
-    def _mamba_state_table(table: torch.Tensor, seq_lens: torch.Tensor, spec: Any) -> torch.Tensor:
+    def _mamba_state_table(table: torch.Tensor, seq_lens: torch.Tensor, spec: LegacyMambaSpec) -> torch.Tensor:
         """Resolve each request's active mamba state page using the native align rules."""
         from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
-        state_table = mamba_get_block_table_tensor(table, seq_lens, spec, spec.mamba_cache_mode)
+        if vllm_version_is("0.34.0"):
+            state_table = mamba_get_block_table_tensor(table, seq_lens, spec, spec.mamba_cache_mode)
+        else:
+            state_table = mamba_get_block_table_tensor(
+                table, seq_lens, spec, spec.mamba_cache_mode == "align", spec.num_speculative_blocks
+            )
         return state_table[:, :1].to(dtype=torch.int32).contiguous()
 
     def _append_extra_block_tables(
@@ -1829,8 +1835,6 @@ class XliteWrapper:
         is_dummy: bool,
     ) -> None:
         """Append the extra family block tables to the main-KV slot, verbatim."""
-        from vllm.v1.kv_cache_interface import MambaSpec
-
         _, extra_gids = self.adapter_xlite_model._resolve_attn_group_ids(kv_cache_groups)
         if not extra_gids:
             return
@@ -1853,8 +1857,8 @@ class XliteWrapper:
             assert all(g.kernel_block_size is None for g in group_list), (
                 f"xlite hybrid: extra group {gid} gained a kernel block expansion; its table needs mapping"
             )
-            spec = kv_cache_groups[gid].kv_cache_spec
-            if isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
+            spec = get_group_layout(kv_cache_groups[gid])
+            if isinstance(spec, LegacyMambaSpec) and spec.mamba_cache_mode == "align":
                 common = by_group.get(gid)
                 table = common.block_table_tensor if common is not None else None
                 if common is not None and table is not None and table.shape[0] >= batch:

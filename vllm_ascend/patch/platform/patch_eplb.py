@@ -42,6 +42,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.utils import vllm_version_is
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -93,6 +94,9 @@ class _CudaAlikeEplbPlatformProxy:
 
     def is_cuda_alike(self) -> bool:
         return _is_npu_platform(self._platform) or self._platform.is_cuda_alike()
+
+    def supports_eplb(self) -> bool:
+        return _is_npu_platform(self._platform) or self._platform.supports_eplb()
 
     def __getattr__(self, name):
         return getattr(self._platform, name)
@@ -221,8 +225,8 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     it group-wide because HIXL engines only interoperate over one CANN line
     protocol and the transfer path must agree on every rank. An explicit
     ``communicator`` setting (no marker) skips the consensus entirely.
-    Falls back to torch_gloo — clamping the STAIR transfer limits the user
-    left unset — when any rank lacks a usable HIXL binding or when the
+    Falls back to torch_gloo â€” clamping the STAIR transfer limits the user
+    left unset â€” when any rank lacks a usable HIXL binding or when the
     binding classes differ between ranks.
     """
     eplb_config = parallel_config.eplb_config
@@ -249,6 +253,24 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     return _clamp_stair_limits_for_gloo_fallback(ascend_eplb_config)
 
 
+def select_provisional_eplb_communicator(eplb_config) -> None:
+    binding, reason = _probe_local_hixl_binding()
+    if binding != "none":
+        eplb_config.communicator = "hixl"
+        logger.info(
+            "Ascend EPLB provisionally selected hixl (%s binding); pending group-wide consensus at worker init.",
+            binding,
+        )
+    else:
+        eplb_config.communicator = "torch_gloo"
+        logger.info(
+            "Ascend EPLB provisionally selected torch_gloo: HIXL is unavailable (%s); "
+            "pending group-wide consensus at worker init.",
+            reason,
+        )
+    _mark_auto_selected(eplb_config)
+
+
 def _patch_parallel_config() -> None:
     platform = _parallel_config.current_platform
     if not isinstance(platform, _CudaAlikeEplbPlatformProxy):
@@ -267,22 +289,7 @@ def _patch_parallel_config() -> None:
         ):
             # Provisional per-process decision; must precede the upstream
             # auto-selection below so it is not preempted by nixl/gloo.
-            binding, reason = _probe_local_hixl_binding()
-            if binding != "none":
-                config.eplb_config.communicator = "hixl"
-                logger.info(
-                    "Ascend EPLB provisionally selected hixl (%s binding); "
-                    "pending group-wide consensus at worker init.",
-                    binding,
-                )
-            else:
-                config.eplb_config.communicator = "torch_gloo"
-                logger.info(
-                    "Ascend EPLB provisionally selected torch_gloo: HIXL is unavailable (%s); "
-                    "pending group-wide consensus at worker init.",
-                    reason,
-                )
-            _mark_auto_selected(config.eplb_config)
+            select_provisional_eplb_communicator(config.eplb_config)
         original_post_init(config)
 
     setattr(_post_init, _PATCH_MARKER, True)
@@ -312,16 +319,16 @@ def _patch_eplb_policy_config() -> None:
             return original_validator(config)
         config.policy = "default"
         try:
-            validated = original_validator(config)
+            return original_validator(config)
         finally:
             config.policy = "stair"
-        return validated
+
+    validator.func = _validate_with_stair
 
     _parallel_config.EPLBPolicyOption = policy_type  # type: ignore[misc]
     config_cls.__annotations__["policy"] = policy_type
     policy_field.type = policy_type
     policy_field.default = "stair"
-    validator.func = _validate_with_stair
 
 
 def _patch_eplb_communicator_config() -> None:
@@ -843,15 +850,15 @@ def _patch_changed_layer_transfer() -> None:
         _async_worker.transfer_run_periodically = _wrap_async_worker(original_worker)
 
 
-def _wrap_move_to_workspace(original_move):
+def _wrap_move_to_workspace(original_move, model_state_parameter: str = "model_state"):
     move_signature = signature(original_move)
-    if not {"model_state", "ep_rank"}.issubset(move_signature.parameters):
+    if not {model_state_parameter, "ep_rank"}.issubset(move_signature.parameters):
         raise RuntimeError("Unsupported vLLM EPLB contract: async workspace move signature changed.")
 
     @wraps(original_move)
     def _move_to_workspace(*args, **kwargs):
         bound = move_signature.bind(*args, **kwargs)
-        model_state = bound.arguments["model_state"]
+        model_state = bound.arguments[model_state_parameter]
         pending_result = model_state.pending_result
         layer_idx = pending_result.layer_idx if pending_result is not None else None
         is_last_result = (
@@ -992,14 +999,27 @@ def _patch_static_weight_loading() -> None:
 
 
 def _patch_async_move_to_workspace() -> None:
-    original_move = _eplb_state._move_to_workspace
-    if not getattr(original_move, _PATCH_MARKER, False):
-        _eplb_state._move_to_workspace = _wrap_move_to_workspace(original_move)
+    if vllm_version_is("0.34.0"):
+        original_move = _eplb_state._move_to_workspace
+        if not getattr(original_move, _PATCH_MARKER, False):
+            _eplb_state._move_to_workspace = _wrap_move_to_workspace(original_move)
+        return
+
+    base_state = _eplb_state.EplbState.model_state_cls
+    if getattr(base_state._move_to_workspace, _PATCH_MARKER, False):
+        return
+
+    class AscendEplbModelState(_eplb_state.EplbModelState):
+        # Ascend attaches routing and transfer bookkeeping to each model.
+        _move_to_workspace = _wrap_move_to_workspace(base_state._move_to_workspace, model_state_parameter="self")
+
+    _eplb_state.EplbState.model_state_cls = AscendEplbModelState
 
 
-_patch_eplb_policy_config()
-_patch_eplb_communicator_config()
-_patch_parallel_config()
+if vllm_version_is("0.34.0"):
+    _patch_eplb_policy_config()
+    _patch_eplb_communicator_config()
+    _patch_parallel_config()
 _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()

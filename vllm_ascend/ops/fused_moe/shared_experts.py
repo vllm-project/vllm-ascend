@@ -65,6 +65,13 @@ MXFP8_ACTIVATION_GROUP_SIZE = 32
 # SwiGLU halves the input width; MX scales are stored in pairs of groups.
 SWIGLU_MX_INPUT_ALIGNMENT = 4 * MXFP8_ACTIVATION_GROUP_SIZE
 SWIGLU_MX_QUANT_MODE = 2
+# CANN dequant_swiglu_quant DSK tiling (dequant_swiglu_quant_tiling.cpp)
+# requires inDimy % 64 == 0, and DynamicQuant WholeReduceMax
+# (dequant_swiglu_quant.h) reduces a fixed 64 values per row with repeat
+# stride UbFactorDimy / BLOCK_ELEM, so inDimy >= 128 (outDimy >= 64) is
+# required to keep each reduction within a single output row.
+DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT = 64
+DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH = 128
 
 
 class SharedExpertParallelMode(Enum):
@@ -124,6 +131,7 @@ class AscendSharedExperts:
     """
 
     _megamoe_shared_weights_disposed: bool = False
+    _a8_int_fused_activation_supported: bool | None = None
 
     def __init__(
         self,
@@ -1315,14 +1323,55 @@ class AscendSharedExperts:
             return self._run_a8_mxfp_mlp(submitted_gate_up, milestones)
         return self._finish_linear_wrapped_mlp(submitted_gate_up, milestones)
 
+    def _supports_a8_int_fused_activation(self) -> bool:
+        if self._a8_int_fused_activation_supported is not None:
+            return self._a8_int_fused_activation_supported
+
+        # SiTU uses dequant_situ_quant and does not require SwiGLU width alignment.
+        if getattr(self, "situ_activation", None) is not None:
+            self._a8_int_fused_activation_supported = True
+            return True
+
+        gate_up_proj = self.layer.gate_up_proj
+        width = getattr(gate_up_proj, "output_size_per_partition", None)
+        if width is None:
+            partition_sizes = getattr(gate_up_proj, "output_partition_sizes", None)
+            if (
+                isinstance(partition_sizes, (list, tuple))
+                and partition_sizes
+                and all(isinstance(size, int) and not isinstance(size, bool) and size > 0 for size in partition_sizes)
+            ):
+                width = sum(partition_sizes)
+        if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+            logger.info_once(
+                "Could not determine a valid local gate_up output width for shared expert; "
+                "falling back to LINEAR_WRAPPER."
+            )
+            return False
+
+        supported = width >= DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH and width % DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT == 0
+        if not supported:
+            logger.info_once(
+                "Shared-expert gate_up output width %d does not satisfy fused "
+                "dequant_swiglu_quant requirements (>= %d and divisible by %d); "
+                "falling back to LINEAR_WRAPPER.",
+                width,
+                DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH,
+                DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT,
+            )
+        self._a8_int_fused_activation_supported = supported
+        return supported
+
     def _select_mlp_path(self) -> SharedExpertMLPPath:
         """Select a path without changing the quantization scheme's math.
 
         Only schemes with a proven split activation-quant pipeline bypass the
-        registered linear wrappers. W8A8MXFP keeps both linears and selects
-        a path that checks activation-fusion compatibility after Gate-Up.
-        W8A8FP, W4A4MXFP and other schemes use the generic wrapper path.
-        Active LoRA always uses that generic path to preserve its adapters.
+        registered linear wrappers. W8A8/W4A8 non-SiTU falls back when the
+        local gate_up width does not satisfy dequant_swiglu_quant requirements.
+        W8A8MXFP keeps both linears and selects a path that checks
+        activation-fusion compatibility after Gate-Up. W8A8FP, W4A4MXFP and
+        other schemes use the generic wrapper path. Active LoRA always uses
+        that generic path to preserve its adapters.
         """
         has_quantized_shared_without_lora = (
             not has_lora(self.lora_context)
@@ -1331,7 +1380,11 @@ class AscendSharedExperts:
         )
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
-        if has_quantized_shared_without_lora and self.quant_type in (QuantType.W8A8, QuantType.W4A8):
+        if (
+            has_quantized_shared_without_lora
+            and self.quant_type in (QuantType.W8A8, QuantType.W4A8)
+            and self._supports_a8_int_fused_activation()
+        ):
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
