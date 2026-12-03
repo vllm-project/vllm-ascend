@@ -540,6 +540,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             dispose_tensor(mlp_compute_input.hidden_states)
             return hidden_states, out_scale
 
+        experts = max(1, group_list.numel())
+        tokens_per_expert = max(1, (hidden_states.shape[0] + experts - 1) // experts)
         hidden_states, swiglu_out_scale = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
             x=hidden_states,
             weight=w1,
@@ -549,6 +551,11 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             weight_assist_matrix=bias1,
             dequant_mode=0,
             group_list_type=group_list_type,
+            # The op picks its tiling template from the expected per-expert
+            # token count and expert count. Decode routes about one token per
+            # local expert while prefill routes many, so derive the estimate
+            # from the live batch instead of using a phase-agnostic default.
+            tuning_config=[tokens_per_expert, experts],
             swiglu_limit=mlp_compute_input.swiglu_limit,
         )
         dispose_tensor(mlp_compute_input.hidden_states)
@@ -591,6 +598,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
+        experts = max(1, group_list.numel())
+        tokens_per_expert = max(1, (hidden_states.shape[0] + experts - 1) // experts)
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w2,
@@ -602,6 +611,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             group_type=0,
             group_list=group_list,
             output_dtype=torch.bfloat16,
+            # Expected tokens per expert lets the tiling pick the small-M
+            # decode template instead of the generic one.
+            tuning_config=[tokens_per_expert],
         )[0]
 
     def process_weights_after_loading_modelslim(self, layer):
