@@ -947,7 +947,9 @@ __aicore__ inline void PivotCoarseSelectKernel<LIT>::ProcessMain()
             constexpr uint32_t MIN_SPLIT_S2_ROW_TILES = 32U;
             const uint32_t s2BlockNum = PivotCoarseSelectCommon::CeilDiv(tempLoopInfo.actS2Size, constInfo.s2BaseSize);
             const bool isMultiCoreRow = (s2Start > 0U) || (s2End + 1U < s2BlockNum);
-            const bool canSplitS2Aiv = constInfo.splitWideRows && isMultiCoreRow &&
+            const bool isSingleQueryReuse = !constInfo.splitWideRows && !constInfo.isSparseCountOver2K &&
+                !constInfo.returnValue && !constInfo.attenMaskFlag && (tempLoopInfo.actS1Size == 1U);
+            const bool canSplitS2Aiv = (constInfo.splitWideRows || isSingleQueryReuse) && isMultiCoreRow &&
                 (s2BlockNum >= MIN_SPLIT_S2_ROW_TILES) && (s2Count >= MIN_SPLIT_S2_AIV_TILES);
             if (canSplitS2Aiv) {
                 const uint32_t mid = s2Start + PivotCoarseSelectCommon::CeilDiv(s2Count, 2U);

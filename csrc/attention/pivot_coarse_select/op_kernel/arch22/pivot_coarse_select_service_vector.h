@@ -69,6 +69,8 @@ public:
     __aicore__ inline void ProcessLD();
     __aicore__ inline void ProcessWideSplitLD();
     __aicore__ inline void MergeLocalWidePeer(bool isTail, uint32_t bN2Idx, uint64_t outOffset, bool isRowEnd);
+    __aicore__ inline bool MergePrunedChunk(const LocalTensor<float> &accumulator, int32_t dstCount,
+        LocalTensor<float> &incoming, uint32_t maxSrcCount, LocalTensor<float> &scratch);
     __aicore__ inline void StorePairedPartial();
     __aicore__ inline void MergePairedPartials(uint32_t firstCore, uint32_t count, uint32_t lane, uint32_t row);
     __aicore__ inline void InitBuffers(TPipe *pipe);
@@ -553,7 +555,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                     cuS2LenVecAlign / 32);
                 AscendC::PipeBarrier<PIPE_V>();
                 // 缓存4块512或者S2结束, 需要进行精排
-                if (globalTopkUbCacheIdx == 3 || isS2End || info.isAllLoopEnd) {
+                if (globalTopkUbCacheIdx == 3 || isS2End || (info.splitS2Aiv ? info.isLastAivLoop : info.isAllLoopEnd)) {
                     LocalTensor<float> tt = SortedBasicBlock_[innerS1Idx * BASE_TOPK * 2];
                     // 前4块直接精排覆盖到globalTopkUb_
                     if (info.s2Idx - blockS2StartIdx_ < 4) {
@@ -753,28 +755,66 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergePairedPartials(
 }
 
 template <typename LIT>
+__aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::MergePrunedChunk(
+    const LocalTensor<float> &accumulator, int32_t dstCount,
+    LocalTensor<float> &incoming, uint32_t maxSrcCount, LocalTensor<float> &scratch)
+{
+    constexpr uint32_t granularity = VEC_REPEAT_BYTES / sizeof(float);
+    constexpr uint32_t pairs = PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
+    const float threshold = accumulator.GetValue((dstCount - 1) * pairs);
+    if (incoming.GetValue(0) < threshold) {
+        return false;
+    }
+    uint32_t low = 0U;
+    uint32_t high = maxSrcCount / granularity;
+    while (low < high) {
+        const uint32_t middle = low + (high - low) / 2U;
+        if (incoming.GetValue(middle * granularity * pairs) < threshold) {
+            high = middle;
+        } else {
+            low = middle + 1U;
+        }
+    }
+    if (low != 0U) {
+        PivotCoarseSelectVec::MergeSort(
+            accumulator, dstCount, incoming, static_cast<int32_t>(low * granularity), scratch);
+    }
+    return (low == maxSrcCount / granularity);
+}
+
+template <typename LIT>
 __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergeLocalWidePeer(
     bool isTail, uint32_t bN2Idx, uint64_t outOffset, bool isRowEnd)
 {
     const uint32_t core = blockId_ / 2;
     const uint32_t slotsPerCore = s1BaseSize_ * 2;
     const uint32_t aiv0Slot = core * slotsPerCore + (isTail ? 1U : 0U);
-    const uint32_t aiv1Slot = core * slotsPerCore + 2U + (isTail ? 1U : 0U);
+    const uint32_t aiv1Slot = core * slotsPerCore + s1BaseSize_ + (isTail ? 1U : 0U);
     const uint32_t pairsPerList = virTopK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     const uint32_t tilePairs = BASE_TOPK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     const uint64_t peerOffset = static_cast<uint64_t>(aiv1Slot) * pairsPerList;
     LocalTensor<float> incoming = outQueue_.AllocTensor<float>();
+    LocalTensor<float> mergeScratch = constInfo_.isSparseCountOver2K ? tmpUb_ : globalTopkUb_[pairsPerList];
 
-    WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
+    if (constInfo_.isSparseCountOver2K) {
+        WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
+    }
     for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
         SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
         DataCopy(incoming, vec1ResGm[peerOffset + chunk], tilePairs);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
-        PivotCoarseSelectVec::MergeSort(globalTopkUb_, virTopK, incoming, BASE_TOPK, tmpUb_);
+        SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+        if (!MergePrunedChunk(globalTopkUb_, virTopK, incoming, BASE_TOPK, mergeScratch)) {
+            break;
+        }
     }
-    SetFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
+    if (constInfo_.isSparseCountOver2K) {
+        SetFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
+    }
     outQueue_.FreeTensor(incoming);
 
     LocalTensor<int64_t> tmpiBuff = paramBuf_.Get<int64_t>();
@@ -858,14 +898,20 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::ProcessWideSplitLD()
         const uint32_t end = (lane == 0U) ? mid : partialCount;
         DataCopy(accumulator, vec1ResGm[static_cast<uint64_t>(partialSlots[begin]) * pairsPerList], pairsPerList);
         SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
         for (uint32_t idx = begin + 1U; idx < end; ++idx) {
             const uint64_t offset = static_cast<uint64_t>(partialSlots[idx]) * pairsPerList;
             // Feed bounded runs to the four-input merge, whose single-run limit is below 4096.
             for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
                 DataCopy(incoming, vec1ResGm[offset + chunk], tilePairs);
+                SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
                 SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-                PivotCoarseSelectVec::MergeSort(accumulator, virTopK, incoming, BASE_TOPK, scratch);
+                const bool fullChunk = MergePrunedChunk(accumulator, virTopK, incoming, BASE_TOPK, scratch);
                 SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+                if (!fullChunk) {
+                    break;
+                }
             }
         }
         const uint64_t peerOffset = static_cast<uint64_t>(partialSlots[mid]) * pairsPerList;
@@ -880,9 +926,14 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::ProcessWideSplitLD()
         CrossCoreWaitFlag(WIDE_LD_AIC_TO_AIV);
         for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
             DataCopy(incoming, vec1ResGm[peerOffset + chunk], tilePairs);
+            SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
             SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-            PivotCoarseSelectVec::MergeSort(accumulator, virTopK, incoming, BASE_TOPK, scratch);
+            const bool fullChunk = MergePrunedChunk(accumulator, virTopK, incoming, BASE_TOPK, scratch);
             SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+            SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+            if (!fullChunk) {
+                break;
+            }
         }
     }
 
