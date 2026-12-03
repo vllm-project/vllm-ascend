@@ -14,8 +14,9 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
     LayerwiseKVPoolWorker,
@@ -96,7 +97,8 @@ def _make_pp_layer_count_worker(pp_rank, pp_size=2, initial_num_layers=4, use_la
     # _is_layerwise_save_owner gates the save path; attention groups never use
     # align state, and a bare producer owns every save.
     worker.kv_role = "kv_producer"
-    worker.consumer_is_to_put = False
+    worker.can_put = True
+    worker.save_decode_cache = False
     worker.group_uses_align_state = [False] * num_groups
     worker.sharded_mamba_group_ids = set()
     worker.grouped_block_size = [16] * num_groups

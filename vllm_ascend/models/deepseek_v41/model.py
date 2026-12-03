@@ -16,8 +16,8 @@ from functools import partial
 from itertools import islice
 from typing import Any
 
+import regex as re
 import torch
-import torch.nn.functional as F
 import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
@@ -33,7 +33,11 @@ from vllm.distributed import (
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory, fused_moe_make_expert_params_mapping
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEFactory,
+    GateLinear,
+    fused_moe_make_expert_params_mapping,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -52,7 +56,13 @@ from vllm.model_executor.models.interfaces import (
     SupportsLoRA,
     SupportsPP,
 )
-from vllm.model_executor.models.utils import PPMissingLayer, is_pp_missing_parameter, make_layers, maybe_prefix
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    WeightsMapper,
+    is_pp_missing_parameter,
+    make_layers,
+    maybe_prefix,
+)
 
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import EngramLayout
@@ -61,6 +71,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
@@ -76,12 +87,16 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.utils import (
     get_rotation_path,
     normalize_deepseek_v41_config,
+    oproj_tp_enable,
+    speculator_uses_target_hidden_states,
+    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPDependencyTransport,
@@ -236,10 +251,15 @@ class DeepseekV41MoE(nn.Module):
 
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
-        self.gate = ReplicatedLinear(
-            config.hidden_size, config.n_routed_experts, bias=False, quant_config=None, prefix=f"{prefix}.gate"
+        self.gate = GateLinear(
+            input_size=config.hidden_size,
+            output_size=self.n_routed_experts,
+            bias=False,
+            out_dtype=torch.float32,
+            force_fp32_compute=torch.get_default_dtype() != torch.bfloat16,
+            prefix=f"{prefix}.gate",
+            return_bias=False,
         )
-        self.gate.precast_fp32_weight = True
 
         # Load balancing settings.
         eplb_config = parallel_config.eplb_config
@@ -326,39 +346,24 @@ class DeepseekV41MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        hidden_states_fp32: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
-        if hidden_states_fp32 is not None:
-            hidden_states_fp32 = hidden_states_fp32.view(-1, hidden_dim)
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         # TODO: We can replace the all_reduce at the end of attn with a
         # reduce_scatter instead of chunking here.
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
-            if hidden_states_fp32 is not None:
-                hidden_states_fp32 = sp_shard(hidden_states_fp32)
 
-        if self.experts.is_internal_router:
-            # In this case, the gate/router runs inside the FusedMoEFactory class
-            router_input = hidden_states if hidden_states_fp32 is None else hidden_states_fp32
-            fused_moe_out = self.experts(
-                hidden_states=hidden_states,
-                router_logits=router_input,
-                input_ids=input_ids,
-            )
-        else:
-            # router_logits: (num_tokens, n_experts)
-            router_input = hidden_states.float() if hidden_states_fp32 is None else hidden_states_fp32
-            router_logits = F.linear(router_input, self.gate.weight)
-            fused_moe_out = self.experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
-            )
+        # An internal router applies the gate inside the MoE runner.
+        router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
+        fused_moe_out = self.experts(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            input_ids=input_ids,
+        )
 
         fused_moe_out_is_tuple = isinstance(fused_moe_out, tuple)
         if fused_moe_out_is_tuple:
@@ -670,6 +675,8 @@ CANDIDATES = "pp_transport_v41_candidates"
 CANDIDATE_LENGTHS = "pp_transport_v41_candidate_lengths"
 TOPK = "pp_transport_v41_topk"
 TOPK_LENGTHS = "pp_transport_v41_topk_lengths"
+_MMRS_MIN_TOKENS = 256
+_MMRS_MAX_TOKENS = 16384
 
 
 class V41PPCacheHandler(PPDependencyTransport):
@@ -815,6 +822,7 @@ class DeepseekV41SWAAttention(nn.Module):
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
+        self.output_token_shard_size = 1
         init_attention_projections(self, config, quant_config, prefix, reduce_results)
         self.compress_ratio = 0
         self.compressor = None
@@ -948,6 +956,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                 role.compress_ratio,
                 quant_config=quant_config,
                 is_candidate_source=role.is_candidate_source,
+                main_q_projection=self.dsa_attn.dsa_attn.impl.cv_wq_b,
             )
             if role.is_index_source
             else None
@@ -976,7 +985,12 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         context[self.v41_layer_name] = self
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
-        output = torch.empty_like(hidden_states)
+        shard_size = getattr(self, "output_token_shard_size", 1)
+        if shard_size > 1:
+            num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
+            output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
+        else:
+            output = torch.empty_like(hidden_states)
         torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
         return output
 
@@ -1055,6 +1069,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         # and MoE paths then stay sharded between attention calls.
         if self.use_sequence_parallel:
             self.self_attn.wo_b.reduce_results = False
+        self.fuse_o_proj_mm_reduce_scatter = self._enable_wo_b_mm_reduce_scatter()
         has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.engram: AscendEngram | None
         if has_engram and not is_draft_layer and self.layer_idx in config.engram_layer_ids:
@@ -1062,15 +1077,23 @@ class DeepseekV41DecoderLayer(nn.Module):
         else:
             self.engram = None
 
-    def rms_norm_cast(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Normalize once and provide the exact FP32 routing input."""
-        outputs = DeviceOperator.rms_norm_cast(
-            hidden_states, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon
+    def _enable_wo_b_mm_reduce_scatter(self) -> bool:
+        if not self.use_sequence_parallel or oproj_tp_enable():
+            return False
+        wo_b = self.self_attn.wo_b
+        if getattr(wo_b, "custom_op", None) is not None:
+            return False
+        mmrs_op = SequenceParallelMMReduceScatterOp(
+            wo_b,
+            attention_layer_name=self.self_attn.v41_impl.swa_prefix,
+            min_tokens=_MMRS_MIN_TOKENS,
+            max_tokens=_MMRS_MAX_TOKENS,
         )
-        if outputs is not None:
-            return outputs
-        normalized = self.post_attention_layernorm(hidden_states)
-        return normalized, normalized.float()
+        if not mmrs_op.enabled:
+            return False
+        wo_b.custom_op = mmrs_op
+        self.self_attn.output_token_shard_size = mmrs_op.tp_size
+        return True
 
     @staticmethod
     def hc_collapse(x, pre_mix):
@@ -1132,7 +1155,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         if use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
         x = self.self_attn(positions, x, llama_4_scaling)
-        if use_sequence_parallel:
+        if use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
             x = sp_reduce_scatter(x)
         hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
 
@@ -1144,11 +1167,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_ffn_base,
             attn_pre,
         )
-        x, x_fp32 = self.rms_norm_cast(x)
+        x = self.post_attention_layernorm(x)
         x = self.mlp(
             x,
             input_ids=input_ids,
-            hidden_states_fp32=x_fp32,
             already_sequence_parallel=use_sequence_parallel,
         )
         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
@@ -1226,7 +1248,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         needs_mtp_hidden_states = (
             spec_config is not None
             and not spec_config.use_dspark()
-            and (spec_config.use_eagle() or spec_config.uses_draft_model())
+            and (
+                speculator_uses_target_hidden_states(spec_config)
+                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
+            )
         )
         self._mtp_hidden_buffer = (
             torch.empty(
@@ -1358,6 +1383,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             config.engram_head_dim,
                             head_sizes,
                             slot,
+                            checkpoint_layer_id=layer_id,
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
                             dp_shared_memory=self.engram_dp_shared_memory,
@@ -1420,6 +1446,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 # ForwardContext, following the same pattern as Ascend DSA ops.
                 static_forward_context[self.decoder_replay_layer_name] = self.decoder_replay_layers
 
+            self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
 
     @property
@@ -1429,6 +1456,40 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             for layer_id in self.config.engram_layer_ids
             if not isinstance(self.layers[layer_id], PPMissingLayer)
         )
+
+    def _init_routing_input_ids_cache(self, vllm_config: VllmConfig) -> None:
+        parallel = vllm_config.parallel_config
+        if parallel.use_ubatching:
+            # Concurrent microbatches cannot share one routing-ID buffer.
+            return
+        max_tokens = max(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
+        tp_size = parallel.tensor_parallel_size
+        max_padded_tokens = ((max_tokens + tp_size - 1) // tp_size) * tp_size
+        # If a policy can reach ALLGATHER, it still selects it as the token
+        # count increases. Check the largest supported padded batch.
+        if select_moe_comm_method(max_padded_tokens, vllm_config) != MoECommType.ALLGATHER:
+            return
+        max_rows = max_padded_tokens * parallel.data_parallel_size * parallel.prefill_context_parallel_size
+        # The decoder replay tail may compact tokens and change cross-DP row
+        # counts. Each segment therefore needs its own producer and storage.
+        for start, end in (
+            (self.start_layer, self.decoder_replay_start),
+            (self.decoder_replay_start, self.end_layer),
+        ):
+            buffer = None
+            for layer in self.layers[start:end]:
+                router = layer.mlp.experts.router
+                if router.tid2eid is None and router.bias_vl is None:
+                    continue
+                if buffer is None:
+                    # Reserve enough storage for either supported routing-ID dtype.
+                    buffer = torch.empty(max_rows, dtype=torch.int64, device=self.device)
+                    self.register_buffer(f"routing_input_ids_{start}", buffer, persistent=False)
+                    router.is_routing_input_ids_producer = True
+                router.routing_input_ids_buffer = buffer
 
     def _make_empty_intermediate_tensors(self, batch_size, dtype, device):
         # Profiling executes receiving stages before real PP activations exist.
@@ -2048,6 +2109,33 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
+
+    hf_to_vllm_mapper = WeightsMapper(
+        # Checkpoints omit the top-level ``model.`` prefix.
+        orig_to_new_regex={
+            re.compile(r"^(?!model)"): "model.",
+            # Engram scales land on ``weight_scale_inv`` rather than the generic
+            # weight_scale produced by the suffix rule below.
+            re.compile(r"\.engram\.embed\.scale$"): ".engram.embed.weight_scale_inv",
+        },
+        # Checkpoint experts use ``ffn`` with ``w1/w2/w3``; the runtime uses
+        # ``mlp`` with ``gate/down/up``.
+        orig_to_new_substr={
+            ".w1.": ".gate_proj.",
+            ".w2.": ".down_proj.",
+            ".w3.": ".up_proj.",
+            "embed.": "embed_tokens.",
+            ".attn.": ".self_attn.",
+            ".ffn.": ".mlp.",
+            ".ffn_norm.": ".post_attention_layernorm.",
+            ".attn_norm.": ".input_layernorm.",
+        },
+        orig_to_new_prefix={
+            "model.head.": "lm_head.",
+            "model.lm_head.": "lm_head.",
+        },
+        orig_to_new_suffix={".scale": ".weight_scale"},
+    )
 
     def close_shared_engram(self) -> None:
         reader = getattr(self.model, "_engram_remote_reader", None)

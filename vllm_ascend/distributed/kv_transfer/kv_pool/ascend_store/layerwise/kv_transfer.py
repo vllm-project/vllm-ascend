@@ -462,9 +462,9 @@ class LayerBatchBuilder:
             layer_object_offset = int(self._block_len_np[:base_offset].sum())
             offsets = (layer_object_offset + layer_inner_offsets).tolist()
             sizes = layer_block_len.tolist()
-            all_buffers = [
-                (layer_base_addrs + block_id * layer_block_stride).tolist() for block_id in shared.block_ids_arr
-            ]
+            # Build the whole layer's address table in one NumPy operation.
+            # A prefix read may carry hundreds of block IDs in this hot path.
+            all_buffers = (layer_base_addrs + shared.block_ids_arr[:, None] * layer_block_stride).tolist()
             return LayerRangeReqMeta(
                 req_ids=shared.req_ids,
                 layer_id=layer_id,
@@ -668,6 +668,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             if failed_keys:
                 self._revoke_range_keys(failed_keys)
                 self._active_put_keys.difference_update(failed_keys)
+                if self.raise_on_transfer_failure:
+                    raise RuntimeError("Mooncake offload failed while saving shared KV/state")
 
         if not (layer_id == self.final_layer_id if final_group_layer is None else final_group_layer):
             return
@@ -688,6 +690,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             if self._session_tracker is not None:
                 self._session_tracker.commit_put_keys(committed_keys)
             self._remove_started_keys(active_keys)
+            if failed_keys and self.raise_on_transfer_failure:
+                raise RuntimeError("Mooncake offload failed to publish shared KV/state")
         self._active_put_keys = None
 
     def _handle_range_layer_tasks(self, transfer_tasks: list[LayerTransferTask]) -> None:
@@ -881,7 +885,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
         self._active_load_indices: set[int] | None = None
-        self._group_load_indices: dict[int, set[int] | None] = {}
+        self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders is not None:
             self.layer_batch_builder = group_builders[0]
@@ -930,16 +934,26 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         assert self._active_load_indices is not None
         # Read the abort flag once: this comprehension covers every key of the
         # layer, so an is_set() per key is pure overhead in the receive thread.
-        aborted = self._load_abort_event.is_set()
-        active_indices = [
-            index for index in range(len(req_meta.keys)) if not aborted and index in self._active_load_indices
-        ]
-        active_keys = [req_meta.keys[index] for index in active_indices]
-        if active_keys:
-            self._stagger_h2d_submit(layer_id)
+        active_indices: range | list[int]
+        if self._load_abort_event.is_set():
+            active_indices = []
+            active_keys = []
+        elif len(self._active_load_indices) == len(req_meta.keys):
+            # The shared row ordering is fixed for the group in this step.
+            # Keep all rows together until a failed read removes an index.
+            active_indices = range(len(req_meta.keys))
+            active_keys = req_meta.keys
+            active_buffers = req_meta.all_buffers
+            active_sizes = req_meta.all_sizes
+            active_offsets = req_meta.all_offsets
+        else:
+            active_indices = [index for index in range(len(req_meta.keys)) if index in self._active_load_indices]
+            active_keys = [req_meta.keys[index] for index in active_indices]
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
             active_sizes = [req_meta.all_sizes[index] for index in active_indices]
             active_offsets = [req_meta.all_offsets[index] for index in active_indices]
+        if active_keys:
+            self._stagger_h2d_submit(layer_id)
             results: list[int] = []
             for keys, buffers, sizes, offsets in self._range_transfer_batches(
                 active_keys,
@@ -974,7 +988,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 return False
             if self.save_failure_checker is not None:
                 self.save_failure_checker()
-            # CPU completion on a non-writing rank only records the NPU event.
+            # Saves record this event at the layer end, after compute has read
+            # the cache. Even a source with no PUT tasks must finish that work
+            # before a future layer can overwrite its shared buffer.
             self.sync_save_events[source].synchronize()
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(source)
@@ -983,11 +999,13 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
     def _handle_range_layer_task(self, data: LayerLoadTask) -> None:
         layer_id = data.layer_id
         try:
+            if data.compute_boundary is not None:
+                data.compute_boundary.synchronize()
             if not self._wait_for_reuse_saves(data):
                 return
 
-            if data.attention_start_gate is not None:
-                if not self._wait_for_event(data.attention_start_gate):
+            if data.load_gate is not None:
+                if not self._wait_for_event(data.load_gate):
                     return
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
@@ -1000,9 +1018,14 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
                 req_meta.layer_id = layer_id
-                self._active_load_indices = self._group_load_indices.get(task.group_id)
+                # Resident and shared layers can select different requests within one group.
+                previous = self._group_load_indices.get(task.group_id)
+                self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
                 self._handle_range_request(req_meta, shared)
-                self._group_load_indices[task.group_id] = None if task.final_group_layer else self._active_load_indices
+                if task.final_group_layer:
+                    self._group_load_indices.pop(task.group_id, None)
+                else:
+                    self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
         except Exception as exc:
             self._fatal_error = exc
             if self._active_load_indices is not None:
@@ -1051,7 +1074,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         # protocol gate is on; every store call below sits on the Backend ABC.
         transfer_tasks = data.transfer_tasks
         layer_id = data.layer_id
-        attention_start_gate = data.attention_start_gate
+        load_gate = data.load_gate
         if not self._wait_for_reuse_saves(data):
             return False
 
@@ -1092,8 +1115,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
-        if attention_start_gate is not None:
-            if not self._wait_for_event(attention_start_gate):
+        if load_gate is not None:
+            if not self._wait_for_event(load_gate):
                 return False
 
         all_req_ids: set[str] = set()

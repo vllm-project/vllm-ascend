@@ -5,7 +5,7 @@
 This feature addresses the need to optimize the **Time Per Output Token (TPOT)** and **Time To First Token (TTFT)** in large-scale inference tasks. The motivation is two-fold:
 
 1. **Adjusting Parallel Strategy and Instance Count for P and D Nodes**  
-   Using the disaggregated-prefill strategy, this feature allows the system to flexibly adjust the parallelization strategy (e.g., data parallelism (dp), tensor parallelism (tp), and expert parallelism (ep)) and the instance count for both P (Prefiller) and D (Decoder) nodes. This leads to better system performance tuning, particularly for **TTFT** and **TPOT**.
+   Using the disaggregated-prefill strategy, this feature allows the system to flexibly adjust the parallelization strategy (e.g., data parallelism (DP), tensor parallelism (TP), and expert parallelism (EP)) and the instance count for both P (Prefiller) and D (Decoder) nodes. This leads to better system performance tuning, particularly for **TTFT** and **TPOT**.
 
 2. **Optimizing TPOT**
    Without the disaggregated-prefill strategy, prefill tasks are inserted during decoding, which results in inefficiencies and delays. Disaggregated-prefill solves this by allowing for better control over the system's **TPOT**. By managing chunked prefill tasks effectively, the system avoids the challenge of determining the optimal chunk size and provides more reliable control over the time taken for generating output tokens.
@@ -190,6 +190,22 @@ for staging.
 For startup scripts and a proxy example, see
 [D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE)](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe).
 
+#### DSA Host KV offload with MooncakeConnectorV2
+
+Mooncake V2 Pull can transfer sparse-attention KV from Prefill into the Decode
+node's existing `SparseKVOffloadManager` Host pool. Main KV lands through a
+bounded HBM staging window; indexer and hot/tail KV use direct HBM reads.
+Receive completion drains all pending Host copies before Decode uses the KV.
+
+- Use ModelRunner V2 and a direct `MooncakeConnectorV2` on both nodes.
+- Enable `sparse_kv_offload_config` only on Decode and keep `use_fused_overlap=false`.
+- Use Atlas A3; **950 DT&950PR products are not supported**.
+- Route the same original prompt to both nodes and discard Prefill's first output token.
+
+See [Mooncake V2 with SFA KV Offload](../../user_guide/feature_guide/mooncake_sfa_v2.md)
+for Prefill/Decode configuration, parameter defaults, staging options and constraints.
+The existing `SfaRemoteD2HConnector` retains its separate MemFabric transfer protocol.
+
 ### 3. Interface Design
 
 Taking MooncakeConnector as an example, the system is organized into three primary classes:
@@ -227,11 +243,11 @@ Validate KV transfer config by checking whether the kv_connector type is support
 
 ### 2. Port Conflict Detection
 
-Before startup, perform a port-usage check on configured ports (e.g., rpc_port, metrics_port, http_port/metaserver) by attempting to bind. If a port is already in use, fail fast and log an error.
+Before startup, perform a port-usage check on configured ports (e.g., `rpc_port`, `metrics_port`, `http_port`/`metaserver`) by attempting to bind. If a port is already in use, fail fast and log an error.
 
 ### 3. PD Ratio Validation
 
-Under non-symmetric PD scenarios, validate the P-to-D tp ratio against expected and scheduling constraints to ensure correct and reliable operation.
+Under non-symmetric PD scenarios, validate the P-to-D TP ratio against expected and scheduling constraints to ensure correct and reliable operation.
 
 ---
 
@@ -239,4 +255,4 @@ Under non-symmetric PD scenarios, validate the P-to-D tp ratio against expected 
 
 - Heterogeneous P and D nodes are not supported, for example, running P nodes on A2 and D nodes on A3.
 
-- In non-symmetric TP configurations, only cases where the P nodes have a higher TP degree than the D nodes and the P TP count is an integer multiple of the D TP count are supported (i.e., P_tp > D_tp and P_tp % D_tp = 0).
+- In unequal TP configurations, only cases where the P nodes have a higher TP degree than the D nodes and the P TP count is an integer multiple of the D TP count are supported (i.e., P_tp > D_tp and P_tp % D_tp = 0).

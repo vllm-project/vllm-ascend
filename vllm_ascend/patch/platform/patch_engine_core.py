@@ -23,7 +23,6 @@ from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc, _get_dyntra_lb_config
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyntra_print_rank_0
-from vllm_ascend.patch.platform.patch_pp_mtp import _patch_engine_core as pp_mtp_patch_post_step
 
 _PATCHED = False
 
@@ -65,7 +64,7 @@ def _patch_sync_draft_d2h_skip() -> None:
                 getattr(
                     vllm_config,
                     "use_v2_model_runner",
-                    getattr(getattr(self, "scheduler", None), "use_v2_model_runner", False),
+                    getattr(getattr(self, "scheduler", None), "use_v2_model_runner", True),
                 )
             )
             model_cfg = getattr(vllm_config, "model_config", None)
@@ -93,7 +92,7 @@ def _patch_sync_draft_d2h_skip() -> None:
             model_cfg = getattr(self.vllm_config, "model_config", None)
             if (
                 not self.scheduler_config.async_scheduling
-                and getattr(self, "use_v2_model_runner", False)
+                and getattr(self, "use_v2_model_runner", True)
                 and not getattr(model_cfg, "is_diffusion", False)
                 and self.num_spec_tokens > 0
                 and not getattr(scheduler_output, "skip_drafts", False)
@@ -126,8 +125,6 @@ def _apply_patch() -> None:
         return
     _PATCHED = True
 
-    # Patch EngineCore.post_step
-    pp_mtp_patch_post_step()
     # Skip redundant synchronous take_draft_token_ids() D2H RPC under MRV2.
     _patch_sync_draft_d2h_skip()
     # Patch EngineCoreProc.run_engine_core

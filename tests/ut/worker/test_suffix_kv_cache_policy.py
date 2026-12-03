@@ -34,7 +34,6 @@ from vllm_ascend.worker.v2 import attn_utils
 @pytest.fixture
 def suffix_domain(monkeypatch):
     config = SimpleNamespace(
-        use_v2_model_runner=True,
         additional_config={},
         speculative_config=SimpleNamespace(
             method="suffix",
@@ -203,7 +202,6 @@ def test_qwen3_attention_adapter_declares_suffix_fia_cache_opt_in(monkeypatch):
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        ("config.use_v2_model_runner", False),
         ("config.speculative_config", None),
         ("config.speculative_config.method", "eagle"),
         ("config.speculative_config.num_speculative_tokens", 3),
@@ -265,7 +263,6 @@ def test_suffix_policy_rejects_unsupported_domain(suffix_domain, path, value):
 @pytest.mark.parametrize(
     "path",
     [
-        "config.use_v2_model_runner",
         "config.speculative_config.enable_adaptive_verification",
         "config.speculative_config.num_speculative_tokens_per_batch_size",
         "impl.supports_suffix_fia_cache",
