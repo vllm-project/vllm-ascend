@@ -62,8 +62,9 @@ def test_collectives_reuse_producer_storage_and_fixed_outputs(projection, monkey
         def gather(destination, source, *, group, inputs=inputs, expected_gather=expected_gather):
             assert group is component.config.group.device_group
             assert source.is_contiguous()
-            assert (source.data_ptr() == inputs.data_ptr()) == inputs.is_contiguous()
-            if not inputs.is_contiguous():
+            reuse_input = inputs.is_contiguous() and inputs.storage_offset() == 0
+            assert (source.data_ptr() == inputs.data_ptr()) == reuse_input
+            if not reuse_input:
                 assert source.data_ptr() == component.all_gather_input.data_ptr()
             assert destination.data_ptr() == gather_address
             assert torch.equal(source, inputs)
@@ -72,8 +73,9 @@ def test_collectives_reuse_producer_storage_and_fixed_outputs(projection, monkey
         def scatter(destination, source, *, group, partial=partial, expected_output=expected_output):
             assert group is component.config.group.device_group
             assert source.is_contiguous()
-            assert (source.data_ptr() == partial.data_ptr()) == partial.is_contiguous()
-            if not partial.is_contiguous():
+            reuse_input = partial.is_contiguous() and partial.storage_offset() == 0
+            assert (source.data_ptr() == partial.data_ptr()) == reuse_input
+            if not reuse_input:
                 assert source.data_ptr() == component.reduce_scatter_input.data_ptr()
             assert destination.data_ptr() == scatter_address
             assert torch.equal(source, partial)

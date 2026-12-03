@@ -267,9 +267,9 @@ class ParallelOProjection:
         if self.all_gather_input is None or self.all_gather_output is None:
             raise RuntimeError("Parallel O-proj exchange buffers must be prepared before forward.")
         # Reuse contiguous producer storage, including graph-internal tensors.
-        # Strided inputs retain the preallocated staging path.
+        # Strided and offset views retain the preallocated staging path.
         local_rows = inputs
-        if not inputs.is_contiguous():
+        if not inputs.is_contiguous() or inputs.storage_offset() != 0:
             local_rows = self.all_gather_input[:num_tokens]
             local_rows.copy_(inputs)
         global_rows = self.all_gather_output[: config.world_size * num_tokens]
@@ -282,7 +282,7 @@ class ParallelOProjection:
         if self.reduce_scatter_input is None or self.reduce_scatter_output is None:
             raise RuntimeError("Parallel O-proj exchange buffers must be prepared before forward.")
         scatter_input = partial_output
-        if not partial_output.is_contiguous():
+        if not partial_output.is_contiguous() or partial_output.storage_offset() != 0:
             scatter_input = self.reduce_scatter_input[: config.world_size * num_tokens]
             scatter_input.copy_(partial_output)
         local_output = self.reduce_scatter_output[:num_tokens]

@@ -1,6 +1,0 @@
-pr: 24516
-entries:
-  - category: performance
-    text: >-
-      Reduced activation copies during pure decode with PCP O-projection weight
-      sharding enabled when communication inputs are contiguous.
