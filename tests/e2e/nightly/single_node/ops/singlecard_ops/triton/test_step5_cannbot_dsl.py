@@ -9,17 +9,21 @@ from vllm_ascend.ops.cannbot_dsl.step5 import is_step5_dsl_available
 
 
 @pytest.mark.skipif(not is_step5_dsl_available(), reason="Requires the CANNBot-DSL runtime on Ascend 950")
-@pytest.mark.parametrize("rotary_pairs", (64, 96))
+@pytest.mark.parametrize(
+    "rotary_pairs,weight_dtype",
+    ((64, torch.bfloat16), (96, torch.bfloat16), (32, torch.float32), (96, torch.float32)),
+)
 @pytest.mark.parametrize("num_q_heads", (4, 16))
 @pytest.mark.parametrize("tokens", (1, 257))
-def test_step5_qknorm_rope_packed_projection(rotary_pairs, num_q_heads, tokens):
+def test_step5_qknorm_rope_packed_projection(rotary_pairs, weight_dtype, num_q_heads, tokens):
     head_dim = 192
     width = (num_q_heads + 2) * head_dim
-    qkv = torch.randn(tokens, width + 1536, device="npu", dtype=torch.bfloat16)[:, :width]
-    assert qkv.stride(0) == width + 1536
+    padding = 1552 if rotary_pairs == 32 else 1536
+    qkv = torch.randn(tokens, width + padding, device="npu", dtype=torch.bfloat16)[:, :width]
+    assert qkv.stride(0) == width + padding
     qw, kw = (
         torch.nn.Parameter(weight, requires_grad=False)
-        for weight in torch.randn(2, head_dim, device="npu", dtype=qkv.dtype)
+        for weight in torch.randn(2, head_dim, device="npu", dtype=weight_dtype)
     )
     cos, sin = build_rope_cache(1024, rotary_pairs, 1e7, "npu")
     cos, sin = torch.cat((cos, sin), dim=1).chunk(2, dim=1)

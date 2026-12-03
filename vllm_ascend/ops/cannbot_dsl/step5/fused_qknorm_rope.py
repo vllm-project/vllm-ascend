@@ -279,7 +279,8 @@ def _compile(q_heads, kv_heads, rotary_pairs, tensor_dtypes):
 _VECTOR_LANES = 64
 _VECTOR_TILE = 8
 _MAX_VECTOR_Q_HEADS = 16
-_VECTOR_ROTARY_PAIRS = (64, 96)
+_VECTOR_ROTARY_PAIRS = (32, 64, 96)
+_VECTOR_WEIGHT_DTYPES = (torch.bfloat16, torch.float32)
 
 
 @jit
@@ -301,7 +302,11 @@ def _store_bf16(tensor, offset, value, mask):
 
 @jit
 def _vector_norm(x, weight, offset, rstd, bias, mask):
-    gamma = rr.vadds(_load_bf16(weight, offset, mask), bias, mask=mask)
+    if const_expr(weight.dtype == dtypes.float32):
+        gamma = rr.vload(weight, offset)
+    else:
+        gamma = _load_bf16(weight, offset, mask)
+    gamma = rr.vadds(gamma, bias, mask=mask)
     return rr.vmul(rr.vmul(x, rstd, mask=mask), gamma, mask=mask)
 
 
@@ -340,7 +345,15 @@ def _vector_norm_rope(data, offset, weight, cos_buf, sin_buf, rope_offset, rotar
     )
     rstd = rr.vdup(scale, mask=mask)
 
-    if const_expr(rotary_pairs == _VECTOR_LANES):
+    if const_expr(rotary_pairs < _VECTOR_LANES):
+        # The first register contains both halves of the rotary prefix.
+        rope_mask = rr.update_mask(rotary_pairs, elem_bits=32)[0]
+        _rotate_vector(data, offset, weight, cos_buf, sin_buf, rope_offset, 0, rotary_pairs, rstd, bias, rope_mask)
+        imag = _vector_norm(imag, weight, _VECTOR_LANES, rstd, bias, mask)
+        tail = _vector_norm(tail, weight, 2 * _VECTOR_LANES, rstd, bias, mask)
+        _store_bf16(data, offset + _VECTOR_LANES, imag, mask)
+        _store_bf16(data, offset + 2 * _VECTOR_LANES, tail, mask)
+    elif const_expr(rotary_pairs == _VECTOR_LANES):
         real = _round_bf16(_vector_norm(real, weight, 0, rstd, bias, mask), mask)
         imag = _round_bf16(_vector_norm(imag, weight, _VECTOR_LANES, rstd, bias, mask), mask)
         tail = _vector_norm(tail, weight, 2 * _VECTOR_LANES, rstd, bias, mask)
@@ -387,8 +400,8 @@ class _QKNormVectorKernel:
         data = Buffer(MemLoc.UB, dtypes.bfloat16, make_layout((_VECTOR_TILE, self.packed_width)))
         cos_ub = Buffer(MemLoc.UB, dtypes.bfloat16, make_layout((_VECTOR_TILE, self.rope_stride)))
         sin_ub = Buffer(MemLoc.UB, dtypes.bfloat16, make_layout((_VECTOR_TILE, self.rope_stride)))
-        qw = Buffer(MemLoc.UB, dtypes.bfloat16, make_layout((HEAD_DIM + _VECTOR_LANES,)))
-        kw = Buffer(MemLoc.UB, dtypes.bfloat16, make_layout((HEAD_DIM + _VECTOR_LANES,)))
+        qw = Buffer(MemLoc.UB, q_weight.dtype, make_layout((HEAD_DIM + _VECTOR_LANES,)))
+        kw = Buffer(MemLoc.UB, k_weight.dtype, make_layout((HEAD_DIM + _VECTOR_LANES,)))
         mem_copy(qw[:HEAD_DIM], q_weight)
         mem_copy(kw[:HEAD_DIM], k_weight)
         tokens = qkv.shape[0]
@@ -452,7 +465,7 @@ class _VectorLaunch:
 
 
 @lru_cache(maxsize=32)
-def _compile_vector(position_dtype, q_heads, rotary_pairs):
+def _compile_vector(position_dtype, weight_dtype, q_heads, rotary_pairs):
     t, cache = Dim("T", min=1), Dim("CACHE", min=1)
     bf16 = dtypes.bfloat16
     q_width = q_heads * HEAD_DIM
@@ -462,8 +475,8 @@ def _compile_vector(position_dtype, q_heads, rotary_pairs):
     return dsl_compile(
         _VectorLaunch(q_heads, rotary_pairs).run,
         TensorSpec((t, packed_width), bf16, stride=(qkv_stride, 1)),
-        TensorSpec((HEAD_DIM,), bf16),
-        TensorSpec((HEAD_DIM,), bf16),
+        TensorSpec((HEAD_DIM,), weight_dtype),
+        TensorSpec((HEAD_DIM,), weight_dtype),
         TensorSpec((cache, rotary_pairs), bf16, stride=(cache_stride, 1)),
         TensorSpec((cache, rotary_pairs), bf16, stride=(cache_stride, 1)),
         TensorSpec((t,), position_dtype),
@@ -549,11 +562,19 @@ def _fused_qknorm_rope_impl(
         and num_kv_heads == 1
         and rotary_pairs in _VECTOR_ROTARY_PAIRS
         and all(t.stride(0) >= t.shape[1] and t.stride(0) % 16 == 0 for t in (qkv, cos, sin))
-        and all(t.dtype == torch.bfloat16 and t.data_ptr() % 32 == 0 for t in (qkv, *coefficients))
+        and q_weight.dtype == k_weight.dtype
+        and q_weight.dtype in _VECTOR_WEIGHT_DTYPES
+        and cos.dtype == sin.dtype == torch.bfloat16
+        and all(t.data_ptr() % 32 == 0 for t in (qkv, *coefficients))
     ):
         with torch.npu.device(qkv.device):
             with _COMPILE_LOCK:
-                launch = _compile_vector(_INDEX_DTYPES[positions.dtype], num_q_heads, rotary_pairs)
+                launch = _compile_vector(
+                    _INDEX_DTYPES[positions.dtype],
+                    _COEFFICIENT_DTYPES[q_weight.dtype],
+                    num_q_heads,
+                    rotary_pairs,
+                )
             cores = int(get_platform_info(stream=torch.npu.current_stream()).vector_core_num)
             blocks = min(cores, (tokens + _VECTOR_TILE - 1) // _VECTOR_TILE)
             launch(
