@@ -126,13 +126,13 @@ from .engram import (
     engram_enabled,
 )
 from .engram.common import load_engram_rotation_block
+from .engram.edp_buffer import EngramEpdBuffer
 from .engram.embedding import (
     AscendParallelEngramEmbedding,
     EngramSharedLoadError,
     engram_storage_dtype,
     preflight_engram_checkpoint,
 )
-from .engram.edp_buffer import EngramEpdBuffer
 from .engram.layer import AscendEngram
 from .engram.local_shared_vmm import (
     EngramSharedInitError,
@@ -1642,8 +1642,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             # Row-sharded EDP tables fetch remote rows directly from DeepEP;
             # the ordinary head-sharded path still gathers hashes once for all
             # local layers.
-            gathered = hashes if row_sharded else gather_engram_hashes(
-                hashes, dp_shared_memory=self.engram_dp_shared_memory
+            gathered = (
+                hashes if row_sharded else gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
             )
             if len(layer_ids) != len(config.engram_layer_ids):
                 # Hash slots remain global; the reader batches only this stage's tables.

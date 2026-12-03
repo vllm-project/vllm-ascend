@@ -153,7 +153,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError("Ascend Engram requires the TP ranks of one replica to stay on a single node")
         group = get_engram_dp_group()
         remote_row_fetch = (
-            group is not None and not cpu_offload and not dp_shared_memory
+            group is not None
+            and not cpu_offload
+            and not dp_shared_memory
             and len(head_sizes) % (get_tensor_model_parallel_world_size() * group.world_size) != 0
         )
         if group is not None and not remote_row_fetch and not all(in_the_same_node_as(group.cpu_group)):
@@ -189,9 +191,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         # head sharding would leave ranks idle, so the full flattened table is
         # split by rows and DeepEP supplies remote rows at lookup time.
         self.edp_row_sharded = (
-            self.dp_size > 1
-            and self._edp_group is not None
-            and self.n_hash_cols % (self.tp_size * self.dp_size) != 0
+            self.dp_size > 1 and self._edp_group is not None and self.n_hash_cols % (self.tp_size * self.dp_size) != 0
         )
         if self.edp_row_sharded and self._edp_group.world_size != self.dp_size:
             raise ValueError("EDP row sharding requires the Engram DP group size to match its configured size")

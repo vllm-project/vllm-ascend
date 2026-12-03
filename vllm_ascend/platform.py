@@ -2488,7 +2488,8 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         raise ValueError("Ascend Engram requires DeepSeek V4.1.")
     parallel_config = vllm_config.parallel_config
     if engram_config.embedding_across_dp and (
-        engram_config.cpu_offload or parallel_config.tensor_parallel_size != 1
+        engram_config.cpu_offload
+        or parallel_config.tensor_parallel_size != 1
         or parallel_config.prefill_context_parallel_size != 1
     ):
         raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")

@@ -153,6 +153,7 @@ def dequantize_fetched_engram_mxfp8(
 
     init_device_properties_triton()
     from vllm.triton_utils import triton
+
     from vllm_ascend.ops.triton.engram_lookup import _engram_fetched_mxfp8_dequant_kernel
 
     _engram_fetched_mxfp8_dequant_kernel[(tokens * heads,)](

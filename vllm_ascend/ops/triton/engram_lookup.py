@@ -185,9 +185,9 @@ def _engram_fetched_mxfp8_dequant_kernel(
     head = row % HEADS
     columns = tl.arange(0, BLOCK_DIM)
     column_valid = columns < WIDTH
-    values = tl.load(
-        values_ptr + token * values_stride_t + head * WIDTH + columns, mask=column_valid, other=0.0
-    ).to(tl.float32)
+    values = tl.load(values_ptr + token * values_stride_t + head * WIDTH + columns, mask=column_valid, other=0.0).to(
+        tl.float32
+    )
 
     scale_group = columns // GROUP
     packed_scale = tl.load(

@@ -36,9 +36,7 @@ class EngramEpdBuffer:
         try:
             from deep_ep import EngramBuffer
         except ImportError as exc:
-            raise RuntimeError(
-                "high-EDP Engram row sharding requires DeepEP-Ascend with EngramBuffer support"
-            ) from exc
+            raise RuntimeError("high-EDP Engram row sharding requires DeepEP-Ascend with EngramBuffer support") from exc
 
         self.runtime = None
         self._closed = False

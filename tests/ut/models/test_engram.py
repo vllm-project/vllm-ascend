@@ -268,9 +268,7 @@ def test_engram_uses_aligned_edp_row_shards_when_heads_are_too_few(monkeypatch, 
     original_device = torch.device
     monkeypatch.setattr(torch, "device", lambda *_args, **_kwargs: original_device("cpu"))
 
-    table = embedding_mod.AscendParallelEngramEmbedding(
-        6, 64, (2, 2, 2), 0, storage_dtype=storage_dtype
-    )
+    table = embedding_mod.AscendParallelEngramEmbedding(6, 64, (2, 2, 2), 0, storage_dtype=storage_dtype)
 
     assert table.edp_row_sharded
     assert table._engram_dp_group is group
@@ -310,9 +308,7 @@ def test_edp_row_shard_checkpoint_load_preserves_padding(tmp_path, monkeypatch, 
     original_device = torch.device
     monkeypatch.setattr(torch, "device", lambda *_args, **_kwargs: original_device("cpu"))
 
-    table = embedding_mod.AscendParallelEngramEmbedding(
-        6, 64, (2, 2, 2), 0, storage_dtype=storage_dtype
-    )
+    table = embedding_mod.AscendParallelEngramEmbedding(6, 64, (2, 2, 2), 0, storage_dtype=storage_dtype)
     table.bind_checkpoint(tmp_path, key)
     table.load_checkpoint(tmp_path, key, chunk_rows=2)
 
