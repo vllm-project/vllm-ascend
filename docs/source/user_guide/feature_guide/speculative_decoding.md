@@ -19,7 +19,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
-| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), or [LiLiCorr](#lilicorr) checkpoint |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), or [DSpine](#dspine) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
@@ -245,11 +245,13 @@ Set `"enforce_eager": true` in `speculative_config`.
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
 
-##### DSpine on Model Runner V2
+##### DSpine
 
-DSpine requires a vLLM revision containing upstream [PR #67094](https://github.com/vllm-project/vllm/pull/67094).
-Use `method="dflash"`; the draft checkpoint metadata selects DSpine automatically.
-Both Tencent and Speculators checkpoint layouts use the upstream DSpine loader.
+Use a matching `DSpineDraftModel` checkpoint and set `num_speculative_tokens`
+to the checkpoint block size minus one. Both Tencent and Speculators checkpoint
+layouts are supported.
+
+**Online serving**
 
 ```shell
 vllm serve Qwen/Qwen3.8-27B \
@@ -257,28 +259,21 @@ vllm serve Qwen/Qwen3.8-27B \
   --speculative-config '{
     "method": "dflash",
     "model": "tencent/Qwen3.8-27B-DSpine-b16",
-    "revision": "260a6c23070ca873ff1a5f33b7119ac3f6a245ee",
-    "num_speculative_tokens": 15,
-    "enable_adaptive_verification": false
+    "num_speculative_tokens": 15
   }'
 ```
 
-Set `num_speculative_tokens` to the checkpoint block size minus one.
-The shared DFlash loader uses the target's tensor-parallel runtime and LM head.
-Draft sampling defaults
-to `greedy`; use `draft_sample_method="probabilistic"` for probabilistic proposals.
-The adapter inherits the upstream candidate sampler, including proposal-cache
-updates, and uses the existing Ascend DFlash2 candidate walk. Probabilistic
-sampling uses the Ascend RNG, so a fixed seed need not reproduce CUDA drafts.
+DSpine uses the target's tensor-parallel group and LM head. Draft sampling
+defaults to `greedy`. Set `draft_sample_method` to `probabilistic` for
+probabilistic proposals. A fixed seed can produce different drafts on Ascend
+and CUDA. Set `enable_adaptive_verification` to `true` to enable
+[adaptive verification](#adaptive-verification).
 
-Set `enable_adaptive_verification` to `true` to use the inherited DFlash2
-acceptance estimator and Ascend MRV2 verification-budget handling.
-
-Fine-grained LM head TP, PCP vocabulary weight sharding,
-QuaRot targets, FP64 Gumbel sampling and batch-sharded draft logits are not
-supported. Exact transition scoring requires an unquantized LM head and
-unquantized refinement projections in ND format. Existing MRV2 DFlash
-restrictions on pipeline and context parallelism continue to apply.
+Exact transition scoring requires an unquantized LM head and unquantized
+refinement projections in ND format. Fine-grained LM head TP, PCP vocabulary
+weight sharding, QuaRot targets, FP64 Gumbel sampling and batch-sharded draft
+logits are unsupported. The DFlash restrictions on pipeline and context
+parallelism also apply.
 
 #### DSpark
 
