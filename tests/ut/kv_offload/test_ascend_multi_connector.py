@@ -506,7 +506,11 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
-    offloading_scheduler._current_batch_allocated_block_ids = set()
+    recorded_block_ids: set[int] = set()
+    if vllm_version_is("0.34.0"):
+        offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
+    else:
+        offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
     sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
 
     chosen = _make_connector()
@@ -532,7 +536,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
 
     chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
     # The null block (block_id == 0) is filtered out by the upstream scheduler.
-    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
+    assert recorded_block_ids == {7, 8, 12}
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
