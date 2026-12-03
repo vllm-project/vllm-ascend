@@ -269,6 +269,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.attn_architecture = None
             install_ascend_dflash_input_preparation()
 
+    @property
+    def supports_device_sequence_lengths(self) -> bool:
+        draft = self.vllm_config.speculative_config.draft_model_config
+        draft_backends = getattr(self, "attn_backends", {})
+        return (
+            "MistralLarge4DSparkModel" in (draft.architectures or ())
+            and self.use_flashmla
+            and bool(draft_backends)
+            and all(issubclass(backend, AscendMLABackend) for backend in draft_backends.values())
+        )
+
     @contextmanager
     def _proposal_metadata(self, num_reqs: int) -> Iterator[None]:
         with draft_metadata_request_count(self, num_reqs):

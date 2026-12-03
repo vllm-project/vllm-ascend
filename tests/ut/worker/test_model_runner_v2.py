@@ -2552,12 +2552,30 @@ def _glm_mla_device_length_runner():
     return runner, output, batch
 
 
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        (SimpleNamespace(supports_device_sequence_lengths=True), True),
+        (SimpleNamespace(language_model=SimpleNamespace(supports_device_sequence_lengths=True)), True),
+        (SimpleNamespace(language_model=SimpleNamespace()), False),
+    ],
+)
+def test_model_state_device_sequence_lengths_capability(model, expected):
+    from vllm_ascend.worker.v2.model_states import default
+
+    state = default.AscendModelState.__new__(default.AscendModelState)
+    state.model = model
+    assert state.supports_device_sequence_lengths is expected
+
+
 def _mistral_mla_device_length_runner():
     runner, output, batch = _glm_mla_device_length_runner()
     runner.model_config.architecture = "MistralLarge4ForCausalLM"
     runner.model_config.hf_config.model_type = "mistral_large4"
     runner.model_config.hf_text_config.model_type = "mistral_large4"
     runner.speculative_config.draft_model_config.architectures = ["MistralLarge4DSparkModel"]
+    runner.model_state.supports_device_sequence_lengths = True
+    runner.speculator.supports_device_sequence_lengths = True
     return runner, output, batch
 
 
@@ -2570,20 +2588,17 @@ def test_mistral_mla_dspark_flashmla_can_skip_cpu_length_sync(eager, kv_role):
     assert runner._can_skip_spec_cpu_length_sync() is True
 
 
-@pytest.mark.parametrize(
-    "target_arch,draft_arch",
-    [
-        ("MistralLarge4ForCausalLM", "Qwen3DSparkModel"),
-        ("MistralLarge4ForCausalLM", "Glm5DSparkForCausalLM"),
-        ("MistralLarge4ForCausalLM", "MistralLarge4DSparkForCausalLM"),
-        ("GlmMoeDsaForCausalLM", "MistralLarge4DSparkModel"),
-        ("MiniMaxM3SparseForCausalLM", "MistralLarge4DSparkModel"),
-    ],
-)
-def test_mistral_cpu_length_policy_rejects_unmatched_models(target_arch, draft_arch):
+@pytest.mark.parametrize("consumer", ["model_state", "speculator"])
+def test_mistral_cpu_length_policy_requires_both_capabilities(consumer):
     runner, _, _ = _mistral_mla_device_length_runner()
-    runner.model_config.architecture = target_arch
-    runner.speculative_config.draft_model_config.architectures = [draft_arch]
+    getattr(runner, consumer).supports_device_sequence_lengths = False
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.mark.parametrize("parallelism", ["pipeline", "prefill_context", "decode_context"])
+def test_mistral_cpu_length_policy_requires_unsharded_execution(parallelism):
+    runner, _, _ = _mistral_mla_device_length_runner()
+    setattr(runner.parallel_config, f"{parallelism}_parallel_size", 2)
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 

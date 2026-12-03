@@ -956,6 +956,8 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
     offers no hook for the attention class, so they are switched afterwards.
     """
 
+    supports_device_sequence_lengths = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _reject_unsupported(vllm_config)
         validate_moe_parallelism(vllm_config)

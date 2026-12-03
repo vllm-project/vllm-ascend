@@ -1421,14 +1421,11 @@ class NPUModelRunner(GPUModelRunner):
             and use_flashmla
             and getattr(self.model_state, "device_metadata", None) is not None
         )
-        # Mistral's SFA/indexer and FlashMLA draft use device lengths too.
-        # Match the registered draft architecture, not its Python class name.
-        mistral_device_lengths = (
-            self.model_config.architecture == "MistralLarge4ForCausalLM"
-            and "MistralLarge4DSparkModel" in draft_architectures
-            and use_flashmla
+        device_sequence_lengths = (
+            getattr(self.model_state, "supports_device_sequence_lengths", False) is True
+            and getattr(self.speculator, "supports_device_sequence_lengths", False) is True
         )
-        if not (kimi_k31_device_lengths or mistral_device_lengths) and (
+        if not (kimi_k31_device_lengths or device_sequence_lengths) and (
             self.model_config.architecture
             not in (
                 "MiniMaxM3SparseForCausalLM",

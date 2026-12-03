@@ -80,6 +80,13 @@ class AscendModelState(DefaultModelState):
     kvpp_is_dummy_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
 
+    @property
+    def supports_device_sequence_lengths(self) -> bool:
+        if getattr(self.model, "supports_device_sequence_lengths", False) is True:
+            return True
+        language_model = getattr(self.model, "language_model", None)
+        return getattr(language_model, "supports_device_sequence_lengths", False) is True
+
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""
 
