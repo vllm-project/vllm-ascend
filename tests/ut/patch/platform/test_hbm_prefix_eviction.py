@@ -37,18 +37,20 @@ def test_prefix_reset_precedes_vote(mode):
     hits = [False, mode == "hbm"]
     scheduler = NS(reset_prefix_cache=Mock(return_value=True))
     sentinel = sentinel_for(scheduler, hits, events)
-    sentinel._recover_and_vote(request("scale_down" if mode == "scale_down" else "retry"), False)
-    assert events == (["workers"] if mode == "scale_down" else ["workers", "hits"])
+    sentinel._recover_and_vote(
+        request("scale_down" if mode == "scale_down" else "retry", abort=mode != "ordinary"), False
+    )
+    assert events == (["workers"] if mode in ("scale_down", "ordinary") else ["workers", "hits"])
     assert scheduler.reset_prefix_cache.call_count == int(mode == "hbm")
 
 
-@pytest.mark.parametrize("failure", ["missing", "invalid", "in_use", "no_abort"])
+@pytest.mark.parametrize("failure", ["missing", "invalid", "in_use"])
 def test_prefix_reset_failure_prevents_resume(failure):
     hits = [] if failure == "missing" else [None] if failure == "invalid" else [True]
     scheduler = NS(reset_prefix_cache=Mock(return_value=failure != "in_use"))
     sentinel = sentinel_for(scheduler, hits, [])
     with pytest.raises(RuntimeError):
-        sentinel._recover_and_vote(request(abort=failure != "no_abort"), False)
+        sentinel._recover_and_vote(request(), False)
     with pytest.raises(RuntimeError, match="engine restart required"):
         sentinel._recover_and_vote(request("scale_down"), False)
 

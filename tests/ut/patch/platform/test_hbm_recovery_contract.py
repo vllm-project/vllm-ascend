@@ -3,13 +3,17 @@
 """CPU contracts for Worker retry consensus and UCE classification."""
 
 import ast
+import json
 import runpy
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 ROOT = Path(__file__).parents[4]
 
@@ -30,41 +34,40 @@ def load_method(path, class_name, method):
     return namespace[method]
 
 
+@pytest.fixture
+def agree():
+    agree = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_agree_retry")
+    agree.__globals__.update(json=json, torch=torch)
+    return agree
+
+
 @pytest.mark.parametrize(
-    "peer,abort,error",
+    "local,peer,expected",
     [
-        (b"[true,true]", True, None),
-        (b"[true,true]", False, "abort=True"),
-        (b"non_kv", True, "engine restart required"),
-        (None, True, "timed out"),
+        ("[false,false]", "[false,false]", b"normal"),
+        ("[false,true]", "[true,true]", b"kv"),
+        ("[false,false]", "[true,true]", b"abort=True"),
+        ("[false,true]", "non_kv", b"non_kv"),
     ],
 )
-def test_retry_decision_for_fault_on_another_dp(peer, abort, error):
-    import json
-    import time
+def test_workers_agree_before_restart(agree, local, peer, expected):
+    store = torch.distributed.HashStore()
+    members = ["0", "1"]
+    with ThreadPoolExecutor(2) as executor:
+        decisions = [
+            executor.submit(agree, store, key, members, report, timedelta(seconds=2))
+            for key, report in zip(members, [local, peer])
+        ]
+        first, second = [decision.result() for decision in decisions]
+    assert first == second and expected in first
 
-    from torch.distributed import HashStore
 
-    path = "vllm_ascend/worker/sentinel/npu_worker_sentinel.py"
-    wait = load_method(path, "WorkerSentinel", "_wait_for_retry_decision")
-    wait.__func__.__globals__.update(time=time)
-    classify = load_method(path, "WorkerSentinel", "_wait_for_classification")
-    classify.__globals__.update(
-        json=json, _RETRY_CLASSIFICATION_NON_KV=b"non_kv", HbmUceUnrecoverableFault=RuntimeError
-    )
-    store = HashStore()
-    store.set("round/ready/0/0", json.dumps([False, abort]))
-    if peer is not None:
-        store.set("round/ready/1/0", peer)
-    context = NS(store=store, prefix="round", round_id="round", dp_size=2, local_size=1, timeout=1)
-    sentinel = NS(worker=NS(rank=0), _wait_for_retry_decision=wait, _restart_device=Mock())
-    if error:
-        with pytest.raises(RuntimeError, match=error):
-            classify(sentinel, context, time.monotonic())
-    else:
-        classify(sentinel, context, time.monotonic())
-        assert sentinel._hbm_recovery_pending
-    assert sentinel._restart_device.call_count == int(peer == b"non_kv")
+def test_late_report_cannot_reverse_a_timeout(agree):
+    server = torch.distributed.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    for rank in ("0", "1"):
+        store = torch.distributed.TCPStore("127.0.0.1", server.port, is_master=False)
+        decision = agree(store, rank, ["0", "1"], "[true,true]", timedelta(milliseconds=30))
+        assert b"timed out" in decision
 
 
 @pytest.mark.parametrize("kind", ["no_uce", "kv", "gap", "mixed", "malformed", "non_pta", "empty"])

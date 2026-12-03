@@ -2,12 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import threading
-import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
@@ -58,20 +56,31 @@ if TYPE_CHECKING:
 
 
 _sentinel: "WorkerSentinel | None" = None
-_RETRY_CLASSIFICATION_POLL_SEC = 0.05
-_RETRY_CLASSIFICATION_NON_KV = b"non_kv"
 
 
-@dataclass(frozen=True)
-class _RetryContext:
-    round_id: str
-    dp_size: int
-    dp_rank: int
-    local_size: int
-    local_rank: int
-    timeout: float
-    prefix: str
-    store: Any
+def _agree_retry(
+    store: torch.distributed.Store, rank_key: str, members: list[str], report: str, timeout: timedelta
+) -> bytes:
+    """Publish one final result for every rank, including a timeout racing the last report."""
+    store.set(rank_key, report)
+    if store.check(members):
+        reports = store.multi_get(members)
+        if b"non_kv" in reports:
+            result = "non_kv"
+        else:
+            statuses = [json.loads(value) for value in reports]
+            if not any(hit for hit, _ in statuses):
+                result = "normal"
+            elif all(abort for _, abort in statuses):
+                result = "kv"
+            else:
+                result = "HBM prefix recovery requires retry with abort=True on every worker"
+        return store.compare_set("decision", "", result)
+    try:
+        store.wait(["decision"], timeout)
+    except torch.distributed.DistStoreError:
+        return store.compare_set("decision", "", "HBM retry classification timed out")
+    return store.get("decision")
 
 
 def _num_local_experts(model_state: EplbModelState) -> int:
@@ -199,53 +208,6 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._stop_device()
         self._restart_device()
 
-    @staticmethod
-    def _wait_for_retry_decision(store, decision_key, ready_keys, deadline, timeout_reason) -> bytes:
-        """Use one immutable decision even when readiness races a timeout."""
-        while True:
-            if store.check([decision_key]):
-                return store.get(decision_key)
-            if store.check(ready_keys):
-                return store.compare_set(decision_key, "", "approved")
-            if time.monotonic() >= deadline:
-                return store.compare_set(decision_key, "", f"rejected: {timeout_reason}")
-            time.sleep(_RETRY_CLASSIFICATION_POLL_SEC)
-
-    def _build_retry_context(self, ft_request: FaultToleranceRequest) -> _RetryContext:
-        """Validate retry membership and connect to the store for this recovery round."""
-        params = ft_request.params
-        round_id = params["recovery_round"]
-        if not round_id or round_id != ft_request.request_id:
-            raise ValueError("HBM retry requires the current recovery request_id")
-        parallel = self.worker.parallel_config
-        dp_size = int(params["dp_group_size"])
-        dp_rank = int(params["dp_group_rank"])
-        local_size = parallel.world_size
-        local_rank = self.worker.rank % local_size
-        if dp_size < 1 or not 0 <= dp_rank < dp_size:
-            raise ValueError("Invalid HBM retry DP membership")
-        timeout = float(parallel.fault_tolerance_config.engine_recovery_timeout_sec)
-        if timeout <= 0:
-            raise ValueError("HBM retry classification timeout must be positive")
-        store = torch.distributed.TCPStore(
-            params["dp_master_ip"],
-            params["recovery_store_port"],
-            is_master=False,
-            wait_for_workers=False,
-            timeout=timedelta(seconds=timeout),
-        )
-        prefix = f"ascend_hbm_retry_classification/{round_id}"
-        return _RetryContext(
-            round_id=round_id,
-            dp_size=dp_size,
-            dp_rank=dp_rank,
-            local_size=local_size,
-            local_rank=local_rank,
-            timeout=timeout,
-            prefix=prefix,
-            store=store,
-        )
-
     def _mooncake_decode_worker(self):
         # A fault in a dummy batch can leave the global connector disabled.
         # The runner still owns the registered connector on every TP rank.
@@ -264,68 +226,50 @@ class WorkerSentinel(GPUWorkerSentinel):
                 return worker
         return None
 
-    def _classify_and_report_uce(self, context: _RetryContext, abort: bool) -> None:
-        """Classify UCE, mark recoverable KV tensors safe, and publish the local fault status."""
-        decision_key = f"{context.prefix}/decision"
+    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
+        params = ft_request.params
+        round_id = params["recovery_round"]
+        dp_rank, dp_size = int(params["dp_group_rank"]), int(params["dp_group_size"])
+        parallel = self.worker.parallel_config
+        timeout = timedelta(seconds=parallel.fault_tolerance_config.engine_recovery_timeout_sec)
+        if not round_id or round_id != ft_request.request_id or not 0 <= dp_rank < dp_size or timeout <= timedelta(0):
+            raise ValueError("Invalid HBM retry round, membership or timeout")
+        client = torch.distributed.TCPStore(
+            params["dp_master_ip"],
+            params["recovery_store_port"],
+            is_master=False,
+            wait_for_workers=False,
+            timeout=timeout,
+        )
+        store = torch.distributed.PrefixStore(f"ascend_hbm/{round_id}", client)
+        local_size = parallel.world_size
+        rank_key = f"{dp_rank}/{self.worker.rank % local_size}"
+        members = [f"{dp}/{rank}" for dp in range(dp_size) for rank in range(local_size)]
+        self.worker_faulted = True
         try:
-            if getattr(self, "_hbm_recovery_pending", False):
+            if self._hbm_recovery_pending or self._non_kv_repair_attempted:
                 raise RuntimeError("Previous HBM recovery failed; engine restart required")
-            if getattr(self, "_non_kv_repair_attempted", False):
-                raise RuntimeError("Non-KV UCE repair already attempted; engine restart required")
-            connector_worker = self._mooncake_decode_worker()
-            if connector_worker is not None:
-                connector_worker.prepare_hbm_retry()
+            connector = self._mooncake_decode_worker()
+            if connector is not None:
+                connector.prepare_hbm_retry()
             self._stop_device()
             self.prefix_reset_required |= self._classify_uce()
-            report = json.dumps((self.prefix_reset_required, abort))
+            report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
         except HbmUceNonKvFault as exc:
-            report = _RETRY_CLASSIFICATION_NON_KV
-            logger.error("[FT] Non-KV UCE requires device repair and engine restart: %s", exc)
+            logger.error("[FT] Non-KV UCE on worker %s: %s", rank_key, exc)
+            report = "non_kv"
         except Exception as exc:
-            reason = f"DP{context.dp_rank}/worker{context.local_rank}: {type(exc).__name__}: {exc}"
-            context.store.compare_set(decision_key, "", f"rejected: {reason}")
-            logger.error("[FT] HBM retry classification rejected: %s", reason)
-            return
-        context.store.set(f"{context.prefix}/ready/{context.dp_rank}/{context.local_rank}", report)
+            store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
+            raise
 
-    def _wait_for_classification(self, context: _RetryContext, deadline: float) -> None:
-        decision_key = f"{context.prefix}/decision"
-        ready_keys = [
-            f"{context.prefix}/ready/{dp}/{rank}" for dp in range(context.dp_size) for rank in range(context.local_size)
-        ]
-        decision = self._wait_for_retry_decision(
-            context.store,
-            decision_key,
-            ready_keys,
-            deadline,
-            f"HBM retry classification timed out after {context.timeout}s: request_id={context.round_id}",
-        )
-        if decision != b"approved":
-            raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        reports = context.store.multi_get(ready_keys)
-        if _RETRY_CLASSIFICATION_NON_KV in reports:
-            # Every worker has stopped and classified before any rank enters
-            # the collective device repair. Never repeat it on another retry.
+        decision = _agree_retry(store, rank_key, members, report, timeout)
+        if decision == b"non_kv":
             self._non_kv_repair_attempted = True
-            logger.warning(
-                "[FT] Non-KV UCE: repairing device before failing retry; request_id=%s rank=%s",
-                context.round_id,
-                self.worker.rank,
-            )
             self._restart_device()
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
-
-        statuses = [json.loads(report) for report in reports]
-        hbm_detected = any(hit for hit, _ in statuses)
-        if hbm_detected and not all(abort for _, abort in statuses):
-            raise RuntimeError("HBM prefix recovery requires retry with abort=True on every worker")
-        self._hbm_recovery_pending = hbm_detected
-
-    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
-        context = self._build_retry_context(ft_request)
-        self.worker_faulted = True
-        self._classify_and_report_uce(context, bool(ft_request.params.get("abort", False)))
-        self._wait_for_classification(context, time.monotonic() + context.timeout)
+        if decision not in (b"normal", b"kv"):
+            raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
+        self._hbm_recovery_pending = decision == b"kv"
 
     def retry(self, ft_request: FaultToleranceRequest):
         """Restore worker state and recapture graphs for HBM retry."""
