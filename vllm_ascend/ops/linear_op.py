@@ -83,6 +83,17 @@ class CustomLinearOp:
     def tp_size(self):
         return self.comm_group.world_size
 
+    @property
+    def output_token_shard_size(self) -> int:
+        """Number of ranks that split this op's output along the token dimension.
+
+        1 means one output row per input row. An op that reduce-scatters tokens
+        returns N > 1: it expects the full padded token bucket as input and
+        returns only this rank's ceil(num_tokens / N) rows, so callers must
+        size the destination for that shard.
+        """
+        return 1
+
     # Update the attributes required by apply(), obtaining them from the layer.
     # Call this after the layer completes its initialization, specifically at the end of layer.init().
     def update_attrs(self):
@@ -207,6 +218,11 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
         backend = device_group._get_backend(torch.device("npu"))
         self.hcom = backend.get_hccl_comm_name(self.tp_rank)
         self.world_size = self.tp_size
+
+    @property
+    def output_token_shard_size(self) -> int:
+        # Both the fused and the fallback path return this rank's TP token shard.
+        return self.world_size
 
     def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
         assert self.quant_method is not None

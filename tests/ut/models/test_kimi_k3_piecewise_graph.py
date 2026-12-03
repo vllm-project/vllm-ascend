@@ -41,7 +41,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import (
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+from vllm_ascend.ops.linear_op import CustomRowParallelOp
 
 
 def _accelerator_stream_is_usable() -> bool:
@@ -1013,11 +1013,18 @@ def test_kimi_model_pp_stages_piecewise_split_graph_with_intermediate_tensors_an
 
 
 @pytest.mark.parametrize("num_actual_tokens", [3, 5, 10])
-@pytest.mark.parametrize("fused_o_proj", [False, True])
+@pytest.mark.parametrize("o_proj_layout", ["no_custom_op", "default_custom_op", "token_sharded_custom_op"])
 def test_sfa_nope_piecewise_short_prefill_sharded_and_unsharded_o_proj(
-    monkeypatch, num_actual_tokens: int, fused_o_proj: bool
+    monkeypatch, num_actual_tokens: int, o_proj_layout: str
 ) -> None:
-    """NoPE SFA under PIECEWISE must align KimiOProjMMReduceScatterOp shards and preserve plain o_proj slice."""
+    """NoPE SFA under PIECEWISE follows the O-projection's declared token layout.
+
+    A projection whose custom op declares output_token_shard_size > 1 must get
+    the full graph bucket and the TP-sharded destination. Projections without a
+    custom op, or with a custom op that keeps the default layout, keep the plain
+    output[:num_input_tokens] slice.
+    """
+    fused_o_proj = o_proj_layout == "token_sharded_custom_op"
     full_num_tokens = 16
     tp_size = 4
     hidden_dim = 8
@@ -1030,10 +1037,17 @@ def test_sfa_nope_piecewise_short_prefill_sharded_and_unsharded_o_proj(
     hidden_states = torch.randn(full_num_tokens, hidden_dim, dtype=torch.float32)
     o_weight = torch.randn(o_in_dim, hidden_dim, dtype=torch.float32)
 
+    class _TokenShardedRowParallelOp(CustomRowParallelOp):
+        """Non-Kimi op: SFA must rely only on the declared token layout."""
+
+        @property
+        def output_token_shard_size(self) -> int:
+            return tp_size
+
     class _FakeShardedOProj:
         def __init__(self, tp_rank: int) -> None:
             self.tp_rank = tp_rank
-            self.custom_op = KimiOProjMMReduceScatterOp.__new__(KimiOProjMMReduceScatterOp)
+            self.custom_op = _TokenShardedRowParallelOp(self)
             self.seen_input_rows: list[int] = []
 
         def __call__(self, x: torch.Tensor):
@@ -1046,8 +1060,9 @@ def test_sfa_nope_piecewise_short_prefill_sharded_and_unsharded_o_proj(
             return (projected[self.tp_rank * chunk : (self.tp_rank + 1) * chunk], None)
 
     class _FakePlainOProj:
-        def __init__(self) -> None:
-            self.custom_op = None
+        def __init__(self, with_default_custom_op: bool) -> None:
+            # CustomRowParallelOp keeps the default one-row-per-token layout.
+            self.custom_op = CustomRowParallelOp(self) if with_default_custom_op else None
             self.seen_input_rows: list[int] = []
 
         def __call__(self, x: torch.Tensor):
@@ -1094,7 +1109,11 @@ def test_sfa_nope_piecewise_short_prefill_sharded_and_unsharded_o_proj(
         )
         impl._v_up_proj = lambda attn_out: attn_out.reshape(attn_out.shape[0], o_in_dim)  # type: ignore[method-assign]
 
-        o_proj: _FakeShardedOProj | _FakePlainOProj = _FakeShardedOProj(tp_rank) if fused_o_proj else _FakePlainOProj()
+        o_proj: _FakeShardedOProj | _FakePlainOProj = (
+            _FakeShardedOProj(tp_rank)
+            if fused_o_proj
+            else _FakePlainOProj(with_default_custom_op=o_proj_layout == "default_custom_op")
+        )
         impl.o_proj = o_proj
 
         metadata = AscendSFAMetadata(

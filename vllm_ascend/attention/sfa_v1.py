@@ -72,7 +72,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp
+from vllm_ascend.ops.linear_op import CustomLinearOp, OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -2279,7 +2279,10 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.turboquant._initialize(hidden_states.device)
         full_num_tokens = hidden_states.shape[0]
         o_proj_custom_op = getattr(self.o_proj, "custom_op", None)
-        uses_sharded_o_proj = isinstance(o_proj_custom_op, KimiOProjMMReduceScatterOp)
+        # The projection declares whether it returns only this rank's token shard.
+        o_proj_token_shard_size = (
+            o_proj_custom_op.output_token_shard_size if isinstance(o_proj_custom_op, CustomLinearOp) else 1
+        )
         o_capacity = None
         if isinstance(o_proj_custom_op, OProjRowParallelOp):
             o_capacity = full_num_tokens
@@ -2508,8 +2511,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             else:
                 gate = self.g_proj(gate_hidden_states.contiguous())[0]
             flash_attention_gate(attn_output, gate)
-        if uses_sharded_o_proj:
-            # KimiOProjMMReduceScatterOp reduce-scatters dim 0 into the caller's
+        if o_proj_token_shard_size > 1:
+            # A token-sharded projection reduce-scatters dim 0 into the caller's
             # TP-sharded output buffer sized for full_num_tokens. Pad trimmed
             # active rows with zeros so each TP rank receives the same token
             # shard as sp_shard(hidden_states).

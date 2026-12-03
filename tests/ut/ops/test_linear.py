@@ -700,5 +700,33 @@ class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
                 matmul.assert_called_once()
 
 
+class TestOutputTokenShardSize(unittest.TestCase):
+    """Custom linear ops declare whether their output is a TP token shard."""
+
+    def test_default_ops_return_one_row_per_input_row(self):
+        from vllm_ascend.ops.linear_op import (
+            CustomColumnParallelOp,
+            CustomReplicatedOp,
+            CustomRowParallelOp,
+            OProjRowParallelOp,
+        )
+
+        for op_cls in (CustomColumnParallelOp, CustomRowParallelOp, CustomReplicatedOp, OProjRowParallelOp):
+            with self.subTest(op=op_cls.__name__):
+                self.assertEqual(op_cls(MagicMock()).output_token_shard_size, 1)
+
+    def test_kimi_o_proj_mm_reduce_scatter_declares_tp_token_shard(self):
+        from vllm_ascend.ops import linear_op
+
+        tp_group = MagicMock(world_size=4, rank_in_group=1)
+        with (
+            patch.object(linear_op.KimiOProjMMReduceScatterOp, "unsupported_reason", return_value=None),
+            patch.object(linear_op, "get_tp_group", return_value=tp_group),
+        ):
+            op = linear_op.KimiOProjMMReduceScatterOp(MagicMock())
+
+        self.assertEqual(op.output_token_shard_size, 4)
+
+
 if __name__ == "__main__":
     unittest.main()
