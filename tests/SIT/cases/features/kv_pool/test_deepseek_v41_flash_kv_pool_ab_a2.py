@@ -101,7 +101,10 @@ Environment knobs (all optional, defaults shown in the code):
   override the probe.
 - ``DSV41_POOL_DRAM_TIER`` / ``DSV41_POOL_SSD_DRAM_TIER`` /
   ``DSV41_POOL_LOCAL_BUFFER_SIZE`` / ``DSV41_POOL_MASTER_EXTRA_ARGS``:
-  Mooncake pool sizing and master flags.
+  Mooncake pool sizing and master flags.  The tier-2 DRAM segment defaults
+  to ``1GB`` (per rank): this case's working set is two 16K prefixes
+  (~30 MB), and the hugepage-less runners cannot reliably register the
+  8 x 24GB of the production PD example (MemReg E19999, run 47010424804).
 - ``DSV41_POOL_SSD_ROOT`` / ``DSV41_POOL_SSD_MIN_FREE_GB`` /
   ``DSV41_POOL_SSD_RANK_BUDGET_GB`` / ``DSV41_POOL_SSD_PRESSURE_PROMPTS`` /
   ``DSV41_POOL_SSD_SETTLE_SECONDS`` / ``DSV41_POOL_SSD_PREFETCH_COOLDOWN_SEC`` /
@@ -333,10 +336,21 @@ PRESSURE_SENTENCES = [
 # validate_kv_pool_config rejects equal ports on the YAML path
 # (tests/e2e/common/kv_pool/config.py:92-93); direct construction checks too.
 PORT_RETRY_LIMIT = 8
-# Tier-2 DRAM segment per client.  DeepSeek-V4.1-Flash.md:1391 uses
-# "24GB" for the mooncake.json of the A2 pool deployment; each TP rank
-# contributes its own segment, so on TP8 the master accounts 8 x this value.
-DRAM_TIER = os.environ.get("DSV41_POOL_DRAM_TIER", "24GB")
+# Tier-2 DRAM segment per client; each TP rank contributes its own segment,
+# so on TP8 the master accounts 8 x this value.  The working set of this A/B
+# protection case is two 16K prefixes (prompt_a plus the R4 isolation
+# prompt_b; R2/R3 and the perf rounds only re-hit prompt_a), and V4.1's
+# global KV is 890 bytes/token (DeepSeek-V4.1-Flash.md:20-21), so the pool
+# only ever holds ~30 MB -- "1GB" (the alignment minimum, guide:154; the
+# V4-Flash tutorial's A2 example, DeepSeek-V4-Flash.md:1943, uses the same)
+# leaves 30x headroom.  The 24GB of the production PD example
+# (DeepSeek-V4.1-Flash.md:1391) is not needed here and forced each rank to
+# register 24GB of host memory: on the hugepage-less a2b3-8 runners (HIXL
+# fallback mode) the 8 x 24GB = 192GB registration is borderline and the
+# 2026-12-03 nightly failed 6 of 8 ranks with MemReg E19999
+# (run 47010424804), while the tier-3 legs' 8 x 2GB registration passed on
+# the same runner.  8 x 1GB matches that proven registration envelope.
+DRAM_TIER = os.environ.get("DSV41_POOL_DRAM_TIER", "1GB")
 # Tier-3: the DRAM tier is deliberately much smaller than tier-2 so that
 # eviction (the manager pins the master at
 # --eviction_high_watermark_ratio 0.9, tests/e2e/common/single_node/
