@@ -1146,10 +1146,15 @@ def _phase_perf(runner: VllmRunner, prompt_ids: list[int], tag: str, reset_local
     sample, otherwise every sample after the first would measure a local cache
     hit instead of a pool hit. The control leg intentionally keeps its warm
     local cache.
+
+    Throughput divides the timed samples' token count by the summed duration of
+    exactly those samples. A wall clock spanning the whole loop would charge the
+    ``AB_WARMUP`` iterations to a numerator that excludes them (2 of 22 here,
+    and more whenever the first post-cold sample is slower than steady state),
+    understating the metric and understating it differently per leg.
     """
     ttft: list[float] = []
     produced = 0
-    started = time.perf_counter()
     for index in range(AB_WARMUP + AB_SAMPLES):
         if reset_local:
             runner.model.reset_prefix_cache(reset_connector=False)
@@ -1159,7 +1164,7 @@ def _phase_perf(runner: VllmRunner, prompt_ids: list[int], tag: str, reset_local
         if index >= AB_WARMUP:
             ttft.append(elapsed_ms)
             produced += len(prompt_ids)
-    wall = time.perf_counter() - started
+    wall = sum(ttft) / 1000.0
     p50 = _percentile(ttft, 0.50)
     p95 = _percentile(ttft, 0.95)
     throughput = produced / wall
