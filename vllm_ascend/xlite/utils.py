@@ -293,7 +293,20 @@ class XModel(AttributeSetterMixin, Model):
 class XModelConfig(AttributeSetterMixin, ModelConfig):
     """:mod:`xlite._C.ModelConfig` subclass with safe attribute setting for better backwards compatibility."""
 
-    index_kpool: int
+    @property
+    def index_kpool(self) -> int:
+        descriptor = getattr(ModelConfig, "index_kpool", None)
+        if descriptor is None:
+            return self.__dict__.get("_index_kpool_val", 1)
+        return descriptor.__get__(self, type(self))
+
+    @index_kpool.setter
+    def index_kpool(self, value: int) -> None:
+        descriptor = getattr(ModelConfig, "index_kpool", None)
+        if descriptor is None:
+            self.__dict__["_index_kpool_val"] = value
+        else:
+            descriptor.__set__(self, value)
 
 
 def get_nested_attr(obj: Any, /, *attrs: str, default: Any = None, raises: bool = False) -> Any:
