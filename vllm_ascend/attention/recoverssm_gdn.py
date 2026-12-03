@@ -235,9 +235,6 @@ class GDNRecoverSSMCommitContext:
     # base address/block stride in elements, layer index.
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
     _commit_step: Callable[..., None] | None = field(default=None, repr=False)
-    _bind_commit: Callable[["GDNRecoverSSMCommitContext"], Callable[..., None]] | None = field(
-        default=None, repr=False
-    )
 
     @classmethod
     def create(
@@ -264,7 +261,6 @@ class GDNRecoverSSMCommitContext:
             conv_shared_dim_stride=_get_shared_conv_dim_stride(layer_caches),
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
-            _bind_commit=bind_commit,
         )
         if bind_commit is not None:
             context._commit_step = bind_commit(context)

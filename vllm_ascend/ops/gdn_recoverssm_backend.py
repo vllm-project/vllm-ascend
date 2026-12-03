@@ -101,72 +101,51 @@ def bind_commit(ctx: Any) -> Callable[..., None]:
 
 
 def bind_commit_a3(ctx: Any) -> Callable[..., None]:
-    """Bind group-owned cache descriptors to the A3 FP32 TileLang commit."""
-    from vllm_ascend.ops.tilelang_recoverssm_a3.backend import commit as a3_commit
-    from vllm_ascend.ops.tilelang_recoverssm_a3.backend import compact as a3_compact
-    from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
+    """Adapt cache ownership to the A3 tensor-only recovery chain once."""
+    from vllm_ascend.ops.tilelang_recoverssm_a3.recovery import commit
 
     reference = ctx.layer_caches[0]
+    if reference.checkpoint.dtype != torch.float32 or ctx.spec_query_len != 4:
+        raise ValueError("A3 recovery requires FP32 checkpoints and MTP3")
+    if reference.checkpoint.shape[1] not in (8, 16) or ctx.conv_shared_dim_stride != 1:
+        raise ValueError("A3 recovery requires TP4/TP8 heads and channel-contiguous convolution")
+    if reference.conv.dtype != torch.bfloat16:
+        raise ValueError("A3 recovery requires BF16 convolution state")
+    if reference.checkpoint.stride()[1:] != (16384, 128, 1) or reference.replay.stride()[1:] != (1028, 257, 1):
+        raise ValueError("A3 recovery requires dense checkpoint/replay page contents")
     plan = ctx.commit_plan
-    conv_table = ctx._conv_cache_address_stride_table
-    state_table = ctx._state_commit_cache_address_stride_table
-
-    def commit_step(
-        accepted,
-        indices,
-        offsets,
-        mapping=None,
-        table=None,
-        computed=None,
-        block_size=None,
-        commit_conv=True,
-    ) -> None:
-        align_mode = table is not None
-        prepare_commit_plan(
-            accepted,
-            indices,
-            offsets,
+    bound = partial(
+        commit,
+        conv=reference.conv,
+        checkpoint=reference.checkpoint,
+        replay=reference.replay,
+        plan_rows=(
             plan.commit_lens,
             plan.state_commit_lens,
             plan.boundary_commit_lens,
             plan.final_state_indices,
             plan.boundary_state_indices,
             plan.boundary_recovery_lens,
-            spec_query_len=ctx.spec_query_len,
-            null_block_id=0,
-            request_indices=mapping,
-            block_table=table,
-            num_computed_tokens=computed,
-            mamba_block_size=block_size,
-        )
-        if commit_conv:
-            a3_compact(
-                reference.conv,
-                conv_table[0],
-                conv_table[1],
-                conv_table[2],
-                conv_table[3],
-                indices,
-                plan.commit_lens,
-                plan.final_state_indices,
-                plan.boundary_state_indices,
-                plan.boundary_recovery_lens,
-                conv_history_len=ctx.conv_history_len,
-                align_mode=align_mode,
-                dim_stride=ctx.conv_shared_dim_stride,
-                null_block_id=0,
-            )
-        a3_commit(
-            reference.checkpoint,
-            reference.replay,
-            state_table,
+        ),
+        conv_table=tuple(ctx._conv_cache_address_stride_table.unbind(0)),
+        state_table=ctx._state_commit_cache_address_stride_table,
+        spec_query_len=ctx.spec_query_len,
+        history_len=ctx.conv_history_len,
+        conv_dim_stride=ctx.conv_shared_dim_stride,
+    )
+
+    def commit_step(
+        accepted, indices, offsets, mapping=None, table=None, computed=None, block_size=None, commit_conv=True
+    ):
+        bound(
+            accepted,
             indices,
-            plan.commit_lens,
-            plan.final_state_indices,
-            plan.boundary_state_indices,
-            plan.boundary_recovery_lens,
-            spec_query_len=ctx.spec_query_len,
-            align_mode=align_mode,
+            offsets,
+            mapping=mapping,
+            table=table,
+            computed=computed,
+            block_size=block_size,
+            commit_conv=commit_conv,
         )
 
     return commit_step
@@ -193,6 +172,8 @@ def load_gdn_recoverssm_backend(name: str) -> GDNRecoverSSMOps:
         return GDNRecoverSSMOps(gdn_recoverssm_verify, bind_commit)
     if device_type == AscendDeviceType.A3:
         try:
+            from tilelang import language  # noqa: F401 - A3 uses this API, not tilelang.ascend.language
+
             from vllm_ascend.ops.tilelang_recoverssm_a3.backend import verify_step
         except ImportError as exc:
             raise ImportError("A3 TileLang GDN RecoverSSM requires TileLang with Ascend A3 support") from exc
@@ -205,7 +186,11 @@ def initialize_gdn_recoverssm_backend(layer: Any) -> None:
         return
     from vllm_ascend.ascend_config import get_ascend_config
 
-    name = get_ascend_config().gdn_recoverssm_backend
+    config = get_ascend_config()
+    from vllm_ascend.models.qwen_gdn_recoverssm_config import validate_execution_config
+
+    validate_execution_config(layer.vllm_config, config)
+    name = config.gdn_recoverssm_backend
     if name == "tilelang" and (layer.head_k_dim, layer.head_v_dim) != (128, 128):
         raise ValueError("TileLang GDN RecoverSSM requires K=V=128")
     ops = load_gdn_recoverssm_backend(name)

@@ -512,7 +512,6 @@ class GDNRecoverSSMExecutionConfig:
     """Synchronous GDN recovery options; eager execution remains the default."""
 
     capture_commit: bool = False
-    merge_groups: bool = True
 
 
 @config
@@ -818,7 +817,10 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
+        from vllm_ascend.models.qwen_gdn_recoverssm_config import validate_execution_config
+
         vc = vllm_config
+        validate_execution_config(vc, self)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

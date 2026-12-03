@@ -1,0 +1,4 @@
+pr: 24373
+entries:
+  - category: feature
+    text: Add optional TileLang RecoverSSM integration for A5 Qwen4Exp and A3 Qwen3.5-397B, with isolated Next PLE/MTP caches, persistent PD state transfer, and opt-in synchronous recovery graphs with startup memory accounting.

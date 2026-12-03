@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Synchronous Qwen GDN recovery execution: optional group merge and graph capture.
-
-Serves all Qwen GDN RecoverSSM targets (Qwen4Exp/Next, Qwen3.6-35B-A3B,
-Qwen3.5-397B-A17B) on the caller's stream without dedicated streams or events.
-"""
+"""GDN recovery graphs: synchronous execution with startup memory accounting."""
 
 from dataclasses import dataclass, replace
 from typing import Any
@@ -17,15 +13,7 @@ from vllm_ascend.attention.gdn_recoverssm_metadata import (
     AscendGDNRecoverSSMMetadata,
     AscendGDNRecoverSSMMetadataBuilder,
 )
-from vllm_ascend.attention.recoverssm_gdn import (
-    GDNRecoverSSMCommitContext,
-    GDNRecoverSSMCommitPlan,
-    _create_conv_cache_address_stride_table,
-    _create_state_commit_cache_address_stride_table,
-    _get_shared_conv_dim_stride,
-    _inner_stride_signature,
-    _validate_layer_caches,
-)
+from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 
 
 @dataclass(frozen=True)
@@ -42,40 +30,6 @@ class GDNCommitJob:
         self.context.commit(
             accepted, self.indices, self.offsets, self.mapping, self.table, self.computed, self.block_size
         )
-
-
-def _tensor_identity(tensor: torch.Tensor | None) -> tuple | None:
-    if tensor is None:
-        return None
-    return (tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, tensor.device)
-
-
-def _same_inputs(left: GDNCommitJob, right: GDNCommitJob) -> bool:
-    # Equal geometry is insufficient: distinct cache groups can have different
-    # physical page IDs. Never compare device values through a CPU sync.
-    return (
-        left.block_size == right.block_size
-        and left.context.commit_plan.capacity == right.context.commit_plan.capacity
-        and all(
-            _tensor_identity(a) == _tensor_identity(b)
-            for a, b in zip(
-                (left.indices, left.offsets, left.mapping, left.table, left.computed),
-                (right.indices, right.offsets, right.mapping, right.table, right.computed),
-            )
-        )
-    )
-
-
-def _context_layout(context: GDNRecoverSSMCommitContext) -> tuple:
-    cache = context.layer_caches[0]
-    return (
-        context.spec_query_len,
-        context.conv_history_len,
-        cache.num_key_heads,
-        tuple((t.shape, t.dtype, t.device) for t in cache.all_pages()),
-        _inner_stride_signature(cache.checkpoint),
-        _inner_stride_signature(cache.replay),
-    )
 
 
 def commit_bucket(batch: int, capacity: int) -> int:
@@ -198,71 +152,20 @@ class GDNCommitGraph:
 
 
 class GDNCommitExecutor:
-    """Synchronous same-stream executor with optional group merging and graph replay."""
+    """Startup-only capture and same-stream replay, owned by one worker."""
 
-    def __init__(self, capacity: int, *, capture_commit: bool = False, merge_groups: bool = True):
+    def __init__(self, capacity: int):
         self.capacity = capacity
-        self.capture_commit = capture_commit
-        self.merge_groups = merge_groups
         self.graphs: dict[tuple, GDNCommitGraph] = {}
-        self.merged: dict[tuple[int, ...], GDNRecoverSSMCommitContext] = {}
-
-    def _merge_jobs(self, jobs: tuple[GDNCommitJob, ...]) -> tuple[GDNCommitJob, ...]:
-        if not self.merge_groups or len(jobs) < 2:
-            return jobs
-        groups: list[list[GDNCommitJob]] = []
-        for job in jobs:
-            for group in groups:
-                if (
-                    _same_inputs(group[0], job)
-                    and group[0].context._bind_commit is job.context._bind_commit
-                    and _context_layout(group[0].context) == _context_layout(job.context)
-                ):
-                    group.append(job)
-                    break
-            else:
-                groups.append([job])
-        result = []
-        for group in groups:
-            first = group[0]
-            if len(group) == 1:
-                result.append(first)
-                continue
-            key = tuple(id(job.context) for job in group)
-            if key not in self.merged:
-                caches = tuple(cache for job in group for cache in job.context.layer_caches)
-                history_len = _validate_layer_caches(caches, first.context.spec_query_len)
-                if len({cache.checkpoint_base_addr for cache in caches}) != len(caches):
-                    result.extend(group)
-                    continue
-                device = caches[0].checkpoint.device
-                bind_commit = first.context._bind_commit
-                merged_ctx = GDNRecoverSSMCommitContext(
-                    layer_caches=caches,
-                    commit_plan=GDNRecoverSSMCommitPlan.allocate(first.context.commit_plan.capacity, device),
-                    spec_query_len=first.context.spec_query_len,
-                    conv_history_len=history_len,
-                    conv_shared_dim_stride=_get_shared_conv_dim_stride(caches),
-                    _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(caches),
-                    _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(caches),
-                    _bind_commit=bind_commit,
-                )
-                if bind_commit is not None:
-                    merged_ctx._commit_step = bind_commit(merged_ctx)
-                self.merged[key] = merged_ctx
-            result.append(replace(first, context=self.merged[key]))
-        return tuple(result)
 
     def submit(self, jobs: tuple[GDNCommitJob, ...], accepted: torch.Tensor) -> None:
         if not jobs:
             return
-        jobs = self._merge_jobs(jobs)
-        if not self.capture_commit:
-            for job in jobs:
-                job.run(accepted)
-            return
         graph = self.graphs.get(self._graph_key(jobs, accepted))
         if graph is None:
+            # A different context/subset or metadata layout must never start a
+            # device-wide synchronize/capture in a live request. Keep the same
+            # provider and stream, and let startup diagnostics expose the miss.
             logger.warning_once("GDN recovery graph was not prepared at startup; using eager recovery")
             for job in jobs:
                 job.run(accepted)
@@ -274,6 +177,8 @@ class GDNCommitExecutor:
         capacity = min(self.capacity, *(job.context.commit_plan.capacity for job in jobs))
         if bucket is None:
             bucket = commit_bucket(max(job.indices.numel() for job in jobs), capacity)
+        # Contexts own immutable cache pointers. Values and source buffer
+        # addresses vary per step, and are copied into stable graph inputs.
         return (
             tuple(id(job.context) for job in jobs),
             bucket,
@@ -294,7 +199,6 @@ class GDNCommitExecutor:
         if not jobs:
             raise ValueError("Recovery capture needs at least one GDN group")
         self.close()
-        jobs = self._merge_jobs(jobs)
         capacity = min(self.capacity, *(job.context.commit_plan.capacity for job in jobs))
         accepted = torch.zeros(capacity, dtype=torch.int32, device=jobs[0].indices.device)
         for bucket in commit_buckets(capacity):
@@ -305,13 +209,13 @@ class GDNCommitExecutor:
 
     def close(self) -> None:
         if self.graphs:
+            # Startup/rebind/shutdown only, never the request-path fallback.
             torch.npu.synchronize()
             self.graphs.clear()
-        self.merged.clear()
 
 
 class QwenGDNRecoverSSMState(RecoverSSMState):
-    """Keep upstream recording, submitting all GDN groups synchronously."""
+    """Keep upstream recording, but submit all GDN groups as one transition."""
 
     def __init__(self, executor: GDNCommitExecutor):
         super().__init__()
@@ -383,6 +287,8 @@ def profile_gdn_recovery_memory(runner) -> int:
         return 0
     if hasattr(runner, "gdn_recovery_graph_memory_bytes"):
         return runner.gdn_recovery_graph_memory_bytes
+    # Reuse upstream cache planning and teardown, but run ONLY recovery on
+    # NULL pages. No target/draft forward or KV transfer is needed here.
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
     from vllm.v1.worker.gpu.cudagraph_utils import _teardown_profiling_state
@@ -402,6 +308,8 @@ def profile_gdn_recovery_memory(runner) -> int:
             graph_bytes = capture_gdn_recovery_graphs(runner, profile_only=True)
             torch.npu.synchronize()
             torch.npu.empty_cache()
+            # Includes temporary NULL-page/context metadata, conservatively,
+            # as well as graph-private and non-Torch allocations.
             measured = max(graph_bytes, free_before - torch.npu.mem_get_info()[0], 0)
         finally:
             try:
@@ -409,6 +317,9 @@ def profile_gdn_recovery_memory(runner) -> int:
                     executor.close()
             finally:
                 _teardown_profiling_state(runner)
+    # Match the worker's existing non-Torch estimation safety allowance.
+    # Deduct it BEFORE KV allocation; do not silently waive a later excess.
+    # The second capture runs with a different allocator/ACL/HCCL state.
     recovery_graph_safety_margin = 150 * (1 << 20)
     reserve = measured + recovery_graph_safety_margin
     runner.gdn_recovery_graph_memory_bytes = reserve
