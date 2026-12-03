@@ -7,9 +7,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
@@ -17,6 +19,7 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_groups,
     paired_sfa_pool_bytes,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def make_specs():
@@ -42,7 +45,7 @@ def make_specs():
                 cache_sparse_li_c8=True,
             )
         else:
-            specs[name + ".linear_attn"] = MambaSpec(
+            specs[name + ".linear_attn"] = LegacyMambaSpec(
                 block_size=1536,
                 shapes=((3, 4608), (12, 128, 128)),
                 dtypes=(torch.bfloat16, torch.float32),
@@ -54,6 +57,7 @@ def make_specs():
 
 def make_config():
     return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="kimi_k31"),
             hf_text_config=SimpleNamespace(model_type="kimi_linear"),
@@ -76,7 +80,8 @@ def test_token_blocks_unchanged_and_components_share_ids():
     assert {s.block_size for s in specs.values()} == {1536}
     assert {s.page_size_bytes for s in specs.values()} == {1007616, 202752}
     assert paired_sfa_pool_bytes(groups) == 29048832
-    plan = paired_sfa_cache_config(config, groups, 17556701184)
+    config.cache_config.num_gpu_blocks_override = 99
+    plan = paired_sfa_cache_config(config, groups, num_blocks=604)
     assert plan.num_blocks == 604
     backing_size = 29048832 * 604
     assert backing_size <= 17556701184
@@ -104,7 +109,7 @@ def test_paired_config_propagates_prefix_cache_retention_interval(interval):
     config = make_config()
     config.cache_config.prefix_cache_retention_interval = interval
     groups = paired_sfa_cache_groups(config, make_specs())
-    plan = paired_sfa_cache_config(config, groups, 17556701184)
+    plan = paired_sfa_cache_config(config, groups, num_blocks=604)
     assert plan.prefix_cache_retention_interval == interval
 
 
@@ -180,7 +185,7 @@ def test_dense_draft_retains_sharding_coverage_and_separate_storage(dcp_size, dc
     assert (draft_group is groups[0]) == dcp_sharded
     assert groups[1:4] == target_groups[1:]
     assert paired_sfa_pool_bytes(groups) == paired_sfa_pool_bytes(target_groups) + draft.page_size_bytes
-    plan = paired_sfa_cache_config(config, groups, 2**30)
+    plan = paired_sfa_cache_config(config, groups, num_blocks=(2**30) // paired_sfa_pool_bytes(groups))
     draft_tensor = next(tensor for tensor in plan.kv_cache_tensors if tensor.layers == [name])
     assert draft_tensor.block_stride == draft.page_size_bytes
     assert draft_tensor.offset + draft_tensor.layer_stride == draft_tensor.size
@@ -211,16 +216,21 @@ def test_paired_planner_selection_uses_outer_model_type(monkeypatch, model_type)
     monkeypatch.setattr(kv_cache_config_builder, "paired_sfa_cache_groups", paired)
     monkeypatch.setattr(kv_cache_config_builder, "get_qwen4_exp_kv_cache_groups", lambda *_: None)
     monkeypatch.setattr(kv_cache_config_builder, "group_and_unify_kv_cache_specs", lambda *_: None)
-    monkeypatch.setattr(kv_cache_config_builder, "_get_kimi_k3_dspark_mixed_kv_cache_groups", lambda *_: None)
+    monkeypatch.setattr(kv_cache_config_builder, "_get_kimi_k3_dspark_mixed_kv_cache_groups", lambda *a, **k: None)
     monkeypatch.setattr(kv_cache_config_builder.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
 
-    actual = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs)
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    actual = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, inputs)
 
     # The same hybrid cache geometry must not opt unrelated models into K3.1.
     # K3.1's nested text config still reports kimi_linear.
     selected, other = (paired, upstream) if model_type == "kimi_k31" else (upstream, paired)
-    assert actual is selected.return_value
-    selected.assert_called_once_with(config, specs)
+    if not vllm_version_is("0.34.0") and model_type == "kimi_k31":
+        assert actual == selected.return_value
+        selected.assert_called_once_with(config, specs, layer_configs=inputs)
+    else:
+        assert actual is selected.return_value
+        selected.assert_called_once_with(config, inputs)
     other.assert_not_called()
 
 
@@ -238,6 +248,7 @@ def test_generic_planner_reproduces_paired_sfa_pool_accounting():
 
     specs, config = make_specs(), make_config()
     config.model_config.max_model_len = 4096
+    config.max_in_flight_tokens = 4096
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     groups = paired_sfa_cache_groups(config, specs)
@@ -277,7 +288,7 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
     assert {spec.page_size_bytes for spec in specs.values()} == {503808, 99840}
     assert {spec.block_size for spec in specs.values()} == {768}
     assert paired_sfa_pool_bytes(groups) == 14487552
-    plan = paired_sfa_cache_config(config, groups, 115900539)
+    plan = paired_sfa_cache_config(config, groups, num_blocks=8)
     assert plan.num_blocks == 8
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {115900416}
     assert all(
@@ -312,7 +323,7 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups()
     assert {spec.page_size_bytes for spec in draft.values()} == {draft_page_bytes}
     assert paired_sfa_pool_bytes(groups) == 29048832 + 5 * draft_page_bytes == 33472512
 
-    plan = paired_sfa_cache_config(config, groups, 2 * paired_sfa_pool_bytes(groups))
+    plan = paired_sfa_cache_config(config, groups, num_blocks=2)
     assert plan.num_blocks == 2
     assert len(plan.kv_cache_tensors) == 10
     draft_tensors = plan.kv_cache_tensors[-5:]

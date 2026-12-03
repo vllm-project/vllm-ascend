@@ -327,7 +327,7 @@ Before starting the service:
         export HCCL_BUFFSIZE=1024
         export HCCL_BUFFSIZE_EP=2048
         export HCCL_CONNECT_TIMEOUT=1800
-        export HCCL_EXEC_TIMEOUT=1800
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_IF_IP=$LOCAL_IP
         export HCCL_INTRA_PCIE_ENABLE=1
         export HCCL_INTRA_ROCE_ENABLE=0
@@ -391,7 +391,7 @@ Before starting the service:
         export HCCL_BUFFSIZE=1024
         export HCCL_BUFFSIZE_EP=2048
         export HCCL_CONNECT_TIMEOUT=1800
-        export HCCL_EXEC_TIMEOUT=1800
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_IF_IP=$LOCAL_IP
         export HCCL_INTRA_PCIE_ENABLE=1
         export HCCL_INTRA_ROCE_ENABLE=0
@@ -620,6 +620,10 @@ actual workload.
 > deployment example in [Section 5](#5-online-service-deployment).
 
 ### 9.2 Tuning Guidelines
+
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 #### 9.2.1 General Tuning Reference
 

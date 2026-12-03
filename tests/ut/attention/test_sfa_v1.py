@@ -1214,7 +1214,6 @@ class TestAscendSFAImpl(TestBase):
                 output = torch.empty_like(hidden)
                 with (
                     patch.object(sfa_v1, "wait_for_kv_layer_from_connector"),
-                    patch.object(sfa_v1, "notify_kv_cache_written"),
                     patch.object(sfa_v1, "attention_transfer_window"),
                     patch.object(sfa_v1, "maybe_save_kv_layer_to_connector"),
                 ):
@@ -1942,9 +1941,11 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         impl._parallel_o_proj = None
         impl.enable_sparse_sfa_turboquant = True
         impl.turboquant = MagicMock()
+        impl.o_proj = MagicMock()
         hidden_states = torch.randn(2, 4)
 
         result = impl.forward("model.layers.0", hidden_states, (), None, output=torch.empty(2, 4))
 
         impl.turboquant._initialize.assert_called_once_with(hidden_states.device)
+        impl.o_proj.assert_not_called()
         self.assertTrue(torch.equal(result, torch.zeros(2, 4)))

@@ -38,6 +38,7 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
     is_draft_config_context,
+    validate_expert_placement_path,
 )
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
@@ -47,7 +48,6 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
-from vllm_ascend.mrv2_utils import apply_v2_model_runner_config_patch
 
 # isort: off
 from vllm_ascend.utils import (
@@ -64,17 +64,20 @@ from vllm_ascend.utils import (
     model_supports_dcp,
     model_uses_kpool_indexer,
     model_uses_sfa_sparse,
+    pad_num_tokens,
     refresh_block_size,
     update_cudagraph_capture_sizes,
     enable_sp,
+    vllm_version_is,
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
     from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 else:
     ModelConfig = None
     SpeculativeConfig = None
@@ -100,7 +103,16 @@ _MINIMAX_M3_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "stair_config"})
+QWEN_FA3_TARGETS = frozenset(
+    {
+        "Qwen3NextForCausalLM",
+        "Qwen3_5ForCausalLM",
+        "Qwen3_5MoeForCausalLM",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+    }
+)
+_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
@@ -243,6 +255,24 @@ class NPUPlatform(Platform):
     ]
 
     @classmethod
+    def supports_eplb(cls) -> bool:
+        return True
+
+    @classmethod
+    def check_and_update_eplb_config(cls, parallel_config: ParallelConfig) -> None:
+        from vllm_ascend.patch.platform.patch_eplb import select_provisional_eplb_communicator
+
+        config = parallel_config.eplb_config
+        if config.policy is None:
+            config.policy = "stair"
+        if config.policy not in ("default", "stair"):
+            raise ValueError(f"Unknown Ascend EPLB policy: {config.policy!r}")
+        if config.communicator is None:
+            select_provisional_eplb_communicator(config)
+        elif config.communicator not in ("hixl", "torch_gloo"):
+            raise ValueError(f"Ascend EPLB requires the torch_gloo or hixl communicator, got {config.communicator!r}.")
+
+    @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
         return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
@@ -295,6 +325,11 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_hisparse_backend_cls(cls) -> str:
+        from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning
+
+        # Core resolves this name on each lookup and caches instances by class name.
+        if share_host_pool_for_planning.get():
+            return "vllm_ascend.hisparse.backend.AscendSharedHostHiSparseBackend"
         return "vllm_ascend.hisparse.backend.AscendHiSparseBackend"
 
     @classmethod
@@ -572,6 +607,39 @@ class NPUPlatform(Platform):
             vllm_config.compilation_config.max_cudagraph_capture_size = reduced_cg_cap
             vllm_config.compilation_config.reduced_cg_cap = reduced_cg_cap
 
+    @classmethod
+    def apply_fault_tolerance_comm_settings(cls, parallel_config) -> None:
+        """Apply the HCCL environment overrides fault tolerance requires."""
+        # Model Runner V2 hangs with the task queue under FT; force it off.
+        os.environ["TASK_QUEUE_ENABLE"] = "0"
+        logger.warning(
+            "Fault tolerance with Model Runner V2 does not support the "
+            "task queue (TASK_QUEUE_ENABLE); forcing TASK_QUEUE_ENABLE=0."
+        )
+
+        if parallel_config.tensor_parallel_size > 1:
+            # TP>1 uses collective HCCL; disable async error handling so HCCL
+            # cannot abort the process during fault-tolerance recovery.
+            os.environ["TORCH_HCCL_ASYNC_ERROR_HANDLING"] = "0"
+
+        npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
+        env_timeouts = {
+            name: os.environ[name] for name in ("HCCL_EXEC_TIMEOUT", "HCCL_EVENT_TIMEOUT") if name in os.environ
+        }
+        if env_timeouts:
+            logger.warning(
+                "Fault tolerance: overriding HCCL timeout environment variables "
+                "%s with npu_op_timeout_seconds=%s s "
+                "(HCCL_EXEC_TIMEOUT=%s s, HCCL_EVENT_TIMEOUT=%s s).",
+                env_timeouts,
+                npu_op_timeout_seconds,
+                npu_op_timeout_seconds,
+                npu_op_timeout_seconds + 1,
+            )
+        # Keep the inner HCCL timeout lower than the outer EVENT_WAIT timeout.
+        os.environ["HCCL_EXEC_TIMEOUT"] = str(npu_op_timeout_seconds)
+        os.environ["HCCL_EVENT_TIMEOUT"] = str(npu_op_timeout_seconds + 1)
+
     def num_compute_units(cls, device_id: int = 0) -> int:
         """Return the number of Cube Cores on the NPU device.
         This is the NPU equivalent of CUDA's ``multi_processor_count``
@@ -677,7 +745,8 @@ class NPUPlatform(Platform):
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
         )
         if (
-            not cache_config.enable_prefix_caching
+            vllm_version_is("0.34.0")
+            and not cache_config.enable_prefix_caching
             and using_kv_transfer_with_hybrid
             and cache_config.mamba_cache_mode == "align"
         ):
@@ -740,21 +809,9 @@ class NPUPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        # NOTE: This still monkey-patches VllmConfig by replacing the
-        # use_v2_model_runner property (the "patch way"). It is kept here
-        # because upstream vLLM does not yet expose a platform hook to
-        # make V2 the unconditional platform default. Feature validation is
-        # left to upstream.
-        # TODO(wxsIcey): Remove this once upstream vLLM allows platforms to
-        # override the default runner selection.
-        apply_v2_model_runner_config_patch()
-
         # Lazy import vllm/vllm-ascend to avoid circular import
-        from vllm_ascend.ascend_forward_context import sync_v2_extra_kwargs
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
-
-        sync_v2_extra_kwargs(vllm_config)
 
         # 1.Configure logging
         additional_config = vllm_config.additional_config or {}
@@ -815,6 +872,7 @@ class NPUPlatform(Platform):
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
+        _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
 
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
@@ -830,8 +888,9 @@ class NPUPlatform(Platform):
         # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate SFA / DCP / KV and SP consistency (vllm_config)
-        _validate_sfa_dcp_kv_sp(vllm_config)
+        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        _validate_initial_dcp_kv_interleave(vllm_config)
+        _validate_sequence_parallelism(vllm_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -874,7 +933,6 @@ class NPUPlatform(Platform):
             get_mc2_mask,
             get_mrv2_in_profile_run,
             select_moe_comm_method,
-            sync_v2_extra_kwargs,
             use_cann_megamoe,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -889,16 +947,9 @@ class NPUPlatform(Platform):
 
         if cudagraph_runtime_mode is None:
             cudagraph_runtime_mode = CUDAGraphMode.NONE
-        sync_v2_extra_kwargs(vllm_config)
-        # TODO(Ronald1995): model runner v1 still use ascend_forward_context,
-        # when v1's forward context is refactored, we can remove this branch.
-        # Currently, model runner v2 use the new forward context.
-        # compared to v1, v2's forward context lacks some fields, such as:
-        # is_first_layer, prefetch_mlp_gate_up_proj, prefetch_mlp_gate_down_proj,
-        # prefetch_mlp_enabled, model_instance, is_draft_model.
+        # V2's forward context carries the additional fields (is_draft_model,
+        # prefetch flags, ...) consumed by the FIA/MoE graph paths.
         dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
-        if not vllm_config.use_v2_model_runner:
-            return {"dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg}
 
         # is_draft_model will be removed later, so we set it to False temporarily.
         is_draft_model = False
@@ -911,7 +962,7 @@ class NPUPlatform(Platform):
             tp_world_size = get_tensor_model_parallel_world_size()
         except AssertionError:
             # Kernel / precision tests call set_forward_context without
-            # initializing TP. Keep V1 extras there.
+            # initializing TP. Keep the minimal extras there.
             return {"dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg}
 
         # NOTE: This cannot be set using set_forward_context
@@ -1281,50 +1332,58 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     if not isinstance(eplb_config, dict):
         raise TypeError("additional_config.eplb_config must be a dictionary.")
 
-    use_v2_model_runner = bool(getattr(vllm_config, "use_v2_model_runner", False))
-    if use_v2_model_runner:
-        unsupported_eplb_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
-        stair_config = eplb_config.get("stair_config")
-        unsupported_stair_fields = (
-            sorted(set(stair_config) - _V2_STAIR_CONFIG_FIELDS) if isinstance(stair_config, dict) else []
+    unsupported_eplb_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
+    stair_config = eplb_config.get("stair_config")
+    unsupported_stair_fields = (
+        sorted(set(stair_config) - _V2_STAIR_CONFIG_FIELDS) if isinstance(stair_config, dict) else []
+    )
+    if unsupported_eplb_fields or unsupported_stair_fields:
+        ignored_fields = unsupported_eplb_fields + [f"stair_config.{field}" for field in unsupported_stair_fields]
+        logger.warning(
+            "Model Runner V2 EPLB currently supports only these parameters: "
+            "additional_config.eplb_config fields %s; stair_config fields %s. "
+            "The following parameters are unsupported and will be ignored: %s.",
+            sorted(_V2_EPLB_CONFIG_FIELDS),
+            sorted(_V2_STAIR_CONFIG_FIELDS),
+            ignored_fields,
         )
-        if unsupported_eplb_fields or unsupported_stair_fields:
-            ignored_fields = unsupported_eplb_fields + [f"stair_config.{field}" for field in unsupported_stair_fields]
-            logger.warning(
-                "Model Runner V2 EPLB currently supports only these parameters: "
-                "additional_config.eplb_config fields %s; stair_config fields %s. "
-                "The following parameters are unsupported and will be ignored: %s.",
-                sorted(_V2_EPLB_CONFIG_FIELDS),
-                sorted(_V2_STAIR_CONFIG_FIELDS),
-                ignored_fields,
-            )
-            eplb_config = {key: value for key, value in eplb_config.items() if key in _V2_EPLB_CONFIG_FIELDS}
-            if isinstance(stair_config, dict):
-                eplb_config["stair_config"] = {
-                    key: value for key, value in stair_config.items() if key in _V2_STAIR_CONFIG_FIELDS
-                }
-            additional_config = dict(additional_config)
-            additional_config["eplb_config"] = eplb_config
-            vllm_config.additional_config = additional_config
-        if os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1") or os.getenv(
-            "EXPERT_MAP_RECORD", "false"
-        ).lower() in ("true", "1"):
-            logger.warning(
-                "DYNAMIC_EPLB and EXPERT_MAP_RECORD are Model Runner V1 controls and are ignored by "
-                "Model Runner V2. Use --enable-eplb and --eplb-config for MRv2; "
-                "additional_config.eplb_config supports only %s.",
-                sorted(_V2_EPLB_CONFIG_FIELDS),
-            )
-        load_collection_phase = eplb_config.get("load_collection_phase", "all")
-        # Disabled drafts inherit this target-only setting but never collect
-        # EPLB load. Keep target validation strict and preserve other checks.
-        if (
-            load_collection_phase != "all"
-            and not vllm_config.parallel_config.enable_eplb
-            and not is_draft_config_context()
-        ):
-            raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
-        if vllm_config.parallel_config.enable_eplb:
+        eplb_config = {key: value for key, value in eplb_config.items() if key in _V2_EPLB_CONFIG_FIELDS}
+        if isinstance(stair_config, dict):
+            eplb_config["stair_config"] = {
+                key: value for key, value in stair_config.items() if key in _V2_STAIR_CONFIG_FIELDS
+            }
+        additional_config = dict(additional_config)
+        additional_config["eplb_config"] = eplb_config
+        vllm_config.additional_config = additional_config
+    mode = eplb_config.get("mode", "dynamic")
+    if mode not in ("dynamic", "static"):
+        raise ValueError("additional_config.eplb_config.mode must be 'dynamic' or 'static'.")
+    if mode != "dynamic" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
+        raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+    load_collection_phase = eplb_config.get("load_collection_phase", "all")
+    # Disabled drafts inherit this target-only setting but never collect
+    # EPLB load. Keep target validation strict and preserve other checks.
+    if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
+        raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+    expert_placement_path = eplb_config.get("expert_placement_path")
+    if expert_placement_path is not None:
+        eplb_config["expert_placement_path"] = validate_expert_placement_path(
+            expert_placement_path,
+            "additional_config.eplb_config.expert_placement_path",
+        )
+        if not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
+            raise ValueError("additional_config.eplb_config.expert_placement_path requires --enable-eplb.")
+    elif mode == "static" and vllm_config.parallel_config.enable_eplb:
+        raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
+    if vllm_config.parallel_config.enable_eplb:
+        if vllm_config.parallel_config.enable_elastic_ep:
+            raise ValueError("EPLB is not supported with elastic EP on Ascend.")
+        if mode == "static":
+            vllm_config.parallel_config.eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
+            load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
+            if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
+                raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
+        else:
             upstream_eplb_config = vllm_config.parallel_config.eplb_config
             if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
                 raise ValueError(
@@ -1339,15 +1398,19 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                     "action: forcing asynchronous EPLB."
                 )
                 upstream_eplb_config.use_async = True
-            if vllm_config.parallel_config.enable_elastic_ep:
-                raise ValueError("Async EPLB is not supported with elastic EP on Ascend.")
-    elif {"load_collection_phase", "stair_config"} & eplb_config.keys():
+
+
+def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    if (
+        getattr(envs_vllm, "VLLM_RELOAD_MODE", None) == "direct"
+        and ascend_config.enable_fused_mc2
+        and vllm_config.model_config is not None
+        and vllm_config.model_config.is_moe
+    ):
         raise ValueError(
-            "stair_config and load_collection_phase are only supported by Model Runner V2; "
-            "use eplb_heat_collection_stage with Model Runner V1."
+            "Direct weight reload does not support fused MC2 or MegaMoE. "
+            "Set enable_fused_mc2=0 or use VLLM_RELOAD_MODE=layerwise."
         )
-    elif vllm_config.parallel_config.enable_eplb:
-        raise ValueError("Upstream EPLB is only supported by Model Runner V2 on Ascend.")
 
 
 def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
@@ -1385,6 +1448,7 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             )
 
     _validate_kv_load_failure_policy(vllm_config)
+    _validate_mooncake_connector_v1_role(vllm_config)
 
     # short_request_first_config requires FCFS and excludes batch-job and
     # kv-consumer paths. When profiling-chunk is also enabled, the profiling
@@ -1478,9 +1542,9 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
     # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
     ftpc = ascend_config.finegrained_tp_config
-    if offload_missing and (ftpc.oproj_tensor_parallel_size > 1 or ftpc.mlp_tensor_parallel_size > 1):
+    if offload_missing and ftpc.requires_graph(vllm_config):
         raise AssertionError(
-            "oproj_tensor_parallel_size / mlp_tensor_parallel_size require PreemptOffloadConnector "
+            "Fine-grained projection / MLP TP require PreemptOffloadConnector "
             "(via MultiConnector): a preempted request must not return to the prefill node, "
             "whose recomputed KV loses precision."
         )
@@ -1493,6 +1557,36 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
         if getattr(vllm_config.model_config, "is_hybrid", False):
             raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+
+
+def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
+    """MooncakeConnectorV1 does not support kv_role='kv_both'.
+
+    Its worker branches on exact role strings, so kv_both silently starts only
+    the receive thread and prefill-to-decode KV transfer never happens.
+    Fail fast instead of degrading silently.
+    """
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None:
+        return
+
+    # MultiConnector children carry their own kv_role; the top-level role is
+    # not passed down, so inspect children as well (mirrors
+    # AscendKVPPConfig.validate).
+    if kv_transfer_config.kv_connector == "MultiConnector":
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        connectors = extra_config.get("connectors", [])
+    else:
+        connectors = [{"kv_connector": kv_transfer_config.kv_connector, "kv_role": kv_transfer_config.kv_role}]
+    for connector in connectors:
+        if connector.get("kv_connector") == "MooncakeConnectorV1" and connector.get("kv_role") == "kv_both":
+            raise ValueError(
+                "MooncakeConnectorV1 does not support kv_role='kv_both': "
+                "only the receive thread would be started and "
+                "prefill-to-decode KV transfer would silently never happen. "
+                "Use kv_role='kv_producer' on prefill engines and "
+                "kv_role='kv_consumer' on decode engines."
+            )
 
 
 def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -1528,11 +1622,8 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
         spec_config = vllm_config.speculative_config
         mixed_mode = CUDAGraphMode.NONE if xlite_config.full_mode else compilation_config.cudagraph_mode.mixed_mode()
         # TODO(SijieFu): properly resolve cudagraph_mode when xlite is enabled
-        decode_mode = (
-            CUDAGraphMode.NONE
-            if spec_config is None or vllm_config.use_v2_model_runner
-            else compilation_config.cudagraph_mode.decode_mode()
-        )
+        # V2 always uses NONE for the decode graph mode in this path.
+        decode_mode = CUDAGraphMode.NONE
         if not decode_mode or mixed_mode == decode_mode:
             compilation_config.cudagraph_mode = cudagraph_mode = mixed_mode
         else:
@@ -1591,6 +1682,7 @@ def _setup_compile_backend(
     cudagraph mode does not support them. Writes back into additional_config
     for workers.
     """
+    from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 
@@ -1624,63 +1716,63 @@ def _setup_compile_backend(
 
     # Recompute cudagraph sizes before extending splitting_ops (honors the
     # current max / size inputs after the mode adjustments above).
+    scheduler_config = vllm_config.scheduler_config
+    logical_max_num_tokens = scheduler_config.max_num_batched_tokens
+    max_num_tokens = pad_num_tokens(logical_max_num_tokens, vllm_config, enable_shared_expert_dp)
+    if max_num_tokens > logical_max_num_tokens:
+        if scheduler_config.max_num_scheduled_tokens is None:
+            scheduler_config.max_num_scheduled_tokens = logical_max_num_tokens
+        scheduler_config.max_num_batched_tokens = max_num_tokens
+
     compilation_config.cudagraph_num_of_warmups = 1
     vllm_config._set_cudagraph_sizes()
-    additional_config = vllm_config.additional_config or {}
-    requires_tp_aligned_capture_sizes = enable_sp(vllm_config) or enable_shared_expert_dp
-    if (
-        vllm_config.parallel_config.tensor_parallel_size > 1
-        and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-        and not vllm_config.model_config.enforce_eager
-        and requires_tp_aligned_capture_sizes
-    ):
-        # Upstream resolves prefill tokens and decode requests separately.
-        # The TP token-layout restriction applies to the prefill grid; keep
-        # the resolved decode request grid used by the graph managers intact.
+    if compilation_config.cudagraph_mode != CUDAGraphMode.NONE and not vllm_config.model_config.enforce_eager:
         prefill_sizes = compilation_config.prefill_cudagraph_capture_token_sizes
-        original_sizes = prefill_sizes if prefill_sizes is not None else compilation_config.cudagraph_capture_sizes
-        tp_size = vllm_config.parallel_config.tensor_parallel_size
-        sp_aclgraph_sizes = [size for size in original_sizes if size % tp_size == 0]
-        if not sp_aclgraph_sizes:
-            raise AssertionError(
-                f"cudagraph_capture_sizes {original_sizes} does not contain"
-                f"values that are multiples of tp_size "
-                f"{vllm_config.parallel_config.tensor_parallel_size}"
-            )
+        original_sizes = list(
+            prefill_sizes if prefill_sizes is not None else compilation_config.cudagraph_capture_sizes or []
+        )
+        padded_sizes = [pad_num_tokens(size, vllm_config, enable_shared_expert_dp) for size in original_sizes]
+        if padded_sizes != original_sizes:
+            capture_sizes = sorted({size for size in padded_sizes if size <= max_num_tokens})
+            if not capture_sizes:
+                raise AssertionError(
+                    f"cudagraph_capture_sizes {original_sizes} cannot be aligned "
+                    f"to tp_size {vllm_config.parallel_config.tensor_parallel_size}"
+                )
 
-        if prefill_sizes is not None:
-            compilation_config.prefill_cudagraph_capture_token_sizes = sp_aclgraph_sizes
-            compilation_config.max_prefill_cudagraph_capture_tokens = sp_aclgraph_sizes[-1]
-            # Re-record the token union from the resolved split grids. Keeping
-            # a legacy-only list (e.g. [4] with one decode request) makes the
-            # engine handshake's config re-entry reject the derived sizes.
-            vllm_config._split_cudagraph_capture_sizes(
-                False, vllm_config.get_decode_cudagraph_query_lens(vllm_config.uniform_decode_query_len)
-            )
-            compilation_config.post_init_cudagraph_sizes()
-        elif len(sp_aclgraph_sizes) != len(original_sizes):
-            # Match max_cudagraph_capture_size with the valid max size to avoid
-            # initialization error of vllm server.
-            compilation_config.max_cudagraph_capture_size = sp_aclgraph_sizes[-1]
-            compilation_config.cudagraph_capture_sizes = sp_aclgraph_sizes
-            update_cudagraph_capture_sizes(vllm_config, sp_aclgraph_sizes)
+            if prefill_sizes is not None:
+                compilation_config.prefill_cudagraph_capture_token_sizes = capture_sizes
+                compilation_config.max_prefill_cudagraph_capture_tokens = capture_sizes[-1]
+                vllm_config._split_cudagraph_capture_sizes(
+                    False,
+                    vllm_config.get_decode_cudagraph_query_lens(vllm_config.uniform_decode_query_len),
+                )
+                compilation_config.post_init_cudagraph_sizes()
+            else:
+                compilation_config.cudagraph_capture_sizes = capture_sizes
+                compilation_config.max_cudagraph_capture_size = capture_sizes[-1]
+                update_cudagraph_capture_sizes(vllm_config, capture_sizes)
 
     # Get custom compile backend for graph fusion
     compilation_config.oot_compiler = compile_backend
     compilation_config.use_inductor = False
-    if compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
+    graph_mode = compilation_config.cudagraph_mode
+    if graph_mode == CUDAGraphMode.NONE:
         compilation_config.mode = CompilationMode.NONE
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
-    elif compilation_config.cudagraph_mode.requires_piecewise_compilation():
+    elif is_breakable_cudagraph_enabled(compilation_config):
+        # Breakable splits graphs at runtime, so only the compiled path configures FX splits.
+        return
+    elif graph_mode.requires_piecewise_compilation():
         # Our is_cuda_alike is False so we cannot reuse the assertion of upstream
-        if compilation_config.mode != CompilationMode.VLLM_COMPILE and not envs_vllm.VLLM_USE_BREAKABLE_CUDAGRAPH:
+        if compilation_config.mode != CompilationMode.VLLM_COMPILE:
             raise AssertionError(
                 "Compilation mode should be CompilationMode.VLLM_COMPILE "
                 "when cudagraph_mode piecewise cudagraphs is used, "
                 "cudagraph_mode=%s",
-                compilation_config.cudagraph_mode,
+                graph_mode,
             )
         compilation_config.set_splitting_ops_for_v1(
             all2all_backend=vllm_config.parallel_config.all2all_backend,
@@ -1700,11 +1792,11 @@ def _setup_compile_backend(
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.
-    elif compilation_config.cudagraph_mode.has_full_cudagraphs():
+    elif graph_mode.has_full_cudagraphs():
         # Don't split the FX graph for static kernel; it would compile multiple times.
         compilation_config.splitting_ops = []
     else:
-        logger.info("cudagraph_mode %s is unsupported on NPU; falling back to NONE.", compilation_config.cudagraph_mode)
+        logger.info("cudagraph_mode %s is unsupported on NPU; falling back to NONE.", graph_mode)
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         compilation_config.mode = CompilationMode.NONE
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
@@ -1815,64 +1907,160 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     )
 
 
-def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
+def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
+    transfer_config = vllm_config.kv_transfer_config
+    return (
+        getattr(vllm_config.model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
+        and vllm_config.cache_config.cache_dtype == "fp8"
+        and transfer_config is not None
+        and transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
+    )
+
+
+def _apply_legacy_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
+    # TODO: When upstream removes --dcp-kv-cache-interleave-size, remove this
+    # helper and the legacy field check in allows_dcp_kv_interleave_auto_resolution().
     parallel_config = vllm_config.parallel_config
-    cache_config = vllm_config.cache_config
-    model_config = vllm_config.model_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        parallel_config.decode_context_parallel_size <= 1
+        or kv_transfer_config is None
+        or not kv_transfer_config.is_kv_transfer_instance
+    ):
+        return
+
+    # Match EngineCore's precedence for an explicitly set legacy value.
+    legacy_interleave = parallel_config.dcp_kv_cache_interleave_size
+    if legacy_interleave > 1 and legacy_interleave != parallel_config.cp_kv_cache_interleave_size:
+        parallel_config.cp_kv_cache_interleave_size = legacy_interleave
+        logger.warning_once(
+            "cp_kv_cache_interleave_size is overridden by dcp_kv_cache"
+            "_interleave_size. And dcp-kv-cache-interleave-size will be "
+            "deprecated when PCP is fully supported."
+        )
+
+
+def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None:
+    _apply_legacy_dcp_kv_interleave(vllm_config)
+    parallel_config = vllm_config.parallel_config
+    kv_transfer_config = vllm_config.kv_transfer_config
 
     use_dcp = parallel_config.decode_context_parallel_size > 1
-    use_sparse = model_uses_sfa_sparse(model_config)
-    # Hybrid Kimi enlarges manager blocks to hold KDA state pages. The
-    # Mooncake pull path transfers kernel blocks and retains the DCP token
-    # interleave; changing that interleave after worker initialization would
-    # reinterpret the already allocated block tables.
-    interleave = parallel_config.cp_kv_cache_interleave_size
+    use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
+    # Consecutive KV tokens assigned to one DCP rank before switching ranks.
+    cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+    interleave_hint = (
+        "Set --cp-kv-cache-interleave-size to the final KV cache block size "
+        "or omit it to use that size automatically. "
+        "Remove the legacy --dcp-kv-cache-interleave-size if set."
+    )
+
+    # Hybrid Kimi can use larger KV manager blocks to fit KDA state pages.
+    # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
+    # may be smaller than the manager block. It must divide the manager
+    # block size and be a multiple of the kernel block size.
     hybrid_kernel_interleave = (
-        getattr(model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
-        and vllm_config.use_v2_model_runner
-        and cache_config.cache_dtype == "fp8"
-        and vllm_config.kv_transfer_config is not None
-        and vllm_config.kv_transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
-        and interleave > 0
-        and cache_config.block_size % interleave == 0
+        _uses_kimi_fp8_mooncake(vllm_config)
+        and cp_kv_cache_interleave_size > 0
+        and block_size % cp_kv_cache_interleave_size == 0
     )
     if use_dcp and hybrid_kernel_interleave:
         from vllm.v1.worker.utils import select_common_block_size
 
         from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 
-        kernel_block_size = select_common_block_size(cache_config.block_size, [AscendSFABackend])
-        if interleave % kernel_block_size:
+        kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
+        if cp_kv_cache_interleave_size % kernel_block_size:
             raise ValueError(
-                "Mooncake local DCP interleave must be a positive multiple of the kernel block size: "
-                f"interleave={interleave}, kernel_block_size={kernel_block_size}"
+                "Mooncake DCP requires the interleave size to divide the KV cache block size "
+                "and be a positive multiple of the kernel block size. "
+                f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}, "
+                f"kernel_block_size={kernel_block_size}. {interleave_hint}"
             )
     if (
-        vllm_config.kv_transfer_config is not None
-        and cache_config.block_size != parallel_config.cp_kv_cache_interleave_size
+        kv_transfer_config is not None
+        and block_size != cp_kv_cache_interleave_size
         and use_dcp
         and not hybrid_kernel_interleave
     ):
-        raise AssertionError(
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size}) "
-            f"and block_size({cache_config.block_size}) "
-            "needs to be equal if DCP is enabled in P/D disaggregate and kv pool scenario."
+        raise ValueError(
+            "DCP with P/D disaggregation or KV pooling requires the interleave size "
+            "to match the KV cache block size. "
+            f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
 
-    if (
-        use_sparse
-        and use_dcp
-        and parallel_config.cp_kv_cache_interleave_size != cache_config.block_size
-        and not hybrid_kernel_interleave
-    ):
+    if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size})"
-            f" == block_size({cache_config.block_size}). "
-            f"Override cp_kv_cache_interleave_size to {cache_config.block_size}."
+            f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size})"
+            f" == block_size({block_size}). "
+            f"Override cp_kv_cache_interleave_size to {block_size}."
         )
-        vllm_config.parallel_config.cp_kv_cache_interleave_size = cache_config.block_size
+        parallel_config.cp_kv_cache_interleave_size = block_size
 
+
+def allows_dcp_kv_interleave_auto_resolution(vllm_config: VllmConfig) -> bool:
+    """Return whether this configuration allows automatic DCP interleave resolution.
+
+    This stays true after the interleave is resolved so workers can sync the
+    final value to draft configs. The legacy setting must be at its default.
+    """
+    transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer_config is None or not transfer_config.is_kv_transfer_instance:
+        return False
+
+    parallel_config = vllm_config.parallel_config
+    return (
+        parallel_config.decode_context_parallel_size > 1
+        and parallel_config._allow_auto_resolve_cp_interleave_size
+        and parallel_config.dcp_kv_cache_interleave_size == 1
+    )
+
+
+def adjust_dcp_kv_cache_interleave_size(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> None:
+    """Fill the default DCP KV cache interleave from the global cache groups."""
+    if (
+        not kv_cache_groups
+        or not allows_dcp_kv_interleave_auto_resolution(vllm_config)
+        or vllm_config.parallel_config.cp_kv_cache_interleave_size != 1
+    ):
+        return
+
+    # Prefer groups that participate in prefix caching. Main stores the
+    # block size and the prefix-cache policy directly on the group.
+    if vllm_version_is("0.34.0"):
+        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+        from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+
+        specs = [group.kv_cache_spec for group in kv_cache_groups]
+        specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
+        block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
+        block_size = min(block_sizes or [spec.block_size for spec in specs])
+    else:
+        block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
+        block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    if block_size != 1:
+        logger.info_once(
+            "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
+            block_size,
+        )
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = block_size
+
+
+def _validate_initial_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
+    # KV cache grouping fills the omitted interleave from the final block size.
+    skip_initial_validation = (
+        vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
+        and allows_dcp_kv_interleave_auto_resolution(vllm_config)
+    )
+    if not skip_initial_validation:
+        validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
+
+
+def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
     if enable_sp(vllm_config):
         if vllm_config.parallel_config.tensor_parallel_size <= 1:
             raise AssertionError("Sequence parallelism is only supported when tp_size > 1.")
@@ -2059,7 +2247,7 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
-    """Select optional FA3 for compatible MiniMax, Step5, or local GLM DFlash2 attention."""
+    """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.FLASH_ATTN_NPU_3
     ):
@@ -2081,7 +2269,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     )
     if config is None or config.model_config is None:
         return False
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config)):
+    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(
         config,
@@ -2114,6 +2302,24 @@ def _uses_minimax_fa3(config) -> bool:
         and getattr(spec, "method", None) in ("dspark",)
         and bool(draft_architectures.intersection(architectures))
         and bool(_MINIMAX_M3_ARCHITECTURES.intersection(getattr(target_hf, "architectures", None) or ()))
+    )
+
+
+def _uses_qwen_fa3(config: VllmConfig) -> bool:
+    from vllm.compilation import backends
+
+    architectures = config.model_config.hf_config.architectures or ()
+    if (
+        FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
+        or QWEN_FA3_TARGETS.isdisjoint(architectures)
+    ):
+        return False
+    # DFlash keeps the target model config while loading the draft.
+    spec = config.speculative_config
+    return (
+        backends.model_tag in ("backbone", "dflash_head")
+        and spec.method == "dflash"
+        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
     )
 
 
@@ -2296,12 +2502,6 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
 
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
-    if not vllm_config.use_v2_model_runner and parallel_config.prefill_context_parallel_size > 1:
-        raise ValueError(
-            "PCP (Prefill Context Parallelism) is not supported by vLLM Ascend. "
-            "Please set --prefill-context-parallel-size to 1. "
-            f"Got prefill_context_parallel_size={parallel_config.prefill_context_parallel_size}."
-        )
 
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
     if kvpp_config.size > 1:

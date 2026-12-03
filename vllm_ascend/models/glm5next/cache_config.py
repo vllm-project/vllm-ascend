@@ -16,25 +16,25 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
 
 # Both supported versions expose planning helpers in kv_cache_planning.
-from vllm.v1.core.kv_cache_planning import (
-    create_kv_cache_group_specs,
-    may_override_num_blocks,
-)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    create_legacy_cache_groups as create_kv_cache_group_specs,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
-    get_storage_block_size,
 )
 
 
@@ -121,7 +121,7 @@ def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> None:
         max(_unpadded_page_size(spec) for spec in small_candidates),
     )
     scale_alignments = tuple(
-        get_storage_block_size(spec) * get_dtype_size(spec.scale_dtype)
+        spec.num_states * get_dtype_size(spec.scale_dtype)
         for spec in indexer_specs
         if isinstance(spec, AscendMLAAttentionSpec) and spec.scale_dim
     )
@@ -231,7 +231,10 @@ def _get_glm5_next_cache_layout(
             mamba_groups.append(group)
             continue
         if not isinstance(group_spec, UniformTypeKVCacheSpecs):
-            if not _is_glm5_next_spec(group_spec):
+            # The native group view can represent identical tail layers with one spec.
+            if _is_glm5_next_tail_spec(group_spec):
+                tail_groups.append(group)
+            elif not _is_glm5_next_spec(group_spec):
                 draft_groups.append(group)
             continue
 
@@ -261,9 +264,9 @@ def _get_glm5_next_cache_layout(
     full_group = full_groups[0]
     tail_group = tail_groups[0]
     assert isinstance(full_group.kv_cache_spec, UniformTypeKVCacheSpecs)
-    assert isinstance(tail_group.kv_cache_spec, UniformTypeKVCacheSpecs)
     full_specs = full_group.kv_cache_spec.kv_cache_specs
-    tail_specs = tail_group.kv_cache_spec.kv_cache_specs
+    tail_spec = tail_group.kv_cache_spec
+    tail_layouts = tail_spec.kv_cache_specs.values() if isinstance(tail_spec, UniformTypeKVCacheSpecs) else (tail_spec,)
     mla_names = _sorted_layer_names(
         [name for name in full_group.layer_names if _is_glm5_next_main_spec(full_specs[name])]
     )
@@ -286,7 +289,7 @@ def _get_glm5_next_cache_layout(
         group.kv_cache_spec.page_size_bytes for group in mamba_groups
     }
     small_page_sizes = {spec.page_size_bytes for spec in full_specs.values() if _is_glm5_next_indexer_spec(spec)} | {
-        spec.page_size_bytes for spec in tail_specs.values()
+        spec.page_size_bytes for spec in tail_layouts
     }
     if len(main_page_sizes) != 1 or len(small_page_sizes) != 1:
         raise ValueError("GLM-Next cache specs were not aligned to two physical page sizes.")
@@ -410,7 +413,7 @@ def get_glm5_next_pool_bytes_per_block(groups: list[KVCacheGroupSpec]) -> int:
 def get_glm5_next_kv_cache_config(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroupSpec],
-    available_memory: int,
+    num_blocks: int,
 ) -> KVCacheConfig:
     """Describe one standard unpacked tensor per physical cache slot."""
 
@@ -418,8 +421,6 @@ def get_glm5_next_kv_cache_config(
     if layout is None:
         raise ValueError("Expected GLM-Next cache groups.")
 
-    bytes_per_block = get_glm5_next_pool_bytes_per_block(groups)
-    num_blocks = may_override_num_blocks(vllm_config, max(available_memory // bytes_per_block, 0))
     tensors: list[KVCacheTensor] = []
 
     def make_tensor(size: int, layer_names: list[str], page_size: int) -> KVCacheTensor:

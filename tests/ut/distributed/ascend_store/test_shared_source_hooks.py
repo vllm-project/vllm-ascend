@@ -39,9 +39,11 @@ def hook_scope(root, *, composite=True):
         "get_kv_transfer_group": lambda: root,
         "has_kv_transfer_group": Mock(return_value=True),
         "is_v1_kv_transfer_group": Mock(return_value=True),
+        "record_attention_load_kv": Mock(),
     }
     for name in (
         "_kv_layer_transfer_connectors",
+        "_supports_attention_prefetch_gate",
         "wait_for_kv_layer_from_connector",
         "maybe_save_kv_layer_to_connector",
     ):
@@ -166,7 +168,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
         self.assertEqual(events, [])
 
     def test_standard_connector_drives_full_sparse_sequence(self):
-        worker, store, _ = make_shared_worker(self, bounded=True, draft=True)
+        worker, store, _ = make_shared_worker(self, bounded=True, draft=True, mark_dspark_draft=False)
         meta = metadata(worker)
         conn = AscendStoreConnector.__new__(AscendStoreConnector)
         conn.use_layerwise = conn.can_put = True
