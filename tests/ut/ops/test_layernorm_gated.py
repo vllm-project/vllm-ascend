@@ -78,7 +78,7 @@ class SelectorTests(unittest.TestCase):
                 self.select(639, width, ub_bytes=393216),
             )
 
-    def test_grouped_inputs_never_enter_the_optimization(self):
+    def test_grouped_inputs_use_adaptive_base_without_hoist(self):
         m = self.mod
         for rows in (65, 65536):
             for width in (128, 192):
@@ -94,7 +94,7 @@ class SelectorTests(unittest.TestCase):
                                 base_eligible=True,
                                 hoist_eligible=True,
                             ),
-                            m.LaunchSpec("FT_BASE", 64),
+                            m.LaunchSpec("FT_BASE", 16),
                         )
 
     def test_runtime_core_count_scales_the_common_boundary(self):
@@ -230,8 +230,29 @@ class SelectorTests(unittest.TestCase):
         m = self.mod
         for rows, expected in ((262144, 1), (262145, 64)):
             self.assertEqual(self.select(rows, 8192), m.LaunchSpec("FT_BASE", expected))
-        self.assertFalse(m._offsets_fit((1 << 31) + 1, 128, 16, (0, 0)))
-        self.assertFalse(m._offsets_fit(1, 1 << 32, 1, (0, 0)))
+        self.assertFalse(m._offsets_fit((1 << 31) + 1, 128, 16, (0, 0), group_size=128, ngroups=1))
+        self.assertFalse(m._offsets_fit(1, 1 << 32, 1, (0, 0), group_size=1 << 32, ngroups=1))
+
+    def test_grouped_offsets_include_padded_groups_and_statistics(self):
+        m = self.mod
+        limit = (1 << 31) - 1
+        # Parameter offsets must include the last group, even with zero strides.
+        groups = (limit - 255) // 192 + 1
+        self.assertTrue(m._offsets_fit(1, 256, 1, (0, 0), group_size=192, ngroups=groups))
+        self.assertFalse(m._offsets_fit(1, 256, 1, (0, 0), group_size=192, ngroups=groups + 1))
+        # Group-major statistics can overflow while all data/parameter offsets fit.
+        self.assertTrue(m._offsets_fit(1 << 30, 1, 16, (0, 0), group_size=1, ngroups=2))
+        self.assertFalse(m._offsets_fit((1 << 30) + 1, 1, 16, (0, 0), group_size=1, ngroups=2))
+        # A G1 data offset can fit while G2's final padded columns do not.
+        stride = (limit - 255) // 63
+        self.assertTrue(m._offsets_fit(60, 256, 16, (stride, stride), group_size=192, ngroups=1))
+        self.assertFalse(m._offsets_fit(60, 256, 16, (stride, stride), group_size=192, ngroups=2))
+        # Default strides describe the full row, not just one group's width.
+        rows = limit // (192 * 2) + 1
+        self.assertEqual(
+            m._select_layernorm_launch(rows, 192, 2, 40, ub_bytes=196608, base_eligible=True, hoist_eligible=True),
+            m.LaunchSpec("FT_BASE", 64),
+        )
 
     def test_invalid_shape_and_resource_inputs_fail_closed(self):
         m = self.mod
@@ -824,7 +845,7 @@ class WrapperRouteTests(unittest.TestCase):
             for rows, columns, group_size, kernel, block_m, norm_before_gate, rms in (
                 (288, 128, None, "_layer_norm_fwd_1pass_kernel_npu", 16, True, False),
                 (289, 128, None, "_layer_norm_fwd_persistent_hoist_kernel_npu", 32, False, True),
-                (65, 256, 128, "_layer_norm_fwd_1pass_kernel_npu", 64, False, False),
+                (65, 256, 128, "_layer_norm_fwd_1pass_kernel_npu", 16, False, False),
             ):
                 for activation, expected in (("swish", 0), ("sigmoid", 1)):
                     with self.subTest(rows=rows, activation=activation, before=norm_before_gate, rms=rms):
@@ -859,7 +880,7 @@ class WrapperRouteTests(unittest.TestCase):
         finally:
             _unload_layernorm_fakes(saved)
 
-    def test_grouped_baseline_launch_needs_no_initialized_resource_getters(self):
+    def test_grouped_fallback_preserves_unknown_property_behavior(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         state["vector_cores"] = None
         state["ub_size"] = None
@@ -908,10 +929,41 @@ class WrapperRouteTests(unittest.TestCase):
                             else:
                                 self.assertEqual(result[1].shape, (groups * rows,))
                             self.assertEqual(result[2].shape, (groups * rows,))
-            self.assertEqual(state["getter_calls"], 0)
-            self.assertEqual(state["ub_getter_calls"], 0)
+            self.assertEqual(state["getter_calls"], len(launches))
+            self.assertEqual(state["ub_getter_calls"], len(launches))
         finally:
             _unload_layernorm_fakes(saved)
+
+
+class GroupedWrapperTests(unittest.TestCase):
+    def test_initialized_grouped_public_route_and_group_major_shapes(self):
+        layer, state, launches, saved = _load_layernorm_with_fakes(
+            real_utils=True, device_properties={"num_aicore": 20, "num_vectorcore": 40, "max_shared_mem": 1}
+        )
+        self.addCleanup(_unload_layernorm_fakes, saved)
+        utils = sys.modules["vllm_ascend.ops.triton.triton_utils"]
+        utils.init_device_properties_triton()
+        for rows, rms, post in ((60, True, False), (60, False, True), (639, True, True)):
+            x = _FakeTensor((rows, 384), "bfloat16", row_stride=400)
+            z = _FakeTensor(x.shape, x.dtype, row_stride=416)
+            out = _FakeTensor(x.shape, x.dtype, row_stride=432)
+            weight = _FakeTensor((384,), "float32")
+            bias = None if rms else _FakeTensor((384,), x.dtype)
+            result = layer.layer_norm_fwd_npu(
+                x, weight, bias, 1e-6, z=z, out=out, group_size=192, is_rms_norm=rms, norm_before_gate=post
+            )
+            name, grid, args, kw = launches[-1]
+            self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
+            self.assertEqual(grid, ((rows + 15) // 16, 2))
+            self.assertEqual((kw["BLOCK_M"], kw["BLOCK_N"]), (16, 256))
+            self.assertEqual(args[7:13], (400, 432, 416, rows, 192, 1e-6))
+            self.assertIs(result[0], out)
+            self.assertEqual(result[2].shape, (2 * rows,))
+            self.assertEqual(result[1] is None, rms)
+            if not rms:
+                self.assertEqual(result[1].shape, (2 * rows,))
+        self.assertEqual(state["property_queries"], 1)
+        self.assertEqual(state["hardware_checks"], 1)
 
 
 class DevicePropertyTests(unittest.TestCase):

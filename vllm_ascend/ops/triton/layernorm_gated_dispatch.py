@@ -104,17 +104,19 @@ def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, h
     return None
 
 
-def _offsets_fit(M, bn, bm, row_strides):
+def _offsets_fit(M, bn, bm, row_strides, *, group_size, ngroups):
     if bm is None:
         return False
     last_row = ((M + bm - 1) // bm) * bm - 1
-    # Statistics use row indices; parameters use column indices. Include masked
-    # lanes and actual operand strides, not just the logical tensor's last element.
+    # Every BASE program owns one group. Bound its parameter/data group offset
+    # and group-major statistics, including masked row/column lanes.
+    last_column = (ngroups - 1) * group_size + bn - 1
+    last_statistic = (ngroups - 1) * M + last_row
     return (
-        last_row <= _MAX_I32_OFFSET
-        and bn - 1 <= _MAX_I32_OFFSET
+        last_statistic <= _MAX_I32_OFFSET
+        and last_column <= _MAX_I32_OFFSET
         and all(
-            type(stride) is int and stride >= 0 and last_row * stride + bn - 1 <= _MAX_I32_OFFSET
+            type(stride) is int and stride >= 0 and last_row * stride + last_column <= _MAX_I32_OFFSET
             for stride in row_strides
         )
     )
@@ -144,7 +146,7 @@ def _select_layernorm_launch(
     """Qualify modes, estimate each tile independently, then apply one workload rule."""
     _validate_inputs(M, N_group, ngroups, runtime_p, ub_bytes)
     fallback = LaunchSpec("FT_BASE", 64)
-    if ngroups != 1 or runtime_p is None or ub_bytes is None or ub_bytes < CALIBRATED_UB_BYTES:
+    if runtime_p is None or ub_bytes is None or ub_bytes < CALIBRATED_UB_BYTES:
         return fallback
     if type(element_size) is not int or element_size not in (2, 4):
         return fallback
@@ -152,16 +154,18 @@ def _select_layernorm_launch(
     bn = 1 << (N_group - 1).bit_length()
     if not base_eligible:
         return fallback
-    strides = (N_group,) * (3 if has_gate else 2) if row_strides is None else row_strides
+    strides = (ngroups * N_group,) * (3 if has_gate else 2) if row_strides is None else row_strides
     if len(strides) != (3 if has_gate else 2):
         raise DispatchConfigError("row strides must describe x, out and the optional gate")
 
     base_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=False)
     hoist_bm = (
-        _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True) if hoist_eligible else None
+        _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
+        if hoist_eligible and ngroups == 1
+        else None
     )
-    if not _offsets_fit(M, bn, base_bm, strides):
+    if not _offsets_fit(M, bn, base_bm, strides, group_size=N_group, ngroups=ngroups):
         return fallback
-    if not _offsets_fit(M, bn, hoist_bm, strides):
+    if not _offsets_fit(M, bn, hoist_bm, strides, group_size=N_group, ngroups=ngroups):
         hoist_bm = None
     return _select_full_tile_launch(M, runtime_p, base_bm, hoist_bm)

@@ -240,7 +240,7 @@ def layer_norm_fwd_npu(
     ub_bytes = None
     base_eligible = False
     hoist_eligible = False
-    if ngroups == 1 and getattr(getattr(x, "device", None), "type", None) == "npu":
+    if getattr(getattr(x, "device", None), "type", None) == "npu":
         # Read existing caches only: detected UB or the established default for
         # runtime-validated A2/A3 devices can qualify an adaptive route.
         runtime_p = get_vectorcore_num(allow_uninitialized=True)
@@ -259,7 +259,7 @@ def layer_norm_fwd_npu(
         )
         # Both routes share dtype qualification; the selector independently
         # checks each resource estimate and padded offsets, without width lists.
-        hoist_eligible = base_eligible
+        hoist_eligible = base_eligible and ngroups == 1
 
     if out is not None:
         assert out.shape == x.shape

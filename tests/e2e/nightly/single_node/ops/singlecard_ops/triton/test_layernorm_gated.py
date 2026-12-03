@@ -756,3 +756,60 @@ def test_layer_norm_fwd_npu_rejects_invalid_group_size():
 
     with pytest.raises(AssertionError):
         layer_norm_fwd_npu(x, weight, None, 1e-5, group_size=6)
+
+
+@pytest.mark.parametrize("is_rms_norm,norm_before_gate", [(True, False), (True, True), (False, False), (False, True)])
+@torch.inference_mode()
+def test_grouped_adaptive_base_distinct_parameters(is_rms_norm, norm_before_gate, monkeypatch):
+    """Grouped N192 must use BASE16 and preserve distinct group parameters/stats."""
+    qualified_ub = get_ub_size_bytes(require_known_capacity=True)
+    if qualified_ub is None or qualified_ub < 192 * 1024:
+        pytest.skip("Requires qualified UB capacity of at least 192 KiB")
+    torch.manual_seed(42)
+    rows, group_size, groups = 60, 192, 2
+    columns = groups * group_size
+    padded = not is_rms_norm and norm_before_gate
+    x_storage = torch.randn((rows, columns + (16 if padded else 0)), device=DEVICE, dtype=torch.bfloat16)
+    z_storage = torch.randn((rows, columns + (32 if padded else 0)), device=DEVICE, dtype=torch.bfloat16)
+    x, z = x_storage[:, :columns], z_storage[:, :columns]
+    weight = torch.cat([torch.full((group_size,), value) for value in (0.5, 1.5)]).to(DEVICE, torch.bfloat16)
+    bias = (
+        None
+        if is_rms_norm
+        else torch.cat([torch.full((group_size,), value) for value in (-0.25, 0.75)]).to(DEVICE, torch.bfloat16)
+    )
+    originals = [value.clone() for value in (x_storage, z_storage, weight)]
+    bias_before = bias.clone() if bias is not None else None
+    out_storage = torch.full((rows, columns + 48), 123.0, device=DEVICE, dtype=x.dtype) if padded else None
+    out = out_storage[:, :columns] if out_storage is not None else None
+    recorder = _KernelLaunchRecorder(layernorm_gated._layer_norm_fwd_1pass_kernel_npu)
+    monkeypatch.setattr(layernorm_gated, "_layer_norm_fwd_1pass_kernel_npu", recorder)
+    actual = layer_norm_fwd_npu(
+        x,
+        weight,
+        bias,
+        1e-6,
+        z=z,
+        out=out,
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=is_rms_norm,
+    )
+    expected = layer_norm_gated_ref(x, weight, bias, 1e-6, z, group_size, norm_before_gate, is_rms_norm)
+    assert recorder.grids == [(4, 2)]
+    assert recorder.launch_kwargs[0]["BLOCK_M"] == 16
+    assert recorder.launch_kwargs[0]["BLOCK_N"] == 256
+    assert_reference_accuracy(actual[0], expected[0])
+    assert_reference_accuracy(actual[2], expected[2])
+    assert actual[2].shape == (groups * rows,)
+    if is_rms_norm:
+        assert actual[1] is None
+    else:
+        assert_reference_accuracy(actual[1], expected[1])
+    for value, original in zip((x_storage, z_storage, weight), originals):
+        assert torch.equal(value, original)
+    if bias is not None:
+        assert torch.equal(bias, bias_before)
+    if out_storage is not None:
+        assert actual[0].data_ptr() == out.data_ptr()
+        assert torch.all(out_storage[:, columns:] == 123.0)
