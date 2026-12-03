@@ -297,6 +297,58 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(mock_comm.fused_experts.call_args.kwargs["fused_experts_input"], mock_fused_input)
         self.assertTrue(torch.equal(output, expected_output))
 
+    def test_gmm_tuning_config_uses_per_expert_token_estimate(self):
+        group_list = torch.ones(self.experts, dtype=torch.int64)
+        captured = {}
+
+        hidden = torch.zeros(64, self.input_size, dtype=torch.int8)
+        mlp_gmm1 = SimpleNamespace(
+            hidden_states=hidden,
+            dynamic_scale=None,
+            layer=torch.nn.Module(),
+            activation="silu",
+            activation_situ_beta=None,
+            activation_situ_linear_beta=None,
+            swiglu_limit=0.0,
+        )
+        w1 = [torch.zeros(self.experts, self.input_size, self.output_size, dtype=torch.int8)]
+        w1_scale = [torch.zeros(self.experts, self.output_size, dtype=torch.float32)]
+
+        def fake_gmm1(**kwargs):
+            captured["gmm1"] = kwargs["tuning_config"]
+            return torch.zeros(64, self.output_size // 2, dtype=torch.int8), torch.zeros(64)
+
+        with (
+            patch.object(self.quant_method, "_quant_hidden_states", return_value=(hidden, torch.zeros(64))),
+            patch.object(self.quant_method, "_get_mlp_weights", return_value=(w1, w1_scale, None, None)),
+            patch.object(self.quant_method, "_get_mlp_scale_bias", return_value=(None, None)),
+            patch.object(self.quant_method, "_maybe_convert_group_list", return_value=(group_list, 1)),
+            patch("vllm_ascend.quantization.methods.w4a8.w4a8.dispose_tensor"),
+            patch("torch.ops._C_ascend", SimpleNamespace(grouped_matmul_swiglu_quant_v2=fake_gmm1)),
+        ):
+            self.quant_method.apply_gmm1_act_quant(mlp_gmm1)
+
+        hidden_gmm2 = torch.zeros(37, self.output_size // 2, dtype=torch.int8)
+        mlp_gmm2 = SimpleNamespace(layer=torch.nn.Module())
+        w2 = [torch.zeros(self.experts, self.output_size // 2, self.input_size, dtype=torch.int8)]
+        w2_scale = [torch.zeros(self.experts, self.input_size, dtype=torch.float32)]
+
+        def fake_gmm2(**kwargs):
+            captured["gmm2"] = kwargs["tuning_config"]
+            return [torch.zeros(37, self.input_size, dtype=torch.bfloat16)]
+
+        with (
+            patch.object(self.quant_method, "_get_mlp_weights", return_value=(None, None, w2, w2_scale)),
+            patch.object(self.quant_method, "_get_mlp_scale_bias", return_value=(None, None)),
+            patch.object(self.quant_method, "_maybe_convert_group_list", return_value=(group_list, 1)),
+            patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_grouped_matmul", side_effect=fake_gmm2),
+        ):
+            self.quant_method.apply_gmm2(mlp_gmm2, hidden_gmm2, torch.zeros(37))
+
+        # 64 routed tokens over 8 experts -> 8 per expert; 37 -> ceil(37 / 8) = 5.
+        self.assertEqual(captured["gmm1"], [8, self.experts])
+        self.assertEqual(captured["gmm2"], [5])
+
 
 class TestAscendW4A8DynamicLinearMethod(unittest.TestCase):
     def setUp(self):
