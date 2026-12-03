@@ -112,6 +112,18 @@ option and add the connector:
 The 8 GiB Host pool per tensor-parallel rank stores target DSA pages. The KeyPool index and KDA state stay
 on device and keep the existing MTP5 cache lifecycle.
 
+#### GLM-5.3-Flash on A3
+
+Use the [A3 single-node recipe](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-5-1-a3)
+with Model Runner V2, INT8 main KV, the hybrid KV cache manager and one rank
+for each of DP, PP, PCP and DCP. Keep the recipe's MTP5 configuration. Enable
+HiSparse with BF16 pooled indexer keys and a local MemFabric Host pool.
+
+```bash
+--attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":false}}' \
+--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8,"transfer_backend":"memfabric"}}'
+```
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
