@@ -107,7 +107,7 @@ separate images.
     server.
 
     ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export IMAGE=quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
     export MODEL_ROOT="/data/weights"
 
     docker pull "$IMAGE"
