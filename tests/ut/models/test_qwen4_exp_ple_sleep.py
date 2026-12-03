@@ -61,11 +61,15 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         torch.nn.Module.__init__(self)
         self.config = SimpleNamespace(hc_per_branch_norm=True, hc_lowrank=4, rms_norm_eps=1e-6)
         self.hc_count, self.hc_lowrank, self.hidden_size, self.use_combine = 2, 4, 8, use_combine
+        self.pad_size = 10 if use_combine else 0
         self.hc_norm = torch.nn.RMSNorm(16, dtype=torch.bfloat16)
         setattr(self, "input_mix_weight_down_block_inject" if use_combine else "input_mix_weight_down", down)
         self.input_mix_weight_up = up
 
-    with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
+    with (
+        patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init),
+        patch.object(down, "shard_ids", (0, 1), create=True),
+    ):
         module = AscendTextGatedResidual()
 
     assert down.skip_weight_nz_conversion and up.skip_weight_nz_conversion
@@ -100,10 +104,14 @@ def test_textgr_disabled_preserves_nz_conversion():
         torch.nn.Module.__init__(self)
         self.config = SimpleNamespace(hc_per_branch_norm=False, hc_lowrank=4, rms_norm_eps=1e-6)
         self.use_combine = True
+        self.pad_size = 10
         self.input_mix_weight_down_block_inject = down
         self.input_mix_weight_up = up
 
-    with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
+    with (
+        patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init),
+        patch.object(down, "shard_ids", (0, 1), create=True),
+    ):
         module = AscendTextGatedResidual()
 
     assert module._textgr_enabled is False

@@ -650,11 +650,6 @@ def _leg(
         )
         if vllm_version_is("0.34.0"):
             kwargs["mamba_cache_mode"] = "align"
-        elif use_pool:
-            # Main requires prefix caching to allocate transferable Mamba
-            # states. Disable the local lookups and writes in the scheduler.
-            kwargs["enable_prefix_caching"] = True
-            kwargs["scheduler_cls"] = PoolOnlyAsyncScheduler
         if use_pool:
             if backend == "mooncake":
                 # Official A2 pool environment (KV pool guide): A2 (and A3 on
