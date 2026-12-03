@@ -1,0 +1,7 @@
+pr: 24508
+entries:
+  - category: performance
+    text: >-
+      Layerwise AscendStore KV pooling now shares replicated cache-object writes
+      across PCP ranks, reducing the write volume concentrated on PCP rank 0
+      while retaining per-layer transfers. No configuration changes are required.
