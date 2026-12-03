@@ -18,8 +18,16 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
+import torch.nn as nn
+from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
+from vllm_ascend.models.qwen4_exp.input_adapter import (
+    Qwen4ExpPreparedInputAdapter,
+)
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
@@ -36,6 +44,99 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     """
 
     _skip_spec_cpu_length_sync: bool
+    ngram_context: torch.Tensor
+    ple_query_start_loc: torch.Tensor
+
+    def __init__(
+        self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
+    ) -> None:
+        super().__init__(vllm_config, model, encoder_cache, device)
+        if self.uses_ngram_embedding:
+            # MRV2 constructs model state inside the discardable weights pool.
+            # Expose immutable PLE offsets to the worker's level-2 buffer backup.
+            model.register_buffer("_qwen4_exp_ngram_context_offsets", self.ngram_context_offsets, persistent=False)
+        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
+        if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            # DualChunkSwap can put two segments of each request on one rank.
+            capacity = 2 * self.max_num_reqs
+            self.ngram_context = self.ngram_context.new_full(
+                (capacity, self.ngram_context_len), self.ngram_eos_token_id
+            )
+            self.ple_query_start_loc = self.ple_query_start_loc.new_zeros(capacity + 1)
+        self._remote_ple_layers = []
+        from .ple_embedding import AscendPLEHostEmbedding, shared_ple_config
+
+        shared = shared_ple_config(vllm_config)
+        if shared is not None and shared.backend != "a3":
+            for layer in model.modules():
+                embedding = getattr(layer, "ngram_embedding", None)
+                if isinstance(embedding, AscendPLEHostEmbedding):
+                    embedding.bind_preparation()
+                    self._remote_ple_layers.append(layer)
+
+    def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
+        model_inputs = super().prepare_inputs(input_batch, req_states)
+        # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
+        # same positions passed to forward to avoid a replay-unsafe QSA gather.
+        positions = model_inputs.get("positions", input_batch.positions)
+        self.qsa_prepared_input_adapter.prepare_positions(positions, input_batch.num_tokens_after_padding)
+        if getattr(self, "_remote_ple_layers", ()):
+            from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
+
+            for layer in self._remote_ple_layers:
+                if input_batch.num_reqs == 0:
+                    layer.ngram_embedding.clear_prepared_rows()
+                    continue
+                ids = ple_ngram_ids(
+                    input_ids=input_batch.input_ids,
+                    query_start_loc=model_inputs["query_start_loc"],
+                    ngram_context=model_inputs["ngram_context"],
+                    layer_multipliers=layer.layer_multipliers,
+                    ngram_heads_vocab_sizes=layer.ngram_heads_vocab_sizes,
+                    ngram_heads_offsets=layer.ngram_heads_offsets,
+                    eos_token_id=layer.eos_token_id,
+                    heads_per_ngram=layer.heads_per_ngram,
+                )
+                layer.ngram_embedding.prepare_rows(ids)
+        return model_inputs
+
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        positions = model_inputs.get("positions")
+        if positions is not None:
+            self.qsa_prepared_input_adapter.prepare_positions(positions, num_tokens)
+        for layer in self._remote_ple_layers:
+            layer.ngram_embedding.clear_prepared_rows()
+        return model_inputs
+
+    def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        metadata = super().prepare_attn(*args, **kwargs)
+        cudagraph_mode = kwargs.get("cudagraph_mode")
+        if cudagraph_mode is None and len(args) > 1:
+            cudagraph_mode = args[1]
+        self.qsa_prepared_input_adapter.prepare_attention_metadata(
+            metadata,
+            full_graph=cudagraph_mode == CUDAGraphMode.FULL,
+        )
+        return metadata
+
+    def _uses_global_mamba_pcp(self) -> bool:
+        return True
+
+    def _prepare_ngram_context(self, input_batch, req_states):
+        if input_batch.pcp is None or getattr(input_batch, "is_dummy", False):
+            return super()._prepare_ngram_context(input_batch, req_states)
+        num_reqs = input_batch.num_reqs
+        context = self.ngram_context[: input_batch.num_reqs_after_padding]
+        context.fill_(self.ngram_eos_token_id)
+        if num_reqs:
+            # Each local segment starts at its own position in the request.
+            starts = input_batch.seq_lens[:num_reqs] - input_batch.query_start_loc[: num_reqs + 1].diff()
+            indices = starts.long().unsqueeze(1) + self.ngram_context_offsets
+            requests = input_batch.idx_mapping[:num_reqs].long().unsqueeze(1)
+            history = req_states.all_token_ids.gpu[requests, indices.clamp_min(0)]
+            context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
+        return context
 
     def initialize_spec_cpu_length_sync(self, runner: Any) -> None:
         """Bind length consumers once, after target and draft KV initialization."""

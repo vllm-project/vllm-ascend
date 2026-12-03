@@ -85,9 +85,9 @@ def test_step_runs_sync_inside_inference_mode():
     # Inner placement: the wave sync executes inside the inference-mode context.
     assert runner.seen_inference_mode is True
     assert getattr(runner, _PENDING_SO_ATTR) is so
-    guard.sync_for_step.assert_called_once_with(scheduler_output=so, has_scheduled_tokens=True)
+    guard.begin_wave.assert_called_once_with(scheduler_output=so, has_scheduled_tokens=True)
     # No-sample step (execute_model_state stays None) flushes end-of-wave.
-    guard.end_of_wave_sync.assert_called_once_with(has_scheduled_tokens=False)
+    guard.end_of_wave.assert_called_once_with(has_scheduled_tokens=False)
 
 
 def test_step_idle_scheduler_never_arms():
@@ -96,7 +96,7 @@ def test_step_idle_scheduler_never_arms():
     so = _scheduler_output(total=0)
 
     runner.execute_model(so)
-    guard.sync_for_step.assert_called_once_with(scheduler_output=so, has_scheduled_tokens=False)
+    guard.begin_wave.assert_called_once_with(scheduler_output=so, has_scheduled_tokens=False)
 
 
 def test_step_skips_flush_when_sample_phase_will_run():
@@ -105,7 +105,7 @@ def test_step_skips_flush_when_sample_phase_will_run():
     runner.execute_model_state = object()  # sample_tokens will pop it
 
     runner.execute_model(_scheduler_output())
-    guard.end_of_wave_sync.assert_not_called()
+    guard.end_of_wave.assert_not_called()
 
 
 def test_step_flushes_dummy_wave_even_with_state():
@@ -114,7 +114,7 @@ def test_step_flushes_dummy_wave_even_with_state():
     runner.execute_model_state = object()  # dummy waves never reach sample_tokens
 
     runner.execute_model(_scheduler_output(), dummy_run=True)
-    guard.end_of_wave_sync.assert_called_once_with(has_scheduled_tokens=False)
+    guard.end_of_wave.assert_called_once_with(has_scheduled_tokens=False)
 
 
 def test_step_reads_positional_dummy_run():
@@ -124,7 +124,7 @@ def test_step_reads_positional_dummy_run():
 
     # MRV2 signature: (scheduler_output, intermediate_tensors, dummy_run, ...)
     runner.execute_model(_scheduler_output(), None, True)
-    guard.end_of_wave_sync.assert_called_once_with(has_scheduled_tokens=False)
+    guard.end_of_wave.assert_called_once_with(has_scheduled_tokens=False)
 
 
 def test_step_flushes_on_body_exception():
@@ -133,7 +133,7 @@ def test_step_flushes_on_body_exception():
 
     with pytest.raises(RuntimeError):
         runner.execute_model(_scheduler_output())
-    guard.end_of_wave_sync.assert_called_once_with(has_scheduled_tokens=False)
+    guard.end_of_wave.assert_called_once_with(has_scheduled_tokens=False)
 
 
 def test_step_guardless_keeps_bare_path():
@@ -175,13 +175,13 @@ def test_idle_step_syncs_without_arming():
     assert worker.execute_dummy_batch() == "done"
     assert worker.body_ran
     # Dummy waves never burn manual_dump and carry no scheduler_output.
-    guard.sync_for_step.assert_called_once_with(has_scheduled_tokens=False)
+    guard.begin_wave.assert_called_once_with(has_scheduled_tokens=False)
 
 
 def test_idle_step_propagates_sync_failure():
     """Idle sync is a lockstep gate — do not soft-fail (matches busy path)."""
     guard = _active_guard()
-    guard.sync_for_step.side_effect = RuntimeError("boom")
+    guard.begin_wave.side_effect = RuntimeError("boom")
     worker = _IdleWorker(SimpleNamespace(runtime_guard=guard))
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -204,7 +204,7 @@ def test_worker_dummy_batch_uses_idle_decorator():
     assert len(fns) == 1
     assert _decorator_names(fns[0]) == ["runtime_guard_idle_step"]
     # The lockstep sync itself lives in the hook, not in the worker body.
-    assert "rg.sync_for_step" not in src
+    assert "rg.begin_wave" not in src
 
 
 class _SampleRunner:
@@ -243,8 +243,8 @@ def test_step_fully_off_skips_sync_shells():
 
     assert runner.execute_model(_scheduler_output()) == "output"
     assert runner.body_ran
-    guard.sync_for_step.assert_not_called()
-    guard.end_of_wave_sync.assert_not_called()
+    guard.begin_wave.assert_not_called()
+    guard.end_of_wave.assert_not_called()
 
 
 def test_idle_step_fully_off_skips_sync():
@@ -253,7 +253,7 @@ def test_idle_step_fully_off_skips_sync():
     worker = _IdleWorker(SimpleNamespace(runtime_guard=guard))
 
     assert worker.execute_dummy_batch() == "done"
-    guard.sync_for_step.assert_not_called()
+    guard.begin_wave.assert_not_called()
 
 
 def test_sample_tokens_orchestrates_guard_around_body():
@@ -278,6 +278,59 @@ def test_sample_tokens_orchestrates_guard_around_body():
         "use_async": False,
         "accepted_token_nums_fn": None,
     }
+
+
+def test_sample_tokens_without_execute_state_ignores_previous_pcp_batch():
+    guard = _active_guard()
+    guard.runtime_config.detector_get.return_value = False
+    guard.needs_sample_phase_hooks.return_value = False
+    runner = _SampleRunner(guard)
+    runner.execute_model_state = None
+    runner.pcp_manager = SimpleNamespace(_sampling_global_batch=SimpleNamespace(req_ids=["previous"]))
+    results = []
+
+    def run_phase(sample_fn, **kwargs):
+        result = sample_fn()
+        results.append(result)
+        return result
+
+    guard.run_sample_phase.side_effect = run_phase
+    # The parent sample_tokens returns None immediately when there is no execute state.
+    sample = runtime_guard_sample_tokens(lambda self, grammar_output: None)
+    assert sample(runner, None) is None
+    assert results[0].req_ids_output_copy == []
+    assert results[0].input_batch is None
+
+
+def test_resolve_sampling_input_batch_prefers_pcp_sampling_global():
+    """Last-PP PCP: use restored sampling batch, not the peeked local partition."""
+    from vllm_ascend.observability.runtime_guard.hooks import _resolve_sampling_input_batch
+
+    local = SimpleNamespace(req_ids=["local_only"])
+    global_batch = SimpleNamespace(req_ids=["g0", "g1"])
+    # Fake PCP with SimpleNamespace (not MagicMock) so the real resolve path is exercised.
+    runner = SimpleNamespace(
+        pcp_manager=SimpleNamespace(_sampling_global_batch=global_batch, global_batch=global_batch)
+    )
+    assert _resolve_sampling_input_batch(runner, local) is global_batch
+    assert _resolve_sampling_input_batch(SimpleNamespace(pcp_manager=None), local) is local
+
+
+def test_resolve_sampling_input_batch_refuses_pcp_local_fallback():
+    """PCP without sampling/global view must not silently use peeked local ids."""
+    from vllm_ascend.observability.runtime_guard.hooks import _resolve_sampling_input_batch
+
+    local = SimpleNamespace(req_ids=["local_only"])
+    runner = SimpleNamespace(
+        pcp_manager=SimpleNamespace(_sampling_global_batch=None, global_batch=None),
+        input_batch=SimpleNamespace(req_ids=["runner_local"]),
+    )
+    assert _resolve_sampling_input_batch(runner, local) is None
+    # No PCP: peeked is the real sampling batch.
+    assert _resolve_sampling_input_batch(SimpleNamespace(pcp_manager=None), local) is local
+    # No PCP and no peek: fall back to runner.input_batch.
+    runner_only = SimpleNamespace(pcp_manager=None, input_batch=SimpleNamespace(req_ids=["from_runner"]))
+    assert _resolve_sampling_input_batch(runner_only, None) is runner_only.input_batch
 
 
 def test_sample_tokens_guardless_keeps_bare_path():

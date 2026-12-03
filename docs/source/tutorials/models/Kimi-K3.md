@@ -32,7 +32,8 @@ Refer to [feature guide](../../user_guide/feature_guide/index.md) to get the fea
 
 | Weight Version | Hardware Requirements | Download Links | Notes |
 | --- | --- | --- | --- |
-| `Kimi-K3-w4a8` (W4A8) | • Mixed deployment: 4 × 950DT products (8 devices per node), 4 × Atlas 800I A3 (64GB × 16 per node), or 8 × Atlas 800I A2 (64GB × 8 per node).<br>• PD deployment: 8 × 950DT products or 8 × Atlas 800I A3. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8) | Target model quantized with ModelSlim W4A8. See [Section 5](#5-online-service-deployment) for deployment topologies and configurations. |
+| `Kimi-K3-w4a8` (W4A8) | • Mixed deployment: 4 × Atlas 800I A3 (64GB × 16 per node) or 8 × Atlas 800I A2 (64GB × 8 per node).<br>• PD deployment: 8 × Atlas 800I A3. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8) | Target model quantized with ModelSlim W4A8. See [Section 5](#5-online-service-deployment) for deployment topologies and configurations. |
+| `Kimi-K3-w4a8-mxfp-QuaRot` (W4A8 MXFP) | 950DT products (8 devices per node).<br>• Mixed deployment: 4 nodes.<br>• PD deployment: 8 nodes. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot) | Target model with W4A8 MXFP quantization and QuaRot rotation. |
 | `Kimi-K3-DSpark-MLA-NPU` | Atlas 800I A3 | [ModelScope](https://modelscope.cn/models/Eco-Tech/Kimi-K3-DSpark-MLA-NPU) | Draft model for DSpark speculative decoding; further trained by Ant Group. Download in addition to the target model. |
 | `Kimi-K3-DSpark-Block5` | 950DT products | [ModelScope](https://modelscope.cn/models/Inferact/Kimi-K3-DSpark-Block5) | Draft model for DSpark speculative decoding. Download in addition to the target model. |
 
@@ -48,6 +49,8 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 ### 4.1 Docker Image Installation
 
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
 Select an image based on your host operating system and start it on every node. For more container options, refer to [installation requirements](../../getting_started/installation.md#installation-requirements).
 
 === "950DT products"
@@ -59,24 +62,11 @@ Select an image based on your host operating system and start it on every node. 
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
         docker run --rm \
+            -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name vllm-ascend \
             --shm-size=1g \
             --net=host \
-            --privileged=true \
-            --device /dev/davinci0 \
-            --device /dev/davinci1 \
-            --device /dev/davinci2 \
-            --device /dev/davinci3 \
-            --device /dev/davinci4 \
-            --device /dev/davinci5 \
-            --device /dev/davinci6 \
-            --device /dev/davinci7 \
-            --device /dev/davinci_manager \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v /root/.cache:/root/.cache \
             -it $IMAGE bash
         ```
@@ -86,24 +76,11 @@ Select an image based on your host operating system and start it on every node. 
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5-openeuler
         docker run --rm \
+            -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name vllm-ascend \
             --shm-size=1g \
             --net=host \
-            --privileged=true \
-            --device /dev/davinci0 \
-            --device /dev/davinci1 \
-            --device /dev/davinci2 \
-            --device /dev/davinci3 \
-            --device /dev/davinci4 \
-            --device /dev/davinci5 \
-            --device /dev/davinci6 \
-            --device /dev/davinci7 \
-            --device /dev/davinci_manager \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v /root/.cache:/root/.cache \
             -it $IMAGE bash
         ```
@@ -119,35 +96,11 @@ Select an image based on your host operating system and start it on every node. 
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
         docker run --rm \
+            -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name vllm-ascend \
             --shm-size=1g \
             --net=host \
-            --privileged=true \
-            --device /dev/davinci0 \
-            --device /dev/davinci1 \
-            --device /dev/davinci2 \
-            --device /dev/davinci3 \
-            --device /dev/davinci4 \
-            --device /dev/davinci5 \
-            --device /dev/davinci6 \
-            --device /dev/davinci7 \
-            --device /dev/davinci8 \
-            --device /dev/davinci9 \
-            --device /dev/davinci10 \
-            --device /dev/davinci11 \
-            --device /dev/davinci12 \
-            --device /dev/davinci13 \
-            --device /dev/davinci14 \
-            --device /dev/davinci15 \
-            --device /dev/davinci_manager \
-            --device /dev/devmm_svm \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v /root/.cache:/root/.cache \
             -it $IMAGE bash
         ```
@@ -157,35 +110,11 @@ Select an image based on your host operating system and start it on every node. 
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler
         docker run --rm \
+            -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name vllm-ascend \
             --shm-size=1g \
             --net=host \
-            --privileged=true \
-            --device /dev/davinci0 \
-            --device /dev/davinci1 \
-            --device /dev/davinci2 \
-            --device /dev/davinci3 \
-            --device /dev/davinci4 \
-            --device /dev/davinci5 \
-            --device /dev/davinci6 \
-            --device /dev/davinci7 \
-            --device /dev/davinci8 \
-            --device /dev/davinci9 \
-            --device /dev/davinci10 \
-            --device /dev/davinci11 \
-            --device /dev/davinci12 \
-            --device /dev/davinci13 \
-            --device /dev/davinci14 \
-            --device /dev/davinci15 \
-            --device /dev/davinci_manager \
-            --device /dev/devmm_svm \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v /root/.cache:/root/.cache \
             -it $IMAGE bash
         ```
@@ -201,27 +130,11 @@ Select an image based on your host operating system and start it on every node. 
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
         docker run --rm \
+            -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name vllm-ascend \
             --shm-size=1g \
             --net=host \
-            --privileged=true \
-            --device /dev/davinci0 \
-            --device /dev/davinci1 \
-            --device /dev/davinci2 \
-            --device /dev/davinci3 \
-            --device /dev/davinci4 \
-            --device /dev/davinci5 \
-            --device /dev/davinci6 \
-            --device /dev/davinci7 \
-            --device /dev/davinci_manager \
-            --device /dev/devmm_svm \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v /root/.cache:/root/.cache \
             -it $IMAGE bash
         ```
@@ -231,27 +144,11 @@ Select an image based on your host operating system and start it on every node. 
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-openeuler
         docker run --rm \
+            -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name vllm-ascend \
             --shm-size=1g \
             --net=host \
-            --privileged=true \
-            --device /dev/davinci0 \
-            --device /dev/davinci1 \
-            --device /dev/davinci2 \
-            --device /dev/davinci3 \
-            --device /dev/davinci4 \
-            --device /dev/davinci5 \
-            --device /dev/davinci6 \
-            --device /dev/davinci7 \
-            --device /dev/davinci_manager \
-            --device /dev/devmm_svm \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v /root/.cache:/root/.cache \
             -it $IMAGE bash
         ```
@@ -262,15 +159,15 @@ Select an image based on your host operating system and start it on every node. 
 
 If you don't want to use the docker image as above, you can also build all from source:
 
-- Install `vllm-ascend` from source, refer to [installation](../../getting_started/installation.md).
+- Install `vllm-ascend` from source; refer to [installation](../../getting_started/installation.md).
 
 If you want to deploy multi-node environment, you need to set up environment on each node.
 
-Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsing are registered by vLLM-Ascend. Use a vLLM and vLLM-Ascend source revision that matches the validated version in this document.
+Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsing are registered by vLLM Ascend. Use a vLLM and vLLM Ascend source revision that matches the validated version in this document.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-The A2 capabilities have not changed in this release and remain consistent with **vLLM-Ascend 0.23.0**; no iterative updates have been made.
+The A2 capabilities have not changed in this release and remain consistent with **vLLM Ascend 0.23.0**; no iterative updates have been made.
 
 ### 5.1 Mixed Prefill/Decode Deployment
 
@@ -469,7 +366,7 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
     The validated mixed deployment uses four Atlas 800I A3 (64GB × 16) nodes. vLLM data parallelism spans the four nodes, each node runs one DP rank, and tensor parallelism uses all 16 NPUs in the node. The resulting topology is DP4/TP16/EP64.
 
-    On Atlas 800I A3, a mixed Prefill/Decode deployment follows the Prefill execution mode. HCCL therefore uses AICPU by default; leave `HCCL_OP_EXPANSION_MODE` unset.
+    On Atlas 800I A3, a mixed Prefill/Decode deployment follows the Prefill execution mode. HCCL therefore uses AI CPU by default; leave `HCCL_OP_EXPANSION_MODE` unset.
 
     Kimi K3 on Atlas 800I A3 does not support jemalloc.
 
@@ -795,7 +692,7 @@ The A2 capabilities have not changed in this release and remain consistent with 
     | `--data-parallel-size 8`       | Creates eight global DP ranks across eight nodes.                               |
     | `--data-parallel-size-local 1` | Runs one DP rank on the current node.                                           |
     | `--language-model-only`        | Disables the multimodal encoder for this validated A2 baseline.                 |
-    | `--max-model-len 262144`       | Sets a 256K combined input and output context limit.                            |
+    | `--max-model-len 262144`       | Sets a 256k combined input and output context limit.                            |
     | `--compilation-config`         | Uses `FULL_DECODE_ONLY` graph replay with capture sizes `1`, `2`, `4`, and `8`. |
     | `--additional-config`          | Enables NPU graph execution and CPU binding while keeping FlashComm1 disabled.  |
 
@@ -803,13 +700,13 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
 ### 5.2 Basic Eight-Node PD Separation Deployment
 
-The validated PD separation topology uses eight nodes: four Prefill nodes and four Decode nodes. 950DT products uses DP1/TP8/PP4 on Prefill with layer partition `24,24,24,21`, and DP4/TP8 on Decode. Atlas 800I A3 uses DP1/TP16/PP4 on Prefill with layer partition `25,25,24,19`, and DP4/TP16 on Decode.
+The validated PD separation example uses one Prefill (P) instance on P0–P3 and one Decode (D) instance on D0–D3, with four nodes per instance and eight nodes in total. The example uses a 1:1 ratio. Choose the number of Prefill and Decode instances independently to match your workload. 950DT products uses DP1/TP8/PP4 on Prefill with layer partition `24,24,24,21`, and DP4/TP8 on Decode. Atlas 800I A3 uses DP1/TP16/PP4 on Prefill with layer partition `25,25,24,19`, and DP4/TP16 on Decode.
 
 Refer to [PD Disaggregation with Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
 
 Please refer to the [KV Cache Pool (Ascend Store) Deployment Guide](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html) for the KV Cache Pool startup method and the Mooncake configuration file.
 
-On 950DT products, use CCU communication on both Prefill and Decode by setting `HCCL_OP_EXPANSION_MODE="CCU_SCHED"`, with `HCCL_BUFFSIZE=800`. On A3, Prefill uses AICPU by default, so leave `HCCL_OP_EXPANSION_MODE` unset in the Prefill command; Decode uses `HCCL_OP_EXPANSION_MODE=AIV`. Both A3 roles use `HCCL_BUFFSIZE=1024`.
+On 950DT products, use CCU communication on both Prefill and Decode by setting `HCCL_OP_EXPANSION_MODE="CCU_SCHED"`, with `HCCL_BUFFSIZE=800`. On A3, Prefill uses AI CPU by default, so leave `HCCL_OP_EXPANSION_MODE` unset in the Prefill command; Decode uses `HCCL_OP_EXPANSION_MODE=AIV`. Both A3 roles use `HCCL_BUFFSIZE=1024`.
 
 This deployment supports DSpark speculative decoding. Select the DSpark checkpoint for your platform from [Section 3.1](#31-model-weight), and configure the same draft-model path and `num_speculative_tokens` on both Prefill and Decode nodes. The configuration uses draft TP8 on 950DT products or draft TP16 on A3, greedy drafting, and seven speculative tokens. On both platforms, Prefill keeps eager execution, while Decode sets the draft model's `enforce_eager` to `false` and retains `FULL_DECODE_ONLY` for the target model. The seventh argument of the engine template is the tensor-parallel size: `8` for 950DT products and `16` for A3.
 
@@ -817,7 +714,7 @@ Kimi K3 on Atlas 800I A3 and 950DT products does not support jemalloc.
 
 The Prefill and Decode templates below assume equal tensor-parallel sizes on both sides. Both `prefill.tp_size` and `decode.tp_size` are taken from the seventh template argument (`$7`) and must match the engine TP: `8` for 950DT products or `16` for A3.
 
-Both platforms use Model Runner V2 and MooncakeConnectorV2 with a maximum model length of `262144` (256K). GPU memory utilization is `0.80` for Prefill and `0.90` for Decode on 950DT products, and `0.80` for both stages on A3. Prefill enables MegaMoE and shared expert DP with shared-expert multistream overlap disabled. Decode enables the recompute scheduler and MLAPO. KV block/interleave sizes are `768` on 950DT products and `384` on A3. On 950DT products with MooncakeConnectorV2, specify the Prefill layer partition only through `VLLM_PP_LAYER_PARTITION`. On A3, retain `VLLM_PP_LAYER_PARTITION="25,25,24,19"` on Prefill and `"pp_layer_partition": "25,25,24,19"` in the KV connector's `prefill` configuration on both Prefill and Decode, including pooled deployment.
+Both platforms use Model Runner V2 and MooncakeConnectorV2 with a maximum model length of `262144` (256k). GPU memory utilization is `0.80` for Prefill and `0.90` for Decode on 950DT products, and `0.80` for both stages on A3. Prefill enables MegaMoE and shared expert DP with shared-expert multistream overlap disabled. Decode enables the recompute scheduler and MLAPO. KV block/interleave sizes are `768` on 950DT products and `384` on A3. On 950DT products with MooncakeConnectorV2, specify the Prefill layer partition only through `VLLM_PP_LAYER_PARTITION`. On A3, retain `VLLM_PP_LAYER_PARTITION="25,25,24,19"` on Prefill and `"pp_layer_partition": "25,25,24,19"` in the KV connector's `prefill` configuration on both Prefill and Decode, including pooled deployment.
 
 The basic templates leave DCP disabled (its default size is `1`).
 
@@ -1216,7 +1113,7 @@ Key PD settings:
 | KV block / interleave size | Default | `768` / `768` | Default | `384` / `384` |
 | `--max-num-batched-tokens` | `16384` | `768` | `8192` | `8192` |
 | `HCCL_BUFFSIZE` | `800` | `800` | `1024` | `1024` |
-| `HCCL_OP_EXPANSION_MODE` | `CCU_SCHED` | `CCU_SCHED` | Unset (AICPU) | `AIV` |
+| `HCCL_OP_EXPANSION_MODE` | `CCU_SCHED` | `CCU_SCHED` | Unset (AI CPU) | `AIV` |
 | `--max-model-len` | `262144` | `262144` | `262144` | `262144` |
 | `--gpu-memory-utilization` | `0.80` | `0.90` | `0.80` | `0.80` |
 | `enable_fused_mc2` | `2` (MegaMoE) | Omitted | `2` (MegaMoE) | Omitted |
@@ -1228,7 +1125,7 @@ Key PD settings:
 
 ### 5.3 Long-Context and 1M PD Separation Deployment
 
-This deployment uses the same eight-node topology as [Section 5.2](#52-basic-eight-node-pd-separation-deployment): four Prefill nodes and four Decode nodes. Compared with the basic 256K configuration, set `--max-model-len 1048576` on both roles and enable DCP on Decode (`8` on 950DT products or `16` on A3). All other service parameters remain the same.
+This deployment uses the same layout as [Section 5.2](#52-basic-eight-node-pd-separation-deployment), with one four-node Prefill instance and one four-node Decode instance in the example. Choose the number of instances for each role to match your workload. Compared with the basic 256k configuration, set `--max-model-len 1048576` on both roles. In the `vllm serve` command in `run_dp_template.sh` on each Decode node, set `--decode-context-parallel-size 8` on 950DT products or `--decode-context-parallel-size 16` on A3. All other service parameters remain the same.
 
 When the total input and output length is greater than **65536 tokens**, we recommend enabling DCP on Decode. The 1M limit of `1048576` tokens includes both input and output; reserve space for the generated response.
 
@@ -1627,7 +1524,7 @@ Key PD settings:
 | KV block / interleave size | Default | `768` / `768` | Default | `384` / `384` |
 | `--max-num-batched-tokens` | `16384` | `768` | `8192` | `8192` |
 | `HCCL_BUFFSIZE` | `800` | `800` | `1024` | `1024` |
-| `HCCL_OP_EXPANSION_MODE` | `CCU_SCHED` | `CCU_SCHED` | Unset (AICPU) | `AIV` |
+| `HCCL_OP_EXPANSION_MODE` | `CCU_SCHED` | `CCU_SCHED` | Unset (AI CPU) | `AIV` |
 | `--max-model-len` | `1048576` | `1048576` | `1048576` | `1048576` |
 | `--gpu-memory-utilization` | `0.80` | `0.90` | `0.80` | `0.80` |
 | `enable_fused_mc2` | `2` (MegaMoE) | Omitted | `2` (MegaMoE) | Omitted |
@@ -1643,7 +1540,7 @@ Wait until the Prefill and Decode engines are ready, then start the proxy using 
 
 ### 5.4 Pooled PD Separation Deployment
 
-This deployment extends the A3 and 950DT products four-Prefill-node, four-Decode-node configurations in [Section 5.2](#52-basic-eight-node-pd-separation-deployment) with MemCache-backed KV Cache Pool. Prefill uses DP1/PP4 and Decode uses DP4; TP is `16` on A3 and `8` on 950DT products.
+This deployment extends the A3 and 950DT products configurations in [Section 5.2](#52-basic-eight-node-pd-separation-deployment) with MemCache-backed KV Cache Pool. The example uses one four-node Prefill instance and one four-node Decode instance. Choose the number of instances for each role to match your workload. Prefill uses DP1/PP4 and Decode uses DP4; TP is `16` on A3 and `8` on 950DT products.
 
 #### 5.4.1 Install MF
 
@@ -1685,7 +1582,7 @@ ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
-Use [`mem_scan.py`](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine the available memory on every node. Assuming the scan reports at least 600 GB of available memory, manually create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` on every node with the following content. Replace `<META_SERVICE_IP>` with the MetaService node IP and change the DRAM capacity to values validated for that node:
+Use [`mem_scan.py`](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine the available memory on every node. Assuming the scan reports at least 600 GB of available memory, manually create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` on every node with the following content; Replace `<META_SERVICE_IP>` with the MetaService node IP and change the DRAM capacity to values validated for that node:
 
 ```ini
 # MetaService node IP
@@ -1750,7 +1647,7 @@ python3 memcache_standalone.py
 
 Wait until every node prints `Successfully initialized MemCache.` before starting the vLLM engines.
 
-#### 5.4.5 Create the pooled vLLM engine templates
+#### 5.4.5 Create the pooled vLLM engine templates {: #545-create-the-pooled-vllm-engine-templates}
 
 The pooled templates use the A3 and 950DT products service settings from [Section 5.2](#52-basic-eight-node-pd-separation-deployment), with `MultiConnector` combining `MooncakeConnectorV2` for PD transfer and `AscendStoreConnector` for the MemCache-backed pool. Keep `MMC_LOCAL_CONFIG_PATH` set to the local MemCache configuration file. Prefill and Decode must use equal TP: `8` on 950DT products or `16` on A3, passed as the seventh template argument (`$7`).
 
@@ -1758,7 +1655,7 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
 
 !!! note "Context length and DCP"
 
-    The pooled templates below use the basic 256K configuration (`--max-model-len 262144`) with DCP disabled. When the total input and output length is greater than **65536 tokens**, we recommend enabling DCP on Decode: `8` on 950DT products or `16` on A3. For 1M serving, also set `--max-model-len 1048576` on both Prefill and Decode, following [Section 5.3](#53-long-context-and-1m-pd-separation-deployment). Keep the pooled connectors and MemCache settings below unchanged.
+    The pooled templates below follow the 1M configuration in [Section 5.3](#53-long-context-and-1m-pd-separation-deployment): set `--max-model-len 1048576` on both Prefill and Decode and enable DCP on Decode (`--decode-context-parallel-size 8` on 950DT products or `--decode-context-parallel-size 16` on A3). Use the pooled connectors and MemCache settings shown below.
 
 === "950DT products"
 
@@ -1816,7 +1713,7 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3 \
-            --max-model-len 262144 \
+            --max-model-len 1048576 \
             --max-num-batched-tokens 16384 \
             --max-num-seqs 32 \
             --enforce-eager \
@@ -1908,12 +1805,13 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
             --data-parallel-address $5 \
             --data-parallel-rpc-port $6 \
             --tensor-parallel-size $7 \
+            --decode-context-parallel-size 8 \
             --cp-kv-cache-interleave-size 768 \
             --block-size 768 \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3 \
-            --max-model-len 262144 \
+            --max-model-len 1048576 \
             --max-num-batched-tokens 768 \
             --max-num-seqs 32 \
             --trust-remote-code \
@@ -2022,7 +1920,7 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3 \
-            --max-model-len 262144 \
+            --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
             --max-num-seqs 32 \
             --enforce-eager \
@@ -2115,12 +2013,13 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
             --data-parallel-address $5 \
             --data-parallel-rpc-port $6 \
             --tensor-parallel-size $7 \
+            --decode-context-parallel-size 16 \
             --cp-kv-cache-interleave-size 384 \
             --block-size 384 \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3 \
-            --max-model-len 262144 \
+            --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
             --max-num-seqs 32 \
             --trust-remote-code \
@@ -2306,7 +2205,7 @@ After all engines are ready, start the load-balancing proxy as described in [PD 
 
 ## 7 Accuracy Evaluation
 
-Here is one accuracy evaluation method for Kimi K3.
+Here is one accuracy evaluation method for Kimi K3:
 
 | dataset | version | metric | mode | vllm-api-general-chat | note |
 | ----- | ----- | ----- | ----- | ----- | ----- |
@@ -2363,13 +2262,17 @@ vllm bench serve \
 
 ### 9.1 Recommended Configurations
 
-The recommended configurations are the same as those specified in [Chapter 5, “Online Service Deployment”](#5-online-service-deployment).
+The recommended configurations are the same as those specified in [Section 5](#5-online-service-deployment).
 
 ### 9.2 Tuning Guide
 
 Use the validated deployment values above as a baseline. Adjust `max-model-len`, `max-num-seqs`, `max-num-batched-tokens`, and `gpu-memory-utilization` together for the target workload.
 
 Refer to the [performance tuning guide](../../developer_guide/performance_and_debug/optimization_and_tuning.md) and the [feature matrix](../../user_guide/support_matrix/feature_matrix.md) for additional guidance.
+
+**Prefix cache retention.** Try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ## 10 FAQ
 

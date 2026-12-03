@@ -92,13 +92,17 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
 
 
-def get_cos_and_sin_mla(positions, use_cache=False):
+def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     global _cos_cache
     global _sin_cache
     global _cos_mla
     global _sin_mla
     global _cos_sin_flat
     num_tokens = positions.size(0)
+    # Kimi's NoPE MLA retains a nonzero shared K projection; its dimensions
+    # describe checkpoint storage, rather than an instruction to rotate it.
+    if not use_rope:
+        return _cos_mla[:num_tokens], _sin_mla[:num_tokens]
     # MLA-NoPE skip rope cache (e.g. GLM-5.3-Flash qk_rope_head_dim=0).
     # Do not copy indexer RoPE (last dim 32) into a 0-width MLA buffer.
     if _cos_mla is not None and _cos_mla.shape[-1] == 0:
@@ -258,11 +262,16 @@ def rope_forward_oot(
     if HAS_TRITON:
         num_tokens = query.shape[0]
         if out_dtype == torch.float8_e4m3fn:
+            if num_tokens == 0:
+                return (
+                    torch.empty(query_shape, dtype=out_dtype, device=query.device),
+                    torch.empty(key_shape, dtype=out_dtype, device=key.device),
+                )
             query_width = query.numel() // num_tokens
             key_width = key.numel() // num_tokens
             if query_width % head_size != 0 or key_width % head_size != 0:
                 head_size = key_width
-                if query_width % head_size != 0:
+                if head_size == 0 or query_width % head_size != 0:
                     raise ValueError(
                         f"Cannot infer the FP8 RoPE head size from query_width={query_width}, key_width={key_width}"
                     )
@@ -322,6 +331,8 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         is_neox_style_override: bool | None = None,
         out_dtype: torch.dtype | None = None,
     ):
+        if offsets is not None:
+            raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
         is_neox_style = self.is_neox_style
         if is_neox_style_override is not None:
             is_neox_style = is_neox_style_override
@@ -331,6 +342,10 @@ class AscendRotaryEmbedding(RotaryEmbedding):
             positions = torch.ops.vllm.all_gather(positions.contiguous(), 0, tp_group.world_size, tp_group.unique_name)
 
         if key is None:
+            if out_dtype == torch.float8_e4m3fn:
+                raise ValueError("float8_e4m3fn RoPE output requires a key tensor")
+            if out_dtype is not None:
+                raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
             dummy_key = (
                 torch.empty(query.shape[0], 0, self.head_size, dtype=query.dtype, device=query.device)
                 if HAS_TRITON
@@ -713,7 +728,7 @@ class AscendMRotaryEmbedding(MRotaryEmbedding):
         if HAS_TRITON and positions.ndim == 2 and self.mrope_interleaved:
             # todo: need cann update in 8.5.0
             query, key = self.forward_triton(positions, query, key)
-        elif self.mrope_section != [16, 24, 24]:
+        elif self.mrope_section is None or tuple(self.mrope_section) not in ((16, 24, 24), (8, 12, 12)):
             query, key = super().forward_oot(positions, query, key)
         else:
             import torch_npu

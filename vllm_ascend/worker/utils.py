@@ -1,14 +1,13 @@
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    EncoderOnlyAttentionSpec,
     KVCacheConfig,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -16,6 +15,10 @@ from vllm.v1.worker.utils import (
     select_common_block_size,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    EncoderOnlyAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -37,9 +40,7 @@ def copy_kv_cache_blocks_inplace(
         return
 
     cache_tensors: list[torch.Tensor] = []
-    seen_tensors: set[tuple[torch.device, int] | tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = (
-        set()
-    )
+    seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
     for entry in kv_caches:
         if entry is None:
             continue
@@ -53,12 +54,7 @@ def copy_kv_cache_blocks_inplace(
             data_ptr = tensor.data_ptr()
             # Hybrid models can overlay layers of different kinds on one
             # allocation, so views at the same address can differ in geometry.
-            # Main keys on that geometry; the release lane keys on (device, address).
-            key = (
-                (tensor.device, data_ptr)
-                if vllm_version_is("0.33.0")
-                else (tensor.device, data_ptr, tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
-            )
+            key = (tensor.device, data_ptr, tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
             if key in seen_tensors:
                 continue
             seen_tensors.add(key)
@@ -66,6 +62,40 @@ def copy_kv_cache_blocks_inplace(
 
     if not cache_tensors:
         return
+
+    # A paired hybrid slot exposes a contiguous main-page view and strided
+    # recurrent component views of the same storage. Copying both can replay a
+    # cyclic copy over already-updated source bytes. Keep the enclosing view
+    # once; independent indexer key/scale planes still need their own copies.
+    contiguous_regions = [
+        (
+            i,
+            tensor.untyped_storage().data_ptr(),
+            tensor.data_ptr(),
+            tensor.data_ptr() + tensor.numel() * tensor.element_size(),
+        )
+        for i, tensor in enumerate(cache_tensors)
+        if tensor.is_contiguous()
+    ]
+    selected = []
+    for i, tensor in enumerate(cache_tensors):
+        storage = tensor.untyped_storage().data_ptr()
+        start = tensor.data_ptr()
+        span = (
+            1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+        ) * tensor.element_size()
+        end = start + span
+        enclosed = any(
+            storage == parent_storage
+            and parent_start <= start
+            and end <= parent_end
+            and (parent_end - parent_start > span or parent_index < i)
+            for parent_index, parent_storage, parent_start, parent_end in contiguous_regions
+            if parent_index != i
+        )
+        if not enclosed:
+            selected.append(tensor)
+    cache_tensors = selected
 
     device = cache_tensors[0].device
     for tensor in cache_tensors:
@@ -124,37 +154,60 @@ def prepare_ascend_kernel_block_sizes(
     Returns:
         List of kernel block sizes for each cache group.
     """
-    kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
-
-    # Upstream drops only encoder-only groups, so this index tracks its output.
-    index = 0
+    # A QSA cache group can contain backends with different exact page sizes.
+    # Pass its manager size through so each AttentionGroup can select its own.
+    per_attention_groups = {
+        group_id
+        for group_id, groups in enumerate(attn_groups)
+        if any(getattr(group.backend, "selects_kernel_blocks_per_attention_group", False) for group in groups)
+    }
+    shared_block_sizes = iter(
+        prepare_kernel_block_sizes(
+            replace(
+                kv_cache_config,
+                kv_cache_groups=[
+                    group
+                    for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+                    if group_id not in per_attention_groups
+                ],
+            ),
+            [groups for group_id, groups in enumerate(attn_groups) if group_id not in per_attention_groups],
+        )
+    )
+    kernel_block_sizes = []
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = next(iter(spec.kv_cache_specs.values()))
-        if isinstance(spec, EncoderOnlyAttentionSpec):
+        if vllm_version_is("0.34.0"):
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = next(iter(spec.kv_cache_specs.values()))
+            if isinstance(spec, EncoderOnlyAttentionSpec):
+                continue
+            manager_block_size = group.kv_cache_spec.block_size
+        else:
+            spec = next(iter(group.kv_cache_specs.values()), None)
+            manager_block_size = group.block_size
+        if group_id in per_attention_groups:
+            kernel_block_sizes.append(manager_block_size)
             continue
-        if index >= len(kernel_block_sizes):
-            break
-        manager_block_size = group.kv_cache_spec.block_size
+        kernel_block_size = next(shared_block_sizes)
         strides = _group_tensor_strides(kv_cache_config, group.layer_names)
         block_outermost_packed = any(0 < layer_stride < block_stride for layer_stride, block_stride in strides)
         aliases_layers = any(layer_stride == 0 and block_stride > 0 for layer_stride, block_stride in strides)
         if (
-            spec.has_layer_views
-            and isinstance(spec, AttentionSpec)
+            isinstance(spec, AttentionSpec)
+            and spec.has_layer_views
             and aliases_layers
             and not block_outermost_packed
-            and kernel_block_sizes[index] == manager_block_size
+            and kernel_block_size == manager_block_size
             and group_id < len(attn_groups)
             and attn_groups[group_id]
         ):
-            kernel_block_sizes[index] = select_common_block_size(
+            kernel_block_size = select_common_block_size(
                 manager_block_size,
                 [attn_group.backend for attn_group in attn_groups[group_id]],
                 [attn_group.kv_cache_spec for attn_group in attn_groups[group_id]],
             )
-        index += 1
+        kernel_block_sizes.append(kernel_block_size)
     return kernel_block_sizes
 
 
