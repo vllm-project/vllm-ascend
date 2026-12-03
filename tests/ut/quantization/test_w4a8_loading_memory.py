@@ -196,7 +196,7 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         self.assertEqual(packed["w2_weight"].shape, (3, 16, 16))
 
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
-    def test_a2_ct_postload_requires_nz_even_when_general_policy_disables_it(self):
+    def test_ct_postload_requires_nz_even_when_general_policy_disables_it(self):
         format_cast = Mock(side_effect=lambda value, fmt: value)
         general_policy = Mock(side_effect=AssertionError("CT INT4 must not depend on the general NZ policy"))
         method = extract_scheme(

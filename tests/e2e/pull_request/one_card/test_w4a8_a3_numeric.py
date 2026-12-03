@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A2 native A8W4 acceptance against integer CPU dot products, not another kernel."""
+"""Single-device A3 A8W4 acceptance against integer CPU dot products."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -34,9 +34,9 @@ def _reference(x, input_scale, codes, weight_scale, expert_ids):
     [(False, 0, 512, 256), (True, 0, 512, 256), (True, 1, 512, 256), (True, 0, 4096, 2048)],
 )
 @torch.inference_mode()
-def test_a2_ct_gmm1_activation_gmm2(packed, group_type, hidden, intermediate):
-    if not torch.npu.is_available() or get_ascend_device_type() != AscendDeviceType.A2:
-        pytest.skip("Ascend A2 required")
+def test_a3_ct_gmm1_activation_gmm2(packed, group_type, hidden, intermediate):
+    if not torch.npu.is_available() or get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("Ascend A3 required")
     method = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
     method.quant_method = COMPRESSED_TENSORS_METHOD
     method.is_ct_packed = packed
