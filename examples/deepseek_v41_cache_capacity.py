@@ -10,8 +10,8 @@ import torch
 from vllm.config import CacheConfig
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.v1.core import kv_cache_planning
-from vllm.v1.kv_cache_interface import CircularBufferSpec
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
@@ -20,6 +20,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_swa_cache_spec,
 )
 from vllm_ascend.models.deepseek_v41.model import build_layer_plan
+from vllm_ascend.utils import vllm_version_is
 
 
 def main():
@@ -84,7 +85,15 @@ def main():
     builder = (
         kv_cache_planning.DefaultKVCacheConfigBuilder() if args.upstream_grouping else AscendKVCacheConfigBuilder()
     )
-    groups = builder.get_kv_cache_groups(runtime, specs)
+    configs = specs
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+
+        from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+
+        configs = {name: KVCacheLayerConfig(legacy_manager_config(spec), spec) for name, spec in specs.items()}
+    groups = builder.get_kv_cache_groups(runtime, configs)
+    layouts = [get_group_layout(group) for group in groups]
     page_bytes = kv_cache_planning._pool_bytes_per_block_from_builder(builder, runtime, groups)
     planned = builder.get_kv_cache_config_from_groups(runtime, groups, args.budget_bytes // page_bytes)
     request_bytes = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
@@ -97,14 +106,14 @@ def main():
                 "num_blocks": planned.num_blocks,
                 "groups": len(groups),
                 "group_layers": [len(group.layer_names) for group in groups],
-                "group_manager_block_sizes": [group.kv_cache_spec.block_size for group in groups],
+                "group_manager_block_sizes": [layout.block_size for layout in layouts],
                 "max_model_len": args.max_model_len,
                 "max_batched_tokens": args.max_batched_tokens,
                 "concurrent_batches": args.concurrent_batches,
                 "max_in_flight_tokens": runtime.max_in_flight_tokens,
                 "blocks_per_max_length_request": request_bytes // page_bytes,
                 "max_length_request_capacity": planned.num_blocks / (request_bytes // page_bytes),
-                "group_page_bytes": [group.kv_cache_spec.page_size_bytes for group in groups],
+                "group_page_bytes": [layout.page_size_bytes for layout in layouts],
             },
             indent=2,
         )

@@ -12,7 +12,11 @@ from vllm.v1.core import kv_cache_planning as cache_planning
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts, get_group_layout,
+    CircularBufferSpec,
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+    get_group_layout,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
@@ -54,6 +58,8 @@ def make_cache_groups(specs):
 
 
 def get_deepseek_v41_pool_bytes_per_block(groups):
+    if vllm_version_is("0.34.0"):
+        return cache_planning._pool_bytes_per_block(cache_runtime(), groups)
     return cache_planning._pool_bytes_per_block_from_builder(
         AscendKVCacheConfigBuilder(), cache_runtime(), _planner_groups(groups)
     )
@@ -68,7 +74,12 @@ def _planner_groups(groups):
         return groups
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    return [KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group))) for group in groups]
+    return [
+        group
+        if isinstance(group, KVCacheGroup)
+        else KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group)))
+        for group in groups
+    ]
 
 
 def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):

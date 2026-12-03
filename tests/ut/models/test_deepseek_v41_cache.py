@@ -48,7 +48,7 @@ from vllm_ascend.attention.dsa_v41 import (
     pad_sparse_indices,
     scatter_cache_sk,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder, get_ascend_kv_cache_config_from_groups
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -73,6 +73,10 @@ from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
+
+
+def _planner_inputs(specs):
+    return specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
 
 
 def _planner_groups(groups):
@@ -226,7 +230,7 @@ def test_swa_only_reduced_backbone_uses_shared_backing(config, runtime):
     config.kv_source_layer_ids = []
     config.index_source_layer_ids = []
     specs = collect_specs(runtime)
-    groups = kv_cache_planning.get_kv_cache_groups(runtime, specs)
+    groups = kv_cache_planning.get_kv_cache_groups(runtime, _planner_inputs(specs))
     page_bytes = sum(spec.page_size_bytes for spec in specs.values())
     planned = kv_cache_planning.get_kv_cache_config_from_groups(runtime, groups, 10 * page_bytes + 1)
     raw, views = allocate_cache_views(planned)
@@ -252,10 +256,8 @@ def test_swa_only_reduced_backbone_uses_pipeline_slots(config, runtime, packed_g
 
     if packed_groups:
         groups = make_v41_cache_groups(group_v41_cache_specs(specs))
-    elif vllm_version_is("0.34.0"):
-        groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs)
     else:
-        groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
+        groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, _planner_inputs(specs))
     assert is_deepseek_v41_cache(groups)
     page_bytes = sum(spec.page_size_bytes for spec in specs.values())
     assert _pool_bytes_per_block(runtime, groups) == page_bytes
@@ -331,8 +333,8 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
     source_slot = next(i for i, slot in enumerate(tuples) if long_name in slot)
     assert tuples[source_slot][:3] == (long_name, index_name, name)
     assert page_sizes[source_slot] >= sum(specs[layer].unpadded_page_size_bytes for layer in tuples[source_slot][:3])
-    builder = kv_cache_config_builder.AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(runtime, specs)
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, _planner_inputs(specs))
     planned = builder.get_kv_cache_config_from_groups(runtime, groups, 2)
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     slot_offset = planned.num_blocks * sum(page_sizes[:source_slot])
@@ -346,7 +348,7 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
 
 def test_upstream_block_outermost_views_isolate_groups_and_planes(config, runtime):
     specs = collect_specs(runtime)
-    groups = kv_cache_planning.get_kv_cache_groups(runtime, specs)
+    groups = kv_cache_planning.get_kv_cache_groups(runtime, _planner_inputs(specs))
     page = _pool_bytes_per_block(runtime, groups)
     planned = kv_cache_planning.get_kv_cache_config_from_groups(runtime, groups, (len(groups) + 1) * page)
     raw, views = allocate_cache_views(planned)
@@ -497,7 +499,7 @@ def test_production_pipeline_layout_matches_design(config, runtime):
 def test_production_layout_uses_unpadded_ascend_pages(config, runtime):
     runtime.cache_config.block_size = 128
     specs = build_v41_cache_specs(SimpleNamespace(**(vars(config) | {"head_dim": 512, "index_head_dim": 128})), runtime)
-    groups = kv_cache_planning.get_kv_cache_groups(runtime, specs)
+    groups = kv_cache_planning.get_kv_cache_groups(runtime, _planner_inputs(specs))
     page = _pool_bytes_per_block(runtime, groups)
     assert page <= 540928  # Existing layer-outermost slot reservation for this topology.
     planned = kv_cache_planning.get_kv_cache_config_from_groups(runtime, groups, 540928 * 3)
@@ -522,7 +524,7 @@ def test_a5_split_scales_keep_their_upstream_page_region(runtime, monkeypatch):
         ),
         f"{prefix}.indexer.k_cache_folded": make_folded_index_cache_spec(block_size=128),
     }
-    groups = kv_cache_planning.get_kv_cache_groups(runtime, specs)
+    groups = kv_cache_planning.get_kv_cache_groups(runtime, _planner_inputs(specs))
     page = _pool_bytes_per_block(runtime, groups)
     planned = kv_cache_planning.get_kv_cache_config_from_groups(runtime, groups, 3 * page)
     raw, views = allocate_cache_views(planned)
@@ -1054,7 +1056,7 @@ def test_upstream_page_zeroing_preserves_neighbor_manager_blocks():
     zeroer = AscendV2KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=groups,
-        kernel_block_sizes=[g.kv_cache_spec.block_size for g in planned.kv_cache_groups],
+        kernel_block_sizes=[get_group_layout(g).block_size for g in planned.kv_cache_groups],
         static_forward_context={name: SimpleNamespace(kv_cache=cache) for name, cache in caches.items()},
         num_blocks=3,
     )
@@ -2004,8 +2006,8 @@ def test_platform_builder_uses_upstream_main128_placement(runtime, swa_block_siz
         for name, spec in collect_specs(runtime).items()
     }
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(runtime, specs)
-    expected_groups = kv_cache_planning.get_kv_cache_groups(runtime, specs)
+    groups = builder.get_kv_cache_groups(runtime, _planner_inputs(specs))
+    expected_groups = kv_cache_planning.get_kv_cache_groups(runtime, _planner_inputs(specs))
     assert groups == expected_groups
     planned = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
     expected = kv_cache_planning.get_kv_cache_config_from_groups(
@@ -2013,7 +2015,7 @@ def test_platform_builder_uses_upstream_main128_placement(runtime, swa_block_siz
     )
     assert planned == expected
     assert planned.num_blocks == 3
-    sizes = {name: group.kv_cache_spec.block_size for group in groups for name in group.layer_names}
+    sizes = {name: get_group_layout(group).block_size for group in groups for name in group.layer_names}
     assert {size for name, size in sizes.items() if name.endswith(".swa_cache")} == {swa_block_size}
     assert {size for name, size in sizes.items() if name.endswith((".long_kv_cache", ".indexer.k_cache"))} == {128}
     assert {d.block_stride for d in planned.kv_cache_tensors} == {_pool_bytes_per_block(runtime, groups)}
@@ -2062,8 +2064,8 @@ def test_packed_512_main_pages_with_upstream_grouping(runtime, monkeypatch, devi
     draft = {f"mtp.{i}.swa": replace(swa, is_draft=True) for i in range(3)}
     specs = {**main, **{f"model.layers.{i}.swa": swa for i in range(8)}, **draft}
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(runtime, dict(specs))
-    assert groups == kv_cache_planning.get_kv_cache_groups(runtime, dict(specs))
+    groups = builder.get_kv_cache_groups(runtime, _planner_inputs(dict(specs)))
+    assert groups == kv_cache_planning.get_kv_cache_groups(runtime, _planner_inputs(dict(specs)))
     plan = builder.get_kv_cache_config_from_groups(runtime, groups, 8)
     backend = dsa_v41.DeepseekV41CacheBackend
     attn_groups = [
