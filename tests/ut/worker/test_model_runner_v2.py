@@ -48,6 +48,7 @@ from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
+    runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -455,35 +456,15 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
         encoder_runner=SimpleNamespace(cudagraph_manager=manager),
     )
     runner.update_stream = object()
-    suppressed_in_capture: list[bool] = []
-    suppressed = False
-
-    @contextmanager
-    def suppress():
-        nonlocal suppressed
-        previous = suppressed
-        suppressed = True
-        try:
-            yield
-        finally:
-            suppressed = previous
-
-    runner.eplb = SimpleNamespace(suppress=suppress)
-
-    def fake_parent_capture(*_args, **_kwargs):
-        suppressed_in_capture.append(suppressed)
-        return 42
 
     with (
-        patch.object(GPUModelRunner, "capture_model", side_effect=fake_parent_capture) as parent_capture,
+        patch.object(GPUModelRunner, "capture_model", return_value=42) as parent_capture,
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper") as cuda_wrapper,
         patch("vllm_ascend.worker.v2.model_runner.communicator_switch") as switch,
     ):
         result = runner.capture_model()
 
     assert result == 42
-    assert suppressed_in_capture == [True]
-    assert not suppressed
     assert manager.update_stream is runner.update_stream
     parent_capture.assert_called_once_with()
     cuda_wrapper.assert_called_once_with()
@@ -922,6 +903,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner = _make_runner(need_timing=False)
     runner.device = torch.device("cpu")
     runner.load_config = SimpleNamespace(load_format="auto")
+    runner.pp_handler = None
     runner.vllm_config.load_config = runner.load_config
     runner.model_config.dtype = torch.bfloat16
     runner.model_config.logits_processors = None
@@ -942,7 +924,11 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.use_aux_hidden_state_outputs = False
     runner.encoder_cache = None
     runner.num_speculative_steps = int(with_draft)
-    runner.speculative_config = SimpleNamespace(prefill_context_kv_only=False) if with_draft else None
+    runner.speculative_config = (
+        SimpleNamespace(prefill_context_kv_only=False, draft_model_config=SimpleNamespace(model="draft"))
+        if with_draft
+        else None
+    )
     runner.is_first_pp_rank = True
     runner._draft_workspace_lane = object()
     model = SimpleNamespace()
@@ -1004,7 +990,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     if runner.speculator:
         # vLLM main reads the draft-logits cache while loading the model.
         runner.speculator.draft_logits = None
-    if runner.speculator:
+        runner.speculator.model = torch.nn.Module()
         runner.speculator.load_model.side_effect = lambda _target: load_attention("draft.attn")
 
     @contextmanager
@@ -1111,6 +1097,7 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner.device = torch.device("cpu")
     runner.is_first_pp_rank = runner.is_last_pp_rank = True
     runner.max_num_tokens, runner.max_num_reqs = 8, 2
+    runner.max_model_len = runner.max_num_tokens
     runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
     runner.input_buffers = InputBuffers(2, 32, runner.device)

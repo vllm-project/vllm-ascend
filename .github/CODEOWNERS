@@ -45,6 +45,7 @@
 /.github/agent-review/L2/doc-quality/ @liqian79
 /.github/agent-review/L2/release-note/ @wangxiyuan
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
+/.github/agent-review/L2/triton/ @ShyRa1n
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -76,6 +77,9 @@
 # attention
 /vllm_ascend/attention/context_parallel @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @recky-c @li1how @wzx0726
 /vllm_ascend/attention/attention_c8_mxfp.py @kunpengW-code
+/vllm_ascend/attention/gdn_recoverssm_metadata.py @ShyRa1n @Biuapha @drslark @chenxi-hh
+/vllm_ascend/attention/recoverssm_gdn.py @ShyRa1n @Biuapha @drslark @chenxi-hh
+/vllm_ascend/attention/recoverssm_metadata.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 # /vllm_ascend/attention/attention_mask.py
 # /vllm_ascend/attention/attention_v1.py
 /vllm_ascend/attention/dsa*.py @weijinqian0 @lcfenglinwan @GDzhu01 @linfeng-yuan
@@ -126,13 +130,21 @@
 /vllm_ascend/ops/triton/dcp/ @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 /vllm_ascend/ops/triton/pcp_kv_cache.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 /vllm_ascend/ops/triton/msa @CXY-Katrina
-/vllm_ascend/ops/triton/kda/recoverssm.py @drslark @chenxi-hh
-/vllm_ascend/ops/kda_recoverssm_records.py @ShyRa1n
-/vllm_ascend/ops/triton/docs/kda_recoverssm.md @drslark @chenxi-hh
+/vllm_ascend/ops/triton/kda/recoverssm.py @drslark @chenxi-hh @Biuapha
+/vllm_ascend/ops/kda_recoverssm_records.py @ShyRa1n @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/kda_recoverssm.md @drslark @chenxi-hh @Biuapha
+/vllm_ascend/ops/triton/docs/compact_conv_state.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/gdn_recoverssm_commit.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/gdn_recoverssm_verify.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/prepare_commit_plan.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/gdn/gdn_recoverssm_commit.py @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/gdn/gdn_recoverssm_verify.py @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/mamba/compact_conv_state.py @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/mamba/prepare_commit_plan.py @Biuapha @drslark @chenxi-hh
 /vllm_ascend/ops/fused_moe @weijinqian0 @Tflowers-0129 @ZT-AIA @zhenwenqi2024 @linfeng-yuan @freyfwt
 /vllm_ascend/ops/fused_moe/eplb.py @freyfwt
 /vllm_ascend/ops/fused_moe/force_eplb.py @freyfwt
-/vllm_ascend/ops/kimi_kda.py @Dawn952 @drslark @chenxi-hh @hust17yixuan
+/vllm_ascend/ops/kimi_kda.py @Dawn952 @drslark @chenxi-hh @hust17yixuan @ShyRa1n @Biuapha
 /vllm_ascend/ops/kimi_mla.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/recurrent_pcp.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 
@@ -165,7 +177,7 @@
 /vllm_ascend/config_utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 /vllm_ascend/cpu_binding.py @zouyida2052
 /vllm_ascend/envs.py @ningjingbengxiaohai @zzzzwwjj
-/vllm_ascend/logger.py @wangxiyuan
+/vllm_ascend/logger.py @wangxiyuan @wenjinhust
 /vllm_ascend/meta_registration.py @ZT-AIA
 /vllm_ascend/platform.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 # /vllm_ascend/profiling_config.py
@@ -173,8 +185,8 @@
 
 # Patch
 /vllm_ascend/patch @wxsIcey
-/vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh
-/vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh
+/vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
@@ -213,26 +225,37 @@
 # /vllm_ascend/models/common/
 # /vllm_ascend/models/layer/
 # /vllm_ascend/models/qwen4_exp/
+/vllm_ascend/models/qwen4_exp/mtp.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/minimax_m3 @realliujiaxu @CXY-Katrina
+/vllm_ascend/models/minimax_m3/minimax_m3_dspark.py @realliujiaxu @CXY-Katrina @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v4 @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/models/deepseek_v4/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/deepseek_v4/mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v41 @lcfenglinwan @GDzhu01 @linfeng-yuan
-/vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/models/deepseek_v41/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/glm5next @lijiahang226
-/vllm_ascend/models/glm5next/kda.py @drslark @chenxi-hh
-/vllm_ascend/models/glm5next/recoverssm_config.py @drslark @chenxi-hh
-/vllm_ascend/models/glm5next/recoverssm_metadata.py @drslark @chenxi-hh
-/vllm_ascend/models/glm5_dspark.py @lijiahang226
+/vllm_ascend/models/glm5next/mtp.py @lijiahang226 @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/glm5next/kda.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/models/glm5next/recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/models/glm5next/recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/models/glm5_dspark.py @lijiahang226 @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/kimi_k3 @Dawn952 @hust17yixuan
-/vllm_ascend/models/kimi_k3/recoverssm_config.py @drslark @chenxi-hh
-/vllm_ascend/models/kimi_k3/recoverssm_metadata.py @drslark @chenxi-hh
+/vllm_ascend/models/kimi_k3/kimi_k3_dspark.py @Dawn952 @hust17yixuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/kimi_k3/kimi_k3_mtp.py @Dawn952 @hust17yixuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/kimi_k3/recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/models/kimi_k3/recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/models/qwen_gdn_recoverssm.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/models/step5/ @realliujiaxu @earthmanylf
+/vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 # /vllm_ascend/models/d3.py
 # /vllm_ascend/models/gemma4_mm.py
-# /vllm_ascend/models/llama_eagle3.py
-# /vllm_ascend/models/llama_eagle3_vwn.py
+/vllm_ascend/models/llama_eagle3.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/llama_eagle3_vwn.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 # /vllm_ascend/models/qwen3_5_vl.py
-# /vllm_ascend/models/qwen3_dflash2.py
-# /vllm_ascend/models/qwen3_dspark.py
+/vllm_ascend/models/quarot_utils.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/qwen3_dflash2.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/qwen3_dspark.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 
 # 310P
 /vllm_ascend/_310p @Tflowers-0129 @YangShuai52
@@ -253,14 +276,24 @@
 /tests/e2e/nightly @wenjun91
 /tests/e2e/nightly/single_node/ops @Foriv
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
-/tests/ut/models/test_glm5next_recoverssm_config.py @drslark @chenxi-hh
-/tests/ut/models/test_glm5next_recoverssm_metadata.py @drslark @chenxi-hh
-/tests/ut/models/test_kimi_recoverssm_config.py @drslark @chenxi-hh
-/tests/ut/models/test_kimi_recoverssm_metadata.py @drslark @chenxi-hh
-/tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh
+/tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kda_recoverssm_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/four_card/test_qwen_gdn_recoverssm.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/ut/models/test_glm5next_recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/tests/ut/models/test_glm5next_recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/tests/ut/models/test_kimi_recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/tests/ut/models/test_kimi_recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/tests/ut/models/test_qwen_gdn_recoverssm_config.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/ut/models/test_qwen_gdn_recoverssm_metadata.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 
 # observability
-# /vllm_ascend/observability
+/vllm_ascend/observability @wenjinhust
 
 # profiler
 # /vllm_ascend/profiler
