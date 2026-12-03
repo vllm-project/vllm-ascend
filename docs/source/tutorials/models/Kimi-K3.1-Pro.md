@@ -2433,13 +2433,26 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 #### 5.4.2 Start the Engines and Proxy {: #542-start-the-engines-and-proxy}
 
-Start P0 first, then P1-P3. Run the Prefill script directly on each P host after setting its `NODE_RANK`; P1-P3 automatically use `--headless`, and only P0 exposes the Prefill API.
+**Start Prefill (P0-P3)**
+
+On each P host, edit the variables at the top of `run_ep64_prefill.sh`. Set the local IP, NIC, model paths, and ports for that host, and assign `NODE_RANK` as follows:
+
+| Prefill host | `NODE_RANK` |
+|---|---|
+| P0 | `0` |
+| P1 | `1` |
+| P2 | `2` |
+| P3 | `3` |
+
+Use the P0 IP for `MASTER_ADDR` and the same Prefill `MASTER_PORT` on all four P hosts. Set `API_PORT` to the Prefill API port that the Proxy will use for P0. Start P0 first, then P1-P3, running the following command directly on each host:
 
 ```bash
 bash run_ep64_prefill.sh
 ```
 
-Start the Decode instance on D0-D7 as follows.
+The script automatically adds `--headless` on P1-P3. Only P0 exposes the Prefill API.
+
+**Start Decode (D0-D7)**
 
 Assign node indices `0` through `7` to the eight D hosts and run the script directly on each host, starting with the coordinator host at index `0`:
 
@@ -2451,7 +2464,37 @@ bash run_ep64_decode.sh "$NODE_RANK"
 
 The starting DP ranks are `0, 8, 16, 24, 32, 40, 48, 56`, respectively. On every host, ports `18564` through `18571` serve the eight local ranks; port `18572` provides supervisor health checks. Register all 64 Decode API endpoints with the Proxy. The script starts all local ranks together with all eight NPUs visible.
 
-Both templates declare the same P/D topology and use block size `1536`, FP8 attention/indexer caches, and DSpark with draft TP1 and three speculative tokens. Use the same target and draft checkpoints on every P and D host. After P0 and all Decode APIs are ready, start the Proxy as described in [Section 5.1.2](#512-start-the-engines-and-proxy), registering P0 as the Prefill endpoint and all 64 Decode API endpoints. Then verify requests through the Proxy using [Section 6](#6-functional-verification).
+Both templates declare the same P/D topology and use block size `1536`, FP8 attention/indexer caches, and DSpark with draft TP1 and three speculative tokens. Use the same target and draft checkpoints on every P and D host.
+
+**Start the Proxy**
+
+After the P0 API and all 64 Decode APIs are ready, run the following command in the prepared environment on the Proxy host. Replace the source-directory, Proxy-port, P0-endpoint, and D0-D7 IP placeholders. The arrays register P0 as the Prefill endpoint and ports `18564` through `18571` on each D host as the 64 Decode endpoints.
+
+```bash
+DECODER_IPS=(
+    "<D0_IP>" "<D1_IP>" "<D2_IP>" "<D3_IP>"
+    "<D4_IP>" "<D5_IP>" "<D6_IP>" "<D7_IP>"
+)
+DECODER_HOSTS=()
+DECODER_PORTS=()
+for decoder_ip in "${DECODER_IPS[@]}"; do
+    for ((port = 18564; port <= 18571; port++)); do
+        DECODER_HOSTS+=("$decoder_ip")
+        DECODER_PORTS+=("$port")
+    done
+done
+
+python '<VLLM_ASCEND_SOURCE_DIR>/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py' \
+    --host 0.0.0.0 \
+    --port '<PROXY_PORT>' \
+    --workers 1 \
+    --prefiller-hosts '<P0_IP>' \
+    --prefiller-ports '<P0_API_PORT>' \
+    --decoder-hosts "${DECODER_HOSTS[@]}" \
+    --decoder-ports "${DECODER_PORTS[@]}"
+```
+
+Port `18572` is the Decode supervisor health port. Send inference requests to the Proxy and verify text and multimodal requests using [Section 6](#6-functional-verification).
 
 ## 6 Functional Verification {: #6-functional-verification}
 
