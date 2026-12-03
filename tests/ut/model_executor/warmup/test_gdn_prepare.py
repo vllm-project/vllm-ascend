@@ -30,8 +30,9 @@ def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     config = make_mock_vllm_config(dtype=dtype, max_num_batched_tokens=maximum)
     config.model_config.max_model_len = 32768
     config.model_config.get_num_attention_heads = lambda _: 32 // tp
-    config.cache_config = SimpleNamespace(mamba_cache_mode="none")
+    config.cache_config = SimpleNamespace(mamba_cache_mode="none", use_replayssm=False)
     config.num_hash_lookahead_tokens = 0
+    config.num_speculative_tokens = 0
     config.additional_config = None
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.decode_context_parallel_size = 1
@@ -48,6 +49,7 @@ def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
         gqa_interleaved_layout=False,
         in_proj_ba=SimpleNamespace(params_dtype=ba_dtype or dtype),
         out_proj=SimpleNamespace(),
+        get_kv_cache_checkpoint_alignment=Mock(return_value=None),
     )
 
 
@@ -102,11 +104,17 @@ def test_scheduler_capture_and_pcp_bounds_limit_keys():
     owner = ops.GdnPrepareKernel()
     model = layer(tp=4, maximum=15)
     describe = gdn.gdn_prepare_warmup_descriptor
-    assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1]
+    initial = describe(model)
+    assert initial is not None
+    assert [k.tokens for k in owner.get_warmup_keys(initial)] == [1]
     model.vllm_config.compilation_config.cudagraph_capture_sizes = [16, 4096]
-    assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1, 16]
+    captured = describe(model)
+    assert captured is not None
+    assert [k.tokens for k in owner.get_warmup_keys(captured)] == [1, 16]
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
-    assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1, 16, 8192]
+    gathered = describe(model)
+    assert gathered is not None
+    assert [k.tokens for k in owner.get_warmup_keys(gathered)] == [1, 16, 8192]
 
 
 @pytest.mark.parametrize("case", ["separate", "interleaved", "replicated", "heads", "dtype"])
