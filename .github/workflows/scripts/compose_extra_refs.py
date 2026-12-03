@@ -35,13 +35,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
+import regex as re
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 
 class ComposeError(RuntimeError):
@@ -92,8 +92,7 @@ def run_git(
         cwd=str(cwd),
         input=input_text,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         env=_git_env(),
     )
     if check and proc.returncode != 0:
@@ -107,9 +106,7 @@ def run_git(
 
 
 def ensure_repo(repo: Path) -> None:
-    if not (repo / ".git").exists() and run_git(
-        ["rev-parse", "--git-dir"], repo, check=False
-    ).returncode != 0:
+    if not (repo / ".git").exists() and run_git(["rev-parse", "--git-dir"], repo, check=False).returncode != 0:
         raise ComposeError("NOT_A_REPO", f"{repo} is not a git repository")
 
 
@@ -125,12 +122,7 @@ def resolve_commit(repo: Path, revision: str) -> str:
 
 
 def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
-    return (
-        run_git(
-            ["merge-base", "--is-ancestor", ancestor, descendant], repo, check=False
-        ).returncode
-        == 0
-    )
+    return run_git(["merge-base", "--is-ancestor", ancestor, descendant], repo, check=False).returncode == 0
 
 
 _COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
@@ -167,8 +159,7 @@ def fetch_pr(repo: Path, remote: str, pr_number: str) -> str:
     if proc.returncode != 0:
         raise ComposeError(
             "PR_REF_MISSING",
-            f"cannot fetch refs/pull/{pr_number}/head from {remote}: "
-            f"{proc.stderr.strip()}",
+            f"cannot fetch refs/pull/{pr_number}/head from {remote}: {proc.stderr.strip()}",
             pr=pr_number,
         )
     return resolve_commit(repo, local_ref)
@@ -184,9 +175,7 @@ def _is_merge_commit(repo: Path, sha: str) -> bool:
 
 
 def _conflict_files(repo: Path) -> list[str]:
-    proc = run_git(
-        ["diff", "--name-only", "--diff-filter=U"], repo, check=False
-    )
+    proc = run_git(["diff", "--name-only", "--diff-filter=U"], repo, check=False)
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
@@ -208,8 +197,7 @@ def apply_commit(repo: Path, sha: str, label: str) -> bool:
         run_git(["cherry-pick", "--abort"], repo, check=False)
         raise ComposeError(
             "CONFLICT",
-            f"conflict while applying {label} ({_commit_message(repo, sha)}): "
-            f"{proc.stderr.strip()}",
+            f"conflict while applying {label} ({_commit_message(repo, sha)}): {proc.stderr.strip()}",
             label=label,
             sha=sha,
             commit=_commit_message(repo, sha),
@@ -308,10 +296,7 @@ def compose(args: argparse.Namespace) -> dict[str, object]:
 
         applied: list[str] = []
         for kind, label, sha in apply_plan:
-            is_ancestor(worktree, sha, "HEAD")
-            changed = apply_commit(
-                worktree, sha, f"{kind} {label}" if kind == "pr" else f"commit {sha}"
-            )
+            changed = apply_commit(worktree, sha, f"{kind} {label}" if kind == "pr" else f"commit {sha}")
             if changed:
                 applied.append(sha)
             entries.append(
