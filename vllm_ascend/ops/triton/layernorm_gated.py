@@ -25,6 +25,65 @@ def _activation_id(activation: str) -> int:
     raise ValueError(f"Unsupported activation: {activation}")
 
 
+@triton.jit
+def _layer_norm_fwd_tile(
+    x,
+    z,
+    w,
+    b,
+    rows,
+    row_mask,
+    col_mask,
+    mean_ptr,
+    rstd_ptr,
+    group_size,
+    eps,
+    HAS_BIAS: tl.constexpr,
+    HAS_Z: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    IS_RMS_NORM: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+):
+    """Transform one FP32 tile and store statistics at group-adjusted pointers.
+
+    Callers own tensor addressing, parameter loading and tile scheduling. The
+    optional gate tile and bias vector are None when their constexpr flag is false.
+    """
+    if HAS_Z:
+        if not NORM_BEFORE_GATE:
+            if ACTIVATION == 0:
+                x *= z * tl.sigmoid(z)
+            else:
+                x *= tl.sigmoid(z)
+
+    if not IS_RMS_NORM:
+        # Pre-gating may poison padded columns; exclude them from the reduction.
+        mean = tl.sum(tl.where(col_mask[None, :], x, 0.0), axis=1) / group_size
+        xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
+        var = tl.sum(xbar * xbar, axis=1) / group_size
+        tl.store(mean_ptr + rows, mean, mask=row_mask)
+    else:
+        xbar = tl.where(col_mask[None, :], x, 0.0)
+        var = tl.sum(xbar * xbar, axis=1) / group_size
+
+    rstd = 1.0 / tl.sqrt(var + eps)
+    tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+    if not IS_RMS_NORM:
+        x_hat = (x - mean[:, None]) * rstd[:, None]
+    else:
+        x_hat = x * rstd[:, None]
+
+    y = x_hat * w[None, :]
+    if HAS_BIAS:
+        y += b[None, :]
+    if HAS_Z and NORM_BEFORE_GATE:
+        if ACTIVATION == 0:
+            y *= z * tl.sigmoid(z)
+        else:
+            y *= tl.sigmoid(z)
+    return y
+
+
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
 @triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps"])
@@ -72,6 +131,8 @@ def _layer_norm_fwd_1pass_kernel_npu(
     w = tl.load(W + cols, mask=col_mask).to(tl.float32)
     if HAS_BIAS:
         b = tl.load(B + cols, mask=col_mask).to(tl.float32)
+    else:
+        b = None
 
     # Load X: shape [BLOCK_M, BLOCK_N]
     x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :] + group * N
@@ -81,42 +142,27 @@ def _layer_norm_fwd_1pass_kernel_npu(
     if HAS_Z:
         z_ptrs = Z + rows[:, None] * stride_z_row + cols[None, :] + group * N
         z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
-        if not NORM_BEFORE_GATE:
-            if ACTIVATION == 0:
-                x *= z * tl.sigmoid(z)
-            else:
-                x *= tl.sigmoid(z)
-
-    # Compute statistics per row
-    if not IS_RMS_NORM:
-        # Masked loads leave invalid columns undefined; exclude them from the mean.
-        mean = tl.sum(tl.where(col_mask[None, :], x, 0.0), axis=1) / N  # [BLOCK_M]
-        xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N
-        tl.store(Mean + rows, mean, mask=row_mask)
     else:
-        xbar = tl.where(col_mask[None, :], x, 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N
+        z = None
 
-    rstd = 1.0 / tl.sqrt(var + eps)  # [BLOCK_M]
-    tl.store(Rstd + rows, rstd, mask=row_mask)
-
-    # Normalize
-    if not IS_RMS_NORM:
-        x_hat = (x - mean[:, None]) * rstd[:, None]
-    else:
-        x_hat = x * rstd[:, None]
-
-    y = x_hat * w[None, :]
-    if HAS_BIAS:
-        y += b[None, :]
-
-    # Post-gate
-    if HAS_Z and NORM_BEFORE_GATE:
-        if ACTIVATION == 0:
-            y *= z * tl.sigmoid(z)
-        else:
-            y *= tl.sigmoid(z)
+    y = _layer_norm_fwd_tile(
+        x,
+        z,
+        w,
+        b,
+        rows,
+        row_mask,
+        col_mask,
+        Mean,
+        Rstd,
+        N,
+        eps,
+        HAS_BIAS,
+        HAS_Z,
+        NORM_BEFORE_GATE,
+        IS_RMS_NORM,
+        ACTIVATION,
+    )
 
     # Store output
     y_ptrs = Y + rows[:, None] * stride_y_row + cols[None, :] + group * N
@@ -166,6 +212,8 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
     w = tl.load(weight_ptr + cols, mask=col_mask).to(tl.float32)
     if HAS_BIAS:
         b = tl.load(bias_ptr + cols, mask=col_mask).to(tl.float32)
+    else:
+        b = None
 
     for tile_id in range(pid, num_m_blocks, num_programs):
         rows = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -175,35 +223,27 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
         if HAS_Z:
             z_ptrs = gate_ptr + rows[:, None] * stride_z_row + cols[None, :]
             z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
-            if not NORM_BEFORE_GATE:
-                if ACTIVATION == 0:
-                    x *= z * tl.sigmoid(z)
-                else:
-                    x *= tl.sigmoid(z)
+        else:
+            z = None
 
-        if not IS_RMS_NORM:
-            # Mask after pre-gating so invalid columns cannot affect the mean.
-            mean = tl.sum(tl.where(col_mask[None, :], x, 0.0), axis=1) / group_size
-            xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
-            var = tl.sum(xbar * xbar, axis=1) / group_size
-            tl.store(mean_ptr + rows, mean, mask=row_mask)
-        else:
-            xbar = tl.where(col_mask[None, :], x, 0.0)
-            var = tl.sum(xbar * xbar, axis=1) / group_size
-        rstd = 1.0 / tl.sqrt(var + eps)
-        tl.store(rstd_ptr + rows, rstd, mask=row_mask)
-        if not IS_RMS_NORM:
-            x_hat = (x - mean[:, None]) * rstd[:, None]
-        else:
-            x_hat = x * rstd[:, None]
-        y = x_hat * w[None, :]
-        if HAS_BIAS:
-            y += b[None, :]
-        if HAS_Z and NORM_BEFORE_GATE:
-            if ACTIVATION == 0:
-                y *= z * tl.sigmoid(z)
-            else:
-                y *= tl.sigmoid(z)
+        y = _layer_norm_fwd_tile(
+            x,
+            z,
+            w,
+            b,
+            rows,
+            row_mask,
+            col_mask,
+            mean_ptr,
+            rstd_ptr,
+            group_size,
+            eps,
+            HAS_BIAS,
+            HAS_Z,
+            NORM_BEFORE_GATE,
+            IS_RMS_NORM,
+            ACTIVATION,
+        )
         y_ptrs = output_ptr + rows[:, None] * stride_y_row + cols[None, :]
         tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 

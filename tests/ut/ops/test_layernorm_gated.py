@@ -267,68 +267,106 @@ class SelectorTests(unittest.TestCase):
 
 
 class RouteSourceTests(unittest.TestCase):
-    def test_layernorm_statistics_exclude_poisoned_column_tail(self):
-        # Execute the actual gate/statistics AST with CPU tensors. This checks
-        # column masking semantics, not Triton lowering or device numerics.
+    def test_shared_tile_math_and_masked_statistics(self):
+        # Execute the real helper with CPU tensors; this is not Triton lowering.
         tree = ast.parse(LAYER_NORM.read_text())
-        kernels = [node for node in tree.body if isinstance(node, ast.FunctionDef) and "kernel_npu" in node.name]
-        tl = types.SimpleNamespace(
-            sigmoid=torch.sigmoid, where=torch.where, sum=lambda value, axis: value.sum(dim=axis)
+        helper = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_layer_norm_fwd_tile"
         )
-        for kernel in kernels:
-            pre_gate = next(
-                node
-                for node in ast.walk(kernel)
-                if isinstance(node, ast.If) and ast.unparse(node.test) == "not NORM_BEFORE_GATE"
-            )
-            statistics = next(
-                node
-                for node in ast.walk(kernel)
-                if isinstance(node, ast.If)
-                and ast.unparse(node.test) == "not IS_RMS_NORM"
-                and any(
-                    isinstance(child, ast.Assign)
-                    and any(isinstance(t, ast.Name) and t.id == "mean" for t in child.targets)
-                    for child in node.body
-                )
-            )
-            code = compile(
-                ast.fix_missing_locations(ast.Module(body=[pre_gate, *statistics.body[:3]], type_ignores=[])),
-                "statistics",
-                "exec",
-            )
-            for width in (127, 384):
-                block_n = 1 << (width - 1).bit_length()
-                valid_x = torch.linspace(-2.0, 2.0, 2 * width).reshape(2, width)
-                valid_z = torch.linspace(-1.0, 1.0, 2 * width).reshape(2, width)
-                for post in (False, True):
-                    for activation in (0, 1):
+        helper.decorator_list = []
+        for arg in helper.args.args:
+            arg.annotation = None
+        statistics = torch.empty(4)
+
+        def store(indices, values, mask):
+            statistics[indices[mask]] = values[mask]
+
+        tl = types.SimpleNamespace(
+            sigmoid=torch.sigmoid,
+            where=torch.where,
+            sum=lambda value, axis: value.sum(dim=axis),
+            sqrt=torch.sqrt,
+            store=store,
+        )
+        namespace = {"tl": tl}
+        exec(
+            compile(ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[])), "shared_tile", "exec"),
+            namespace,
+        )
+        tile = namespace[helper.name]
+        gate_modes = ((False, True, 0), (True, False, 0), (True, True, 0), (True, False, 1), (True, True, 1))
+        for width in (127, 384):
+            block_n = 1 << (width - 1).bit_length()
+            valid_x = torch.linspace(-2.0, 2.0, 2 * width).reshape(2, width)
+            valid_z = torch.linspace(-1.0, 1.0, 2 * width).reshape(2, width)
+            valid_w = torch.linspace(0.5, 1.5, width)
+            valid_b = torch.linspace(-0.3, 0.3, width)
+            for has_z, post, activation in gate_modes:
+                for rms in (False, True):
+                    for bias in (False, True):
                         for poison in (1000.0, float("nan")):
                             with self.subTest(
-                                kernel=kernel.name, width=width, post=post, activation=activation, poison=poison
+                                width=width,
+                                has_z=has_z,
+                                post=post,
+                                activation=activation,
+                                rms=rms,
+                                bias=bias,
+                                poison=poison,
                             ):
                                 x = torch.full((2, block_n), poison)
-                                z = torch.full_like(x, poison)
-                                x[:, :width], z[:, :width] = valid_x, valid_z
-                                expected = valid_x.clone()
-                                if not post:
-                                    gate = torch.sigmoid(valid_z)
-                                    expected *= valid_z * gate if activation == 0 else gate
-                                expected_mean = expected.mean(dim=1)
-                                expected_var = (expected - expected_mean[:, None]).square().mean(dim=1)
-                                state = {
-                                    "x": x,
-                                    "z": z,
-                                    "N": width,
-                                    "group_size": width,
-                                    "col_mask": torch.arange(block_n) < width,
-                                    "NORM_BEFORE_GATE": post,
-                                    "ACTIVATION": activation,
-                                    "tl": tl,
-                                }
-                                exec(code, state)
-                                torch.testing.assert_close(state["mean"], expected_mean)
-                                torch.testing.assert_close(state["var"], expected_var)
+                                x[:, :width] = valid_x
+                                z = torch.full_like(x, poison) if has_z else None
+                                if has_z:
+                                    z[:, :width] = valid_z
+                                w = torch.full((block_n,), poison)
+                                w[:width] = valid_w
+                                b = torch.full_like(w, poison) if bias else None
+                                if bias:
+                                    b[:width] = valid_b
+                                expected_x = valid_x.clone()
+                                gate = valid_z * torch.sigmoid(valid_z) if activation == 0 else torch.sigmoid(valid_z)
+                                if has_z and not post:
+                                    expected_x *= gate
+                                expected_mean = expected_x.mean(dim=1)
+                                centered = expected_x if rms else expected_x - expected_mean[:, None]
+                                expected_rstd = 1.0 / torch.sqrt(centered.square().mean(dim=1) + 1e-6)
+                                expected = centered * expected_rstd[:, None] * valid_w[None, :]
+                                if bias:
+                                    expected += valid_b[None, :]
+                                if has_z and post:
+                                    expected *= gate
+
+                                statistics = torch.full((4,), 123.0)
+                                rows = torch.arange(2)
+                                actual = tile(
+                                    x,
+                                    z,
+                                    w,
+                                    b,
+                                    rows,
+                                    rows < 1,
+                                    torch.arange(block_n) < width,
+                                    None if rms else 0,
+                                    2,
+                                    width,
+                                    1e-6,
+                                    bias,
+                                    has_z,
+                                    post,
+                                    rms,
+                                    activation,
+                                )
+                                torch.testing.assert_close(actual[0, :width], expected[0])
+                                self.assertTrue(torch.isfinite(actual[0, :width]).all())
+                                torch.testing.assert_close(statistics[2], expected_rstd[0])
+                                if rms:
+                                    self.assertTrue(torch.equal(statistics[:2], torch.full((2,), 123.0)))
+                                else:
+                                    torch.testing.assert_close(statistics[0], expected_mean[0])
+                                # The masked final row must leave both statistic slots untouched.
+                                self.assertEqual(statistics[1].item(), 123.0)
+                                self.assertEqual(statistics[3].item(), 123.0)
 
 
 class AccuracyGateTests(unittest.TestCase):
@@ -477,8 +515,11 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
             return lambda function: function
 
         @staticmethod
-        def jit(**_kwargs):
-            return lambda function: _FakeKernel(function.__name__, launches)
+        def jit(function=None, **_kwargs):
+            def decorate(function):
+                return _FakeKernel(function.__name__, launches)
+
+            return decorate if function is None else decorate(function)
 
         @staticmethod
         def cdiv(a, b):
