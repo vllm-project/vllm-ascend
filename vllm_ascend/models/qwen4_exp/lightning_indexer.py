@@ -62,6 +62,22 @@ class QSAIndexerMetadataProtocol(Protocol):
     seq_lens: torch.Tensor
 
 
+def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
+    """Return max_seqlen_q for A3 request-batched INT8 QLI (mask_mode=3), or 0 to flatten."""
+    if (
+        not (0 < rows <= metadata.num_actual_tokens)
+        or getattr(metadata, "pcp_context", None) is not None
+        or not get_current_hardware_profile().supports(HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE)
+    ):
+        return 0
+    if getattr(metadata, "num_prefills", None) == 0:
+        width = int(getattr(metadata, "decode_query_len", 0) or 0)
+        if width >= 1:
+            return width
+    max_query_len = int(getattr(metadata, "max_query_len", 0) or 0)
+    return min(max_query_len, rows) if max_query_len >= 1 else 0
+
+
 def qsa_select_paged_tokens_int8_v2(
     query: torch.Tensor,
     compressed_key_cache: torch.Tensor,
@@ -74,7 +90,8 @@ def qsa_select_paged_tokens_int8_v2(
     del query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
     # TODO(A2/A3): Fill INT8 QLI-v2 query padding/quantization (`prepare_qli_query` to
     # 32/64 heads) and `torch.ops._C_ascend.npu_quant_lightning_indexer_v2` dispatch:
-    # - A3 (`INT8_QLI_V2_REQUEST_BATCHED_DECODE`): request-batched causal decode (`mask_mode=3`)
+    # - A3 (`request_batched_decode_width` > 0): request-batched causal decode (`mask_mode=3`),
+    #   consuming pre-built `qsa_lightning_v2_metadata` and `qsa_c8_qli_inputs`
     # - A2: per-row TND explicit visibility (`prepare_qli_metadata_inputs`, `mask_mode=0`)
     # See #22278 and #23497.
     raise NotImplementedError("TODO(A2/A3): INT8 QuantLightningIndexerV2 selection is pending implementation.")
