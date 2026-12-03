@@ -133,7 +133,7 @@ def _transfer_config(role: str, kv_port: str, *, use_pool: bool) -> str:
 
 
 def _common_args(port: int, role: str, *, use_pool: bool, kv_port: str) -> list[str]:
-    return [
+    args = [
         POOL_MODEL,
         "--host",
         "0.0.0.0",
@@ -155,6 +155,13 @@ def _common_args(port: int, role: str, *, use_pool: bool, kv_port: str) -> list[
         "--kv-transfer-config",
         _transfer_config(role, kv_port, use_pool=use_pool),
     ]
+    if use_pool:
+        # vLLM main removed mamba_cache_mode and keeps mamba_block_size at
+        # max_model_len when prefix caching is off, so the pool block hash
+        # becomes coarser than a KV block. Pin it to the attention block size
+        # to keep the hybrid groups aligned on both vLLM 0.34 and main.
+        args += ["--mamba-block-size", str(BLOCK_SIZE)]
+    return args
 
 
 def _prefill_args(port: int, *, use_pool: bool, kv_port: str) -> list[str]:
