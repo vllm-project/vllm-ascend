@@ -105,14 +105,16 @@ def test_capture_passes_expanded_slot_mappings_and_multi_step_decode():
     speculator.on_multi_step_decode_end = lambda n: None
 
     with patch.object(module, "build_attn_metadata_wrapper", return_value=nullcontext()):
-        speculator.capture()
+        speculator.capture(specialize_spec_tokens=True)
 
     assert torch.all(speculator.last_token_indices == 0)
     assert torch.all(speculator.idx_mapping == 0)
     assert speculator.current_draft_step.item() == 0
     assert prefill_calls[0] == ("init_breakable", speculator.model)
     assert prefill_calls[1][2]["slot_mappings_buffer"] is expanded_slots
+    assert prefill_calls[1][2]["specialize_spec_tokens"] is True
     assert decode_calls[0][1][0] == speculator._multi_step_decode
+    assert decode_calls[0][2]["specialize_spec_tokens"] is True
 
 
 def test_build_draft_attn_metadatas_and_fia_params_include_correction_offset():
@@ -141,3 +143,13 @@ def test_multi_step_decode_runs_fullgraph_when_full_mode():
     batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL)
     speculator._multi_step_decode(1, False, batch_desc, None)
     assert called == [batch_desc]
+
+
+def test_init_decode_draft_attn_metadatas_returns_empty_list_on_none():
+    speculator = object.__new__(module.AscendStandaloneARSpeculator)
+    assert speculator._init_decode_draft_attn_metadatas(None, 2) == []
+
+    speculator.attn_architecture = "GQA"
+    speculator.input_batch = SimpleNamespace(seq_lens_cpu_upper_bound=torch.tensor([4]), num_reqs=1)
+    speculator._build_uniform_attn_metadata = lambda **kwargs: None
+    assert speculator._init_decode_draft_attn_metadatas({"draft.attn.0": object()}, 2) == []

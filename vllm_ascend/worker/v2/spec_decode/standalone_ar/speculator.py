@@ -33,7 +33,7 @@ class AscendStandaloneARSpeculator(AscendAutoRegressiveGraphMixin, StandaloneARS
         self._init_ascend_ar_state(device)
         self._prefill_attn_metadata: dict[str, Any] | None = None
 
-    def capture(self) -> None:
+    def capture(self, specialize_spec_tokens: bool = False) -> None:
         self.last_token_indices.zero_()
         # Reset indices to zeros to prevent stale values from prior dummy runs
         # from causing out-of-bounds indexing during capture.
@@ -56,6 +56,7 @@ class AscendStandaloneARSpeculator(AscendAutoRegressiveGraphMixin, StandaloneARS
                 self.kv_cache_config,
                 progress_bar_desc="Capturing prefill CUDA graphs",
                 slot_mappings_buffer=self._prefill_capture_slot_mappings(),
+                specialize_spec_tokens=specialize_spec_tokens,
             )
         self.on_prefill_end(self.max_num_reqs)
 
@@ -73,6 +74,7 @@ class AscendStandaloneARSpeculator(AscendAutoRegressiveGraphMixin, StandaloneARS
                 self.attn_groups,
                 self.kv_cache_config,
                 progress_bar_desc="Capturing decode CUDA graphs",
+                specialize_spec_tokens=specialize_spec_tokens,
             )
         self.on_multi_step_decode_end(self.max_num_reqs)
 

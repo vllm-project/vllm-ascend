@@ -321,7 +321,7 @@ class AscendAutoRegressiveGraphMixin:
     def _init_decode_draft_attn_metadatas(self, attn_metadata: dict[str, Any] | None, num_reqs_padded: int):
         """Initialize per-step decode attention metadata for graph mode."""
         if attn_metadata is None:
-            return
+            return []
 
         if self.attn_architecture in ("DSA", "SFA"):
             return []
@@ -344,7 +344,7 @@ class AscendAutoRegressiveGraphMixin:
                 step=1,
             )
             if attn_metadata is None:
-                return
+                return []
 
         attn_state = AscendAttentionState.DecodeOnly
         draft_attn_metadatas = []
