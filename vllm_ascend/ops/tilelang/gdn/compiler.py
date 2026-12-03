@@ -13,9 +13,12 @@ import shutil
 import time
 from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 
 import regex as re
 import torch
+from vllm import envs
 
 from .specification import Specification
 
@@ -31,10 +34,37 @@ RUNTIME_SOURCES = (
 )
 BUNDLE_ENTRIES = ("prepare", "ho_core", "ho_norm")
 BUNDLE_FORMAT = 3
+# torch.library registers one native bridge namespace per process, across all bundles.
+_BRIDGE_LOAD_LOCK = Lock()
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def bundle_directory(key_heads: int, value_heads: int, activation: str) -> Path:
+    return (
+        Path(envs.VLLM_CACHE_ROOT).expanduser()
+        / "ascend"
+        / "chunk_gdn"
+        / "a3"
+        / f"k{key_heads}-v{value_heads}-{activation}"
+    )
+
+
+def find_bundle(key_heads: int, value_heads: int, activation: str) -> Path | None:
+    """Find the installed specialization; an existing invalid bundle is an error."""
+    if activation not in ("silu", "sigmoid"):
+        return None
+    root = bundle_directory(key_heads, value_heads, activation)
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return None
+    installed = load_specification(root)
+    if (installed.key_heads, installed.value_heads, installed.activation) != (key_heads, value_heads, activation):
+        raise ValueError(f"ChunkGDN bundle specialization does not match its installation directory: {root}")
+    return root
 
 
 def compile_one(func, name, output, readonly, auto_sync=True, cce_auto_sync=True):
@@ -276,7 +306,9 @@ def load_artifacts(root):
     root = Path(root).expanduser().resolve()
     manifest = _verified_manifest(root)
     entries = manifest["entries"]
-    torch.ops.load_library(str(root / manifest["bridge"]["path"]))
+    with _BRIDGE_LOAD_LOCK:
+        if not hasattr(torch.ops.ascend_tilelang_gdn, "load_kernel"):
+            torch.ops.load_library(str(root / manifest["bridge"]["path"]))
     handles = {}
     for name, entry in entries.items():
         path = root / entry["path"]
@@ -286,38 +318,29 @@ def load_artifacts(root):
     return entries, handles
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--key-heads", type=int, default=8, help="Rank-local K head count")
-    parser.add_argument("--value-heads", type=int, default=24, help="Rank-local V head count")
-    parser.add_argument("--activation", choices=("silu", "sigmoid"), default="sigmoid")
-    parser.add_argument("--max-tokens", type=int, default=8192)
-    parser.add_argument("--max-chunks", type=int, default=256)
-    args = parser.parse_args()
-    spec = Specification(
-        key_heads=args.key_heads,
-        value_heads=args.value_heads,
-        activation=args.activation,
-        max_tokens=args.max_tokens,
-        max_chunks=args.max_chunks,
-    )
-    if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "-1":
-        raise RuntimeError("Set ASCEND_RT_VISIBLE_DEVICES=-1 for offline compilation")
-    import torch
+def _build_bridge(directory):
     import torch_npu
     from torch.utils.cpp_extension import load
 
+    source = Path(__file__).resolve().parent
+    npu = Path(torch_npu.__file__).resolve().parent
+    load(
+        name="fused_chunkgdn_bridge",
+        sources=[str(source / "native_bridge.cpp")],
+        extra_include_paths=[str(npu / "include")],
+        extra_cflags=["-O2", "-std=c++17"],
+        extra_ldflags=[f"-L{npu / 'lib'}", "-ltorch_npu", "-ldl"],
+        build_directory=str(directory),
+        is_python_module=False,
+        verbose=True,
+    )
+    return directory / "fused_chunkgdn_bridge.so"
+
+
+def _build_bundle(spec, root, bridge):
     from .prepare import prepare
     from .recurrent import recurrent
 
-    root = args.output.expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise ValueError("Use an empty output directory for a new ChunkGDN build")
-    # A competing build or a retry must never bless a partial/stale binary.
-    build_marker = root / ".building"
-    build_marker.touch(exist_ok=False)
     entries = {}
     for name, post in (("prepare", None), ("ho_core", False), ("ho_norm", True)):
         if post is None:
@@ -338,20 +361,7 @@ def main():
             readonly = {"QP", "KP", "U", "W", "GC", "Desc", "Off", "S0", "MaskIncl", "Z", "Weight"}
         entries[name] = compile_one(func, name, root, readonly)
     source = Path(__file__).resolve().parent
-    bridge_build = root / "bridge_build"
-    bridge_build.mkdir(exist_ok=True)
-    npu = Path(torch_npu.__file__).resolve().parent
-    load(
-        name="fused_chunkgdn_bridge",
-        sources=[str(source / "native_bridge.cpp")],
-        extra_include_paths=[str(npu / "include")],
-        extra_cflags=["-O2", "-std=c++17"],
-        extra_ldflags=[f"-L{npu / 'lib'}", "-ltorch_npu", "-ldl"],
-        build_directory=str(bridge_build),
-        is_python_module=False,
-        verbose=True,
-    )
-    shutil.copy2(bridge_build / "fused_chunkgdn_bridge.so", root / "gdn_bridge.so")
+    shutil.copy2(bridge, root / "gdn_bridge.so")
     if torch.npu.is_initialized():
         raise RuntimeError("Offline build unexpectedly initialized an NPU")
     manifest = {
@@ -368,11 +378,61 @@ def main():
         "runtime_sources": {name: digest(source / name) for name in RUNTIME_SOURCES},
         "validation": "Compiled offline; run numerical and model checks before deployment",
     }
-    pending = root / "manifest.json.tmp"
-    pending.write_text(json.dumps(manifest, indent=2) + "\n")
-    (root / "manifest.sha256").write_text(digest(pending) + "\n")
-    pending.replace(root / "manifest.json")
-    build_marker.unlink()
+    manifest_path = root / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    (root / "manifest.sha256").write_text(digest(manifest_path) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--all", action="store_true", help="Install all 16 Qwen model/TP bundles (default with no arguments)"
+    )
+    parser.add_argument("--output", type=Path, help="Single-bundle output directory (defaults to the vLLM cache)")
+    parser.add_argument("--key-heads", type=int, help="Rank-local K head count")
+    parser.add_argument("--value-heads", type=int, help="Rank-local V head count")
+    parser.add_argument("--activation", choices=("silu", "sigmoid"))
+    parser.add_argument("--max-tokens", type=int)
+    parser.add_argument("--max-chunks", type=int)
+    options = vars(parser.parse_args())
+    all_models = options.pop("all")
+    output = options.pop("output")
+    overrides = {key: value for key, value in options.items() if value is not None}
+    if all_models and (output or overrides):
+        parser.error("--all uses the standard install paths and capacities; omit single-bundle options")
+    if output or overrides:
+        specs = [Specification(**overrides)]
+    else:
+        specs = [
+            Specification(key_heads=hk, value_heads=hk * ratio, activation=activation, max_tokens=16384, max_chunks=384)
+            for hk in (2, 4, 8, 16)
+            for ratio, activation in ((2, "silu"), (3, "silu"), (4, "silu"), (3, "sigmoid"))
+        ]
+    if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "-1":
+        raise RuntimeError("Set ASCEND_RT_VISIBLE_DEVICES=-1 for offline compilation")
+    with TemporaryDirectory() as build_dir:
+        bridge = None
+        for spec in specs:
+            target = (
+                (output or bundle_directory(spec.key_heads, spec.value_heads, spec.activation)).expanduser().absolute()
+            )
+            if target.exists() and any(target.iterdir()):
+                if output is None and load_specification(target) == spec:
+                    print(f"ChunkGDN already installed: {target}", flush=True)
+                    continue
+                raise ValueError(f"Use an empty output directory for a new ChunkGDN build: {target}")
+            if bridge is None:
+                bridge = _build_bridge(Path(build_dir))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Workers may be discovering this specialization during an offline build.
+            # Publish the complete verified bundle in one rename on the target filesystem.
+            with TemporaryDirectory(dir=target.parent) as stage:
+                root = Path(stage) / "bundle"
+                root.mkdir()
+                _build_bundle(spec, root, bridge)
+                load_specification(root)
+                root.rename(target)
+            print(f"ChunkGDN installed: {target}", flush=True)
 
 
 if __name__ == "__main__":

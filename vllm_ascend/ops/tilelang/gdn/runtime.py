@@ -151,10 +151,14 @@ def workspace_manager():
     return current_workspace_manager() if is_workspace_manager_initialized() else None
 
 
+class WorkspaceUnavailable(RuntimeError):
+    """The active execution stream or lane was not reserved during profiling."""
+
+
 def check_workspace_growth():
     manager = workspace_manager()
     if manager is not None and manager.is_locked():
-        raise RuntimeError("Warm up ChunkGDN on every execution stream before locking the workspace")
+        raise WorkspaceUnavailable("ChunkGDN workspace is locked on an unprofiled execution stream")
 
 
 @cache
@@ -189,7 +193,13 @@ class FusedGDNRuntime:
     def resources(self):
         manager = workspace_manager()
         if manager is not None:
-            return manager.get_persistent_resource(("fused_chunkgdn", str(self.root)), lambda: ({}, {}))
+            try:
+                return manager.get_persistent_resource(("fused_chunkgdn", str(self.root)), lambda: ({}, {}))
+            except AssertionError as exc:
+                # vLLM rejects a new resource in an unprofiled ubatch/lane after lock().
+                if manager.is_locked():
+                    raise WorkspaceUnavailable("ChunkGDN workspace is locked on an unprofiled execution lane") from exc
+                raise
         # Standalone operator validation has no model runner/WorkspaceManager.
         return shared_resources(str(self.root))
 
@@ -219,7 +229,7 @@ class FusedGDNRuntime:
         if q.device.type != "npu" or any(t.device != q.device for t in [k, v, g, beta, initial]):
             raise ValueError("inputs must use the same NPU")
         if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("Fused ChunkGDN graph capture is not qualified; use the eager M1 configuration")
+            raise RuntimeError("Fused ChunkGDN requires an uncaptured attention call")
         if any(t.dtype != torch.bfloat16 for t in [q, k, v, beta]) or g.dtype != torch.float32:
             raise ValueError("requires BF16 QKV/processed beta and FP32 gates")
         if not math.isclose(float(scale), 128**-0.5, rel_tol=1e-7):

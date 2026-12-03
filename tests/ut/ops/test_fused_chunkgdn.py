@@ -9,20 +9,10 @@ from types import SimpleNamespace
 
 import torch
 
-from vllm_ascend.attention.gdn_config import configure_gdn_prefill
 from vllm_ascend.ops.tilelang.gdn.compiler import apply_schedule, checked_path, digest
 from vllm_ascend.ops.tilelang.gdn.integration import is_supported
 from vllm_ascend.ops.tilelang.gdn.runtime import descriptors, physical_span
 from vllm_ascend.ops.tilelang.gdn.specification import Specification
-
-
-def _fused_vllm_config():
-    config = SimpleNamespace(
-        additional_config={"gdn_prefill_config": {"backend": "tilelang_fused", "artifact_dir": "bundle"}},
-        kernel_config=SimpleNamespace(),
-    )
-    configure_gdn_prefill(config)
-    return config
 
 
 class TensorMetadata:
@@ -67,20 +57,19 @@ class TestFusedChunkGDN(unittest.TestCase):
     def test_dispatch_and_fallback(self):
         xs = self.inputs()
         meta = SimpleNamespace(cu_seqlens_host=(0, 65), head_sharded_pcp=False)
-        self.assertTrue(is_supported(*xs, 128**-0.5, meta, is_a3=True, eager=True)[0])
-        for options in ({"is_a3": False, "eager": True}, {"is_a3": True, "eager": False}):
-            self.assertFalse(is_supported(*xs, 128**-0.5, meta, **options)[0])
+        self.assertTrue(is_supported(*xs, 128**-0.5, meta, is_a3=True)[0])
+        self.assertFalse(is_supported(*xs, 128**-0.5, meta, is_a3=False)[0])
         meta.head_sharded_pcp = True
-        self.assertFalse(is_supported(*xs, 128**-0.5, meta, is_a3=True, eager=True)[0])
+        self.assertFalse(is_supported(*xs, 128**-0.5, meta, is_a3=True)[0])
         meta.head_sharded_pcp = False
         xs[-1].dtype = torch.bfloat16
-        self.assertFalse(is_supported(*xs, 128**-0.5, meta, is_a3=True, eager=True)[0])
+        self.assertFalse(is_supported(*xs, 128**-0.5, meta, is_a3=True)[0])
 
     def test_nonunit_inner_stride_rejected(self):
         xs = self.inputs()
         xs[0]._strides = (65 * 8 * 256, 8 * 256, 256, 2)
         meta = SimpleNamespace(cu_seqlens_host=(0, 65))
-        self.assertEqual(is_supported(*xs, 128**-0.5, meta, is_a3=True, eager=True), (False, "last_stride"))
+        self.assertEqual(is_supported(*xs, 128**-0.5, meta, is_a3=True), (False, "last_stride"))
 
     def test_empty_tail_and_capacity(self):
         rows, offsets = descriptors((0, 0, 63, 127, 192), 64)
@@ -132,42 +121,50 @@ class TestFusedChunkGDN(unittest.TestCase):
         z = TensorMetadata((65, 16, 128), strides=(6144, 128, 1))
         w = TensorMetadata((128,))
         z.device = w.device = xs[0].device
-        kw = dict(is_a3=True, eager=True, post_norm=True, z=z, weight=w, spec=spec)
+        kw = dict(is_a3=True, post_norm=True, z=z, weight=w, spec=spec)
         meta = SimpleNamespace(cu_seqlens_host=(0, 65))
         self.assertEqual(is_supported(*xs, 128**-0.5, meta, **kw), (True, "supported"))
         z._strides = (6144, 128, 2)
         self.assertEqual(is_supported(*xs, 128**-0.5, meta, **kw), (False, "norm_stride"))
 
-    def test_memory_profile_reserves_shared_workspace_for_both_specs(self):
+    def test_memory_profile_reserves_workspace_once_per_installed_gdn_bundle(self):
         from unittest.mock import Mock, patch
 
-        from vllm_ascend.ops.tilelang.gdn.integration import prepare_fused_prefill_workspace
+        from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 
-        for hv, activation in [(16, "silu"), (24, "sigmoid")]:
-            spec = Specification(value_heads=hv, activation=activation)
-            config = _fused_vllm_config()
-            runtime = Mock(descriptor_rings={})
-            npu = SimpleNamespace(
-                current_stream=lambda device: SimpleNamespace(stream_id=7),
-                memory_allocated=lambda device: 0,
-            )
-            with (
-                patch("vllm_ascend.ops.tilelang.gdn.integration.load_specification", return_value=spec),
-                patch("vllm_ascend.ops.tilelang.gdn.integration.get_runtime", return_value=runtime) as get,
-                patch("vllm_ascend.ops.tilelang.gdn.integration.can_use_fused_prefill_mode", return_value=True) as mode,
-                patch("torch.npu", npu, create=True),
-            ):
-                prepare_fused_prefill_workspace("npu:0", config)
-                prepare_fused_prefill_workspace("npu:0", config)
-                get.assert_called_with(True, "bundle")
-                runtime.prepare_workspace.assert_called_with("npu:0", 7)
-                get.reset_mock()
-                mode.return_value = False
-                prepare_fused_prefill_workspace("npu:0", config)
-                get.assert_not_called()
-                mode.return_value = True
-                prepare_fused_prefill_workspace("npu:0", SimpleNamespace(kernel_config=SimpleNamespace()))
-                get.assert_not_called()
+        from vllm_ascend.ops.tilelang.gdn import integration
+
+        layers = {
+            "other_gdn": Mock(spec=GatedDeltaNetAttention),
+            "gdn.0": Mock(spec=QwenGatedDeltaNetAttention),
+            "gdn.1": Mock(spec=QwenGatedDeltaNetAttention),
+            "gdn.2": Mock(spec=QwenGatedDeltaNetAttention),
+            "checkpoint": Mock(
+                spec=QwenGatedDeltaNetAttention, _ascend_internal_checkpoint_enabled=True, _exports_checkpoints=True
+            ),
+        }
+        bundle = Path("k8-v16-silu")
+        bundles = {layers["gdn.0"]: bundle, layers["gdn.1"]: bundle, layers["gdn.2"]: None}
+        config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+        runtime = Mock()
+        npu = SimpleNamespace(
+            current_stream=lambda device: SimpleNamespace(stream_id=7),
+            memory_allocated=lambda device: 0,
+        )
+        with (
+            patch.object(integration, "find_layer_bundle", side_effect=bundles.__getitem__),
+            patch.object(integration, "get_runtime", return_value=runtime) as get,
+            patch.object(integration, "can_use_fused_prefill_mode", return_value=True) as mode,
+            patch("torch.npu", npu, create=True),
+        ):
+            integration.prepare_fused_prefill_workspace("npu:0", config)
+            get.assert_called_once_with(True, bundle)
+            runtime.prepare_workspace.assert_called_once_with("npu:0", 7)
+            get.reset_mock()
+            mode.return_value = False
+            integration.prepare_fused_prefill_workspace("npu:0", config)
+            get.assert_not_called()
 
     def test_core_norm_share_arena_and_external_output_is_lazy(self):
         from unittest.mock import patch
@@ -191,10 +188,11 @@ class TestFusedChunkGDN(unittest.TestCase):
 
 
 class TestG0Workspace(unittest.TestCase):
-    def test_integration_uses_actual_hardware_eager_and_norm_contract(self):
+    def test_integration_uses_matching_bundle_and_norm_contract(self):
         from unittest.mock import Mock, patch
 
         from vllm_ascend.ops.tilelang.gdn.integration import try_fused_prefill
+        from vllm_ascend.ops.tilelang.gdn.runtime import WorkspaceUnavailable
 
         spec = Specification(value_heads=16, activation="silu")
         xs = TestFusedChunkGDN().inputs()
@@ -203,29 +201,62 @@ class TestG0Workspace(unittest.TestCase):
         z, weight = TensorMetadata((65, 16, 128)), TensorMetadata((128,))
         z.device = weight.device = xs[0].device
         norm = SimpleNamespace(eps=1e-6, norm_before_gate=True, group_size=None, activation="swish", weight=weight)
-        layer = SimpleNamespace(
-            vllm_config=_fused_vllm_config(), model_config=SimpleNamespace(enforce_eager=True), norm=norm
-        )
+        geometry = dict(num_k_heads=16, num_v_heads=32, tp_size=2, head_k_dim=128, head_v_dim=128)
+        layer = SimpleNamespace(norm=norm, **geometry)
         meta = SimpleNamespace(cu_seqlens_host=(0, 65))
         profile = Mock()
         runtime = Mock(return_value=("output", "state"))
         module = "vllm_ascend.ops.tilelang.gdn.integration."
+        bundle = Path("k8-v16-silu")
         with (
+            patch(module + "find_bundle", return_value=bundle) as find,
             patch(module + "load_specification", return_value=spec),
             patch(module + "get_current_hardware_profile", return_value=profile),
             patch(module + "get_runtime", return_value=runtime) as get,
         ):
-            for hardware, eager in ((False, True), (True, False)):
-                profile.supports.return_value = hardware
-                layer.model_config.enforce_eager = eager
-                self.assertIsNone(try_fused_prefill(layer, *xs, meta, None, z))
-                get.assert_not_called()
+            profile.supports.return_value = False
+            self.assertIsNone(try_fused_prefill(layer, *xs, meta, None, z))
+            find.assert_not_called()
+            get.assert_not_called()
             profile.supports.return_value = True
-            layer.model_config.enforce_eager = True
-            for activation, fused in (("swish", True), ("silu", True), ("sigmoid", False)):
+            find.return_value = None
+            self.assertIsNone(try_fused_prefill(layer, *xs, meta, None, z))
+            find.return_value = bundle
+            self.assertIsNone(try_fused_prefill(layer, *xs, meta, None, z))
+            find.assert_called_once_with(8, 16, "silu")
+            get.assert_not_called()
+            layer = SimpleNamespace(norm=norm, **geometry)
+            find.reset_mock()
+            for activation in ("swish", "silu"):
                 norm.activation = activation
-                self.assertEqual(try_fused_prefill(layer, *xs, meta, None, z), ("output", "state", fused))
-                get.assert_called_with(fused, "bundle")
+                self.assertEqual(try_fused_prefill(layer, *xs, meta, None, z), ("output", "state", True))
+                get.assert_called_with(True, bundle)
+            # The graph split calls the same core without the post-norm input.
+            self.assertEqual(try_fused_prefill(layer, *xs, meta, None, None), ("output", "state", False))
+            get.assert_called_with(False, bundle)
+            self.assertIsNone(runtime.call_args.kwargs["z"])
+            find.assert_called_once_with(8, 16, "silu")
+            runtime.side_effect = WorkspaceUnavailable("unprofiled stream")
+            self.assertIsNone(try_fused_prefill(layer, *xs, meta, None, None))
+            runtime.side_effect = RuntimeError("kernel launch failed")
+            with self.assertRaisesRegex(RuntimeError, "kernel launch failed"):
+                try_fused_prefill(layer, *xs, meta, None, None)
+
+    def test_layer_discovery_checks_geometry_and_distinguishes_qwen_output_gates(self):
+        from unittest.mock import patch
+
+        from vllm_ascend.ops.tilelang.gdn import integration
+
+        geometry = dict(head_k_dim=128, head_v_dim=128, num_k_heads=16, num_v_heads=48, tp_size=2)
+        with patch.object(integration, "find_bundle") as find:
+            for gate, overrides in (("relu", {}), ("silu", {"head_v_dim": 64}), ("silu", {"tp_size": 3})):
+                layer = SimpleNamespace(norm=SimpleNamespace(activation=gate), **(geometry | overrides))
+                self.assertIsNone(integration.find_layer_bundle(layer))
+            find.assert_not_called()
+            for gate, specialization in (("swish", "silu"), ("sigmoid", "sigmoid")):
+                layer = SimpleNamespace(norm=SimpleNamespace(activation=gate), **geometry)
+                self.assertIs(integration.find_layer_bundle(layer), find.return_value)
+                find.assert_called_with(8, 24, specialization)
 
     def test_rank_local_dispatch_requires_matching_bundle(self):
         meta = SimpleNamespace(cu_seqlens_host=(0, 65))
@@ -236,7 +267,7 @@ class TestG0Workspace(unittest.TestCase):
                 hk, hv = 16 // tp, global_hv // tp
                 xs = TestFusedChunkGDN().inputs(hk, hv)
                 spec = Specification(key_heads=hk, value_heads=hv, activation=activation)
-                kw = dict(is_a3=True, eager=True)
+                kw = dict(is_a3=True)
                 self.assertEqual(is_supported(*xs, 128**-0.5, meta, spec=spec, **kw), (True, "supported"))
                 wrong_hk = 8 if hk != 8 else 16
                 other_rank = Specification(key_heads=wrong_hk, value_heads=wrong_hk * spec.ratio, activation=activation)
@@ -264,42 +295,29 @@ class TestG0Workspace(unittest.TestCase):
     def test_manager_scopes_and_locked_growth(self):
         from unittest.mock import patch
 
-        from vllm_ascend.ops.tilelang.gdn.runtime import FusedGDNRuntime
+        from vllm.v1.worker.workspace import WorkspaceManager, use_workspace_lane
 
-        class Manager:
-            def __init__(self):
-                self.scope = 0
-                self.locked = False
-                self.pools = {}
+        from vllm_ascend.ops.tilelang.gdn.runtime import FusedGDNRuntime, WorkspaceUnavailable
 
-            def is_locked(self):
-                return self.locked
-
-            def get_persistent_resource(self, key, factory):
-                key = (self.scope, key)
-                if key not in self.pools:
-                    if self.locked:
-                        raise RuntimeError("not warmed up")
-                    self.pools[key] = factory()
-                return self.pools[key]
-
-        manager = Manager()
+        manager = WorkspaceManager(device=torch.device("cpu"), num_lanes=3)
         a, b = (object.__new__(FusedGDNRuntime) for _ in range(2))
         a.root = b.root = Path("same-bundle")
         with patch("vllm_ascend.ops.tilelang.gdn.runtime.workspace_manager", return_value=manager):
-            self.assertIs(a.arenas, b.arenas)
             scope0 = a.arenas
-            manager.scope = 1
-            self.assertIsNot(scope0, b.arenas)
-            self.assertIs(a.arenas, b.arenas)
+            self.assertIs(scope0, b.arenas)
+            with use_workspace_lane(1):
+                self.assertIsNot(scope0, b.arenas)
+                self.assertIs(a.arenas, b.arenas)
             a.arenas[("cpu", 7)] = {}
-            manager.locked = True
+            manager.lock()
+            with use_workspace_lane(2), self.assertRaises(WorkspaceUnavailable):
+                a.resources()
             self.assertIs(a.arena("cpu", 7, False), b.arena("cpu", 7, False))
-            with self.assertRaisesRegex(RuntimeError, "Warm up"):
+            with self.assertRaises(WorkspaceUnavailable):
                 a.arena("cpu", 8, False)
-            with self.assertRaisesRegex(RuntimeError, "Warm up"):
+            with self.assertRaises(WorkspaceUnavailable):
                 a.descriptor_ring("cpu", 8)
-            with self.assertRaisesRegex(RuntimeError, "Warm up"):
+            with self.assertRaises(WorkspaceUnavailable):
                 a.arena("cpu", 7, True)
 
     def test_prepared_views_do_not_cross_workspace_owners(self):

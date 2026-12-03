@@ -759,6 +759,14 @@ class NPUWorker(GPUWorker):
         num_blocks = plan.get_num_blocks(available_bytes)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
 
+    def _profile_model(self, randomize_inputs: bool) -> None:
+        compilation = getattr(self.vllm_config, "compilation_config", None)
+        if len(getattr(compilation, "static_forward_context", ())):
+            from vllm_ascend.ops.tilelang.gdn.integration import prepare_fused_prefill_workspace
+
+            prepare_fused_prefill_workspace(self.device, self.vllm_config)
+        self.model_runner.profile_run(randomize_inputs=randomize_inputs)
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -784,10 +792,7 @@ class NPUWorker(GPUWorker):
         # but skip the memory profiling calculation entirely.
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             with set_current_vllm_config(self.vllm_config):
-                from vllm_ascend.ops.tilelang.gdn.integration import prepare_fused_prefill_workspace
-
-                prepare_fused_prefill_workspace(self.device, self.vllm_config)
-                self.model_runner.profile_run(randomize_inputs=randomize_inputs)
+                self._profile_model(randomize_inputs)
             logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
                 "as specified by kv_cache_memory_bytes, skipping memory profiling. "
@@ -816,10 +821,7 @@ class NPUWorker(GPUWorker):
             ) as profile_result,
             set_current_vllm_config(self.vllm_config),
         ):
-            from vllm_ascend.ops.tilelang.gdn.integration import prepare_fused_prefill_workspace
-
-            prepare_fused_prefill_workspace(self.device, self.vllm_config)
-            self.model_runner.profile_run(randomize_inputs=randomize_inputs)
+            self._profile_model(randomize_inputs)
 
             # Keep the pre-graph Torch peak for diagnostics.
             profile_torch_peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)

@@ -2,11 +2,10 @@
 
 ## Scope and current validation status
 
-Opt-in `gdn_prefill_config.backend=tilelang_fused` uses an explicit `artifact_dir`.
-The default FLA path is unchanged. This implementation supports A3, eager pure
-prefill, Chunk64, head dimension 128, BF16 Q/K/V/beta and FP32 gate/state.
-Choose the offline bundle by the **rank-local GDN** K/V heads and output gate.
-The table gives the build dimensions for each model.
+An A3 worker automatically selects its installed ChunkGDN bundle by the
+rank-local GDN K/V heads and output gate. A missing specialization uses the
+framework prefill implementation. The fused kernel uses 64-token chunks,
+head dimension 128, BF16 Q/K/V/beta and FP32 gate/state.
 
 | Model | TP1 K/V | TP2 K/V | TP4 K/V | TP8 K/V | Gate |
 | --- | --- | --- | --- | --- | --- |
@@ -17,10 +16,14 @@ The table gives the build dimensions for each model.
 
 The TP columns describe kernel geometry. Deployments must also meet the model's
 parallelism and memory requirements. TP16 has one local K head and uses the
-framework fallback. Eager pure-prefill batches on an A3 PD producer, or on a
-co-located worker, can dispatch the kernel. Decode-only workers, graph
-execution, PCP, mixed decode and speculative-decode batches use their existing
-implementations. Framework-scheduled prefill splits retain the final state.
+framework fallback. Pure-prefill batches on an A3 PD producer or a co-located
+worker can dispatch ChunkGDN in eager execution and at the GDN attention
+boundary of a piecewise graph. At that boundary the attention core runs
+outside captured regions and reads the current batch's sequence boundaries
+on each call. Full graph execution and active stream capture use the framework
+path. Decode-only workers, PCP, mixed decode and
+speculative-decode batches use their existing implementations.
+Framework-scheduled prefill splits retain the final state.
 Layers responsible for intermediate checkpoint export use their usual
 checkpoint recurrence throughout the request, including on a prefix-cache hit.
 
@@ -32,7 +35,7 @@ BF16, the worker widens the selected rows on gather and rounds them on writeback
 All 16 model/TP configurations in the table have been built offline for A3
 with Torch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.3.0.P257.
 Each bundle loaded its three native kernel handles with NPU initialization
-disabled. A3 numerical, lifetime and full-model qualification is pending.
+disabled. A3 numerical, lifetime, piecewise replay and full-model qualification is pending.
 CPU tests cover routing, layout and allocation. Historical
 HK8/HV16 state checks at rtol=0.02/atol=0.01 passed, but the
 stricter FP32 state criterion did not: close fractions 19.23–53.82%, maximum
@@ -46,7 +49,9 @@ and relative errors (denominator floored to float32 tiny); thresholds are unchan
 Prepare fuses strided Q/K loads, L2 normalization, inclusive gate prefix sums,
 block-triangular solve and U/W construction. H/O keeps FP32 state local across
 chunks and optionally fuses RMSNorm with sigmoid/SiLU output gating. It writes
-the framework destination directly and retains V-first state layout.
+the framework destination directly and retains V-first state layout. In
+piecewise execution the compiled model applies its output norm and gate after
+the GDN custom op.
 
 For ratio2, one task handles up to four KH/eight VH in two windows. With two
 local K heads the task uses one window and both sides skip the second
@@ -93,22 +98,33 @@ All helper primitives and the Cube schedule are in `prepare_primitives.h`.
 Bundle format 3 records specialization and ABI. At first use the loader verifies
 the manifest checksum, Torch and torch-npu versions, active CANN path and install
 fingerprint, installed GDN sources, bridge and all three kernels before loading
-native code. An invalid or incomplete bundle raises an error. Build into an empty
-directory, including when upgrading a format-2 bundle.
+native code. An invalid or incomplete installed bundle raises an error.
 
-For example, build the Qwen3.5-397B-A17B TP4 bundle offline. Substitute the
-local K/V counts and gate from the table for another model or TP layout.
+Run the offline compiler as the serving user to install the 16 model/TP
+bundles in the table. Each supports up to 16,384 tokens, 128 sequences and 384
+chunks per batch.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=-1 python -m vllm_ascend.ops.tilelang.gdn.compiler
+```
+
+For a single specialization, pass the local K/V counts and gate from the
+table. This example builds Qwen3.5-397B-A17B TP4.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=-1 python -m vllm_ascend.ops.tilelang.gdn.compiler \
-  --output /absolute/new-397b-tp4 --key-heads 4 --value-heads 16 --activation silu \
+  --key-heads 4 --value-heads 16 --activation silu \
   --max-tokens 16384 --max-chunks 384
 ```
 
-After the relevant hardware gates pass, select the matching bundle through
-`--additional-config '{"gdn_prefill_config":{"backend":"tilelang_fused","artifact_dir":"/absolute/matching-bundle","fuse_norm":true}}'`
-with `--enforce-eager`. Other execution modes use the configured framework fallback.
-SiLU and Swish names are equivalent for the fused output gate; sigmoid is distinct.
+The compiler installs the bundle under the vLLM cache root at
+`ascend/chunk_gdn/a3/k4-v16-silu` for this example. For an offline build on
+another machine, use `--output` to stage the bundle, then copy the complete
+directory to the same specialization path under the serving user's vLLM cache
+root on each host before starting the server with its usual arguments. Each
+layer retains its bundle selection for the lifetime of the worker. Requests that
+exceed a bundle's token, sequence or chunk capacity use the framework path.
+SiLU and Swish share an output-gate specialization. Sigmoid has its own bundle.
 
 ## Synchronization and ownership
 
@@ -128,18 +144,23 @@ cross-stream recordStream protection. Neither path adds implicit host sync.
 
 WorkspaceManager.get_persistent_resource owns pools per ubatch/lane, with separate
 (device,stream) arenas/descriptors. Standalone operator validation uses its explicit
-bundle-local pool when no manager exists. Warmup accounts the arena before KV
-budgeting; after manager.lock(), missing streams, descriptor rings and optional
-output buffers cannot allocate. All layers share the arena. Cached tensor views
+bundle-local pool when no manager exists. Before KV budgeting, warmup reserves
+an arena per installed specialization used by Qwen GDN layers eligible for
+fusion. Layers that export intermediate checkpoints use their checkpoint workspace.
+After the workspace manager locks, a batch scheduled on an unprofiled stream or
+lane uses framework GDN. All eligible layers on a profiled stream and lane share
+the arena. Cached tensor views
 also include arena identity to prevent cross-lane reuse. Returned state/output
 are borrowed; clone them before retaining across calls or using state as next input.
 
 ## Tests
 
-CPU contracts: `tests/ut/ops/test_fused_chunkgdn.py` (dispatch, strides, tails,
-capacity, integrity, preallocation, execution-slot isolation, locked growth,
-view ownership, task coverage). Hardware diagnostic CLIs were moved out of the
-production package:
+CPU coverage includes dispatch, strides, tails, capacity, preallocation and
+workspace ownership in `tests/ut/ops/test_fused_chunkgdn.py`. Routing tests in
+`test_fused_chunkgdn_routing.py` cover pure prefill, piecewise attention
+boundaries, capture fallback and checkpoints. `test_fused_chunkgdn_bundle.py`
+checks bundle discovery and integrity. Use the hardware diagnostics for
+numerical and lifetime checks:
 
 ```bash
 python -m tests.e2e.pull_request.one_card.fused_chunkgdn_validation \

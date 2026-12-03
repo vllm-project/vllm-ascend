@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from torch import nn
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     qwen_gdn_attention_core,
@@ -71,7 +72,7 @@ class _GDNForwardWrapper(nn.Module):
         self.out_proj = _OutputProjection()
         self.conv1d = nn.Conv1d(1, 2, kernel_size=2)
         self.model_config = SimpleNamespace(dtype=self.conv1d.weight.dtype)
-        self.vllm_config = SimpleNamespace(kernel_config=SimpleNamespace())
+        self.vllm_config = SimpleNamespace()
         initialize_packed_conv_weight(self)
         _pack_conv_weights(self.conv1d)
         self.num_k_heads = 1
@@ -275,6 +276,7 @@ def test_prefill_dispatch_with_strided_ssm_cache(
         patch(
             "vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=fused_op if has_fla_op else None
         ) as fla_probe,
+        patch("vllm_ascend.attention.gdn._can_run_fused_prefill", return_value=request_tilelang),
         patch("vllm_ascend.ops.tilelang.gdn.integration.try_fused_prefill", side_effect=tilelang) as tilelang_mock,
         patch("vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating", return_value=gating),
         patch("vllm_ascend.attention.gdn.DeviceOperator.fla_gdn_prefill", side_effect=fla_prefill) as fla_mock,
@@ -407,13 +409,16 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
     cpu_impl = torch.library.Library("vllm", "IMPL", "CPU")
     cpu_impl.impl("qwen_gdn_attention_core", qwen_gdn_attention_core)
     model = _GDNForwardWrapper()
-    hidden_states = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    hidden_states = torch.arange(4, dtype=torch.bfloat16).reshape(2, 2)
     output = torch.empty_like(hidden_states)
     metadata = _make_prefill_metadata()
+    chunk = metadata.non_spec_prefill_metadata.chunk
+    chunk.cu_seqlens_host = (0, 2)
     forward_context = ForwardContext(
         no_compile_layers={model.prefix: model},
         attn_metadata={model.prefix: metadata},
         slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
     )
     connector = Mock()
     observed_states = []
@@ -437,6 +442,22 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
         value = kwargs["v"]
         return value + 1, initial_state + 1
 
+    seen_boundaries = []
+
+    def scatter_state(state, indices, source):
+        assert state is model.ssm_state and source.dtype == state.dtype
+        state.index_copy_(0, indices.long(), source)
+
+    def fused_prefill(layer, q, k, v, g, beta, initial, meta, out, z):
+        # The compiled op has no Z argument. Normalization stays in the
+        # following graph segment and the core sees the current batch.
+        assert z is None
+        seen_boundaries.append(meta.cu_seqlens_host)
+        if meta.cu_seqlens_host == (0, 1):
+            return None
+        out.copy_(v.squeeze(0) + 1)
+        return out.unsqueeze(0), initial + 1, False
+
     gating = (
         torch.zeros(1, 2, 1),
         torch.zeros(1, 2, 1),
@@ -445,6 +466,13 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
     with (
         override_forward_context(forward_context),
         patch.object(torch.accelerator, "is_available", return_value=False),
+        patch.multiple(
+            "vllm_ascend.ops.tilelang.gdn.integration",
+            can_use_fused_prefill_mode=lambda config: True,
+            find_layer_bundle=lambda layer: "bundle",
+            try_fused_prefill=fused_prefill,
+        ),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
         patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
         patch(
             "vllm_ascend.attention.gdn.get_current_hardware_profile",
@@ -460,7 +488,8 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
                 0, indices.to(torch.long)
             ),
         ),
-        patch("vllm_ascend.attention.gdn.chunk_gated_delta_rule", side_effect=chunk_attention),
+        patch("vllm_ascend.attention.gdn.scatter_ssm_states_", side_effect=scatter_state),
+        patch("vllm_ascend.attention.gdn.chunk_gated_delta_rule", side_effect=chunk_attention) as fallback,
         patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=lambda x, *a, **k: causal_conv1d(x, *a, **k)),
         patch(
             "vllm_ascend.attention.gdn.causal_conv1d_update",
@@ -476,10 +505,16 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
         eager_output = _run_gdn_forward(model, hidden_states, output)
         torch.testing.assert_close(eager_output, hidden_states + 1)
         compiled_model = torch.compile(model, backend="inductor", fullgraph=True)
-        for _ in range(2):
+        for actual in (2, 1):
+            metadata.num_actual_tokens = metadata.num_prefill_tokens = actual
+            metadata.prefill_query_start_loc[-1] = actual
+            metadata.non_spec_prefill_metadata.causal_conv1d.query_start_loc[-1] = actual
+            chunk.cu_seqlens_host = (0, actual)
             compiled_output = _run_gdn_forward(compiled_model, hidden_states, output)
-            torch.testing.assert_close(compiled_output, hidden_states + 1)
+            torch.testing.assert_close(compiled_output[:actual], hidden_states[:actual] + 1)
 
+    assert seen_boundaries == [(0, 2), (0, 2), (0, 1)]
+    fallback.assert_called_once()
     assert connector.save_kv_layer.call_count == 3
     for execution, (conv_state, ssm_state) in enumerate(observed_states, start=1):
         torch.testing.assert_close(conv_state, torch.full_like(conv_state, execution))

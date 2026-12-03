@@ -22,7 +22,6 @@ from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, override_mrv2_in_profile_run
-from vllm_ascend.attention.gdn_config import get_gdn_prefill_config
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
@@ -1721,19 +1720,8 @@ class TestNPUPlatform(TestBase):
     def test_check_and_update_config_basic_config_update(
         self, mock_init_recompute, mock_soc_version, mock_init_ascend, mock_auto_detect
     ):
-        def init_common_config(config):
-            self.assertNotIn("gdn_prefill_config", config.additional_config)
-            self.assertFalse(config.additional_config["enable_shared_expert_dp"])
-            self.assertEqual(get_gdn_prefill_config(config).backend, "tilelang_fused")
-            return TestNPUPlatform.mock_vllm_ascend_config()
-
-        mock_init_ascend.side_effect = init_common_config
+        mock_init_ascend.return_value = TestNPUPlatform.mock_vllm_ascend_config()
         vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.kernel_config = SimpleNamespace()
-        vllm_config.additional_config = {
-            "gdn_prefill_config": {"backend": "tilelang_fused", "artifact_dir": "/bundles/35b-tp2"},
-            "enable_shared_expert_dp": False,
-        }
         vllm_config.parallel_config.enable_expert_parallel = False
         vllm_config.parallel_config.decode_context_parallel_size = 1
         vllm_config.parallel_config.prefill_context_parallel_size = 1

@@ -1,23 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Mode and per-layer dispatch for the optional A3 prefill kernel."""
+"""Worker, batch and graph dispatch for the A3 prefill kernel."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention import gdn
-from vllm_ascend.attention.gdn_config import configure_gdn_prefill
 from vllm_ascend.ops.tilelang.gdn import integration
-
-
-def _fused_vllm_config():
-    config = SimpleNamespace(
-        additional_config={"gdn_prefill_config": {"backend": "tilelang_fused", "artifact_dir": "bundle"}},
-        kernel_config=SimpleNamespace(),
-    )
-    configure_gdn_prefill(config)
-    return config
 
 
 @pytest.mark.parametrize(
@@ -27,7 +19,7 @@ def _fused_vllm_config():
         ("kv_producer", True, 1, True, True),
         ("kv_both", True, 1, True, True),
         ("kv_consumer", True, 1, True, False),
-        ("kv_producer", False, 1, True, False),
+        ("kv_producer", False, 1, True, True),
         ("kv_producer", True, 2, True, False),
         ("kv_producer", True, 1, False, False),
     ],
@@ -43,6 +35,21 @@ def test_fused_prefill_worker_mode(monkeypatch, role, eager, pcp, hardware_suppo
     assert integration.can_use_fused_prefill_mode(config) is enabled
 
 
+@pytest.fixture
+def fused_layer(monkeypatch):
+    layer = SimpleNamespace(vllm_config=object(), _ascend_internal_checkpoint_enabled=False, _exports_checkpoints=False)
+    monkeypatch.setattr(integration, "can_use_fused_prefill_mode", lambda config: True)
+    monkeypatch.setattr(integration, "find_layer_bundle", lambda layer: "bundle")
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    return layer
+
+
+def _prefill(prefills=1, decodes=0, spec_decodes=0, checkpoint=None):
+    return SimpleNamespace(
+        num_prefills=prefills, num_decodes=decodes, num_spec_decodes=spec_decodes, checkpoint=checkpoint
+    )
+
+
 @pytest.mark.parametrize(
     ("capable", "exports", "boundary", "enabled"),
     [
@@ -53,43 +60,57 @@ def test_fused_prefill_worker_mode(monkeypatch, role, eager, pcp, hardware_suppo
         (True, False, True, False),  # Never consume unexpected pending export metadata.
     ],
 )
-def test_fused_prefill_checkpoint_routing(monkeypatch, capable, exports, boundary, enabled):
-    model = SimpleNamespace(
-        prefix="linear_attn",
-        vllm_config=_fused_vllm_config(),
-        _ascend_internal_checkpoint_enabled=capable,
-        _exports_checkpoints=exports,
+def test_fused_prefill_checkpoint_routing(fused_layer, capable, exports, boundary, enabled):
+    fused_layer._ascend_internal_checkpoint_enabled = capable
+    fused_layer._exports_checkpoints = exports
+    meta = _prefill(checkpoint=object() if boundary else None)
+    assert (
+        gdn._can_run_fused_prefill(fused_layer, meta, head_sharded_pcp=False, graph_mode=CUDAGraphMode.NONE) is enabled
     )
-    prefill = SimpleNamespace(
-        num_prefills=1, num_decodes=0, num_spec_decodes=0, checkpoint=object() if boundary else None
-    )
-    context = SimpleNamespace(attn_metadata={model.prefix: prefill})
-    monkeypatch.setattr(integration, "can_use_fused_prefill_mode", lambda vllm_config: True)
+
+
+@pytest.mark.parametrize(
+    ("mode", "capturing", "enabled"),
+    [
+        (CUDAGraphMode.NONE, False, True),
+        (CUDAGraphMode.PIECEWISE, False, True),
+        (CUDAGraphMode.PIECEWISE, True, False),
+        (CUDAGraphMode.FULL, False, False),
+        (CUDAGraphMode.NONE, True, False),
+    ],
+)
+def test_only_runs_outside_captured_regions(fused_layer, monkeypatch, mode, capturing, enabled):
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing)
+    assert gdn._can_run_fused_prefill(fused_layer, _prefill(), head_sharded_pcp=False, graph_mode=mode) is enabled
+
+
+@pytest.mark.parametrize(
+    ("mode", "metadata", "enabled"),
+    [
+        (CUDAGraphMode.NONE, {"gdn": _prefill()}, True),
+        (CUDAGraphMode.NONE, {"gdn": _prefill(0, 1)}, False),
+        (CUDAGraphMode.NONE, {}, False),
+        (CUDAGraphMode.NONE, None, False),
+        (CUDAGraphMode.PIECEWISE, {"gdn": _prefill()}, False),
+    ],
+)
+def test_only_eager_pure_prefill_can_fuse_output_norm(fused_layer, monkeypatch, mode, metadata, enabled):
+    fused_layer.prefix = "gdn"
+    context = SimpleNamespace(cudagraph_runtime_mode=mode, attn_metadata=metadata)
     monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
-    assert gdn._can_run_fused_prefill(model, None) is enabled
+    assert gdn._can_fuse_eager_norm(fused_layer, pcp_group=None) is enabled
 
 
-def test_fused_prefill_declines_graph_profile_and_decode(monkeypatch):
-    model = SimpleNamespace(prefix="target", vllm_config=SimpleNamespace(kernel_config=SimpleNamespace()))
-    context = SimpleNamespace(attn_metadata=None)
-    worker_mode = Mock(return_value=False)
-    read_context = Mock(return_value=context)
-    monkeypatch.setattr(gdn, "get_forward_context", read_context)
-    monkeypatch.setattr(integration, "can_use_fused_prefill_mode", worker_mode)
-    assert not gdn._can_run_fused_prefill(model, None)
-    worker_mode.assert_not_called()
-    model.vllm_config = _fused_vllm_config()
-    assert not gdn._can_run_fused_prefill(model, object())  # head-sharded PCP layer
-    worker_mode.assert_not_called()
-    assert not gdn._can_run_fused_prefill(model, None)
-    read_context.assert_not_called()  # Graph execution never reads per-batch Python metadata here.
-
-    worker_mode.return_value = True
-    assert not gdn._can_run_fused_prefill(model, None)
-    context.attn_metadata = {}
-    assert not gdn._can_run_fused_prefill(model, None)
+def test_fused_prefill_declines_profile_pcp_decode_and_missing_bundle(fused_layer, monkeypatch):
+    kwargs = dict(head_sharded_pcp=False, graph_mode=CUDAGraphMode.PIECEWISE)
+    find = Mock(return_value=None)
+    monkeypatch.setattr(integration, "find_layer_bundle", find)
+    assert not gdn._can_run_fused_prefill(fused_layer, None, **kwargs)
+    assert not gdn._can_run_fused_prefill(
+        fused_layer, _prefill(), head_sharded_pcp=True, graph_mode=CUDAGraphMode.PIECEWISE
+    )
     for prefills, decodes, spec_decodes in ((0, 1, 0), (1, 1, 0), (1, 0, 1), (0, 0, 0)):
-        context.attn_metadata[model.prefix] = SimpleNamespace(
-            num_prefills=prefills, num_decodes=decodes, num_spec_decodes=spec_decodes, checkpoint=None
-        )
-        assert not gdn._can_run_fused_prefill(model, None)
+        assert not gdn._can_run_fused_prefill(fused_layer, _prefill(prefills, decodes, spec_decodes), **kwargs)
+    find.assert_not_called()
+    assert not gdn._can_run_fused_prefill(fused_layer, _prefill(), **kwargs)
+    find.assert_called_once_with(fused_layer)

@@ -27,6 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from vllm.config import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -40,7 +41,6 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
-from vllm_ascend.attention.gdn_config import get_gdn_prefill_config
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -56,6 +56,7 @@ from vllm_ascend.ops.gdn_checkpoint import (
     run_gdn_checkpoint_prefill,
     uses_gdn_checkpoint_prefill,
 )
+from vllm_ascend.ops.tilelang.gdn import integration as chunkgdn
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -66,21 +67,35 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 
 
-def _can_run_fused_prefill(layer, pcp_group) -> bool:
-    if pcp_group is not None or get_gdn_prefill_config(layer.vllm_config).backend != "tilelang_fused":
-        return False
-    from vllm_ascend.ops.tilelang.gdn.integration import can_use_fused_prefill_mode
-
-    if not can_use_fused_prefill_mode(layer.vllm_config) or uses_gdn_checkpoint_prefill(layer):
-        return False
-    metadata = get_forward_context().attn_metadata
-    meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
+def _can_run_fused_prefill(layer, metadata, *, head_sharded_pcp, graph_mode) -> bool:
+    # A PIECEWISE attention split runs eagerly on every batch. Its descriptors
+    # refer to that batch's host sequence boundaries and cannot be captured.
     return (
-        meta is not None
-        and meta.num_prefills > 0
-        and meta.num_decodes == 0
-        and meta.num_spec_decodes == 0
-        and meta.checkpoint is None
+        metadata is not None
+        and metadata.num_prefills > 0
+        and metadata.num_decodes == 0
+        and metadata.num_spec_decodes == 0
+        and metadata.checkpoint is None
+        and not head_sharded_pcp
+        and graph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)
+        and not uses_gdn_checkpoint_prefill(layer)
+        and chunkgdn.can_use_fused_prefill_mode(layer.vllm_config)
+        and not torch.npu.is_current_stream_capturing()
+        and chunkgdn.find_layer_bundle(layer) is not None
+    )
+
+
+def _can_fuse_eager_norm(layer, pcp_group) -> bool:
+    if pcp_group is not None:
+        return False
+    context = get_forward_context()
+    if context.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(context.attn_metadata, dict):
+        return False
+    return _can_run_fused_prefill(
+        layer,
+        context.attn_metadata.get(layer.prefix),
+        head_sharded_pcp=False,
+        graph_mode=context.cudagraph_runtime_mode,
     )
 
 
@@ -612,8 +627,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
 
         norm_fused = False
-        if _can_run_fused_prefill(self, pcp_group):
-            # The eager call preserves the KV connector hooks inside _forward_core.
+        # Pass Z for fused normalization only in an ordinary eager forward.
+        # Compiled and graph executions always expose the upstream attention
+        # split to vLLM. Its core selects the kernel using the live batch.
+        if (
+            not torch.compiler.is_compiling()
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == torch.bfloat16
+            and _can_fuse_eager_norm(self, pcp_group)
+        ):
             norm_fused = self._forward_core(mixed_qkv, b, a, core_attn_out, fused_z=z)
         else:
             torch.ops.vllm.qwen_gdn_attention_core(
@@ -1097,9 +1119,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             fused_result = None
             initial_state = None
-            if fused_z is not None and supports_fused_prefill:
-                from vllm_ascend.ops.tilelang.gdn.integration import try_fused_prefill
-
+            # Z is supplied only after the eager caller checked this batch.
+            # The opaque attention op checks its own live metadata on every call.
+            if supports_fused_prefill and (
+                fused_z is not None
+                or _can_run_fused_prefill(
+                    self,
+                    attn_metadata,
+                    head_sharded_pcp=head_sharded_pcp,
+                    graph_mode=forward_context.cudagraph_runtime_mode,
+                )
+            ):
                 # BF16 cache rows widen exactly to the FP32 recurrence ABI.
                 initial_state = gather_ssm_states(
                     ssm_state,
@@ -1107,7 +1137,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_has_initial_state,
                     output_dtype=torch.float32 if ssm_state.dtype == torch.bfloat16 else ssm_state.dtype,
                 )
-                fused_result = try_fused_prefill(
+                fused_result = chunkgdn.try_fused_prefill(
                     self,
                     query_non_spec,
                     key_non_spec,
@@ -1117,7 +1147,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     initial_state,
                     attn_metadata.non_spec_prefill_metadata.chunk,
                     core_attn_out[:num_actual_tokens],
-                    fused_z[:num_actual_tokens],
+                    fused_z[:num_actual_tokens] if fused_z is not None else None,
                 )
                 if fused_result is None and initial_state.dtype != ssm_state.dtype:
                     # A fallback gathers from the original cache in its own dtype.

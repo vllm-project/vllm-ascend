@@ -2,7 +2,10 @@
 """Verify bundle and environment failures occur before loading any native code."""
 
 import json
+import shutil
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -46,6 +49,71 @@ def bundle(tmp_path, monkeypatch):
 def test_matching_bundle_specification(bundle):
     root, _ = bundle
     assert compiler.load_specification(str(root)) == Specification()
+
+
+def test_discovery_distinguishes_missing_corrupt_and_misplaced_bundles(bundle, tmp_path, monkeypatch):
+    monkeypatch.setattr(compiler.envs, "VLLM_CACHE_ROOT", str(tmp_path / "cache"))
+    args = (8, 24, "sigmoid")
+    root = compiler.bundle_directory(*args)
+    assert compiler.find_bundle(*args) is None
+    root.mkdir(parents=True)
+    with pytest.raises(ValueError, match="Missing ChunkGDN manifest"):
+        compiler.find_bundle(*args)
+    shutil.copytree(bundle[0], root, dirs_exist_ok=True)
+    assert compiler.find_bundle(*args) == root
+    misplaced = compiler.bundle_directory(8, 24, "silu")
+    shutil.copytree(root, misplaced)
+    with pytest.raises(ValueError, match="specialization does not match"):
+        compiler.find_bundle(8, 24, "silu")
+
+
+def test_loading_two_bundles_shares_native_bridge(bundle, tmp_path, monkeypatch):
+    first = bundle[0]
+    second = tmp_path / "second"
+    shutil.copytree(first, second)
+    namespace = SimpleNamespace()
+    handles = iter(range(6))
+    load = Mock(side_effect=lambda path: setattr(namespace, "load_kernel", lambda *args: next(handles)))
+    monkeypatch.setattr(compiler.torch.ops, "load_library", load)
+    monkeypatch.setattr(compiler.torch.ops, "ascend_tilelang_gdn", namespace)
+    _, h1 = compiler.load_artifacts(first)
+    _, h2 = compiler.load_artifacts(second)
+    assert set(h1.values()) | set(h2.values()) == set(range(6))
+    load.assert_called_once_with(str(first / "bridge.so"))
+
+
+def test_offline_default_installs_all_models_and_preserves_single_bundle_cli(tmp_path, monkeypatch):
+    monkeypatch.setattr(compiler.envs, "VLLM_CACHE_ROOT", str(tmp_path / "cache"))
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "-1")
+    build_bridge = Mock(return_value=Path("bridge.so"))
+    monkeypatch.setattr(compiler, "_build_bridge", build_bridge)
+
+    def build(spec, root, bridge):
+        # No partially constructed default bundle is visible to a concurrent worker.
+        if spec.max_tokens == 16384:
+            assert compiler.find_bundle(spec.key_heads, spec.value_heads, spec.activation) is None
+        (root / "spec.json").write_text(json.dumps(spec.to_dict()))
+
+    monkeypatch.setattr(compiler, "_build_bundle", build)
+    monkeypatch.setattr(
+        compiler, "load_specification", lambda root: Specification(**json.loads((root / "spec.json").read_text()))
+    )
+    monkeypatch.setattr(sys, "argv", ["compiler"])
+    compiler.main()
+    monkeypatch.setattr(sys, "argv", ["compiler", "--all"])
+    compiler.main()
+    build_bridge.assert_called_once()
+    for hk in (2, 4, 8, 16):
+        for ratio, activation in ((2, "silu"), (3, "silu"), (4, "silu"), (3, "sigmoid")):
+            root = compiler.find_bundle(hk, hk * ratio, activation)
+            spec = compiler.load_specification(root)
+            assert (spec.max_tokens, spec.max_chunks) == (16384, 384)
+    output = tmp_path / "standalone"
+    monkeypatch.setattr(sys, "argv", ["compiler", "--output", str(output)])
+    compiler.main()
+    assert compiler.load_specification(output) == Specification()
+    with pytest.raises(ValueError, match="empty output directory"):
+        compiler.main()
 
 
 @pytest.mark.parametrize(
