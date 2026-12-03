@@ -1134,7 +1134,9 @@ class NPUWorker(GPUWorker):
                 + npugraph_memory_bytes
             )
             if self.vllm_config.attention_config.hisparse_config is not None:
-                non_kv_memory = self._hisparse_profiled_non_kv_memory + npugraph_memory_bytes
+                profiled_non_kv = getattr(self, "_hisparse_profiled_non_kv_memory", None)
+                if profiled_non_kv is not None:
+                    non_kv_memory = profiled_non_kv + npugraph_memory_bytes
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer
