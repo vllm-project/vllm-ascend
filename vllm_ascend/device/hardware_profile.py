@@ -116,7 +116,6 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # Precompiled Chunk64 TileLang Prepare + fused H/O, A3 eager only.
     TILELANG_FUSED_GDN_PREFILL = auto()
-    QFA_INT8_GQA = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
     # Hardware eligibility for A5 chunk32.
@@ -442,7 +441,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
             | {
-                HardwareCapability.QFA_INT8_GQA,
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
@@ -472,7 +470,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             capabilities=_A3_CAPABILITIES
             | {
                 HardwareCapability.TILELANG_FUSED_GDN_PREFILL,
-                HardwareCapability.QFA_INT8_GQA,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,

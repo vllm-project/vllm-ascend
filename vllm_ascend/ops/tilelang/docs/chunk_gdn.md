@@ -6,15 +6,14 @@ Opt-in `gdn_prefill_config.backend=tilelang_fused` uses an explicit `artifact_di
 The default FLA path is unchanged. This implementation supports A3, eager pure
 prefill, Chunk64, head dimension 128, BF16 Q/K/V/beta and FP32 gate/state.
 Choose the offline bundle by the **rank-local GDN** K/V heads and output gate.
-The table gives the build dimensions for each model. The GQA KV heads used by
-the attention cache are a separate model parameter.
+The table gives the build dimensions for each model.
 
-| Model | TP1 K/V | TP2 K/V | TP4 K/V | TP8 K/V | Gate | GQA cache in this integration |
-| --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.6-35B-A3B | 16/32 | 8/16 | 4/8 | 2/4 | SiLU | `int8_qfa` |
-| Qwen3.5-397B-A17B | 16/64 | 8/32 | 4/16 | 2/8 | SiLU | `int8_qfa` |
-| Qwen3.8-27B | 16/48 | 8/24 | 4/12 | 2/6 | SiLU (Swish) | `int8_qfa` |
-| Qwen3.8 Flash Next | 16/48 | 8/24 | 4/12 | 2/6 | sigmoid | Model's QSA cache path |
+| Model | TP1 K/V | TP2 K/V | TP4 K/V | TP8 K/V | Gate |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | 16/32 | 8/16 | 4/8 | 2/4 | SiLU |
+| Qwen3.5-397B-A17B | 16/64 | 8/32 | 4/16 | 2/8 | SiLU |
+| Qwen3.8-27B | 16/48 | 8/24 | 4/12 | 2/6 | SiLU (Swish) |
+| Qwen3.8 Flash Next | 16/48 | 8/24 | 4/12 | 2/6 | sigmoid |
 
 The TP columns describe kernel geometry. Deployments must also meet the model's
 parallelism and memory requirements. TP16 has one local K head and uses the
@@ -25,25 +24,8 @@ implementations. Framework-scheduled prefill splits retain the final state.
 Layers responsible for intermediate checkpoint export use their usual
 checkpoint recurrence throughout the request, including on a prefix-cache hit.
 
-### INT8 GQA KV cache
-
-Use `--kv-cache-dtype int8_qfa` on both P and D with matching calibration.
-Q and K are quantized per token and head. The page stores the FP32 K descale
-beside the two INT8 payloads. V uses the per-head `fa_v.scale` from the
-checkpoint when available. GDN computes its recurrent state in FP32. A
-BF16 persistent SSM cache is widened on gather and rounded on writeback.
-For the three GQA models, the layout supports ordinary pages and hybrid cache
-pages with padding, a nonzero storage offset or a fragmented block table.
-KV writes address the K, descale and V views with their respective strides.
-P and D use one packet per scheduler block. When the runner expands its block
-table into smaller kernel pages the reader converts those IDs back to physical
-packet IDs. Run the same packet implementation on both ends of PD transfer.
-For hybrid PD deployment, use matching TP, SSM precision and scheduler block
-size on both workers. The CPU transfer tests cover the Mooncake hybrid
-connector and the Mooncake V2 component layout. QFA requires dense causal
-GQA with PCP and DCP both set to one. Flash Next uses its model-specific QSA
-backend and should keep its supported QSA cache dtype.
-See the [INT8 GQA implementation in PR #21570](https://github.com/vllm-project/vllm-ascend/pull/21570).
+GDN computes the recurrent state in FP32. When the persistent SSM cache uses
+BF16, the worker widens the selected rows on gather and rounds them on writeback.
 
 ### Numerical qualification
 

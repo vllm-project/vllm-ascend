@@ -256,8 +256,6 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
-    # The upstream metadata builder gets a spec with the actual block-table grain.
-    qfa_table_block_size: int = 0
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
@@ -444,7 +442,6 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             num_actual_tokens=num_actual_tokens,
             num_decode_tokens=num_decode_tokens,
             block_tables=block_table,
-            qfa_table_block_size=self.kv_cache_spec.block_size,
             query_start_loc=query_start_loc,
             query_start_loc_gpu=common_attn_metadata.query_start_loc,
             seq_lens_gpu=common_attn_metadata.seq_lens,
@@ -628,15 +625,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
+            from vllm_ascend.utils import is_c8_mxfp_kv_quant
 
-            # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
-            # they must not be gated by the recipe-derived C8 flag.
-            if (
-                not self.enable_c8_quant
-                and not is_c8_mxfp_kv_quant(self.vllm_config)
-                and not is_qfa_int8_kv_quant(self.vllm_config)
-            ):
+            # MXFP8 is switched on by --kv-cache-dtype itself, so it must
+            # not be gated by the recipe-derived C8 flag.
+            if not self.enable_c8_quant and not is_c8_mxfp_kv_quant(self.vllm_config):
                 raise ValueError(
                     "The current GQA‑related models adopt static quantization. "
                     "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "

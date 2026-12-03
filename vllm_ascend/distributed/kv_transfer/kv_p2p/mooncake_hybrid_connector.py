@@ -68,13 +68,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     truncate_block_hashes_fallback,
     validate_register_region_count,
 )
-from vllm_ascend.utils import (
-    enable_custom_op,
-    get_kv_cache_tensor_layers,
-    is_qfa_int8_kv_quant,
-    is_vl_model,
-    vllm_version_is,
-)
+from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model, vllm_version_is
 
 # isort: off
 if TYPE_CHECKING:
@@ -109,7 +103,6 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     ssm_sizes: tuple[int, int]
     block_strides: list[int]
     local_ip: str = ""
-    qfa_components: list[tuple[str, int]] = []
 
 
 @dataclass(frozen=True)
@@ -541,17 +534,6 @@ class KVCacheRecvingThread(threading.Thread):
         self.remote_te_port: dict[str, dict[int, int]] = SizedDict()
         self.remote_block_lens: dict[str, dict[int, list[int]]] = SizedDict()
         self.remote_block_strides: dict[str, dict[int, list[int]]] = SizedDict()
-        self.remote_qfa_components: dict[str, dict[int, list[tuple[str, int]]]] = SizedDict()
-        self.qfa_components = (
-            [
-                (name, index)
-                for group in kv_cache_config.kv_cache_groups
-                for name in group.layer_names
-                for index in range(len(as_kv_cache_tensors(kv_caches[name])))
-            ]
-            if has_mamba and is_qfa_int8_kv_quant(vllm_config)
-            else []
-        )
         self.remote_metadata_lock = threading.Lock()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
@@ -825,28 +807,7 @@ class KVCacheRecvingThread(threading.Thread):
         block_len_arr = self.block_len_per_addr
         block_stride_arr = self.block_stride_per_addr
         addr_group_arr = self.addr_group_idx
-        qfa = bool(getattr(self, "qfa_components", None))
-        if qfa:
-            # Mixed GQA/GDN layers expose three and two planes respectively.
-            # Select by the P worker's layer/plane IDs even across PP stages.
-            peer_planes = self.remote_qfa_components[remote_engine_id][remote_handshake_port]
-            remote_lens = self.remote_block_lens[remote_engine_id][remote_handshake_port]
-            remote_strides = self.remote_block_strides[remote_engine_id][remote_handshake_port]
-            if (
-                not peer_planes
-                or len(set(peer_planes)) != len(peer_planes)
-                or not (len(peer_planes) == len(remote_lens) == len(remote_strides) == len(remote_kv_caches_base_addrs))
-            ):
-                raise ValueError("QFA P and D must both publish the packet component layout.")
-            indices = {plane: i for i, plane in enumerate(self.qfa_components)}
-            local_indices = [indices[plane] for plane in peer_planes]
-            local_addrs = [local_addrs[j] for j in local_indices]
-            block_len_arr = [block_len_arr[j] for j in local_indices]
-            block_stride_arr = [block_stride_arr[j] for j in local_indices]
-            addr_group_arr = [addr_group_arr[j] for j in local_indices]
-            if remote_lens != block_len_arr or any(pitch < size for pitch, size in zip(remote_strides, remote_lens)):
-                raise ValueError("QFA P and D must use compatible packet shapes and tensor parallelism.")
-        elif self._prefill_pp_size > 1:
+        if self._prefill_pp_size > 1:
             tp_num_need_pulls = req_meta["tp_num_need_pulls"]
             remote_pp_rank = req_meta["offset"] // tp_num_need_pulls
             num_groups = len(self.kv_cache_config.kv_cache_tensors)
@@ -894,17 +855,9 @@ class KVCacheRecvingThread(threading.Thread):
                     continue
                 block_len = block_len_arr[k]
                 block_stride = block_stride_arr[k]
-                remote_stride = remote_strides[k] if qfa else block_stride
-                source_runs, target_runs = (
-                    split_if_not_byte_contiguous(
-                        grouped_remote_block_ids, grouped_local_block_ids, remote_stride, block_stride, block_len
-                    )
-                    if qfa
-                    else (grouped_remote_block_ids, grouped_local_block_ids)
-                )
-                for remote_block_id, local_block_id in zip(source_runs, target_runs):
+                for remote_block_id, local_block_id in zip(grouped_remote_block_ids, grouped_local_block_ids):
                     src = src_layer_base_addr + local_block_id[0] * block_stride
-                    dst = dst_layer_base_addr + remote_block_id[0] * remote_stride
+                    dst = dst_layer_base_addr + remote_block_id[0] * block_stride
                     length = block_len * len(local_block_id)
                     src_list.append(src)
                     dst_list.append(dst)
@@ -1218,8 +1171,6 @@ class KVCacheRecvingThread(threading.Thread):
                 self.remote_te_port[engine_id][remote_handshake_port] = agent_meta.te_rpc_port
                 self.remote_block_lens[engine_id][remote_handshake_port] = agent_meta.block_lens
                 self.remote_block_strides[engine_id][remote_handshake_port] = agent_meta.block_strides
-                if getattr(self, "qfa_components", None):
-                    self.remote_qfa_components[engine_id][remote_handshake_port] = agent_meta.qfa_components
         except Exception:
             if isinstance(sock, zmq.Socket):  # type: ignore
                 sock.close()
@@ -1916,7 +1867,6 @@ class MooncakeConnectorWorker:
         self.block_len_per_addr: list[int] = []
         self.block_stride_per_addr: list[int] = []
         self.addr_group_idx: list[list[int]] = []
-        qfa_components = []
         if not self.use_hybrid:
             for layer_name, kv_cache_tuple in kv_caches.items():
                 if isinstance(kv_cache_tuple, (list, tuple)) is False:
@@ -1937,19 +1887,6 @@ class MooncakeConnectorWorker:
                         single_kv_cache.element_size() * math.prod(block_shape) * block_size_scale
                     )
                     self.kv_caches_base_addr.append(single_kv_cache.data_ptr())
-        elif self.use_mamba and is_qfa_int8_kv_quant(self.vllm_config):
-            for group_idx, group in enumerate(self.kv_cache_config.kv_cache_groups):
-                for name in group.layer_names:
-                    for index, plane in enumerate(as_kv_cache_tensors(kv_caches[name])):
-                        if plane.shape[0] != self.num_blocks or not plane[0].is_contiguous():
-                            raise ValueError(
-                                "QFA hybrid transfer requires one internally dense plane per scheduler page."
-                            )
-                        qfa_components.append((name, index))
-                        self.addr_group_idx.append([group_idx])
-                        self.kv_caches_base_addr.append(plane.data_ptr())
-                        self.block_len_per_addr.append(plane[0].nbytes)
-                        self.block_stride_per_addr.append(plane.stride(0) * plane.element_size())
         elif self.use_mamba:
             for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
                 for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
@@ -2018,7 +1955,6 @@ class MooncakeConnectorWorker:
             num_blocks=self.num_blocks,
             block_lens=self.block_len_per_addr,
             block_strides=self.block_stride_per_addr,
-            qfa_components=qfa_components,
             ssm_sizes=self._mamba_ssm_size,
             local_ip=get_ip(),
         )

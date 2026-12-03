@@ -2992,30 +2992,14 @@ def _packed_c8_layout(head_size_v: int = 64):
     return attn_utils.bridge_attention_layout(KVCacheLayerConfig(FullAttentionManager.config(), spec))
 
 
-def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend=AscendAttentionBackend) -> dict:
+def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec) -> dict:
     attn_module = SimpleNamespace(
         is_draft_layer=False,
-        get_attn_backend=lambda: backend,
+        get_attn_backend=lambda: AscendAttentionBackend,
         **_mock_full_cache(spec),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: {"attn": attn_module})
     return attn_utils.get_kv_cache_spec(vllm_config)
-
-
-@pytest.mark.parametrize("use_qfa", [True, False])
-@pytest.mark.parametrize("local_kv_heads", [1, 2])
-def test_qfa_cache_planner_budgets_only_full_qfa_layers(monkeypatch, use_qfa, local_kv_heads):
-    from vllm_ascend.attention.attention_a3_qfa import AscendQFAInt8Backend
-
-    full = replace(_plain_full_attention_spec(), num_kv_heads=local_kv_heads, head_size=256, head_size_v=256)
-    backend = AscendQFAInt8Backend if use_qfa else AscendAttentionBackend
-    planned = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config("int8_qfa"), full, backend)["attn"]
-    if use_qfa:
-        assert planned.dtype == torch.int8
-        assert planned.page_size_bytes == full.block_size * local_kv_heads * (2 * 256 + 4)
-    else:
-        assert planned.dtype == full.dtype
-        assert planned.page_size_bytes == full.page_size_bytes
 
 
 @pytest.mark.parametrize("head_size_v", [64, 128])
@@ -3871,67 +3855,3 @@ def test_kernel_block_table_covers_encoder_manager_columns(initial_rows, initial
 
     attn_utils.initialize_kernel_block_table_buffers([group], 3, manager_widths)
     assert group.kernel_block_table is buffer
-
-
-@pytest.mark.parametrize("interleaved", [False, True])
-def test_qfa_hybrid_allocator_keeps_gdn_pages_separate(monkeypatch, interleaved):
-    from vllm_ascend.attention.attention_a3_qfa import AscendQFAInt8Backend
-    from vllm_ascend.attention.qfa_int8_cache import qfa_int8_cache_spec
-
-    num_blocks, manager_size = 5, 384
-    fa = qfa_int8_cache_spec(
-        FullAttentionSpec(block_size=manager_size, num_kv_heads=2, head_size=128, dtype=torch.int8)
-    )
-    page_bytes = fa.page_size_bytes + 256
-    fa = replace(fa, page_size_padded=page_bytes)
-    mamba = MambaSpec(
-        block_size=manager_size,
-        shapes=((32, 4), (4, 16, 16)),
-        dtypes=(torch.bfloat16, torch.float32),
-        page_size_padded=page_bytes,
-    )
-    prefix = 64
-    layer_stride = page_bytes if interleaved else num_blocks * page_bytes
-    block_stride = 2 * page_bytes if interleaved else page_bytes
-    size = prefix + 2 * num_blocks * page_bytes
-    config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=size, layers=["attn", "gdn"], layer_stride=layer_stride, block_stride=block_stride, offset=prefix
-            )
-        ],
-        kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in (("attn", fa), ("gdn", mamba))
-        ],
-    )
-    runtime = SimpleNamespace(
-        additional_config={},
-        kv_transfer_config=None,
-        quant_config=None,
-        cache_config=SimpleNamespace(cache_dtype="int8_qfa"),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-    )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda cfg: False)
-    raw = attn_utils._allocate_kv_cache(config, {}, torch.device("cpu"))
-    backing = raw["attn"].as_strided((size,), (1,), storage_offset=0)
-    backing.fill_(77)
-    specs = (("attn", fa), ("gdn", mamba))
-    groups = [
-        AttentionGroup(backend=AscendQFAInt8Backend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=i)
-        for i, (name, spec) in enumerate(specs)
-    ]
-    cache = attn_utils._reshape_kv_cache_v2(groups, raw, "int8_qfa", [128, manager_size], {}, config)
-    assert all(t.stride(0) * t.element_size() == block_stride for views in cache.values() for t in views)
-    for value, plane in enumerate(cache["attn"], start=1):
-        plane[3].fill_(value)
-    for plane in cache["gdn"]:
-        plane[1].fill_(4)
-    assert all((plane[3] == i).all() for i, plane in enumerate(cache["attn"], start=1))
-    assert all((plane[1] == 4).all() for plane in cache["gdn"])
-    touched = torch.zeros_like(backing, dtype=torch.bool)
-    touched[prefix + 3 * block_stride : prefix + 3 * block_stride + fa.real_page_size_bytes] = True
-    start = prefix + layer_stride + block_stride
-    touched[start : start + sum(plane[0].nbytes for plane in cache["gdn"])] = True
-    assert (backing[~touched] == 77).all()

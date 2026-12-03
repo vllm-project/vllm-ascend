@@ -46,7 +46,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
-    QFA_INT8_KV_CACHE_DTYPE,
     calc_split_factor,
     is_hif8_c8_kv_quant,
 )
@@ -619,29 +618,21 @@ class AscendModelSlimConfig(QuantizationConfig):
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
-        if self.enable_c8_quant or self.enable_qfa_int8_quant:
-            c8_cache_params = {
-                ".k_proj.kv_cache_scale": ".attn.k_cache_scale",
-                ".k_proj.kv_cache_offset": ".attn.k_cache_offset",
-                ".v_proj.kv_cache_scale": ".attn.v_cache_scale",
-                ".v_proj.kv_cache_offset": ".attn.v_cache_offset",
-            }
-            # QFA uses only fa_v.scale. Drop legacy static C8 calibration
-            # before the model loader stacks the K/V projection parameters.
-            suffix_map.update(dict.fromkeys(c8_cache_params) if self.enable_qfa_int8_quant else c8_cache_params)
+        if self.enable_c8_quant:
+            suffix_map.update(
+                {
+                    ".k_proj.kv_cache_scale": ".attn.k_cache_scale",
+                    ".k_proj.kv_cache_offset": ".attn.k_cache_offset",
+                    ".v_proj.kv_cache_scale": ".attn.v_cache_scale",
+                    ".v_proj.kv_cache_offset": ".attn.v_cache_offset",
+                }
+            )
         if self.enable_mxfp_c8_quant:
             # MXFP C8 quantizes K dynamically, but V uses the static E8M0
             # per-channel scale stored in the ModelSlim checkpoint
             # (fa_v.scale, reusing FAKQuant's key for a different recipe).
             suffix_map[".fa_v.scale"] = ".attn.v_cache_scale"
             # The remaining FAKQuant legacy tensors have no MXFP8 consumer.
-            suffix_map[".fa_v.offset"] = None
-            suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
-        if self.enable_qfa_int8_quant:
-            # QFA INT8 keeps K dynamic (per-token descale inside the packet
-            # cache) but V uses the static per-head FP32 scale (fa_v.scale,
-            # the calibration channel; reuses FAKQuant's key name).
-            suffix_map[".fa_v.scale"] = ".attn.v_cache_scale"
             suffix_map[".fa_v.offset"] = None
             suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
         if self.hif8_quant_layers:
@@ -659,7 +650,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                     rf"(?:\.mla_attn\.mla_attn)?\.fa_(?:{fa_drop})$"
                 )
             ] = None
-        if (self.enable_fa_quant or self.hif8_quant_layers) and not self.enable_qfa_int8_quant:
+        if self.enable_fa_quant or self.hif8_quant_layers:
             # Some models (e.g., Kimi-K2.6) have a nested module and call AutoWeightsLoader twice, to avoid double
             # mapping, we use regex mapping.
             regex_map.update(
@@ -912,11 +903,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             return AscendLinearMethod(scheme)
 
         elif isinstance(layer, AttentionLayerBase):
-            if self.enable_qfa_int8_quant and self._is_full_attention_layer(layer):
-                from ..methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
-
-                scheme = AscendQFAKVCacheAttentionMethod(self.quant_description, prefix)
-            elif self.is_fa_quant_layer(prefix):
+            if self.is_fa_quant_layer(prefix):
                 fa_quant_type = self.quant_description["fa_quant_type"]
                 scheme = create_scheme_for_layer(fa_quant_type, prefix, "attention")
             elif self.is_indexer_quant_layer(prefix):
@@ -1035,19 +1022,6 @@ class AscendModelSlimConfig(QuantizationConfig):
         if vllm_config is None:
             return False
         return vllm_config.cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
-
-    @property
-    def enable_qfa_int8_quant(self) -> bool:
-        """QFA INT8 KV cache is enabled with ``--kv-cache-dtype int8_qfa``.
-
-        Same Model-config-time contract as ``enable_mxfp_c8_quant``: no
-        recipe gate -- the dtype alone installs the per-head fa_v.scale
-        channel (ones placeholder when the checkpoint lacks the keys).
-        """
-        vllm_config = get_current_vllm_config_or_none()
-        if vllm_config is None:
-            return False
-        return vllm_config.cache_config.cache_dtype == QFA_INT8_KV_CACHE_DTYPE
 
     @property
     def _has_mxfp_c8_recipe(self) -> bool:

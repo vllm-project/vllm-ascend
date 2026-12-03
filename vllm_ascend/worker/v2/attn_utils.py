@@ -59,7 +59,6 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
-from vllm_ascend.attention.attention_a3_qfa import AscendQFAInt8Backend
 from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
@@ -68,7 +67,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.qfa_int8_cache import is_qfa_cache_spec, qfa_cache_views_for_spec, qfa_int8_cache_spec
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -120,7 +118,6 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
-    is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
     vllm_version_is,
 )
@@ -288,12 +285,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         )
         if full_attention and is_c8_mxfp_kv_quant(vllm_config):
             spec = mxfp_cache_spec(spec)
-        elif (
-            full_attention
-            and is_qfa_int8_kv_quant(vllm_config)
-            and attn_module.get_attn_backend() is AscendQFAInt8Backend
-        ):
-            spec = qfa_int8_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
@@ -689,9 +680,7 @@ def build_attn_metadata(
                 if is_dsa_builder:
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
-                    common_ratio_to_sas_metadata = (
-                        attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
-                    )
+                    common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     if step_metadata_builders:
@@ -1164,27 +1153,8 @@ def _allocate_kv_cache(
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
     is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
-    has_qfa_pages = is_qfa_int8_kv_quant(vllm_config) and any(
-        type(spec) is FullAttentionSpec and is_qfa_cache_spec(spec) for spec in layer_kv_cache_spec.values()
-    )
-    if use_hybrid_layout or is_paired_sfa or has_qfa_pages:
+    if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
-
-    def hybrid_layer_view(descriptor, layer_name: str, layer_idx: int) -> torch.Tensor:
-        assert hybrid_backing is not None
-        spec = layer_kv_cache_spec[layer_name]
-        pitch = spec.page_size_bytes
-        if has_qfa_pages and (
-            isinstance(spec, MambaSpec) or (type(spec) is FullAttentionSpec and is_qfa_cache_spec(spec))
-        ):
-            pitch = descriptor.block_stride
-            if pitch < spec.page_size_bytes:
-                raise ValueError(f"Hybrid KV block stride for {layer_name} is smaller than its page.")
-        start = descriptor.offset + layer_idx * descriptor.layer_stride
-        end = start + (kv_cache_config.num_blocks - 1) * pitch + spec.page_size_bytes
-        if start < 0 or end > hybrid_backing.numel():
-            raise ValueError(f"Hybrid KV cache view for {layer_name} exceeds the backing allocation.")
-        return hybrid_backing[start:end]
 
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
@@ -1216,7 +1186,12 @@ def _allocate_kv_cache(
                         device,
                     )
                     continue
-                kv_cache_raw_tensors[layer_name] = hybrid_layer_view(kv_cache_tensor, layer_name, layer_idx)
+                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
+                end = start + layer_size
+                if end > hybrid_backing.numel():
+                    raise ValueError(f"Hybrid KV cache view for {layer_name} exceeds the backing allocation.")
+                kv_cache_raw_tensors[layer_name] = hybrid_backing[start:end]
             continue
 
         if is_step_model:
@@ -1247,7 +1222,10 @@ def _allocate_kv_cache(
 
         if hybrid_backing is not None:
             for layer_idx, layer_name in enumerate(shared_names):
-                kv_cache_raw_tensors[layer_name] = hybrid_layer_view(kv_cache_tensor, layer_name, layer_idx)
+                layer_spec = layer_kv_cache_spec[layer_name]
+                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
+                kv_cache_raw_tensors[layer_name] = hybrid_backing[start : start + layer_size]
             continue
 
         # Use one raw allocation for Mamba and hybrid caches. The reshape step
@@ -1677,7 +1655,7 @@ def _can_use_glm_unified_kv_cache(
     """Gate GLM's unified-pool path while legacy specialized modes remain active."""
     if _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups):
         return False
-    if is_c8_mxfp_kv_quant(vllm_config) or is_qfa_int8_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
+    if is_c8_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(
@@ -1800,15 +1778,6 @@ def _reshape_kv_cache_v2(
         kv_cache_config.kv_cache_groups,
         kv_cache_config.num_blocks,
     )
-    qfa_strides = (
-        {
-            name: descriptor.block_stride
-            for descriptor in kv_cache_config.kv_cache_tensors
-            for name in get_kv_cache_tensor_layers(descriptor)
-        }
-        if is_qfa_int8_kv_quant(vllm_config)
-        else {}
-    )
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size
@@ -1824,19 +1793,6 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
-
-            if (
-                layer_name in qfa_strides
-                and type(kv_cache_spec) is FullAttentionSpec
-                and is_qfa_cache_spec(kv_cache_spec)
-            ):
-                raw = kv_cache_raw_tensors[layer_name]
-                if not isinstance(raw, torch.Tensor):
-                    raise ValueError("QFA requires one packet-backed raw allocation per layer.")
-                kv_caches[layer_name] = qfa_cache_views_for_spec(
-                    raw, kv_cache_spec, kernel_block_size, kv_cache_config.num_blocks, qfa_strides[layer_name]
-                )
-                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]
@@ -2053,16 +2009,7 @@ def _reshape_kv_cache_v2(
             if isinstance(kv_cache_spec, MambaSpec):
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Mamba cache for {layer_name} must use one raw tensor.")
-                block_stride = qfa_strides.get(layer_name, kv_cache_spec.page_size_bytes)
-                if block_stride != kv_cache_spec.page_size_bytes:
-                    mamba_cache = create_cache_component_views(
-                        raw_cache,
-                        [(kv_cache_config.num_blocks, *shape) for shape in kv_cache_spec.shapes],
-                        list(kv_cache_spec.dtypes),
-                        block_stride,
-                    )
-                else:
-                    mamba_cache = _reshape_mamba_kv_cache(raw_cache, kv_cache_spec)
+                mamba_cache = _reshape_mamba_kv_cache(raw_cache, kv_cache_spec)
                 if mamba_cache[0].shape[0] < kv_cache_config.num_blocks:
                     raise ValueError(f"Mamba cache for {layer_name} has fewer blocks than KVCacheManager.")
                 kv_caches[layer_name] = mamba_cache
