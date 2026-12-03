@@ -95,6 +95,19 @@ def _has_flashmla_module() -> bool:
     return find_spec("cann_ops_transformer") is not None
 
 
+def schema_arg_names(operator: Callable) -> frozenset[str]:
+    """Argument names declared by a registered custom-operator schema.
+
+    Operator packages add optional arguments between releases (causal windows,
+    DCP fields, quant modes), so callers filter optional kwargs against this
+    set instead of assuming one fixed signature.
+    """
+    schema = getattr(operator, "_schema", None)
+    if schema is None:
+        return frozenset()
+    return frozenset(argument.name for argument in schema.arguments)
+
+
 def get_flashmla_ops() -> tuple[Callable, Callable] | None:
     """Load the BF16/FP16 APIs exported by cann_ops_transformer.ops.
 
@@ -132,7 +145,11 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
             "layout_out",
             "return_softmax_lse",
         },
+        # Native DCP fields are optional: packages built without them keep the
+        # shared metadata signature, and FlashMLAImpl forwards DCP kwargs only
+        # when the bound schema declares them.
         "flash_mla_metadata": {
+            "cache_seqlens",
             "num_heads_q",
             "num_heads_kv",
             "cu_seqlens_q",
@@ -143,11 +160,6 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
             "head_dim_v",
             "mask_mode",
             "layout_q",
-            "enable_dcp",
-            "cp_world",
-            "cp_rank",
-            "cp_kv_cache_interleave_size",
-            "casusal_seqlens_kv_global",
         },
     }
     operators = []

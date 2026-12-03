@@ -17,7 +17,11 @@ import numpy as np
 import torch
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
-from vllm_ascend.attention.utils import MLA_FLASH_SUPPORTED_Q_HEADS, get_flashmla_ops
+from vllm_ascend.attention.utils import (
+    MLA_FLASH_SUPPORTED_Q_HEADS,
+    get_flashmla_ops,
+    schema_arg_names,
+)
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 
 if TYPE_CHECKING:
@@ -247,6 +251,21 @@ class FlashMLAImpl:
         window_args = (
             {"win_left": self.config.win_left, "win_right": self.config.win_right} if self.config.mask_mode == 4 else {}
         )
+        dcp_args = {
+            "enable_dcp": self.config.enable_dcp,
+            "cp_world": self.config.cp_world,
+            "cp_rank": self.config.cp_rank,
+            "cp_kv_cache_interleave_size": self.config.cp_kv_cache_interleave_size,
+            "casusal_seqlens_kv_global": casusal_seqlens_kv_global,
+        }
+        accepted = schema_arg_names(self.metadata_op)
+        if accepted and not accepted.issuperset(dcp_args):
+            # Packages without native DCP keep the shared metadata signature.
+            # Decode context parallelism still runs through the history/current
+            # split attention flow, which builds one schedule per KV scope and
+            # combines the per-scope LSE, so this operator needs no global
+            # causal boundary.
+            dcp_args = {}
         return self.metadata_op(
             cache_seqlens,
             num_heads_q=self.config.num_heads,
@@ -259,12 +278,8 @@ class FlashMLAImpl:
             head_dim_v=FLASHMLA_V_DIM,
             mask_mode=self.config.mask_mode,
             layout_q="TND",
-            enable_dcp=self.config.enable_dcp,
-            cp_world=self.config.cp_world,
-            cp_rank=self.config.cp_rank,
-            cp_kv_cache_interleave_size=self.config.cp_kv_cache_interleave_size,
-            casusal_seqlens_kv_global=casusal_seqlens_kv_global,
             **window_args,
+            **dcp_args,
         )
 
     def attention(

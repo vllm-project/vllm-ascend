@@ -18,6 +18,27 @@ class PrefillFusedKDAOperators:
     metadata: Callable
 
 
+def _build_prolog_metadata(
+    prolog_metadata_op: Callable,
+    *,
+    hidden_states: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    nheads: int,
+) -> torch.Tensor:
+    """Build the KDA Prolog load-balancing plan for the installed operator."""
+    lengths = cu_seqlens.to(dtype=torch.int32).contiguous()
+    return prolog_metadata_op(
+        lengths,
+        batch_size=int(lengths.numel()) - 1,
+        nheads_qk=nheads,
+        nheads_v=nheads,
+        seqlens=int(hidden_states.shape[0]),
+        headdim_qk=128,
+        headdim_v=128,
+        layout="TND",
+    )
+
+
 class PrefillKDAMetadataWorkspace:
     """Share one request schedule across the KDA layers in a forward step."""
 
@@ -37,7 +58,9 @@ class PrefillKDAMetadataContext:
         self.metadata = None
         self.signature = None
 
-    def build(self, operator, hidden_states, qkv_weight, conv_state, initial_state, cache_indices, initial_mode):
+    def build(
+        self, operator, hidden_states, qkv_weight, conv_state, initial_state, cache_indices, initial_mode, *, nheads=None
+    ):
         signature = (
             tuple(
                 (x.shape, x.stride(), x.dtype, x.device) for x in (hidden_states, qkv_weight, conv_state, initial_state)
@@ -48,10 +71,15 @@ class PrefillKDAMetadataContext:
             if signature != self.signature:
                 raise RuntimeError("KDA prefill metadata cannot be shared across different layouts")
             return self.metadata
-        self.prolog_metadata = operator.prolog_metadata(
-            hidden_states, qkv_weight, conv_state, cache_indices, self.query_start_loc, initial_mode
+        # The plan-style prolog weight is [out, in], so head grouping must come from
+        # the layer's head count rather than the width of its last axis.
+        heads = nheads if nheads is not None else qkv_weight.shape[1] // (3 * 128)
+        self.prolog_metadata = _build_prolog_metadata(
+            operator.prolog_metadata,
+            hidden_states=hidden_states,
+            cu_seqlens=self.query_start_loc,
+            nheads=heads,
         )
-        heads = qkv_weight.shape[1] // (3 * 128)
         stub = torch.empty((hidden_states.shape[0], heads, 128), dtype=torch.bfloat16, device=hidden_states.device)
         self.metadata = operator.metadata(stub, stub, initial_state, "TND", self.query_start_loc, template="auto")
         self.signature = signature
@@ -147,11 +175,15 @@ def run_prefill_fused_kda(
             initial_state,
             cache_indices,
             initial_state_mode,
+            nheads=a_log.numel(),
         )
         prolog_metadata = metadata_context.prolog_metadata
     else:
-        prolog_metadata = operator.prolog_metadata(
-            hidden_states, qkv_weight, conv_state, cache_indices, cu_seqlens, initial_state_mode
+        prolog_metadata = _build_prolog_metadata(
+            operator.prolog_metadata,
+            hidden_states=hidden_states,
+            cu_seqlens=cu_seqlens,
+            nheads=a_log.numel(),
         )
         stub = torch.empty(
             (hidden_states.shape[0], a_log.numel(), 128),

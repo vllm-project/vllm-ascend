@@ -86,6 +86,10 @@ from vllm_ascend.utils import npu_stream_switch
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _KDA_PROLOG_WEIGHT_NAMES = (
     "_kda_prolog_qkv_weight",
+    "_kda_prolog_qkv_weight_plan",
+    "_kda_prolog_f_a_weight_plan",
+    "_kda_prolog_f_b_weight_plan",
+    "_kda_prolog_b_weight_plan",
     "_kda_prolog_f_a_weight",
     "_kda_prolog_f_b_weight",
     "_kda_prolog_b_weight",
@@ -762,6 +766,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self._kda_prolog_f_a_weight = self._prepare_prolog_weight(f_a_weight, hidden, self.head_dim)
         self._kda_prolog_f_b_weight = self._prepare_prolog_weight(f_b_weight, self.head_dim, projection)
         self._kda_prolog_b_weight = self._prepare_prolog_weight(b_weight, hidden, self.local_num_heads)
+        # The plan-style KDA Prolog validates complete FRACTAL_NZ BF16 [out, in]
+        # weights with storage offset 0, while the matmul fallback above needs
+        # the transposed NZ copies. clone() is required because contiguous()
+        # returns a narrowed slice unchanged and keeps its parent storage.
+        self._kda_prolog_qkv_weight_plan = torch_npu.npu_format_cast(qkv_weight.clone(), 29)
+        self._kda_prolog_f_a_weight_plan = torch_npu.npu_format_cast(f_a_weight.clone(), 29)
+        self._kda_prolog_f_b_weight_plan = torch_npu.npu_format_cast(f_b_weight.clone(), 29)
+        self._kda_prolog_b_weight_plan = torch_npu.npu_format_cast(b_weight.clone(), 29)
         self._kda_prolog_conv_weight = self.get_parameter(_PACKED_CONV_WEIGHT_NAME).detach()
         self._kda_prolog_output_gate_weight = output_gate_weight.contiguous()
         if self._kda_prolog_conv_weight.dtype != torch.bfloat16:
@@ -1157,11 +1169,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         prefill_output, final_state = run_prefill_fused_kda(
             self._prefill_fused_kda_operator,
             prefill_hidden,
-            self._kda_prolog_qkv_weight,
+            self._kda_prolog_qkv_weight_plan,
             self._kda_prolog_conv_weight,
-            self._kda_prolog_f_a_weight,
-            self._kda_prolog_f_b_weight,
-            self._kda_prolog_b_weight,
+            self._kda_prolog_f_a_weight_plan,
+            self._kda_prolog_f_b_weight_plan,
+            self._kda_prolog_b_weight_plan,
             conv_state,
             state_indices,
             initial_mode,

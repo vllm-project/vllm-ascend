@@ -36,6 +36,10 @@ def get_lightning_indexer_v2_metadata_size(device: torch.device) -> int:
         # before any kernel is queued. Only retry this specific ABI mismatch.
         message = str(exc).partition("TraceBack (most recent call last):")[0]
         match = re.search(r"The element num of metadata must be (\d+), but got 1024\b", message)
+        if match is None:
+            # Newer CANN builds report the same ABI mismatch as
+            # "Parameter metadata ... has incorrect shape size 1024. It should be 2048."
+            match = re.search(r"has incorrect shape size 1024\. It should be (\d+)", message)
         if not message.startswith("call aclnnLightningIndexerV2MetadataGetWorkspaceSize failed") or match is None:
             raise
         required = int(match[1])

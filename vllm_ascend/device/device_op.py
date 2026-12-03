@@ -30,6 +30,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.attention.kimi_dsl_qsfa import kimi_dsl_qsfa, supports_kimi_dsl_qsfa
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.kimi_k31_qsfa_dsl import kimi_k31_qsfa_dsl, kimi_k31_sfa_dsl
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
@@ -841,24 +842,45 @@ class BaseDeviceAdaptor:
             log_sfa = is_kimi and not getattr(sfa_impl, "_logged_kimi_sfa", False)
             if log_sfa:
                 logger.info_once("Kimi K3.1 DSA first entering _C_ascend.npu_sparse_flash_attention", scope="process")
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
-                query=ql_nope,
-                key=kv,
-                value=kv,
-                sparse_indices=topk_indices,
-                scale_value=sfa_impl.scale,
-                sparse_block_size=1,
-                block_table=block_table,
-                actual_seq_lengths_query=actual_seq_lengths_query,
-                actual_seq_lengths_kv=actual_seq_lengths_key,
-                query_rope=None if nope else q_pe,
-                key_rope=key_rope,
-                layout_query="TND",
-                layout_kv=native_layout,
-                sparse_mode=sparse_mode,
-                attention_mode=2,
-                return_softmax_lse=return_lse,
-            )
+            if is_kimi:
+                sfa_out, sfa_softmax_max, sfa_softmax_sum = kimi_k31_sfa_dsl(
+                    query=ql_nope,
+                    key=kv,
+                    value=kv,
+                    sparse_indices=topk_indices,
+                    scale_value=sfa_impl.scale,
+                    sparse_block_size=1,
+                    block_table=block_table,
+                    actual_seq_lengths_query=actual_seq_lengths_query,
+                    actual_seq_lengths_kv=actual_seq_lengths_key,
+                    layout_query="TND",
+                    layout_kv=native_layout,
+                    sparse_mode=sparse_mode,
+                    attention_mode=2,
+                    return_softmax_lse=return_lse,
+                    query_rope=None if nope else q_pe,
+                    key_rope=key_rope,
+                )
+                result = (sfa_out, sfa_softmax_max, sfa_softmax_sum) if return_lse else sfa_out
+            else:
+                result = torch.ops._C_ascend.npu_sparse_flash_attention(
+                    query=ql_nope,
+                    key=kv,
+                    value=kv,
+                    sparse_indices=topk_indices,
+                    scale_value=sfa_impl.scale,
+                    sparse_block_size=1,
+                    block_table=block_table,
+                    actual_seq_lengths_query=actual_seq_lengths_query,
+                    actual_seq_lengths_kv=actual_seq_lengths_key,
+                    query_rope=None if nope else q_pe,
+                    key_rope=key_rope,
+                    layout_query="TND",
+                    layout_kv=native_layout,
+                    sparse_mode=sparse_mode,
+                    attention_mode=2,
+                    return_softmax_lse=return_lse,
+                )
             if log_sfa:
                 logger.info_once(
                     "Kimi K3.1 DSA stage=dispatched attention=_C_ascend.npu_sparse_flash_attention",
@@ -953,14 +975,13 @@ class BaseDeviceAdaptor:
             return kimi_dsl_qsfa(query=query, sinks=sinks, return_softmax_lse=return_lse, **kwargs)
         kwargs["query"] = query.contiguous()
         use_kimi_path = is_kimi_k31 or packed_query is not None
+        if is_kimi_k31 is True:
+            attention_out, softmax_max, softmax_sum = kimi_k31_qsfa_dsl(**kwargs)
+            if return_lse:
+                # Kimi trims trailing invalid candidates with the softmax stats.
+                return attention_out, softmax_max, softmax_sum
+            return attention_out
         if use_kimi_path or return_lse or rope_head_dim == 0:
-            # Kimi requires the LSE path to trim trailing invalid candidates.
-            if is_kimi_k31 is True and not getattr(sfa_impl, "_logged_kimi_qsfa", False):
-                logger.info_once(
-                    "Kimi K3.1 DSA first entering _C_ascend.npu_kv_quant_sparse_flash_attention_vllm",
-                    scope="process",
-                )
-                sfa_impl._logged_kimi_qsfa = True
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
             )
