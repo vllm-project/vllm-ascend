@@ -588,7 +588,6 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         candidate = create_async_target_metadata(
-            self.ascend_config.dsv41_metadata_overlap_A3_config,
             self.vllm_config,
             packed_cache=uses_a5_packed_cache(),
             is_a3=get_ascend_device_type() == AscendDeviceType.A3,

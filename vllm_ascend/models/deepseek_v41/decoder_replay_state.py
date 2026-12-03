@@ -252,12 +252,54 @@ class DecoderReplayState:
         )
 
     def prepare(self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False) -> None:
-        preparation = self.begin_prepare(inputs, mode, for_capture=for_capture)
-        if preparation is not None:
-            self.finish_prepare(preparation)
+        # Default to the original batch so no replay state leaks across steps.
+        self.layers.rows = None
+        self.layers.context_factory = None
+        self.layers.num_padded_rows = None
+        self.replay_pcp_context = None
+        self.dp_tokens = None
+        self.metadata = {}
+
+        # Initialize before early exits: capture and profile may also need warmup.
+        if self.slots is None:
+            self._initialize(inputs)
+        if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
+            return
+
+        # Compaction requires coordinated execution lengths across DP replicas.
+        parallel = self.config.parallel_config
+        if parallel.data_parallel_size > 1 and (
+            should_skip_allreduce_across_dp_group(self.config) or should_skip_dp_coordination()
+        ):
+            return
+
+        plan = self._build_replay_plan(inputs)
+        self.num_actual_tokens = int(plan.kept_lens.sum())
+        self.num_tokens = plan.num_tokens
+
+        # Dummy batches have no valid tokens but may still need collective padding.
+        if inputs.batch.is_dummy:
+            self.num_actual_tokens = 0
+
+        # No replica needs compaction; keep the original execution context.
+        any_replica_compacts = self._coordinate_replay_across_dp(plan)
+        if not any_replica_compacts:
+            return
+
+        # A peer compacted its batch; only update the cross-DP token counts locally.
+        # Keep rows unset to reuse attention metadata, including dummy PCP contexts
+        # that need not provide token ownership indices.
+        if not plan.requires_compaction:
+            self.layers.context_factory = self.forward_context
+            return
+
+        # PCP retains its existing order because compaction performs device collectives.
+        if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None and not inputs.defer_pcp_metadata_wait:
+            torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
+        self._prepare_compact_replay(inputs, plan)
 
     def begin_prepare(
-        self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False, async_dp: bool = False
+        self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False
     ) -> _DecoderReplayPreparation | None:
         # Default to the original batch so no replay state leaks across steps.
         self.layers.rows = None
@@ -281,7 +323,7 @@ class DecoderReplayState:
             return None
 
         plan = self._build_replay_plan(inputs)
-        replica_info, work = self._start_dp_coordination(plan, async_dp=async_dp)
+        replica_info, work = self._start_async_dp_coordination(plan)
         return _DecoderReplayPreparation(inputs, plan, replica_info, work)
 
     def finish_prepare(self, preparation: _DecoderReplayPreparation) -> None:
@@ -294,11 +336,13 @@ class DecoderReplayState:
         if inputs.batch.is_dummy:
             self.num_actual_tokens = 0
 
+        replica_info = preparation.replica_info
+
         # No replica needs compaction; keep the original execution context.
         any_replica_compacts = plan.requires_compaction
-        if preparation.replica_info is not None:
-            self.dp_tokens = preparation.replica_info[1]
-            any_replica_compacts = bool(preparation.replica_info[0].any())
+        if replica_info is not None:
+            self.dp_tokens = replica_info[1]
+            any_replica_compacts = bool(replica_info[0].any())
         if not any_replica_compacts:
             return
 
@@ -353,9 +397,23 @@ class DecoderReplayState:
             uses_pcp_replay=False,
         )
 
-    def _start_dp_coordination(
-        self, plan: _DecoderReplayPlan, *, async_dp: bool
-    ) -> tuple[torch.Tensor | None, dist.Work | None]:
+    def _coordinate_replay_across_dp(self, plan: _DecoderReplayPlan) -> bool:
+        dp_size = self.config.parallel_config.data_parallel_size
+        if dp_size == 1:
+            return plan.requires_compaction
+
+        dp_group = get_dp_group()
+        # Each rank writes its own column; reduction shares all replicas' values.
+        # Row 0 records compaction flags; row 1 records padded execution lengths.
+        replica_info = torch.zeros((2, dp_size), dtype=torch.int32)
+        replica_info[:, dp_group.rank_in_group] = torch.tensor(
+            [plan.requires_compaction, plan.num_tokens], dtype=torch.int32
+        )
+        dist.all_reduce(replica_info, group=dp_group.cpu_group)
+        self.dp_tokens = replica_info[1]
+        return bool(replica_info[0].any())
+
+    def _start_async_dp_coordination(self, plan: _DecoderReplayPlan) -> tuple[torch.Tensor | None, dist.Work | None]:
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size == 1:
             return None, None
@@ -367,7 +425,7 @@ class DecoderReplayState:
         replica_info[:, dp_group.rank_in_group] = torch.tensor(
             [plan.requires_compaction, plan.num_tokens], dtype=torch.int32
         )
-        work = dist.all_reduce(replica_info, group=dp_group.cpu_group, async_op=async_dp)
+        work = dist.all_reduce(replica_info, group=dp_group.cpu_group, async_op=True)
         return replica_info, work
 
     def _prepare_compact_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:

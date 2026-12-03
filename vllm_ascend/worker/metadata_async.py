@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Opt-in graph-external V4.1 target metadata on A3 Model Runner V2."""
+"""Graph-external V4.1 target metadata on A3 Model Runner V2."""
 
 from __future__ import annotations
 
@@ -39,29 +39,21 @@ def finish_metadata(
 
 
 def create_async_target_metadata(
-    config: dict[str, Any],
     vllm_config: VllmConfig,
     *,
     packed_cache: bool,
     is_a3: bool,
 ) -> AsyncTargetDeviceMetadata | None:
-    """Leave the existing A5/disabled path alone; reject unsupported opt-ins."""
-    if not isinstance(config, dict) or set(config) - {"enabled"}:
-        raise ValueError("dsv41_metadata_overlap_A3_config only accepts enabled")
-    enabled = config.get("enabled", False)
-    if type(enabled) is not bool:
-        raise ValueError("Metadata enabled must be a bool")
-    if not enabled:
-        return None
+    """Use graph-external metadata for supported A3 DeepSeek V4.1 configurations."""
     if not is_a3 or packed_cache or vllm_config.model_config.architecture != "DeepseekV41ForCausalLM":
-        raise ValueError("Asynchronous target metadata requires A3 DeepSeek V4.1 without packed cache")
+        return None
     parallel = vllm_config.parallel_config
     if (
         vllm_config.lora_config is not None
         or parallel.pipeline_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
     ):
-        raise ValueError("Asynchronous target metadata does not support LoRA, PP or DCP")
+        return None
     return AsyncTargetDeviceMetadata()
 
 

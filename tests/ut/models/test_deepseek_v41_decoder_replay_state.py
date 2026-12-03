@@ -534,11 +534,19 @@ def test_idle_dp_rank_participates_when_peer_trims(state, monkeypatch):
     monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
     monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
 
-    def agree(values, group, *, async_op):
-        assert not async_op
+    state.num_tokens = -1
+    state.num_actual_tokens = -1
+
+    def agree(values, group):
+        assert state.num_tokens == values[1, 0].item()
+        assert state.num_actual_tokens == 0
         values[:, 1] = torch.tensor([1, 2])
 
     monkeypatch.setattr(replay_mod.dist, "all_reduce", agree)
+    begin = Mock(side_effect=AssertionError("synchronous replay must not call begin_prepare"))
+    finish = Mock(side_effect=AssertionError("synchronous replay must not call finish_prepare"))
+    monkeypatch.setattr(state, "begin_prepare", begin)
+    monkeypatch.setattr(state, "finish_prepare", finish)
     state.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
     assert state.layers.rows is None
     assert state.layers.context_factory is not None
@@ -563,8 +571,7 @@ def synchronized_dp(state, monkeypatch):
     monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
     monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
 
-    def agree(values, group, *, async_op):
-        assert not async_op
+    def agree(values, group):
         values[:, 1] = torch.tensor([1, 2])
 
     monkeypatch.setattr(replay_mod.dist, "all_reduce", agree)

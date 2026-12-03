@@ -75,10 +75,10 @@ def _config():
     )
 
 
-def _factory(config, vllm_config=None, **overrides):
+def _factory(vllm_config=None, **overrides):
     options = dict(packed_cache=False, is_a3=True)
     options.update(overrides)
-    return module.create_async_target_metadata(config, _config() if vllm_config is None else vllm_config, **options)
+    return module.create_async_target_metadata(_config() if vllm_config is None else vllm_config, **options)
 
 
 def _build(env, frontiers=None, *, fail=None):
@@ -126,59 +126,36 @@ def _build(env, frontiers=None, *, fail=None):
     return provider, resource, build, dict(attn_groups=[[group]], num_input_tokens=6)
 
 
-@pytest.mark.parametrize("config", [{}, {"enabled": False}])
-def test_disabled_does_not_inspect_model_or_allocate_events(env, config):
-    assert _factory(config, SimpleNamespace(), is_a3=False, packed_cache=True) is None
+def test_non_a3_does_not_inspect_model_or_allocate_events(env):
+    assert _factory(SimpleNamespace(), is_a3=False) is None
     assert env.next_event == 0
 
 
-@pytest.mark.parametrize(
-    "config",
-    [
-        None,
-        [],
-        True,
-        {"enabled": 0},
-        {"enabled": 1},
-        {"enabled": "true"},
-        {"enabled": True, "mode": "M1"},
-        {"enabled": True, "mode": "M2"},
-        {"enabled": False, "mode": "M1"},
-        {"enabled": True, "extra": 1},
-    ],
-)
-def test_configuration_is_strict(env, config):
-    with pytest.raises(ValueError):
-        _factory(config)
+def test_packed_cache_skips_async_metadata(env):
+    assert _factory(packed_cache=True) is None
     assert env.next_event == 0
-
-
-@pytest.mark.parametrize("option", ["packed_cache", "is_a3"])
-def test_unsupported_device_and_layout_rejected(env, option):
-    with pytest.raises(ValueError):
-        _factory({"enabled": True}, **{option: option != "is_a3"})
 
 
 @pytest.mark.parametrize(
     "field,value",
     [("pipeline_parallel_size", 2), ("decode_context_parallel_size", 2)],
 )
-def test_parallel_configuration_rejected(env, field, value):
+def test_parallel_configuration_skips_async_metadata(env, field, value):
     config = _config()
     setattr(config.parallel_config, field, value)
-    with pytest.raises(ValueError, match="LoRA, PP or DCP"):
-        _factory({"enabled": True}, config)
+    assert _factory(config) is None
+    assert env.next_event == 0
 
 
 @pytest.mark.parametrize("case", ["model", "lora"])
-def test_unsupported_model_or_lora_rejected(env, case):
+def test_other_model_or_lora_skips_async_metadata(env, case):
     config = _config()
     if case == "model":
         config.model_config.architecture = "OtherModel"
     else:
         config.lora_config = object()
-    with pytest.raises(ValueError):
-        _factory({"enabled": True}, config)
+    assert _factory(config) is None
+    assert env.next_event == 0
 
 
 @pytest.mark.parametrize("role", [None, "kv_consumer", "kv_producer", "kv_both"])
@@ -187,11 +164,11 @@ def test_factory_accepts_kv_roles_and_pcp(env, role, pcp_size):
     config = _config()
     config.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
     config.parallel_config.prefill_context_parallel_size = pcp_size
-    assert isinstance(_factory({"enabled": True}, config), module.AsyncTargetDeviceMetadata)
+    assert isinstance(_factory(config), module.AsyncTargetDeviceMetadata)
 
 
 def test_sas_and_qli_run_on_metadata_stream_each_step(env):
-    metadata = _factory({"enabled": True})
+    metadata = _factory()
     provider, resource, build, kwargs = _build(env)
     for step in (1, 2):
         env.step = step

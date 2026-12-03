@@ -281,9 +281,7 @@ class EngramModelState(AscendModelState):
 
         def start_replay_coordination(pcp_context):
             nonlocal preparation
-            preparation = replay.begin_prepare(
-                replace(inputs, pcp_context=pcp_context), mode, for_capture=for_capture, async_dp=True
-            )
+            preparation = replay.begin_prepare(replace(inputs, pcp_context=pcp_context), mode, for_capture=for_capture)
 
         try:
             metadata = build_attn(before_metadata_build=start_replay_coordination)
