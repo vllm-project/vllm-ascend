@@ -381,7 +381,7 @@ def test_select_moe_comm_method_a2_cann_megamoe_selection(monkeypatch, cann_mega
         enable_fused_mc2=1,
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: cann_megamoe_available)
-    monkeypatch.setattr(afc, "is_mega_moe_decode_only", lambda: True)
+    monkeypatch.setattr(afc, "is_mega_moe_decode_only", lambda: True, raising=False)
     vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8")
 
     expected = MoECommType.FUSED_MC2 if cann_megamoe_available else MoECommType.ALLGATHER
@@ -407,7 +407,7 @@ def test_select_moe_comm_method_a2_decode_only_gate(monkeypatch, is_decode_batch
         enable_fused_mc2=1,
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
-    monkeypatch.setattr(afc, "is_mega_moe_decode_only", lambda: True)
+    monkeypatch.setattr(afc, "is_mega_moe_decode_only", lambda: True, raising=False)
     vllm_config = _make_vllm_config(world_size=8, num_experts=128, quant_type="w4a8")
 
     assert afc.select_moe_comm_method(4097, vllm_config, is_decode_batch=is_decode_batch) == expected
