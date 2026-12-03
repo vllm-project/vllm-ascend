@@ -1,0 +1,5 @@
+pr: 24460
+entries:
+  - category: performance
+    text: Batch homogeneous DeepSeek V4.1 packed-cache KV slot-mapping groups into a single 2D Triton kernel launch on Ascend 950 (A5), reducing per-step metadata launch overhead across multi-group SWA and compressed caches.
+    hardware: [A5]
