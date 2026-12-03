@@ -148,7 +148,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     On A3, the Prefill instance uses **DP1 / PP4 / PCP16 / TP1 / DCP16**, with layer partition `24,24,24,21`, and the Decode instance uses **DP4 / DCP16 / TP16**. Only P0 exposes the Prefill API; each of the four Decode nodes exposes its own API.
 
-    Both roles use Model Runner V2, ReplaysSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, and MegaMoE. Shared-expert DP is disabled on Prefill because it uses TP1. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.80`, with shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
+    Both roles use Model Runner V2, ReplaySSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, and MegaMoE. Shared-expert DP is disabled on Prefill because it uses TP1. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.80`, with shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
 
     Leave `HCCL_OP_EXPANSION_MODE` unset on Prefill and set it to `AIV` on Decode. Use `HCCL_BUFFSIZE=2048` on Prefill and `HCCL_BUFFSIZE=1024` on Decode. The main attention cache and indexer K cache use INT8, with a block size and interleave size of `768` on both roles. The Prefill topology in the connector configuration on both roles is TP1 / PCP16 / PP4 / DCP16.
 
@@ -691,7 +691,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
     **Start Decode (D0–D3)**
 
-    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank:
+    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank.
 
     The Decode templates use the first seven positional arguments passed by the repository launcher. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; leave the launcher's optional PCP and PP settings at their defaults for Decode.
 
@@ -785,7 +785,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
     **Start Decode (D0–D3)**
 
-    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank:
+    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank.
 
     The Decode templates use the first seven positional arguments passed by the repository launcher. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; leave the launcher's optional PCP and PP settings at their defaults for Decode.
 
@@ -2072,7 +2072,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     **Start Decode (D0–D3)**
 
-    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank:
+    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank.
 
     The Decode templates use the first seven positional arguments passed by the repository launcher. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; leave the launcher's optional PCP and PP settings at their defaults for Decode.
 
@@ -2159,13 +2159,13 @@ This high-throughput PD configuration uses one four-host Prefill instance and on
 
 Both Prefill and Decode use `--max-model-len 1048576` for 1M context. This limit includes input and output tokens; reserve space for the generated response.
 
-Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Sections 3 and 4](#3-prerequisites). This Decode configuration receives KV through `MooncakeConnectorV2` and uses `PreemptOffloadConnector` with the recompute scheduler, following the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp). See the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for host memory and container shared-memory sizing.
+Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Section 3](#3-prerequisites) and [Section 4](#4-installation). This Decode configuration receives KV through `MooncakeConnectorV2` and uses `PreemptOffloadConnector` with the recompute scheduler, following the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp). See the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for host memory and container shared-memory sizing.
 
 #### 5.4.1 Create the Engine Templates {: #541-create-the-engine-templates}
 
 === "Prefill"
 
-    Save the following script as `run_ep64_prefill.sh` on P0-P3. It uses the 950DT 1M Prefill settings from [Section 5.2.1](#521-create-the-engine-templates), with the connector's `decode` topology set to DP64 / TP1 / DCP1 for this deployment. Fill in the Prefill IP, NIC, KV/HCCL ports, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, and use the P0 address and the same master port on all four P hosts.
+    Save the following script as `run_ep64_prefill.sh` on P0-P3. It uses the 950DT 1M Prefill settings from [Section 5.2.1](#521-create-the-engine-templates), with the connector's `decode` topology set to DP64 / TP1 / DCP1 for this deployment. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy. The template uses HCCL's runtime port defaults unless port overrides are already set in the container environment.
 
     ```bash
     #!/usr/bin/env bash
