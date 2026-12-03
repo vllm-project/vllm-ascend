@@ -6,7 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit(do_not_specialize=["ROWS", "CAPACITY0", "CAPACITY1", "CAPACITY2"])
+@triton.jit(do_not_specialize=["ROWS", "CAPACITY0", "CAPACITY1", "CAPACITY2", "PITCH0", "PITCH1", "PITCH2"])
 def _context_kv_kernel(
     KV,
     G0,
@@ -31,6 +31,9 @@ def _context_kv_kernel(
     CAPACITY0,
     CAPACITY1,
     CAPACITY2,
+    PITCH0,
+    PITCH1,
+    PITCH2,
     EPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -38,10 +41,13 @@ def _context_kv_kernel(
     row = (tl.program_id(0) // 3) * BLOCK + tl.arange(0, BLOCK)
     if layer == 0:
         g, c, s, slots, out, scale_dst, capacity = G0, C0, S0, I0, O0, A0, CAPACITY0
+        pitch = PITCH0
     elif layer == 1:
         g, c, s, slots, out, scale_dst, capacity = G1, C1, S1, I1, O1, A1, CAPACITY1
+        pitch = PITCH1
     else:
         g, c, s, slots, out, scale_dst, capacity = G2, C2, S2, I2, O2, A2, CAPACITY2
+        pitch = PITCH2
     dim = tl.arange(0, 512)
     x = tl.load(KV + (row[:, None] * 3 + layer) * 512 + dim[None, :], row[:, None] < ROWS, 0).to(tl.float32)
     gamma = tl.load(g + dim).to(tl.float32)
@@ -62,8 +68,9 @@ def _context_kv_kernel(
     data = tl.reshape(quant.to(tl.float8e4nv).to(tl.uint8, bitcast=True), (BLOCK, 512))
     slot = tl.load(slots + row, row < ROWS, -1).to(tl.int64)
     valid = (slot >= 0) & (slot < capacity)
-    tl.store(out + slot[:, None] * 544 + dim[None, :], data, valid[:, None])
-    tl.store(scale_dst + slot[:, None] * 272 + 256 + tl.arange(0, 16)[None, :], scale.to(tl.bfloat16), valid[:, None])
+    offset = (slot // 128) * pitch + (slot % 128) * 544
+    tl.store(out + offset[:, None] + dim[None, :], data, valid[:, None])
+    tl.store(scale_dst + offset[:, None] // 2 + 256 + tl.arange(0, 16)[None, :], scale.to(tl.bfloat16), valid[:, None])
 
 
 def store_context_kv(projected, gains, cosines, sines, slots, caches, eps):
@@ -76,13 +83,30 @@ def store_context_kv(projected, gains, cosines, sines, slots, caches, eps):
         *sines,
         *slots,
         *(cache.view(torch.uint8) for cache in caches),
-        *(cache.view(torch.bfloat16) for cache in caches),
+        *(cache.squeeze(2).view(torch.bfloat16) for cache in caches),
         rows,
         *(cache.shape[0] * cache.shape[1] for cache in caches),
+        *(cache.stride(0) for cache in caches),
         eps,
         4,
         enable_fp_fusion=False,
     )
+
+
+def _pages_may_overlap(bank, other):
+    """Check writable page intervals, including interleaved layer placements."""
+    page_bytes = 128 * 544
+    base, other_base = bank.data_ptr(), other.data_ptr()
+    pitch, other_pitch = bank.stride(0), other.stride(0)
+    if (
+        base + (bank.size(0) - 1) * pitch + page_bytes <= other_base
+        or other_base + (other.size(0) - 1) * other_pitch + page_bytes <= base
+    ):
+        return False
+    if pitch != other_pitch:
+        return True
+    phase = (base - other_base) % pitch
+    return phase < page_bytes or pitch - phase < page_bytes
 
 
 def try_store_context_kv(projected, layers, rope, slots):
@@ -97,7 +121,6 @@ def try_store_context_kv(projected, layers, rope, slots):
     if slots[0].dtype not in (torch.int32, torch.int64):
         return False
     gains, cosines, sines, caches = [], [], [], []
-    spans = []
     eps = None
     for layer, slot in zip(layers, slots):
         attn = layer.self_attn
@@ -115,6 +138,12 @@ def try_store_context_kv(projected, layers, rope, slots):
             bank.ndim != 4
             or bank.shape[1:] != (128, 1, 544)
             or bank.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or bank.device != projected.device
+            or bank.stride(3) != 1
+            or bank.stride(1) != 544
+            or bank.stride(0) < 128 * 544
+            or bank.stride(0) % 2
+            or bank.storage_offset() % 2
             or slot.shape != (rows,)
             or slot.dtype != slots[0].dtype
             or weight.shape != (512,)
@@ -123,16 +152,11 @@ def try_store_context_kv(projected, layers, rope, slots):
             or s.shape != c.shape
             or c.dtype != torch.float32
             or s.dtype != torch.float32
-            or any(t.device != projected.device or not t.is_contiguous() for t in (weight, c, s, slot, bank))
+            or any(t.device != projected.device or not t.is_contiguous() for t in (weight, c, s, slot))
         ):
             return False
-        # Layers can live in adjacent regions of one allocation. If banks overlap,
-        # retain the original ordered per-layer writes.
-        start = bank.data_ptr()
-        end = start + bank.numel()
-        if any(start < other_end and other_start < end for other_start, other_end in spans):
+        if any(_pages_may_overlap(bank, other) for other in caches):
             return False
-        spans.append((start, end))
         gains.append(weight)
         cosines.append(c)
         sines.append(s)

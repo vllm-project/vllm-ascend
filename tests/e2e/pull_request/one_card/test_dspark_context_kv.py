@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Match the three DSpark SWA writes, including padding and pos 127/128."""
+"""Match DSpark SWA writes across physical pages in the unified KV backing."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,8 +19,8 @@ def test_context_post_projection_packed_bytes(rows):
         pytest.skip("requires the Ascend 950 mixed-quant SWA writer")
     if not enable_custom_op():
         pytest.skip("custom SWA writer unavailable")
-    from vllm_ascend.models.deepseek_v41.mixed_quant_attention import write_attention_cache
-    from vllm_ascend.ops.triton.dspark_context_kv import store_context_kv
+    from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps, write_attention_cache
+    from vllm_ascend.ops.triton.dspark_context_kv import try_store_context_kv
 
     gen = torch.Generator().manual_seed(1181)
 
@@ -30,15 +32,33 @@ def test_context_post_projection_packed_bytes(rows):
     gains = [normal(512) for _ in range(3)]
     phases = [normal(rows, 32).float().repeat_interleave(2, -1).view(rows, 1, 1, 64) for _ in gains]
     cosines, sines = [t.cos() for t in phases], [t.sin() for t in phases]
-    slots = []
-    reference, actual = [], []
+    slots, layers = [], []
+    page_bytes = 128 * 544
+    # M256 matches the EP8 service: three adjacent pitched banks with one slot map.
+    # M128 exercises separate layer regions interleaved within one physical page.
+    pitch = 131072 if rows == 256 else 3 * (page_bytes + 256)
+    layer_stride = 3 * pitch if rows == 256 else page_bytes + 256
+    reference = torch.full((3 * pitch + 2 * layer_stride + 512,), 23, device="npu", dtype=torch.uint8)
+    actual = reference.clone()
+
+    def pages(backing, layer):
+        return backing.as_strided((3, 128, 1, 544), (pitch, 544, 544, 1), 256 + layer_stride * layer)
+
     for idx, gain in enumerate(gains):
-        mapping = (torch.arange(rows, device="npu") + 127 + idx) % 384
-        mapping[1::11] = -1
+        if rows == 256 and slots:
+            mapping = slots[0]
+        else:
+            mapping = (torch.arange(rows, dtype=torch.int32, device="npu") + 127 + idx) % 384
+            mapping[1::11] = -1
         slots.append(mapping)
-        page = torch.full((3, 128, 1, 544), 23, device="npu", dtype=torch.uint8)
-        reference.append(page)
-        actual.append(page.clone())
+        attn = SimpleNamespace(
+            packed_cache_ops=MixedQuantPackedCacheOps,
+            nope_head_dim=448,
+            kv_norm=SimpleNamespace(weight=gain, variance_epsilon=1e-6),
+            rotary_emb=SimpleNamespace(layername=idx),
+            dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=pages(actual, idx))),
+        )
+        layers.append(SimpleNamespace(self_attn=attn))
         y, _ = torch_npu.npu_rms_norm(projected[:, idx], gain, epsilon=1e-6)
         tail = torch_npu.npu_rotary_mul(
             y[:, 448:].contiguous().view(rows, 1, 1, 64),
@@ -47,7 +67,9 @@ def test_context_post_projection_packed_bytes(rows):
             rotary_mode="interleave",
         )
         kv = torch.cat((y[:, :448], tail.view(rows, 64)), dim=-1)
-        write_attention_cache(page, mapping, kv, kind="win")
-    store_context_kv(projected, gains, cosines, sines, slots, actual, 1e-6)
-    for candidate, expected in zip(actual, reference):
-        assert torch.equal(candidate, expected)
+        write_attention_cache(pages(reference, idx), mapping, kv, kind="win")
+    assert try_store_context_kv(projected, layers, (cosines, sines), slots)
+    # Includes leading/trailing bytes, holes between layers and every untouched slot.
+    assert torch.equal(actual, reference)
+    layers[1].self_attn.dsa_attn.swa_cache_layer.kv_cache = pages(actual, 0)
+    assert not try_store_context_kv(projected, layers, (cosines, sines), slots)
