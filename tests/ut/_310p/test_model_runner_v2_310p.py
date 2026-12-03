@@ -1345,8 +1345,6 @@ def test_attention_group_maps_310p_manager_block_table(_pin_memory, for_capture:
 
 
 def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> None:
-    from vllm_ascend.worker.v2.attn_utils import initialize_kernel_block_table_buffers
-
     group = AttentionGroup(
         backend=MagicMock(),
         layer_names=["layer"],
@@ -1356,7 +1354,7 @@ def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> No
         kernel_block_table=torch.zeros((1, 2, 12), dtype=torch.int32),
         kernel_block_offsets=torch.arange(3, dtype=torch.int32),
     )
-    initialize_kernel_block_table_buffers([group], 3, [3], exact_width=True)
+    model_runner_module._initialize_310p_kernel_block_table_buffers([group], 3, [3])
 
     manager_table = torch.tensor([[2, 3, 6], [5, 8, 10]], dtype=torch.int32)
     mapped = group.map_to_kernel_block_table(manager_table)

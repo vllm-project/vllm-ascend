@@ -369,11 +369,7 @@ def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup
 
 
 def initialize_kernel_block_table_buffers(
-    attn_groups: Iterable[AttentionGroup],
-    max_num_reqs: int,
-    manager_table_widths: Sequence[int],
-    *,
-    exact_width: bool = False,
+    attn_groups: Iterable[AttentionGroup], max_num_reqs: int, manager_table_widths: Sequence[int]
 ) -> None:
     """Reserve Ascend mapping capacity before warmup or graph capture.
 
@@ -381,8 +377,7 @@ def initialize_kernel_block_table_buffers(
     local rows per request, and FIA can append a padding request. Reallocate
     once during initialization so mapping never resizes graph-owned storage.
     Use actual manager-table widths because encoder tables can be wider than
-    the decoder-based allocation made by AttentionGroup. For 310P, match
-    the input width exactly so the mapped view stays contiguous for ATB.
+    the decoder-based allocation made by AttentionGroup.
     """
     for group in attn_groups:
         table = group.kernel_block_table
@@ -392,13 +387,12 @@ def initialize_kernel_block_table_buffers(
         blocks_per_manager = group.kv_cache_spec.block_size // group.kernel_block_size
         required_columns = manager_table_widths[group.kv_cache_group_id] * blocks_per_manager
         rows = max(table.shape[1], max_num_reqs)
-        columns = required_columns if exact_width else max(table.shape[2], required_columns)
+        columns = max(table.shape[2], required_columns)
         if rows == table.shape[1] and columns == table.shape[2]:
             continue
-        resized = table.new_zeros((table.shape[0], rows, columns))
-        copied_columns = min(table.shape[2], columns)
-        resized[:, : table.shape[1], :copied_columns].copy_(table[:, :, :copied_columns])
-        group.kernel_block_table = resized
+        expanded = table.new_zeros((table.shape[0], rows, columns))
+        expanded[:, : table.shape[1], : table.shape[2]].copy_(table)
+        group.kernel_block_table = expanded
 
 
 def build_attn_metadata(

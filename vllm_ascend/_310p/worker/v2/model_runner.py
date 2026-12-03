@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from typing import Any
@@ -37,7 +37,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 from vllm.v1.worker.gpu.model_runner import BatchReqState, sort_batch_req_ids
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import bind_kv_cache, copy_kv_cache_blocks_inplace
+from vllm.v1.worker.utils import AttentionGroup, bind_kv_cache, copy_kv_cache_blocks_inplace
 
 from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
@@ -64,8 +64,28 @@ from vllm_ascend.utils import (
     shared_experts_calculation_stream,
     vllm_version_is,
 )
-from vllm_ascend.worker.v2.attn_utils import build_attn_state, initialize_kernel_block_table_buffers
+from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+def _initialize_310p_kernel_block_table_buffers(
+    attn_groups: Iterable[AttentionGroup], max_num_reqs: int, manager_table_widths: Sequence[int]
+) -> None:
+    """Match the mapped row width before capture so ATB reads a contiguous table."""
+    for group in attn_groups:
+        table = group.kernel_block_table
+        if table is None:
+            continue
+        assert group.kernel_block_size is not None
+        blocks_per_manager = group.kv_cache_spec.block_size // group.kernel_block_size
+        columns = manager_table_widths[group.kv_cache_group_id] * blocks_per_manager
+        rows = max(table.shape[1], max_num_reqs)
+        if (rows, columns) == table.shape[1:]:
+            continue
+        resized = table.new_zeros((table.shape[0], rows, columns))
+        copied_columns = min(table.shape[2], columns)
+        resized[:, : table.shape[1], :copied_columns].copy_(table[:, :, :copied_columns])
+        group.kernel_block_table = resized
 
 
 def _post_update_cpu(
@@ -864,11 +884,10 @@ class NPUModelRunner310V2(NPUModelRunner):
             self._align_draft_kernel_block_sizes(kv_cache_config)
             metadata_groups.extend(self.speculator.attn_groups)
 
-        initialize_kernel_block_table_buffers(
+        _initialize_310p_kernel_block_table_buffers(
             (group for groups in metadata_groups for group in groups),
             self.max_num_reqs + 1,
             [table.shape[1] for table in self.block_tables.input_block_tables],
-            exact_width=True,
         )
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
