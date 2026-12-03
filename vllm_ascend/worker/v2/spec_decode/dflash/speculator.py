@@ -73,10 +73,14 @@ def prepare_draft_fia_lengths(
     return result
 
 
-def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
+def detect_draft_attn_architecture(
+    attn_groups: Any, *, inspect_mla_builders: bool = True
+) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
     if issubclass(backend, AscendMLABackend):
+        if not inspect_mla_builders:
+            return "MLA", False, False
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
@@ -354,13 +358,18 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
+        kernel_block_sizes: list[int] | None = None,
     ) -> None:
+        assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
+            "kernel_block_sizes is required by vLLM main"
+        )
         super().set_attn(
             model_state,
             kv_cache_config,
             block_tables,
             target_input_buffers,
             target_attn_groups,
+            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
         )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
@@ -402,15 +411,19 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
-        self._windowed_flashmla_builders = tuple(
-            group.get_metadata_builder(0).flashmla_state
-            for groups in self.attn_groups
-            for group in groups
-            if not windowed_flashmla_layers.isdisjoint(group.layer_names)
-        )
+        # vLLM main skips draft metadata builders on context-KV-only prefill.
+        inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
+        self._windowed_flashmla_builders = ()
+        if inspect_mla_builders:
+            self._windowed_flashmla_builders = tuple(
+                group.get_metadata_builder(0).flashmla_state
+                for groups in self.attn_groups
+                for group in groups
+                if not windowed_flashmla_layers.isdisjoint(group.layer_names)
+            )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-            self.attn_groups
+            self.attn_groups, inspect_mla_builders=inspect_mla_builders
         )
 
     def propose(
