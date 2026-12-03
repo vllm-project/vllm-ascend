@@ -305,14 +305,33 @@ class SharedUvaBuffer:
     def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
         self.lib = _host_library()
         self.group = group
+        self.shm: shared_memory.SharedMemory | None = None
+        self.tensor: torch.Tensor | None = None
+        self.ptrs: torch.Tensor | None = None
+        self.pointer = ctypes.c_void_p()
+
+        try:
+            self._initialize(shape, dtype, device, buffer_name, module, checkpoint_layer_id)
+        except Exception as initialization_error:
+            try:
+                if group.rank_in_group == 0:
+                    self._unlink()
+                ptrs_name = f"{buffer_name}_ptrs"
+                if self.ptrs is not None and getattr(module, ptrs_name, None) is self.ptrs:
+                    delattr(module, ptrs_name)
+                self.close()
+            except Exception as cleanup_error:
+                # Construction has not returned an owner. Retain the mapping
+                # until unregister/close can be retried.
+                raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
+            raise
+
+    def _initialize(self, shape, dtype, device, buffer_name, module, checkpoint_layer_id: int | None) -> None:
+        group = self.group
         rows = int(shape[0])
         row_elements = int(torch.Size(shape[1:]).numel())
         self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
         size = rows * self.row_bytes
-        self.shm = None
-        self.tensor = None
-        self.ptrs = None
-        self.pointer = ctypes.c_void_p()
 
         cpu_group = group.cpu_group
         leader = dist.get_global_rank(cpu_group, 0)
@@ -322,9 +341,6 @@ class SharedUvaBuffer:
                 self.shm = shared_memory.SharedMemory(create=True, size=size)
                 payload = [self.shm.name]
             except Exception as exc:  # noqa: BLE001 - reported to the group
-                if self.shm is not None:
-                    self.shm.unlink()
-                    self.shm.close()
                 payload = [f"ERROR: {type(exc).__name__}: {exc}"]
         dist.broadcast_object_list(payload, src=leader, group=cpu_group)
         name = payload[0]
@@ -389,19 +405,11 @@ class SharedUvaBuffer:
         )
         # Fence every mapping (or every failure) before the leader unlinks.
         dist.barrier(group=cpu_group)
-        # Unlink while the leader still owns the SharedMemory handle: close()
-        # clears it. Existing mappings remain valid until each rank closes them.
+        if failures:
+            raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
+        # Existing mappings remain valid after the leader removes the name.
         if group.rank_in_group == 0:
             self._unlink()
-        if failures:
-            initialization_error = RuntimeError(f"Engram shared-memory initialization failed: {failures}")
-            try:
-                self.close()
-            except Exception as cleanup_error:
-                # Construction has not returned an owner to the caller yet.
-                # Keep the mapping alive until unregister/close can be retried.
-                raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
-            raise initialization_error
 
     def _unlink(self) -> None:
         try:
