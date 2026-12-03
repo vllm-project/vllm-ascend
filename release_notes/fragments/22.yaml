@@ -1,0 +1,8 @@
+pr: 22
+entries:
+  - category: performance
+    text: >-
+      Ascend 950 uses HY4 Flash prefill optimizations across more query shapes, including native
+      rotary embeddings for up to 16,384 query rows per step. Eligible large eager MoE prefill
+      batches can select experts locally before gathering across data-parallel ranks.
+    hardware: [A5]

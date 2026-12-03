@@ -411,3 +411,77 @@ def test_pack_prefill_attention_projections_with_tp1_heads(heads):
     torch.testing.assert_close(q_pe, query[..., 192:].reshape(rows, -1), atol=0, rtol=0)
     torch.testing.assert_close(latent, kv[..., :512], atol=0, rtol=0)
     torch.testing.assert_close(k_pe, kv[..., 512:], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(("kv_padding", "uses_shared_input"), [((4, 28), True), ((0, 32), False)])
+def test_qkv_share_only_identically_padded_mx_input(monkeypatch, kv_padding, uses_shared_input):
+    def make_projection(padding):
+        scheme = object.__new__(attention.AscendW8A8MXFP8DynamicLinearMethod)
+        scheme.group_size = 32
+        scheme.dynamic_mx_quant_scale_alg = 0
+        return SimpleNamespace(
+            quant_method=SimpleNamespace(quant_method=scheme),
+            mxfp8_tp_padding=padding,
+            bias=None,
+            weight=SimpleNamespace(device=torch.device("npu"), ndim=2, dtype=torch.float8_e4m3fn, shape=(64, 32)),
+            weight_scale=SimpleNamespace(dtype=torch.uint8),
+        )
+
+    q = make_projection((4, 28))
+    kv = make_projection(kv_padding)
+    layer = SimpleNamespace(q_a_proj=q, kv_a_proj_with_mqa=kv)
+    cls = attention.AscendHYV4FlashAttention
+    packed, schemes = cls._prepare_prefill_input_projection(layer)
+    assert packed is None
+    if not uses_shared_input:
+        assert schemes is None
+        return
+
+    layer._prefill_shared_input_schemes = schemes
+    activation = object()
+    seen = []
+
+    def prepare(self, projection, hidden_states):
+        seen.append(projection)
+        return activation
+
+    def apply(self, projection, prepared):
+        assert prepared is activation
+        return projection
+
+    monkeypatch.setattr(attention.AscendW8A8MXFP8DynamicLinearMethod, "prepare_input_for_overlap", prepare)
+    monkeypatch.setattr(attention.AscendW8A8MXFP8DynamicLinearMethod, "apply", apply)
+    assert cls._project_prefill_shared_input(layer, torch.empty(8, 32)) == (q, kv)
+    assert seen == [q]
+
+
+def test_native_sparse_attention_uses_wide_groups_and_keeps_32_head_tail(monkeypatch):
+    class NpuQuery(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu")
+
+    monkeypatch.setattr(c8_attention, "is_950", lambda: True)
+    monkeypatch.setattr(c8_attention, "BANDED_MAX_QUERIES", 512)
+    lengths = []
+    rows, heads, block_size = 513, 96, 64
+    sink = torch.arange(heads, dtype=torch.float32)
+    query = sink.to(torch.bfloat16).view(1, heads, 1).expand(rows, heads, 576).as_subclass(NpuQuery)
+    table = torch.arange(9, dtype=torch.int32)
+    selected = torch.zeros((rows, 2048), dtype=torch.int32)
+    packed = torch.empty((9, block_size, c8_attention.C8_ROW_BYTES), dtype=torch.uint8)
+
+    def sparse(q, key, value, indices, *args, **kwargs):
+        assert kwargs["layout_kv"] == "BSND"
+        q = q.as_subclass(torch.Tensor)
+        assert q.shape[1] == indices.shape[1]
+        torch.testing.assert_close(q[0, 0, :, 0].float(), kwargs["sinks"])
+        lengths.append((q.shape[1], q.shape[2]))
+        return q[..., :1], None, None
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(kv_quant_sparse_flash_attention=sparse))
+    result = c8_attention.attend_c8_v2(
+        query, None, table, block_size, selected, rows, sink, 1.0, compact_prefix=0, packed_pages=packed
+    )
+    assert lengths == [(257, 64), (256, 64), (257, 32), (256, 32)]
+    torch.testing.assert_close(result[..., 0].float(), sink.expand(rows, heads))

@@ -326,3 +326,31 @@ def test_update_expert_map_preserves_upstream_and_legacy_contracts(monkeypatch):
 
     assert routed_experts.ascend_expert_map is legacy_map
     assert expert_map_manager._expert_map is legacy_map
+
+
+@pytest.mark.parametrize(
+    ("dp_max_tokens", "experts", "hidden_dtype", "logits_dtype", "expected"),
+    [
+        (8191, 128, torch.bfloat16, torch.float32, False),
+        (8192, 64, torch.bfloat16, torch.float32, False),
+        (8192, 128, torch.bfloat16, torch.bfloat16, False),
+        (8192, 128, torch.float16, torch.float32, False),
+        (8192, 128, torch.bfloat16, torch.float32, True),
+    ],
+)
+def test_generic_dp_local_topk_uses_group_wide_batch_size(
+    monkeypatch, dp_max_tokens, experts, hidden_dtype, logits_dtype, expected
+):
+    monkeypatch.setattr(routed_experts_module, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=dp_max_tokens))
+    router = SimpleNamespace(
+        top_k=8,
+        scoring_func="softmax",
+        num_expert_group=1,
+        topk_group=1,
+        is_fused_supported=lambda hidden: hidden.size(-1) == 1024,
+    )
+    layer = SimpleNamespace(router=router)
+    for local_tokens in (0, 128):
+        hidden = torch.empty(local_tokens, 1024, dtype=hidden_dtype)
+        logits = torch.empty(local_tokens, experts, dtype=logits_dtype)
+        assert AscendRoutedExperts._supports_generic_dp_local_topk(layer, hidden, logits) is expected

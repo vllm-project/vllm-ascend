@@ -31,6 +31,7 @@ from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
 from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
@@ -52,6 +53,10 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRo
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+
+
+_MIN_GENERIC_DP_LOCAL_TOPK_TOKENS = 8192
+_MIN_GENERIC_DP_LOCAL_TOPK_EXPERTS_PER_RESULT = 16
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -434,16 +439,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
         self._use_v2_model_runner = bool(vllm_config.use_v2_model_runner)
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
         self._can_pack_dp_topk = (
             vllm_config.model_config is not None
-            and getattr(vllm_config, "kv_transfer_config", None) is not None
-            and uses_eager_prefill_fusions(vllm_config)
+            and transfer is not None
+            and transfer.kv_role == "kv_producer"
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.speculative_config is None
+            and is_950()
             and vllm_config.lora_config is None
             and not vllm_config.parallel_config.enable_eplb
             and not vllm_config.parallel_config.enable_dbo
             and not ascend_config.enable_force_eplb
             and not self.mix_placement
         )
+        self._use_hy4_dp_local_topk = self._can_pack_dp_topk and uses_eager_prefill_fusions(vllm_config)
         self.dynamic_eplb = False
         self.multi_stage = False
         self.load_counter = None
@@ -701,6 +711,20 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
+    def _supports_generic_dp_local_topk(self, hidden_states, router_logits) -> bool:
+        router = self.router
+        # Use the DP-wide maximum so all ranks enter the same collectives, including empty ranks.
+        return (
+            _EXTRA_CTX.max_tokens_across_dp >= _MIN_GENERIC_DP_LOCAL_TOPK_TOKENS
+            and hidden_states.dtype == torch.bfloat16
+            and router_logits.dtype == torch.float32
+            and router_logits.shape[-1] >= _MIN_GENERIC_DP_LOCAL_TOPK_EXPERTS_PER_RESULT * router.top_k
+            and router.scoring_func in ("softmax", "sigmoid")
+            and router.num_expert_group in (None, 1)
+            and router.topk_group in (None, 1)
+            and router.is_fused_supported(hidden_states)
+        )
+
     def forward_impl(
         self,
         *,
@@ -742,12 +766,17 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and self.moe_config.pcp_size == 1
             and not self.moe_config.is_sequence_parallel
             and not prepare._use_ep_sequence_parallel()
+            and (
+                self._use_hy4_dp_local_topk
+                or self._supports_generic_dp_local_topk(hidden_states, router_logits)
+            )
         ):
             def select_local(input_: torch.Tensor, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
                 return self._select_experts(input_, logits, enable_force_load_balance=False, input_ids=input_ids)
 
             quantize_activations = (
-                self.quant_type == QuantType.W4A8MXFP
+                self._use_hy4_dp_local_topk
+                and self.quant_type == QuantType.W4A8MXFP
                 and hidden_states.dtype == torch.bfloat16
                 and not self.apply_router_weight_on_input
                 and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE)

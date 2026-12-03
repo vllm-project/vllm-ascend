@@ -74,7 +74,7 @@ from .index_pool import FlashIndexPool as FlashIndexPool
 
 logger = init_logger_ascend(__name__)
 
-MAX_NATIVE_PREFILL_ROTARY_ROWS = 8192
+MAX_NATIVE_PREFILL_ROTARY_ROWS = 16384
 
 
 class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
@@ -138,6 +138,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self.use_cann_prefill = uses_prefill_ops(vllm_config) and not reuse_target
         self._use_fused_prefill_input_projection = not reuse_target and uses_eager_prefill_fusions(vllm_config)
         self._prefill_input_projection = None
+        self._prefill_shared_input_schemes = None
         transfer = vllm_config.kv_transfer_config
         self.use_pd_decode = transfer is not None and transfer.kv_role == "kv_consumer"
         self._short_indexpool_capture = False
@@ -565,16 +566,16 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             and all(meta.prefill_reqs)
             and meta.query_start_loc[0] == 0
         )
+        q_a = None
+        kv = None
         if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
-            prepared = self._prefill_input_projection
-        else:
-            prepared = None
-        if prepared is None:
-            q, q_c = self._project_query(hidden_states)
+            if self._prefill_input_projection is not None:
+                q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
+            elif self._prefill_shared_input_schemes is not None:
+                q_a, kv = self._project_prefill_shared_input(hidden_states)
+        q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
+        if kv is None:
             kv = self.kv_a_proj_with_mqa(hidden_states)[0]
-        else:
-            q_a, kv = self._project_prefill_input(hidden_states, prepared)
-            q, q_c = self._project_query(hidden_states, q_a=q_a)
         q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
         if (
             full_prefill
@@ -1026,8 +1027,9 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             (self.nope_dim, self.v_dim), dim=1
         )
 
-    def _pack_prefill_input_projection(self):
+    def _prepare_prefill_input_projection(self):
         query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
+
         def mx_scheme(layer):
             scheme = getattr(layer.quant_method, "quant_method", None)
             if isinstance(scheme, AscendFp8BlockLinearMethod):
@@ -1038,7 +1040,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         if not all(
             isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
             and scheme.group_size == 32
-            and not any(getattr(layer, "mxfp8_tp_padding", (0, 0)))
             and layer.bias is None
             and layer.weight.device.type == "npu"
             and layer.weight.ndim == 2
@@ -1046,13 +1047,24 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             and layer.weight_scale.dtype == torch.uint8
             for layer, scheme in zip((query, kv), schemes)
         ):
-            return None
+            return None, None
 
         q_scheme, kv_scheme = schemes
-        if q_scheme.dynamic_mx_quant_scale_alg != kv_scheme.dynamic_mx_quant_scale_alg:
-            return None
-        if query.weight.shape[0] != kv.weight.shape[0]:
-            return None
+        if (
+            q_scheme.dynamic_mx_quant_scale_alg != kv_scheme.dynamic_mx_quant_scale_alg
+            or query.weight.shape[0] != kv.weight.shape[0]
+        ):
+            return None, None
+
+        q_padding = getattr(query, "mxfp8_tp_padding", (0, 0))
+        kv_padding = getattr(kv, "mxfp8_tp_padding", (0, 0))
+        if q_padding != kv_padding:
+            return None, None
+        if any(q_padding):
+            # Keep each projection's weight layout and reuse only the identically padded activation.
+            if any(getattr(layer, "custom_op", None) is not None for layer in (query, kv)):
+                return None, None
+            return None, schemes
 
         weights = (
             weight if torch_npu.get_npu_format(weight) == ACL_FORMAT_ND
@@ -1063,7 +1075,14 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         packed = maybe_trans_nz(packed, customize_dtype=torch.float8_e4m3fn)
         scale = torch.cat((query.weight_scale, kv.weight_scale), dim=1)
         logger.info_once("HYV4 Flash uses one MXFP8 Prefill projection for Q and KV inputs.")
-        return packed, scale, q_scheme.dynamic_mx_quant_scale_alg, (query.output_size, kv.output_size)
+        return (packed, scale, q_scheme.dynamic_mx_quant_scale_alg, (query.output_size, kv.output_size)), None
+
+    def _project_prefill_shared_input(self, hidden_states):
+        q_scheme, kv_scheme = self._prefill_shared_input_schemes
+        query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
+        prepared = q_scheme.prepare_input_for_overlap(query, hidden_states)
+        assert prepared is not None
+        return q_scheme.apply(query, prepared), kv_scheme.apply(kv, prepared)
 
     @staticmethod
     def _project_prefill_input(hidden_states, prepared):
@@ -1081,7 +1100,9 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
 
     def process_weights_after_loading(self):
         if self._use_fused_prefill_input_projection:
-            self._prefill_input_projection = self._pack_prefill_input_projection()
+            self._prefill_input_projection, self._prefill_shared_input_schemes = (
+                self._prepare_prefill_input_projection()
+            )
         if not (self.use_pd_decode or self.use_cann_prefill) or self.kv_b_proj.weight.device.type != "npu":
             return
         wk, wv = self._kv_b_weights()

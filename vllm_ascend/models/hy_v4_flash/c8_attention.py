@@ -135,7 +135,7 @@ BANDED_HEADS = 16
 BANDED_FUSED_HEADS = 4 * BANDED_HEADS
 BANDED_MIN_QUERIES = 512
 BANDED_MAX_QUERIES = 4096
-C8_DENSE_NATIVE_HEADS = 32
+C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
 
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
@@ -202,17 +202,17 @@ def attend_c8_v2(
             and sink.dtype == torch.float32
             and is_950()
         )
-        max_heads = C8_DENSE_NATIVE_HEADS if native_dense else C8_PREFILL_MAX_HEADS
         dense_kv = packed.view(-1, 1, C8_ROW_BYTES)[:seq_len].unsqueeze(0) if dense_shape else None
         paged_layout = None
         outputs = []
         head_start = 0
         while head_start < query.size(1):
             remaining = query.size(1) - head_start
-            # Use full native groups and pass the final group to the existing
-            # paged layout when its head count is ineligible for dense BSND.
-            heads = max_heads if remaining >= max_heads else min(remaining, C8_PREFILL_MAX_HEADS)
-            use_dense = dense_kv is not None and heads in (8, 16, max_heads)
+            heads = min(remaining, C8_PREFILL_MAX_HEADS)
+            if native_dense:
+                heads = next((group for group in C8_DENSE_NATIVE_HEAD_GROUPS if group <= remaining), heads)
+            native_group = native_dense and heads in C8_DENSE_NATIVE_HEAD_GROUPS
+            use_dense = dense_kv is not None and (native_group or heads in (8, 16))
             head_stop = head_start + heads
             q = query[:, head_start:head_stop].contiguous()
             if use_dense:
@@ -233,9 +233,9 @@ def attend_c8_v2(
                 kv = packed
                 layout = paged_layout
             # Explicit sparse indices make query rows independent. Reuse the
-            # same packed KV while keeping 32-head calls within the native limit.
+            # same packed KV while keeping each native head group within the query tile limit.
             tiles = 1
-            if native_dense and heads == C8_DENSE_NATIVE_HEADS:
+            if native_group:
                 tiles = (q.size(0) + BANDED_MAX_QUERIES - 1) // BANDED_MAX_QUERIES
             query_tiles = q.tensor_split(tiles) if tiles > 1 else (q,)
             index_tiles = indices.tensor_split(tiles) if tiles > 1 else (indices,)
