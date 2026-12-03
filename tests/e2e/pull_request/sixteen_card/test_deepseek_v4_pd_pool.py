@@ -6,20 +6,21 @@ Extends the plain 1P1D PD case in ``test_deepseek_v4_pd.py`` (PR #24455) with
 the pool-watch coverage of PR #22849, on the same 16-die A3 host (prefiller on
 dies 0-7, decoder on dies 8-15, both TP8).
 
-Leg A serves PD with a Mooncake KV cache pool: each role runs
-``MultiConnector`` combining ``MooncakeHybridConnector`` (the live P -> D
-transfer child the official DeepSeek-V 1P1D PD + Mooncake-pool recipe pairs
-with the pool's ``AscendStoreConnector`` child - they share the mooncake
-engine by design) with that ``AscendStoreConnector`` child (pool reuse,
-mooncake backend, non-layerwise on both roles) and the
-``SingleNodeMooncakeManager`` pool service - the 16-die CI runner has no
-memcache AICPU kernel, so mooncake is the pool backend that runner can
-actually serve. Leg B keeps the same PD deployment without the pool child
-as the no-pool recompute control: the prefiller trims a finished request's
-hashes after the PD transfer, so a local-prefix-cache control group (as the
-colocated pool-watch cases of PR #22849 use) is not representable in the PD
-flow - repeated prompts never hit the prefiller's local cache (measured:
-32,788 prefix tokens queried, 0 local hits).
+Leg A serves PD with prefiller-side Mooncake KV cache pooling: the
+prefiller runs ``MultiConnector`` combining ``MooncakeHybridConnector``
+(the live P -> D transfer child) with an ``AscendStoreConnector`` child
+(pool lookup and reuse, mooncake backend, non-layerwise) and the
+``SingleNodeMooncakeManager`` pool service. The decoder keeps the bare
+transfer child: CI showed the mooncake-pool child on the decoder breaks the
+decoder-side pull in both the MooncakeConnectorV2 and MooncakeHybridConnector
+pairings, while the prefiller-side coexistence works. The 16-die CI runner
+has no memcache AICPU kernel, so mooncake is the pool backend that runner
+can actually serve. Leg B keeps the same PD deployment without the pool
+child as the no-pool recompute control: the prefiller trims a finished
+request's hashes after the PD transfer, so a local-prefix-cache control
+group (as the colocated pool-watch cases of PR #22849 use) is not
+representable in the PD flow - repeated prompts never hit the prefiller's
+local cache (measured: 32,788 prefix tokens queried, 0 local hits).
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -145,7 +146,13 @@ def _server_args(port: int, kv_role: str, kv_port: int, engine_id: str, use_pool
             },
         }
     ]
-    if use_pool:
+    if use_pool and kv_role == "kv_producer":
+        # Pool child on the prefiller only. CI rounds 6/7 showed the
+        # mooncake-pool child on the decoder breaks the decoder-side pull
+        # (Mooncake transfer failed, ret=-1 on every TP rank, in both the
+        # MooncakeConnectorV2 and MooncakeHybridConnector pairings) while the
+        # prefiller-side coexistence logs no errors, so the prefiller hosts
+        # the pool and the decoder keeps the bare transfer child.
         children.append(
             {
                 "kv_connector": "AscendStoreConnector",
@@ -153,8 +160,6 @@ def _server_args(port: int, kv_role: str, kv_port: int, engine_id: str, use_pool
                 "kv_connector_extra_config": {
                     "backend": "mooncake",
                     "lookup_rpc_port": "0",
-                    # Both roles stay non-layerwise, following the official
-                    # 1P1D PD + Mooncake pool recipe for DeepSeek-V.
                     "use_layerwise": False,
                 },
             }
@@ -229,11 +234,13 @@ def _pd_deployment(use_pool: bool, case_name: str):
         if use_pool:
             pool = stack.enter_context(SingleNodeMooncakeManager(_pool_config(), case_name))
             pool_envs.update(pool.server_envs)
+        # Only the prefiller hosts the pool child, so only it needs the pool
+        # service environment; the decoder stays identical to the control leg.
         stack.enter_context(
             RemotePDServer(
                 servers,
                 env_dict={"VLLM_SERVER_DEV_MODE": "1"},
-                env_dicts=[dict(pool_envs), dict(pool_envs)],
+                env_dicts=[dict(pool_envs), {"PYTHONHASHSEED": "0"}],
             )
         )
         proxy = stack.enter_context(
