@@ -303,7 +303,10 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
 
 
-def get_mc2_tokens_capacity():
+def get_mc2_tokens_capacity(*, standard_mc2_tp_size: int | None = None):
+    """Return the configured capacity, capped for ordinary MC2 when requested."""
+    if standard_mc2_tp_size is not None and _mc2_tokens_capacity is not None:
+        return min(_mc2_tokens_capacity, _MC2_TOKENS_PER_RANK_LIMIT * standard_mc2_tp_size)
     return _mc2_tokens_capacity
 
 
@@ -376,21 +379,13 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if get_ascend_config().enable_fused_mc2 == 1:
-        if is_mega_moe_supported():
-            if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
-                # The A5 mega moe (FUSED_MC2) operator only supports a subset of
-                # quantized weight layouts. An unquantized (or unsupported-quantized)
-                # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
-                # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
-                # The shared capacity is sized for MegaMoE, whose per-rank limit
-                # is larger than the ordinary MC2 dispatch limit.
-                mc2_tokens_capacity = min(
-                    mc2_tokens_capacity,
-                    _MC2_TOKENS_PER_RANK_LIMIT * vllm_config.parallel_config.tensor_parallel_size,
-                )
-            else:
-                return MoECommType.FUSED_MC2
+    # A5 MegaMoE only supports selected quantized expert weight layouts.
+    if (
+        get_ascend_config().enable_fused_mc2 == 1
+        and is_mega_moe_supported()
+        and (not is_draft_model or draft_moe_quant_type in A5_SUPPORT_MEGA_MOE_QUANT_TYPES)
+    ):
+        return MoECommType.FUSED_MC2
     num_experts_per_tok = getattr(
         vllm_config.model_config.hf_text_config,
         "num_experts_per_tok",
@@ -437,7 +432,9 @@ def select_moe_comm_method(
     if not is_moe_model(vllm_config):
         return None
 
-    mc2_tokens_capacity = get_mc2_tokens_capacity()
+    mc2_tokens_capacity = get_mc2_tokens_capacity(
+        standard_mc2_tp_size=vllm_config.parallel_config.tensor_parallel_size,
+    )
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:

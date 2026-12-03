@@ -164,6 +164,8 @@ def _routed_output_is_reduced(layer_name: str) -> bool:
     runner = get_forward_context().no_compile_layers[layer_name]
     is_sequence_parallel = runner.moe_config.is_sequence_parallel
     comm = _EXTRA_CTX.moe_comm_type
+    if comm is MoECommType.FUSED_MC2 and _EXTRA_CTX.use_mega_moe:
+        comm = runner.routed_experts.resolve_moe_comm_type(comm)
     return comm in {
         MoECommType.MC2,
         MoECommType.ALLTOALL,
