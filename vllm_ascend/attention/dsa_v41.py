@@ -8,9 +8,10 @@ before running the compressor, indexer and sparse-attention operators without
 moving cache or scheduler knowledge back into the model.
 """
 
+from collections.abc import Collection, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -18,6 +19,7 @@ from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
@@ -862,7 +864,92 @@ class AscendDSAV41Impl:
         return output
 
 
+_PACKED_SLOT_CACHE_KINDS = frozenset({"swa", "long_kv", "index_k"})
+_PACKED_SLOT_INT32_LIMIT = 1 << 31
+
+
+def packed_slot_keys(compress_ratio: int, storage_block_size: int) -> tuple[str, str]:
+    """Return the shared coordinate and flat slot keys for one V4.1 KV cache group."""
+    return (
+        f"slot:coordinates:c{compress_ratio}:b{storage_block_size}",
+        f"slot:flat:c{compress_ratio}:b{storage_block_size}",
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class PackedSlotBatch:
+    """Persistent backing pools and 2D launcher for compatible V4.1 cache groups."""
+
+    compress_ratio: int
+    storage_block_size: int
+    max_tokens: int
+    device: torch.device
+    device_backend: Any
+    src_group_ids: torch.Tensor
+    coords_pool: torch.Tensor
+    flat_pool: torch.Tensor
+    group_indices: tuple[int, ...]
+
+    def can_run(
+        self,
+        all_slot_mappings: torch.Tensor | None,
+        common: Any,
+        req: AscendDSAV41Metadata,
+        group_idx: int,
+        effective_ratio: int,
+    ) -> bool:
+        return (
+            effective_ratio == self.compress_ratio
+            and all_slot_mappings is not None
+            and all_slot_mappings.ndim == 2
+            and 0 <= group_idx < all_slot_mappings.shape[0]
+            and req.num_input_tokens <= self.max_tokens
+            and all_slot_mappings.device == self.device
+            and common.query_start_loc.device == self.device
+            and (effective_ratio != 2 or (req.positions is not None and req.positions.device == self.device))
+            and (
+                req.num_input_tokens == 0
+                or (
+                    all_slot_mappings.shape[1] >= req.num_input_tokens
+                    and common.slot_mapping.data_ptr() == all_slot_mappings[group_idx].data_ptr()
+                    and common.slot_mapping.stride(0) == all_slot_mappings.stride(1)
+                )
+            )
+        )
+
+    def run(
+        self,
+        all_slot_mappings: torch.Tensor,
+        common: Any,
+        req: AscendDSAV41Metadata,
+        *,
+        skip_update: bool,
+    ) -> None:
+        if req.num_input_tokens == 0:
+            return
+        positions = req.positions
+        if positions is None or (self.compress_ratio == 1 and positions.device != self.device):
+            # Ratio-1 (SWA) does not read positions; supply a valid 1D tensor on device.
+            positions = all_slot_mappings[0]
+        self.device_backend.build_packed_cache_slot_mapping_batched(
+            all_slot_mappings,
+            self.src_group_ids,
+            positions,
+            common.query_start_loc,
+            req.num_input_tokens,
+            req.num_actual_reqs,
+            req.num_actual_tokens,
+            self.storage_block_size,
+            self.compress_ratio,
+            skip_update=skip_update,
+            coordinates_output=self.coords_pool[:, : req.num_input_tokens],
+            flat_output=self.flat_pool[:, : req.num_input_tokens],
+        )
+
+
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
+    supports_batched_slot_mapping: ClassVar[bool] = True
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
         # Every proposed row is written to the C2 ring before rejection. Keep
@@ -913,6 +1000,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
+        self._is_compressor_state = self._cache_kind == "compressor_state"
+        self._compress_ratio = get_kv_cache_compression_ratio(self.kv_cache_spec)
+        self._storage_block_size = self.kv_cache_spec.num_states
+        self._packed_slot_batch: PackedSlotBatch | None = None
+        self._packed_slot_group_idx: int = -1
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
         text_config = vllm_config.model_config.hf_text_config
@@ -1005,6 +1097,148 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # DSpark issues one eager block per step. Group-local tables and slots
         # remain independent; the builder owns the operator metadata buffers.
         return self.build(0, common_attn_metadata)
+
+    def bind_packed_slot_buffers(
+        self,
+        slot_mapping_2d: torch.Tensor,
+        flat_slot_mapping: torch.Tensor,
+        *,
+        batch: PackedSlotBatch | None = None,
+        group_idx: int = -1,
+    ) -> None:
+        """Bind preallocated persistent backing views before ACLGraph capture."""
+        for name, dst, src in (
+            ("slot_mapping_2d", self._slot_mapping_2d, slot_mapping_2d),
+            ("flat_slot_mapping", self._flat_slot_mapping, flat_slot_mapping),
+        ):
+            assert (
+                src.shape == dst.shape and src.dtype == dst.dtype and src.device == dst.device and src.is_contiguous()
+            ), f"{name} must be contiguous with matching shape/dtype/device"
+        self._slot_mapping_2d = slot_mapping_2d
+        self._flat_slot_mapping = flat_slot_mapping
+        self._packed_slot_batch = batch
+        self._packed_slot_group_idx = group_idx
+
+    @classmethod
+    def init_packed_slot_batches(
+        cls,
+        attn_groups: Sequence[Sequence[Any]],
+        device: torch.device | str,
+        *,
+        draft_layer_names: Collection[str] | None = None,
+        num_kv_cache_groups: int | None = None,
+    ) -> tuple[PackedSlotBatch, ...]:
+        """Allocate persistent 2D slot pools at KV init time and bind eligible builders."""
+        if num_kv_cache_groups is not None and len(attn_groups) != num_kv_cache_groups:
+            logger.warning(
+                "Skipping batched packed slot mapping: attn_groups length (%d) != kv_cache_groups length (%d)",
+                len(attn_groups),
+                num_kv_cache_groups,
+            )
+            return ()
+        target_device = torch.device(device)
+        draft_layers = set(draft_layer_names) if draft_layer_names else set()
+
+        builder_groups: dict[int, set[int]] = {}
+        for group_idx, group_list in enumerate(attn_groups):
+            for attn_group in group_list:
+                builder = attn_group.get_metadata_builder(0)
+                if isinstance(builder, cls):
+                    builder_groups.setdefault(id(builder), set()).add(group_idx)
+        shared_builder_ids = {bid for bid, gids in builder_groups.items() if len(gids) > 1}
+
+        buckets: dict[tuple[int, int, int, Any], list[tuple[int, tuple[AscendDSAV41MetadataBuilder, ...]]]] = {}
+        skipped_groups = 0
+        for group_idx, group_list in enumerate(attn_groups):
+            if not group_list:
+                continue
+            v41_builders = [b for g in group_list if isinstance(b := g.get_metadata_builder(0), cls)]
+            if not v41_builders:
+                continue
+            if any(name in draft_layers for g in group_list for name in getattr(g, "layer_names", ())) or any(
+                not b.supports_batched_slot_mapping or getattr(b.kv_cache_spec, "is_draft", False) for b in v41_builders
+            ):
+                skipped_groups += 1
+                continue
+            consumers = tuple(
+                dict.fromkeys(
+                    b
+                    for b in v41_builders
+                    if not (
+                        b._is_compressor_state
+                        or b._cache_kind == "index_k_folded"
+                        or isinstance(b, AscendDSAV41FoldedIndexMetadataBuilder)
+                    )
+                )
+            )
+            if not consumers or any(id(b) in shared_builder_ids for b in consumers):
+                skipped_groups += 1
+                continue
+
+            eligible_sigs = [
+                (
+                    b._compress_ratio,
+                    b._compress_ratio if b._cache_kind in {"long_kv", "index_k"} else 1,
+                    b._storage_block_size,
+                    b._max_tokens,
+                    b._device_backend,
+                )
+                for b in consumers
+                if b._cache_kind in _PACKED_SLOT_CACHE_KINDS
+                and b._uses_a5_packed_cache
+                and b._device_backend is not None
+                and callable(getattr(b._device_backend, "build_packed_cache_slot_mapping_batched", None))
+                and b._storage_block_size > 0
+                and b._max_tokens > 0
+                and b._slot_mapping_2d.device == target_device
+                and b._flat_slot_mapping.device == target_device
+            ]
+            if len(eligible_sigs) != len(consumers) or len(set(eligible_sigs)) != 1:
+                skipped_groups += 1
+                continue
+            _, effective_ratio, storage_block_size, max_tokens, backend = eligible_sigs[0]
+            if effective_ratio not in (1, 2):
+                skipped_groups += 1
+                continue
+            buckets.setdefault((effective_ratio, storage_block_size, max_tokens, backend), []).append(
+                (group_idx, consumers)
+            )
+
+        batches: list[PackedSlotBatch] = []
+        for (effective_ratio, storage_block_size, max_tokens, backend), candidates in buckets.items():
+            num_rows = len(candidates)
+            if num_rows < 2 or num_rows * max_tokens * 2 >= _PACKED_SLOT_INT32_LIMIT:
+                skipped_groups += num_rows
+                continue
+            coords_pool = torch.full((num_rows, max_tokens, 2), -1, dtype=torch.int32, device=target_device)
+            flat_pool = torch.full((num_rows, max_tokens), -1, dtype=torch.int64, device=target_device)
+            group_indices = tuple(group_idx for group_idx, _ in candidates)
+            batch = PackedSlotBatch(
+                compress_ratio=effective_ratio,
+                storage_block_size=storage_block_size,
+                max_tokens=max_tokens,
+                device=target_device,
+                device_backend=backend,
+                src_group_ids=torch.tensor(group_indices, dtype=torch.int32, device=target_device),
+                coords_pool=coords_pool,
+                flat_pool=flat_pool,
+                group_indices=group_indices,
+            )
+            for row_idx, (group_idx, builders) in enumerate(candidates):
+                for builder in builders:
+                    builder.bind_packed_slot_buffers(
+                        coords_pool[row_idx], flat_pool[row_idx], batch=batch, group_idx=group_idx
+                    )
+            batches.append(batch)
+
+        if batches:
+            logger.info(
+                "Initialized batched packed-cache slot mapping: buckets=%d, rows=%d, skipped_groups=%d.",
+                len(batches),
+                sum(len(batch.group_indices) for batch in batches),
+                skipped_groups,
+            )
+        return tuple(batches)
 
     def prepare_source_rope(self) -> None:
         """Validate and cache V4.1 source RoPE tables without async tasks.
@@ -1193,27 +1427,63 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # runner. Long KV and Indexer builders with the same physical
             # layout then share one persistent [T, 2] mapping, while every SWA
             # group owns a distinct mapping buffer.
-            slot_key = f"slot:coordinates:c{req.compress_ratio}:b{req.storage_block_size}"
-            flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}"
+            slot_key, flat_slot_key = packed_slot_keys(req.compress_ratio, req.storage_block_size)
             prepared_slots = self.common_v41_metadata.get(slot_key)
             prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
             if prepared_slots is None or prepared_flat_slots is None:
                 active_slots = common.slot_mapping[: req.num_input_tokens]
-                if self._uses_a5_packed_cache and active_slots.device.type == "npu":
-                    assert self._device_backend is not None
-                    prepared_slots, prepared_flat_slots = self._device_backend.build_packed_cache_slot_mapping(
-                        active_slots,
-                        req.positions,
-                        common.query_start_loc,
-                        req.num_input_tokens,
-                        req.num_actual_reqs,
-                        req.num_actual_tokens,
-                        req.storage_block_size,
-                        req.compress_ratio if compressed else 1,
-                        skip_update=kwargs.get("skip_ring_state_update", False),
-                        coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
-                        flat_output=self._flat_slot_mapping[: req.num_input_tokens],
+                use_packed_ops = self._uses_a5_packed_cache and (
+                    active_slots.device.type == "npu"
+                    or (
+                        getattr(self, "_supports_device_ops", False)
+                        and active_slots.device == self._slot_mapping_2d.device
                     )
+                )
+                if use_packed_ops:
+                    assert self._device_backend is not None
+                    skip_update = bool(kwargs.get("skip_ring_state_update", False))
+                    effective_ratio = req.compress_ratio if compressed else 1
+                    batch = getattr(self, "_packed_slot_batch", None)
+                    packed_slot_state = kwargs.get("packed_slot_state")
+                    all_slot_mappings = kwargs.get("all_slot_mappings")
+                    group_idx = getattr(self, "_packed_slot_group_idx", -1)
+                    if (
+                        batch is not None
+                        and packed_slot_state is not None
+                        and batch.can_run(all_slot_mappings, common, req, group_idx, effective_ratio)
+                    ):
+                        assert all_slot_mappings is not None
+                        step_sig = (
+                            req.num_input_tokens,
+                            req.num_actual_reqs,
+                            req.num_actual_tokens,
+                            skip_update,
+                            None if req.positions is None else req.positions.data_ptr(),
+                            common.query_start_loc.data_ptr(),
+                            all_slot_mappings.data_ptr(),
+                        )
+                        recorded_sig = packed_slot_state.get(batch)
+                        if recorded_sig is None:
+                            batch.run(all_slot_mappings, common, req, skip_update=skip_update)
+                            packed_slot_state[batch] = step_sig
+                            recorded_sig = step_sig
+                        if recorded_sig == step_sig:
+                            prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+                            prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
+                    if prepared_slots is None or prepared_flat_slots is None:
+                        prepared_slots, prepared_flat_slots = self._device_backend.build_packed_cache_slot_mapping(
+                            active_slots,
+                            req.positions,
+                            common.query_start_loc,
+                            req.num_input_tokens,
+                            req.num_actual_reqs,
+                            req.num_actual_tokens,
+                            req.storage_block_size,
+                            effective_ratio,
+                            skip_update=skip_update,
+                            coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
+                            flat_output=self._flat_slot_mapping[: req.num_input_tokens],
+                        )
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
