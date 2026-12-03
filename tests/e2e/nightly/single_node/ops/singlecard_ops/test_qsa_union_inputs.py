@@ -5,8 +5,8 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.qwen4_exp.gbsa_union import build_qsa_union_inputs_from_compact
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
+from vllm_ascend.models.qwen4_exp.gbsa_union import _cann_union_inputs
 
 pytestmark = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
@@ -14,45 +14,51 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_qsa_union_inputs_meta_rejects_non_power_of_two_width():
-    enable_custom_op()
-    compact = torch.empty((8, 11), device="meta", dtype=torch.int32)
-    visible = torch.empty(8, device="meta", dtype=torch.int32)
-    row_map = torch.empty((1, 8), device="meta", dtype=torch.int32)
-    with pytest.raises(RuntimeError, match="positive power of two"):
-        build_qsa_union_inputs_from_compact(compact, visible, row_map)
+def _prepare_batch(starts, kv_lengths, visible):
+    requests = len(kv_lengths)
+    plan = build_qsa_request_plan(torch.tensor(starts), len(visible), torch.ones(requests, dtype=torch.bool))
+    prepared = prepare_qsa_union_batches(
+        plan,
+        visible.npu(),
+        torch.tensor(kv_lengths, dtype=torch.int32, device="npu"),
+        torch.zeros((requests, 1), dtype=torch.int32, device="npu"),
+    )
+    return prepared.prepared_union_batches[0]
 
 
-def test_qsa_union_inputs_meta_reserves_tail_beyond_saturated_topk():
-    enable_custom_op()
-    compact = torch.empty((8, 515), device="meta", dtype=torch.int32)
-    visible = torch.empty(8, device="meta", dtype=torch.int32)
-    row_map = torch.empty((1, 8), device="meta", dtype=torch.int32)
-    indices, counts, mask = build_qsa_union_inputs_from_compact(compact, visible, row_map)
-    assert indices.shape == (1, 1, 4104)
-    assert counts.shape == (1, 1)
-    assert mask.shape == (1, 1, 4104 * 4)
+@pytest.mark.parametrize("irregular", [False, True])
+def test_cann_union_packed_prefill(irregular):
+    starts = (0, 9, 11)
+    visible = torch.tensor([*range(2042, 2051), 2050, 2051], dtype=torch.int32)
+    if irregular:
+        visible[1] = 7
+    compact = torch.full((11, 515), -1, dtype=torch.int32)
+    compact[:, :512] = torch.arange(511, -1, -1)
+    compact[0, 1] = -1
+    compact[1, 0] = compact[1, 1]
+    compact[:, -3:] = 42
+    batch = _prepare_batch(starts, [2050, 2051], visible)
+    assert (batch.group_row_map is not None) == irregular
+    idx, count, mask = (t.cpu() for t in _cann_union_inputs(compact.npu(), batch))
 
-
-@pytest.mark.parametrize("input_groups", [7, 511])
-def test_qsa_union_inputs_exact_membership(input_groups):
-    # Lane bits restart at zero in the second request. Blocks contain four tokens.
-    base = (1 << 21) - 4
-    compact = torch.full((3, input_groups + 3), -1, dtype=torch.int32)
-    compact[0, :3] = torch.tensor([base, base, base + 3])
-    compact[1, :2] = torch.tensor([base + 1, base])
-    visible = torch.tensor([4 * base + 9, 4 * base + 8, 4 * base + 11], dtype=torch.int32)
-    row_map = torch.tensor([[0, 1, -1, -1, -1, -1, -1, -1], [2, -1, -1, -1, -1, -1, -1, -1]], dtype=torch.int32)
-    width = 8 * (input_groups + 1)
-    indices = torch.full((1, 2, width), -1, dtype=torch.int32)
-    indices[0, 0, :3] = torch.tensor([base, base + 1, base + 2])
-    indices[0, 1, 0] = base + 2
-    mask = torch.zeros((1, 2, width * 4), dtype=torch.int32)
-    mask[0, 0, :9] = torch.tensor([3, 3, 3, 3, 2, 2, 2, 2, 1])
-    mask[0, 1, :3] = 1
-    actual = torch.ops._C_ascend.qsa_union_inputs(compact.npu(), visible.npu(), row_map.npu())
-    for output, expected in zip(actual, (indices, torch.tensor([[3, 1]], dtype=torch.int32), mask), strict=True):
-        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+    # Build the expected set of visible tokens per lane. Number lanes from zero for each request and group.
+    groups = [(0, 8), (8, 9), (9, 11)]
+    assert count.shape == (1, len(groups))
+    for group, (start, end) in enumerate(groups):
+        masks = {}
+        for lane, row in enumerate(range(start, end)):
+            full, tail = divmod(int(visible[row]), 4)
+            blocks = {b for b in compact[row, :-3].tolist() if 0 <= b < full}
+            if tail:
+                blocks.add(full)
+            for block in blocks:
+                bits = masks.setdefault(block, [0] * 4)
+                for token in range(tail if block == full else 4):
+                    bits[token] |= 1 << lane
+        blocks = sorted(masks)
+        assert count[0, group].item() == len(blocks)
+        assert idx[0, group, : len(blocks)].tolist() == blocks
+        assert mask[0, group, : len(blocks) * 4].reshape(-1, 4).tolist() == [masks[b] for b in blocks]
 
 
 def test_full_chunk_union_with_saturated_topk():
@@ -61,26 +67,19 @@ def test_full_chunk_union_with_saturated_topk():
     compact[:, :384] = torch.arange(384)
     private = 512 + torch.arange(8)[:, None] * 128 + torch.arange(128)
     compact[:, 384:512] = private.repeat(rows // 8, 1)
-    # The tail is additional to all 512 complete groups in every lane.
     tail = 32767
     visible = torch.full((rows,), tail * 4 + 1, dtype=torch.int32)
-    row_map = torch.arange(rows, dtype=torch.int32).reshape(-1, 8)
-    blocks = torch.cat((torch.arange(384), private.flatten(), torch.tensor([tail])))
-    count = blocks.numel()
-    indices = torch.full((4104,), -1, dtype=torch.int32)
-    indices[:count] = blocks
-    mask = torch.zeros((4104, 4), dtype=torch.int32)
-    mask[:384] = 255
-    mask[384 : count - 1] = (1 << torch.arange(8)).repeat_interleave(128)[:, None]
-    mask[count - 1, 0] = 255
-    expected = (
-        indices.expand(1, rows // 8, -1),
-        torch.full((1, rows // 8), count, dtype=torch.int32),
-        mask.flatten().expand(1, rows // 8, -1),
-    )
-    actual = torch.ops._C_ascend.qsa_union_inputs(compact.npu(), visible.npu(), row_map.npu())
-    for output, reference in zip(actual, expected, strict=True):
-        torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
+    batch = _prepare_batch((0, rows), [tail * 4 + 1], visible)
+    idx, count, mask = (t.cpu() for t in _cann_union_inputs(compact.npu(), batch))
+
+    blocks = torch.cat((torch.arange(384), private.flatten(), torch.tensor([tail]))).int()
+    expected = torch.full((len(blocks), 4), 255, dtype=torch.int32)
+    expected[384:-1] = (1 << torch.arange(8)).repeat_interleave(128)[:, None]
+    expected[-1] = torch.tensor([255, 0, 0, 0])
+    groups = rows // 8
+    torch.testing.assert_close(count, torch.full((1, groups), len(blocks), dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(idx[..., : len(blocks)], blocks.expand(1, groups, -1), rtol=0, atol=0)
+    torch.testing.assert_close(mask[..., : 4 * len(blocks)], expected.flatten().expand(1, groups, -1), rtol=0, atol=0)
 
 
 def test_union_tail_merges_with_another_lane_full_group():
@@ -88,8 +87,8 @@ def test_union_tail_merges_with_another_lane_full_group():
     compact[0, 0] = 0
     compact[1, :3] = torch.tensor([0, 1, 2])
     visible = torch.tensor([9, 12], dtype=torch.int32)
-    row_map = torch.tensor([[0, 1, -1, -1, -1, -1, -1, -1]], dtype=torch.int32)
-    indices, counts, mask = torch.ops._C_ascend.qsa_union_inputs(compact.npu(), visible.npu(), row_map.npu())
+    batch = _prepare_batch((0, 2), [12], visible)
+    indices, counts, mask = _cann_union_inputs(compact.npu(), batch)
     assert counts.cpu().tolist() == [[3]]
     assert indices.cpu()[0, 0, :3].tolist() == [0, 1, 2]
     assert mask.cpu()[0, 0, :12].reshape(3, 4).tolist() == [
@@ -106,9 +105,9 @@ def test_union_tail_lookup_covers_full_union_width():
     compact[3:5, :512] = torch.arange(512, 1024)
     compact[5:, :512] = torch.arange(512)
     visible = torch.tensor([5] + [4096] * 7, dtype=torch.int32)
-    row_map = torch.arange(8, dtype=torch.int32).reshape(1, 8)
 
-    indices, counts, mask = torch.ops._C_ascend.qsa_union_inputs(compact.npu(), visible.npu(), row_map.npu())
+    batch = _prepare_batch((0, 8), [4096], visible)
+    indices, counts, mask = _cann_union_inputs(compact.npu(), batch)
 
     assert counts.cpu().tolist() == [[1024]]
     torch.testing.assert_close(indices.cpu()[0, 0, :1024], torch.arange(1024, dtype=torch.int32), rtol=0, atol=0)
@@ -121,8 +120,8 @@ def test_union_unmatched_tail_is_merged_in_block_order():
     compact[7, :511] = torch.arange(511)
     compact[7, 511] = 1025
     visible = torch.arange(4097, 4105, dtype=torch.int32)
-    row_map = torch.arange(8, dtype=torch.int32).reshape(1, 8)
-    indices, counts, mask = torch.ops._C_ascend.qsa_union_inputs(compact.npu(), visible.npu(), row_map.npu())
+    batch = _prepare_batch((0, 8), [4104], visible)
+    indices, counts, mask = _cann_union_inputs(compact.npu(), batch)
     assert counts.cpu().tolist() == [[514]]
     actual_indices = indices.cpu()[0, 0, :514]
     expected_indices = torch.cat((torch.arange(512, dtype=torch.int32), torch.tensor([1024, 1025], dtype=torch.int32)))
@@ -135,14 +134,11 @@ def test_union_unmatched_tail_is_merged_in_block_order():
 
 
 @pytest.mark.parametrize("groups", [1021, 1022, 1023, 1024])
-@torch.inference_mode()
-def test_qsa_union_inputs_count_writeback(groups):
+def test_cann_union_block_counts(groups):
     rows = groups * 8
     compact = torch.full((rows, 515), -1, dtype=torch.int32, device="npu")
     compact[:, :128] = torch.arange(128, dtype=torch.int32, device="npu")
-    visible = torch.full((rows,), 131072, dtype=torch.int32, device="npu")
-    row_map = torch.arange(rows, dtype=torch.int32, device="npu").reshape(groups, 8)
-    expected = torch.full((1, groups), 128, dtype=torch.int32)
-    for _ in range(32):
-        _, counts, _ = torch.ops._C_ascend.qsa_union_inputs(compact, visible, row_map)
-        torch.testing.assert_close(counts.cpu(), expected, rtol=0, atol=0)
+    visible = torch.full((rows,), 131072, dtype=torch.int32)
+    batch = _prepare_batch((0, rows), [131072], visible)
+    _, counts, _ = _cann_union_inputs(compact, batch)
+    torch.testing.assert_close(counts.cpu(), torch.full((1, groups), 128, dtype=torch.int32), rtol=0, atol=0)
