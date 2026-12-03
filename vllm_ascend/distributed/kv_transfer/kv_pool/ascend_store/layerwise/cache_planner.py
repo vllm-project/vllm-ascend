@@ -12,9 +12,9 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
-from vllm_ascend.distributed.kv_transfer.utils.utils import get_ascend_store_extra_config
 
 from .layerwise_cache_layout import (
     LayerwiseCacheConfig,
@@ -48,8 +48,20 @@ def get_spec_reuse_rules(vllm_config: VllmConfig) -> SpecReuseRules | None:
 
 def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any] | None:
     """Return the extra config for layerwise AscendStore."""
-    extra_config = get_ascend_store_extra_config(kv_transfer_config)
-    if extra_config is None or not extra_config.get("use_layerwise", False):
+    store_connectors = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+    connector_name = getattr(kv_transfer_config, "kv_connector", None)
+    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+    if connector_name == "MultiConnector":
+        for child_config in extra_config.get("connectors", ()):
+            if isinstance(child_config, dict) and child_config.get("kv_connector") in store_connectors:
+                extra_config = child_config.get("kv_connector_extra_config") or {}
+                break
+        else:
+            return None
+    elif connector_name not in store_connectors:
+        return None
+
+    if not extra_config.get("use_layerwise", False):
         return None
     if extra_config.get("layerwise_num_shared_buffers") is not None:
         assert getattr(kv_transfer_config, "kv_role", None) == "kv_producer", (
@@ -81,7 +93,8 @@ class LayerwiseCachePlanner:
     @staticmethod
     def can_reuse_spec(spec: KVCacheSpec, rules: SpecReuseRules | None) -> bool:
         """Apply the rule for the concrete spec type, defaulting to false."""
-        rule = False if rules is None else rules.get(type(spec), False)
+        spec_type = MambaSpec if type(spec) is LegacyMambaSpec else type(spec)
+        rule = False if rules is None else rules.get(spec_type, False)
         result = rule(spec) if callable(rule) else rule
         if not isinstance(result, bool):
             raise TypeError("Spec reuse rules must return bool")
@@ -135,7 +148,11 @@ class LayerwiseCachePlanner:
             reusable_entry_names = {
                 entry_name
                 for group in self.config.kv_cache_groups
-                if is_prefix_cacheable(group.kv_cache_spec)
+                if (
+                    is_prefix_cacheable(group.kv_cache_spec)
+                    if isinstance(group, KVCacheGroupSpec)
+                    else group.prefix_cacheable
+                )
                 for entry_name in group.layer_names
                 if entry_name not in self.draft_names
                 and self.layer_id_by_entry[entry_name] not in independent

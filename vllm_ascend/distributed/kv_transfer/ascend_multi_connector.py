@@ -55,9 +55,8 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 # An explicit Pull entry must retain ordinary Pull selection.
                 if child_transfer.kv_connector == "MooncakePullConnector":
                     continue
-                use_hisparse = (
-                    has_hisparse and child_transfer.kv_connector_extra_config.get("transfer_backend") == "memfabric"
-                )
+                extra_config = child_transfer.kv_connector_extra_config or {}
+                use_hisparse = has_hisparse and extra_config.get("transfer_backend") == "memfabric"
                 children[index] = (
                     MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
                     config,
@@ -168,12 +167,14 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         # Handle to the (V2) mamba hybrid model state while its per-layer
         # align pre-copy is deferred behind a layerwise child connector.
         self._mamba_state: Any = None
-        self._mamba_state_copy_connectors = [
-            connector
+        self.requires_mamba_state_copy_after_layer_load = any(
+            getattr(
+                connector,
+                "requires_mamba_state_copy_after_layer_load",
+                False,
+            )
             for connector in self._connectors
-            if getattr(connector, "requires_mamba_state_copy_after_layer_load", False)
-        ]
-        self.requires_mamba_state_copy_after_layer_load = bool(self._mamba_state_copy_connectors)
+        )
 
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
@@ -306,26 +307,13 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if (mamba_state := getattr(self, "_mamba_state", None)) is not None:
             mamba_state.do_mamba_copy_for_layer(layer_name)
 
-    def has_pending_layerwise_load(self) -> bool:
-        """Whether a deferring child will run per-layer loads in this step."""
-        for connector in self._mamba_state_copy_connectors:
-            has_pending_load = getattr(connector, "has_pending_layerwise_load", None)
-            if has_pending_load is None:
-                return True
-            if callable(has_pending_load):
-                if has_pending_load():
-                    return True
-            elif has_pending_load:
-                return True
-        return False
-
     def prepare_mamba_state_copy(self, mamba_state_or_copy_bufs) -> bool:
         """Take over the mamba align pre-copy for this step.
 
         Returns True when any child connector executes per-layer copies from its
         ``wait_for_layer_load``; see ``AscendStoreConnector.prepare_mamba_state_copy``.
         """
-        if not self.requires_mamba_state_copy_after_layer_load or not self.has_pending_layerwise_load():
+        if not self.requires_mamba_state_copy_after_layer_load:
             return False
         if not hasattr(mamba_state_or_copy_bufs, "do_mamba_copy_for_layer"):
             raise TypeError(
@@ -366,15 +354,24 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
-        empty_blocks = blocks.new_empty()
         for i, connector in enumerate(self._connectors):
-            needs_full_blocks = i == chosen_connector or bool(
+            # Every child connector observes the request's real blocks, which is
+            # the upstream MultiConnector contract (vllm-project/vllm#46865).
+            # The offloading scheduler needs them to notice the block IDs that
+            # another connector allocated and to flush the store jobs that
+            # still reference those blocks (vllm-project/vllm#47046).
+            #
+            # `requires_full_blocks_on_update_after_alloc` keeps its name, but
+            # only the external token count is Ascend-specific now: the
+            # producers that must observe the request's external tokens even
+            # when a sibling connector serves the request still need them.
+            needs_external_tokens = i == chosen_connector or bool(
                 getattr(connector, "requires_full_blocks_on_update_after_alloc", False)
             )
             connector.update_state_after_alloc(
                 request,
-                blocks if needs_full_blocks else empty_blocks,
-                num_external_tokens if needs_full_blocks else 0,
+                blocks,
+                num_external_tokens if needs_external_tokens else 0,
             )
 
     def get_num_new_matched_tokens(
