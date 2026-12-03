@@ -1,10 +1,13 @@
-"""Tests for static kernel sym_range selection in _configure_backend."""
+"""Tests for AscendCompiler backend configuration and npugraph_ex cache handling."""
 
+import os
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from vllm.config.compilation import CUDAGraphMode
 
 _installed_stub_names: tuple[str, ...] = ()
@@ -29,7 +32,11 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
+    AscendCompiler,
+    _configure_backend,
+    npugraph_ex_compile,
+)
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -126,3 +133,227 @@ def test_super_kernel_options_enabled():
 
     assert options["super_kernel_optimize"] is True
     assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
+
+
+def _install_fake_npugraph_ex(monkeypatch, py_code: str) -> Any:
+    """Install minimal npugraph_ex stubs in sys.modules for CPU unit tests."""
+
+    class _FakeCompiledGM:
+        def get_code(self):
+            return py_code
+
+    class _FakeNpuFxCompiler:
+        def _get_compiled_gm(self, graph, example_inputs):
+            return _FakeCompiledGM()
+
+    class _FakeCompiledFxArtifacts:
+        py_code: str = ""
+
+    class _FakeCompiledFxGraph:
+        @staticmethod
+        def load_artifacts(artifacts):
+            return lambda *args, **kwargs: (artifacts.py_code,)
+
+    def _get_npu_backend(compiler_config):
+        def _backend(graph, example_inputs):
+            _FakeNpuFxCompiler()._get_compiled_gm(graph, example_inputs)
+            return lambda *args, **kwargs: ("ok",)
+
+        return _backend
+
+    nge_mod: Any = ModuleType("npugraph_ex")
+    nge_mod.CompilerConfig = lambda: SimpleNamespace()
+    nge_mod.get_npu_backend = _get_npu_backend
+
+    configs_mod = ModuleType("npugraph_ex.configs")
+    compiler_cfg_mod: Any = ModuleType("npugraph_ex.configs.compiler_config")
+    compiler_cfg_mod._process_kwargs_options = lambda cfg, payload: None
+
+    nfx_mod: Any = ModuleType("npugraph_ex.npu_fx_compiler")
+    nfx_mod._NpuFxCompiler = _FakeNpuFxCompiler
+    nfx_mod._CompiledFxArtifacts = _FakeCompiledFxArtifacts
+    nfx_mod._CompiledFxGraph = _FakeCompiledFxGraph
+
+    monkeypatch.setitem(sys.modules, "npugraph_ex", nge_mod)
+    monkeypatch.setitem(sys.modules, "npugraph_ex.configs", configs_mod)
+    monkeypatch.setitem(sys.modules, "npugraph_ex.configs.compiler_config", compiler_cfg_mod)
+    monkeypatch.setitem(sys.modules, "npugraph_ex.npu_fx_compiler", nfx_mod)
+    return nfx_mod
+
+
+def _fake_vllm_and_ascend_configs() -> tuple[Any, Any]:
+    vllm_config: Any = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE,
+            cudagraph_capture_sizes=[],
+        ),
+    )
+    ascend_cfg: Any = SimpleNamespace(enable_static_kernel=False, enable_super_kernel=False)
+    return vllm_config, ascend_cfg
+
+
+def test_npugraph_ex_compile_writes_cache_atomically(monkeypatch, tmp_path):
+    _install_fake_npugraph_ex(monkeypatch, "def compiled_fn(): return 1\n")
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    cache_dir = tmp_path / "cache"
+    replace_calls = []
+    real_replace = os.replace
+
+    def _spy_replace(src, dst):
+        replace_calls.append((src, dst))
+        return real_replace(src, dst)
+
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
+        compiled_fn, handle = npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="graph_key",
+            cache_dir=str(cache_dir),
+        )
+
+    expected_path = str(cache_dir / "graph_key")
+    assert compiled_fn is not None
+    assert handle == ("graph_key", expected_path)
+    assert len(replace_calls) == 1
+    assert os.path.dirname(replace_calls[0][0]) == str(cache_dir)
+    assert os.path.basename(replace_calls[0][0]).startswith(".graph_key.")
+    assert replace_calls[0][0].endswith(".tmp")
+    assert replace_calls[0][1] == expected_path
+    assert (cache_dir / "graph_key").read_text(encoding="utf-8") == "def compiled_fn(): return 1\n"
+    assert [p.name for p in cache_dir.iterdir()] == ["graph_key"]
+
+
+def test_npugraph_ex_compile_returns_none_handle_when_cache_disabled(monkeypatch):
+    _install_fake_npugraph_ex(monkeypatch, "def compiled_fn(): return 1\n")
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
+        compiled_fn, handle = npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="graph_key",
+            cache_dir=None,
+        )
+
+    assert compiled_fn is not None
+    assert handle is None
+
+
+def test_npugraph_ex_compile_skips_triton_and_returns_none_handle(monkeypatch, tmp_path):
+    _install_fake_npugraph_ex(monkeypatch, "triton_kernel_wrapper_functional(...)\n")
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    cache_dir = tmp_path / "cache"
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
+        compiled_fn, handle = npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="triton_key",
+            cache_dir=str(cache_dir),
+        )
+
+    assert compiled_fn is not None
+    assert handle is None
+    assert not (cache_dir / "triton_key").exists()
+
+
+def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_path):
+    _install_fake_npugraph_ex(monkeypatch, "def fn(): pass\n")
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    cache_dir = tmp_path / "cache"
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(os, "replace", MagicMock(side_effect=OSError("disk full")))
+    with (
+        patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="fail_key",
+            cache_dir=str(cache_dir),
+        )
+
+    assert list(cache_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("file_bytes", "load_error"),
+    [
+        (b"   \n", None),
+        (b"\xff\xfe\x00", None),
+        (b"corrupt python (((", SyntaxError("invalid syntax")),
+    ],
+)
+def test_ascend_compiler_load_recompiles_on_empty_or_corrupt_cache(monkeypatch, tmp_path, file_bytes, load_error):
+    nfx_mod = _install_fake_npugraph_ex(monkeypatch, "unused")
+    if load_error is not None:
+        monkeypatch.setattr(nfx_mod._CompiledFxGraph, "load_artifacts", MagicMock(side_effect=load_error))
+
+    cache_file = tmp_path / "bad_key"
+    cache_file.write_bytes(file_bytes)
+
+    compiler = AscendCompiler()
+    compiler.vllm_config = SimpleNamespace()
+    compiler.cache_dir = str(tmp_path)
+    recompiled_fn = MagicMock()
+    ascend_cfg = SimpleNamespace(ascend_compilation_config=SimpleNamespace())
+
+    with (
+        patch("vllm_ascend.compilation.compiler_interface.get_ascend_config", return_value=ascend_cfg),
+        patch(
+            "vllm_ascend.compilation.compiler_interface.npugraph_ex_compile",
+            return_value=(recompiled_fn, None),
+        ) as mock_compile,
+    ):
+        result = compiler.load(
+            ("bad_key", str(cache_file)),
+            SimpleNamespace(),
+            [],
+            0,
+            SimpleNamespace(),
+        )
+
+    assert result is recompiled_fn
+    mock_compile.assert_called_once()
+
+
+def test_ascend_compiler_load_uses_valid_cache(monkeypatch, tmp_path):
+    _install_fake_npugraph_ex(monkeypatch, "unused")
+    cache_file = tmp_path / "good_key"
+    cache_file.write_text("def compiled(): return 42\n", encoding="utf-8")
+
+    compiler = AscendCompiler()
+    compiler.vllm_config = SimpleNamespace()
+    compiler.cache_dir = str(tmp_path)
+
+    with (
+        patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True),
+        patch("vllm_ascend.compilation.compiler_interface.npugraph_ex_compile") as mock_compile,
+    ):
+        fn = compiler.load(("good_key", str(cache_file)), SimpleNamespace(), [], 0, SimpleNamespace())
+
+    mock_compile.assert_not_called()
+    assert fn() == ("def compiled(): return 42\n",)
