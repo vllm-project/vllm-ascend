@@ -1,0 +1,4 @@
+pr: 24478
+entries:
+  - category: bugfix
+    text: "When a synchronous MemCache KV hit cannot be allocated while the scheduler is idle, the request can continue with local prefill within the configured KV cache capacity."

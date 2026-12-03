@@ -28,11 +28,13 @@ from uuid import UUID, uuid4
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
 from zmq.constants import RCVTIMEO, REP
 from zmq.error import ZMQError
@@ -444,6 +446,83 @@ class TestGetZmqRpcPathLookup(unittest.TestCase):
 
 
 class TestKVPoolScheduler(unittest.TestCase):
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_memcache_rejected_load_can_resume_with_local_prefill(self, mock_client_cls):
+        block_size = 16
+        config = self._make_config(kv_role="kv_both", extra_config={"backend": "memcache"}, block_size=block_size)
+        spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+        cache_config = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)],
+            hash_block_size=block_size,
+            cache_hit_alignment_tokens=block_size,
+        )
+        cache = KVCacheManager(
+            cache_config,
+            max_model_len=128,
+            scheduler_block_size=block_size,
+            hash_block_size=block_size,
+            enable_caching=False,
+        )
+        scheduler = KVPoolScheduler(config, kv_cache_config=cache_config, use_layerwise=False)
+        scheduler.bind_kv_cache_manager(cache)
+        request = Request("r1", list(range(64)), SamplingParams(max_tokens=1), None)
+        request.block_hashes = [b"h"] * 4
+        mock_client_cls.return_value.lookup.return_value = StoreLookupResult(48)
+        pool = cache.block_pool
+        held_blocks = pool.get_new_blocks(3)
+
+        # While other requests can free blocks, keep the remote hit eligible.
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (48, False)
+        assert (
+            cache.allocate_slots(
+                request,
+                num_new_tokens=block_size,
+                num_lookahead_tokens=5,
+                num_external_computed_tokens=48,
+                full_sequence_must_fit=True,
+                has_scheduled_reqs=True,
+            )
+            is None
+        )
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (48, False)
+
+        # With the scheduler idle, the combined load and suffix are too large.
+        # The next iteration must skip the load and fit a normal prefill chunk.
+        assert (
+            cache.allocate_slots(
+                request,
+                num_new_tokens=block_size,
+                num_lookahead_tokens=5,
+                num_external_computed_tokens=48,
+                full_sequence_must_fit=True,
+                has_scheduled_reqs=False,
+            )
+            is None
+        )
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert request.request_id not in scheduler.load_specs
+        assert mock_client_cls.return_value.lookup.call_count == 2
+        assert (
+            cache.allocate_slots(
+                request, num_new_tokens=block_size, num_lookahead_tokens=5, full_sequence_must_fit=True
+            )
+            is not None
+        )
+        request.num_computed_tokens = block_size
+        pool.free_blocks(held_blocks)
+        while request.num_computed_tokens < request.num_prompt_tokens:
+            assert (
+                cache.allocate_slots(
+                    request, num_new_tokens=block_size, num_lookahead_tokens=5, full_sequence_must_fit=True
+                )
+                is not None
+            )
+            request.num_computed_tokens += block_size
+        cache.free(request)
+        assert pool.get_num_free_blocks() == cache_config.num_blocks - 1
+
     def test_retention_interval_comes_from_resolved_cache_config(self):
         for retention_interval in (None, 0, 4096):
             with self.subTest(retention_interval=retention_interval):
