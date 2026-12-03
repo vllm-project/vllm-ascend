@@ -841,10 +841,23 @@ class KVCacheRecvingThread(threading.Thread):
                 continue
             cur_remote_block_ids = remote_block_ids[i]
             cur_local_block_ids = local_block_ids[i]
-            if not isinstance(self.kv_cache_specs[i], MambaSpec) and len(cur_local_block_ids) < len(
-                cur_remote_block_ids
-            ):
-                cur_remote_block_ids = cur_remote_block_ids[-len(cur_local_block_ids) :]
+            if not isinstance(self.kv_cache_specs[i], MambaSpec):
+                num_local = len(cur_local_block_ids)
+                num_remote = len(cur_remote_block_ids)
+                if num_local < num_remote:
+                    # 前缀缓存命中：D 侧块少，只拉 remote 尾部块。
+                    cur_remote_block_ids = cur_remote_block_ids[-num_local:]
+                elif num_local > num_remote:
+                    # SWA 层：P 侧经 get_sw_clipped_blocks 裁剪到 num_swa_blocks，
+                    # D 侧按 num_external_tokens 多分配了块（在头部），截断到尾部对齐。
+                    logger.warning(
+                        "KV transfer block count mismatch: local=%d > remote=%d "
+                        "for request %s, truncating local block ids",
+                        num_local,
+                        num_remote,
+                        remote_request_id,
+                    )
+                    cur_local_block_ids = cur_local_block_ids[-num_remote:]
             grouped_remote_block_ids, grouped_local_block_ids = group_concurrent_contiguous(
                 cur_remote_block_ids, cur_local_block_ids
             )
@@ -2262,6 +2275,11 @@ def group_concurrent_contiguous(
 
     if src_indices.size == 0:
         return [], []
+
+    if src_indices.size != dst_indices.size:
+        raise ValueError(
+            f"src and dst must have equal length, got src={src_indices.size}, dst={dst_indices.size}"
+        )
 
     brk = np.where((np.diff(src_indices) != 1) | (np.diff(dst_indices) != 1))[0] + 1
     src_groups = np.split(src_indices, brk)
