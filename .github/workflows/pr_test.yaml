@@ -312,6 +312,20 @@ jobs:
               - '.github/workflows/scripts/select_tests.py'
               - '.github/workflows/scripts/run_selected_tests.sh'
               - '.github/workflows/scripts/coverage.py'
+              # Routing metadata — test_config.yaml is NOT pure data: it
+              # defines curated_tests / skip_tests / runner_mapping /
+              # partition and directly controls which tests run and on
+              # which runner. Mis-edits here silently change the selection
+              # strategy, so a regular PR must force MODE=all and require
+              # ready-precise. A revert PR of a bad config edit can still
+              # waive E2E via WAIVABLE_GITHUB_PATHS (see revert_waiver.py).
+              - '.github/workflows/scripts/test_config.yaml'
+              # resolve_csrc_cache_targets.py — executable script (argparse,
+              # JSON validation, ValueError on bad input) that writes
+              # GITHUB_OUTPUT consumed by the cache workflow. Not pure data,
+              # so regular edits force MODE=all. NOT in WAIVABLE_GITHUB_PATHS
+              # — a revert of its logic must run E2E.
+              - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
             ci_pipeline_config:
               # Cache workflow YAMLs — their common edit is cache-key timestamp
               # bumps, but they could contain logic. They are wider than
@@ -322,13 +336,6 @@ jobs:
               # Pure data files — also listed in WAIVABLE_GITHUB_PATHS.
               - '.github/workflows/scripts/runner_label.json'
               - '.github/workflows/scripts/csrc_cache_targets.json'
-              - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
-              - '.github/workflows/scripts/test_config.yaml'
-              # NOTE: requirements*.txt / pyproject.toml were removed from
-              # this list. They are already covered by the src filter above
-              # (lines 270-272) and src=true is the gate that forces
-              # ready-precise — having them here added no behavior but kept
-              # them as noise in the ci_pipeline_config debug log.
             # Paths the recommender does not map onto CPU UT, plus csrc/.
             # tests/** covers helpers the suite imports, including
             # tests/deepseek_v41_utils.py and tests/e2e/common/**. Selectable
