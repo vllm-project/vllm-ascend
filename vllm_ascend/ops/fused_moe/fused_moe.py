@@ -314,12 +314,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self, shared_output: torch.Tensor | None, fused_output: torch.Tensor
     ) -> torch.Tensor:
         """Combine expert outputs, using fused scale/add where supported."""
-        # Match only the ordinary scale/add case; preserve FP16 overflow
-        # handling and any latent output transform on their original paths.
-        # MegaMoe folded routed_scaling_factor into the topk weights for
-        # the fused shared-expert call (see FusedMC2CommImpl), so its
-        # output already is the final MoE result. Scaling here would
-        # wrongly scale the shared-expert contribution too.
         if not self._megamoe_shared_expert_fused:
             if (
                 self._explicit_muls_add
