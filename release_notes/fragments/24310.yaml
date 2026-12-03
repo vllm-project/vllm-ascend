@@ -1,0 +1,14 @@
+pr: 24310
+entries:
+  - category: feature
+    text: >-
+      Added GLM-5.3-Flash support for MLP-only compressed-tensors checkpoints
+      with packed INT4 routed experts and dynamic INT8 activations through
+      --quantization compressed-tensors. Dense and shared MLPs use W8A8;
+      non-MLP projections remain floating point.
+    model: glm-5.3-flash
+  - category: bugfix
+    text: >-
+      Fixed GLM-5.3-Flash decode and speculative-verification failures with
+      FLA versions that require an explicit maximum query length.
+    model: glm-5.3-flash
