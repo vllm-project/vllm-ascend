@@ -171,33 +171,31 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
-def _register_engram_replayed_slots_warmup(worker: NPUWorker) -> bool:
-    """Late-register ``_pad_v2_replayed_slots_kernel`` for Engram V2 runners.
+def _register_model_state_warmup(worker: NPUWorker) -> int:
+    """Invoke the model state's post-KV warmup registration hook, if present.
 
-    The kernel only executes when an APC hit triggers bounded prefix replay, so
-    startup dummy runs never compile it. Replay window, cacheable group count,
-    and slot-mapping stride are final once KV caches and input buffers exist.
+    Activates the runner's ``JitWarmupRegistry`` and passes a generic
+    ``PostKVWarmupContext`` so each model state decides which post-KV layouts
+    and kernels to register. Returns the number of registrations reported.
     """
     runner = worker.model_runner
-    if not hasattr(runner, "jit_warmup_registry"):
-        return False
+    registry = getattr(runner, "jit_warmup_registry", None)
+    if registry is None:
+        return 0
     model_state = getattr(runner, "model_state", None)
-    register = getattr(model_state, "register_replayed_slots_warmup", None)
+    register = getattr(model_state, "register_post_kv_warmup", None)
     if not callable(register):
-        return False
-    block_tables = getattr(runner, "block_tables", None)
-    slot_mappings = getattr(block_tables, "slot_mappings", None)
-    input_buffers = getattr(runner, "input_buffers", None)
-    positions = getattr(input_buffers, "positions", None)
-    kv_cache_config = getattr(runner, "kv_cache_config", None)
-    with runner.jit_warmup_registry.activate():
-        return bool(
-            register(
-                kv_cache_config,
-                slot_mappings=slot_mappings,
-                positions=positions,
-            )
-        )
+        return 0
+    from vllm_ascend.worker.v2.model_states.default import PostKVWarmupContext
+
+    context = PostKVWarmupContext(
+        kv_cache_config=getattr(runner, "kv_cache_config", None),
+        block_tables=getattr(runner, "block_tables", None),
+        input_buffers=getattr(runner, "input_buffers", None),
+    )
+    with registry.activate():
+        registered = register(context)
+    return int(registered or 0)
 
 
 def _prune_unlaunchable_registrations(registry) -> int:
@@ -237,7 +235,6 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
-    replayed_slots_registered = False
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -250,14 +247,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
-        replayed_slots_registered = _register_engram_replayed_slots_warmup(worker)
+    model_state_registered = _register_model_state_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or replayed_slots_registered or pruned:
+    if dspark_registered or model_state_registered or pruned:
         logger.info(
             "JIT warmup registrations adjusted: %d dspark group(s) added, "
-            "%d replayed-slots kernel(s) added, %d non-Ascend registration(s) pruned.",
+            "%d model-state registration(s) added, %d non-Ascend registration(s) pruned.",
             dspark_registered,
-            int(replayed_slots_registered),
+            model_state_registered,
             pruned,
         )
 

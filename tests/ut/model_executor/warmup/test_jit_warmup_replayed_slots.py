@@ -119,11 +119,7 @@ def test_register_respects_gates_and_active_window():
 
 def test_engram_model_state_registers_local_and_pcp_layouts():
     from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
-
-    registry = make_registry(None)
-    state = object.__new__(engram_state.EngramModelState)
-    state._replay_groups = None
-    state.pcp_manager = SimpleNamespace(_global_batch_slot_mappings=torch.zeros((3, 100), dtype=torch.int32))
+    from vllm_ascend.worker.v2.model_states.default import PostKVWarmupContext
 
     kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
@@ -134,30 +130,32 @@ def test_engram_model_state_registers_local_and_pcp_layouts():
     )
     local_slot_mappings = torch.zeros((3, 8192), dtype=torch.int32)
     positions = torch.zeros(8192, dtype=torch.int64)
+    context = PostKVWarmupContext(
+        kv_cache_config=kv_cache_config,
+        block_tables=SimpleNamespace(slot_mappings=local_slot_mappings),
+        input_buffers=SimpleNamespace(positions=positions),
+    )
 
+    # Same-dtype local (stride 8192) and PCP (stride 100) deduplicate to 1 key.
+    same_dtype_registry = make_registry(None)
+    state = object.__new__(engram_state.EngramModelState)
+    state._replay_groups = None
+    state.pcp_manager = SimpleNamespace(_global_batch_slot_mappings=torch.zeros((3, 100), dtype=torch.int32))
     with (
         patch("vllm_ascend.core.kv_cache_interface.is_prefix_cacheable", side_effect=lambda s: s.cacheable),
-        registry.activate(),
+        same_dtype_registry.activate(),
     ):
-        assert (
-            state.register_replayed_slots_warmup(
-                kv_cache_config,
-                slot_mappings=local_slot_mappings,
-                positions=positions,
-            )
-            is True
-        )
+        assert state.register_post_kv_warmup(context) == 1
 
     # Registration must not allocate or mutate self._replay_groups.
     assert state._replay_groups is None
-    registrations = registry._registrations[rs._PAD_V2_REPLAYED_SLOTS_KERNEL]
+    registrations = same_dtype_registry._registrations[rs._PAD_V2_REPLAYED_SLOTS_KERNEL]
+    assert len(registrations) == 1
     keys = {
         key
         for args, kwargs in registrations
         for key in rs._PAD_V2_REPLAYED_SLOTS_KERNEL.get_warmup_keys(*args, **kwargs)
     }
-    # With do_not_specialize on group_stride/replay_window, local (stride 8192)
-    # and PCP (stride 100) share a single compile key when dtypes match.
     assert keys == {
         rs.PadV2ReplayedSlotsKernel.CompileKey(
             slot_mappings_dtype=torch.int32,
@@ -167,9 +165,42 @@ def test_engram_model_state_registers_local_and_pcp_layouts():
         ),
     }
 
+    # Distinct-dtype local (int32) and PCP (int64) register 2 keys.
+    distinct_dtype_registry = make_registry(None)
+    state.pcp_manager = SimpleNamespace(_global_batch_slot_mappings=torch.zeros((3, 100), dtype=torch.int64))
+    with (
+        patch("vllm_ascend.core.kv_cache_interface.is_prefix_cacheable", side_effect=lambda s: s.cacheable),
+        distinct_dtype_registry.activate(),
+    ):
+        assert state.register_post_kv_warmup(context) == 2
+
+    assert state._replay_groups is None
+    distinct_registrations = distinct_dtype_registry._registrations[rs._PAD_V2_REPLAYED_SLOTS_KERNEL]
+    assert len(distinct_registrations) == 2
+    distinct_keys = {
+        key
+        for args, kwargs in distinct_registrations
+        for key in rs._PAD_V2_REPLAYED_SLOTS_KERNEL.get_warmup_keys(*args, **kwargs)
+    }
+    assert distinct_keys == {
+        rs.PadV2ReplayedSlotsKernel.CompileKey(
+            slot_mappings_dtype=torch.int32,
+            positions_dtype=torch.int64,
+            num_groups=2,
+            block=1024,
+        ),
+        rs.PadV2ReplayedSlotsKernel.CompileKey(
+            slot_mappings_dtype=torch.int64,
+            positions_dtype=torch.int64,
+            num_groups=2,
+            block=1024,
+        ),
+    }
+
 
 def test_engram_model_state_skips_when_no_replay_or_no_slot_mappings():
     from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
+    from vllm_ascend.worker.v2.model_states.default import PostKVWarmupContext
 
     registry = make_registry(None)
     state = object.__new__(engram_state.EngramModelState)
@@ -178,15 +209,32 @@ def test_engram_model_state_skips_when_no_replay_or_no_slot_mappings():
 
     with registry.activate():
         assert (
-            state.register_replayed_slots_warmup(
-                None,
-                slot_mappings=torch.zeros((1, 64), dtype=torch.int32),
-                positions=torch.zeros(64, dtype=torch.int64),
+            state.register_post_kv_warmup(
+                PostKVWarmupContext(
+                    kv_cache_config=None,
+                    block_tables=SimpleNamespace(slot_mappings=torch.zeros((1, 64), dtype=torch.int32)),
+                    input_buffers=SimpleNamespace(positions=torch.zeros(64, dtype=torch.int64)),
+                )
             )
-            is False
+            == 0
         )
         state._replay_groups = (4096, torch.tensor([0], dtype=torch.int32))
-        assert state.register_replayed_slots_warmup(None, slot_mappings=None, positions=None) is False
+        assert state.register_post_kv_warmup(PostKVWarmupContext()) == 0
+        zero_stride = torch.zeros(64, dtype=torch.int32).as_strided((2, 64), (0, 1))
+        assert (
+            state.register_post_kv_warmup(PostKVWarmupContext(block_tables=SimpleNamespace(slot_mappings=zero_stride)))
+            == 0
+        )
+        state._replay_groups = None
+        assert (
+            state.register_post_kv_warmup(
+                PostKVWarmupContext(
+                    kv_cache_config=None,
+                    block_tables=SimpleNamespace(slot_mappings=torch.zeros((1, 64), dtype=torch.int32)),
+                )
+            )
+            == 0
+        )
     assert len(registry) == 0
 
 
@@ -289,3 +337,86 @@ def test_prepare_attn_launches_wrapper_on_non_pcp_replay():
     assert launch_kwargs["pad_slot_id"] == PAD_SLOT_ID
     assert launch_kwargs["NUM_GROUPS"] == 2
     assert launch_kwargs["BLOCK"] == 1024
+
+
+def test_prepare_attn_pcp_launch_matches_registered_warmup_key():
+    import numpy as np
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.utils import CpuGpuBuffer
+
+    from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState, PostKVWarmupContext
+
+    local_slot_mappings = torch.zeros((3, 64), dtype=torch.int32)
+    pcp_slot_mappings = torch.zeros((3, 100), dtype=torch.int64)
+    positions = torch.arange(8, dtype=torch.int64)
+
+    global_batch = SimpleNamespace(
+        num_reqs=2,
+        is_prefilling_np=np.array([True, True], dtype=np.bool_),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        positions=positions,
+    )
+    pcp_context = SimpleNamespace(
+        global_batch=global_batch,
+        global_slot_mappings=pcp_slot_mappings,
+    )
+    pcp_manager = SimpleNamespace(
+        _global_batch_slot_mappings=pcp_slot_mappings,
+        build_attention_context=MagicMock(return_value=pcp_context),
+        refresh_gathered_slot_mappings=MagicMock(),
+    )
+
+    state = object.__new__(engram_state.EngramModelState)
+    state.pcp_manager = pcp_manager
+    state.decoder_replay_state = None
+    state._replay_groups = (4096, torch.tensor([0, 2], dtype=torch.int32))
+    state._replay_start_np = np.array([0, 128, 0, 0], dtype=np.int32)
+    state._replay_start = CpuGpuBuffer(4, dtype=torch.int32, device="cpu", pin_memory=False)
+    state._global_replay_start = CpuGpuBuffer(4, dtype=torch.int32, device="cpu", pin_memory=False)
+
+    registry = make_registry(None)
+    context = PostKVWarmupContext(
+        kv_cache_config=None,
+        block_tables=SimpleNamespace(slot_mappings=local_slot_mappings),
+        input_buffers=SimpleNamespace(positions=positions),
+    )
+    with registry.activate():
+        assert state.register_post_kv_warmup(context) == 2
+
+    registered_keys = {
+        key
+        for args, kwargs in registry._registrations[rs._PAD_V2_REPLAYED_SLOTS_KERNEL]
+        for key in rs._PAD_V2_REPLAYED_SLOTS_KERNEL.get_warmup_keys(*args, **kwargs)
+    }
+
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        is_dummy=False,
+        is_prefilling_np=np.array([True, True], dtype=np.bool_),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        positions=positions,
+    )
+
+    mock_kernel = MagicMock()
+    with (
+        patch.object(rs, "_pad_v2_replayed_slots_kernel", mock_kernel),
+        patch.object(AscendModelState, "prepare_attn", return_value={}),
+    ):
+        state.prepare_attn(input_batch, CUDAGraphMode.NONE, (), local_slot_mappings, [], None)
+
+    mock_kernel.__getitem__.assert_called_once_with((2,))
+    _, launch_kwargs = mock_kernel.__getitem__.return_value.call_args
+    assert launch_kwargs["slot_mappings_ptr"] is pcp_slot_mappings
+    assert launch_kwargs["group_stride"] == 100
+    runtime_key = rs.PadV2ReplayedSlotsKernel.CompileKey(
+        slot_mappings_dtype=launch_kwargs["slot_mappings_ptr"].dtype,
+        positions_dtype=launch_kwargs["positions_ptr"].dtype,
+        num_groups=launch_kwargs["NUM_GROUPS"],
+        block=launch_kwargs["BLOCK"],
+    )
+    assert runtime_key in registered_keys
+    pcp_manager.refresh_gathered_slot_mappings.assert_called_once_with(local_slot_mappings)
