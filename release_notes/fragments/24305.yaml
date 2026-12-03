@@ -11,3 +11,8 @@ entries:
       Requests completing together also share completion notifications, reducing
       short-lived control connections. Upgrade both prefill and decode instances
       to versions supporting batched completion notifications.
+      Prefill steps wait for KV writes to finish but no longer wait for completion
+      acknowledgements, allowing subsequent prefill work to proceed sooner.
+      The Push transfer pool now defaults to 64 threads per prefill worker.
+      Set `transfer_max_workers` to `32` in `kv_connector_extra_config` to retain
+      the previous limit. The Pull default remains unchanged.

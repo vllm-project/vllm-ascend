@@ -99,6 +99,7 @@ def test_chunked_write_matches_token_oracle(
         worker.start_load_kv(metadata(previous, end, prefix=prefix, tp=tp, remote_blocks=tuple(range(10, 18))))
         worker.save_kv_layer(worker.transfer_metadata.layer_names[0])
         worker.wait_for_save()
+        test_push_sending.wait_for_completions(worker)
         ready = end // 4 * 4 if end < 29 else 32
         # Independent token-by-token oracle, including final block padding.
         for rank, target in enumerate(targets):
@@ -124,6 +125,7 @@ def test_empty_final_stripe_completes_without_write(worker, monkeypatch):
     configure(worker, monkeypatch, dcp=4, tp=4)
     worker.start_load_kv(metadata(0, 3, prompt=3, tp=4))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     assert worker.engine.batch_transfer_sync_write.call_count == 1
     assert worker._send_done.call_count == 4
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
@@ -149,6 +151,7 @@ def test_invalid_interleave_fails_request(worker, monkeypatch, interleave):
     configure(worker, monkeypatch, interleave=interleave)
     worker.start_load_kv(metadata(0, 8, prompt=8))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
     assert worker._send_done.call_count == 2
     assert all("interleave" in call.args[1] for call in worker._send_done.call_args_list)
@@ -158,6 +161,7 @@ def test_short_destination_table_fails_without_writing(worker, monkeypatch):
     configure(worker, monkeypatch)
     worker.start_load_kv(metadata(0, 29, remote_blocks=()))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
     assert all("block tables" in call.args[1] for call in worker._send_done.call_args_list)
 
@@ -170,6 +174,7 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
     worker.kv_cache_specs = [Mock(spec=push_worker.MambaSpec, dcp_sharded=False, tp_replicated=False)]
     worker.start_load_kv(metadata(0, 8, prompt=8, tp=d_tp))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
     assert worker._send_done.call_count == d_tp
     assert all("integer ratio" in call.args[1] for call in worker._send_done.call_args_list)
@@ -300,6 +305,7 @@ def test_dcp_draft_waits_for_its_own_hook(worker, monkeypatch, p_dcp):
     worker._send_done.assert_not_called()
     worker.save_kv_layer(draft)
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     assert worker._send_done.call_count == 2
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
 

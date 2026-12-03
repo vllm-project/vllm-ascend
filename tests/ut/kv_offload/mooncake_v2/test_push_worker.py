@@ -17,7 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import Moon
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 
 
-@pytest.mark.parametrize("options,expected", [({}, 32), ({"transfer_max_workers": 64}, 64)])
+@pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
 def test_push_executor_uses_configured_max_workers(monkeypatch, options, expected):
     worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
     worker._transfer_partition_cache = {}
