@@ -38,6 +38,7 @@ from typing import Any, TypeVar
 
 import huggingface_hub
 import numpy as np
+import psutil
 import pytest
 import torch
 from modelscope import snapshot_download  # type: ignore[import-untyped]
