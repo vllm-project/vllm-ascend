@@ -1,0 +1,5 @@
+pr: 24502
+entries:
+  - category: performance
+    text: Eligible W4A8 MoE workloads on Ascend A2 and A3 can overlap expert matrix multiplication with activation packing and output quantization.
+    hardware: [A2, A3]
