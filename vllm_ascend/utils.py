@@ -78,6 +78,7 @@ _DEFAULT_BUFFER_SIZE = 200
 _MIN_DP_BUFFER_SIZE = 50
 SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME = "sleep_lifecycle_anchor"
 SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE = 1
+_DRAFT_GRAPH_BUFFER_SIZE = 32
 _IS_MOE_MODEL = None
 _IS_DRAFTER_MOE_MODEL = None
 _IS_VL_MODEL = None
@@ -1363,6 +1364,9 @@ def get_hccl_config_for_pg_options(group_name: str) -> dict | None:
         return {"hccl_buffer_size": SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE}
     hccl_config_map = {
         "dp": {"hccl_buffer_size": calculate_dp_buffer_size()},
+        # A5 reserves about 2 GiB for a default domain; one small domain per
+        # captured draft graph avoids exhausting HBM during graph capture.
+        "draft_graph": {"hccl_buffer_size": _DRAFT_GRAPH_BUFFER_SIZE},
     }
     return hccl_config_map.get(group_name, get_default_buffer_config())
 

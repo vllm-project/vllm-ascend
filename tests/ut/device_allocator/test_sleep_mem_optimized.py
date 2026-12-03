@@ -113,6 +113,37 @@ def test_hccl_wakeup_restores_and_refreshes_moe_groups():
     mock_refresh.assert_called_once_with()
 
 
+def test_acl_sleep_releases_target_and_draft_graph_managers():
+    calls = []
+
+    class Manager:
+        def __init__(self, name):
+            self.name = name
+
+        def release_graphs(self):
+            calls.append(self.name)
+
+    runner = SimpleNamespace(
+        cudagraph_manager=Manager("target"),
+        speculator=SimpleNamespace(
+            prefill_cudagraph_manager=Manager("draft-prefill"),
+            decode_cudagraph_manager=Manager("draft-decode"),
+        ),
+    )
+    AclGraphSleepWakeupManager.reset_model_runner_graph_manager(runner)
+    assert calls == ["target", "draft-prefill", "draft-decode"]
+
+
+def test_acl_sleep_reset_handles_missing_managers():
+    runner = SimpleNamespace(cudagraph_manager=None, speculator=None)
+    AclGraphSleepWakeupManager.reset_model_runner_graph_manager(runner)
+
+
+def test_draft_graph_hccl_group_uses_bounded_buffer_size():
+    with patch("vllm_ascend.utils.calculate_dp_buffer_size", return_value=50):
+        assert get_hccl_config_for_pg_options("draft_graph") == {"hccl_buffer_size": 32}
+
+
 def test_hccl_lifecycle_anchor_uses_minimum_supported_buffer_size():
     assert get_hccl_config_for_pg_options(SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME) == {
         "hccl_buffer_size": SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE
