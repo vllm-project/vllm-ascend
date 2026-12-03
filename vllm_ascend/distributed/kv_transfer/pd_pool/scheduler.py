@@ -20,13 +20,6 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
 
 
 class PoolPDScheduler:
-    def shutdown(self) -> None:
-        try:
-            if self.pool.client is not None:
-                self.pool.client.close()
-        finally:
-            self.pool.store_scheduler.close()
-
     def __init__(
         self,
         pool,
@@ -60,6 +53,7 @@ class PoolPDScheduler:
         self.original_prompts = {}
         self.requests = {}
         self.receives = {}
+        self.releases = {}
         self.matches = {}
         self.published_prompt_ends: dict[str, int] = {}
         self.tail_scheduled = set()
@@ -117,6 +111,8 @@ class PoolPDScheduler:
                     )
             receive.unhashed_block_ids = blocks.get_unhashed_block_ids_all_groups()
             self.receives[request.request_id] = receive
+        else:
+            self.releases[request.request_id] = self._request(request, blocks.get_block_ids(), local)
         # The validated handoff covers P's computed prompt, including locally
         # matched blocks. A failed restore clears this hint before recompute.
         self.published_prompt_ends[request.request_id] = self._cache_tokens(len(request.prompt_token_ids))
@@ -146,16 +142,17 @@ class PoolPDScheduler:
             local,
             cache_end,
             self.handoff_ttl_s if (request.kv_transfer_params or {}).get("do_remote_decode") else 0,
-            handoff_id=(
-                self.handoff_ids.setdefault(request.request_id, uuid.uuid4().hex)
-                if (request.kv_transfer_params or {}).get("do_remote_decode")
-                else (request.kv_transfer_params or {}).get("pool_pd_handoff_id")
-            ),
             draft_key_suffixes=(
                 draft_key_suffixes(request, self.pool.hash_block_size, self.pool.shared_mtp_lookahead, cache_end)
                 if self.transfer_mtp
                 else []
             ),
+            handoff_id=(
+                self.handoff_ids.setdefault(request.request_id, uuid.uuid4().hex)
+                if (request.kv_transfer_params or {}).get("do_remote_decode")
+                else (request.kv_transfer_params or {}).get("pool_pd_handoff_id")
+            ),
+            handoff_deadline=(request.kv_transfer_params or {}).get("pool_pd_deadline", 0),
         )
 
     def build_connector_meta(self, output):
@@ -181,7 +178,8 @@ class PoolPDScheduler:
                 )
         for rid in output.finished_req_ids:
             self.requests.pop(rid, None)
-        metadata = PoolPDMetadata(pool_meta, list(self.receives.values()))
+        metadata = PoolPDMetadata(pool_meta, list(self.receives.values()), releases=list(self.releases.values()))
+        self.releases.clear()
         self.receives.clear()
         for rid, scheduled in output.num_scheduled_tokens.items():
             request = self.requests.get(rid)
@@ -215,12 +213,15 @@ class PoolPDScheduler:
             if request.request_id not in self.tail_scheduled:
                 raise RuntimeError("Cannot hand off a prompt without its pool publication step")
             # wait_for_save completed before this model result was delivered.
-            # Workers acquired bounded read leases for every handoff object.
+            # Workers soft-pinned each object; the SDK protects D's keyed read.
             # No HBM hold or remote delete ACK is needed within this window.
             handoff = {
                 "do_remote_prefill": True,
                 "do_remote_decode": False,
                 "pool_pd_protocol": self.handoff_protocol,
+                "pool_pd_deadline": time.time() + max(0, self.handoff_deadlines[request.request_id] - time.monotonic())
+                if request.request_id in self.handoff_deadlines
+                else 0,
                 "pool_pd_store_tp": self.store_tp,
                 "remote_num_prompt_tokens": self.original_prompts.get(
                     request.request_id, (len(request.prompt_token_ids), None)

@@ -106,7 +106,7 @@ class RequestStateLayout:
         )
 
     def snapshot_key(self, block_id, digest, cache_tokens):
-        if not 0 < block_id < self.num_blocks or cache_tokens <= 0:
+        if (block_id is not None and not 0 < block_id < self.num_blocks) or cache_tokens <= 0:
             raise ValueError("Circular snapshot requires an allocated block and computed prefix")
         return PoolKey(self.metadata, f"pd_state_{cache_tokens}_{digest}").to_string()
 

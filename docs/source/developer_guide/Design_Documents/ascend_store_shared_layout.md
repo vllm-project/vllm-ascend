@@ -156,49 +156,51 @@ in-flight lease guarantees and performance need further production validation.
 See [Flash integration and validation](glm53flash_pool_stage1.md) for the
 validated model configuration and explicit limitations.
 
-### MemCache lease pairing and bounded PD handoff
+### MemCache publication and soft-pin PD handoff
 
-`batch_alloc` owns a write lease; successful `batch_write_finish(WRITE_OK)`
-consumes that lease and publishes the object. Do not subsequently call
-`batch_remove_lease` for that write: the native API releases read operations.
-An incomplete write remains unpublished and expires by native TTL.
-`batch_add_lease` acquires a read operation only for a readable object;
-`batch_remove_lease` releases that client's read operation. P and D can hold
-independent read operations for the same key. Returned read cleanup errors
-are logged after copies have drained; TTL handles residual ownership.
+This checkout temporarily mocks both backend soft-pin methods with per-key
+success returns, without accessing the native soft-pin API. Handoff eviction
+protection is disabled; accuracy validation requires enough pool capacity to
+avoid eviction. The lifecycle below describes the native integration to
+restore when the API is generally available. Ordinary read/write operations
+and their native leases remain active.
 
-After publishing, each P worker acquires read leases for its handoff objects,
-including full blocks, attention tails and recurrent state. The producer
-scheduler requires a positive acknowledgement from each distinct TP rank
-before Core constructs the prefill response. With MTP the runner collects
-worker metadata before the draft forward. Deferred publication fills the same
-step result before it leaves the worker. A missing rank or a lease failure
-rejects that handoff. Healthy requests in the same step can complete. A
-custom producer scheduler can inherit `PoolPDProducerSchedulerMixin` to
-participate in this ordering. Consumer engines use their configured scheduler.
+`batch_alloc` owns a write lease; `batch_write_finish(WRITE_OK)` consumes
+it and publishes the object. An incomplete write remains unpublished and
+expires by native TTL. Ordinary layerwise prefix transfers retain their
+existing Store sessions.
 
-`handoff_ttl_s` defaults to 600 seconds and accepts values from 5 to 3600.
-The P scheduler bounds response delivery from dispatch of the final step.
-Each worker times its hold from lease acquisition with its own monotonic
-clock. Subsequent steps release expired holds. If P becomes idle or exits,
-the native lease TTL bounds protection, with a 30-second cleanup allowance.
+After publication, P calls `soft_pin_add` for full blocks, attention tails
+and recurrent state. Each logical consumer share receives one reference,
+including replicated objects. The producer scheduler still waits for every
+local TP rank to report publication and pin success before returning the
+handoff. It keeps no handoff read leases, hold list, or cleanup thread.
 
-D acquires its own leases on the required keys, verifies their allocation
-sizes and retains protection through the copy. A late request can still
-restore a resident object. A missing object fails the transfer for that
-request. Private objects reported as temporarily unpublished use the
-ordinary layerwise read path's bounded retry. Partial acquisitions release
-only keys with a confirmed successful result.
+D uses the existing backend `get`, which calls SDK `batch_get_into_layers`
+with complete object buffers in serialized byte order. The SDK acquires and
+finishes its internal read operations and checks copy results; the framework
+does not call `batch_add_lease` or `batch_remove_lease` for this receive.
+Only after every read succeeds does D call `soft_pin_dec`. It releases the
+complete handoff key set, including objects satisfied by a local cache hit.
+There is no D-to-P release notification. Cancelling an in-flight receive still
+waits for the native copy to return before releasing destination blocks.
 
-Upgrade consumers before producers. An upgraded D accepts an older P's
-handoff and ignores its absolute timestamp. An older D requires its legacy
-timestamp and cannot consume envelopes from an upgraded P.
+`handoff_ttl_s` defaults to 600 seconds and accepts 5 to 3600. P bounds response
+delivery with its monotonic dispatch deadline and supplies a conservative wall
+clock deadline for D cleanup. Native pins use a 30-second allowance. Failed
+reads and abandoned handoffs leave cleanup to native TTL. Soft pin is an
+eviction preference, not a residency guarantee: missing keys fail the receive.
 
-The contract was checked against Ascend/memcache GitCode release/1.3.0
-`cfe30446f43d533ff18d746f2e14b633e518ca6f` and the installed 1.3.0 SDK:
-WRITE_OK followed by read-lease removal reproduces -3106; overlapping P/D read
-leases allow D to retain exact bytes after P releases and under allocation
-pressure exceeding the test pool's capacity. MemCache 1.5.0.dev20261128
-(`f78630496b9dae7a0d632c0aae576d8020c6e1b9`) also requires one removal
-per successful repeated acquisition on the same client and key. A mixed
-batch containing one missing key can succeed for the remaining entries.
+A handoff ID deduplicates decrements within one D replica. Dispatch each handoff
+to only one D replica; cross-replica retries are not supported. P and D clocks
+must be synchronized for the cleanup deadline. A late handoff may still read
+resident objects, but never decrements a possibly recreated pin. Ambiguous
+unpin errors are logged without retrying a reference decrement.
+
+Upgrade P and D together. `ascend_shared_softpin_v1` and
+`ascend_shared_mtp_softpin_v2` distinguish this c24cc1f-based protocol from older
+lease handoffs and the earlier d505 soft-pin MTP key format. Restoring native
+protection requires the MemCache soft-pin API from PR 779, previously tested at commit
+`0a9df9365caacd6b6d6135709c7ea6f8ac3b5b4a`. Native checks cover duplicate-key
+reference counts, TTL, missing keys, and byte-exact keyed reads into scattered
+NPU buffers with different vector counts.

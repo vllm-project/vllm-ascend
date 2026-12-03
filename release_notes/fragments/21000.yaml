@@ -8,13 +8,14 @@ entries:
 
   - category: bugfix
     text: >-
-      Pair MemCache write/read lease APIs correctly and protect pool-backed
-      P-to-D handoffs with bounded read leases. Decode rejects expired handoffs;
-      read-lease cleanup failures after completed copies no longer terminate
-      the shared pool worker.
+      Pair MemCache write/read lease APIs correctly. Pool-backed P-to-D
+      handoffs use consumer SDK keyed reads without producer handoff read
+      leases or release notifications. Soft-pin calls are temporarily mocked
+      as no-ops, so the native soft-pin API is not required and handoffs have
+      no eviction protection. Keep the pool below capacity and upgrade P/D together.
 
   - category: bugfix
     text: >-
       Shared-pool MTP prefix hits use the current full block and the drafter's
       prefill lookahead. Upgrading an MTP deployment requires upgrading both
-      P and D to the v2 handoff protocol.
+      P and D to the MTP soft-pin v2 handoff protocol.

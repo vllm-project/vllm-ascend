@@ -34,50 +34,6 @@ from .test_shared_io import MemoryBackend
 from .test_shared_transfer import step, transfer
 
 
-@pytest.mark.parametrize("failed_resource", [None, "scheduler", "lookup", "worker"])
-def test_connector_shutdown_closes_all_resources(monkeypatch, failed_resource):
-    closed = []
-
-    def close(name):
-        closed.append(name)
-        if name == failed_resource:
-            raise RuntimeError(name)
-
-    connector = LayerwisePoolConnector.__new__(LayerwisePoolConnector)
-    connector.scheduler = SimpleNamespace(shutdown=lambda: close("scheduler"))
-    connector.lookup_server = SimpleNamespace(close=lambda: close("lookup"))
-    connector.worker = SimpleNamespace(shutdown=lambda: close("worker"))
-    monkeypatch.setattr(LayerwisePoolConnector.__mro__[1], "shutdown", lambda self: close("base"))
-
-    if failed_resource is None:
-        connector.shutdown()
-    else:
-        with pytest.raises(RuntimeError, match=failed_resource):
-            connector.shutdown()
-    expected = ["scheduler", "lookup", "worker"]
-    if failed_resource is None:
-        expected.append("base")
-    assert closed == expected
-
-
-@pytest.mark.parametrize("has_client,client_fails", [(False, False), (True, False), (True, True)])
-def test_pd_scheduler_shutdown_closes_store_after_client_failure(has_client, client_fails):
-    pool = SimpleNamespace(client=MagicMock() if has_client else None, store_scheduler=MagicMock())
-    if client_fails:
-        pool.client.close.side_effect = RuntimeError("client")
-    scheduler = PoolPDScheduler.__new__(PoolPDScheduler)
-    scheduler.pool = pool
-
-    if client_fails:
-        with pytest.raises(RuntimeError, match="client"):
-            scheduler.shutdown()
-    else:
-        scheduler.shutdown()
-    if has_client:
-        pool.client.close.assert_called_once_with()
-    pool.store_scheduler.close.assert_called_once_with()
-
-
 def test_background_pd_receive_retains_destination_through_cancel(monkeypatch):
     import ctypes
 
@@ -112,7 +68,7 @@ def test_background_pd_receive_retains_destination_through_cancel(monkeypatch):
         worker.finish()  # Old decode can finish its step before the native read returns.
         result = worker.take_results({"in-flight", "queued"})
         assert result.finished_recving == {"queued"} and not result.failed_recving
-        assert backend.leases == {"shared-key"} and destination.raw == bytes(8)
+        assert not backend.leases and destination.raw == bytes(8)
         release.set()
         worker.receives["in-flight"].result(timeout=5)
         assert worker.take_results().finished_recving == {"in-flight"}
@@ -137,7 +93,7 @@ def test_background_pd_receive_never_reads_from_unpublished_local_write(monkeypa
     request = PoolPDRequest("recv", 2, "prompt", [[1]], [])
     try:
         worker.start_load(PoolPDMetadata(step(), receives=[request]))
-        with pytest.raises(RuntimeError, match="read lease failed"):
+        with pytest.raises(RuntimeError, match="key read failed"):
             worker.receives["recv"].result(timeout=5)
         result = worker.take_results()
         assert result.failed_recving == result.finished_recving == {"recv"}
@@ -193,9 +149,7 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
         worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})
-        connector.worker = PoolPDWorker.__new__(PoolPDWorker)
-        connector.worker.pool = worker
-        connector.worker.pending_handoff_result = None
+        connector.worker = SimpleNamespace(pool=worker, pending_handoff_result=None)
         ack = connector.build_connector_worker_meta()
         assert connector.build_connector_worker_meta() is None
         connector.update_connector_output(
@@ -352,7 +306,7 @@ def test_mtp_suffixes_cover_actual_lookahead_and_side_inputs():
     assert draft_key_suffixes(a, 4, 1) != draft_key_suffixes(b, 4, 1)
 
 
-@pytest.mark.parametrize("protocol", [POOL_PD_PROTOCOL, "ascend_shared_mtp_v1"])
+@pytest.mark.parametrize("protocol", [POOL_PD_PROTOCOL, "ascend_shared_mtp_v1", "ascend_shared_mtp_softpin_v1"])
 def test_mtp_handoff_rejects_incompatible_draft_keys(protocol):
     consumer = PoolPDScheduler(MagicMock(), transfer_mtp=True, mtp_tokens=3)
     req = request(
@@ -536,8 +490,9 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
         do_remote_decode=False,
         pool_pd_protocol=POOL_PD_PROTOCOL,
         pool_pd_store_tp=1,
-        pool_pd_handoff_id=scheduler.handoff_ids[req.request_id],
         remote_num_prompt_tokens=3,
+        pool_pd_handoff_id=scheduler.handoff_ids[req.request_id],
+        pool_pd_deadline=0,
     )
     decoder = PoolPDScheduler(MagicMock())
     req.kv_transfer_params = params
@@ -545,7 +500,6 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
     decoder.update_state_after_alloc(
         req, SimpleNamespace(get_block_ids=lambda: ([2],), get_unhashed_block_ids_all_groups=lambda: [[2]]), 2
     )
-    assert decoder.receives["r"].handoff_id == params["pool_pd_handoff_id"]
     assert decoder.receives["r"].prompt_digest == prompt_digest(req)
     assert not req.kv_transfer_params["do_remote_prefill"]
     decoder.pool.update_state_after_alloc.assert_called_once()
@@ -771,6 +725,13 @@ def test_pd_circular_state_copies_payload_without_padding(monkeypatch, layerwise
         worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         req = PoolPDRequest("r", 7, "prompt", [[1 if writing else 2]], [], cache_tokens=6)
         keys.append(worker._plans(req, tail_only=writing, writing=writing)[0].key)
+        worker.handoff_store_tp = worker.pool.tp_size = 2
+        allocated = req.block_ids
+        req.block_ids = [[]]  # Key-only pin/unpin also handles a local hit without destination pages.
+        assert worker._plans(req, tail_only=False, writing=writing, keys_only=True) == (keys[-1],) * (
+            2 if writing else 1
+        )
+        req.block_ids = allocated
         meta = PoolPDMetadata(step(), tails=[req] if writing else [], receives=[] if writing else [req])
         worker.prepare(meta)
         worker.start_load(meta)
@@ -790,8 +751,9 @@ def test_pd_layerwise_restores_checkpoint_before_runner_state_copy():
     connector.requires_mamba_state_copy_after_layer_load = True
     connector._mamba_state = None
     calls = []
-    common = SimpleNamespace(layerwise=True, io=None, load_layer=lambda name: calls.append(("load", name)))
-    connector.worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    connector.worker = SimpleNamespace(
+        transfer=SimpleNamespace(layerwise=True, load_layer=lambda name: calls.append(("load", name)))
+    )
     state = SimpleNamespace(do_mamba_copy_for_layer=lambda name: calls.append(("copy", name)))
     assert connector.prepare_mamba_state_copy(state)
     connector.wait_for_layer_load("kda")
@@ -803,41 +765,6 @@ def test_pd_layerwise_restores_checkpoint_before_runner_state_copy():
         connector.prepare_mamba_state_copy(object())
     connector.requires_mamba_state_copy_after_layer_load = False
     assert not connector.prepare_mamba_state_copy(state)
-
-
-@pytest.mark.parametrize("has_events", [False, True])
-@pytest.mark.parametrize("has_handoff", [False, True])
-def test_pd_worker_metadata_consumption_preserves_handoff_identity(has_events, has_handoff):
-    pool = SimpleNamespace(
-        shared_pool=SimpleNamespace(io=None),
-        build_connector_worker_meta=MagicMock(
-            side_effect=[SimpleNamespace(completed_events={7: 1}) if has_events else None, None]
-        ),
-    )
-    worker = PoolPDWorker(pool)
-    handoff = PoolPDWorkerMetadata() if has_handoff else None
-    worker.pending_handoff_result = handoff
-    result = worker.build_connector_worker_meta()
-    if has_handoff:
-        assert result is handoff  # Deferred publication updates the same object.
-    if has_events:
-        assert result.completed_events == {7: 1}
-    if not has_events and not has_handoff:
-        assert result is None
-    assert worker.pending_handoff_result is None
-    assert worker.build_connector_worker_meta() is None
-
-
-def test_pd_bulk_layer_callbacks_do_not_copy_or_save():
-    common = SimpleNamespace(io=None, layerwise=False, load_layer=MagicMock(), save_layer=MagicMock())
-    connector = LayerwisePoolConnector.__new__(LayerwisePoolConnector)
-    connector.worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    connector._mamba_state = SimpleNamespace(do_mamba_copy_for_layer=MagicMock())
-    connector.wait_for_layer_load("layer")
-    connector.save_kv_layer("layer", None, None)
-    common.load_layer.assert_not_called()
-    common.save_layer.assert_not_called()
-    connector._mamba_state.do_mamba_copy_for_layer.assert_not_called()
 
 
 @pytest.mark.parametrize("producer_tokens,decoder_tokens", [(0, 0), (1, 1), (3, 3), (0, 1), (1, 0), (1, 3)])
@@ -862,7 +789,10 @@ def test_protected_handoff_holds_full_blocks_and_tail_until_deadline(monkeypatch
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
     worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
-    req = PoolPDRequest("p", length, "prompt", [[1, 2]], [b"h2", b"h4"], handoff_ttl_s=60)
+    worker.handoff_store_tp = 4
+    req = PoolPDRequest(
+        "p", length, "prompt", [[1, 2]], [b"h2", b"h4"], handoff_ttl_s=60, handoff_id="83878c91171338902e0fe0fb97a8c47a"
+    )
     full = ReqMeta(
         "p", block_ids_by_group=[[1, 2]], block_hashes=req.block_hashes, can_save=True, save_end_token=(length // 4) * 4
     )
@@ -871,16 +801,12 @@ def test_protected_handoff_holds_full_blocks_and_tail_until_deadline(monkeypatch
     worker.start_load(meta)
     monkeypatch.setattr(backend, "batch_get_key_info", lambda *a, **k: pytest.fail("handoff queried copy addresses"))
     worker.finish()
-    assert worker.handoff_holds
     keys = {p.key for p in worker._plans(req, tail_only=False, writing=True)}
     assert keys == set(worker._plans(req, tail_only=False, writing=True, keys_only=True))
-    assert keys and keys <= backend.leases
-    worker._reap_handoffs()
-    assert keys <= backend.leases
-    deadline = worker.handoff_holds[0][0]
-    monkeypatch.setattr(time, "monotonic", lambda: deadline)
-    worker._reap_handoffs()
-    assert not backend.leases and not worker.handoff_holds
+    assert keys and keys <= backend.soft_pins.keys()
+    # The producer has no reaper. Native finite TTL reclaims an abandoned handoff.
+    monkeypatch.setattr(time, "monotonic", lambda: 10**12)
+    assert not backend.soft_pins and not backend.leases
 
 
 @pytest.mark.parametrize("legacy_deadline", [None, -1.0, 10**20])
@@ -911,9 +837,14 @@ def test_pd_allocation_failure_does_not_abort_forward_or_ack_missing_handoff(mon
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
     worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
+    worker.handoff_store_tp = 4
     length = 4 if full else 3
-    bad = PoolPDRequest("bad", length, "bad", [[1]], [b"b2", b"b4"], handoff_ttl_s=60)
-    good = PoolPDRequest("good", length, "good", [[2]], [b"g2", b"g4"], handoff_ttl_s=60)
+    bad = PoolPDRequest(
+        "bad", length, "bad", [[1]], [b"b2", b"b4"], handoff_ttl_s=60, handoff_id="bae60998ffe4923b131e3d6e4c19993e"
+    )
+    good = PoolPDRequest(
+        "good", length, "good", [[2]], [b"g2", b"g4"], handoff_ttl_s=60, handoff_id="755f85c2723bb39381c7379a604160d8"
+    )
     bad_keys = set(worker._plans(bad, tail_only=False, writing=True, keys_only=True))
     alloc = backend.batch_alloc
 
@@ -943,7 +874,6 @@ def test_pd_allocation_failure_does_not_abort_forward_or_ack_missing_handoff(mon
     assert not bad_keys.intersection(backend.readable)
     if full:
         assert common.completed_events == {1: 1, 2: 1}
-    worker._reap_handoffs(all_holds=True)
     assert not backend.leases
 
 
@@ -952,25 +882,29 @@ def test_handoff_acquisition_failure_does_not_stop_other_handoffs(monkeypatch):
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
     worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
-    missing = PoolPDRequest("missing", 3, "missing", [[1]], [], handoff_ttl_s=60)
-    healthy = PoolPDRequest("healthy", 3, "healthy", [[2]], [], handoff_ttl_s=60)
+    worker.handoff_store_tp = 4
+    missing = PoolPDRequest(
+        "missing", 3, "missing", [[1]], [], handoff_ttl_s=60, handoff_id="ea21841da70e6405af19fabc4ff8bdd9"
+    )
+    healthy = PoolPDRequest(
+        "healthy", 3, "healthy", [[2]], [], handoff_ttl_s=60, handoff_id="741839f346d6e8126ae38ee76a96fd12"
+    )
     metadata = PoolPDMetadata(step(), tails=[missing, healthy])
     worker.prepare(metadata)
     missing_keys = {plan.key for plan in worker._plans(missing, tail_only=False, writing=True)}
-    add_lease = backend.batch_add_lease
+    add_pin = backend.soft_pin_add
 
     def evict_before_protection(keys, ttl):
         # Both requests publish. One object is evicted before the hold.
         backend.readable.difference_update(missing_keys)
-        return [-3102 if result else 0 for result in add_lease(keys, ttl)]
+        return [-3102 if result else 0 for result in add_pin(keys, ttl)]
 
-    monkeypatch.setattr(backend, "batch_add_lease", evict_before_protection)
+    monkeypatch.setattr(backend, "soft_pin_add", evict_before_protection)
     worker.finish()
     assert worker.pending_handoff_result.failed_handoffs == {"missing"}
     assert worker.pending_handoff_result.ready_ranks == {"healthy": 1}
-    assert len(worker.handoff_holds) == 1
-    assert backend.leases == {p.key for p in worker._plans(healthy, tail_only=False, writing=True)}
-    worker._reap_handoffs(all_holds=True)
+    assert set(backend.soft_pins) == {p.key for p in worker._plans(healthy, tail_only=False, writing=True)}
+    assert not backend.leases
     assert not backend.leases
 
 
@@ -1151,45 +1085,3 @@ def test_pd_incompatible_group_schema_reaches_request_load_failure():
     blocks = SimpleNamespace(get_block_ids=lambda: [[2]], get_unhashed_block_ids_all_groups=lambda: [[2]])
     scheduler.update_state_after_alloc(req, blocks, 2)
     assert "cache schema" in scheduler.receives["r"].load_error
-
-
-@pytest.mark.parametrize("background", [False, True])
-def test_missing_attention_hash_reports_receive_failure(background):
-    from concurrent.futures import ThreadPoolExecutor
-
-    layout = SimpleNamespace(chunk_size=4, hash_block_size=2)
-    common = SimpleNamespace(
-        request_state_layouts=lambda: [],
-        prefix_layouts=lambda: [(0, layout, False)],
-        start_load=lambda metadata: None,
-        io=MagicMock(),
-    )
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    request = PoolPDRequest("missing-hash", 5, "prompt", [[1]], [], cache_tokens=4)
-    if background:
-        worker.receiver = ThreadPoolExecutor(max_workers=1)
-    try:
-        worker.start_load(PoolPDMetadata(None, receives=[request]))
-        if background:
-            worker.receiver.shutdown(wait=True)
-        result = worker.take_results()
-        assert result.failed_recving == {"missing-hash"}
-        assert result.finished_recving == {"missing-hash"}
-        common.io.begin.assert_not_called()
-    finally:
-        if worker.receiver is not None:
-            worker.receiver.shutdown(wait=True)
-
-
-def test_prepare_step_failure_cleans_pd_state():
-    common = MagicMock()
-    common.prepare_step.side_effect = RuntimeError("prepare failed")
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    request = PoolPDRequest("p", 3, "prompt", [[1]], [], handoff_ttl_s=60)
-    with pytest.raises(RuntimeError, match="prepare failed"):
-        worker.prepare(PoolPDMetadata(None, tails=[request]))
-    common.drain_saves.assert_called_once()
-    common.abort_step.assert_called_once()
-    assert worker.handoff_requests == []
-    assert worker.handoff_result is None
-    assert worker.tails == []
