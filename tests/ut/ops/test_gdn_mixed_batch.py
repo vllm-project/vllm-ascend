@@ -124,7 +124,6 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "scatter_ssm_states_": {},
             "clear_ssm_states": {},
             "wait_for_kv_layer_from_connector": {},
-            "record_attention_compute_start": {},
             "maybe_save_kv_layer_to_connector": {},
         }
         for name, kwargs in replacements.items():

@@ -14,7 +14,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
-from vllm.model_executor.models.qwen2 import Qwen2MLP
+from vllm.model_executor.models.qwen3 import Qwen3MLP
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3DecoderLayer,
     DFlashQwen3ForCausalLM,
@@ -28,7 +28,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfi
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
-from vllm_ascend.models.quarot_utils import align_draft_weights
+from vllm_ascend.models.quarot_utils import align_draft_weights, resolve_rotation_path
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.vocab_parallel_embedding import (
@@ -36,7 +36,6 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import get_rotation_path
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
@@ -89,6 +88,10 @@ def _resolve_dflash_query_width(speculative_config: Any) -> int:
             "DFlash2Qwen3DecoderLayer requires a DFlashSpeculatorConfig (or subclass such as "
             f"DFlash2SpeculatorConfig / DSparkSpeculatorConfig), got {type(speculator_config).__name__}."
         )
+    num_spec = speculative_config.num_speculative_tokens
+    if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
+        raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
+
     num_query_tokens = getattr(speculator_config, "num_query_tokens", None)
     if num_query_tokens is not None:
         if isinstance(num_query_tokens, bool) or not isinstance(num_query_tokens, int) or num_query_tokens <= 0:
@@ -99,9 +102,6 @@ def _resolve_dflash_query_width(speculative_config: Any) -> int:
     # Preserve the actual producer width: only DSpark packs K rows when
     # sample_from_anchor is enabled, whereas DFlash/DFlash2 pack 1 + K rows per
     # request (and ignore a top-level sample_from_anchor flag).
-    num_spec = speculative_config.num_speculative_tokens
-    if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
-        raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
     draft_model_config = speculative_config.draft_model_config
     if (
         isinstance(speculator_config, DSparkSpeculatorConfig)
@@ -381,7 +381,7 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
                 disable_mlapo=True,
             )
         self.self_attn.causal = causal
-        self.mlp = Qwen2MLP(
+        self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
@@ -474,11 +474,12 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return names
 
     def post_process(self, vllm_config: VllmConfig) -> None:
-        if get_rotation_path(vllm_config) is None:
+        rotation_path = resolve_rotation_path(vllm_config, allow_fallback=True)
+        if rotation_path is None:
             return
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
-        align_draft_weights(self, self.model.fc, vllm_config)
+        align_draft_weights(self, self.model.fc, vllm_config, allow_fallback=True, rotation_path=rotation_path)
 
     def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):

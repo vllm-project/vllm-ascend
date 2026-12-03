@@ -8,13 +8,16 @@ hardware_notes:
   ascend_910b:
     title: W4A8 prefill/decode disaggregation on Atlas 800I A2 (910B4)
     body: |
-      Apply the edits below to the rendered commands before launch.
+      Only W4A8 (Ascend A2) is supported on this hardware. Keep KV Offload at Off
+      and the A2 W4A8 two-node preset selected: Simple KV Offload does not compose
+      with this PD lane, and the Baseline command has no Ascend PD wiring.
 
-      **Prefill node**
-      - replace `--tensor-parallel-size 4` with `--tensor-parallel-size 1 --prefill-context-parallel-size 4`
+      The rendered `docker run` pins 512g of shared memory. Host IPC has to
+      coexist with it, but the renderer emits only one of the two flags, so add
+      the IPC flag yourself:
 
       **Both nodes**
-      - add `--ipc=host`
+      - add `--ipc=host` to the Docker command
     link:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html
@@ -71,6 +74,13 @@ variants:
       Requires --quantization ascend.
     supported_hardware:
       - ascend_910b
+    # Only these three are offered on the A2 lane. Text Only and Encoder
+    # Parallel are dropped: the validated commands pass no --mm-encoder-tp-mode
+    # and serve the multimodal path unchanged.
+    supported_features:
+      - tool_calling
+      - reasoning
+      - spec_decoding
     tp:
       ascend_910b: 1
     min_vllm_version: '0.32.0'
@@ -159,7 +169,14 @@ presets:
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8]
-    default: false
+    # The only qualified 910B path: Ascend Router + Mooncake (Ascend) are
+    # opt-in through this preset, so selecting ascend_910b + pd_cluster lands
+    # here instead of the Baseline command, which has no Ascend PD wiring.
+    default: true
+    # The tutorial places the proxy on the prefill node, where the builder's
+    # client-facing default (30000) collides with the prefill Mooncake
+    # handshake port. Pin the tutorial's 2999 instead.
+    router_port: 2999
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -181,22 +198,32 @@ presets:
       One prefill node and one decode node, eight Ascend 910B4 (64 GB) each,
       fronted by the Ascend proxy. Validated lane: prefill DP2 x TP1 x PCP4,
       decode DP8 x TP1, KV transfer over MooncakeHybridConnector, DSpark
-      drafts five tokens. The hardware note lists the manual edits each node
-      needs before launch.
+      drafts five tokens. The rendered commands carry this layout directly:
+      prefill starts two HTTP servers on ports 8001-8002, decode one on 8002,
+      and the DP RPC ports are taken from `$PREFILL_DP_RPC_PORT` and
+      `$DECODE_DP_RPC_PORT`, which must be reachable between the two nodes and
+      must not collide with the HTTP ports.
+
+      The preset pins the Ascend proxy to port 2999, the port the tutorial
+      uses. That matters when the proxy runs on the prefill node: the builder's
+      client-facing default is 30000, which is also the prefill pool's Mooncake
+      handshake port, so the two would collide.
 
       ## Environment
 
-      Set the node IP and NIC per host, and give each DP rank its own device
+      Set the node IP and NIC per host. The Docker commands expose the NPU mask
+      and pin 512g of shared memory; add `--ipc host` on both nodes so host IPC
+      and that shared-memory size coexist, then give each DP rank its own device
       slice.
     roles:
       prefill:
         nodes: 1
         parallelism: dep
-        data_parallel_lb: internal
-        # The pool topology has no prefill-context-parallel dimension, so the
-        # rendered command uses TP4 for the same four-devices-per-rank footprint
-        # as the validated DP2 x TP1 x PCP4 lane. See runbook.
-        tp: 4
+        # Native PCP: the renderer emits TP1 x PCP4 with two external-LB ranks
+        # per node, i.e. the validated DP2 x TP1 x PCP4 prefill lane.
+        data_parallel_lb: external
+        tp: 1
+        pcp: 4
         # Declaring pp opts into the authored node count; without it
         # vram_minimum_gb (529) > one node (8 x 64 GB) sizes two nodes per pool.
         pp: 1

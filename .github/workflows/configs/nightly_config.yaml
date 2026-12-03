@@ -11,6 +11,13 @@
 a2:
   single_node:
     test_config:
+      # pytest-driven tests
+      # KV-pool A/B protection for DeepSeek-V4.1-Flash W4A8 on one 8-NPU
+      # node (TP8). The mooncake case needs no hugepages.
+      - name: kv-pool-deepseek-v41-flash-a2-tp8-ab
+        os: linux-aarch64-a2b3-8
+        tests: tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py
+
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-4
@@ -115,6 +122,17 @@ a3:
         config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
         size: 2
+  single_node:
+    test_config:
+      - name: dsv41-memcache-colocation-64k
+        os: linux-aarch64-a3-800t-16
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py::test_dsv41_flash_memcache_colocation
+      - name: dsv4-0731-dp4-mooncake-64k
+        os: linux-aarch64-a3-800t-16
+        tests: tests/SIT/cases/features/kv_pool/test_dsv4_flash_0731_w8a8_a3.py::test_dsv4_flash_0731_mooncake_dp4_colocation
+      - name: qwen38-27b-w8a8-memcache-align
+        os: linux-aarch64-a3-800t-2
+        tests: tests/SIT/cases/features/kv_pool/test_qwen38_27B_w8a8_a3.py::test_qwen38_27B_w8a8_memcache_align
 
 a3-560t:
   single_node:

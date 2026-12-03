@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import random
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
@@ -201,11 +202,35 @@ def build_pool_prompts(prompt_tokens: int) -> tuple[list[int], list[int]]:
     return _build(0), _build(POOL_PROMPT_TOKEN_SPAN // 2)
 
 
+def _build_unique_tail(token_count: int, seed: int) -> list[int]:
+    """Token ids no other perf request reuses, so its blocks never hit."""
+    rng = random.Random(seed)
+    return [POOL_PROMPT_TOKEN_BASE + rng.randrange(POOL_PROMPT_TOKEN_SPAN) for _ in range(token_count)]
+
+
 POOL_SECRET = "8"
 # The fact repeats evenly through the cached prefix, one per padding gap. A
 # trailing padding gap keeps the last fact away from the question.
 POOL_FACT_REPEATS = 10
 POOL_ANSWER_RE = re.compile(r"answer\s*:\s*\$?\s*(-?\d+)")
+
+
+def resolve_model_path(model: str) -> str:
+    """Resolve a repo id to a local path for offline tokenizer loads.
+
+    CI presets models as ModelScope snapshots while the pytest-side
+    ``AutoTokenizer.from_pretrained`` only looks in the HF cache (and
+    ``HF_HUB_OFFLINE=1`` blocks downloads), so resolve the repo id through
+    ModelScope first and fall back to the original id for local dirs or
+    plain HF-cache runs.
+    """
+    if os.path.isdir(model):
+        return model
+    with contextlib.suppress(Exception):
+        from modelscope import snapshot_download  # type: ignore[import-untyped]
+
+        return str(snapshot_download(model, local_files_only=True))
+    return model
 
 
 def build_pool_accuracy_prompt(
@@ -260,6 +285,28 @@ def extract_pool_answer(text: str) -> str:
     return fallback.group(0)
 
 
+def _reset_local_prefix_cache(runner: Any) -> bool:
+    """Drop local prefix blocks on VllmRunner or DPVllmRunner.
+
+    ``reset_running_requests=True`` preempts whatever the scheduler still holds,
+    so the blocks reach refcount 0 and the hybrid/mamba caches are actually
+    released. With the vLLM default the reset silently becomes a no-op while a
+    request still owns KV, which would let the pool leg hit local blocks.
+    """
+    reset = getattr(runner, "reset_prefix_cache", None)
+    if not callable(reset):
+        try:
+            reset = runner.model.reset_prefix_cache
+        except RuntimeError:
+            print("[kv_pool] runner exposes no reset_prefix_cache; local cache not reset", flush=True)
+            return False
+    with contextlib.suppress(RuntimeError):
+        if reset(reset_running_requests=True, reset_connector=False):
+            return True
+    print("[kv_pool] local prefix cache reset failed; A-leg hits may come from local blocks", flush=True)
+    return False
+
+
 def run_pool_hit_sequence(
     runner: Any,
     *,
@@ -301,15 +348,8 @@ def run_pool_hit_sequence(
         expected_hits = expected_hit_tokens
 
     def _reset_local() -> None:
-        if not reset_local_cache:
-            return
-        try:
-            model = runner.model
-        except RuntimeError as exc:
-            raise AssertionError(
-                "reset_local_cache requires a runner exposing `.model` (VllmRunner); DPVllmRunner does not support it"
-            ) from exc
-        model.reset_prefix_cache(reset_connector=False)
+        if reset_local_cache:
+            _reset_local_prefix_cache(runner)
 
     def _generate(ids: list[int]) -> tuple[list[list[int]], list[str]]:
         _reset_local()
@@ -485,49 +525,92 @@ def _collect_perf(
     *,
     reset_local_cache: bool = False,
     seed_concurrency: bool = False,
+    shared_tokens: int | None = None,
+    seed_block_tokens: int = 0,
     probe_hits: dict[str, int] | None = None,
     pool_leg: bool = False,
     trim_waves: bool = False,
 ) -> float:
-    """Measure input throughput over the timed waves at concurrency 16."""
-    prompt, _ = build_pool_prompts(prompt_tokens)
+    """Return input throughput of the timed waves.
+
+    The default sampling is two warmup rounds of two requests, eight waves of
+    sixteen requests, the first three waves discarded and the last five timed.
+    ``trim_waves`` instead discards only the first two waves and returns the
+    mean of waves 3-8 after dropping the highest and lowest per-wave throughput.
+    ``shared_tokens`` turns the workload into a prefix-hit one: every request
+    keeps the shared prefix and recomputes its own unique tail. ``probe_hits``
+    is filled by one probe request issued before timing: the external hit delta
+    for the pool leg and the local hit delta for the control, which proves the
+    two legs are comparable.
+    """
+    if shared_tokens is None:
+        prompt = build_pool_prompts(prompt_tokens)[0]
+        warmup_prompt = prompt
+
+        def timed_prompt(index: int) -> list[int]:
+            return prompt
+    else:
+        if not 0 < shared_tokens < prompt_tokens:
+            raise ValueError("shared_tokens must be inside (0, prompt_tokens)")
+        tail_tokens = prompt_tokens - shared_tokens
+        shared = build_pool_prompts(shared_tokens)[0]
+        # Every request needs a unique tail, otherwise a repeated tail would hit
+        # the whole stored prompt instead of just the shared prefix. A hybrid
+        # model keeps its recurrent-state checkpoint at the seed's own replay
+        # boundary, so the seed must end one whole lcm block after the prefix.
+        seed_tail_tokens = seed_block_tokens or tail_tokens
+        if not 0 < seed_tail_tokens <= tail_tokens:
+            raise ValueError("seed_block_tokens must be inside (0, tail tokens]")
+        warmup_prompt = shared + _build_unique_tail(seed_tail_tokens, 10**6)
+
+        def timed_prompt(index: int) -> list[int]:
+            return shared + _build_unique_tail(tail_tokens, 10**6 * (index + 2))
+
+    probe_prompt = timed_prompt(0) if probe_hits is not None else None
+    # Keep the probe prompt out of the timed waves: in the pool leg it would
+    # find its own tail already published and reuse more than the target.
+    first_request = 1 if probe_hits is not None else 0
     if seed_concurrency:
-        # Hybrid align only: seed the tail block at the target concurrency so
-        # the timed waves do not measure an under-populated block.
-        runner.generate_greedy([prompt] * AB_CONCURRENCY, 1)
+        # Seed the tail block at the target concurrency so the timed waves do
+        # not measure an under-populated block.
+        runner.generate_greedy([warmup_prompt] * AB_CONCURRENCY, 1)
     for _ in range(AB_WARMUP_ROUNDS):
-        runner.generate_greedy([prompt] * AB_WARMUP_REQUESTS, 1)
-    # Let scheduling and in-flight async writes settle before timing.
+        runner.generate_greedy([warmup_prompt] * AB_WARMUP_REQUESTS, 1)
     time.sleep(AB_PERF_SETTLE_SECONDS)
 
     if probe_hits is not None:
         if pool_leg:
             if reset_local_cache:
-                with contextlib.suppress(RuntimeError):
-                    runner.model.reset_prefix_cache(reset_connector=False)
+                _reset_local_prefix_cache(runner)
             before = snapshot_metrics(runner)
-            runner.generate_greedy([prompt], 1)
+            runner.generate_greedy([probe_prompt], 1)
             probe_hits["hits"] = int(before.delta_hits(snapshot_metrics(runner)))
         else:
             before_local = _prefix_cache_hits(runner)
-            runner.generate_greedy([prompt], 1)
+            runner.generate_greedy([probe_prompt], 1)
             probe_hits["hits"] = int(_prefix_cache_hits(runner) - before_local)
+        print(
+            f"[kv_pool_perf] probe leg={'a' if pool_leg else 'b'} hit={probe_hits['hits']} "
+            f"prompt_tokens={prompt_tokens}",
+            flush=True,
+        )
 
     timed_hits: list[float] = []
     timed_throughputs: list[float] = []
     elapsed = 0.0
     discard_waves = AB_TRIMMED_DISCARD_WAVES if trim_waves else AB_DISCARD_WAVES
+    request_index = first_request
     for wave in range(1, AB_WAVES + 1):
         timed = wave > discard_waves
         if reset_local_cache:
-            # Reset before every wave: the previous wave fills the scheduler-
-            # local cache with this prompt, so a single pre-loop reset would
-            # let later waves hit local blocks instead of the pool.
-            with contextlib.suppress(RuntimeError):
-                runner.model.reset_prefix_cache(reset_connector=False)
+            # Reset before every wave: the previous wave fills the local cache
+            # with the shared prefix, so one pre-loop reset is not enough.
+            _reset_local_prefix_cache(runner)
         before_wave = snapshot_metrics(runner) if reset_local_cache else None
+        prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
+        request_index += AB_CONCURRENCY
         wave_begin = time.perf_counter()
-        runner.generate_greedy([prompt] * AB_CONCURRENCY, 1)
+        runner.generate_greedy(prompts, 1)
         wave_elapsed = time.perf_counter() - wave_begin
         wave_throughput = AB_CONCURRENCY * prompt_tokens / wave_elapsed
         if timed:
@@ -547,15 +630,20 @@ def _collect_perf(
             f"{hit_text}",
             flush=True,
         )
+    print(
+        f"[kv_pool_perf] prompt_tokens={prompt_tokens} concurrency={AB_CONCURRENCY} "
+        f"batch_requests={AB_WAVES * AB_CONCURRENCY} elapsed_ms={elapsed * 1000.0:.1f}",
+        flush=True,
+    )
 
     if timed_hits:
         # Early waves may have fewer hits while pool writes are still in flight.
         assert all(hits > 0 for hits in timed_hits), (
-            f"PERF_NO_EXTERNAL_HIT: a timed wave got no external hit (per-wave={timed_hits})"
+            f"PERF_NO_EXTERNAL_HIT: a timed wave got no external hit (per-wave={[int(h) for h in timed_hits]})"
         )
         assert min(timed_hits) >= 0.8 * max(timed_hits), (
             f"PERF_LOCAL_LEAK: external hits collapsed in a later wave "
-            f"(per-wave={timed_hits}); throughput is not pool-only"
+            f"(per-wave={[int(h) for h in timed_hits]}); throughput is not pool-only"
         )
 
     if trim_waves:
@@ -651,6 +739,8 @@ def run_pool_ab(
     prompt_tokens: int = POOL_PROMPT_TOKENS,
     prompt_ids: list[int] | None = None,
     perf_prompt_tokens: int | None = None,
+    perf_shared_tokens: int | None = None,
+    perf_seed_block_tokens: int = 0,
     max_tokens: int = POOL_MAX_TOKENS,
     token_identity: bool = True,
     perf_reset_local: bool = False,
@@ -693,6 +783,8 @@ def run_pool_ab(
                     perf_tokens,
                     reset_local_cache=perf_reset_local and use_pool,
                     seed_concurrency=perf_seed_concurrency,
+                    shared_tokens=perf_shared_tokens,
+                    seed_block_tokens=perf_seed_block_tokens,
                     probe_hits=probe if perf_assert_equal_hits else None,
                     pool_leg=use_pool,
                     trim_waves=trim_perf_waves,
