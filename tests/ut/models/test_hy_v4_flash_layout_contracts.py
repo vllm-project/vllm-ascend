@@ -87,6 +87,10 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
         dtype = torch.bfloat16
         shape = (3 * queries, heads, 576)
 
+        def __getitem__(self, slots):
+            assert slots == slice(0, 3 * queries)
+            return self
+
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *args, device=None, **kwargs: arange(*args, device="cpu", **kwargs))
     monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
@@ -184,3 +188,89 @@ def test_rope_cpu_inputs_select_original_cat_path():
     value = torch.zeros(6, 16, 64)
     phase = torch.zeros(6, 1, 32)
     assert pack_rope_inputs(value[..., ::2], value[..., 1::2], phase, phase) is None
+
+
+@pytest.mark.parametrize("batch", [1, 3, 7, 8, 9, 16, 17, 31, 32, 64, 128])
+def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch):
+    queries, width, block_size = 6, 4, 4
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.learnable_sink_param = torch.zeros(1)
+    layer.scale = 1.0
+    table = torch.arange(batch - 1, -1, -1, dtype=torch.int32).view(batch, 1)
+    ids = torch.arange(width).expand(batch, queries, width).clone()
+    ids[::3, -1, -2:] = -1
+    query = torch.arange(batch * queries).view(-1, 1, 1)
+    cache = torch.zeros(batch * block_size, C8_ROW_BYTES, dtype=torch.uint8)
+    cache[:, 0] = torch.arange(cache.shape[0]).to(torch.uint8)
+    observed = []
+
+    def compact(q, packed, selected, sink, scale):
+        observed.append(q.shape[0] // queries)
+        return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
+
+    monkeypatch.setattr(c8_attention, "attend_compact_c8", compact)
+    got = layer._compact_c8_context(query, cache, table, block_size, ids)
+    last = ids[..., -1].flatten()
+    expected = torch.stack(
+        (
+            query.flatten(),
+            (table.long().flatten().repeat_interleave(queries) * block_size + last.clamp_min(0)).to(torch.uint8),
+            last,
+        ),
+        dim=1,
+    )
+    assert torch.equal(got, expected)
+    assert sum(observed) == batch
+    assert max(observed) <= 8
+
+
+@pytest.mark.parametrize("batch", [1, 3, 8, 9, 16, 17, 32, 64, 128])
+def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch):
+    from vllm_ascend.models.hy_v4_flash import indexer
+
+    queries = 6
+    rows = torch.arange(batch * queries).view(-1, 1)
+    table = torch.arange(batch, dtype=torch.int32).view(-1, 1)
+    meta = SimpleNamespace(decode_seq_lens=torch.full((batch,), 5120), slot_mapping=rows.flatten(), block_table=table)
+    cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 1000))
+    request_tiles = []
+
+    def select(q, weights, pages, page_table, visible, max_groups):
+        size = page_table.shape[0]
+        request_tiles.append(size)
+        assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
+        assert visible.shape == (size, queries)
+        return q.view(size, queries, 1)
+
+    def compact(q, kv, page_table, block_size, selected):
+        torch.testing.assert_close(selected.view(-1, 1), rows)
+        return selected.view(-1, 1)
+
+    layer = SimpleNamespace(
+        use_pd_decode=True,
+        native_decode_attention=True,
+        use_fp8_cache=True,
+        share_swa_c8_reads=False,
+        indexer=SimpleNamespace(ratio=4, budget=511, num_heads=16, encode_queries=lambda *args, **kwargs: (rows, rows)),
+        window=512,
+        max_model_len=8192,
+        local_heads=32,
+        topk_snapshot=None,
+        fuse_indexpool_select=True,
+        incremental_index_pool=True,
+        decode_index_pages=object(),
+        ops=attention_decode.triton_ops,
+        _short_indexpool_capture=False,
+        _update_decode_pool=lambda *args: None,
+        _compact_c8_context=compact,
+    )
+    monkeypatch.setattr(indexer, "select_pages", select)
+    monkeypatch.setattr(attention_decode, "_head_bmm", lambda context, weight: context)
+    out = torch.empty_like(rows)
+    query = torch.zeros(batch * queries, 1, 576)
+    attention_decode.DecodeAttentionMixin._forward_decode_graph(
+        layer, meta, cache, 64, rows, rows, rows.T, query, None, out
+    )
+    assert request_tiles == [min(8, batch - start) for start in range(0, batch, 8)]
+    assert torch.equal(out, rows)

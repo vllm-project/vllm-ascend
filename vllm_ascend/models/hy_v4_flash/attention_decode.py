@@ -29,8 +29,38 @@ from .indexer import select_pool_candidates, write_pool_scores
 logger = init_logger_ascend(__name__)
 
 
+# Keep the CANN invocation shape and temporary KV storage bounded as a rank grows.
+_DECODE_REQUEST_TILE = 8
+
+
+def _request_tiles(batch):
+    for first in range(0, batch, _DECODE_REQUEST_TILE):
+        yield slice(first, min(first + _DECODE_REQUEST_TILE, batch))
+
+
 class DecodeAttentionMixin:
     """Paged Decode attention and graph execution."""
+
+    def _compact_c8_context(self, query, cache, table, block_size, selected):
+        from .c8_attention import attend_compact_c8
+
+        batch, queries, width = selected.shape
+        contexts = []
+        for requests in _request_tiles(batch):
+            size = requests.stop - requests.start
+            slots = slice(requests.start * queries, requests.stop * queries)
+            ids = selected[requests].reshape(size, queries * width)
+            packed = self._gather(cache, table[requests], block_size, ids.clamp_min(0), slice(C8_ROW_BYTES))
+            contexts.append(
+                attend_compact_c8(
+                    query[slots],
+                    packed.view(size * queries, width, C8_ROW_BYTES),
+                    ids.view(-1, width),
+                    self.learnable_sink_param,
+                    self.scale,
+                )
+            )
+        return contexts[0] if len(contexts) == 1 else torch.cat(contexts, dim=0)
 
     def _attend_decode_request(
         self,
@@ -142,21 +172,12 @@ class DecodeAttentionMixin:
             and query.dtype == torch.bfloat16
             and query.device.type == "npu"
         ):
-            from .c8_attention import attend_compact_c8
-
             lane = torch.arange(window, device=query.device)
             lengths = (logical + 1).clamp(0, window)
             selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
             selected.masked_fill_(lane >= lengths[..., None], -1)
-            packed_rows = [
-                self._gather(
-                    cache, meta.block_table[request], block_size, selected[request].clamp_min(0), slice(C8_ROW_BYTES)
-                )
-                for request in range(batch_size)
-            ]
+            context = self._compact_c8_context(query, cache, meta.block_table[:batch_size], block_size, selected)
             selected = selected.flatten(0, 1)
-            packed = torch.cat(packed_rows, dim=0)
-            context = attend_compact_c8(query, packed, selected, self.learnable_sink_param, self.scale)
             value = _head_bmm(context, wv)
             out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
             out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
@@ -171,7 +192,6 @@ class DecodeAttentionMixin:
             and query.device.type == "npu"
             and self.local_heads == 64
             and query.shape[-1] == 576
-            and batch_size in (2, 3, 4, 5, 8)
         ):
             logger.info_once("HYV4 Flash batches sliding-window Decode attention across requests.")
             if batch_size == 8:
@@ -257,13 +277,11 @@ class DecodeAttentionMixin:
             and self.local_heads == 32
             and query.shape[-1] == 576
             and (self.indexer.budget + 1) * self.indexer.ratio == 2048
-            and batch_size in (2, 4, 8)
         )
         if batch_sparse:
             logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
-            sparse_selected = []
         batched_selected = None
-        if use_paged_pool and self.use_pd_decode and self.ops is triton_ops and batch_size in (2, 4, 8):
+        if use_paged_pool and self.use_pd_decode and self.ops is triton_ops:
             logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
             if batch_size == 8:
                 logger.info_once("HYV4 Flash batches Decode IndexPool selection for eight requests.")
@@ -296,19 +314,35 @@ class DecodeAttentionMixin:
             if self.decode_index_pages is not None:
                 from .indexer import select_pages
 
-                batched_selected = select_pages(
-                    index_query,
-                    index_weight,
-                    self.decode_index_pages,
-                    meta.block_table[:batch_size],
-                    logical,
-                    max_groups,
-                )
+                parts = []
+                for requests in _request_tiles(batch_size):
+                    slots = slice(requests.start * num_queries, requests.stop * num_queries)
+                    parts.append(
+                        select_pages(
+                            index_query[slots],
+                            index_weight[slots],
+                            self.decode_index_pages,
+                            meta.block_table[requests],
+                            logical[requests],
+                            max_groups,
+                        )
+                    )
+                batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
                 logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
             else:
                 batched_selected = select_pool_candidates(
                     scores.flatten(0, 1), logical.flatten(), max_groups, ratio, budget
                 ).view(batch_size, num_queries, -1)
+        if batch_sparse:
+            logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
+            selected = batched_selected
+            if snapshot is not None:
+                snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
+            context = self._compact_c8_context(query, cache, meta.block_table[:batch_size], block_size, selected)
+            value = _head_bmm(context, wv)
+            out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
+            logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
+            return
         for request in range(seq_lens.shape[0]):
             start = request * num_queries
             stop = start + num_queries
@@ -382,9 +416,6 @@ class DecodeAttentionMixin:
                     selected = candidates[request]
             if snapshot is not None:
                 snapshot[start:stop, : selected.shape[-1]].copy_(selected)
-            if batch_sparse:
-                sparse_selected.append(selected)
-                continue
             if (
                 self.use_pd_decode
                 and self.native_decode_attention
@@ -427,24 +458,6 @@ class DecodeAttentionMixin:
                 token_start=start,
                 graph_queries=num_queries,
             )
-        if batch_sparse:
-            logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
-            selected = torch.stack(sparse_selected)
-            selected = selected.flatten(0, 1)
-            from .c8_attention import attend_compact_c8
-
-            packed = self._gather(
-                cache,
-                meta.block_table[:batch_size],
-                block_size,
-                selected.view(batch_size, -1).clamp_min(0),
-                slice(C8_ROW_BYTES),
-            ).view(num_tokens, selected.shape[-1], C8_ROW_BYTES)
-            context = attend_compact_c8(query, packed, selected, self.learnable_sink_param, self.scale)
-            value = _head_bmm(context, wv)
-            out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
-            logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
-            return
         if shared_positions is not None:
             # Inactive queries may overlap live KV rows in the unfolded view.
             out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
