@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from copy import copy
 from typing import Any, cast
 
@@ -35,7 +36,11 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
+    AscendAttentionState,
+    AscendKimiK31GQADraftAttentionBackend,
+)
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, all_mla_use_flashmla
 from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft, with_kimi_k31_gqa_draft_dcp_config
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -58,6 +63,18 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
+def _draft_fia_seq_lens(
+    counts_cpu: torch.Tensor, slots: np.ndarray, padded_reqs: int, query_width: int, max_model_len: int
+) -> torch.Tensor:
+    # post_update advances each physical slot by query_len - num_rejected,
+    # including unsampled prefill chunks. The draft queries start there.
+    lengths = counts_cpu.new_zeros(padded_reqs)
+    valid = lengths[: len(slots)]
+    torch.index_select(counts_cpu, 0, torch.from_numpy(slots), out=valid)
+    valid.add_(query_width).clamp_max_(max_model_len)
+    return lengths
+
+
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
@@ -73,6 +90,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self._serving_draft_batch = False
+        self._uses_target_counts_for_fia = False
+        self._pending_target_counts = None
+        self._proposal_target_counts = None
+        self._deferred_fia_metadata = False
         self.attn_architecture: str | None = None
         self._draft_mla_uses_device_lengths = False
         self._init_dcp()
@@ -308,9 +329,43 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.attn_architecture = None
             # Read each draft MLA layer's final backend selection.
             self._draft_mla_uses_device_lengths = self.attn_architecture == "MLA" and all_mla_use_flashmla(self.model)
+            parallel = self.vllm_config.parallel_config if backend is AscendKimiK31GQADraftAttentionBackend else None
+            self._uses_target_counts_for_fia = (
+                parallel is not None
+                and all(layer_backend is backend for layer_backend in attn_backends.values())
+                and getattr(parallel, "pipeline_parallel_size", 1) == 1
+                and not self.replicated_pcp
+                and not self.use_dcp
+                and not getattr(self, "enable_adaptive_verification", False)
+            )
             dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_factory(
                 None if uses_local_draft else self.vllm_config.cache_config.block_size
             )
+
+    def publish_target_counts(self, idx_mapping, num_rejected, counts_cpu, wait_for_counts):
+        """Publish the runner's pending post-update D2H for the matching proposal."""
+        if self._uses_target_counts_for_fia:
+            self._pending_target_counts = (idx_mapping, num_rejected, counts_cpu, wait_for_counts)
+
+    @contextmanager
+    def _target_counts_for_proposal(self, input_batch, num_rejected):
+        snapshot = getattr(self, "_pending_target_counts", None)
+        self._pending_target_counts = None
+        self._proposal_target_counts = None
+        if (
+            self._serving_draft_batch
+            and snapshot is not None
+            and snapshot[0] is input_batch.idx_mapping
+            and snapshot[1] is num_rejected
+            and np.all(input_batch.num_scheduled_tokens > 0)
+            and np.all(input_batch.idx_mapping_np >= 0)
+        ):
+            self._proposal_target_counts = snapshot[2:]
+        try:
+            yield
+        finally:
+            self._proposal_target_counts = None
+            self._deferred_fia_metadata = False
 
     def _prepare_draft_dcp_metadata_inputs(
         self, num_reqs: int, num_reqs_padded: int, step: int
@@ -339,8 +394,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             max_model_len=self.max_model_len,
         )
 
+    def _build_uniform_attn_metadata(self, batch_desc: BatchExecutionDescriptor, *args, **kwargs):
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and getattr(self, "_proposal_target_counts", None) is not None:
+            # Upstream discards these metadata on FULL and calls run_fullgraph.
+            # The Kimi GQA graph manager builds them once on its update stream.
+            self._deferred_fia_metadata = True
+            return None
+        return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
+
     # Graph capture builds metadata from the padded request shape.
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
+        self._deferred_fia_metadata = False
         assert self.input_batch is not None
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
         seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
@@ -364,7 +428,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_tokens=num_tokens_padded,
                 num_reqs=num_reqs_padded,
             )
-            attn_metadata = self._build_uniform_attn_metadata(
+            attn_metadata = super()._build_uniform_attn_metadata(
                 num_reqs=self.input_batch.num_reqs,
                 batch_desc=batch_desc,
                 num_query_per_req=self.num_query_per_req,
@@ -404,6 +468,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # attention only consumes the tokens owned by real requests there.
         num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
         seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded, step)
+        draft_fia_lengths = None
+        snapshot = getattr(self, "_proposal_target_counts", None)
+        if snapshot is not None:
+            counts_cpu, wait_for_counts = snapshot
+            wait_for_counts()
+            draft_fia_lengths = _draft_fia_seq_lens(
+                counts_cpu,
+                self.input_batch.idx_mapping_np[:num_reqs],
+                num_reqs_padded,
+                self.num_query_per_req,
+                self.max_model_len,
+            )
         with (
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -411,6 +487,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_tokens,
                 is_prefilling=is_prefilling,
                 seq_lens_cpu=seq_lens_cpu,
+                draft_fia_seq_lens_cpu=draft_fia_lengths,
                 attn_state=AscendAttentionState.ChunkedPrefill,
                 parallel_config=self.attn_vllm_config.parallel_config,
             ),
@@ -480,6 +557,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     ) -> torch.Tensor:
         self.input_batch = input_batch
         self._serving_draft_batch = not (dummy_run or is_profile)
+        self._deferred_fia_metadata = False
         assert self.input_batch is not None
         # TODO: Remove the adaptive verification condition once upstream vLLM
         # synchronizes the draft DP shape independently of the target.
@@ -505,6 +583,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 input_batch.num_reqs, self.max_num_reqs, self.num_query_per_req
             )
         with (
+            self._target_counts_for_proposal(input_batch, num_rejected),
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
                 self.input_buffers.positions,

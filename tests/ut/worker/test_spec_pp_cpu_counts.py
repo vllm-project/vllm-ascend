@@ -28,18 +28,25 @@ def runner_cls(mamba_state_cls):
         for node in init.body
         if isinstance(node, ast.Assign)
         and any(
-            getattr(target, "attr", None) in {"sync_spec_pp_cpu_counts", "_skip_spec_cpu_length_sync"}
+            getattr(target, "attr", None)
+            in {"sync_spec_pp_cpu_counts", "_skip_spec_cpu_length_sync", "_computed_tokens_ready"}
             for target in node.targets
         )
     ]
-    assert len(assignments) == 2
+    assert len(assignments) == 3
     # Execute the real production methods with a CPU parent instead of importing NPU workers.
     init.body = assignments
     cls.body = [
         node
         for node in cls.body
         if getattr(node, "name", None)
-        in {"__init__", "postprocess_sampled", "postprocess_num_computed_tokens", "_update_seq_lens_cpu"}
+        in {
+            "__init__",
+            "postprocess_sampled",
+            "postprocess_num_computed_tokens",
+            "_update_seq_lens_cpu",
+            "_wait_for_computed_tokens",
+        }
     ]
     cls.bases = [ast.Name(id="Parent", ctx=ast.Load())]
 

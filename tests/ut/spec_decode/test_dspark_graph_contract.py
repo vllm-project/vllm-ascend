@@ -85,7 +85,9 @@ def test_set_attn_shares_buffers_with_dcp8_target_using_local_draft_slots(monkey
             method="dspark", draft_model_config=SimpleNamespace(architectures=["Qwen3DSparkModel"])
         ),
     )
-    speculator = _speculator(vllm_config=target_config, requires_non_causal=False, draft_attn_layer_names={"draft.swa"})
+    speculator = _speculator(
+        vllm_config=target_config, replicated_pcp=False, requires_non_causal=False, draft_attn_layer_names={"draft.swa"}
+    )
     speculator._init_dcp()
     assert not speculator.use_dcp and speculator.dcp_manager is None
     tables = SimpleNamespace(
@@ -165,6 +167,98 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
     assert metadata.actual_seq_lengths_q == ([8, 16, 24, 32] if graph_mode == CUDAGraphMode.FULL else [8, 16, 24, 24])
 
 
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
+def test_kimi_fia_uses_one_exact_snapshot_per_proposal(monkeypatch, mode):
+    spec = _speculator(attn_architecture="GQA", num_query_per_req=4, arange_np=np.arange(5, dtype=np.int32))
+    mapping = torch.tensor([2, 0])
+    rejected = torch.tensor([2, 0])
+    spec.input_batch = SimpleNamespace(
+        num_reqs=2, idx_mapping=mapping, idx_mapping_np=mapping.numpy(), num_scheduled_tokens=np.array([4, 4])
+    )
+    spec._group_causal = True
+    spec.max_model_len = 1024
+    spec.input_buffers = SimpleNamespace(positions=object())
+    spec._serving_draft_batch = spec._uses_target_counts_for_fia = True
+    ready = MagicMock()
+    # Post-update counts at target slots 2 and 0. Row zero rejected two of
+    # four tokens. Row one is an unsampled prefill chunk at the length limit.
+    counts = torch.tensor([1023, 991, 67 + 4 - 2], dtype=torch.int32)
+    spec.publish_target_counts(mapping, rejected, counts, ready)
+    spec._prepare_draft_dcp_metadata_inputs = MagicMock(return_value=(None, torch.zeros(3, dtype=torch.bool)))
+    metadata = {"draft.0": SimpleNamespace(actual_seq_lengths_q=[])}
+    parent = MagicMock(return_value=metadata)
+    factory = MagicMock(return_value=nullcontext())
+    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent)
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", factory)
+    monkeypatch.setattr(
+        AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: SimpleNamespace(parallel_config=None))
+    )
+    bound = torch.tensor([88, 1029])
+    padded = 3 if mode == CUDAGraphMode.FULL else 2
+    desc = BatchExecutionDescriptor(cg_mode=mode, num_tokens=4 * padded, num_reqs=padded)
+    with spec._target_counts_for_proposal(spec.input_batch, rejected):
+        first = spec._build_uniform_attn_metadata(
+            num_reqs=2, batch_desc=desc, num_query_per_req=4, seq_lens_cpu_upper_bound=bound, step=4
+        )
+        if mode == CUDAGraphMode.FULL:
+            assert first is None and spec._deferred_fia_metadata
+            ready.assert_not_called()
+            assert spec.build_draft_attn_metadatas(padded, bound)[0] is metadata
+            assert not spec._deferred_fia_metadata
+        else:
+            assert first is metadata
+        assert factory.call_args.kwargs["draft_fia_seq_lens_cpu"].tolist() == [73, 1024, 0][:padded]
+    parent.assert_called_once()
+    ready.assert_called_once_with()
+    assert spec._proposal_target_counts is None
+    with spec._target_counts_for_proposal(spec.input_batch, rejected):
+        assert spec._proposal_target_counts is None
+
+
+@pytest.mark.parametrize("invalid", ["dummy_or_profile", "previous_step", "reordered", "empty_query", "missing_slot"])
+def test_fia_rejects_snapshot_outside_verified_batch(invalid):
+    spec = _speculator(_uses_target_counts_for_fia=True)
+    spec._serving_draft_batch = invalid != "dummy_or_profile"
+    mapping = torch.tensor([0])
+    rejected = torch.tensor([1])
+    slots = np.array([-1 if invalid == "missing_slot" else 0])
+    batch = SimpleNamespace(
+        idx_mapping=mapping.clone() if invalid == "reordered" else mapping,
+        idx_mapping_np=slots,
+        num_scheduled_tokens=np.array([0 if invalid == "empty_query" else 4]),
+    )
+    ready = MagicMock()
+    spec.publish_target_counts(mapping, rejected, torch.tensor([100]), ready)
+    # Slot 0 can now belong to a new request with the same batch mapping.
+    with spec._target_counts_for_proposal(batch, rejected.clone() if invalid == "previous_step" else rejected):
+        assert spec._proposal_target_counts is None
+    assert spec._pending_target_counts is None
+    ready.assert_not_called()
+
+
+def test_failed_replay_cannot_leak_snapshot_into_reused_slot():
+    spec = _speculator(_uses_target_counts_for_fia=True, _serving_draft_batch=True)
+    mapping = torch.tensor([1, 0])
+    batch = SimpleNamespace(idx_mapping=mapping, idx_mapping_np=mapping.numpy(), num_scheduled_tokens=np.array([4, 4]))
+    counts = torch.tensor([13, 42])
+    rejected = torch.tensor([0, 3])
+    spec.publish_target_counts(mapping, rejected, counts, MagicMock())
+    with pytest.raises(RuntimeError, match="failed replay"), spec._target_counts_for_proposal(batch, rejected):
+        assert spec._proposal_target_counts is not None
+        spec._deferred_fia_metadata = True
+        raise RuntimeError("failed replay")
+    assert not spec._deferred_fia_metadata and spec._proposal_target_counts is None
+    assert spec._pending_target_counts is None
+    # A new request in slot 1 starts with its own corrected context length.
+    counts.copy_(torch.tensor([14, 1]))
+    next_rejected = torch.tensor([0, 0])
+    next_ready = MagicMock()
+    spec.publish_target_counts(mapping, next_rejected, counts, next_ready)
+    with spec._target_counts_for_proposal(batch, next_rejected):
+        assert spec._proposal_target_counts == (counts, next_ready)
+
+
 def test_sfa_draft_metadata_passes_through_upstream(monkeypatch):
     metadata = {"draft.0": object()}
     parent_build = MagicMock(return_value=metadata)
@@ -237,6 +331,65 @@ def test_kimi_draft_logs_capture_and_first_serving_replay(monkeypatch):
     log.assert_called_once_with(
         "Kimi K3.1 DSpark draft graph stage=replay mode=FULL requests=%d padded_requests=%d tokens=%d", 5, 32, 96
     )
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_replay_can_submit_kimi_graph_before_fia_host_read(monkeypatch, deferred):
+    order = []
+    bound = object()
+    metadata = {"draft.swa": object()}
+    current = "main"
+    update_stream = SimpleNamespace(wait_stream=lambda src: order.append(("wait", src)))
+
+    @contextmanager
+    def use_stream(stream):
+        nonlocal current
+        assert stream is update_stream
+        current = "update"
+        try:
+            yield
+        finally:
+            current = "main"
+
+    def build(padded, upper_bound):
+        assert padded == 4 and upper_bound is bound
+        order.append(("read host counts", current))
+        return [metadata]
+
+    def resolve(source):
+        assert source.context is metadata
+        order.append(("resolve", current))
+        return ("task",)
+
+    class Graph:
+        resolve_tasks = staticmethod(resolve)
+
+        def update(self, stream, tasks):
+            assert stream is update_stream and tasks == ("task",)
+            order.append(("update",))
+
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_reqs=4, num_tokens=12)
+    manager.is_kimi_gqa_draft = True
+    manager._logged_serving_replay = True
+    manager.speculator = SimpleNamespace(
+        attn_backends={"draft.swa": AscendKimiK31GQADraftAttentionBackend},
+        _deferred_fia_metadata=deferred,
+        input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=bound),
+        build_draft_attn_metadatas=build,
+    )
+    manager.update_stream = update_stream
+    manager.graphs = {desc: Graph()}
+    monkeypatch.setattr(aclgraph_module, "UpdatableGraph", Graph)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
+    monkeypatch.setattr(torch.npu, "stream", use_stream)
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", lambda self, desc: order.append(("replay", current)))
+    manager.run_fullgraph(desc)
+
+    launch = [("wait", "main"), ("replay", "main")]
+    metadata_stream = "update" if deferred else "main"
+    consume = [("read host counts", metadata_stream), ("resolve", metadata_stream)]
+    assert order == (launch + consume if deferred else consume + launch) + [("update",)]
 
 
 def test_replay_installs_forward_context_before_accessing_extra_ctx(monkeypatch):

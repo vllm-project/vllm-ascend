@@ -58,6 +58,7 @@ def _make_runner(need_timing: bool = True):
     runner.use_fia = False
     runner.sync_spec_pp_cpu_counts = False
     runner._skip_spec_cpu_length_sync = False
+    runner._computed_tokens_ready = False
     # Set by NPUModelRunner.__init__ on real instances.
     runner._finegrained_tp_requires_graph = False
     # Empty groups keep prepare_dummy_attn's V4.1 ring-state prep a no-op;
@@ -1681,6 +1682,27 @@ def test_postprocess_sampled_copies_only_with_speculator():
     runner._copy_num_computed_tokens_to_cpu.assert_not_called()
 
 
+@pytest.mark.parametrize(("query_boundaries", "skip_mirror"), [(True, False), (False, False), (True, True)])
+def test_postprocess_publishes_only_current_verified_counts(query_boundaries, skip_mirror):
+    runner = _make_runner()
+    runner._skip_spec_cpu_length_sync = skip_mirror
+    runner.num_computed_tokens_cpu = torch.zeros(2, dtype=torch.int32)
+    runner.num_computed_tokens_event = object()
+    published = []
+    runner.speculator = SimpleNamespace(publish_target_counts=lambda *args: published.append(args))
+    indices, rejected = torch.tensor([1]), torch.tensor([2])
+    # Mimic a corrected count delivered after sampling. No D2H should be
+    # added solely for the drafter.
+    runner._copy_num_computed_tokens_to_cpu = Mock(side_effect=lambda: runner.num_computed_tokens_cpu.fill_(5))
+    with patch.object(GPUModelRunner, "postprocess_sampled"):
+        runner.postprocess_sampled(indices, None, None, rejected, torch.tensor([0, 4]) if query_boundaries else None)
+    runner._copy_num_computed_tokens_to_cpu.assert_called_once_with()
+    if query_boundaries and not skip_mirror:
+        assert published == [(indices, rejected, runner.num_computed_tokens_cpu, runner._wait_for_computed_tokens)]
+    else:
+        assert not published
+
+
 def test_copy_num_computed_tokens_to_cpu_records_event():
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
 
@@ -1698,10 +1720,20 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
         patch.object(model_runner_mod.torch.cuda, "current_stream", return_value=default_stream),
         patch.object(model_runner_mod.torch.npu, "stream", return_value=npu_cm) as npu_stream,
     ):
-        runner._copy_num_computed_tokens_to_cpu()
-    npu_stream.assert_called_once_with(stream)
-    stream.wait_stream.assert_called_once_with(default_stream)
-    runner.num_computed_tokens_cpu.copy_.assert_called_once()
+        for _ in range(2):
+            runner._copy_num_computed_tokens_to_cpu()
+            runner._wait_for_computed_tokens()  # draft FIA
+            runner._wait_for_computed_tokens()  # next target batch
+    assert (
+        npu_stream.call_count == stream.wait_stream.call_count == runner.num_computed_tokens_cpu.copy_.call_count == 2
+    )
+    npu_stream.assert_called_with(stream)
+    stream.wait_stream.assert_called_with(default_stream)
+    assert (
+        runner.num_computed_tokens_event.record.call_count
+        == runner.num_computed_tokens_event.synchronize.call_count
+        == 2
+    )
 
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:

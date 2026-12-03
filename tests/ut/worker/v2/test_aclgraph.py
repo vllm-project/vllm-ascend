@@ -10,8 +10,10 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
 
+from vllm_ascend.attention.attention_v1 import AscendKimiK31GQADraftAttentionBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.worker.v2 import aclgraph_utils
+from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.spec_decode.autoregressive.aclgraph import (
     AutoRegressiveAclGraphManager,
 )
@@ -23,7 +25,11 @@ def test_target_sfa_replay_skips_update_stream(monkeypatch):
     manager.update_stream = MagicMock()
     metadata = MagicMock()
     manager.model_runner = SimpleNamespace(
-        attn_groups=[[SimpleNamespace(backend=AscendSFABackend)]],
+        attn_groups=[
+            [SimpleNamespace(backend=AscendKimiK31GQADraftAttentionBackend)],
+            [SimpleNamespace(backend=AscendSFABackend)],
+        ],
+        kv_cache_config=SimpleNamespace(dspark_draft_only_group_ids=(0,)),
         model_state=SimpleNamespace(attn_metadata={}, device_metadata=metadata),
     )
     monkeypatch.setattr(aclgraph_utils, "set_current_vllm_config", lambda _: nullcontext())
@@ -36,6 +42,22 @@ def test_target_sfa_replay_skips_update_stream(monkeypatch):
     replay.assert_called_once_with(desc)
     manager.update_stream.wait_stream.assert_not_called()
     metadata.finish_replay.assert_called_once_with()
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_kimi_target_build_omits_draft_fia_and_preserves_cache_indices(capture, monkeypatch):
+    draft = SimpleNamespace(backend=AscendKimiK31GQADraftAttentionBackend)
+    target = SimpleNamespace(backend=AscendSFABackend)
+    groups = [[draft], [target]]
+    config = SimpleNamespace(dspark_draft_only_group_ids=(0,))
+    build = MagicMock(return_value={"target": object()})
+    monkeypatch.setattr(AscendMambaHybridModelState, "_build_attn_metadata_for_batch", build)
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    result = state.prepare_attn(object(), CUDAGraphMode.FULL, (), torch.empty(0), groups, config, for_capture=capture)
+    assert result is build.return_value
+    assert build.call_args.args[5] == [[], [target]]
+    assert build.call_args.args[7] is capture
+    assert groups == [[draft], [target]]
 
 
 def _parent_init(

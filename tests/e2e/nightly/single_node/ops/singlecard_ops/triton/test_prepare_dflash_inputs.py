@@ -8,9 +8,11 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.worker.gpu.input_batch import post_update
 
 from vllm_ascend.ops.triton.v2.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import prepare_dflash_inputs
+from vllm_ascend.worker.v2.spec_decode.dspark.speculator import _draft_fia_seq_lens
 
 ACCURACY_CASES = [
     {
@@ -570,6 +572,54 @@ def _run_case(case):
 @pytest.mark.parametrize("case", ACCURACY_CASES, ids=lambda case: case["name"])
 def test_prepare_dflash_inputs_impl(case):
     _run_case(case)
+
+
+def test_kimi_fia_host_lengths_match_post_rejection_device_lengths():
+    case = {
+        "req_lens": [4, 4, 4],
+        "position_starts": [17, 60, 2],
+        "idx_mapping": [3, 0, 2],
+        "num_sampled": [2, 0, 1],
+        "num_rejected": [2, 0, 3],
+        "max_num_reqs": 4,
+        "max_num_tokens": 16,
+        "max_model_len": 64,
+        "block_size": 16,
+        "num_query_per_req": 3,
+        "num_speculative_steps": 3,
+        "sample_from_anchor": True,
+        "parallel_drafting_token_id": 123,
+    }
+    data = _build_inputs(case, "npu")
+    batch = data.input_batch
+    slots = np.array(case["idx_mapping"], dtype=np.int32)
+    counts = torch.zeros(case["max_num_reqs"], device="npu", dtype=torch.int32)
+    counts[batch.idx_mapping[: batch.num_reqs].long()] = counts.new_tensor(case["position_starts"])
+    post_update(
+        batch.idx_mapping[: batch.num_reqs],
+        counts,
+        data.last_sampled,
+        None,
+        counts.new_zeros((batch.num_reqs, 4)),
+        data.num_sampled,
+        data.num_rejected,
+        batch.query_start_loc,
+        counts.new_zeros((case["max_num_reqs"], case["max_model_len"])),
+        counts.clone(),
+    )
+    host_counts = torch.empty_like(counts, device="cpu", pin_memory=True)
+    copy_stream = torch.npu.Stream()
+    copy_stream.wait_stream(torch.npu.current_stream())
+    ready = torch.npu.Event()
+    with torch.npu.stream(copy_stream):
+        host_counts.copy_(counts, non_blocking=True)
+        ready.record()
+    prepare_dflash_inputs_triton(*_impl_args(data, case), kv_cache_block_size=case["block_size"])
+    ready.synchronize()
+    lengths = _draft_fia_seq_lens(
+        host_counts, slots, case["max_num_reqs"], case["num_query_per_req"], case["max_model_len"]
+    )
+    torch.testing.assert_close(lengths, data.outputs.input_buffers.seq_lens.cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("num_reqs,context_len", [(39, 9), (40, 9), (41, 9), (48, 9), (8, 1024), (1, 16384)])

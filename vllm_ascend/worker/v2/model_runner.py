@@ -265,6 +265,7 @@ class NPUModelRunner(GPUModelRunner):
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
         self.num_computed_tokens_event = torch.npu.Event()
+        self._computed_tokens_ready = False
         self.num_computed_tokens_stream = torch.npu.Stream()
         self.num_computed_tokens_cpu = torch.empty(
             self.max_num_reqs,
@@ -1430,6 +1431,10 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator is not None and not is_deepseek_v41(self.model_config.hf_config)
         ) or self.sync_spec_pp_cpu_counts:
             self._copy_num_computed_tokens_to_cpu()
+            if query_start_loc is not None and not self._skip_spec_cpu_length_sync:
+                publish = getattr(self.speculator, "publish_target_counts", None)
+                if publish is not None:
+                    publish(idx_mapping, num_rejected, self.num_computed_tokens_cpu, self._wait_for_computed_tokens)
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
@@ -1453,6 +1458,13 @@ class NPUModelRunner(GPUModelRunner):
                 non_blocking=True,
             )
             self.num_computed_tokens_event.record()
+        self._computed_tokens_ready = False
+
+    def _wait_for_computed_tokens(self) -> None:
+        # Draft FIA and the next target step share the same recorded copy.
+        if not self._computed_tokens_ready:
+            self.num_computed_tokens_event.synchronize()
+            self._computed_tokens_ready = True
 
     def _update_seq_lens_cpu(
         self,
@@ -1467,8 +1479,7 @@ class NPUModelRunner(GPUModelRunner):
             (self.speculator is not None and not is_deepseek_v41(self.model_config.hf_config))
             or self.sync_spec_pp_cpu_counts
         ):
-            # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
+            self._wait_for_computed_tokens()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]

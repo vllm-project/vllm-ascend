@@ -51,6 +51,7 @@ from vllm_ascend.compilation.updatable_graph import (
 )
 from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
 from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.worker.v2.attn_utils import target_attn_groups
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -191,7 +192,9 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         with set_current_vllm_config(self.vllm_config):
-            attn_backend = _get_graph_update_backend(self.model_runner.attn_groups)
+            attn_backend = _get_graph_update_backend(
+                target_attn_groups(self.model_runner.attn_groups, self.model_runner.kv_cache_config)
+            )
         attn_metadata = self.model_runner.model_state.attn_metadata
 
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)

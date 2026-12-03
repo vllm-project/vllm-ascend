@@ -38,7 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ops.gdn_attn_builder import AscendMegaKDAHostMetadataBuilder
 from vllm_ascend.ops.kimi_mega_kda import MegaKDAFirstVerifyTracker
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, target_attn_groups
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -379,6 +379,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     ) -> dict[str, Any]:
         # Match the upstream Mamba contract without enabling DBO.
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
+        # DSpark builds its own GQA metadata after rejection. Running its FIA
+        # builder here would read target lengths back to the host as well.
+        attn_groups = target_attn_groups(attn_groups, kv_cache_config)
         pcp_manager = getattr(self, "pcp_manager", None)
         pcp_context = None
         if (

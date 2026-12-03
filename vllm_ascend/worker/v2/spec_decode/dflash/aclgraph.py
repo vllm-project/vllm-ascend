@@ -114,10 +114,8 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
         attn_backend = list(self.speculator.attn_backends.values())[0]
-        draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
-            desc.num_reqs,
-            self.speculator.input_batch.seq_lens_cpu_upper_bound,
-        )
+        deferred = getattr(self.speculator, "_deferred_fia_metadata", False)
+        draft_attn_metadatas = None if deferred else self._build_draft_attn_metadatas(desc)
         if use_updatable_graph(attn_backend):
             result = self._updatable_graph_replay(desc, draft_attn_metadatas)
         else:
@@ -132,6 +130,11 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
             )
             self._logged_serving_replay = True
         return result
+
+    def _build_draft_attn_metadatas(self, desc):
+        return self.speculator.build_draft_attn_metadatas(
+            desc.num_reqs, self.speculator.input_batch.seq_lens_cpu_upper_bound
+        )
 
     def _graph_replay(self, desc, attn_backend, num_tokens, draft_attn_metadatas):
         self.update_stream.wait_stream(torch.npu.current_stream())
@@ -167,8 +170,17 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
     def _updatable_graph_replay(self, desc, draft_attn_metadatas):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
-        resolved_tasks = graph.resolve_tasks(ContextSource(draft_attn_metadatas[0]))
+        if draft_attn_metadatas is not None:
+            resolved_tasks = graph.resolve_tasks(ContextSource(draft_attn_metadatas[0]))
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
+        if draft_attn_metadatas is None:
+            # FIA tasks wait on their captured external events. Submit the
+            # graph before reading the host counts, so its prefix can run.
+            # Queue any metadata work on the update stream: the replay stream
+            # may already be waiting for the very update we are preparing.
+            with torch.npu.stream(self.update_stream):
+                draft_attn_metadatas = self._build_draft_attn_metadatas(desc)
+                resolved_tasks = graph.resolve_tasks(ContextSource(draft_attn_metadatas[0]))
         graph.update(self.update_stream, resolved_tasks)
         return ret

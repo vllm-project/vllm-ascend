@@ -379,7 +379,8 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             query_start_loc = query_start_loc_cpu.pin_memory().to(self.device, non_blocking=True)
 
         actual_seq_lengths_q = query_start_loc_cpu[1:].tolist()
-        seq_lens_list = seq_lens.tolist()
+        draft_fia_seq_lens_cpu = common_attn_metadata.draft_fia_seq_lens_cpu
+        seq_lens_list = (draft_fia_seq_lens_cpu[:num_reqs] if draft_fia_seq_lens_cpu is not None else seq_lens).tolist()
         # Sequence-parallel (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
         # constraint (sum of q lengths == hidden_states.shape[0]), bumping the

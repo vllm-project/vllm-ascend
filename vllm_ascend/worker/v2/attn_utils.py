@@ -62,7 +62,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendKimiK31GQADraftAttentionImpl
+from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionState,
+    AscendKimiK31GQADraftAttentionBackend,
+    AscendKimiK31GQADraftAttentionImpl,
+)
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -519,6 +523,7 @@ def build_attn_metadata(
     # extra attributes for ascend npus.
     parallel_config: ParallelConfig | None = None,
     seq_lens_np: np.ndarray | None = None,
+    draft_fia_seq_lens_cpu: torch.Tensor | None = None,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
@@ -647,6 +652,7 @@ def build_attn_metadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
+            draft_fia_seq_lens_cpu=draft_fia_seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=seq_lens[:num_reqs],
             num_reqs=num_reqs,
@@ -753,6 +759,21 @@ def build_attn_metadata(
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     return attn_metadata
+
+
+def target_attn_groups(
+    attn_groups: list[list[AttentionGroup]], kv_cache_config: KVCacheConfig
+) -> list[list[AttentionGroup]]:
+    """Keep cache group indices while omitting DSpark's independently executed GQA layers."""
+    draft_ids = getattr(kv_cache_config, "dspark_draft_only_group_ids", ())
+    if not draft_ids:
+        return attn_groups
+    return [
+        [group for group in groups if group.backend is not AscendKimiK31GQADraftAttentionBackend]
+        if group_id in draft_ids
+        else groups
+        for group_id, groups in enumerate(attn_groups)
+    ]
 
 
 def build_attn_state(
@@ -2185,7 +2206,15 @@ def build_attn_metadata_wrapper():
 
 @contextmanager
 def build_attn_metadata_factory(
-    positions, pad, is_prefilling, seq_lens_cpu=None, *, attn_state=None, parallel_config=None, offload_kwargs=None
+    positions,
+    pad,
+    is_prefilling,
+    seq_lens_cpu=None,
+    *,
+    attn_state=None,
+    parallel_config=None,
+    offload_kwargs=None,
+    draft_fia_seq_lens_cpu=None,
 ):
     """Wrap build_attn_metadata with Ascend draft-model context.
 
@@ -2204,6 +2233,8 @@ def build_attn_metadata_factory(
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
+        if draft_fia_seq_lens_cpu is not None:
+            kwargs["draft_fia_seq_lens_cpu"] = draft_fia_seq_lens_cpu
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
         return raw(*args, **kwargs)

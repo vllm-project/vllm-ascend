@@ -278,6 +278,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     manager.model_runner = SimpleNamespace(
         dp_size=2,
         attn_groups=[],
+        kv_cache_config=SimpleNamespace(),
         model_state=SimpleNamespace(attn_metadata={}, prepare_engram=prepare_engram, device_metadata=metadata),
     )
     manager.vllm_config = SimpleNamespace(

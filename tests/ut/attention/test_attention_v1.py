@@ -295,8 +295,9 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         common = AscendCommonAttentionMetadata(
             query_start_loc=query_start_loc,
             query_start_loc_cpu=query_start_loc_cpu,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens,
+            seq_lens=torch.empty_like(seq_lens, device="meta"),
+            seq_lens_cpu=torch.tensor([19, 29]),  # Optimistic target upper bound.
+            draft_fia_seq_lens_cpu=seq_lens,
             num_reqs=2,
             num_actual_tokens=8,
             max_query_len=4,
@@ -305,11 +306,18 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             slot_mapping=torch.arange(8),
             attn_state=AscendAttentionState.DecodeOnly,
         )
-        with patch.object(torch.Tensor, "pin_memory", side_effect=AssertionError("unexpected H2D staging")):
+        # The target parallel-draft path selects device lengths. A tolist()
+        # on the meta tensor would fail, catching a synchronous device read.
+        with (
+            patch.object(attn_module, "_select_seq_lens", return_value=common.seq_lens),
+            patch.object(torch.Tensor, "pin_memory", side_effect=AssertionError("unexpected H2D staging")),
+        ):
             metadata = builder.build(0, common)
         assert metadata.query_start_loc.data_ptr() == query_start_loc.data_ptr()
         torch.testing.assert_close(metadata.query_start_loc, query_start_loc[:3])
         assert metadata.actual_seq_lengths_q == [4, 8]
+        assert metadata.seq_lens_list == [16, 24]
+        assert metadata.seq_lens_gpu is common.seq_lens
 
 
 @pytest.mark.parametrize("supported", [True, False])
