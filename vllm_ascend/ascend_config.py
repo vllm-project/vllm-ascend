@@ -710,6 +710,12 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # 用 DeepGEMM 的 MegaMoE 内核执行路由专家，替代 CANN 算子；用于 CANN 算子不支持的
+    # intermediate_hidden 形状（如 DeepSeek V4.1 的 2 * moe_intermediate_size = 4608）。
+    # Run the routed experts on DeepGEMM's MegaMoE kernel instead of the CANN operator.
+    # It covers intermediate_hidden shapes the CANN operator rejects, e.g. DeepSeek V4.1
+    # (2 * moe_intermediate_size = 4608).
+    enable_deep_gemm_megamoe: bool = False
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -929,7 +935,38 @@ class AscendConfig:
                 "enable_fused_mc2 and multistream_overlap_shared_expert "
                 "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
             )
-        if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
+        # DeepGEMM MegaMoE 后端的启动期自检：缺依赖或超出 symmetric buffer 容量都在初始化
+        # 阶段报错，而不是等到权重加载或首次 forward 才崩。
+        # Fail-fast checks for the DeepGEMM MegaMoE backend: report a missing dependency
+        # or an over-capacity batch during initialisation instead of crashing later in
+        # weight loading or the first forward.
+        if self.enable_deep_gemm_megamoe:
+            # 用 find_spec 只探测是否安装，不加载 .so。/ Only probe the install, load nothing.
+            if importlib.util.find_spec("deep_gemm") is None:
+                raise ValueError(
+                    "enable_deep_gemm_megamoe is enabled but the deep_gemm package is not installed."
+                )
+            # 上限即 deep_gemm_megamoe.MAX_DECODE_TOKENS；每个 rank 必须用同一常量，否则构造
+            # symmetric buffer 时的 barrier 会挂死。
+            # The cap is deep_gemm_megamoe.MAX_DECODE_TOKENS; every rank must use the same
+            # constant, otherwise the barrier in the symmetric buffer constructor hangs.
+            megamoe_max_tokens = 4096
+            if vc.scheduler_config.max_num_batched_tokens > megamoe_max_tokens:
+                raise ValueError(
+                    "enable_deep_gemm_megamoe is enabled, but max_num_batched_tokens "
+                    f"({vc.scheduler_config.max_num_batched_tokens}) exceeds the DeepGEMM "
+                    f"MegaMoE capacity ({megamoe_max_tokens}). Lower max_num_batched_tokens "
+                    "or disable enable_deep_gemm_megamoe."
+                )
+        # 开启 DeepGEMM 后端时不要因为 CANN 算子不支持该形状就把 fusion 关掉。
+        # Do not downgrade fusion just because the CANN operator cannot serve the shape
+        # when the DeepGEMM backend is selected.
+        if (
+            self.enable_fused_mc2 == 1
+            and self._megamoe_supported
+            and not self.enable_deep_gemm_megamoe
+            and not self._is_megamoe_supported_by_config(vc)
+        ):
             self.enable_fused_mc2 = 0
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."

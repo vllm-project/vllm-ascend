@@ -674,7 +674,17 @@ class FusedMC2CommImpl(MoECommMethod):
 
         expert_tokens = None
         if self.enable_fused_mc2 == 1:
-            if _EXTRA_CTX.use_mega_moe:
+            # 先让 DeepGEMM 后端接手；它明确拒绝（不支持的层/超容量）时再走原有分支。
+            # Let the DeepGEMM backend take the call first; it returns None when it
+            # declines (unsupported layer or over capacity) and the stock branches run.
+            deep_gemm_result = None
+            if get_ascend_config().enable_deep_gemm_megamoe:
+                from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
+
+                deep_gemm_result = deep_gemm_megamoe.apply(self, fused_experts_input)
+            if deep_gemm_result is not None:
+                out, expert_tokens = deep_gemm_result
+            elif _EXTRA_CTX.use_mega_moe:
                 out, expert_tokens = self._apply_cann_mega_moe(
                     fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
                 )

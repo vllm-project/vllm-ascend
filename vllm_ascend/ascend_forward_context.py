@@ -85,6 +85,10 @@ def get_mrv2_in_profile_run() -> bool:
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+    # 选中 DeepGEMM 后端时不再走 CANN 的 MegaMoe 算子。
+    # The DeepGEMM backend replaces the CANN MegaMoe operator when it is selected.
+    if get_ascend_config().enable_deep_gemm_megamoe:
+        return False
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
         is_mega_moe_supported()

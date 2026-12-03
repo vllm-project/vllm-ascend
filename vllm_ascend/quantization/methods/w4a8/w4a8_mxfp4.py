@@ -318,6 +318,18 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         ``restore_weights_for_rl_loading`` can reverse it before an RL reload.
         Expert-list weights are intentionally not reversible for RL reload.
         """
+        # DeepGEMM 后端自行转换并释放权重，跳过下面的 NZ/scale 变换。
+        # The DeepGEMM backend converts and releases the weights itself, so the
+        # NZ / scale transformations below are skipped for its layers.
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if get_ascend_config().enable_deep_gemm_megamoe:
+            from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
+
+            if deep_gemm_megamoe.is_supported_layer(layer):
+                deep_gemm_megamoe.build_and_release(layer)
+                layer._mxfp4_transformed = True
+                return
         if getattr(layer, "_mxfp4_transformed", False):
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.

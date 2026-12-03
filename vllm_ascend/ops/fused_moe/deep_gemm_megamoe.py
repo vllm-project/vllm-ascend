@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DeepGEMM MegaMoE 后端。
+
+CANN ``cann_ops_transformer`` MegaMoe 算子的可选替代，由
+``additional_config.enable_deep_gemm_megamoe`` 开启。之所以需要它：CANN 算子只接受固定的
+若干 ``intermediate_hidden``，DeepSeek V4.1（``2 * moe_intermediate_size = 4608``）这类
+形状会被 ``AscendConfig._is_a5_megamoe_supported_by_config`` 拒绝并退回非融合 MC2 路径。
+
+Opt-in alternative to the CANN ``cann_ops_transformer`` MegaMoe operator, selected by
+``additional_config.enable_deep_gemm_megamoe``.  It exists because the CANN operator
+only accepts a fixed set of ``intermediate_hidden`` sizes; models such as DeepSeek
+V4.1 (``2 * moe_intermediate_size = 4608``) are rejected and would otherwise fall
+back to the non-fused MC2 path.
+"""
+import os
+
+import torch
+
+from vllm.logger import logger
+
+# 路由专家几何（DeepSeek V4.1）。主模型与 MTP draft 都能匹配这套几何，专家数不同，
+# 由按几何缓存的 buffer 分别承接。
+# Routed-expert geometry (DeepSeek V4.1).  Both the main model and the MTP draft match
+# it; only the expert count differs, and the per-geometry buffer cache covers that.
+HIDDEN = 5120
+INTER = 2304
+
+# 内核 JIT 需要 GCC 兼容头；仅在内核调用前设置，避免影响 vllm-ascend 自身扩展的编译。
+# 可用 DEEP_GEMM_CXX_SHIM 覆盖，硬编码路径在非 root 镜像中会失效。
+# The kernel JIT needs GCC-compatible headers; set only right before the first call so
+# vllm-ascend's own extension builds keep their include path. Override via
+# DEEP_GEMM_CXX_SHIM, since a hard-coded path breaks in non-root images.
+_CXX_SHIM = os.getenv(
+    "DEEP_GEMM_CXX_SHIM", "/root/cxx14:/root/cxx14/aarch64-target-linux-gnu"
+)
+
+# 每 rank 的 symmetric buffer 容量。必须是常量：构造以 barrier 结尾，各 rank 用量不一致会挂死。
+# Symmetric buffer capacity per rank. Must be a constant: the constructor ends in a
+# barrier, so a per-rank value would make ranks arrive at different calls and hang.
+MAX_DECODE_TOKENS = 4096
+
+# 转换后的权重缓存在 layer 上；同时释放 vLLM 的副本，两种布局无法共存于 40 层模型。
+# Converted weights are cached on the layer; vLLM's copy is released because both
+# layouts cannot be resident for a 40-layer model.
+_WEIGHTS_ATTR = "_deep_gemm_mega_moe_weights"
+
+# 每个几何一个共享 buffer：多加一个就多一个 HCCL 通信域。
+# One shared buffer per geometry: each extra buffer costs one more HCCL communicator.
+_SYMM_BUFFERS = {}
+
+
+def is_available() -> bool:
+    try:
+        import deep_gemm  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _linear_placement(layer) -> bool:
+    """判断全局专家 id 到 rank 的映射是否与内核假设一致。
+
+    内核按 ``rank = expert_idx / num_experts_per_rank``、``local = expert_idx %``
+    推导，即隐含 vLLM 默认的 ``linear`` 放置且无 EPLB 冗余。其它放置（round_robin、冗余
+    专家）需要先把 expert_map 作用到 id 上，本后端没有做，所以要拒绝而不是错路由。
+
+    True when global expert ids map to ranks the way the kernel assumes: ``linear``
+    placement with no EPLB redundancy. Other placements need the expert map applied
+    to the ids first, which this backend does not do.
+    """
+    if int(getattr(layer, "global_redundant_expert_num", 0) or 0) != 0:
+        return False
+    expert_map = getattr(layer, "ascend_expert_map", None)
+    if expert_map is None:
+        return True
+    try:
+        # 注意：这里会触发 host-device 同步，结果由 is_supported_layer 缓存。
+        # NOTE: this synchronises host and device; is_supported_layer caches the result.
+        idx = torch.nonzero(expert_map > -1).flatten()
+        if idx.numel() == 0:
+            return False
+        start = int(idx[0])
+        expected_idx = torch.arange(start, start + idx.numel(), device=idx.device, dtype=idx.dtype)
+        # linear 放置占一段连续的全局专家……/ linear placement owns one contiguous block
+        if not bool(torch.equal(idx, expected_idx)):
+            return False
+        local = expert_map[start:start + idx.numel()]
+        # ……其局部 id 从 0 递增，正好等于 expert_idx % num_experts_per_rank
+        # ... whose local ids ascend from 0, matching expert_idx % num_experts_per_rank
+        return bool(torch.equal(local, torch.arange(local.numel(), device=local.device,
+                                                    dtype=local.dtype)))
+    except Exception:
+        return False
+
+
+def is_supported_layer(layer) -> bool:
+    # 转换后原始张量已释放，缓存本身就是证据；返回 True 不再触任何同步。
+    # After conversion the original tensors are gone, so the cache is the evidence;
+    # this branch does no synchronisation.
+    if getattr(layer, _WEIGHTS_ATTR, None) is not None:
+        return True
+    # 结果缓存在 layer 上：该判断在 forward 热路径里每步都会调用，而几何与专家映射不变。
+    # Cached on the layer: this is called every step from the forward hot path while
+    # the geometry and the expert map do not change.
+    cached = getattr(layer, "_deep_gemm_supported", None)
+    if cached is not None:
+        return cached
+    weight = getattr(layer, "w13_weight", None)
+    if weight is None:
+        # 权重尚未加载，不缓存，等加载后再判断。
+        # Weights not loaded yet: do not cache, re-evaluate after loading.
+        return False
+    # 主模型与 MTP draft 都是打包的 FP4 专家，只有专家数不同；两者最后两维顺序相反，
+    # 所以两种排列都接受。
+    # Both the main model and the MTP draft expose packed FP4 experts; only the count
+    # differs, and they arrive in opposite orientation, so accept either ordering.
+    supported = weight.dim() == 3 and {
+        int(weight.shape[1]), int(weight.shape[2])
+    } == {HIDDEN // 2, 2 * INTER}
+    if supported:
+        supported = _linear_placement(layer)
+    setattr(layer, "_deep_gemm_supported", supported)
+    return supported
+
+
+def _to_checkpoint_layout(weight: torch.Tensor, scale: torch.Tensor):
+    """把专家张量整理成 MegaMoE transform 期望的布局。
+
+    Bring the expert tensors into the layout the MegaMoE transform expects.
+    """
+    # 统一到 [E, N, K/2]；主模型与 draft 的排列不同。/ Normalise to [E, N, K/2].
+    if int(weight.shape[1]) == HIDDEN // 2 and int(weight.shape[2]) != HIDDEN // 2:
+        weight = weight.transpose(1, 2)
+    # scale 末尾的成对维度要先合并，才能 view 成 int16。
+    # The scales carry a trailing pair that has to be merged before the int16 view.
+    if scale.dim() == 4:
+        experts, n, packed, pair = scale.shape
+        scale = scale.reshape(experts, n, packed * pair)
+    return weight.contiguous(), scale.contiguous()
+
+
+def build_and_release(layer) -> tuple:
+    """把一个层的专家转换成 DeepGEMM MegaMoE 布局。
+
+    Convert one layer's experts into the DeepGEMM MegaMoE layout.
+    """
+    import deep_gemm
+
+    cached = getattr(layer, _WEIGHTS_ATTR, None)
+    if cached is not None:
+        return cached
+    assert is_supported_layer(layer), "only the main model's layers use this backend"
+    w13, s13 = _to_checkpoint_layout(layer.w13_weight.data, layer.w13_weight_scale.data)
+    w2, s2 = _to_checkpoint_layout(layer.w2_weight.data, layer.w2_weight_scale.data)
+
+    # transform 要在设备上交错并重排权重，会阻塞 ACL 流，所以每层在主机上做一次。
+    # The transform interleaves and re-blocks the weights; doing that on the device
+    # stalls the ACL stream, so convert once per layer on the host.
+    l1 = (w13.cpu().view(torch.int8), s13.cpu().view(torch.uint8).view(torch.int16))
+    l2 = (w2.cpu().view(torch.int8), s2.cpu().view(torch.uint8).view(torch.int16))
+    tl1, tl2 = deep_gemm.transform_weights_for_mega_moe(l1, l2)
+    del l1, l2
+
+    from vllm_ascend.utils import dispose_tensor
+
+    # 上传转换结果前先释放 vLLM 的副本，否则单层 HBM 翻倍，40 层模型会 OOM。
+    # Free vLLM's copy before uploading the transformed one: holding both would
+    # double the per-layer HBM footprint and OOM on a 40-layer model.
+    for holder in (
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
+    ):
+        dispose_tensor(holder)
+    torch.npu.empty_cache()
+
+    weights = (
+        (tl1[0].to("npu"), tl1[1].to("npu")),
+        (tl2[0].to("npu"), tl2[1].to("npu")),
+    )
+    setattr(layer, _WEIGHTS_ATTR, weights)
+    logger.info("DeepGEMM MegaMoE: converted layer weights and released the vLLM copy")
+    return weights
+
+
+def _weights(layer) -> tuple:
+    weights = getattr(layer, _WEIGHTS_ATTR, None)
+    if weights is None:
+        weights = build_and_release(layer)
+    return weights
+
+
+def _symm_buffer(comm, num_topk: int, max_tokens: int):
+    config = comm.moe_config
+    # buffer 布局依赖下面每个几何字段，全部纳入 key：命中绝不能跨模型形状复用。
+    # The layout depends on every geometry field below, so they all take part in the
+    # key: a hit must never be reused for a different model shape.
+    key = (
+        config.num_experts,
+        num_topk,
+        max_tokens,
+        config.hidden_dim,
+        config.intermediate_size,
+    )
+    if key not in _SYMM_BUFFERS:
+        import deep_gemm
+
+        from vllm_ascend.distributed.parallel_state import get_mc2_group
+
+        _SYMM_BUFFERS[key] = deep_gemm.SymmBuffer(
+            get_mc2_group().device_group,
+            config.num_experts,
+            max_tokens,
+            num_topk,
+            config.hidden_dim,
+            # 内核按 intermediate/(BLOCK_N/2) 推导 l1 的块数，所以要传原始 moe_intermediate_size。
+            # The kernel derives l1's block count as intermediate/(BLOCK_N/2), so it
+            # wants the raw moe_intermediate_size here.
+            config.intermediate_size,
+            0,
+        )
+        logger.info(
+            "DeepGEMM MegaMoE: allocated one shared symmetric buffer "
+            "(experts=%d topk=%d max_tokens_per_rank=%d)",
+            config.num_experts,
+            num_topk,
+            max_tokens,
+        )
+    return _SYMM_BUFFERS[key]
+
+
+def _quantize(hidden_states: torch.Tensor):
+    """把激活量化成 MXFP8，并把 scale 规整成内核需要的 int16 成对布局。
+
+    Quantise the activations to MXFP8 and normalise the scales into the int16 pair
+    layout the kernel expects.
+    """
+    from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
+
+    import torch_npu
+
+    x8, scale = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
+    centred = maybe_normalize_mxfp_scale_layout(scale)
+    return x8, centred.view(torch.int16).view(x8.shape[0], -1).contiguous()
+
+
+def apply(comm, fused_experts_input):
+    """让路由专家走 DeepGEMM；返回 (out, expert_tokens)。
+
+    Run the routed experts through DeepGEMM; returns (out, expert_tokens).
+    """
+    import deep_gemm
+
+    layer = fused_experts_input.layer
+    if not is_supported_layer(layer):
+        return None
+
+    hidden_states = fused_experts_input.hidden_states
+    num_tokens = hidden_states.shape[0]
+    # 一旦转换过，本后端就接管了该层权重，因此无法服务的调用不能落回原分支——那些分支
+    # 读的是 build_and_release 已经释放的张量。
+    # This backend owns the layer's weights once converted, so a call it cannot serve
+    # must not fall through to the stock branches: those read released tensors.
+    if num_tokens > MAX_DECODE_TOKENS:
+        if getattr(layer, _WEIGHTS_ATTR, None) is not None:
+            raise ValueError(
+                f"DeepGEMM MegaMoE received {num_tokens} tokens per rank but its symmetric "
+                f"buffer holds {MAX_DECODE_TOKENS}, and the stock path cannot take over "
+                "because this layer's weights were already converted. Keep "
+                "max_num_batched_tokens within the buffer capacity or disable "
+                "enable_deep_gemm_megamoe."
+            )
+        return None
+    max_tokens = MAX_DECODE_TOKENS
+
+    os.environ.setdefault("CPLUS_INCLUDE_PATH", _CXX_SHIM)
+
+    l1, l2 = _weights(layer)
+
+    topk_ids = fused_experts_input.topk_ids
+    topk_weights = fused_experts_input.topk_weights
+    weights = topk_weights.to(torch.float32)
+
+    buffer = _symm_buffer(comm, topk_ids.shape[-1], max_tokens)
+    x8, x_sf = _quantize(hidden_states)
+    buffer.x[:num_tokens].copy_(x8.view(buffer.x.dtype))
+    buffer.x_sf[:num_tokens].copy_(x_sf.view(buffer.x_sf.dtype).view(num_tokens, -1))
+    buffer.topk_idx[:num_tokens].copy_(topk_ids.to(buffer.topk_idx.dtype))
+    buffer.topk_weights[:num_tokens].copy_(weights.to(buffer.topk_weights.dtype))
+
+    out = torch.empty(
+        (num_tokens, hidden_states.shape[-1]),
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
+    )
+    deep_gemm.fp8_fp4_mega_moe(
+        out,
+        l1,
+        l2,
+        buffer,
+        shared_l1_weights=None,
+        shared_l2_weights=None,
+        # 0.0 表示"不裁剪"，内核用 None 表示同一含义，与 CANN 路径的转换一致。
+        # 0.0 means "no clamp"; the kernel takes None for that, matching the CANN path.
+        activation_clamp=comm.swiglu_limit if (comm.swiglu_limit or 0.0) > 0 else None,
+        low_latency=False,
+    )
+    return out, None
