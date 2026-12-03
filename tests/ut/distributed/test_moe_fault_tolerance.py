@@ -14,7 +14,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     scale_from_float_to_int64,
 )
 from vllm_ascend.worker.sentinel import npu_worker_sentinel as sentinel_module
-from vllm_ascend.worker.sentinel.eplb_redistribute import _reload_local_expert_slots, _slot_tensor
+from vllm_ascend.worker.sentinel.eplb_redistribute import _reload_local_expert_slots
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel
 
 
@@ -152,8 +152,7 @@ def test_scale_down_uses_backend_specific_physical_expert_ids(mega_moe):
     assert table.flatten().tolist() == ([0, 8, 12] if mega_moe else [0, 4, 8])
 
 
-@pytest.mark.parametrize("per_expert_list", [False, True])
-def test_w8a8_reload_writes_fused_scales_in_place(per_expert_list):
+def test_w8a8_reload_writes_fused_scales_in_place():
     layer = torch.nn.Module()
     layer.quant_method = object.__new__(AscendW8A8DynamicFusedMoEMethod)
     layer.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(tp_rank=0, tp_size=1))
@@ -166,10 +165,7 @@ def test_w8a8_reload_writes_fused_scales_in_place(per_expert_list):
         "fused_w2_scale": torch.full((2, 3), -1, dtype=torch.int64),
     }
     for name, tensor in storage.items():
-        if per_expert_list:
-            setattr(layer, f"{name}_list", list(tensor.unbind(0)))
-        else:
-            setattr(layer, name, tensor.flatten() if name.startswith("fused_") else tensor)
+        setattr(layer, f"{name}_list", list(tensor.unbind(0)))
 
     checkpoint = {
         "gate_proj.weight": torch.ones(2, 3, dtype=torch.int8),
@@ -183,7 +179,7 @@ def test_w8a8_reload_writes_fused_scales_in_place(per_expert_list):
         "fused_w1_scale": torch.cat([checkpoint["gate_proj.weight_scale"], checkpoint["up_proj.weight_scale"]]),
         "fused_w2_scale": checkpoint["down_proj.weight_scale"],
     }
-    addresses = {name: _slot_tensor(layer, name, 0).data_ptr() for name in fused_scales}
+    addresses = {name: getattr(layer, f"{name}_list")[0].data_ptr() for name in fused_scales}
     with (
         patch(
             "vllm_ascend.worker.sentinel.eplb_quant_schemes.torch_npu.npu_format_cast",
@@ -194,7 +190,8 @@ def test_w8a8_reload_writes_fused_scales_in_place(per_expert_list):
         assert _reload_local_expert_slots([layer], {(0, 0): 0}, {(0, 0): checkpoint}) == 1
 
     for name, expected in fused_scales.items():
-        target = _slot_tensor(layer, name, 0)
+        slot_list = getattr(layer, f"{name}_list")
+        target = slot_list[0]
         torch.testing.assert_close(target, scale_from_float_to_int64(expected))
         assert target.data_ptr() == addresses[name]
-        assert (_slot_tensor(layer, name, 1) == -1).all()
+        assert (slot_list[1] == -1).all()

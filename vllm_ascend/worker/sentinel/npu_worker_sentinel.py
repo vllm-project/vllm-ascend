@@ -181,37 +181,41 @@ class WorkerSentinel(GPUWorkerSentinel):
         torch.npu.synchronize()
 
     def _validate_scale_down_preconditions(self) -> None:
-        """Check the config and kernel preconditions scale_down requires."""
+        """Validate scale-down support before changing recovery state."""
+        config = self.worker.vllm_config
         model_runner = self.worker.model_runner
         eplb_config = self.worker.parallel_config.eplb_config
         if model_runner.eplb_state is None or eplb_config.num_redundant_experts <= 0:
             raise ValueError(
                 "[FT] scale_down requires EPLB with num_redundant_experts > 0 to re-host the dead rank's experts."
             )
-        self._get_drafter_reload_info()
-        ascend_config = get_ascend_config()
-        mega_moe = use_cann_megamoe(self.worker.vllm_config)
-        if mega_moe and not get_ep_all2all_manager().has_mega_moe_buffer:
-            raise ValueError("[FT] MegaMoe fault-tolerance buffer was not initialized during warmup.")
-        if ascend_config.enable_fused_mc2 and not mega_moe:
-            raise ValueError(
-                "[FT] scale_down with fused MC2 requires MegaMoe rank-mask support. "
-                "Set enable_fused_mc2=2 with a compatible cann_ops_transformer build."
-            )
-        if ascend_config.get_mc2_comm_alg() == "hierarchy":
-            raise ValueError(
-                "[FT] scale_down (elastic_info) is mutually exclusive with mc2 hierarchy comm (comm_alg='hierarchy')."
-            )
+
         self._check_comm_method_supports_scale_down(raise_on_error=True)
-        if not mega_moe and not hasattr(torch_npu, "npu_moe_distribute_dispatch_v2"):
-            raise ValueError(
-                "[FT] scale_down requires npu_moe_distribute_dispatch_v2 "
-                "(aclnn V3+); please upgrade the CANN/torch_npu version."
-            )
+
+        if use_cann_megamoe(config):
+            if not get_ep_all2all_manager().has_mega_moe_buffer:
+                raise ValueError("[FT] MegaMoe fault-tolerance buffer was not initialized during warmup.")
+        else:
+            ascend_config = get_ascend_config()
+            # Fused MC2 can change the loaded weight layout even when the selector falls back to MC2.
+            if ascend_config.enable_fused_mc2:
+                raise ValueError(
+                    "[FT] scale_down with MC2 requires enable_fused_mc2=0. "
+                    "Expert reload does not support the fused MC2 weight layout in this fallback."
+                )
+            if ascend_config.get_mc2_comm_alg() == "hierarchy":
+                raise ValueError("[FT] scale_down with MC2 does not support hierarchy communication.")
+            if not hasattr(torch_npu, "npu_moe_distribute_dispatch_v2"):
+                raise ValueError(
+                    "[FT] scale_down with MC2 requires npu_moe_distribute_dispatch_v2 (aclnn V3+). "
+                    "Please upgrade the CANN/torch_npu version."
+                )
+
+        self._get_drafter_reload_info()
         validate_expert_checkpoint_layout(
             self._eplb_model_state().model,
-            self.worker.vllm_config.model_config,
-            self.worker.vllm_config.load_config,
+            config.model_config,
+            config.load_config,
         )
 
     def _max_reachable_num_tokens(self) -> int:
@@ -234,11 +238,18 @@ class WorkerSentinel(GPUWorkerSentinel):
             expected_comm_type = MoECommType.FUSED_MC2 if use_cann_megamoe(self.worker.vllm_config) else MoECommType.MC2
             if comm_type is expected_comm_type:
                 return
-            message = (
-                f"[FT] scale_down requires MC2 or MegaMoe for every reachable batch, but a "
-                f"{max_tokens}-token batch selects {comm_type} (MC2 capacity: {capacity}); "
-                f"lower --max-num-batched-tokens."
-            )
+            if comm_type is MoECommType.FUSED_MC2:
+                message = (
+                    "[FT] scale_down does not support fused MC2 without MegaMoe: "
+                    "dispatch_ffn_combine does not accept elastic_info. "
+                    "Set enable_fused_mc2=0 for MC2 or enable_fused_mc2=2 with a compatible cann_ops_transformer build."
+                )
+            else:
+                message = (
+                    f"[FT] scale_down requires MC2 or MegaMoe for every reachable batch, but a "
+                    f"{max_tokens}-token batch selects {comm_type} (MC2 capacity: {capacity}); "
+                    f"lower --max-num-batched-tokens."
+                )
         if raise_on_error:
             raise ValueError(message)
         logger.warning("[FT] scale_down will be rejected at recovery time: %s", message)

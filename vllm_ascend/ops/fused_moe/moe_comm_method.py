@@ -284,6 +284,8 @@ class FusedMC2CommImpl(MoECommMethod):
     Communication and Computation parallelism on Ascend devices.
     """
 
+    token_dispatcher: TokenDispatcherWithMC2
+
     def __init__(self, moe_config):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
@@ -403,7 +405,7 @@ class FusedMC2CommImpl(MoECommMethod):
     ):
         params = self.mega_moe_buffer_params(dispatch_quant_mode, dispatch_quant_out_dtype)
         mc2_group = get_mc2_group()
-        fault_tolerance_enabled = getattr(self.token_dispatcher, "fault_tolerance_enabled", False)
+        fault_tolerance_enabled = self.token_dispatcher.fault_tolerance_enabled
         if fault_tolerance_enabled and mc2_group.ranks != get_ep_group().ranks:
             raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
         buffer = self.get_symm_buffer_for_mega_moe(

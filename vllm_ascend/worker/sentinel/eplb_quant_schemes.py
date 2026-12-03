@@ -205,10 +205,7 @@ _RELOAD_DEFINITIONS: tuple[_QuantReloadDefinition, ...] = (
 def _find_reload_definition(routed_layer: torch.nn.Module) -> _QuantReloadDefinition:
     """Pick the reload definition matching a routed-experts layer's quant method."""
     method = getattr(routed_layer.quant_method, "quant_method", routed_layer.quant_method)
-    if _W8A8_DYNAMIC_DEFINITION.matches(method) and (
-        getattr(routed_layer, "fused_w1_scale_list", None) is not None
-        or getattr(routed_layer, "fused_w1_scale", None) is not None
-    ):
+    if _W8A8_DYNAMIC_DEFINITION.matches(method) and getattr(routed_layer, "fused_w1_scale_list", None) is not None:
         return _W8A8_FUSED_DEFINITION
     for definition in _RELOAD_DEFINITIONS:
         if definition.matches(method):
