@@ -45,7 +45,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
-from vllm_ascend.patch.platform import patch_mamba_manager
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
     _is_deepseek_v4_kv_cache_spec,
@@ -1714,22 +1713,19 @@ def test_release_mamba_cache_lookup_ignores_dcp_sharding() -> None:
         mamba_cache_mode="none",
     )
 
-    if vllm_version_is("0.34.0"):
-        base_mamba_manager = AscendMambaManager.__base__
-        assert base_mamba_manager is not None
-        original = patch.object(base_mamba_manager, "find_longest_cache_hit", return_value=((), 0))
-    else:
-        original = patch.object(patch_mamba_manager, "_original_find_longest_cache_hit", return_value=((), 0))
-    with original as find_cache_hit:
+    base_mamba_manager = AscendMambaManager.__base__
+    assert base_mamba_manager is not None
+    with patch.object(base_mamba_manager, "find_longest_cache_hit", return_value=((), 0)) as find_cache_hit:
         AscendMambaManager.find_longest_cache_hit(
             block_hashes=[],
             max_length=0,
             kv_cache_group_ids=[1],
             block_pool=MagicMock(),
-            **cache_lookup_params(mamba_spec),
+            kv_cache_spec=mamba_spec,
             alignment_tokens=16,
             dcp_world_size=8,
-            **release_pcp_kwargs(drop_eagle_block=False),
+            pcp_world_size=1,
+            drop_eagle_block=False,
         )
 
     assert find_cache_hit.call_args.kwargs["dcp_world_size"] == 1
