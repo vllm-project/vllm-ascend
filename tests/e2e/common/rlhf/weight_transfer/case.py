@@ -141,12 +141,6 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
 DEEPSEEK_CASES = (DEEPSEEK_V4_CASE,)
 
 
-# Turning Engram back on needs all of: `engram_layer_ids` pointing at a kept layer,
-# the vocabulary reductions (`engram_vocab_size`, `engram_num_embeddings`), and
-# `("--engram-config", '{"cpu_offload": false}')` in `extra_server_args` - plus the
-# loader change that installs a transferred table (see the scope note above).
-
-
 def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Payload source for DeepSeek-V4.1, which has no Transformers meta model."""
     # Imported lazily: ``weight_source`` imports this module, and the header
@@ -156,15 +150,24 @@ def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.devic
     return DeepseekV41WeightSource(case, device)
 
 
-# DeepSeek-V4.1 weight-transfer coverage.
+# DeepSeek-V4.1 weight-transfer coverage, including one Engram layer.
 #
-# TODO(#22162): Engram is off (`engram_layer_ids: []`) until the loader installs a
-# transferred table; serving a synthesised checkpoint instead would only make the
-# lane look green.
+# The Engram table is shrunk on purpose: `engram_vocab_size` drives the row count
+# (EngramLayout draws one prime per n-gram size and head pair near it), not
+# `engram_num_embeddings`, so the released 384M x 256 BF16 tables (~183 GiB) become
+# ~241 MiB per rank at TP=2 and fit the two cards with the rest of the payload.
+# `cpu_offload: false` keeps the table on the device: host registration fails on A3
+# (`aclrtHostRegisterV2 rc=107000`), which would keep this lane red for a reason
+# unrelated to what it guards.
+#
+# The value update of the table is covered by #22162 (the loader installs the rows a
+# weight update transfers). This case must therefore run on a tree that carries that
+# fix; on a tree without it the update either streams the stale checkpoint rows or
+# fails on a missing shard.
 #
 # `full_transfer_matrix=False` keeps the case on the unpacked NPU IPC path only.
 DEEPSEEK_V41_CASE = WeightUpdateModelCase(
-    id="deepseek-v4.1-flash-bf16-6l",
+    id="deepseek-v4.1-flash-engram-6l",
     # Served from the published repo like the V4 lanes (config/tokenizer via HF cache).
     model="deepseek-ai/DeepSeek-V4.1-Flash",
     # Flat keys: ``DeepseekV41Config`` flattens ``text_config`` before vLLM applies
@@ -184,8 +187,17 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
         "n_routed_experts": 8,
         "num_nextn_predict_layers": 0,
         "dspark_noise_token_id": None,
-        # No Engram table: see the scope note above.
-        "engram_layer_ids": [],
+        # One Engram table on layer 1 (a kept, ratio-0 layer), sized down from the
+        # released 384M rows so the payload fits two cards; see the note above.
+        "engram_layer_ids": [1],
+        "engram_vocab_size": 40960,
+        "engram_num_embeddings": [1048576],
+        "engram_rotation_config": {
+            "value_projection_rotated": True,
+            "value_basis": "quarot_global",
+            "key_and_gate_basis": "original",
+            "runtime_delta_rotation": False,
+        },
         "max_position_embeddings": 4096,
         "rope_scaling": {
             "rope_type": "yarn",
@@ -199,7 +211,13 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
         "dtype": "bfloat16",
         "quantization_config": None,
     },
-    extra_server_args=("--tokenizer-mode", "deepseek_v41"),
+    extra_server_args=(
+        "--tokenizer-mode",
+        "deepseek_v41",
+        # Device-resident table: host registration fails on A3.
+        "--engram-config",
+        '{"cpu_offload": false}',
+    ),
     weight_source_factory=_deepseek_v41_weight_source,
 )
 
