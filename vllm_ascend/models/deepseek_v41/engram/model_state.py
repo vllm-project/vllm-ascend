@@ -36,7 +36,7 @@ from vllm_ascend.ops.triton.engram_replayed_slots import (
 )
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
+from vllm_ascend.worker.v2.model_states.default import AscendModelState, PostKVWarmupContext, ReplayAttnMetadata
 
 
 class EngramModelState(AscendModelState):
@@ -117,52 +117,53 @@ class EngramModelState(AscendModelState):
         cacheable_indices = [i for i, spec in enumerate(specs) if is_prefix_cacheable(spec)]
         return max(windows, default=0), cacheable_indices
 
-    def register_replayed_slots_warmup(
-        self,
-        kv_cache_config: KVCacheConfig | None,
-        *,
-        slot_mappings: torch.Tensor | None = None,
-        positions: torch.Tensor | None = None,
-    ) -> bool:
-        """Register ``_pad_v2_replayed_slots_kernel`` for startup JIT warmup.
+    def register_post_kv_warmup(self, context: PostKVWarmupContext) -> int:
+        """Register Engram post-KV Triton kernels for startup JIT warmup.
 
         Covers both local ``slot_mappings`` and PCP ``_global_batch_slot_mappings``
         when present without allocating any device tensors.
         """
+        registered = super().register_post_kv_warmup(context)
         if self._replay_groups is not None:
             replay_window, cacheable_groups = self._replay_groups
             num_groups = cacheable_groups.numel()
-        elif kv_cache_config is not None:
-            replay_window, cacheable_indices = self._compute_replay_group_layout(kv_cache_config)
+        elif context.kv_cache_config is not None:
+            replay_window, cacheable_indices = self._compute_replay_group_layout(context.kv_cache_config)
             num_groups = len(cacheable_indices)
         else:
-            return False
+            return registered
 
         if replay_window <= 0 or num_groups <= 0:
-            return False
+            return registered
 
-        layouts: list[tuple[torch.dtype, int]] = []
+        slot_mappings = getattr(context.block_tables, "slot_mappings", None)
+        positions = getattr(context.input_buffers, "positions", None)
+
+        # ``group_stride`` is marked ``do_not_specialize``, so valid 2D layouts
+        # sharing a dtype map to the same CompileKey and only register once.
+        layouts: dict[torch.dtype, int] = {}
         for candidate in (
             slot_mappings,
             getattr(self.pcp_manager, "_global_batch_slot_mappings", None) if self.pcp_manager is not None else None,
         ):
             if candidate is not None and candidate.ndim >= 2:
-                layout = (candidate.dtype, int(candidate.stride(0)))
-                if layout not in layouts:
-                    layouts.append(layout)
+                group_stride = int(candidate.stride(0))
+                if group_stride > 0 and candidate.dtype not in layouts:
+                    layouts[candidate.dtype] = group_stride
 
         if not layouts:
-            return False
+            return registered
 
         positions_dtype = positions.dtype if positions is not None else torch.int64
-        registered = False
-        for slot_mappings_dtype, group_stride in layouts:
-            registered |= register_pad_v2_replayed_slots_warmup(
-                slot_mappings_dtype=slot_mappings_dtype,
-                group_stride=group_stride,
-                positions_dtype=positions_dtype,
-                replay_window=replay_window,
-                num_groups=num_groups,
+        for slot_mappings_dtype, group_stride in layouts.items():
+            registered += int(
+                register_pad_v2_replayed_slots_warmup(
+                    slot_mappings_dtype=slot_mappings_dtype,
+                    group_stride=group_stride,
+                    positions_dtype=positions_dtype,
+                    replay_window=replay_window,
+                    num_groups=num_groups,
+                )
             )
         return registered
 
