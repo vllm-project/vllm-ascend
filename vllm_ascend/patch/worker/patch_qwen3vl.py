@@ -8,7 +8,7 @@ from vllm.model_executor.models.qwen3_vl import (
     pos_embed_interpolate_native,
 )
 
-from vllm_ascend.ops.helper.qknorm_rope_fusion import maybe_fused_qknorm_rope
+from vllm_ascend.ops.helper.qknorm_rope_fusion import maybe_fused_qknorm_rope, prepare_qknorm_rope_fusion
 from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
 from vllm_ascend.utils import enable_sp
 
@@ -78,6 +78,12 @@ def forward_with_split_qkv_rmsnorm_mrope(self, positions: torch.Tensor, hidden_s
     return output
 
 
+def _prepare_qknorm_rope_after_loading(self) -> None:
+    self._qknorm_rope_fusion_state = prepare_qknorm_rope_fusion(self)
+
+
+Qwen3Attention.process_weights_after_loading = _prepare_qknorm_rope_after_loading
+Qwen3MoeAttention.process_weights_after_loading = _prepare_qknorm_rope_after_loading
 Qwen3Attention.forward = forward_with_split_qkv_rmsnorm_mrope
 Qwen3MoeAttention.forward = forward_with_split_qkv_rmsnorm_mrope
 Qwen3VLForConditionalGeneration._get_deepstack_input_embeds = tensor_parallel_wrap(

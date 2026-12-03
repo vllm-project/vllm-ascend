@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import torch
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.triton_utils import HAS_TRITON
 
@@ -62,8 +63,10 @@ def prepare_qknorm_rope_fusion(attention: torch.nn.Module) -> QKNormRoPEFusionSt
         return None
     if not rotary_emb.is_neox_style or rotary_emb.head_size != head_dim:
         return None
-    if rotary_emb.use_mtp and enable_sp():
-        return None
+    if rotary_emb.use_mtp:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None or enable_sp(vllm_config):
+            return None
     rope_dim = rotary_emb.rotary_dim
     if rope_dim <= 0 or rope_dim > head_dim or rope_dim % 2:
         return None
