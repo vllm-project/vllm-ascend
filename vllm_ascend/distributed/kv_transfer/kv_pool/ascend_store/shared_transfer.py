@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, requires_padded_page_layout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import query_block_hits
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -849,50 +850,58 @@ class SharedPoolTransfer:
         alignment = math.lcm(self.worker.cache_transfer_granularity, *(layout.chunk_size for layout, _ in layouts))
         upper = token_len // alignment * alignment
 
-        def readable(layout, draft, end):
+        def block_keys(layout, draft, end):
             hash_index = end // layout.hash_block_size - 1
             if hash_index >= len(hashes):
-                return False
+                return []
             digest = (
                 draft_block_digest(hashes, hash_index, draft_suffixes)
                 if draft
                 else block_hash_to_str(hashes[hash_index])
             )
             if digest is None:
-                return False
-            keys = [layout.key(shard, digest) for shard in range(layout.store_tp)]
-            return all(self.io.batch_is_exist(keys))
+                return []
+            return [layout.key(shard, digest) for shard in range(layout.store_tp)]
+
+        def readable(layout, draft, end):
+            keys = block_keys(layout, draft, end)
+            return bool(keys) and all(self.io.batch_is_exist(keys))
+
+        config = self.worker.vllm_config.kv_transfer_config
+
+        def attention_bound(layout, draft, limit):
+            ends = range(layout.chunk_size, limit + 1, layout.chunk_size)
+            if config.kv_role != "kv_producer":
+                for end in ends:
+                    if not readable(layout, draft, end):
+                        return (end - 1) // alignment * alignment
+                return limit
+
+            keys_by_block = []
+            for end in ends:
+                keys = block_keys(layout, draft, end)
+                if not keys:  # No hash or known draft lookahead beyond this point.
+                    break
+                keys_by_block.append(keys)
+            max_blocks = int(config.kv_connector_extra_config.get("layerwise_max_transfer_blocks", 0))
+            hits = query_block_hits(self.worker.m_store, keys_by_block, max_blocks)
+            first_miss = hits.index(False) if False in hits else len(hits)
+            return first_miss * layout.chunk_size // alignment * alignment
 
         attention = [(layout, draft) for layout, draft in layouts if not layout.state]
-        checkpoints = [(layout, draft) for layout, draft in layouts if layout.state]
         if self._lookup_executor is None or len(attention) < 2:
             for layout, draft in attention:
-                for end in range(layout.chunk_size, upper + 1, layout.chunk_size):
-                    if not readable(layout, draft, end):
-                        upper = (end - 1) // alignment * alignment
-                        break
+                upper = attention_bound(layout, draft, upper)
         else:
-            bound_lock = threading.Lock()
-
-            def scan_attention(layout, draft):
-                nonlocal upper
-                # A miss in either attention group bounds the usable prefix.
-                for end in range(layout.chunk_size, token_len + 1, layout.chunk_size):
-                    with bound_lock:
-                        if end > upper:
-                            break
-                    if not readable(layout, draft, end):
-                        with bound_lock:
-                            upper = min(upper, (end - 1) // alignment * alignment)
-                        break
-
-            futures = [self._lookup_executor.submit(scan_attention, layout, draft) for layout, draft in attention]
+            futures = [
+                self._lookup_executor.submit(attention_bound, layout, draft, upper) for layout, draft in attention
+            ]
             wait(futures)
-            for future in futures:
-                future.result()
+            upper = min(future.result() for future in futures)
 
         # Recurrent checkpoints are sparse and only the chosen boundary will
         # be loaded. Probe candidates newest first without scanning history.
+        checkpoints = [(layout, draft) for layout, draft in layouts if layout.state]
         for end in range(upper, 0, -alignment):
             if all(readable(layout, draft, end) for layout, draft in checkpoints):
                 return end

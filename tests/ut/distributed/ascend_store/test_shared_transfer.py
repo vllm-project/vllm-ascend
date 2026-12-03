@@ -344,7 +344,7 @@ def test_sparse_state_lookup_requires_an_exact_common_checkpoint(kv_role):
     hashes = [b"a", b"b", b"c"]
     keys = {"kv:" + block_hash_to_str(value) for value in hashes}
     keys.add("state:" + block_hash_to_str(hashes[1]))
-    executor.io.batch_is_exist = lambda requested: [key in keys for key in requested]
+    executor.worker.m_store.batch_is_readable = lambda requested: [key in keys for key in requested]
     assert executor.lookup(12, hashes) == 8  # Missing state at 4 is legal.
     keys.remove("kv:" + block_hash_to_str(hashes[0]))
     assert executor.lookup(12, hashes) == 0  # Missing attention history is not.
@@ -354,7 +354,7 @@ def test_sparse_state_lookup_requires_an_exact_common_checkpoint(kv_role):
 
 
 def test_lookup_only_checks_sparse_checkpoints_at_common_boundaries():
-    executor, _ = transfer(MemoryBackend(), 2, 0, False, False)
+    executor, _ = transfer(MemoryBackend(), 2, 0, False, False, kv_role="kv_producer")
     executor.worker.cache_transfer_granularity = 4
 
     def layout(name, chunk_size, *, state):
@@ -373,16 +373,42 @@ def test_lookup_only_checks_sparse_checkpoints_at_common_boundaries():
     }
     hashes = [bytes([i]) for i in range(6)]
     lookup = MagicMock(side_effect=lambda keys: [key != ("state-b", block_hash_to_str(hashes[5])) for key in keys])
-    executor.io.batch_is_exist = lookup
+    executor.worker.m_store.batch_is_readable = lookup
 
     assert executor.lookup(26, hashes) == 16
-    assert [call.args[0][0] for call in lookup.call_args_list] == [
-        *(("kv", block_hash_to_str(value)) for value in hashes),
-        ("state-a", block_hash_to_str(hashes[5])),
-        ("state-b", block_hash_to_str(hashes[5])),
-        ("state-a", block_hash_to_str(hashes[3])),
-        ("state-b", block_hash_to_str(hashes[3])),
+    assert [call.args[0] for call in lookup.call_args_list] == [
+        [("kv", block_hash_to_str(value)) for value in hashes],
+        [("state-a", block_hash_to_str(hashes[5]))],
+        [("state-b", block_hash_to_str(hashes[5]))],
+        [("state-a", block_hash_to_str(hashes[3]))],
+        [("state-b", block_hash_to_str(hashes[3]))],
     ]
+
+
+@pytest.mark.parametrize(
+    ("suffixes", "expected"), [([11, 22, 33, 44], 12), ([11, 22], 8), ([11, 99, 33, 44], 4), ([], 0)]
+)
+def test_group_lookup_requires_contiguous_mtp_and_common_state(suffixes, expected):
+    backend = MemoryBackend()
+    executor, _ = transfer(backend, 2, 0, False, True, kv_role="kv_producer", mtp=True)
+    target = executor.layouts[0]
+    draft = executor.draft_layouts[0]
+    executor.layouts[1] = SimpleNamespace(
+        chunk_size=4, hash_block_size=2, store_tp=2, state=True, key=lambda shard, digest: (shard, digest)
+    )
+    hashes = [bytes([i]) for i in range(8)]
+    for i, suffix in enumerate([11, 22, 33, 44]):
+        digest = block_hash_to_str(hashes[2 * i + 1])
+        for shard in range(target.store_tp):
+            backend.readable.add(target.key(shard, digest))
+            backend.readable.add(draft.key(shard, f"mtp2_{digest}_{suffix}"))
+        # The final KDA checkpoint is missing one shard.
+        backend.readable.add((0, digest))
+        if i < 3:
+            backend.readable.add((1, digest))
+    # Each 4-token layout block uses the last of its two Core hash blocks.
+    lookahead = [value for suffix in suffixes for value in (0, suffix)]
+    assert executor.lookup(16, hashes, lookahead) == expected
 
 
 def test_parallel_attention_scans_share_prefix_boundary():
@@ -404,15 +430,14 @@ def test_parallel_attention_scans_share_prefix_boundary():
     lock = threading.Lock()
 
     def readable(keys):
-        ((name, digest),) = keys
+        name, _ = keys[0]
         if name in {"first", "second"}:
             with lock:
                 threads.add(threading.get_ident())
-            if digest == block_hash_to_str(hashes[0]):
-                overlap.wait(timeout=3)
-        return [(name, digest) != ("second", block_hash_to_str(hashes[1]))]
+            overlap.wait(timeout=3)
+        return [key != ("second", block_hash_to_str(hashes[1])) for key in keys]
 
-    executor.io.batch_is_exist = readable
+    executor.worker.m_store.batch_is_readable = readable
     try:
         assert executor.lookup(12, hashes) == 4
         assert len(threads) == 2 and threads == initialized
@@ -420,25 +445,29 @@ def test_parallel_attention_scans_share_prefix_boundary():
         executor.close()
 
 
-def test_producer_lookup_checks_each_block_and_requires_every_shard():
+@pytest.mark.parametrize(("max_blocks", "batch_sizes"), [(0, [130]), (32, [64, 64, 2])])
+def test_producer_lookup_batches_blocks_and_requires_every_shard(max_blocks, batch_sizes):
     executor, _ = transfer(MemoryBackend(), 2, 0, False, True, kv_role="kv_producer")
     executor.layouts = {
         0: SimpleNamespace(
             chunk_size=4, hash_block_size=4, store_tp=2, state=False, key=lambda shard, digest: (shard, digest)
         ),
     }
+    executor.worker.vllm_config.kv_transfer_config.kv_connector_extra_config["layerwise_max_transfer_blocks"] = (
+        max_blocks
+    )
     hashes = [i.to_bytes(2, "big") for i in range(65)]
     missing = (1, block_hash_to_str(hashes[34]))
     lookup = MagicMock(side_effect=lambda keys: [key != missing for key in keys])
-    executor.io.batch_is_exist = lookup
+    executor.worker.m_store.batch_is_readable = lookup
 
     assert executor.lookup(260, hashes) == 136
-    assert [len(call.args[0]) for call in lookup.call_args_list] == [2] * 35
+    assert [len(call.args[0]) for call in lookup.call_args_list] == batch_sizes
 
     lookup.reset_mock(side_effect=True)
     lookup.side_effect = lambda keys: [True] * len(keys)
     assert executor.lookup(260, hashes) == 260
-    assert [len(call.args[0]) for call in lookup.call_args_list] == [2] * 65
+    assert [len(call.args[0]) for call in lookup.call_args_list] == batch_sizes
 
 
 def test_state_plans_skip_null_history_and_load_only_final_checkpoint():
