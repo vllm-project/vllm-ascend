@@ -571,6 +571,7 @@ def _make_prefill_case(
     impl = sfa_hisparse.AscendHiSparseImpl.__new__(sfa_hisparse.AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = c8
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.index_group_index = 8, 4, 0
+    impl.sfa_qsfa_packed_kv_head_dim = row_width
 
     backing = torch.zeros(offset_rows + pages * stride_rows, row_width, dtype=dtype)
     cache_view = torch.as_strided(

@@ -1061,12 +1061,14 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
 
 def test_cold_mixed_prefill_uses_valid_table_for_padded_rows(prefill_mask_builder):
     metadata = prefill_mask_builder([0, 1, 2, 4], 5, num_decodes=2)
+    metadata.hisparse_for_capture = False
     metadata.prefill.host_staging_plan = NS(block_size=128)
     staged = torch.empty((1, 128, 1))
     staged_table = torch.tensor([[1]], dtype=torch.int32)
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = False
     impl.index_group_index = 0
+    impl.qk_rope_head_dim = 64
     impl.index_group = NS(
         set_logical_topk_ready=lambda _: None,
         physical_kv_cache=lambda _: staged,
