@@ -23,6 +23,7 @@ from vllm_ascend.patch.platform.patch_mamba_block_aligned_split import (
     _mamba_block_aligned_split,
     _original_mamba_block_aligned_split,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _scheduler(
@@ -44,6 +45,7 @@ def _scheduler(
     return SimpleNamespace(
         vllm_config=SimpleNamespace(
             kv_transfer_config=kv_transfer_config,
+            speculative_config=None,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(),
                 hf_text_config=SimpleNamespace(**indexer_config),
@@ -128,8 +130,8 @@ def test_kv_both_cold_prefill_retains_mamba_boundary_split():
         num_new_tokens=4800,
     )
 
-    # 4800 rounds down to 4608; EAGLE keeps one 384-token verifier block.
-    assert result == 4224
+    # Release drops one verifier block. Native lookup uses the hash boundary.
+    assert result == (4224 if vllm_version_is("0.34.0") else 4608)
 
 
 def test_producer_splits_window_after_external_cache_hit():
@@ -191,7 +193,7 @@ def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
         num_new_tokens=100,
     )
 
-    assert result == 36
+    assert result == (36 if vllm_version_is("0.34.0") else 100)
 
 
 def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():
@@ -216,6 +218,25 @@ def test_sparse_index_kpool_pd_consumer_still_preserves_verifier_window():
     )
 
     assert result == 8
+
+
+@pytest.mark.parametrize(
+    ("has_internal_checkpoint", "checkpoint_alignment", "expected_tokens"),
+    [(False, 1, 32), (True, 1, 33), (True, 64, 32)],
+)
+def test_consumer_uses_internal_checkpoint_only_when_export_is_valid(
+    has_internal_checkpoint, checkpoint_alignment, expected_tokens
+):
+    scheduler = _scheduler(is_kv_consumer=True)
+    scheduler.block_size = scheduler.cache_config.block_size = scheduler.hash_block_size = 16
+    scheduler.use_eagle = scheduler.use_eagle_block_drop = False
+    scheduler.mamba_has_prefill_checkpoint_blocks = has_internal_checkpoint
+    scheduler.mamba_prefill_checkpoint_alignment = checkpoint_alignment
+    request = _request(num_computed_tokens=16, num_prompt_tokens=49, num_tokens=49)
+
+    # A valid backend checkpoint exports state at 48 inside this final query.
+    # Without that export, scheduling must stop at 48 before the final token.
+    assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=33) == expected_tokens
 
 
 def test_patch_is_registered_with_upstream_signature():
@@ -243,6 +264,7 @@ def _fake_original_recording(observed: dict):
 
 
 def test_producer_clears_drop_knobs_around_upstream_call(monkeypatch):
+    monkeypatch.setattr(mod, "vllm_version_is", lambda _: True)
     observed: dict[str, bool | None] = {}
     monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _fake_original_recording(observed))
     scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True)
@@ -256,6 +278,7 @@ def test_producer_clears_drop_knobs_around_upstream_call(monkeypatch):
 
 
 def test_standalone_clears_drop_knobs_around_upstream_call(monkeypatch):
+    monkeypatch.setattr(mod, "vllm_version_is", lambda _: True)
     observed: dict[str, bool | None] = {}
     monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _fake_original_recording(observed))
     scheduler = _scheduler(is_kv_consumer=None)
@@ -312,3 +335,24 @@ def test_producer_handles_missing_drop_attributes(monkeypatch):
     assert result == 42
     assert not hasattr(scheduler, "use_eagle")
     assert not hasattr(scheduler, "use_eagle_block_drop")
+
+
+@pytest.mark.parametrize(
+    ("start", "prompt", "width", "expected"),
+    [
+        (11776, 14757, 2981, 2944),  # Save the fifth page before the suffix.
+        (11776, 14720, 2944, 2944),  # The previous replay checkpoint is already available.
+        (14720, 14757, 37, 37),  # Finish prefill after materializing its checkpoint.
+        (14756, 14757, 6, 6),  # Preserve the speculative verifier window.
+    ],
+)
+@pytest.mark.parametrize("backend", ["mooncake", "memcache"])
+def test_sparse_ascend_store_materializes_bulk_replay_checkpoint(start, prompt, width, expected, backend):
+    scheduler = _scheduler(is_kv_consumer=True, is_kv_producer=True, uses_sparse_index_kpool=True)
+    transfer = scheduler.vllm_config.kv_transfer_config
+    transfer.kv_connector = "AscendStoreConnector"
+    transfer.kv_role = "kv_both"
+    transfer.get_from_extra_config = {"backend": backend}.get
+    scheduler.block_size = 2944
+    request = _request(num_computed_tokens=start, num_prompt_tokens=prompt, num_tokens=prompt)
+    assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=width) == expected

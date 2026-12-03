@@ -38,8 +38,11 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     # Per layer: 0 for non-indexer caches, 1 for unreplicated indexers,
     # >1 for replicated indexers. Distinct from kernel blocks per scheduler page.
     indexer_replication_sizes: list[int]
+    dcp_sharded: list[bool]
     local_ip: str = ""
     handshake_port: int = 0
+    hisparse_host_layers: tuple[str, ...] = ()
+    hisparse_shared_host: bool = False
 
     def __post_init__(self) -> None:
         if self.cp_kv_cache_interleave_size <= 0:
@@ -52,6 +55,7 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
         per_layer_fields: tuple[tuple[str, Sequence[object]], ...] = (
             ("layer_block_sizes", self.layer_block_sizes),
             ("group_indices", self.group_indices),
+            ("dcp_sharded", self.dcp_sharded),
             ("kv_caches_base_addr", self.kv_caches_base_addr),
             ("block_strides", self.block_strides),
             ("block_lens", self.block_lens),
@@ -117,8 +121,10 @@ class MooncakePPTransferMetadata:
     block_lens: list[list[int]]
     block_shapes: list[list[tuple[int, ...]]]
     block_size_scales: list[list[int]]
+    dcp_sharded: list[bool]
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
     indexer_replication_sizes: list[int]
+    hisparse_host_layers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -151,6 +157,43 @@ class ReqMeta:
     remote_request_id: str
     remote_num_prompt_tokens: int
     local_full_block_ids: BlockIds
+    do_virtual: bool = False
+
+
+@dataclass(frozen=True)
+class PushReqMeta:
+    """D allocation snapshot, installed before consuming completion messages."""
+
+    request_id: str
+    local_block_ids: tuple[tuple[int, ...], ...]
+    num_computed_tokens: int
+    num_external_tokens: int
+    do_virtual: bool = False
+
+
+@dataclass(frozen=True)
+class PushSendReqMeta:
+    """P source blocks and the prefill range scheduled for this step.
+
+    num_computed_tokens includes the cached prefix. Locally resident prefixes
+    are ready immediately; external prefixes and new tokens need layer events.
+    """
+
+    # Full D request ID, also used by completion messages.
+    request_id: str
+    local_block_ids: tuple[tuple[int, ...], ...]
+    num_prompt_tokens: int
+    num_computed_tokens: int
+    num_scheduled_tokens: int
+    remote_engine_id: str
+    remote_host: str
+    remote_port: int
+    remote_block_ids: tuple[tuple[int, ...], ...]
+    remote_num_computed_tokens: int
+    remote_num_external_tokens: int
+    remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
+    # External prefix adopted on P, distinct from D's requested transfer range.
+    num_external_tokens: int = 0
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -158,6 +201,12 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
     def __init__(self) -> None:
         self.requests: dict[str, ReqMeta] = {}
+        self.push_requests: dict[str, PushReqMeta] = {}
+        self.push_send_requests: dict[str, PushSendReqMeta] = {}
+        # P request ID -> D completion routing, including pre-dispatch aborts.
+        self.push_aborted_requests: dict[str, dict[str, Any]] = {}
+        # D request ID -> whether the failed metaserver call never dispatched P.
+        self.push_failed_requests: dict[str, bool] = {}
         self.requests_to_send: dict[str, float] = {}
         self.reqs_in_batch: set[str] = set()
 
@@ -182,6 +231,49 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_request_id=kv_transfer_params["remote_request_id"],
             remote_num_prompt_tokens=kv_transfer_params["remote_num_prompt_tokens"],
             local_full_block_ids=local_full_block_ids or tuple(),
+            do_virtual=kv_transfer_params.get("do_virtual", False),
+        )
+
+    def add_new_push_req(
+        self,
+        request_id: str,
+        local_block_ids: BlockIds,
+        num_external_tokens: int,
+        kv_transfer_params: dict[str, Any],
+    ) -> None:
+        self.push_requests[request_id] = PushReqMeta(
+            request_id=request_id,
+            local_block_ids=tuple(tuple(group) for group in local_block_ids),
+            num_computed_tokens=kv_transfer_params["num_computed_tokens"],
+            num_external_tokens=num_external_tokens,
+            do_virtual=kv_transfer_params.get("do_virtual", False),
+        )
+
+    def add_new_push_send_req(
+        self,
+        request_id: str,
+        local_block_ids: BlockIds,
+        num_prompt_tokens: int,
+        num_computed_tokens: int,
+        num_scheduled_tokens: int,
+        kv_transfer_params: dict[str, Any],
+        num_external_tokens: int = 0,
+    ) -> None:
+        """Snapshot one scheduled P chunk for the layerwise worker."""
+        self.push_send_requests[request_id] = PushSendReqMeta(
+            request_id=kv_transfer_params["remote_request_id"],
+            local_block_ids=tuple(tuple(group) for group in local_block_ids),
+            num_prompt_tokens=num_prompt_tokens,
+            num_computed_tokens=num_computed_tokens,
+            num_scheduled_tokens=num_scheduled_tokens,
+            num_external_tokens=num_external_tokens,
+            remote_engine_id=kv_transfer_params["remote_engine_id"],
+            remote_host=kv_transfer_params["remote_host"],
+            remote_port=kv_transfer_params["remote_port"],
+            remote_block_ids=tuple(tuple(group) for group in kv_transfer_params["remote_block_ids"]),
+            remote_num_computed_tokens=kv_transfer_params["remote_num_computed_tokens"],
+            remote_num_external_tokens=kv_transfer_params["remote_num_external_tokens"],
+            remote_worker_addresses=tuple(tuple(worker) for worker in kv_transfer_params["remote_worker_addresses"]),
         )
 
 
@@ -192,5 +284,7 @@ __all__ = [
     "MooncakeTPTransferMetadata",
     "MooncakeTransferMetadata",
     "MooncakeTransferMetadataGroups",
+    "PushReqMeta",
+    "PushSendReqMeta",
     "ReqMeta",
 ]

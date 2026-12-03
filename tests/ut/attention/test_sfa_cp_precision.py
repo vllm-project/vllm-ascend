@@ -21,7 +21,7 @@ def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
     impl._sharded_indexer = False
     impl.dcp_size = 2
     impl.dcp_rank = rank
-    impl._dcp_interleave_size = interleave_size
+    impl.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=interleave_size))
     impl._dcp_index_topk = 8
     impl.qk_rope_head_dim = 1
     return impl
@@ -111,7 +111,9 @@ def test_sfa_query_prep_propagates_triton_failure(query_prep):
 def test_sfa_dcp_sparse_indices_are_compacted_per_owner_rank() -> None:
     replicated_indices = torch.tensor([[0, 2, 1, 3, 4, 6, -1, 5]], dtype=torch.int32)
 
-    rank0 = _make_impl(0)._remap_sparse_indices(replicated_indices)
+    impl = _make_impl(0, interleave_size=1)
+    impl.vllm_config.parallel_config.cp_kv_cache_interleave_size = 2
+    rank0 = impl._remap_sparse_indices(replicated_indices)
     rank1 = _make_impl(1)._remap_sparse_indices(replicated_indices)
 
     torch.testing.assert_close(
@@ -138,7 +140,9 @@ def test_sfa_consumes_shared_local_topk_without_second_remap(local_output):
     expected = impl._remap_sparse_indices(global_ids)
     impl._update_indexcache_topk_indices(expected if local_output else global_ids)
     shared = impl._get_indexcache_topk_indices(1)
-    metadata = SimpleNamespace(dcp_context=SimpleNamespace(gather_context=object(), seq_lens=None, block_table=None))
+    metadata = SimpleNamespace(
+        dcp_context=SimpleNamespace(gather_context=object(), seq_lens=None, block_table=None, kv_gather_block_ids=None)
+    )
     output = torch.ones(1, 2, 4)
     with (
         patch.object(impl, "_has_prefill", return_value=False),
@@ -211,7 +215,16 @@ def test_sfa_custom_op_passes_optional_lse_to_combine():
         actual = kernels.dcp_a2a_fused(output, lse, 1, 1, "", return_lse=True)
     assert actual is expected
     combine.assert_called_once_with(
-        output, lse, 1, 1, scatter_group=None, pcp_group=None, return_lse=True, defer_combine=False, softmax_sum=None
+        output,
+        lse,
+        1,
+        1,
+        scatter_group=None,
+        pcp_group=None,
+        return_lse=True,
+        defer_combine=False,
+        softmax_sum=None,
+        output_mask=None,
     )
 
 
@@ -294,6 +307,7 @@ def test_nope_dcp_prefill_gathers_one_latent_cache_at_logical_page_size(dtype):
     cache = torch.arange(2 * 256 * 8).reshape(2, 256, 1, 8).to(dtype)
     blocks = torch.tensor([3, 1], dtype=torch.int64)
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.num_actual_tokens = 2
     metadata.num_prefills = 1
     metadata.pcp_has_global_prefill = False
     metadata.block_size = 128
@@ -369,6 +383,7 @@ def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pc
             split_sizes=(8,) if prefill else (8, 0),
         ),
         kv_gather_block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+        kv_gather_block_ids=torch.arange(2) if prefill else None,
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         seq_lens=lengths,
     )
@@ -460,7 +475,9 @@ def test_dcp_prefill_consumes_gather_once_for_prefetched_and_direct_attention(tu
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.num_prefills = 1
     metadata.pcp_has_global_prefill = False
-    metadata.dcp_context = SimpleNamespace(gather_context=None, kv_gather_block_table=torch.tensor([[0, 1]]))
+    metadata.dcp_context = SimpleNamespace(
+        gather_context=None, kv_gather_block_table=torch.tensor([[0, 1]]), kv_gather_block_ids=torch.arange(2)
+    )
     failure = RuntimeError("injected gather wait failure")
 
     def wait():
