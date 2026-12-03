@@ -929,6 +929,17 @@ def runtime(builders, monkeypatch):
 
             def gather(value, dim):
                 events.append("cache_gather")
+                if value.dtype == torch.uint8:
+                    cache_rows = []
+                    for peer in peers:
+                        latent = peer[:, : attn.head_dim].to(torch.bfloat16)
+                        key, scale = attn.indexer.quantize_keys(latent)
+                        cache_rows.append(
+                            torch.cat(
+                                (latent.view(torch.uint8), key.view(torch.uint8), scale.view(torch.uint8)), dim=-1
+                            )
+                        )
+                    return torch.cat(cache_rows, dim=dim)
                 if value.shape[-1] == attn.head_dim:
                     return torch.cat([peer[:, : attn.head_dim] for peer in peers], dim=dim).to(value.dtype)
                 # Each request fits in the ring, so C2 sends every owned row.
@@ -1008,14 +1019,17 @@ class TestPCPBatchLifecycle:
 
     @pytest.mark.parametrize("ratio", [1, 2])
     @pytest.mark.parametrize("full_graph", [False, True])
-    def test_compressed_cache_rope_follows_restored_rows(self, monkeypatch, ratio, full_graph):
+    def test_packed_compressed_cache_rope_follows_restored_rows(self, monkeypatch, ratio, full_graph):
         cos = torch.arange(16).reshape(4, 1, 1, 4).float()
         sin = -cos
         local_swa = dsa_v41_cp.AscendDSAV41PCPMetadata.__new__(dsa_v41_cp.AscendDSAV41PCPMetadata)
         local_swa.local_num_tokens_after_padding = 2
         local_swa.hidden_restore_idx = torch.tensor([0, 2, 3, 0] if full_graph else [0, 2, 3])
         local_metadata = SimpleNamespace(swa=local_swa)
-        cache = SimpleNamespace(slot_mapping=torch.tensor([[1, 0], [1, 1], [1, 2], [-1, -1]]))
+        cache = SimpleNamespace(
+            slot_mapping=torch.tensor([[1, 0], [1, 1], [1, 2], [-1, -1]]),
+            flat_slot_mapping=torch.tensor([4, 5, 6, -1]),
+        )
         global_metadata = SimpleNamespace(
             swa=SimpleNamespace(num_actual_tokens=3, num_input_tokens=4),
             rope=lambda name, count: (cos[:count], sin[:count]),
@@ -1037,6 +1051,7 @@ class TestPCPBatchLifecycle:
 
         attn = SimpleNamespace(
             compressor=torch.nn.Identity(),
+            packed_cache_ops=SimpleNamespace(write_attention_cache=lambda *args, **kwargs: None),
             rotary_emb=SimpleNamespace(layername=LAYER),
             indexer=SimpleNamespace(update_keys=lambda value, slots, cos, sin: check_rope(value, cos, sin)),
             long_kv_cache=SimpleNamespace(kv_cache=object()),
@@ -1230,7 +1245,7 @@ class TestPCPBatchLifecycle:
         monkeypatch.setattr(
             dsa_cp.dsa_v1.torch_npu,
             "npu_dynamic_quant",
-            lambda x, **kwargs: (x, torch.ones(x.shape[0])),
+            lambda x, **kwargs: (x.to(torch.int8), torch.ones(x.shape[0])),
             raising=False,
         )
         for scenario in ("prefill", "decode", "dummy", "mixed", "empty", "decode"):
