@@ -134,6 +134,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
     _explicit_muls_add: bool = False
+    # The value the router's gating kernel was constructed with; ``None`` when
+    # the router does not take a routed_scaling_factor at all.
+    _router_routed_scaling_factor: float | None = None
 
     def __init__(
         self,
@@ -186,6 +189,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
+        # The gating kernel takes routed_scaling_factor as an argument, so a
+        # factor owned by the runner can be applied inside the kernel instead
+        # of by a separate multiply on topk_weights (see forward). Snapshot
+        # the construction-time value so the hand-off never accumulates.
+        self._router_routed_scaling_factor = getattr(router, "routed_scaling_factor", None)
 
         self.moe_config.tp_group = get_tp_group()
         self.moe_config.dp_group = get_dp_group()
@@ -269,15 +277,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if shared_experts_input is None and not raw_latent_input:
             hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
 
-        if self._megamoe_shared_expert_fused:
-            # The runner owns the effective routed_scaling_factor (with
-            # apply_routed_scale_to_output=True the router and the
-            # routed-experts layer both hold 1.0). MegaMoe combines routed +
-            # shared inside the operator, so the factor must be folded into
-            # the topk weights by the comm implementation; plumb it down
-            # through the routed-experts layer, which is the only module the
-            # comm implementation sees.
-            self.routed_experts.ascend_megamoe_fold_scale = self.routed_scaling_factor
+        self._sync_router_routed_scaling_factor(self._megamoe_shared_expert_fused)
 
         if raw_latent_input:
             # Keep the projection and its stream events inside the same opaque
@@ -346,6 +346,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
     def _maybe_fused_muls_add(self, shared_output: torch.Tensor | None, fused_output: torch.Tensor) -> torch.Tensor:
         """Combine expert outputs, using fused scale/add where supported."""
+        # When MegaMoe fused the shared expert, the factor was already handed
+        # to the gating kernel by ``_sync_router_routed_scaling_factor`` and
+        # applied to the topk weights, so its output already is the final MoE
+        # result; scaling here would wrongly scale the shared-expert
+        # contribution too.
         if not self._megamoe_shared_expert_fused:
             # FP16 must use the existing overflow-safe scaling of the shared output.
             if (
@@ -369,6 +374,39 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
 
         return result
+
+    def _sync_router_routed_scaling_factor(self, megamoe_shared_fused: bool) -> None:
+        """Point the router at the routed_scaling_factor this step must apply.
+
+        The gating kernel accepts the factor as an argument, so a scale owned
+        by the runner can be applied inside the kernel instead of by a
+        standalone multiply on ``topk_weights``. That is what MegaMoe needs:
+        it combines routed and shared inside the operator, so the factor has
+        to be on the topk weights before the call and must not be applied to
+        the operator output.
+
+        Exactly one of the router and the runner holds the factor (the other
+        is 1.0), so the product below keeps the total scale unchanged for
+        every ``routed_scale_mode``. The value is recomputed from the
+        construction-time snapshot on every step, so a runtime fallback out of
+        shared fusion restores the router instead of double-scaling.
+        """
+        base = self._router_routed_scaling_factor
+        if base is None:
+            # The router has no gating-kernel scale; the comm-layer fold keeps
+            # handling the factor (see ``ascend_megamoe_fold_scale``).
+            if megamoe_shared_fused:
+                self.routed_experts.ascend_megamoe_fold_scale = self.routed_scaling_factor
+            return
+        if megamoe_shared_fused:
+            # The gating kernel now applies the factor, so there is nothing
+            # left for the comm layer to fold into the topk weights.
+            self.routed_experts.ascend_megamoe_fold_scale = 1.0
+            effective = base * self.routed_scaling_factor
+        else:
+            effective = base
+        if self.router.routed_scaling_factor != effective:
+            self.router.routed_scaling_factor = effective
 
     def _combine_shared_and_routed_output(
         self,
