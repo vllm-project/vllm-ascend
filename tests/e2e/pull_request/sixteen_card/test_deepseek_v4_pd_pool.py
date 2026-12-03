@@ -117,6 +117,9 @@ def _pool_config() -> MooncakeKVPoolConfig:
         },
         master_port=get_open_port(),
         metrics_port=get_open_port(),
+        # Official DeepSeek-V PD pooling master flag: keep slow-compiling
+        # workers registered during the multi-minute engine startup.
+        master_extra_args=["--client_ttl=120"],
     )
 
 
@@ -234,6 +237,20 @@ def _pd_deployment(use_pool: bool, case_name: str):
         if use_pool:
             pool = stack.enter_context(SingleNodeMooncakeManager(_pool_config(), case_name))
             pool_envs.update(pool.server_envs)
+            # The official A3 mooncake-store PD templates set these transport
+            # resources on every engine: ASCEND_GLOBAL_RESOURCE_CONFIG routes
+            # the AscendStore mooncake backend to a store-owned TransferEngine
+            # (store.register_buffer) instead of the shared global_te - without
+            # it, the pool child's buffer registration collides with the
+            # transfer child's on the same engine and the decoder-side pull
+            # fails on every rank (Mooncake transfer failed, ret: -1; CI
+            # rounds 6-8, including with the decoder pool-free).
+            pool_envs.update(
+                {
+                    "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+                    "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.protocol_desc":["uboe:device"]}',
+                }
+            )
         # Only the prefiller hosts the pool child, so only it needs the pool
         # service environment; the decoder stays identical to the control leg.
         stack.enter_context(
