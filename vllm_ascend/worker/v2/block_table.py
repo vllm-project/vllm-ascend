@@ -33,6 +33,8 @@ class AscendBlockTables(BlockTables):
     # granularity and kernel-block mapping belongs to AttentionGroup.
 
     block_sizes_tensor: torch.Tensor
+    packed_slots = None
+    draft_packed_slots = None
 
     def __init__(
         self,
@@ -93,6 +95,15 @@ class AscendBlockTables(BlockTables):
         # AttentionGroup owns the kernel-granularity mapping.
         return super().append_block_ids(req_index, new_block_ids, overwrite)
 
+    def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
+        # Upstream fills the raw tensor directly. Dummy builds initialize the
+        # graph-visible packed addresses through the ordinary metadata builder.
+        if self.packed_slots is not None:
+            self.packed_slots.invalidate()
+        if self.draft_packed_slots is not None:
+            self.draft_packed_slots.invalidate()
+        return super().get_dummy_slot_mappings(num_tokens)
+
     def compute_slot_mappings(
         self,
         idx_mapping: torch.Tensor,
@@ -107,6 +118,11 @@ class AscendBlockTables(BlockTables):
         if num_groups == 0:
             return slot_mappings[:, :num_tokens_padded]
         slot_mapping_enabled = self.slot_mapping_enabled
+        packed = self.packed_slots if out is None else None
+        if out is not None and self.packed_slots is not None:
+            self.packed_slots.invalidate()
+        if self.draft_packed_slots is not None:
+            self.draft_packed_slots.invalidate()
         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
             slot_mappings.shape[1],
             idx_mapping,
@@ -126,5 +142,10 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
+            PACKED_LAYOUTS=packed.descriptors if packed is not None else None,
+            packed_rows=num_tokens_padded if packed is not None else 0,
+            WRITE_PACKED=packed is not None,
         )
+        if packed is not None:
+            packed.batch.publish(query_start_loc, positions, num_reqs, num_tokens_padded)
         return slot_mappings[:, :num_tokens_padded]

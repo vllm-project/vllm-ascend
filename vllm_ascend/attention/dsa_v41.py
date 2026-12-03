@@ -915,6 +915,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        self._producer_slots = None
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -1197,6 +1198,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}"
             prepared_slots = self.common_v41_metadata.get(slot_key)
             prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
+            produced = getattr(self, "_producer_slots", None)
+            if prepared_slots is None and produced is not None:
+                if produced.matches(common, req, kwargs.get("skip_ring_state_update", False)):
+                    prepared_slots = produced.coordinates[: req.num_input_tokens]
+                    prepared_flat_slots = produced.flat[: req.num_input_tokens]
+                else:
+                    # The fallback will overwrite the very same captured storage.
+                    produced.batch.num_rows = 0
             if prepared_slots is None or prepared_flat_slots is None:
                 active_slots = common.slot_mapping[: req.num_input_tokens]
                 if self._uses_a5_packed_cache and active_slots.device.type == "npu":

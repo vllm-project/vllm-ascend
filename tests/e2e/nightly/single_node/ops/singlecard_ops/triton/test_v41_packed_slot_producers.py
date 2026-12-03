@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_slot_mapping
+from vllm_ascend.worker.v2.block_table import AscendBlockTables
+from vllm_ascend.worker.v2.packed_slots import PackedSlotPlan
+
+
+def make_builders(layouts, capacity):
+    groups = []
+    builders = []
+    for page, ratio in layouts:
+        builder = object.__new__(AscendDSAV41MetadataBuilder)
+        builder._cache_kind = "swa" if ratio == 1 else "long_kv"
+        builder.kv_cache_spec = SimpleNamespace(num_states=page, tokens_per_state=ratio)
+        builder._uses_a5_packed_cache = True
+        builder._slot_mapping_2d = torch.full((capacity, 2), -1, dtype=torch.int32, device="npu")
+        builder._flat_slot_mapping = torch.full((capacity,), -1, dtype=torch.int64, device="npu")
+        builder._device_backend = SimpleNamespace(build_packed_cache_slot_mapping=build_packed_cache_slot_mapping)
+        groups.append([SimpleNamespace(get_metadata_builder=lambda index, b=builder: b)])
+        builders.append(builder)
+    return groups, builders
+
+
+def target_case(req_count=8, rows_per_req=4, capacity=512, groups=13):
+    device = "npu"
+    raw = torch.full((groups, capacity), -1, dtype=torch.int32, device=device)
+    blocks = object.__new__(AscendBlockTables)
+    blocks.num_kv_cache_groups = groups
+    blocks.slot_mappings = raw
+    host_tables = [
+        torch.arange(req_count * 8, dtype=torch.int32).reshape(req_count, 8) + 37 * i + 1 for i in range(groups)
+    ]
+    block_tables = [t.to(device) for t in host_tables]
+    blocks.block_table_ptrs = torch.tensor([t.data_ptr() for t in block_tables], dtype=torch.uint64, device=device)
+    blocks.block_table_strides = torch.full((groups,), 8, dtype=torch.int64, device=device)
+    blocks.block_sizes_tensor = torch.full((groups,), 128, dtype=torch.int32, device=device)
+    blocks.cp_rank, blocks.cp_size, blocks.cp_interleave = 0, 1, 1
+    blocks.slot_mapping_enabled = torch.ones(groups, dtype=torch.bool, device=device)
+    blocks.dcp_sharded = blocks.slot_mapping_enabled
+    blocks._triton_block_size, blocks._block_table_window_size = 1024, 16
+    layouts = [(128 if i % 3 else 64, 1 if i % 3 else 2) for i in range(groups)]
+    attn, builders = make_builders(layouts, capacity)
+    plan = PackedSlotPlan.bind(attn, raw)
+    blocks.packed_slots = plan
+    idx = torch.arange(req_count, dtype=torch.int32, device=device)
+    loc_cpu = torch.arange(req_count + 1, dtype=torch.int32) * rows_per_req
+    loc = loc_cpu.to(device)
+    positions = (torch.arange(capacity, dtype=torch.int64, device=device) % rows_per_req + 126).contiguous()
+    return SimpleNamespace(**locals())
+
+
+def addresses(flat, page):
+    pages = torch.where(flat >= 0, flat // page, -1)
+    rows = torch.where(flat >= 0, flat % page, -1)
+    return torch.stack((pages, rows), dim=-1).int()
+
+
+def check(case, num_rows, skip=False):
+    host_idx = case.idx.cpu().tolist()
+    positions = case.positions[:num_rows].cpu()
+    loc = case.loc.cpu().tolist()
+    for gid, ((page, ratio), b) in enumerate(zip(case.layouts, case.builders)):
+        b.common_v41_metadata = {}
+        common = SimpleNamespace(
+            slot_mapping=case.raw[gid, :num_rows], query_start_loc=case.loc, query_start_loc_cpu=case.loc_cpu
+        )
+        meta = SimpleNamespace(
+            cache_kind=b._cache_kind,
+            is_compressor_state=False,
+            storage_block_size=page,
+            compress_ratio=ratio,
+            positions=case.positions,
+            num_input_tokens=num_rows,
+            num_actual_reqs=case.req_count,
+            num_actual_tokens=loc[-1],
+        )
+        b._build_cache_slots(common, meta, skip_ring_state_update=skip)
+        # This checks the existing metadata consumer and its graph-visible addresses.
+        assert meta.slot_mapping.data_ptr() == b._slot_mapping_2d[:num_rows].data_ptr()
+        assert meta.flat_slot_mapping.data_ptr() == b._flat_slot_mapping[:num_rows].data_ptr()
+        raw_ref = torch.full((num_rows,), -1, dtype=torch.int64)
+        for j, req in enumerate(host_idx):
+            if req < 0 or not bool(case.blocks.slot_mapping_enabled[gid].cpu()):
+                continue
+            lo, hi = loc[j : j + 2]
+            ps = positions[lo:hi]
+            raw_ref[lo:hi] = case.host_tables[gid][req, ps // 128].long() * 128 + ps % 128
+        torch.testing.assert_close(case.raw[gid, :num_rows].cpu().long(), raw_ref)
+        ref = (
+            raw_ref
+            if ratio == 1
+            else torch.where((raw_ref >= 0) & (raw_ref % 2 == 1) & (positions % 2 == 1) & (not skip), raw_ref // 2, -1)
+        )
+        torch.testing.assert_close(meta.flat_slot_mapping.cpu(), ref)
+        torch.testing.assert_close(meta.slot_mapping.cpu(), addresses(ref, page))
+
+
+def test_groups_replay_and_metadata_fallback():
+    c = target_case()
+    visible = 48
+    calls = lambda: c.blocks.compute_slot_mappings(c.idx, c.loc, c.positions, visible)
+    calls()
+    check(c, visible)
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g):
+        calls()
+    for start, rejected, dummy in [(127, 1, 1), (255, 2, 0), (126, 3, 4)]:
+        c.idx.copy_(torch.arange(c.req_count, dtype=torch.int32, device="npu"))
+        c.idx[dummy] = -1
+        c.loc_cpu = torch.arange(c.req_count + 1, dtype=torch.int32) * (4 - rejected)
+        c.loc.copy_(c.loc_cpu)
+        c.positions.copy_(torch.arange(c.capacity, device="npu") % (4 - rejected) + start)
+        g.replay()
+        torch.npu.synchronize()
+        check(c, visible)
+    c.blocks.slot_mapping_enabled[1] = False
+    g.replay()
+    torch.npu.synchronize()
+    check(c, visible)
+    check(c, visible, skip=True)
+    c.blocks.get_dummy_slot_mappings(visible)
+    assert all(p.batch.num_rows == 0 for p in c.plan.groups)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 256])
+def test_padded_prefix_only(rows):
+    c = target_case(req_count=1, rows_per_req=1, capacity=320, groups=2)
+    if rows == 0:
+        c.loc.zero_()
+        c.loc_cpu.zero_()
+    c.blocks.compute_slot_mappings(c.idx, c.loc, c.positions, rows)
+    check(c, rows)
