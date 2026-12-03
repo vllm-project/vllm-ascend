@@ -38,7 +38,7 @@ across requests.
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Supports PCP (prefill and decode request sharding). DCP and external P/D transport are outside the current support scope. |
+| Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
@@ -89,6 +89,12 @@ For a `MultiConnector` configuration, put `transfer_backend` in the
 `HiSparseConnector` child's extra configuration. This setting selects
 the private Host allocator. Omitting it uses native ACL Host-memory registration.
 
+For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnector` with `MooncakeConnectorV2` on Decode.
+On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
+`kv_connector_extra_config`. By default, Decode pulls KV. Set `use_layerwise` to `true`
+on both endpoints to push each layer from Prefill as it becomes ready, and use the
+[D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
@@ -123,7 +129,7 @@ See [KV Cache Pool](kv_cache_pool_ascend_store.md) for MemCache setup and
 [AscendStore settings](#ascendstore-settings) for the required options.
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
-Mooncake support is deferred pending a fix for
+The Mooncake storage backend for AscendStore is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
 
 If the Hub revision resolver is unavailable, pin the checkpoint commit when sharing
@@ -162,14 +168,17 @@ A request served from the local prefix cache may leave both counters unchanged.
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select main and Indexer KV formats independently from model-weight quantization. |
+| `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
 
 ### AscendStore settings
+
+For whole-block caching in a single Prefill/Decode instance, use the following settings.
 
 | Parameter | Description |
 | --- | --- |
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
 | `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `backend=memcache` and `load_async=true`. |
-| `use_layerwise` / `discard_partial_chunks` | In the AscendStore child's `kv_connector_extra_config`, keep `use_layerwise=false` and `discard_partial_chunks=true` for whole-block transfers. |
+| `use_layerwise` / `discard_partial_chunks` | For whole-block caching, set `use_layerwise=false` and `discard_partial_chunks=true` on `AscendStoreConnector`. |
 | `protocol` | Set to `host_tcp` in the MemCache local configuration. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
 | `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |

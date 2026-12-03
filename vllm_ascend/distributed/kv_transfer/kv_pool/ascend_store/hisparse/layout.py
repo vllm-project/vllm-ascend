@@ -14,19 +14,22 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
     BufferDescriptor,
     MemoryLocation,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 if TYPE_CHECKING:
     from vllm.config import LoadConfig, ModelConfig, VllmConfig
 
 _HISPARSE_POOL_KEY_NAMESPACE = "hisparse-ascendstore-v1"
+_CP_SPAN_POOL_KEY_NAMESPACE = "cp-span-v2"
 _HF_CONFIG_METADATA = frozenset({"_name_or_path", "transformers_version"})
 
 
@@ -36,7 +39,8 @@ def has_hisparse_cache_layout(config: KVCacheConfig | None) -> bool:
         return False
     host_blocks = getattr(config, "hisparse_host_num_blocks", None)
     return (isinstance(host_blocks, int) and not isinstance(host_blocks, bool)) or any(
-        getattr(group, "role", None) == "hisparse_source" for group in getattr(config, "kv_cache_groups", ())
+        getattr(group, "host_resident", False) is True or getattr(group, "role", None) == "hisparse_source"
+        for group in getattr(config, "kv_cache_groups", ())
     )
 
 
@@ -89,7 +93,15 @@ def build_pool_key_namespace(
     """Fingerprint the model and transferable pages, including cache group sharding under PCP."""
     model = vllm_config.model_config
     if not has_hisparse_cache_layout(config):
-        return model.model.rstrip("/").split("/")[-1]
+        name = model.model.rstrip("/").split("/")[-1]
+        groups = config.kv_cache_groups if config is not None else None
+        raw_sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups)
+        sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups, dcp_size=dcp_size)
+        if sizes != [size * dcp_size for size in raw_sizes]:
+            # Bulk objects can also contain state written at the old wrong
+            # token boundary. Layerwise backends bind their own namespace.
+            return f"{name}@{_CP_SPAN_POOL_KEY_NAMESPACE}"
+        return name
     assert config is not None
     speculative = vllm_config.speculative_config
     draft = speculative.draft_model_config if speculative is not None else None
@@ -215,10 +227,7 @@ def _hisparse_page_geometry(kv_cache_config: KVCacheConfig, dcp_size: int, trans
         if not group.enable_kv_transfer:
             continue
         group_layers = []
-        for name in sorted(group.layer_names):
-            spec = group.kv_cache_spec
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                spec = spec.kv_cache_specs[name]
+        for name, spec in sorted(get_group_layer_layouts(group).items()):
             group_layers.append(
                 (
                     name,

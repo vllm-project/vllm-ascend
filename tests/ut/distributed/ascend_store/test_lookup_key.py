@@ -4,11 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
 from vllm.v1.serial_utils import MsgpackEncoder
 from zmq.error import ZMQError
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient, LookupKeyServer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
@@ -73,7 +73,7 @@ class TestReplayLookupProtocol(unittest.TestCase):
                     ),
                     KVCacheGroupSpec(
                         ["layer.1"],
-                        MambaSpec(
+                        LegacyMambaSpec(
                             block_size=16,
                             shapes=((4,),),
                             dtypes=(torch.float32,),

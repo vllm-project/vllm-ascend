@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa
     AscendMultiConnector,
     MultiConnector,
 )
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 
 def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
@@ -427,8 +428,10 @@ def test_kv_cache_events_combines_child_events_and_workers(num_event_sources):
 class _FakeBlocks:
     def __init__(self) -> None:
         self.empty = object()
+        self.new_empty_calls = 0
 
     def new_empty(self):
+        self.new_empty_calls += 1
         return self.empty
 
 
@@ -457,7 +460,10 @@ def test_update_state_after_alloc_forwards_full_blocks_to_observer():
         blocks,
         16,
     )
-    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks.empty, 0)
+    # Upstream forwards the request's real blocks to every child connector and
+    # only the external token count differs (vllm-project/vllm#46865).
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert blocks.new_empty_calls == 0
 
 
 def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
@@ -476,6 +482,57 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
         blocks,
         0,
     )
+    assert blocks.new_empty_calls == 0
+
+
+def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen():
+    """A sibling connector's allocation must reach the offloading scheduler.
+
+    The upstream offloading scheduler records the allocated block IDs before
+    its ``num_external_tokens == 0`` early return, so the re-allocation flush
+    can drop the store jobs that still reference those blocks
+    (vllm-project/vllm#47046). It can only see them when the fan-out hands
+    over the request's real blocks.
+
+    The regression wires the real upstream ``OffloadingConnectorScheduler``
+    as the non-chosen child, which is what ``AscendOffloadingConnector``
+    delegates to, so it fails on the pre-fix fan-out (``set()``) and passes
+    after it (``{7, 8, 12}``).
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    offloading_scheduler._current_batch_allocated_block_ids = set()
+    sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
+
+    chosen = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [chosen, sibling]
+    connector._requests_to_connector = {"req-0": 0}
+    request = SimpleNamespace(request_id="req-0")
+    if not vllm_version_is("0.34.0"):
+        offloading_scheduler._req_status = {request.request_id: SimpleNamespace(num_locally_computed_tokens=0)}
+        offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
+        offloading_scheduler._group_configs_by_id = {
+            group_id: SimpleNamespace(sliding_window_size_in_chunks=None, tokens_per_block=16)
+            for group_id in offloading_scheduler._groups_sharing_offload_pool
+        }
+    blocks = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
+            [KVCacheBlock(block_id=12)],
+        )
+    )
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
+    # The null block (block_id == 0) is filtered out by the upstream scheduler.
+    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
@@ -596,40 +653,9 @@ def test_v2_mamba_state_copy_runs_after_all_connector_loads():
 def test_mamba_state_copy_rejects_non_model_state():
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector.requires_mamba_state_copy_after_layer_load = True
-    connector._mamba_state_copy_connectors = [SimpleNamespace(has_pending_layerwise_load=MagicMock(return_value=True))]
 
     with pytest.raises(TypeError, match="expects a mamba hybrid model state"):
         connector.prepare_mamba_state_copy(object())
-
-
-def test_mamba_state_copy_stays_bulk_without_child_layerwise_load():
-    child = SimpleNamespace(
-        requires_mamba_state_copy_after_layer_load=True,
-        has_pending_layerwise_load=MagicMock(return_value=False),
-    )
-    connector = AscendMultiConnector.__new__(AscendMultiConnector)
-    connector._mamba_state_copy_connectors = [child]
-    connector.requires_mamba_state_copy_after_layer_load = True
-    connector._mamba_state = None
-
-    assert connector.has_pending_layerwise_load() is False
-    assert connector.prepare_mamba_state_copy(MagicMock()) is False
-    assert connector._mamba_state is None
-
-
-def test_mamba_state_copy_defers_for_child_layerwise_load():
-    child = SimpleNamespace(
-        requires_mamba_state_copy_after_layer_load=True,
-        has_pending_layerwise_load=MagicMock(return_value=True),
-    )
-    connector = AscendMultiConnector.__new__(AscendMultiConnector)
-    connector._mamba_state_copy_connectors = [child]
-    connector.requires_mamba_state_copy_after_layer_load = True
-    connector._mamba_state = None
-    mamba_state = MagicMock()
-
-    assert connector.prepare_mamba_state_copy(mamba_state) is True
-    assert connector._mamba_state is mamba_state
 
 
 def test_mamba_state_copy_skipped_without_deferral():

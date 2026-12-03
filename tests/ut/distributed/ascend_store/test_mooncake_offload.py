@@ -13,10 +13,9 @@ import numpy as np
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
-
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
@@ -48,7 +47,7 @@ class TestMooncakeOffload(unittest.TestCase):
             prefix_cache_retention_interval=None,
         )
         if hybrid:
-            recurrent = MambaSpec(
+            recurrent = LegacyMambaSpec(
                 block_size=block_size, shapes=((block_size * 2,),), dtypes=("uint8",), mamba_cache_mode="align"
             )
             config.kv_cache_groups = [KVCacheGroupSpec(names[::2], spec), KVCacheGroupSpec(names[1::2], recurrent)]
@@ -404,6 +403,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_hbm_hit_still_prepares_a_store_load_without_new_blocks(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.enable_lookup = True
         scheduler.cache_coordinator = None
@@ -432,6 +432,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_full_prompt_queries_the_aligned_restart_boundary(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
         scheduler._floor_to_cache_transfer_granularity = lambda value: value // 16 * 16
@@ -449,14 +450,17 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
         scheduler.cache_coordinator = MagicMock()
-        scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=16)
-        request = SimpleNamespace(prompt_token_ids=list(range(32)), skip_reading_external_kv=False)
-
-        result = scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=16)
-        self.assertEqual(result.hit_length, 16)
-        request.skip_reading_external_kv = True
-        self.assertIsNone(scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=16))
-        scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
+        # For 34 tokens the two-token lookahead already leaves the checkpoint at 32.
+        for prompt_len, lookahead, limit in ((32, 0, 16), (34, 2, 32)):
+            with self.subTest(prompt_len=prompt_len, lookahead=lookahead):
+                scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=lookahead)
+                scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=limit)
+                request = SimpleNamespace(prompt_token_ids=list(range(prompt_len)), skip_reading_external_kv=False)
+                result = scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=limit)
+                self.assertEqual(result.hit_length, limit)
+                request.skip_reading_external_kv = True
+                self.assertIsNone(scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=limit))
+                scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, limit, 0)
         scheduler.cache_coordinator.find_reachable_hits_with_replay.assert_not_called()
 
     def test_shared_kda_rejects_post_acceptance_decode_commits(self):

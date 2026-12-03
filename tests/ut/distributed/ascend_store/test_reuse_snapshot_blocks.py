@@ -204,7 +204,8 @@ def test_resolved_gva_hit_loads_to_32_and_skips_saving_to_64():
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
     import torch
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 
     w = worker()
     num_hashes = 32
