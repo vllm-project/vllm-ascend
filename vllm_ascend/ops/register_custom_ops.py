@@ -168,6 +168,12 @@ def _maybe_all_reduce_tensor_model_parallel_impl(
     """Reduce routed/final output only if dispatch has not already reduced it."""
     if _routed_output_is_reduced(layer_name):
         return states
+    runner = get_forward_context().no_compile_layers[layer_name]
+    if getattr(runner, "_shared_gate_add_returns_reduced_output", False):
+        # Shared-DP shard fusion reduced routed output inside _forward_impl.
+        # Re-evaluate this inside the runtime op, rather than specializing a
+        # tracing-batch reduction flag into the outer graph.
+        return states
     return tensor_model_parallel_all_reduce(states)
 
 
