@@ -81,7 +81,7 @@ features:
 
 presets:
   ascend_a5_mxfp_ep64:
-    label: 950DT MXFP PP4/PCP8 + DP64/EP64 (local TP8)
+    label: MXFP PP4/PCP8 + DP64/EP64 (local TP8)
     hardware: ascend_950dt
     strategy: pd_cluster
     default: true
@@ -331,7 +331,7 @@ presets:
       1M accuracy or performance results for this combined PD preset.
 
   ascend_a3_w4a8_4p4d:
-    label: A3 W4A8 PP4/PCP16 + DP4
+    label: W4A8 PP4/PCP16 + DP4
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8]
@@ -518,7 +518,7 @@ presets:
       D0-D3. The context limit counts input and output tokens together.
 
   ascend_a5_mxfp_4p4d:
-    label: 950DT MXFP PP4/PCP8 + DP4
+    label: MXFP PP4/PCP8 + DP4
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_mxfp]
