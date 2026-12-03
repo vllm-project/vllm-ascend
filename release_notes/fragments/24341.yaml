@@ -1,0 +1,7 @@
+pr: 24341
+entries:
+  - category: documentation
+    text: >-
+      The Kimi K3.1 Pro guide now covers v0.34.0 deployment configurations for
+      Atlas 800I A3 and 950DT Products, including an eight-host DP64/TP1/EP64
+      high-throughput Decode configuration with local fine-grained TP8.
