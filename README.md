@@ -70,7 +70,10 @@ Whether you are a performance tuner looking to deploy vllm-ascend in production 
 - OS: Linux
 - Software:
     - Python == 3.12
-    - CANN == 9.2.1 (For Ascend HDK version, please refer to the [Release Notes](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/releasenote/9.2.1/release-notes.md))
+    - CANN == 9.3.0_20261128161700
+        - A2: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-910b-ubuntu22.04-py3.12`
+        - A3: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-a3-ubuntu22.04-py3.12`
+        - 950PR & 950DT: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-ubuntu22.04-py3.12`
     - PyTorch == 2.10.0, TorchNPU == 2.10.0.post7
     - vLLM (the same version as vllm-ascend)
 
