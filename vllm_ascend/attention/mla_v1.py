@@ -1514,8 +1514,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             return
         cache_spec = attn_module.get_kv_cache_spec(config)
         if (
-            getattr(self, "is_pcp_decode_sharded", False)
-            and self.support_fp8_attention
+            self.is_pcp_decode_sharded
             and not self.is_draft_model
             and config.kv_transfer_config is None
             and getattr(attn_module, "indexer", None) is None
@@ -3699,7 +3698,14 @@ class AscendMLAImpl(MLAAttentionImpl):
             self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
         current_nope, current_rope = (t.flatten(0, 1)[:rows] for t in scratch)
         if rows:
-            packed = torch.cat((current_nope, current_rope), dim=-1)
+            # Keep both writer caches dense. Only whole NoPE pages beyond scratch
+            # are available for packing the all-gather input.
+            spare = nope[pages:].view(-1)
+            width = self.kv_lora_rank + self.qk_rope_head_dim
+            packed_out = None
+            if rows * width <= spare.numel():
+                packed_out = spare[: rows * width].view(rows, 1, width)
+            packed = torch.cat((current_nope, current_rope), dim=-1, out=packed_out)
             all_kv = group.all_gather(packed, dim=0)
             all_nope, all_rope = all_kv.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
             DeviceOperator.reshape_and_cache(

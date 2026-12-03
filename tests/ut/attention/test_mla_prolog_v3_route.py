@@ -35,27 +35,38 @@ BLOCK_SIZE = 128
 
 @pytest.mark.parametrize(
     "actual,decode,prolog_rows",
-    [(3, 3, 4), (0, 0, 4), (3, 1, 1), (3, 0, 0), (0, 0, 0)],
+    [(3, 3, 4), (0, 0, 4), (3, 1, 1), (3, 0, 0), (0, 0, 0), (BLOCK_SIZE + 1, 1, 1)],
 )
-def test_pcp_decode_and_prompt_rows_share_one_history_publication(monkeypatch, actual, decode, prolog_rows):
+@pytest.mark.parametrize("reuse_scratch", [False, True])
+def test_pcp_decode_and_prompt_rows_share_one_history_publication(
+    monkeypatch, actual, decode, prolog_rows, reuse_scratch
+):
     impl = _make_impl()
-    rows = 4
+    rows = max(4, actual)
     values = torch.arange(1.0, rows + 1)
     hidden = values[:, None]
-    history = tuple(torch.empty(1, BLOCK_SIZE, 1, dim) for dim in (NOPE_DIM, ROPE_DIM))
-    impl._pcp_decode_workspace = (*[torch.zeros_like(t) for t in history], torch.arange(rows))
+    active_pages = (rows + BLOCK_SIZE - 1) // BLOCK_SIZE
+    # At 129 rows even one spare NoPE page is too small for the packed send.
+    spare_pages = active_pages if reuse_scratch else active_pages - 1
+    dims = (NOPE_DIM, ROPE_DIM)
+    scratch = tuple(torch.empty(active_pages + spare_pages, BLOCK_SIZE, 1, dim) for dim in dims)
+    impl._pcp_decode_workspace = (*scratch, torch.arange(rows))
+    history = tuple(torch.empty(2 * active_pages, BLOCK_SIZE, 1, dim) for dim in dims)
+    slots = torch.arange(2 * rows)
+    slots[1::4] = -1
     metadata = SimpleNamespace(
         num_actual_tokens=actual,
         num_decode_tokens=decode,
         pcp_prolog_decode_rows=prolog_rows,
-        slot_mapping=torch.tensor([3, -1, 7, -1, 4, 6, -1, -1]),
+        slot_mapping=slots,
         pcp_cos=hidden,
         pcp_sin=hidden,
     )
 
     def write(cache, indices, data):
-        for component in cache:
-            component[0, indices] = data.view(-1, 1, 1)
+        for component, offset in zip(cache, (0, NOPE_DIM)):
+            assert component.is_contiguous()
+            component.flatten(0, 1)[indices] = data.view(-1, 1, 1) + torch.arange(component.shape[-1]) + offset
 
     def prolog(tokens, cos, sin, cache, indices, **kwargs):
         torch.testing.assert_close(tokens, hidden[:prolog_rows])
@@ -93,9 +104,17 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(monkeypatch, a
     group.all_gather.assert_called_once()
     scatter.assert_called_once()
     local_kv = values + torch.tensor([10 if i < prolog_rows else 20 for i in range(rows)])
+    expected = local_kv[:, None, None] + torch.arange(FUSED_DIM)
+    packed = group.all_gather.call_args.args[0]
+    torch.testing.assert_close(packed, expected)
+    assert packed.is_contiguous()
+    assert (packed.untyped_storage().data_ptr() == scratch[0].untyped_storage().data_ptr()) == reuse_scratch
+    if reuse_scratch:
+        assert packed.data_ptr() >= scratch[0][active_pages].data_ptr()
     kwargs = scatter.call_args.kwargs
-    for key in ("key", "value"):
-        torch.testing.assert_close(kwargs[key][:, 0, 0], torch.cat((local_kv, local_kv + 30)))
+    gathered = torch.cat((expected, expected + 30))
+    torch.testing.assert_close(kwargs["key"], gathered[..., :NOPE_DIM])
+    torch.testing.assert_close(kwargs["value"], gathered[..., NOPE_DIM:])
     assert kwargs["slot_mapping"] is metadata.slot_mapping
 
 
@@ -307,9 +326,11 @@ def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
     assert impl._prolog_v3_weights is not None
 
 
-def test_pcp_static_w8a8_prepares_decode_writer_without_additional_config(monkeypatch):
+@pytest.mark.parametrize("support_fp8_attention", [False, True])
+def test_pcp_static_w8a8_prepares_decode_writer_without_additional_config(monkeypatch, support_fp8_attention):
     impl = _make_post_load_impl(monkeypatch)
-    impl.use_pcp = impl.is_pcp_decode_sharded = impl.support_fp8_attention = True
+    impl.use_pcp = impl.is_pcp_decode_sharded = True
+    impl.support_fp8_attention = support_fp8_attention
     impl.use_dcp = impl.is_draft_model = False
     impl._pcp_decode_workspace = None
     impl.W_UV = torch.empty(1)
