@@ -518,13 +518,6 @@ jobs:
             uv pip install -e . --no-build-isolation
           fi
 
-      - name: Select C++20 for Triton Ascend runtime extensions
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          python3 -P tools/patch_triton_ascend_cxx20.py
-          printf 'TRITON_CACHE_DIR=%s\n' "$(mktemp -d "$RUNNER_TEMP/triton-torch214.XXXXXX")" >> "$GITHUB_ENV"
-
       - name: Install FLA NPU wheel
         working-directory: ${{ github.workspace }}
         run: |

@@ -19,7 +19,7 @@ import copy
 import functools
 import os
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, cast
 
 import torch
@@ -34,6 +34,7 @@ from vllm.config import VllmConfig
 from vllm.config.utils import Range
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_version import is_torch_equal_or_newer
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
@@ -41,9 +42,11 @@ from vllm_ascend.utils import COMPILATION_PASS_KEY
 
 
 def _disable_forced_aot_cache():
-    # The outer AOT artifact forces an inner cache entry that requires
-    # Inductor OutputCode. Ascend backends return their own compiled graphs.
-    return torch._functorch.config.patch(force_autograd_cache=False)
+    if is_torch_equal_or_newer("2.14.0"):
+        # The outer AOT artifact forces an inner cache entry that requires
+        # Inductor OutputCode. Ascend backends return their own compiled graphs.
+        return torch._functorch.config.patch(force_autograd_cache=False)
+    return nullcontext()
 
 
 @contextmanager
