@@ -259,8 +259,8 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
             assert len(workers) == 2
             assert {worker["dp_rank"] for worker in workers} == set(range(expected[2]))
             role_start = 0 if url == p_url else 2
-            role_probes = discovery["probes"][role_start : role_start + 2]
-            assert {worker["physical_device"] for worker in workers} == {probe["physical"] for probe in role_probes}
+            role_devices = discovery["physical"][role_start : role_start + 2]
+            assert {worker["physical_device"] for worker in workers} == set(role_devices)
             for worker in workers:
                 assert worker["visible_devices"] == ",".join(discovery["assigned"][role_start : role_start + 2])
                 resource_file = comm_resources / f"ub_endpoint_npu_{worker['physical_device']}.json"
