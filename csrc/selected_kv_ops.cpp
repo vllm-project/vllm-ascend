@@ -30,6 +30,8 @@ void launch_selected_kv_union_plan(void*, void*, void*, void*, void*, void*, voi
 void launch_selected_kv_inplace_copy(void*, void*, void*, void*, void*, void*, void*, void*, uint64_t, uint64_t,
                                      uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+void launch_ddr_indexer_load(void*, void*, void*, void*, void*, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t,
+                             uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
 #else
 template <typename... A>
 inline void launch_selected_kv_union_plan(A...) {
@@ -38,6 +40,10 @@ inline void launch_selected_kv_union_plan(A...) {
 template <typename... A>
 inline void launch_selected_kv_inplace_copy(A...) {
   TORCH_CHECK(false, "Selected KV AscendC kernels are not compiled for this SOC_VERSION");
+}
+template <typename... A>
+inline void launch_ddr_indexer_load(A...) {
+  TORCH_CHECK(false, "DDR indexer AscendC kernels are not compiled for this SOC_VERSION");
 }
 #endif
 }  // namespace vllm_ascend
@@ -63,6 +69,7 @@ constexpr uint32_t HYBM_DEVICE_MEMORY = 1U;
 constexpr uint64_t HUGEPAGE_PROBE_STEP = 2ULL << 20;
 constexpr int64_t MAX_HISTORY = 1048576, MAX_TOKENS = 65536, MAX_REQUESTS = 256;
 constexpr int64_t MAX_TOPK_WIDTH = 16384, MAX_PAGE_ROWS = 4096, MAX_COPY_BYTES = 32768;
+constexpr int64_t MAX_INDEXER_PAGE_BYTES = 262144, MAX_BLOCKS_PER_STEP = 1048576;
 
 inline size_t StorageAvailBytes(const at::Tensor& t, const char* msg) {
   for (int64_t d = 0; d < t.dim(); ++d) {
@@ -279,6 +286,37 @@ void SelectedKvInplaceCopy(const at::Tensor& ids, const at::Tensor& status, cons
   });
 }
 
+void DdrIndexerLoad(const at::Tensor& blockIds, const at::Tensor& srcBases, const TList& caches,
+                    const IList& srcOffsets, const IList& pageBytesList, const IList& dstBlockStrides,
+                    int64_t blockScale) {
+  TORCH_CHECK(IsExpectedDevice(blockIds), "DDR indexer load requires tensors on the active device");
+  CheckTensor(blockIds, blockIds, at::kInt, {-1}, "DDR indexer block_ids must be a contiguous 1D int32 tensor");
+  const int64_t numBlocks = blockIds.size(0);
+  TORCH_CHECK(numBlocks > 0 && numBlocks <= MAX_BLOCKS_PER_STEP, "Invalid DDR indexer block count");
+  CheckTensor(srcBases, blockIds, at::kUInt64, {numBlocks},
+              "DDR indexer src_bases must be a contiguous 1D uint64 tensor matching block_ids");
+
+  const auto cacheVec = caches.vec();
+  const auto sOffs = srcOffsets.vec(), pBytes = pageBytesList.vec(), dStrides = dstBlockStrides.vec();
+  const int64_t dstPages = ValidatePagedCaches(blockIds, cacheVec, sOffs, pBytes, dStrides, -1, MAX_INDEXER_PAGE_BYTES,
+                                               blockScale, "DDR indexer");
+  const size_t numComps = cacheVec.size();
+  std::vector<at::Tensor> keep = {blockIds, srcBases, cacheVec[0]};
+  if (numComps == 2) {
+    keep.push_back(cacheVec[1]);
+  }
+  const uint64_t so0 = static_cast<uint64_t>(sOffs[0]), so1 = numComps == 2 ? static_cast<uint64_t>(sOffs[1]) : 0ULL;
+  const uint32_t pb0 = static_cast<uint32_t>(pBytes[0]), pb1 = numComps == 2 ? static_cast<uint32_t>(pBytes[1]) : 0U;
+  const uint64_t ds0 = static_cast<uint64_t>(dStrides[0]),
+                 ds1 = numComps == 2 ? static_cast<uint64_t>(dStrides[1]) : 0ULL;
+  Dispatch("DdrIndexerLoad", blockIds, std::move(keep), [=](void* s, auto& b) {
+    vllm_ascend::launch_ddr_indexer_load(
+        s, b[0].data_ptr(), b[1].data_ptr(), b[2].data_ptr(), numComps == 2 ? b[3].data_ptr() : nullptr, so0, so1, pb0,
+        pb1, ds0, ds1, static_cast<uint32_t>(numComps), static_cast<uint32_t>(blockScale),
+        static_cast<uint32_t>(numBlocks), static_cast<uint32_t>(dstPages));
+  });
+}
+
 void SelectedKvBindHybm(const SList& paths) {
   TORCH_CHECK(!paths.empty(), "Selected KV requires candidate HyBM library paths from the active store");
   void* foundHandle = nullptr;
@@ -393,6 +431,8 @@ TORCH_LIBRARY_FRAGMENT(SELECTED_KV_NS, m) {
   m.def("selected_kv_inplace_copy(Tensor ids, Tensor status, Tensor object_bases, Tensor metadata, Tensor table, "
         "Tensor(a!)[] caches, int[] src_offsets, int[] row_bytes, int[] dst_block_strides, int page_rows, "
         "int block_scale=1) -> ()");
+  m.def("ddr_indexer_load(Tensor block_ids, Tensor src_bases, Tensor(a!)[] caches, int[] src_offsets, "
+        "int[] page_bytes, int[] dst_block_strides, int block_scale=1) -> ()");
   m.def("selected_kv_bind_hybm(str[] candidate_paths) -> ()");
   m.impl("selected_kv_bind_hybm", c10::DispatchKey::CompositeExplicitAutograd, SelectedKvBindHybm);
   m.def("selected_kv_export_bases(Tensor blob_gvas, Tensor blob_sizes, int span_bytes, bool allow_unmapped=False)"
@@ -402,6 +442,7 @@ TORCH_LIBRARY_FRAGMENT(SELECTED_KV_NS, m) {
 TORCH_LIBRARY_IMPL(SELECTED_KV_NS, SELECTED_KV_BACKEND, m) {
   m.impl("selected_kv_union_plan", SelectedKvUnionPlan);
   m.impl("selected_kv_inplace_copy", SelectedKvInplaceCopy);
+  m.impl("ddr_indexer_load", DdrIndexerLoad);
 }
 TORCH_LIBRARY_IMPL(SELECTED_KV_NS, Meta, m) {
   using T = const at::Tensor&;
@@ -409,5 +450,6 @@ TORCH_LIBRARY_IMPL(SELECTED_KV_NS, Meta, m) {
          +[](T, const TList&, const TList&, const IList&, const IList&, const IList&, int64_t, int64_t, int64_t) {});
   m.impl("selected_kv_inplace_copy",
          +[](T, T, T, T, T, const TList&, const IList&, const IList&, const IList&, int64_t, int64_t) {});
+  m.impl("ddr_indexer_load", +[](T, T, const TList&, const IList&, const IList&, const IList&, int64_t) {});
   m.impl("selected_kv_export_bases", +[](T g, T, int64_t, bool) { return at::empty_like(g); });
 }

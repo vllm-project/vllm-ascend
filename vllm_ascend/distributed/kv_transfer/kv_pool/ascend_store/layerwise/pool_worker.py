@@ -160,6 +160,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._init_layerwise_config()
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
+        if "layerwise_ddr_indexer_direct" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.ddr_indexer_direct import (
+                validate_ddr_indexer_direct_config,
+            )
+
+            validate_ddr_indexer_direct_config(
+                vllm_config,
+                extra_config,
+                use_layerwise=bool(use_layerwise),
+                use_kvpp=bool(getattr(self, "use_kvpp", False)),
+            )
         backend_name = extra_config.get("backend", "mooncake").lower()
         self.layerwise_backend = get_backend_class(backend_name)
         self.layerwise_data_plane = (
@@ -796,10 +807,55 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             {name: cache for name, cache in kv_caches.items() if name not in draft_names} if draft_names else kv_caches
         )
         self._validate_selected_kv_reregistration(target_caches)
+        extra_cfg = getattr(self, "_extra_config", None) or {}
+        enable_ddr_indexer = False
+        if "layerwise_ddr_indexer_direct" in extra_cfg:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.ddr_indexer_direct import (
+                ddr_indexer_direct_enabled,
+            )
+
+            enable_ddr_indexer = ddr_indexer_direct_enabled(extra_cfg)
+        if (old_loader := self.ddr_indexer_loader) is not None:
+            try:
+                old_loader.close()
+            finally:
+                self.detach_direct_step_hook(old_loader)
+                self.ddr_indexer_loader = None
+                threads = [t for t in (self.kv_send_thread, self.kv_recv_thread) if t is not None]
+                if not self._any_hook_unsynced() and threads and any(not t.is_alive() for t in threads):
+                    try:
+                        stop_layerwise_transfer_threads(
+                            self,
+                            _THREAD_JOIN_TIMEOUT_S,
+                            "KV transfer thread did not exit during KV cache re-registration",
+                        )
+                    except BaseException:
+                        self._direct_hook_unsynced = True
+                        raise
+                    self._transfer_threads_started = False
+                    self.kv_send_thread = None
+                    self.kv_recv_thread = None
         self._set_num_blocks(target_caches)
         self._register_dspark_prefix_cache(draft_caches)
         auxiliary_caches = draft_caches if getattr(self, "dspark_prefix_cache", None) is not None else None
         self._register_kv_caches(target_caches, auxiliary_caches, draft_names)
+        if enable_ddr_indexer:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.ddr_indexer_direct import (
+                maybe_init_ddr_indexer_direct,
+            )
+
+            try:
+                maybe_init_ddr_indexer_direct(self)
+            except BaseException:
+                stop_layerwise_transfer_threads(
+                    self,
+                    _THREAD_JOIN_TIMEOUT_S,
+                    "KV transfer thread did not exit after layerwise_ddr_indexer_direct init failure",
+                )
+                self._transfer_threads_started = False
+                self.kv_send_thread = None
+                self.kv_recv_thread = None
+                raise
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)

@@ -1,0 +1,5 @@
+pr: 24468
+entries:
+  - category: feature
+    text: Added opt-in lossless Host-DDR direct Indexer KV loading (`layerwise_ddr_indexer_direct`) over synchronous MemCache layerwise `AscendStoreConnector` on Atlas A3 without changing HBM or DDR cache layouts.
+    hardware: [A3]

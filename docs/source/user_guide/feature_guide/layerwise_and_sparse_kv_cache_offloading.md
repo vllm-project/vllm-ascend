@@ -117,6 +117,7 @@ Do not set `sparse_kv_offload_config` on Prefill. The
 | :--- | :--- |
 | `layerwise_num_shared_buffers` | Defaults to the number of cache-bearing layers, so omitting it does not enable cross-layer buffer reuse. Explicitly set a smaller count, such as `3`, to enable reuse. Independent layers keep dedicated buffers in addition to this shared-buffer budget; unused slots are not allocated. |
 | `layerwise_independent_layers` | Layers that keep dedicated buffers. The default is `[0]`; `"all"` disables cross-layer reuse. |
+| `layerwise_ddr_indexer_direct` | Boolean (`false` by default). On Atlas A3 (`ascend910_93*`) with synchronous GVA MemCache layerwise `AscendStoreConnector` (`backend: "memcache"`, `use_layerwise: true`, `load_async: false`, `PP=DCP=PCP=1`, KVPP disabled), setting `true` loads sparse Indexer cache pages losslessly from Host-DDR UVA into paged HBM on a dedicated NPU stream and omits those columns from routine SDMA batch copies. |
 
 Qwen4Exp uses the shared model-rule layerwise planner and transfer path.
 Its model rules enable reuse for QSA main K/V, GDN conv/recurrent state, and

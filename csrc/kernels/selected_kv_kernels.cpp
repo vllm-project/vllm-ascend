@@ -21,7 +21,7 @@ constexpr uint32_t CORES = 32U, CHUNK = 2048U, STRIDE = 8U;
 constexpr uint32_t MAX_HISTORY = 1048576U;
 constexpr uint32_t MASK_STRIDE = 256U, MAX_LOCAL_IDS = 4096U, MAX_BASE_WINDOW = 4096U, MAX_COLUMNS = 16384U;
 constexpr uint32_t MAX_COPY_BYTES = 32768U, REDUCE_ROWS = 4096U, GROUP_SCALE_IDS = 16384U;
-constexpr uint32_t MAX_WAVE_RUNS = 48U;
+constexpr uint32_t MAX_WAVE_RUNS = 48U, MAX_IDX_WINDOW = 2048U;
 constexpr int32_t MAX_BATCHED_TOKENS = 65536;
 
 #if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
@@ -552,6 +552,98 @@ extern "C" __global__ __aicore__ void selected_kv_inplace_copy_kernel(
 #endif
 }
 
+// Lossless full-page Host-DDR UVA -> Paged HBM Indexer loader across 1 or 2 cache components (0 HCCS).
+extern "C" __global__ __aicore__ void ddr_indexer_load_kernel(
+    GM_ADDR blockIds, GM_ADDR srcBases, GM_ADDR cache0, GM_ADDR cache1, uint64_t srcOff0, uint64_t srcOff1,
+    uint32_t pageBytes0, uint32_t pageBytes1, uint64_t dstStride0, uint64_t dstStride1, uint32_t numComps,
+    uint32_t blockScale, uint32_t numBlocks, uint32_t dstPages) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+  const uint32_t pageBytesArr[2] = {pageBytes0, pageBytes1};
+  const uint64_t srcOffArr[2] = {srcOff0, srcOff1};
+  const uint64_t dstStrideArr[2] = {dstStride0, dstStride1};
+  const uint32_t maxSchedBlock = dstPages / blockScale;
+  const uint32_t coreIdx = GetBlockIdx(), perCore = (numBlocks + CORES - 1U) / CORES;
+  const uint32_t coreBegin = coreIdx * perCore;
+  const uint32_t coreEnd = coreBegin < numBlocks ? (coreBegin + perCore < numBlocks ? coreBegin + perCore : numBlocks)
+                                                 : coreBegin;
+  if (coreBegin >= coreEnd) {
+    return;
+  }
+
+  auto idsGm = BindGm<int32_t>(blockIds);
+  auto basesGm = BindGm<uint64_t>(srcBases);
+  const uint64_t dstBaseArr[2] = {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cache0)),
+                                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(numComps == 2U ? cache1 : cache0))};
+
+  TPipe pipe;
+  CopyQueue copyQ;
+  TBuf<TPosition::VECCALC> idsBuf, basesBuf;
+  pipe.InitBuffer(copyQ, 2, MAX_COPY_BYTES);
+  auto localIds = AllocUb<int32_t>(pipe, idsBuf, MAX_IDX_WINDOW);
+  auto localBases = AllocUb<uint64_t>(pipe, basesBuf, MAX_IDX_WINDOW);
+
+  bool hasPrev = false;
+  uint64_t prevDst = 0ULL;
+  uint32_t prevBytes = 0U;
+
+  for (uint32_t win = coreBegin; win < coreEnd; win += MAX_IDX_WINDOW) {
+    if (win != coreBegin) {
+      Fence<HardEvent::S_MTE2>();
+    }
+    const uint32_t winLen = coreEnd - win < MAX_IDX_WINDOW ? coreEnd - win : MAX_IDX_WINDOW;
+    DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+    DataCopyPadExtParams<uint64_t> pad64{false, 0, 0, 0};
+    DataCopyPad(localIds, idsGm[win], {1, winLen * 4U, 0, 0, 0}, pad32);
+    DataCopyPad(localBases, basesGm[win], {1, winLen * 8U, 0, 0, 0}, pad64);
+    Fence<HardEvent::MTE2_S>();
+
+    for (uint32_t i = 0U; i < winLen; ++i) {
+      const int32_t blk = localIds.GetValue(i);
+      const uint64_t base = localBases.GetValue(i);
+      if (!Ok(blk >= 0 && static_cast<uint32_t>(blk) < maxSchedBlock && base != 0ULL,
+              "Invalid DDR indexer block ID or unmapped UVA base")) {
+        return;
+      }
+      const uint32_t ublk = static_cast<uint32_t>(blk);
+      for (uint32_t sub = 0U; sub < blockScale; ++sub) {
+        const uint32_t upg = ublk * blockScale + sub;
+        for (uint32_t c = 0U; c < numComps; ++c) {
+          const uint32_t pBytes = pageBytesArr[c];
+          const uint64_t subSrcOff = srcOffArr[c] + static_cast<uint64_t>(sub) * pBytes;
+          if (!Ok(subSrcOff >= srcOffArr[c] && base <= UINT64_MAX - subSrcOff - (pBytes - 1U),
+                  "DDR indexer source address overflow")) {
+            return;
+          }
+          const uint64_t srcPage = base + subSrcOff;
+          const uint64_t dstPage = dstBaseArr[c] + static_cast<uint64_t>(upg) * dstStrideArr[c];
+          for (uint32_t off = 0U; off < pBytes; off += MAX_COPY_BYTES) {
+            const uint32_t chunk = pBytes - off < MAX_COPY_BYTES ? pBytes - off : MAX_COPY_BYTES;
+            auto loc = copyQ.AllocTensor<uint8_t>();
+            CopyGmToUb(loc, srcPage + off, chunk);
+            copyQ.EnQue(loc);
+            if (hasPrev) {
+              auto prevLoc = copyQ.DeQue<uint8_t>();
+              CopyUbToGm(prevDst, prevLoc, prevBytes);
+              copyQ.FreeTensor(prevLoc);
+            }
+            prevDst = dstPage + off;
+            prevBytes = chunk;
+            hasPrev = true;
+          }
+        }
+      }
+    }
+  }
+  if (hasPrev) {
+    auto prevLoc = copyQ.DeQue<uint8_t>();
+    CopyUbToGm(prevDst, prevLoc, prevBytes);
+    copyQ.FreeTensor(prevLoc);
+  }
+  PipeBarrier<PIPE_ALL>();
+#endif
+}
+
 namespace vllm_ascend {
 void launch_selected_kv_union_plan(void* s, void* topk, void* pBits, void* bmap, void* stWords, void* srcs, void* lens,
                                    uint32_t h, uint32_t q, uint32_t validLimit, uint32_t topkWidth, uint32_t rowStride,
@@ -581,5 +673,15 @@ void launch_selected_kv_inplace_copy(void* s, void* ids, void* st, void* bases, 
                      static_cast<uint8_t*>(cache0), static_cast<uint8_t*>(cache1), srcOff0, srcOff1, rowBytes0,
                      rowBytes1, dstStride0, dstStride1, numComps, pageRows, blockScale, reqs, cap, sPgs, tRows, tCols,
                      tStride, dPgs, gCores);
+}
+
+void launch_ddr_indexer_load(void* s, void* blockIds, void* srcBases, void* cache0, void* cache1, uint64_t srcOff0,
+                             uint64_t srcOff1, uint32_t pageBytes0, uint32_t pageBytes1, uint64_t dstStride0,
+                             uint64_t dstStride1, uint32_t numComps, uint32_t blockScale, uint32_t numBlocks,
+                             uint32_t dstPages) {
+  SELECTED_KV_LAUNCH(CORES, s, ddr_indexer_load_kernel, static_cast<uint8_t*>(blockIds),
+                     static_cast<uint8_t*>(srcBases), static_cast<uint8_t*>(cache0), static_cast<uint8_t*>(cache1),
+                     srcOff0, srcOff1, pageBytes0, pageBytes1, dstStride0, dstStride1, numComps, blockScale, numBlocks,
+                     dstPages);
 }
 }  // namespace vllm_ascend

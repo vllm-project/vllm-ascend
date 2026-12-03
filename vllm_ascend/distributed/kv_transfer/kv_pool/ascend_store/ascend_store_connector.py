@@ -183,6 +183,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = bool(self.use_layerwise)
         self.backend_name = extra_config.get("backend", "mooncake").lower()
+        if "layerwise_ddr_indexer_direct" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.ddr_indexer_direct import (
+                validate_ddr_indexer_direct_config,
+            )
+
+            validate_ddr_indexer_direct_config(vllm_config, extra_config, use_layerwise=bool(self.use_layerwise))
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
             if self.use_layerwise or self.kv_role != "kv_both":
