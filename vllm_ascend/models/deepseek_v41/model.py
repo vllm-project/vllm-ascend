@@ -16,6 +16,7 @@ from functools import partial
 from itertools import islice
 from typing import Any
 
+import regex as re
 import torch
 import vllm.envs as envs
 from torch import nn
@@ -55,7 +56,13 @@ from vllm.model_executor.models.interfaces import (
     SupportsLoRA,
     SupportsPP,
 )
-from vllm.model_executor.models.utils import PPMissingLayer, is_pp_missing_parameter, make_layers, maybe_prefix
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    WeightsMapper,
+    is_pp_missing_parameter,
+    make_layers,
+    maybe_prefix,
+)
 
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import EngramLayout
@@ -80,12 +87,16 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.utils import (
     get_rotation_path,
     normalize_deepseek_v41_config,
+    oproj_tp_enable,
+    speculator_uses_target_hidden_states,
+    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPDependencyTransport,
@@ -675,6 +686,8 @@ CANDIDATES = "pp_transport_v41_candidates"
 CANDIDATE_LENGTHS = "pp_transport_v41_candidate_lengths"
 TOPK = "pp_transport_v41_topk"
 TOPK_LENGTHS = "pp_transport_v41_topk_lengths"
+_MMRS_MIN_TOKENS = 256
+_MMRS_MAX_TOKENS = 16384
 
 
 class V41PPCacheHandler(PPDependencyTransport):
@@ -820,6 +833,7 @@ class DeepseekV41SWAAttention(nn.Module):
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
+        self.output_token_shard_size = 1
         init_attention_projections(self, config, quant_config, prefix, reduce_results)
         self.compress_ratio = 0
         self.compressor = None
@@ -982,7 +996,12 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         context[self.v41_layer_name] = self
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
-        output = torch.empty_like(hidden_states)
+        shard_size = getattr(self, "output_token_shard_size", 1)
+        if shard_size > 1:
+            num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
+            output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
+        else:
+            output = torch.empty_like(hidden_states)
         torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
         return output
 
@@ -1061,12 +1080,31 @@ class DeepseekV41DecoderLayer(nn.Module):
         # and MoE paths then stay sharded between attention calls.
         if self.use_sequence_parallel:
             self.self_attn.wo_b.reduce_results = False
+        self.fuse_o_proj_mm_reduce_scatter = self._enable_wo_b_mm_reduce_scatter()
         has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.engram: AscendEngram | None
         if has_engram and not is_draft_layer and self.layer_idx in config.engram_layer_ids:
             self.engram = AscendEngram(config, quant_config, f"{prefix}.engram")
         else:
             self.engram = None
+
+    def _enable_wo_b_mm_reduce_scatter(self) -> bool:
+        if not self.use_sequence_parallel or oproj_tp_enable():
+            return False
+        wo_b = self.self_attn.wo_b
+        if getattr(wo_b, "custom_op", None) is not None:
+            return False
+        mmrs_op = SequenceParallelMMReduceScatterOp(
+            wo_b,
+            attention_layer_name=self.self_attn.v41_impl.swa_prefix,
+            min_tokens=_MMRS_MIN_TOKENS,
+            max_tokens=_MMRS_MAX_TOKENS,
+        )
+        if not mmrs_op.enabled:
+            return False
+        wo_b.custom_op = mmrs_op
+        self.self_attn.output_token_shard_size = mmrs_op.tp_size
+        return True
 
     @staticmethod
     def hc_collapse(x, pre_mix):
@@ -1128,7 +1166,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         if use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
         x = self.self_attn(positions, x, llama_4_scaling)
-        if use_sequence_parallel:
+        if use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
             x = sp_reduce_scatter(x)
         hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
 
@@ -1221,7 +1259,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         needs_mtp_hidden_states = (
             spec_config is not None
             and not spec_config.use_dspark()
-            and (spec_config.use_eagle() or spec_config.uses_draft_model())
+            and (
+                speculator_uses_target_hidden_states(spec_config)
+                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
+            )
         )
         self._mtp_hidden_buffer = (
             torch.empty(
@@ -2079,6 +2120,33 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
+
+    hf_to_vllm_mapper = WeightsMapper(
+        # Checkpoints omit the top-level ``model.`` prefix.
+        orig_to_new_regex={
+            re.compile(r"^(?!model)"): "model.",
+            # Engram scales land on ``weight_scale_inv`` rather than the generic
+            # weight_scale produced by the suffix rule below.
+            re.compile(r"\.engram\.embed\.scale$"): ".engram.embed.weight_scale_inv",
+        },
+        # Checkpoint experts use ``ffn`` with ``w1/w2/w3``; the runtime uses
+        # ``mlp`` with ``gate/down/up``.
+        orig_to_new_substr={
+            ".w1.": ".gate_proj.",
+            ".w2.": ".down_proj.",
+            ".w3.": ".up_proj.",
+            "embed.": "embed_tokens.",
+            ".attn.": ".self_attn.",
+            ".ffn.": ".mlp.",
+            ".ffn_norm.": ".post_attention_layernorm.",
+            ".attn_norm.": ".input_layernorm.",
+        },
+        orig_to_new_prefix={
+            "model.head.": "lm_head.",
+            "model.lm_head.": "lm_head.",
+        },
+        orig_to_new_suffix={".scale": ".weight_scale"},
+    )
 
     def close_shared_engram(self) -> None:
         reader = getattr(self.model, "_engram_remote_reader", None)

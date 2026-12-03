@@ -2516,6 +2516,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         ):
             self._finalize_o_proj(attn_output, dst)
 
+        # Save after O projection for every layer, including shared-index
+        # layers. AscendStore records the compute-stream event in save_kv_layer.
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 
         return output
