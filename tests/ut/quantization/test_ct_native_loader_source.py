@@ -88,6 +88,7 @@ class TestNativeCTLoaderSource(unittest.TestCase):
     def test_glm_main_and_mtp_owned_loaders_preserve_experts_and_shared_scales(self):
         from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
+        loader = sys.modules["vllm_ascend.models.glm5next.ct_loader"]
         for mtp in (False, True):
             for indexed in (False, True):
                 with self.subTest(mtp=mtp, indexed=indexed):
@@ -164,6 +165,9 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                         is_pp_missing_parameter=lambda *a: False,
                         maybe_remap_kv_scale_name=lambda name, params: name,
                         default_weight_loader=lambda p, value, **k: p.data.copy_(value),
+                        expert_mapping_candidates=loader.expert_mapping_candidates,
+                        index_expert_mapping=loader.index_expert_mapping,
+                        prepare_glm_packed_weights=loader.prepare_glm_packed_weights,
                     )
                     name = "Glm5NextMTP" if mtp else "Glm5NextModel"
                     methods = (
@@ -193,14 +197,7 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                             params[key] = torch.nn.Parameter(torch.zeros(4, 19), False)
                         weights.extend([(fn_name, torch.ones(4, 19)), (gate_name + ".weight", torch.ones(4, 19))])
                     # Compare default indexed lookup with the original scan.
-                    scan = (
-                        nullcontext()
-                        if indexed
-                        else patch(
-                            "vllm_ascend.models.glm5next.ct_loader.index_expert_mapping",
-                            return_value=None,
-                        )
-                    )
+                    scan = nullcontext() if indexed else patch.dict(scope, index_expert_mapping=lambda mapping: None)
                     with scan:
                         loaded = model.load_weights(iter(weights))
                     for key, value in reference.named_parameters():

@@ -29,7 +29,12 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
 
-from .ct_loader import glm5next_packed_mapping
+from .ct_loader import (
+    expert_mapping_candidates,
+    glm5next_packed_mapping,
+    index_expert_mapping,
+    prepare_glm_packed_weights,
+)
 from .model import (
     Glm5NextDecoderLayer,
     Glm5NextMLAAttention,
@@ -333,12 +338,6 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if (quant_config := getattr(self, "quant_config", None)) is not None:
             weights = quant_config.get_cache_scale_mapper().apply(weights)
-
-        from vllm_ascend.models.glm5next.ct_loader import (
-            expert_mapping_candidates,
-            index_expert_mapping,
-            prepare_glm_packed_weights,
-        )
 
         weights = prepare_glm_packed_weights(self, weights)
         stacked_params_mapping = [
