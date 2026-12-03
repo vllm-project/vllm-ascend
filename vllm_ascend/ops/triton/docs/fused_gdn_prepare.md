@@ -119,6 +119,11 @@ register. The operator checks generic descriptor bounds and selects compilation
 keys without reading Qwen layer attributes. Identical descriptors are
 deduplicated by the registry.
 
+Qwen4Exp with PCP defers registration until `shard_gdn_heads_over_pcp` has
+replaced the projections. Its descriptor uses the final `TP * PCP` head
+sharding and multiplies the scheduler/capture token bound by the PCP group
+size. The base constructor does not register the superseded TP-only layout.
+
 Warmup covers aligned, dense model projections using the configured activation
 dtype and BA projection dtype. It selects one token representative per reachable
 tile family, bounded by scheduler tokens, graph capture sizes and PCP gathering.
@@ -137,7 +142,10 @@ outside the registered model metadata. This is not a zero-compilation guarantee
 for arbitrary public-wrapper inputs.
 
 CPU tests exercise key bounds, deduplication, actual constructor registration,
-registration windows and metadata-only compilation. NPU tests compile the model
+registration windows and metadata-only compilation. PCP tests execute the head
+sharding function with stubbed linear layers, check that only the final
+descriptor is registered, and compare its compile metadata with launches at
+gathered token counts. NPU tests compile the model
 keys and then execute changing token counts with a compilation listener to check
 that both real compilation and persistent-cache reload remain absent after warmup.
 See [Triton JIT warmup](../../../../docs/source/developer_guide/Design_Documents/triton_jit_warmup.md).

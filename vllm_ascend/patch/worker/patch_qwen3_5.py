@@ -36,7 +36,11 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    gdn_prepare_warmup_descriptor,
+    initialize_packed_conv_weight,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm_ascend.models.qwen_gdn_recoverssm import (
@@ -45,7 +49,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareWarmupDescriptor, register_gdn_prepare_warmup
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import register_gdn_prepare_warmup
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -368,34 +372,6 @@ def _gdn_init_with_packed_weight(self, *args, **kwargs):
     initialize_packed_conv_weight(self)
 
 
-def _gdn_prepare_warmup_descriptor(layer) -> GdnPrepareWarmupDescriptor | None:
-    """Describe only the packed, TP-local Qwen projection path used at runtime."""
-    if (
-        hasattr(layer, "in_proj_qkv")
-        or layer.gqa_interleaved_layout
-        or (getattr(layer, "disable_tp_for_ba_proj", False) and layer.tp_size > 1)
-    ):
-        return None
-
-    config = layer.vllm_config
-    maximum = max(
-        config.scheduler_config.max_num_batched_tokens,
-        max(getattr(config.compilation_config, "cudagraph_capture_sizes", None) or [], default=0),
-    )
-    pcp = getattr(layer.out_proj, "pcp_group", None)
-    if pcp is not None:
-        maximum *= pcp.world_size
-    dtype = config.model_config.dtype
-    return GdnPrepareWarmupDescriptor(
-        width=(2 * layer.key_dim + layer.value_dim) // layer.tp_size,
-        heads=layer.num_v_heads // layer.tp_size,
-        dim=layer.head_v_dim,
-        dtype=dtype,
-        ba_dtype=getattr(layer.in_proj_ba, "params_dtype", dtype),
-        max_tokens=maximum,
-    )
-
-
 def _patch_gdn_model_state_classmethods(target):
     # Delegate upstream text model entrypoints to the shared Ascend descriptors.
     if getattr(target, "_gdn_recoverssm_state_patched", False):
@@ -449,7 +425,7 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
-        descriptor = _gdn_prepare_warmup_descriptor(self)
+        descriptor = gdn_prepare_warmup_descriptor(self)
         if descriptor is not None:
             register_gdn_prepare_warmup(descriptor)
 

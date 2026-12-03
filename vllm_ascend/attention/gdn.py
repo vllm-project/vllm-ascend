@@ -53,7 +53,9 @@ from vllm_ascend.device.hardware_profile import (
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
+    GdnPrepareWarmupDescriptor,
     fused_gdn_prepare,
+    register_gdn_prepare_warmup,
     supports_gdn_prepare,
 )
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
@@ -186,6 +188,44 @@ def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
     return _get_base_conv1d(layer).get_parameter(_PACKED_CONV_WEIGHT_NAME)
 
 
+def gdn_prepare_warmup_descriptor(layer) -> GdnPrepareWarmupDescriptor | None:
+    """Describe only the packed, TP-local Qwen projection path used at runtime."""
+    if (
+        hasattr(layer, "in_proj_qkv")
+        or layer.gqa_interleaved_layout
+        or (getattr(layer, "disable_tp_for_ba_proj", False) and layer.tp_size > 1)
+    ):
+        return None
+
+    config = layer.vllm_config
+    pcp = getattr(layer.out_proj, "pcp_group", None)
+    # Qwen4Exp replaces its projections after the base GDN constructor.
+    # Register only after that PCP head sharding has installed out_proj.
+    model_type = getattr(getattr(config.model_config, "hf_text_config", None), "model_type", None)
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        model_type in ("qwen4_exp", "qwen4_exp_text")
+        and getattr(parallel, "prefill_context_parallel_size", 1) > 1
+        and pcp is None
+    ):
+        return None
+    maximum = max(
+        config.scheduler_config.max_num_batched_tokens,
+        max(getattr(config.compilation_config, "cudagraph_capture_sizes", None) or [], default=0),
+    )
+    if pcp is not None:
+        maximum *= pcp.world_size
+    dtype = config.model_config.dtype
+    return GdnPrepareWarmupDescriptor(
+        width=(2 * layer.key_dim + layer.value_dim) // layer.tp_size,
+        heads=layer.num_v_heads // layer.tp_size,
+        dim=layer.head_v_dim,
+        dtype=dtype,
+        ba_dtype=getattr(layer.in_proj_ba, "params_dtype", dtype),
+        max_tokens=maximum,
+    )
+
+
 def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
     """Configure the Qwen4Exp GDN layer before checkpoint weights are loaded."""
     from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
@@ -239,6 +279,10 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
     )
+
+    descriptor = gdn_prepare_warmup_descriptor(layer)
+    if descriptor is not None:
+        register_gdn_prepare_warmup(descriptor)
 
 
 def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor:
