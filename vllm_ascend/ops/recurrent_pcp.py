@@ -116,15 +116,9 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         buffer = self._pcp_gather_indices
         source = context.padded_gather_idx
         if source is not None:
-            if source.numel() != count:
-                raise ValueError("Recurrent PCP packed permutation does not match the padded local token count")
             indices = _stage_pcp_indices(buffer, count, source)
         elif context.global_batch.is_dummy:
-            if count > buffer.numel():
-                raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
             global_tokens = context.global_batch.num_tokens_after_padding
-            if global_tokens <= 0:
-                raise ValueError("Recurrent PCP dummy metadata requires positive global tokens")
             indices = buffer[:count]
             torch.arange(count, device=indices.device, out=indices)
             if global_tokens == local_tokens:
