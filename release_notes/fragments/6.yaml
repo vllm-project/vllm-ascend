@@ -1,0 +1,5 @@
+pr: 6
+entries:
+  - category: performance
+    text: HY4 Flash skips redundant token tensor conversion for text-only inputs. On eligible Ascend 950 Prefill paths, it also skips writing the repeated M-RoPE position table for text-only requests.
+    model: HY4 Flash

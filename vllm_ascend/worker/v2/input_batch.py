@@ -17,8 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
-from typing import TypedDict
+from dataclasses import dataclass, field, fields
+from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
 import torch
@@ -44,6 +44,9 @@ def mamba_prefill_checkpoint_fields(
         return {}
     checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
     return {"mamba_prefill_checkpoints": checkpoints}
+
+if TYPE_CHECKING:
+    from .hy4_prefill_inputs import HY4PrefillInputs
 
 
 class AscendInputBuffers(InputBuffers):
@@ -98,6 +101,8 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    hy4_prefill: "HY4PrefillInputs | None" = field(default=None, repr=False, compare=False)
+    hy4_text_vocab_embeddings: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def make_dummy(

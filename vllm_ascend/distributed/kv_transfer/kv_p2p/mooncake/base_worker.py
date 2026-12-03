@@ -386,7 +386,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
     def _get_transfer_engine(self, device_name: str | None) -> Any:
         """Initialize the default engine; subclasses may select another transport."""
-        return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name)
+        return global_te.get_transfer_engine(
+            self.side_channel_host,
+            device_name=device_name,
+            local_comm_res_path=self.kv_transfer_config.get_from_extra_config("ascend_local_comm_res_path", None),
+        )
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         """Register the memory ranges collected for KV transfer."""
