@@ -1,0 +1,19 @@
+pr: 23497
+entries:
+  - category: feature
+    text: >-
+      Added native C8 support for Qwen3.8-Flash-Next ModelSlim W4A8 checkpoints
+      with dynamic INT8 Q/K and calibrated static per-channel INT8 V using
+      --quantization ascend --kv-cache-dtype auto with Model Runner V2 on
+      Ascend 910B/A3 and CANN 9.3.0.
+  - category: bugfix
+    text: >-
+      Refreshed ModelSlim C8 metadata for MTP draft layers, aligned 128-token C8
+      subpage strides, and enabled C8 K-scale transfer during disaggregated
+      serving with Mooncake.
+  - category: performance
+    text: >-
+      Reused persistent GBSA and INT8 indexer schedules outside ACLGraph
+      capture, shared request page tables across decode and MTP tokens, fused
+      32-head INT8 indexer query preparation, and cached step-level Union
+      prefill page layouts across QSA layers.

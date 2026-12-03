@@ -31,6 +31,8 @@ def _prepare_qsa_gbsa_rows_kernel(
     GROUP_BLOCK: tl.constexpr,
     KV_HEADS: tl.constexpr,
     TABLE_BLOCK: tl.constexpr,
+    REQUEST_LAYOUT: tl.constexpr,
+    SAVED_ROW_LENGTHS: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -75,17 +77,19 @@ def _prepare_qsa_gbsa_rows_kernel(
     # indices describe complete groups only, including all 512 selections.
     for head in tl.static_range(KV_HEADS):
         tl.store(counts + head * rows + row, count)
-    tl.store(visible_lengths + row, visible)
-    tl.store(cu_query + row, row.to(tl.int64))
-    if row == 0:
-        tl.store(cu_query + rows, rows)
-    page_columns = tl.arange(0, TABLE_BLOCK)
-    stored_page = tl.load(
-        table + request * table_row_stride + page_columns * table_column_stride,
-        page_columns < table_columns,
-        other=-1,
-    )
-    tl.store(row_table + row * table_columns + page_columns, stored_page, page_columns < table_columns)
+    if not REQUEST_LAYOUT or SAVED_ROW_LENGTHS:
+        tl.store(visible_lengths + row, visible)
+    if not REQUEST_LAYOUT:
+        tl.store(cu_query + row, row.to(tl.int64))
+        if row == 0:
+            tl.store(cu_query + rows, rows)
+        page_columns = tl.arange(0, TABLE_BLOCK)
+        stored_page = tl.load(
+            table + request * table_row_stride + page_columns * table_column_stride,
+            page_columns < table_columns,
+            other=-1,
+        )
+        tl.store(row_table + row * table_columns + page_columns, stored_page, page_columns < table_columns)
 
 
 def prepare_qsa_gbsa_inputs(
@@ -95,6 +99,9 @@ def prepare_qsa_gbsa_inputs(
     token_to_req: torch.Tensor,
     block_table: torch.Tensor,
     num_kv_heads: int,
+    query_start_loc: torch.Tensor | None = None,
+    *,
+    saved_row_lengths: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -106,15 +113,23 @@ def prepare_qsa_gbsa_inputs(
     process-global tensor cache are introduced; inputs can change every call.
     """
     rows = compact_indices.shape[0]
+    if saved_row_lengths and (query_start_loc is None or rows != seq_lens.shape[0]):
+        raise ValueError("saved GBSA row lengths require one packed query per request")
     groups = compact_indices.shape[1] - 3
     columns = block_table.shape[1]
     sparse_idx = torch.empty((num_kv_heads, rows, groups), dtype=torch.int32, device=compact_indices.device)
     sparse_count = torch.empty((num_kv_heads, rows), dtype=torch.int32, device=compact_indices.device)
-    visible = torch.empty((rows,), dtype=torch.int32, device=compact_indices.device)
-    cu_query = torch.empty((rows + 1,), dtype=torch.int64, device=compact_indices.device)
-    row_table = torch.empty((rows, columns), dtype=block_table.dtype, device=block_table.device)
+    if query_start_loc is None:
+        visible = torch.empty((rows,), dtype=torch.int32, device=compact_indices.device)
+        cu_query = torch.empty((rows + 1,), dtype=torch.int64, device=compact_indices.device)
+        row_table = torch.empty((rows, columns), dtype=block_table.dtype, device=block_table.device)
+    else:
+        visible = torch.empty_like(seq_lens) if saved_row_lengths else seq_lens
+        cu_query = query_start_loc
+        row_table = block_table
     if rows == 0:
-        cu_query.zero_()
+        if query_start_loc is None:
+            cu_query.zero_()
         return sparse_idx, sparse_count, visible, cu_query, row_table
     group_block = triton.next_power_of_2(groups)
     _prepare_qsa_gbsa_rows_kernel[(rows,)](
@@ -142,6 +157,8 @@ def prepare_qsa_gbsa_inputs(
         GROUP_BLOCK=group_block,
         KV_HEADS=num_kv_heads,
         TABLE_BLOCK=triton.next_power_of_2(columns),
+        REQUEST_LAYOUT=query_start_loc is not None,
+        SAVED_ROW_LENGTHS=saved_row_lengths,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table
