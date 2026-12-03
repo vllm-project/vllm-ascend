@@ -1,4 +1,4 @@
-﻿# Per-file estimated execution time in seconds.
+# Per-file estimated execution time in seconds.
 # Used for load-balanced partitioning by select_tests.py.
 # Updated periodically by the schedule_e2e_test workflow.
 # Unlisted tests default to 600s (10 minutes). File-level only:

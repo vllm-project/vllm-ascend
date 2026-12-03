@@ -85,7 +85,7 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
     VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_eplb
     ```
 
-For an offline inference example, see [`test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py).
+For an offline inference example, see `tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py`.
 
 The nightly operator tests under `tests/e2e/nightly/single_node/ops/` run the same way:
 
@@ -115,10 +115,10 @@ and name it `test_*.py`. CI picks it up from the test tree.
 
 Then register it in the CI metadata, in the same pull request:
 
-- **Every new file under `tests/e2e/pull_request/`** needs a routing entry in
-  [`.github/workflows/scripts/e2e_runners.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/e2e_runners.yaml), mapping the
-  file path to a logical partition such as `a2-1`, `a3-2`, `a3-4`, `a5-4`,
-  `310p-1`, `310p-2` or `310p-4`. Without the entry the `select-tests` job fails its configuration check.
+- **Every new file under `tests/e2e/pull_request/`** must be listed in the
+  matching partition block of `.github/workflows/scripts/e2e_runners.yaml`,
+  such as `a2-1`, `a3-2`, `a3-4`, `a5-4`, `310p-1`, `310p-2` or `310p-4`.
+  Without an entry the `select-tests` job fails its configuration check.
 - **Every new file under `tests/e2e/pull_request/`** also needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/estimated_times.yaml). The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time.
 - **A test that belongs to the curated A5 suite** additionally needs its file path appended to `curated_tests.a5` in [`.github/workflows/scripts/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml).
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.

@@ -6,8 +6,8 @@ import pytest
 import torch
 from vllm.config import CompilationConfig
 
-from tests.e2e.pull_request.one_card.spec_decode.utils import DFLASH
 from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, _run_speculative_decoding
+from tests.e2e.pull_request.worker.v2.spec_decode.utils import DFLASH
 from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla_window
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type

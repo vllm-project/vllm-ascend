@@ -37,7 +37,7 @@ NUM_LAYERS = 2
 MAX_STEPS = 32
 LIVE_REQUEST_ID = "retained-live-control"
 POISON_VALUE = 8.0
-MODULE = "tests.e2e.pull_request.one_card.test_sparse_kv_offload_lifecycle"
+MODULE = "tests.e2e.pull_request.distributed.kv_transfer.sparse_kv_offload.test_sparse_kv_offload_lifecycle"
 
 
 @dataclass(frozen=True)
@@ -313,7 +313,7 @@ def test_sparse_kv_offload_runner_request_lifecycle(tmp_path):
     # Fresh interpreter: no inherited NPU context, manager singleton, or patches.
     subprocess.run(
         [sys.executable, "-m", MODULE, str(model_path)],
-        cwd=Path(__file__).resolve().parents[4],
+        cwd=Path(__file__).resolve().parents[5],
         env=env,
         timeout=600,
         check=True,

@@ -18,7 +18,7 @@
 #
 """Check Qwen3-Next MTP acceptance and RecoverSSM generation.
 
-Run `pytest tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py`.
+Run `pytest tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_qwen3_next.py`.
 """
 
 import os

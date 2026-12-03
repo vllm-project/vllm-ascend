@@ -56,7 +56,11 @@ broken = sorted(p for p in _configured_paths if not Path(pytest_node_file_path(p
 # ============================================================
 _et = dict(_et_meta.get("estimated_times", {}) or {})
 _part = dict(meta.get("partition", {}) or {})
-_runners = {str(k).replace("\\", "/"): str(v) for k, v in (_rn_meta.get("e2e_runners", {}) or {}).items()}
+_runners = {
+    str(p).replace("\\", "/"): str(part)
+    for part, paths in (_rn_meta.get("e2e_runners", {}) or {}).items()
+    for p in paths
+}
 
 # Expand all E2E / UT test files in the repo (file-level). All UTs run on CPU.
 e2e_files = {f.as_posix() for f in Path("tests/e2e/pull_request").rglob("test_*.py")}
@@ -216,8 +220,7 @@ errors = [
         for p in cpu_ut_leaked
     ),
     *(
-        f"e2e_runners.yaml: {err}. "
-        "Fix: add or remove the manifest entry in .github/workflows/scripts/e2e_runners.yaml."
+        f"e2e_runners.yaml: {err}. Fix: add or remove the manifest entry in .github/workflows/scripts/e2e_runners.yaml."
         for err in manifest_errors
     ),
     *(f"partition in {TEST_CONFIG}: {err}. Fix: update the partition key in {TEST_CONFIG}." for err in part_errors),

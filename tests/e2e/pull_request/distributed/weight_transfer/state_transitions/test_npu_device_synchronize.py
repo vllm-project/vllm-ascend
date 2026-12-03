@@ -37,7 +37,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.e2e.pull_request.one_card.rlhf.state_transitions.npu_stream_busy import (
+from tests.e2e.pull_request.distributed.weight_transfer.state_transitions.npu_stream_busy import (
     enqueue_npu_busy_work,
     npu_stream_idle,
 )

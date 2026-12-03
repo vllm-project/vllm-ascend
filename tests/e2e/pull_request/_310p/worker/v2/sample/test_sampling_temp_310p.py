@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # 310P e2e smoke for temperature / top-k / top-p post-process (default MRV2).
-# Style mirrors ``tests/e2e/pull_request/one_card/test_sampler.py``
+# Style mirrors ``tests/e2e/pull_request/worker/v2/sample/test_sampler.py``
 # (single generate with SamplingParams; no distributional asserts).
 
 from __future__ import annotations

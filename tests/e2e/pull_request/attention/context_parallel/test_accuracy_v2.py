@@ -16,7 +16,7 @@
 #
 """Model Runner V2 context-parallel accuracy and feature guards.
 
-Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py`.
+Run `pytest tests/e2e/pull_request/attention/context_parallel/test_accuracy_v2.py`.
 """
 
 import os
@@ -31,8 +31,8 @@ from vllm.inputs import TokensPrompt
 from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import DPVllmRunner, VllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
 from tests.e2e.pull_request.utils import run_pd_disaggregation
+from tests.e2e.pull_request.worker.v2.utils import calculate_acceptance_per_pos
 
 MAX_NUM_SEQS = 4
 FULL_DECODE_GRAPH = {

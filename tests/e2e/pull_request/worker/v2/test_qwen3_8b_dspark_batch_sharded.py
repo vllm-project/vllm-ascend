@@ -22,7 +22,7 @@ sharding on the host). This e2e only checks that the two features can be enabled
 together and that a full decode-graph run finishes without errors, which matches
 the coverage level of the other ``enable_adaptive_verification=True`` e2e cases.
 
-Run "pytest tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py".
+Run "pytest tests/e2e/pull_request/worker/v2/test_qwen3_8b_dspark_batch_sharded.py".
 """
 
 import os

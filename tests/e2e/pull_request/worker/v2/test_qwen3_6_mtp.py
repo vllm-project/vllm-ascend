@@ -9,7 +9,7 @@ use the supplied MRV2 measurements with greedy decoding (temperature 0).
 Check generation and draft activity independently in each RecoverSSM mode.
 
 Run with:
-    pytest -sv tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_mtp.py
+    pytest -sv tests/e2e/pull_request/worker/v2/test_qwen3_6_mtp.py
 """
 
 import os

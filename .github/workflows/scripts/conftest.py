@@ -16,7 +16,7 @@
 #
 """Pytest configuration for ``scripts/`` unit tests.
 
-The ``select_tests`` module stores the per-file runner manifest in a
+The ``select_tests`` module stores the expanded runner manifest in a
 module-level global that is normally populated by ``main()`` from
 ``e2e_runners.yaml``. Tests that exercise the routing internals directly
 need this global to be set. The :func:`_load_e2e_runners` autouse fixture

@@ -6,7 +6,7 @@ vLLM Ascend supports slash commands in pull request and issue comments to trigge
 
 ### /e2e
 
-Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the per-file runner manifest (`.github/workflows/scripts/e2e_runners.yaml`).
+Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the runner manifest (`.github/workflows/scripts/e2e_runners.yaml`).
 
 **Examples:**
 

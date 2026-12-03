@@ -53,10 +53,10 @@ The PR author, or any user with Triage permission or above (`triage`, `write`,
 else gets a bot error reply and must ask someone authorized to post it.
 
 The workflow routes each test file to the correct hardware runner via the
-per-file manifest
+manifest
 `.github/workflows/scripts/e2e_runners.yaml`.
-Each entry maps a test file to a logical partition, which selects an exact
-runner label from `runner_label.json`:
+Each partition block lists the test files routed to it, and the partition
+selects an exact runner label from `runner_label.json`:
 
 | Partition | Hardware | Runner |
 |---|---|---|

@@ -10,7 +10,7 @@ import torch
 from vllm import LLM, SamplingParams
 
 from tests.e2e.common.rlhf.common import MODEL_NAME
-from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper import (
+from tests.e2e.pull_request.distributed.weight_transfer.state_transitions.c8_mxfp_camem_helper import (
     run_in_spawned_process,
     run_level2_discard_and_refresh,
 )
