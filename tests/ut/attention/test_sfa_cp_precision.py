@@ -13,6 +13,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPMetadata,
     DCPGatherContext,
 )
+from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 
 
@@ -162,6 +163,53 @@ def test_sfa_consumes_shared_local_topk_without_second_remap(local_output):
     assert actual is output
     assert remap.call_count == int(not local_output)
     assert torch.equal(execute.call_args.args[4], expected)
+
+
+@pytest.mark.parametrize("world,rank", [(2, 1), (4, 3), (8, 7)])
+def test_pcp_dcp_shared_topk_keeps_coordinates_across_phases(world, rank):
+    from vllm_ascend.attention.context_parallel import sfa_cp
+
+    impl = _make_impl(rank)
+    impl.dcp_size = world
+    impl.dcp_group = object()
+    impl._local_topk = use_local_topk_output(True, False)
+    impl.enable_sparse_sfa_turboquant = False
+    impl.topk_indices_buffer = torch.empty(2, 8, dtype=torch.int32)
+    global_ids = torch.tensor([[[0, 1, 2 * rank, 2 * rank + 1, 2 * world, -1, -1, -1]]], dtype=torch.int32)
+    global_ids = torch.cat((global_ids, torch.full_like(global_ids, -1)))
+    local_ids = impl._remap_sparse_indices(global_ids)
+    cache = (torch.zeros(1, dtype=torch.bfloat16),)
+    output = torch.ones(2, 1, 4)
+    with (
+        patch.object(impl, "_remap_sparse_indices", side_effect=AssertionError("local TopK must not be remapped")),
+        patch.object(impl, "_finish_dcp_kv_gather", return_value=cache),
+        patch.object(impl, "_finish_dcp_gather", return_value=(None, None)),
+        patch.object(impl, "_merge_dcp_outputs", return_value=output),
+        patch.object(sfa_cp, "enable_sfa_dcp_force_tmajor_restore", return_value=False),
+        patch.object(sfa_cp.DeviceOperator, "execute_sparse_flash_attention_process") as execute,
+    ):
+        # A producing layer overwrites the same buffer before each consumer.
+        # Full-view prefill/mixed and sharded decode must not leak coordinates.
+        for phase in ("prefill", "decode", "mixed", "decode"):
+            full_view = phase != "decode"
+            expected = global_ids if full_view else local_ids
+            impl._update_indexcache_topk_indices(expected)
+            shared = impl._get_indexcache_topk_indices(2)
+            context = SimpleNamespace(
+                kv_gather_block_ids=torch.tensor([0]) if full_view else None,
+                kv_chunks=None,
+                kv_gather_block_table=torch.tensor([[0]]),
+                gather_context=object(),
+                seq_lens=torch.tensor([2]),
+                block_table=torch.tensor([[0]]),
+            )
+            execute.return_value = output if full_view else (output, torch.zeros(1, 2, 1), torch.ones(1, 2, 1))
+            actual = impl._execute_sparse_flash_attention_process(
+                None, None, cache, shared, SimpleNamespace(dcp_context=context), None, None
+            )
+            torch.testing.assert_close(actual, output)
+            torch.testing.assert_close(execute.call_args.args[4], expected)
+            assert execute.call_args.kwargs["return_lse"] == (not full_view)
 
 
 @patch("torch.ops.vllm.dcp_a2a_fused")
@@ -314,12 +362,17 @@ def test_nope_dcp_prefill_gathers_one_latent_cache_at_logical_page_size(dtype):
     metadata.dcp_context = SimpleNamespace(
         kv_gather_block_ids=blocks, kv_gather_block_table=torch.tensor([[0, 1]]), gather_context=None
     )
-    context = object()
-    with patch.object(impl, "_start_dcp_gather", return_value=context) as gather:
+    gathered = (torch.zeros(8, 128, 1, 8, dtype=dtype),)
+    handle = Mock()
+    with patch(
+        "vllm_ascend.attention.context_parallel.sfa_cp.gather_kv_rows", return_value=(gathered, handle)
+    ) as gather:
         impl._record_dcp_kv_gather_context((cache,), metadata)
-    torch.testing.assert_close(gather.call_args.args[0], cache.view(4, 128, 1, 8)[blocks])
-    assert gather.call_args.kwargs == {"dim": 0, "split_sizes": (8,)}
-    assert metadata.dcp_context.gather_context is context
+    torch.testing.assert_close(gather.call_args.args[0][0], cache.view(4, 128, 1, 8))
+    torch.testing.assert_close(gather.call_args.args[1], blocks)
+    assert gather.call_args.kwargs == {"async_op": True}
+    assert metadata.dcp_context.gather_context.gathered is gathered
+    assert metadata.dcp_context.gather_context.handle is handle
 
 
 @pytest.mark.parametrize("pcp_size", [1, 4])
@@ -384,6 +437,7 @@ def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pc
         ),
         kv_gather_block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         kv_gather_block_ids=torch.arange(2) if prefill else None,
+        kv_chunks=None,
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         seq_lens=lengths,
     )
@@ -476,7 +530,10 @@ def test_dcp_prefill_consumes_gather_once_for_prefetched_and_direct_attention(tu
     metadata.num_prefills = 1
     metadata.pcp_has_global_prefill = False
     metadata.dcp_context = SimpleNamespace(
-        gather_context=None, kv_gather_block_table=torch.tensor([[0, 1]]), kv_gather_block_ids=torch.arange(2)
+        gather_context=None,
+        kv_gather_block_table=torch.tensor([[0, 1]]),
+        kv_gather_block_ids=torch.arange(2),
+        kv_chunks=None,
     )
     failure = RuntimeError("injected gather wait failure")
 
@@ -532,3 +589,25 @@ def test_dcp_prefill_consumes_gather_once_for_prefetched_and_direct_attention(tu
     assert metadata.dcp_context.gather_context is None
     impl._start_dcp_query_gather.assert_not_called()
     impl._merge_dcp_outputs.assert_not_called()
+
+
+def test_direct_prefill_selects_chunks_before_attention_dispatch():
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.dcp_group = object()
+    impl.qk_rope_head_dim = 1
+    context = SimpleNamespace(kv_gather_block_ids=torch.arange(2), gather_context=None, kv_chunks=None)
+    metadata = SimpleNamespace(dcp_context=context)
+    cache = (torch.ones(2, 128, 1, 8),)
+    output = torch.ones(1, 1, 8)
+
+    def start(actual_cache, actual_metadata):
+        assert actual_cache is cache and actual_metadata is metadata
+        context.kv_chunks = [object(), object()]
+        context.gather_context = object()
+
+    impl._record_dcp_kv_gather_context = Mock(side_effect=start)
+    impl._execute_chunked_prefill = Mock(return_value=output)
+    actual = impl._execute_sparse_flash_attention_process(None, None, cache, None, metadata, None, None)
+    assert actual is output
+    impl._record_dcp_kv_gather_context.assert_called_once()
+    impl._execute_chunked_prefill.assert_called_once_with(None, None, cache, None, metadata, None)

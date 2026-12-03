@@ -1,0 +1,14 @@
+pr: 23144
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next can shard its QSA KV caches across Ascend devices
+      with `--decode-context-parallel-size`. Use BF16 KV caches and
+      DCP along the PCP axis. TP may also be enabled; DCP must not exceed
+      `--prefill-context-parallel-size`.
+  - category: performance
+    text: >-
+      Qwen3.8 PCP+DCP mixed batches avoid gathering duplicate decode rows
+      when exchanging prefill K/V inputs. Long-context prefill and mixed
+      batches use bounded KV transfers to prevent full-history gather
+      memory spikes.

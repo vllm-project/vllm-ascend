@@ -31,6 +31,7 @@ class _Pointer:
 
 class _Language:
     int32, int64, float32 = np.int32, np.int64, np.float32
+    uint32, uint64 = np.uint32, np.uint64
     constexpr = object
     static_range = staticmethod(range)
     row = 0
@@ -78,6 +79,10 @@ class _Language:
     def where(condition, a, b):
         return _value(np.where(condition, a, b))
 
+    @staticmethod
+    def gather(value, indices, axis):
+        return _value(np.take(value, indices, axis=axis))
+
 
 class _Kernel:
     def __init__(self, function, language):
@@ -101,20 +106,30 @@ class _Kernel:
         return launch
 
 
+def load_triton_functions(source, names, namespace):
+    # NumPy and Triton expose integer widths in bytes and bits respectively.
+    module = ast.parse(source.read_text().replace(".dtype.primitive_bitwidth", ".dtype.itemsize * 8"))
+    functions = [node for node in ast.walk(module) if isinstance(node, ast.FunctionDef) and node.name in names]
+    for node in functions:
+        node.decorator_list = []
+    module.body[:] = functions
+    exec(compile(module, str(source), "exec"), namespace)
+
+
 def load_cpu_preparation():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py"
-    module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+    root = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton"
     language = _Language()
-    for node in module.body:
-        if isinstance(node, ast.FunctionDef):
-            node.decorator_list = []
     namespace = {
         "torch": torch,
         "tl": language,
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
     }
-    exec(compile(module, str(source), "exec"), namespace)
+    load_triton_functions(root / "sharded_indexer.py", {"dcp_local_length"}, namespace)
+    load_triton_functions(
+        root / "qwen4_exp/gbsa_input_preparation.py",
+        {"_prepare_qsa_gbsa_rows_kernel", "prepare_qsa_gbsa_inputs"},
+        namespace,
+    )
     namespace["_prepare_qsa_gbsa_rows_kernel"] = _Kernel(namespace["_prepare_qsa_gbsa_rows_kernel"], language)
     return namespace["prepare_qsa_gbsa_inputs"]
 
@@ -163,6 +178,44 @@ def test_empty_preparation():
     expected = reference_prepare(compact, positions, lengths, requests, table, 2)
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+def test_context_chunks_preserve_global_selection_and_mtp_tail():
+    lengths = torch.tensor([4102, 17], dtype=torch.int32)
+    positions = torch.tensor([4098, 4100, -1, 16], dtype=torch.int32)
+    requests = torch.tensor([0, 0, 0, 1], dtype=torch.int32)
+    compact = torch.full((4, 515), -1, dtype=torch.int32)
+    compact[:3, :512] = torch.randperm(512, generator=torch.Generator().manual_seed(7))
+    compact[:3, 512:] = torch.arange(4096, 4099)
+    compact[3, :2] = torch.tensor([0, 2])
+    compact[3, 512] = 16
+    original = compact.clone()
+    prepare = load_cpu_preparation()
+    covered = [[] for _ in positions]
+    for start in range(0, 4102, 1024):
+        chunk_starts = torch.full_like(lengths, start)
+        chunk_lengths = (lengths - start).clamp(0, 1024)
+        table = torch.zeros((2, 8), dtype=torch.int32)
+        indices, counts, visible, *_ = prepare(
+            compact,
+            positions,
+            lengths,
+            requests,
+            table,
+            2,
+            context_starts=chunk_starts,
+            context_lengths=chunk_lengths,
+        )
+        for row in range(4):
+            selected = [4 * group + token for group in indices[0, row, : counts[0, row]].tolist() for token in range(4)]
+            end = int(visible[row])
+            selected.extend(range(end // 4 * 4, end))
+            covered[row].extend(start + token for token in selected)
+    expected = list(range(2048)) + [4096, 4097, 4098]
+    assert sorted(covered[0]) == sorted(covered[1]) == expected
+    assert covered[2] == []
+    assert sorted(covered[3]) == [0, 1, 2, 3, 8, 9, 10, 11, 16]
+    torch.testing.assert_close(compact, original)
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

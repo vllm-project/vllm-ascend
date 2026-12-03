@@ -14,10 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Backport vLLM PP + MTP config validation.
+"""Adapt parallel validation for local drafters and PCP-axis DCP.
 
 The local Eagle/MTP drafter is loaded on the last PP stage rather than
 partitioned across all PP ranks. Keep its parallel validation at PP=1.
+PCP-axis DCP retains the same heads on its ranks, so TP-head constraints
+do not apply. Both adjustments use validation-only configuration copies.
 """
 
 from __future__ import annotations
@@ -44,6 +46,16 @@ def _patch_model_config_validation() -> None:
 
     @wraps(original_verify)
     def _patched_verify_with_parallel_config(self, parallel_config):
+        if (
+            parallel_config.decode_context_parallel_size > 1
+            and parallel_config.decode_context_parallel_size == parallel_config.prefill_context_parallel_size
+            and not self.use_mla
+        ):
+            # Only the validation copy disables DCP; runtime KV sharding is unchanged.
+            # TODO: Remove this branch once supported vLLM versions apply GQA/DCP
+            # checks only when DCP > PCP (https://github.com/vllm-project/vllm/pull/49564).
+            parallel_config = copy.copy(parallel_config)
+            parallel_config.decode_context_parallel_size = 1
         hf_config = getattr(self, "hf_config", None)
         model_type = getattr(hf_config, "model_type", None)
         architectures = getattr(self, "architectures", ())

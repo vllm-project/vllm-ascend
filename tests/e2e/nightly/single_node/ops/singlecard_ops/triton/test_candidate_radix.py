@@ -15,7 +15,7 @@ def test_pack_rejects_unsupported_score_dtype(dtype, rows):
     indices = torch.empty((rows, 1, 2048), dtype=torch.int32)
     scores = torch.empty(indices.shape, dtype=dtype)
     with pytest.raises(TypeError, match="scores must have dtype torch.bfloat16 or torch.float32"):
-        pack_local_candidates(indices, scores, 8, 7, 768, sort_candidates=True, fuse_sort=True)
+        pack_local_candidates(indices, scores, 8, 7, 768, sort_candidates=True)
 
 
 @pytest.mark.parametrize("rows", [48, 127, 144, 152, 161])
@@ -54,7 +54,27 @@ def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case
     device_scores = torch.empty((rows, 1, k * column_stride), device="npu", dtype=dtype)[..., ::column_stride]
     device_ids.copy_(ids)
     device_scores.copy_(scores)
-    actual = pack_local_candidates(
-        device_ids, device_scores, world, rank, interleave, sort_candidates=True, fuse_sort=True
-    )
+    actual = pack_local_candidates(device_ids, device_scores, world, rank, interleave, sort_candidates=True)
     assert torch.equal(actual.cpu(), expected[:, 0])
+
+
+@pytest.mark.parametrize("k", [1, 7, 31, 512, 513, 1536, 2051, 8193])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sorted_pack_partial_tiles_and_multiple_runs(k, dtype):
+    torch.npu.set_device(0)
+    generator = torch.Generator().manual_seed(4097)
+    ids = torch.randint(0, 1 << 20, (3, 1, k), dtype=torch.int32, generator=generator)
+    scores = torch.randn(ids.shape, generator=generator).to(dtype)
+    # Duplicate pairs across run boundaries must retain their score payload.
+    ids[..., ::3] = 17
+    scores[..., ::3] = 0.0
+    scores[..., ::6] = -0.0
+    by_id = ids.argsort(stable=True)
+    order = by_id.gather(-1, scores.gather(-1, by_id).argsort(descending=True, stable=True))
+    mapped = local_to_global(ids, 3, 1, 7).gather(-1, order)
+    bits = scores.float().gather(-1, order).contiguous().view(torch.int32)
+    expected = torch.stack((mapped, bits), -1)[:, 0]
+    device_ids = torch.stack((ids, ids), -1).npu()[..., 1]
+    device_scores = torch.stack((scores, scores), -1).npu()[..., 0]
+    actual = pack_local_candidates(device_ids, device_scores, 3, 1, 7, sort_candidates=True)
+    assert torch.equal(actual.cpu(), expected)

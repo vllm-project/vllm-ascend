@@ -23,6 +23,7 @@
 | sequence lengths | input | `[requests]` | int32/int64; packing honors the element stride |
 | token-to-request map | input | `[query_rows]` | int32 |
 | block table | input | `[requests, pages]` | int32, arbitrary positive row/column stride |
+| context starts / lengths | optional input | `[requests]` | int32, offsets and lengths of the gathered KV chunk |
 | GBSA sparse indices | output | `[kv_heads, query_rows, groups]` | int32, valid prefix defined by sparse counts |
 | GBSA sparse counts | output | `[kv_heads, query_rows]` | int32, complete-group counts only |
 | effective visible lengths | output | `[query_rows]` | int32, passed to GBSA as `seqused_kv` |
@@ -34,6 +35,20 @@ The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, an
 The first `groups` entries in each compact row are group IDs; the final three entries are token positions, with `-1` marking unused tail slots. Let `current_visible = min(max(position + 1, 0), request_length)`. Tail slots are valid when their token positions are nonnegative and below `request_length`. If any are valid, preparation sets the effective visible length to `max(valid_tail_token + 1)`; otherwise it uses `floor(current_visible / 4) * 4`. Complete-group IDs must be nonnegative and less than `floor(effective_visible / 4)` to count as valid.
 
 Only the first `sparse_count[head, row]` output indices may be consumed. Entries after that prefix are unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
+
+When context starts and lengths are supplied together, standard GBSA preparation
+filters global selections to the chunk and rebases their IDs. Page-aligned
+boundaries keep compression groups intact. The saved step-0 residual belongs to
+exactly one chunk, including MTP steps that reuse TopK. `CHUNKED` adds two bounded
+JIT variants; chunk offsets and lengths remain device inputs. The multi-card
+`test_qsa_pcp_dcp.py` covers chunked attention and empty receivers.
+
+`qsa_store_cache_rows` accepts one cache/row tensor or matching K/V tuples,
+sharing the slot lookup and launch. Caches have shape `[pages, page_size, 1,
+width]`; paired caches must have matching shape, dtype and device, but can have
+different strides. Invalid slots leave the cache unchanged. The compile-time
+`STORE_PAIR` selects one or two stores without adding runtime state. Single and
+paired stores are tested with strided tensors and updated-input graph replay.
 
 ## Tiling, specialization, and graph constraints
 
