@@ -297,10 +297,11 @@ def _draft_count(decode_port: int) -> float:
 
 def _extract_answer(text: str, tag: str) -> str:
     match = ANSWER_RE.search(text)
-    if match is None:
-        match = re.search(r"-?\d+", text)
-    assert match is not None, f"[{tag}] no answer in output: {text!r}"
-    return match.group(1)
+    if match is not None:
+        return match.group(1)
+    fallback = re.search(r"-?\d+", text)
+    assert fallback is not None, f"[{tag}] no answer in output: {text!r}"
+    return fallback.group(0)
 
 
 def _build_fact_prompt(
