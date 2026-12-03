@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorMetadata
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector import SfaRemoteD2HConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
@@ -63,6 +65,39 @@ def _scheduler_output(metadata, *, multi, has_sync_loads):
         has_sync_kv_loads=has_sync_loads,
         finished_req_ids=set(),
     )
+
+
+def test_producer_fallback_uses_existing_save_event_for_sfa_metadata():
+    layer_name = "model.layers.0.self_attn"
+    worker = object.__new__(SFAPDRD2HProducerWorker)
+    worker._backend = BACKEND_MEMFABRIC
+    worker.current_layer = 0
+    worker.total_layers = 1
+    worker._pd_dispatched_layers = set()
+    worker.use_mla = True
+    worker.layer_metadata = {layer_name: SimpleNamespace(tensor_group_idx=[0])}
+    worker.kv_send_layer_thread = MagicMock()
+    worker._has_memfabric_pull_target = MagicMock(return_value=False)
+    worker._enqueue_layer_send = MagicMock()
+    lengths = torch.tensor([1], dtype=torch.int32)
+    sfa_metadata = AscendSFAMetadata(
+        num_actual_tokens=1,
+        slot_mapping=torch.tensor([0], dtype=torch.int64),
+        seq_lens=lengths,
+        seq_lens_cpu=lengths,
+        cum_query_lens=lengths,
+        block_table=torch.tensor([[0]], dtype=torch.int32),
+        sin=None,
+        cos=None,
+    )
+    connector_metadata = SimpleNamespace(requests={"request": object()})
+
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker.torch.npu.Event") as new_event:
+        worker.save_kv_layer(layer_name, [], {layer_name: sfa_metadata}, connector_metadata)
+
+    worker.kv_send_layer_thread.record_p_save_event.assert_called_once_with(0)
+    worker._enqueue_layer_send.assert_called_once_with(layer_name, 0, connector_metadata, wait_event=None)
+    new_event.assert_not_called()
 
 
 @pytest.mark.parametrize("has_sync_loads", [False, True])

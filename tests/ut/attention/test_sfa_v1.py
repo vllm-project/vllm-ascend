@@ -425,7 +425,7 @@ class TestAscendSFACacheComposition(TestBase):
             torch.tensor([2], dtype=torch.int32),
             False,
             False,
-            False,
+            topk=expected_topk.shape[-1],
         )
 
         self.assertIs(result, expected_topk)
@@ -433,6 +433,7 @@ class TestAscendSFACacheComposition(TestBase):
         self.assertIs(call_kwargs["key"], indexer_k_cache)
         self.assertEqual(call_kwargs["layout_query"], "TND")
         self.assertEqual(call_kwargs["layout_key"], "PA_BSND")
+        self.assertEqual(call_kwargs["sparse_count"], expected_topk.shape[-1])
 
     @patch(
         "vllm_ascend.device.device_op.torch_npu.npu_quant_lightning_indexer",
@@ -465,12 +466,13 @@ class TestAscendSFACacheComposition(TestBase):
             torch.tensor([2], dtype=torch.int32),
             True,
             False,
-            False,
+            topk=expected_topk.shape[-1],
         )
 
         self.assertIs(result, expected_topk)
         call_kwargs = mock_indexer.call_args.kwargs
         self.assertIs(call_kwargs["key"], indexer_k_cache)
+        self.assertEqual(call_kwargs["sparse_count"], expected_topk.shape[-1])
         self.assertEqual(call_kwargs["pre_tokens"], torch.iinfo(torch.int64).max)
         self.assertEqual(call_kwargs["next_tokens"], torch.iinfo(torch.int64).max)
         self.assertEqual(
@@ -726,7 +728,6 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer.enable_sparse_li_c4 = False
         indexer.n_head = n_head
         indexer.wq_b = MagicMock(return_value=(torch.randn(num_tokens, n_head * head_dim), None))
-        indexer.use_torch_npu_lightning_indexer = False
         indexer.k_cache = SimpleNamespace(kv_cache=torch.zeros(2, 16, 1, 128))
         indexer.use_pcp = False
         indexer._use_fused_cache_store = False
@@ -746,8 +747,8 @@ class TestAscendSFAKPathFusion(TestBase):
             cache_scatter_indices=torch.stack(
                 (torch.zeros(num_tokens, dtype=torch.int64), torch.arange(num_tokens)), dim=-1
             ),
-            actual_seq_lengths_query=torch.tensor([num_tokens], dtype=torch.int32),
-            actual_seq_lengths_key=torch.tensor([num_tokens], dtype=torch.int32),
+            cum_query_lens=torch.tensor([num_tokens], dtype=torch.int32),
+            seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
         )
 
         k_li, k_li_scale, indexer_weights = indexer.forward_k(hidden_states, cos, sin)
@@ -756,16 +757,13 @@ class TestAscendSFAKPathFusion(TestBase):
         self.assertTrue(torch.equal(indexer_weights, kw[:, head_dim:]))
         self.assertEqual(wk_weights_proj.call_count, 1)
 
-        # forward runs forward_k internally; when the top-k stage is handed
-        # the same hidden states, it reuses the weights tail instead of
-        # re-running the wk_weights_proj GEMM.
+        # The top-k stage reuses the weights tail produced by forward_k.
         wk_weights_proj.reset_mock()
         expected_topk = torch.zeros(num_tokens, 1, 4, dtype=torch.int32)
         mock_devop.return_value = expected_topk
         topk = indexer.forward(
             hidden_states,
             torch.randn(num_tokens, 64),
-            hidden_states,
             indexer_metadata,
             compute_topk=True,
         )
@@ -773,17 +771,6 @@ class TestAscendSFAKPathFusion(TestBase):
         self.assertIs(topk, expected_topk)
         self.assertEqual(wk_weights_proj.call_count, 1)
         self.assertTrue(torch.equal(mock_devop.call_args.args[3], kw[:, head_dim:]))
-
-        # A distinct top-k input must fall back to recomputing the weights:
-        # one GEMM inside forward_k plus one for the top-k stage.
-        indexer.forward(
-            torch.randn(num_tokens, head_dim + weights_dim),
-            torch.randn(num_tokens, 64),
-            hidden_states,
-            indexer_metadata,
-            compute_topk=True,
-        )
-        self.assertEqual(wk_weights_proj.call_count, 3)
 
 
 class TestAscendSFAMetadata(TestBase):
@@ -800,7 +787,6 @@ class TestAscendSFAMetadata(TestBase):
         cos = torch.randn(max_seq_len, rope_dim)
 
         num_input_tokens = 2
-        head_dim = None
         attn_mask = None
         attn_state = AscendAttentionState.ChunkedPrefill
 
@@ -814,7 +800,6 @@ class TestAscendSFAMetadata(TestBase):
             sin=sin,
             cos=cos,
             num_input_tokens=num_input_tokens,
-            head_dim=head_dim,
             attn_mask=attn_mask,
             attn_state=attn_state,
         )
@@ -827,7 +812,6 @@ class TestAscendSFAMetadata(TestBase):
         self.assertIs(metadata.sin, sin)
         self.assertIs(metadata.cos, cos)
         self.assertEqual(metadata.num_input_tokens, num_input_tokens)
-        self.assertIs(metadata.head_dim, head_dim)
         self.assertIs(metadata.attn_mask, attn_mask)
         self.assertEqual(metadata.attn_state, attn_state)
 
@@ -1054,19 +1038,15 @@ class TestAscendSFAMetadataBuilder(TestBase):
 class TestAscendSFAImpl(TestBase):
     @patch("vllm.distributed.parallel_state._TP", new_callable=lambda: MagicMock(spec=GroupCoordinator))
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
-    @patch("vllm_ascend.attention.sfa_v1.enable_sp")
     @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
     def setUp(
         self,
         mock_get_ascend_config,
-        mock_enable_sp,
         mock_get_current_vllm_config,
         mock_tp,
     ):
         mock_tp.world_size = 1
         mock_tp.device_group = MagicMock()
-
-        mock_enable_sp.return_value = False
 
         # Default ascend config (non-MLAPO, non-C8)
         mock_ascend_config = MagicMock()

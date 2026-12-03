@@ -584,9 +584,8 @@ class BaseDeviceAdaptor:
         actual_seq_lengths_key: torch.Tensor,
         enable_sparse_li_c8: bool,
         enable_sparse_li_c4: bool,
-        use_torch_npu_lightning_indexer: bool,
         *,
-        topk: int = 2048,
+        topk: int,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         if enable_sparse_li_c4:
@@ -1885,9 +1884,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         actual_seq_lengths_key: torch.Tensor,
         enable_sparse_li_c8: bool,
         enable_sparse_li_c4: bool,
-        use_torch_npu_lightning_indexer: bool,
         *,
-        topk: int = 2048,
+        topk: int,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx

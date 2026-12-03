@@ -554,7 +554,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         attn_metadata: M,
         *,
         defer_wait: bool = False,
-    ) -> tuple | Callable[[], tuple]:
+    ) -> tuple | Callable[[], tuple | None] | None:
         if self.pcp_enabled and self._has_prefill(attn_metadata):
             assert isinstance(attn_metadata, AscendSFADCPMetadata)
             assert attn_metadata.dcp_context is not None

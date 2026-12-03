@@ -913,21 +913,16 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         return (value / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8), scale
 
     def prepare_pcp_hidden(
-        self, k_hidden_states: torch.Tensor, indexer_metadata: AscendIndexerKPoolMetadata
-    ) -> torch.Tensor | Callable[[], torch.Tensor]:
+        self, hidden_states: torch.Tensor, indexer_metadata: AscendIndexerKPoolMetadata
+    ) -> Callable[[], torch.Tensor] | None:
         """Launch KPool PCP inputs before the independent MLA/indexer queries."""
         restore_indices = indexer_metadata.pcp_hidden_restore_indices
         if restore_indices is None:
-            return k_hidden_states
-        num_tokens = k_hidden_states.shape[0]
-        # SFA already selects the query rows; keep the same rows for keys.
-        k_hidden = k_hidden_states[:num_tokens]
-        padding = indexer_metadata.pcp_local_token_count - num_tokens
+            return None
+        padding = indexer_metadata.pcp_local_token_count - hidden_states.shape[0]
         if padding < 0:
             raise ValueError("KPool PCP keys exceed the rank-local padded token count.")
-        if padding:
-            k_hidden = F.pad(k_hidden, (0, 0, 0, padding))
-        k_hidden = k_hidden.contiguous()
+        k_hidden = (F.pad(hidden_states, (0, 0, 0, padding)) if padding else hidden_states).contiguous()
         gathered_hidden, handle = all_gather_async(k_hidden, get_pcp_group())
         logger.info_once("KPool PCP hidden AllGather overlaps query projections.")
 
@@ -944,9 +939,10 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        k_hidden_states: torch.Tensor | Callable[[], torch.Tensor],
         indexer_metadata: Any,
         compute_topk: bool = True,
+        *,
+        finish_pcp_hidden: Callable[[], torch.Tensor] | None = None,
     ) -> torch.Tensor | None:
         if not isinstance(indexer_metadata, AscendIndexerKPoolMetadata):
             raise TypeError("GLM KPool backend requires AscendIndexerKPoolMetadata.")
@@ -958,10 +954,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             raise TypeError("GLM KPool backend requires tail-cache metadata.")
 
         # SFA owns token trimming, including padded PCP and graph query rows.
-        if isinstance(k_hidden_states, torch.Tensor):
-            k_hidden_states = self.prepare_pcp_hidden(k_hidden_states, indexer_metadata)
+        if finish_pcp_hidden is None:
+            finish_pcp_hidden = self.prepare_pcp_hidden(hidden_states, indexer_metadata)
         num_tokens = hidden_states.shape[0]
-        hidden = hidden_states[:num_tokens]
         if self._head_weight_f32 is None:
             self.process_weights_after_loading()
         assert self._head_weight_f32 is not None
@@ -978,13 +973,13 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             if row_shard is not None:
                 row_start, row_stop = row_shard.start, row_shard.stop
             q_values = self.wq_b(q_c[row_start:row_stop])[0].view(row_stop - row_start, self.n_head, self.head_dim)
-            weights = F.linear(hidden[row_start:row_stop].float(), self._head_weight_f32).to(q_values.dtype)
+            weights = F.linear(hidden_states[row_start:row_stop].float(), self._head_weight_f32).to(q_values.dtype)
             weights = weights * (self.softmax_scale * self.n_head**-0.5)
 
         indexer_cache, *scale_caches = self._bound_caches(self.k_cache)
         (tail_cache,) = self._bound_caches(self.tail_cache)
         indexer_scale_cache = scale_caches[0] if scale_caches else None
-        k_hidden = k_hidden_states[:num_tokens] if isinstance(k_hidden_states, torch.Tensor) else k_hidden_states()
+        k_hidden = hidden_states if finish_pcp_hidden is None else finish_pcp_hidden()
         return self._forward_cann(
             k_hidden,
             q_values,

@@ -488,7 +488,6 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
     result = backend.forward(
         hidden,
         normalized_q_c,
-        hidden + 3,
         metadata,
         compute_topk=True,
     )
@@ -499,7 +498,7 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
     expected_rows = input_rows
     assert result.shape[0] == expected_rows
     torch.testing.assert_close(recorder.args[1], normalized_q_c[:expected_rows].repeat(1, 2).view(expected_rows, 2, 2))
-    torch.testing.assert_close(recorder.args[0], hidden[:expected_rows] + 3)
+    torch.testing.assert_close(recorder.args[0], hidden[:expected_rows])
     assert backend._head_weight_f32 is not None
     torch.testing.assert_close(backend._head_weight_f32, backend.wk_weights_proj.weight[2:].float())
     assert backend._head_weight_f32.untyped_storage().data_ptr() != backend.wk_weights_proj.weight.data_ptr()
@@ -751,21 +750,22 @@ def test_backend_restores_pcp_keys_before_kpool_cache_write(
         ),
     )
 
-    k_hidden = torch.full((query_tokens, 3), 2.0)
+    hidden = torch.full((query_tokens, 3), 2.0)
+    finish_pcp_hidden = None
     runner = backend
     if prefetch:
         # Exercise the actual model-facing wrapper, not only the backend.
         runner = IndexerWrapper.__new__(IndexerWrapper)
         nn.Module.__init__(runner)
         runner.impl = backend
-        k_hidden = runner.prepare_pcp_hidden(k_hidden, metadata)
+        finish_pcp_hidden = runner.prepare_pcp_hidden(hidden, metadata)
         handle.wait.assert_not_called()
     result = runner.forward(
-        torch.ones(query_tokens, 3),
+        hidden,
         torch.ones(query_tokens, 2),
-        k_hidden,
         metadata,
         compute_topk=compute_topk,
+        finish_pcp_hidden=finish_pcp_hidden,
     )
 
     gather.assert_called_once()
@@ -830,7 +830,7 @@ def test_pcp_hidden_prefetch_leaves_non_pcp_layout_unchanged(monkeypatch):
     metadata = _indexer_metadata(2)
     gather = MagicMock()
     monkeypatch.setattr(backend_module, "all_gather_async", gather)
-    assert backend.prepare_pcp_hidden(hidden, metadata) is hidden
+    assert backend.prepare_pcp_hidden(hidden, metadata) is None
     gather.assert_not_called()
 
 

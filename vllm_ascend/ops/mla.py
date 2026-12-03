@@ -102,28 +102,23 @@ class IndexerWrapper(nn.Module):
 
     def prepare_pcp_hidden(
         self, hidden_states: torch.Tensor, indexer_metadata: AttentionMetadata
-    ) -> torch.Tensor | Callable[[], torch.Tensor]:
+    ) -> Callable[[], torch.Tensor] | None:
         """Let pooled indexers launch key communication before SFA queries."""
         prepare = getattr(self.impl, "prepare_pcp_hidden", None)
-        if prepare is None:
-            return hidden_states
-        return prepare(hidden_states, indexer_metadata)
+        return None if prepare is None else prepare(hidden_states, indexer_metadata)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        k_hidden_states: torch.Tensor | Callable[[], torch.Tensor],
         indexer_metadata: AttentionMetadata,
         compute_topk: bool = True,
+        *,
+        finish_pcp_hidden: Callable[[], torch.Tensor] | None = None,
     ) -> torch.Tensor | None:
-        return self.impl(
-            hidden_states,
-            q_c,
-            k_hidden_states,
-            indexer_metadata,
-            compute_topk,
-        )
+        if finish_pcp_hidden is not None:
+            return self.impl(hidden_states, q_c, indexer_metadata, compute_topk, finish_pcp_hidden=finish_pcp_hidden)
+        return self.impl(hidden_states, q_c, indexer_metadata, compute_topk)
 
 
 class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):

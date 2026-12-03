@@ -131,16 +131,16 @@ def test_pcp_indexer_waits_for_history_before_cache_collectives(history_gather, 
 
 
 @pytest.mark.parametrize(
-    "dtype,local_tokens,compute_topk,shared_hidden,qk_overlap",
+    "dtype,local_tokens,compute_topk,qk_overlap",
     [
-        pytest.param(torch.int8, 4, False, False, False, id="cache-write-only"),
-        pytest.param(torch.int8, 0, True, False, False, id="empty-receiver"),
-        pytest.param(torch.float8_e4m3fn, 4, True, False, False, id="fp8-independent-projections"),
-        pytest.param(torch.int8, 4, True, True, True, id="int8-shared-hidden-qk-overlap"),
+        pytest.param(torch.int8, 4, False, False, id="cache-write-only"),
+        pytest.param(torch.int8, 0, True, False, id="empty-receiver"),
+        pytest.param(torch.float8_e4m3fn, 4, True, False, id="fp8-serial-qk"),
+        pytest.param(torch.int8, 4, True, True, id="int8-qk-overlap"),
     ],
 )
 def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
-    dtype, local_tokens, compute_topk, shared_hidden, qk_overlap
+    dtype, local_tokens, compute_topk, qk_overlap
 ):
     model = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     torch.nn.Module.__init__(model)
@@ -149,13 +149,12 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     model._sharded_dcp = True
     model.topk_tokens = 1024
     model.enable_sparse_li_c8 = True
-    model.enable_sparse_li_c4 = model.use_torch_npu_lightning_indexer = False
+    model.enable_sparse_li_c4 = False
     model._can_fuse_k_cache = Mock(return_value=False)
     model._q_stream = object() if qk_overlap else None
     model.head_dim = 2
     model.wq_b = Mock()
     hidden = torch.ones(4, 2)
-    k_hidden = hidden if shared_hidden else hidden.clone()
     keys, scales, weights = hidden, torch.ones(4, 1), torch.ones(4, 1)
     model.forward_k = Mock(return_value=(keys, scales, weights))
     slots = torch.arange(4)
@@ -163,15 +162,11 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     query = (torch.ones(4, 1, 2), torch.ones(4, 1), (4, 1, 2))
     events = []
 
-    def project_weights(*args):
-        events.append("weights")
-        return torch.cat((hidden, weights), dim=-1), None
-
     def project_q(*args):
         events.append("q")
         return query
 
-    model.wk_weights_proj = Mock(side_effect=project_weights)
+    model.wk_weights_proj = Mock()
     model._forward_q = Mock(side_effect=project_q)
     model._forward_qk = Mock(return_value=(query, keys, scales, weights))
 
@@ -183,13 +178,11 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     metadata = AscendSFAIndexerMetadata(
         num_actual_tokens=local_tokens,
         slot_mapping=slots,
-        seq_lens=torch.tensor([4]),
+        seq_lens=torch.tensor([8]),
         cum_query_lens=torch.tensor([4]),
         block_table=torch.tensor([[0, 1, 2, 3]]),
         sin=torch.empty(4, 0),
         cos=torch.empty(4, 0),
-        actual_seq_lengths_query=torch.tensor([4]),
-        actual_seq_lengths_key=torch.tensor([8]),
         kv_gather_block_ids=torch.tensor([2, 0]),
     )
     handles = []
@@ -213,6 +206,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         # Payloads become visible only at wait(), as with an asynchronous
         # collective. Checking at consumption catches a missing/late join.
         events.append("topk")
+        assert kwargs["actual_seq_lengths_key"] is metadata.seq_lens
         for source, gathered in zip(caches, (kwargs["key"], kwargs["key_dequant_scale"].unsqueeze(2))):
             expected = torch.cat([_index_select_kv_blocks(source, metadata.kv_gather_block_ids).view(torch.uint8)] * 2)
             assert torch.equal(gathered.view(torch.uint8), expected)
@@ -228,12 +222,12 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
             "vllm_ascend.device.device_op.torch_npu.npu_quant_lightning_indexer", side_effect=select_topk, create=True
         ) as select,
     ):
-        actual = model(hidden, hidden, k_hidden, metadata, compute_topk=compute_topk)
+        actual = model(hidden, hidden, metadata, compute_topk=compute_topk)
     assert collective.call_count == (2 if compute_topk else 0)
     assert select.call_count == int(compute_topk and local_tokens > 0)
     assert model._forward_q.call_count == int(select.called and not qk_overlap)
     assert model._forward_qk.call_count == int(select.called and qk_overlap)
-    assert model.wk_weights_proj.call_count == int(select.called and not shared_hidden)
+    model.wk_weights_proj.assert_not_called()
     for handle in handles:
         handle.wait.assert_called_once()
     if select.called:
@@ -248,11 +242,8 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     expected_events = ["write"]
     if compute_topk:
         expected_events += ["gather", "gather"]
-        if local_tokens > 0:
-            if not shared_hidden:
-                expected_events.append("weights")
-            if not qk_overlap:
-                expected_events.append("q")
+        if local_tokens > 0 and not qk_overlap:
+            expected_events.append("q")
         expected_events += ["wait", "wait"]
         if local_tokens > 0:
             expected_events.append("topk")
