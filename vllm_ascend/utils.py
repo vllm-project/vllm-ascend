@@ -958,6 +958,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         AscendRotaryEmbedding,
         AscendYaRNRotaryEmbedding,
     )
+    from vllm_ascend.ops.transformers_rms_norm import AscendTPAwareRMSNorm
     from vllm_ascend.ops.vocab_parallel_embedding import (
         AscendLogitsProcessor,
         AscendParallelLMHead,
@@ -984,6 +985,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "ParallelLMHead": AscendParallelLMHead,
         "LogitsProcessor": AscendLogitsProcessor,
         "RMSNorm": AscendRMSNorm,
+        "TPAwareRMSNorm": AscendTPAwareRMSNorm,
         "GemmaRMSNorm": AscendGemmaRMSNorm,
         "MultiHeadLatentAttentionWrapper": AscendMultiHeadLatentAttention,
         "MMEncoderAttention": AscendMMEncoderAttention,
@@ -1022,6 +1024,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         )
         from vllm_ascend._310p.ops.mm_encoder_attention import AscendMMEncoderAttention310
         from vllm_ascend._310p.ops.rotary_embedding import AscendMRotaryEmbedding310, AscendRotaryEmbedding310
+        from vllm_ascend._310p.ops.transformers_rms_norm import AscendTPAwareRMSNorm310
         from vllm_ascend._310p.ops.vocab_parallel_embedding import (
             AscendParallelLMHead310,
             AscendVocabParallelEmbedding310,
@@ -1032,6 +1035,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
                 "SiluAndMul": AscendSiluAndMul310,
                 "RotaryEmbedding": AscendRotaryEmbedding310,
                 "RMSNorm": AscendRMSNorm310,
+                "TPAwareRMSNorm": AscendTPAwareRMSNorm310,
                 "GemmaRMSNorm": AscendGemmaRMSNorm310,
                 "RMSNormGated": AscendRMSNormGated310,
                 "ParallelLMHead": AscendParallelLMHead310,
