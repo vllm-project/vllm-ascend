@@ -143,7 +143,8 @@ private:
                 if (clearAll) {
                     matmul::InitOutput<OUTPUT_T>(output[offset], length, 0);
                 } else {
-                    AscendC::Fill<OUTPUT_T>(output[firstRow * rowSize + offset], length, static_cast<OUTPUT_T>(0));
+                    GlobalTensor<OUTPUT_T> tailGm = output[firstRow * rowSize + offset];
+                    AscendC::Fill<OUTPUT_T>(tailGm, length, static_cast<OUTPUT_T>(0));
                     const auto storeDone = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
                     SetFlag<HardEvent::MTE3_V>(storeDone);
                     WaitFlag<HardEvent::MTE3_V>(storeDone);
