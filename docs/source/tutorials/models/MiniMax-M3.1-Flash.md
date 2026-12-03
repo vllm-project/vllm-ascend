@@ -527,15 +527,6 @@ Monitor the role logs while weights load and graph capture completes. Startup du
 
 Use one Prefill host and two hosts for the distributed Decode service (1P1D), each with all 16 NPUs and the W8A8 weights. Prefill uses DP1 × TP4 × PP4. Decode uses one global DP8 × TP4 × PP1 group across the two hosts: D1 runs global DP ranks 0–3 and D2 runs ranks 4–7, and each rank starts one TP4 replica on four local NPUs. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints. Use the same image and weights on all three hosts.
 
-The A3 scripts use `MooncakeConnectorV2` and default to W8A8 weights with BF16 KV cache. To use another checkpoint, set `MODEL_PATH` in `run_prefill.sh`, `run_decode_d1.sh`, and `run_decode_d2.sh` to that checkpoint and select the main-model KV cache dtype below:
-
-| Checkpoint | Prefill launch flag | Decode launch flag (D1 and D2) |
-| --- | --- | --- |
-| C8 checkpoint with calibrated V scales (`.fa_v.scale`) | `--kv-cache-dtype int8` | `--kv-cache-dtype int8` |
-| W4A8 checkpoint without C8 V calibration | `--kv-cache-dtype bfloat16` | `--kv-cache-dtype bfloat16` |
-
-Weight quantization and KV cache quantization are separate: W4A8 weights alone do not provide the calibrated V scales required for C8. Prefill and Decode must use matching main-model KV cache dtypes. Keep the DSpark draft's `"kv_cache_dtype":"bfloat16"` inside `--speculative-config` for both roles.
-
 The following values match the configurations in the Prefill and Decode scripts below and summarize the differences between the two roles.
 
 | Parameter | Prefill | Decode |
@@ -544,7 +535,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | Global DP ranks | 0 | D1: 0–3; D2: 4–7 |
 | API port | 19100 | D1: 19200–19203; D2: 19300–19303 |
 | DP RPC port | 16920 | 16920, D1 is the DP master |
-| KV port | 36000 | 37000 + rank × 32 (D1); 38000 + local rank × 32 (D2) |
+| KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
 | PP layer partition | 15,15,15,15 | — |
 | max-num-seqs | 16 | 128 per replica |
 | max-num-batched-tokens | 32768 | 2048 |
@@ -553,8 +544,6 @@ The following values match the configurations in the Prefill and Decode scripts 
 | gpu-memory-utilization | 0.86 | 0.92 |
 | Execution mode | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
 | HCCL_BUFFSIZE (MB) | 2048 | 1024 |
-
-The KV port bases avoid the AscendDirect reserved port range on 16-NPU hosts; see the [KV port configuration guide](../features/pd_disaggregation_mooncake_multi_node.md#kv_port-configuration-guide).
 
 **950DT products deployment configuration**
 
@@ -603,7 +592,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     SERVICE_PORT=19100
-    KV_PORT=36000
+    KV_PORT=24000
     MAX_NUM_SEQS=16
     MAX_MODEL_LEN=133000
     MAX_BATCHED_TOKENS=32768
@@ -663,10 +652,15 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "enable_fused_mc2":2
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV2",
+            "kv_connector":"MooncakeConnectorV1",
             "kv_role":"kv_producer",
             "kv_port":'"$KV_PORT"',
-            "engine_id":"m31flash-p-dp0"
+            "engine_id":"m31flash-p-dp0",
+            "kv_connector_extra_config":{
+                "use_ascend_direct":true,
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"15,15,15,15"},
+                "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
+            }
         }'
     ```
 
@@ -699,7 +693,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     DP_RANK=${1:-0}
     SERVICE_PORT=$((19200 + DP_RANK))
     DP_RPC_PORT=16920
-    KV_PORT=$((37000 + DP_RANK*32))
+    KV_PORT=$((25000 + DP_RANK*32))
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
     MAX_BATCHED_TOKENS=2048
@@ -756,10 +750,15 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "weight_nz_mode":1
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV2",
+            "kv_connector":"MooncakeConnectorV1",
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
-            "engine_id":"m31flash-d-dp'"$DP_RANK"'"
+            "engine_id":"m31flash-d-dp'"$DP_RANK"'",
+            "kv_connector_extra_config":{
+                "use_ascend_direct":true,
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"15,15,15,15"},
+                "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
+            }
         }'
     ```
 
@@ -788,7 +787,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     DP_RANK=$((LOCAL_RANK + 4))
     SERVICE_PORT=$((19300 + LOCAL_RANK))
     DP_RPC_PORT=16920
-    KV_PORT=$((38000 + LOCAL_RANK*32))
+    KV_PORT=$((26000 + LOCAL_RANK*32))
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
     MAX_BATCHED_TOKENS=2048
@@ -845,10 +844,15 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "weight_nz_mode":1
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV2",
+            "kv_connector":"MooncakeConnectorV1",
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
-            "engine_id":"m31flash-d-dp'"$DP_RANK"'"
+            "engine_id":"m31flash-d-dp'"$DP_RANK"'",
+            "kv_connector_extra_config":{
+                "use_ascend_direct":true,
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"15,15,15,15"},
+                "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
+            }
         }'
     ```
 
