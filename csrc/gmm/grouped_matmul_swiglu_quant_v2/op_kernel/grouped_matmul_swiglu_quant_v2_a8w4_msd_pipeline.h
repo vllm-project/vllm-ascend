@@ -52,6 +52,7 @@ private:
     __aicore__ inline void UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig,
                                                       int32_t workspaceSplitLoopIdx);
 
+    __aicore__ inline bool TryProcessTwoRowBlocks();
 public:
     __aicore__ inline GMMSwigluQuantPipelineSchedule(
         typename mmType::MT &mm_, const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN,
@@ -90,6 +91,82 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Init(GM_ADDR x, G
 }
 
 template <class mmType>
+__aicore__ inline bool GMMSwigluQuantPipelineSchedule<mmType>::TryProcessTwoRowBlocks()
+{
+    const int64_t totalRows = workspaceSplitConfig.M;
+    const int64_t minRowsPerBlock = gmmSwigluQuantV2BaseParams->baseM / DOUBLE_ROW;
+    if (workspaceSplitConfig.loopCount != 1 || totalRows < 2 * minRowsPerBlock) {
+        return false;
+    }
+
+    const int64_t targetRows = totalRows / 2;
+    const bool groupListIsCount = gmmSwigluQuantV2BaseParams->groupListType == 1;
+    const int64_t groupCount = gmmSwigluQuantV2->groupListLen;
+    int64_t expertEndRow = 0;
+    int64_t firstRows = 0;
+    int64_t firstLastExpert = 0;
+    int64_t bestDistance = totalRows;
+
+    for (int64_t expert = 0; expert + 1 < groupCount; ++expert) {
+        const int64_t entry = groupListGM.GetValue(expert);
+        expertEndRow = groupListIsCount ? entry + expertEndRow : entry;
+        if (expertEndRow < minRowsPerBlock || totalRows - expertEndRow < minRowsPerBlock) {
+            continue;
+        }
+
+        const int64_t distance = expertEndRow >= targetRows ? expertEndRow - targetRows : targetRows - expertEndRow;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            firstRows = expertEndRow;
+            firstLastExpert = expert;
+        }
+    }
+    if (firstRows == 0) {
+        return false;
+    }
+
+    WorkSpaceSplitConfig first = workspaceSplitConfig;
+    first.loopCount = 2;
+    first.notLastTaskSize = firstRows;
+    first.lastLoopTaskSize = totalRows - firstRows;
+    first.rightMatrixExpertEndIndex = firstLastExpert;
+    first.rightMatrixExpertNextStartIndex = firstLastExpert + 1;
+
+    WorkSpaceSplitConfig second = first;
+    second.leftMatrixStartIndex = firstRows;
+    second.rightMatrixExpertStartIndex = firstLastExpert + 1;
+    second.rightMatrixExpertEndIndex = groupCount - 1;
+    second.rightMatrixExpertNextStartIndex = groupCount;
+    second.isLastLoop = true;
+
+    preProcess.Process(first, 0, pipe);
+    if ASCEND_IS_AIV {
+        pipe->Reset();
+    }
+    SyncAll<false>();
+
+    midProcess.Process(first, 0);
+    preProcess.Process(second, 1, pipe);
+    if ASCEND_IS_AIV {
+        pipe->Reset();
+    }
+    SyncAll<false>();
+
+    midProcess.Process(second, 1);
+    postProcess.Process(first, 0, pipe);
+    if ASCEND_IS_AIV {
+        pipe->Reset();
+    }
+    SyncAll<false>();
+
+    postProcess.Process(second, 1, pipe);
+    if ASCEND_IS_AIV {
+        pipe->Reset();
+    }
+    return true;
+}
+
+template <class mmType>
 __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
 {
     // 1.对每次workspace切分做大循环。
@@ -97,6 +174,9 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
     midProcess.Init(gmAddrParams, gmmSwigluQuantV2BaseParams);
     postProcess.Init(gmAddrParams, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2);
 
+    if (TryProcessTwoRowBlocks()) {
+        return;
+    }
     // 1.前处理提前下发一次
     preProcess.Process(workspaceSplitConfig, 0, pipe);
     for (int64_t workspaceSplitLoopIdx = 0; workspaceSplitLoopIdx < workspaceSplitConfig.loopCount;
