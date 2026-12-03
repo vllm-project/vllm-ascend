@@ -506,6 +506,17 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(extra="forbid", frozen=True))
+class Qwen4ExpOptimizationConfig:
+    """Independent switches for Qwen4Exp MTP optimizations."""
+
+    fast_mtp_hidden_buffer: bool = True
+    mtp_local_argmax: bool = True
+    lm_head_nz: bool = True
+    fused_step_metadata: bool = True
+    fused_mtp_entry: bool = True
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -663,6 +674,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    qwen4_exp: Qwen4ExpOptimizationConfig = dataclasses.field(default_factory=Qwen4ExpOptimizationConfig)
     shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

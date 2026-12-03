@@ -124,7 +124,33 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return True
 
     def _prepare_ngram_context(self, input_batch, req_states):
-        if input_batch.pcp is None or getattr(input_batch, "is_dummy", False):
+        from vllm_ascend.models.qwen4_exp.capabilities import use_fused_step_metadata
+        from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import prepare_ple_ngram_context_ascend
+
+        if getattr(input_batch, "is_dummy", False):
+            return super()._prepare_ngram_context(input_batch, req_states)
+        if use_fused_step_metadata():
+            num_reqs = int(input_batch.num_reqs)
+            if input_batch.pcp is None:
+                return prepare_ple_ngram_context_ascend(
+                    self.ngram_context,
+                    input_batch.idx_mapping,
+                    req_states.all_token_ids.gpu,
+                    num_reqs=num_reqs,
+                    eos_token_id=self.ngram_eos_token_id,
+                    num_computed_tokens=req_states.num_computed_tokens.gpu,
+                )
+            context = self.ngram_context[: input_batch.num_reqs_after_padding]
+            return prepare_ple_ngram_context_ascend(
+                context,
+                input_batch.idx_mapping,
+                req_states.all_token_ids.gpu,
+                num_reqs=num_reqs,
+                eos_token_id=self.ngram_eos_token_id,
+                seq_lens=input_batch.seq_lens,
+                query_start_loc=input_batch.query_start_loc,
+            )
+        if input_batch.pcp is None:
             return super()._prepare_ngram_context(input_batch, req_states)
         num_reqs = input_batch.num_reqs
         context = self.ngram_context[: input_batch.num_reqs_after_padding]

@@ -790,8 +790,49 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
 # The indexer module selects its Triton metadata builder at import time. The
-# upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+# upstream kernel uses CUDA PDL intrinsics and tl.gather, so Ascend binds its
+# native AIV Triton builder with automatic fallback to the Torch reference path.
+_upstream_build_qsa_metadata_torch = qsa_indexer._build_qsa_metadata_torch
+
+
+def _ascend_build_qsa_metadata(
+    common_attn_metadata: CommonAttentionMetadata,
+    token_to_req_buffer: torch.Tensor,
+    logical_positions_buffer: torch.Tensor,
+    visible_blocks_buffer: torch.Tensor,
+    slot_mapping_buffer: torch.Tensor,
+    *,
+    storage_block_size: int,
+    compress_ratio: int,
+    circular_buffer_size: int = 0,
+    k_work_metadata_buffer: torch.Tensor | None = None,
+    request_capacity: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from vllm.triton_utils import HAS_TRITON
+
+    from .capabilities import use_fused_step_metadata
+
+    builder = _upstream_build_qsa_metadata_torch
+    if token_to_req_buffer.device.type == "npu" and HAS_TRITON and use_fused_step_metadata():
+        from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import build_qsa_metadata_ascend
+
+        builder = build_qsa_metadata_ascend
+
+    return builder(
+        common_attn_metadata,
+        token_to_req_buffer,
+        logical_positions_buffer,
+        visible_blocks_buffer,
+        slot_mapping_buffer,
+        storage_block_size=storage_block_size,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        k_work_metadata_buffer=k_work_metadata_buffer,
+        request_capacity=request_capacity,
+    )
+
+
+qsa_indexer.build_qsa_metadata = _ascend_build_qsa_metadata
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):

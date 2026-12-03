@@ -75,10 +75,24 @@ The following table lists additional configuration options available in vLLM Asc
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
+| `qwen4_exp` | dict | `{}` | Qwen4Exp performance options. See [Qwen4Exp optimizations](#qwen4_exp). |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+<span id="qwen4_exp"></span>**Qwen4Exp optimizations**
+
+Each option defaults to `true` and applies only on eligible Qwen4Exp paths.
+For example, pass `--additional-config '{"qwen4_exp":{"fused_step_metadata":false}}'` to use the reference step metadata implementation.
+
+| Option | Type | Behavior when enabled |
+| --- | --- | --- |
+| `fast_mtp_hidden_buffer` | bool | Record the live rows of the target hidden buffer through a custom op. |
+| `mtp_local_argmax` | bool | Automatically select shard-local greedy draft sampling for standard tensor-parallel vocabulary shards. |
+| `lm_head_nz` | bool | Convert eligible untied, unquantized LM-head weights to FRACTAL_NZ. |
+| `fused_step_metadata` | bool | Use Ascend kernels for QSA, GBSA and PLE metadata. |
+| `fused_mtp_entry` | bool | Combine the MTP entry projections before their tensor-parallel all-gather. |
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

@@ -146,6 +146,7 @@ class Qwen4ExpPreparedInputAdapter:
         )
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
+        self._gbsa_scratch: dict[tuple[torch.device, int, int], dict[str, torch.Tensor]] = {}
         for layer in self._layers:
             rotary = layer.rotary_emb
             if (
@@ -312,6 +313,38 @@ class Qwen4ExpPreparedInputAdapter:
         )
         prepared_this_step[signature] = metadata.qsa_lightning_v2_metadata
 
+    def _get_gbsa_scratch(
+        self,
+        device: torch.device,
+        num_kv_heads: int,
+        rows: int,
+        max_groups: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (device, num_kv_heads, max_groups)
+        entry = self._gbsa_scratch.get(key)
+        cap_rows = max(rows, 256 if entry is None else int(entry["visible"].shape[0]))
+        if entry is None or int(entry["visible"].shape[0]) < rows:
+            entry = {
+                "visible": torch.empty((cap_rows,), dtype=torch.int32, device=device),
+                "sparse_count_flat": torch.empty((num_kv_heads * cap_rows,), dtype=torch.int32, device=device),
+                "sparse_idx_flat": torch.zeros(
+                    (num_kv_heads * cap_rows * max_groups,),
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                "cu_q": torch.arange(cap_rows + 1, dtype=torch.int64, device=device),
+            }
+            self._gbsa_scratch[key] = entry
+        visible = entry["visible"][:rows]
+        sparse_count = entry["sparse_count_flat"][: num_kv_heads * rows].view(num_kv_heads, rows)
+        sparse_idx = entry["sparse_idx_flat"][: num_kv_heads * rows * max_groups].view(
+            num_kv_heads,
+            rows,
+            max_groups,
+        )
+        cu_q = entry["cu_q"][: rows + 1]
+        return visible, sparse_count, sparse_idx, cu_q
+
     def _prepare_gbsa(
         self,
         layer: Any,
@@ -321,21 +354,13 @@ class Qwen4ExpPreparedInputAdapter:
         full_graph: bool,
         prepared_this_step: dict[tuple[object, ...], torch.Tensor],
     ) -> None:
+        from vllm_ascend.models.qwen4_exp.capabilities import use_fused_step_metadata
+
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
         requests = int(raw.seq_lens.shape[0])
-        token_to_req = raw.token_to_req[:rows].to(torch.int64)
         positions = raw.logical_positions[:rows]
-        # Match both Python indexing and the Triton preparation kernel: a
-        # negative request index addresses from the end, so graph-padding -1
-        # rows use the final request rather than request zero.
-        visible = torch.minimum(
-            positions.add(1).clamp_min(0),
-            raw.seq_lens[token_to_req],
-        ).to(torch.int32)
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
-        counts = counts.clamp_max(max_groups)
         num_kv_heads = int(layer.num_kv_heads)
         signature = (
             "gbsa",
@@ -354,15 +379,46 @@ class Qwen4ExpPreparedInputAdapter:
         if prepared is not None:
             main.qsa_gbsa_metadata = prepared
             return
-        sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
-        # Metadata generation consumes the GBSA geometry and counts.  Selected
-        # indices are produced later by LI and passed to the attention operator.
-        sparse_idx = torch.zeros(
-            (num_kv_heads, rows, max_groups),
-            dtype=torch.int32,
-            device=positions.device,
-        )
-        cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+        if positions.device.type == "npu" and use_fused_step_metadata():
+            from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import prepare_gbsa_visible_and_counts
+
+            visible, sparse_count, sparse_idx, cu_q = self._get_gbsa_scratch(
+                positions.device,
+                num_kv_heads,
+                rows,
+                max_groups,
+            )
+            prepare_gbsa_visible_and_counts(
+                positions,
+                raw.seq_lens,
+                raw.token_to_req[:rows],
+                visible,
+                sparse_count,
+                rows=rows,
+                max_groups=max_groups,
+                compress_ratio=GBSA_COMPRESS_RATIO,
+                num_kv_heads=num_kv_heads,
+            )
+        else:
+            token_to_req = raw.token_to_req[:rows].to(torch.int64)
+            # Match both Python indexing and the Triton preparation kernel: a
+            # negative request index addresses from the end, so graph-padding -1
+            # rows use the final request rather than request zero.
+            visible = torch.minimum(
+                positions.add(1).clamp_min(0),
+                raw.seq_lens[token_to_req],
+            ).to(torch.int32)
+            counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
+            counts = counts.clamp_max(max_groups)
+            sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+            # Metadata generation consumes the GBSA geometry and counts. Selected
+            # indices are produced later by LI and passed to the attention operator.
+            sparse_idx = torch.zeros(
+                (num_kv_heads, rows, max_groups),
+                dtype=torch.int32,
+                device=positions.device,
+            )
+            cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
         common = dict(
             cu_seqlens_q=cu_q,
             seqused_kv=visible,
