@@ -145,6 +145,7 @@ class AscendBlockTables(BlockTables):
             PACKED_LAYOUTS=packed.descriptors if packed is not None else None,
             packed_rows=num_tokens_padded if packed is not None else 0,
             WRITE_PACKED=packed is not None,
+            LAYOUTS_PER_GROUP=packed.descriptors.shape[1] if packed is not None else 1,
         )
         if packed is not None:
             packed.batch.publish(query_start_loc, positions, num_reqs, num_tokens_padded)

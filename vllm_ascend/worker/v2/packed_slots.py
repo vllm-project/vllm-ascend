@@ -69,55 +69,57 @@ class PackedSlotPlan:
     def bind(cls, attn_groups, raw_slots, *, draft=False):
         batch = PackedSlotBatch()
         groups = []
-        rows = []
+        outputs_by_group = []
         for idx, attn in enumerate(attn_groups):
-            builders = [
-                b
-                for group in attn
-                if isinstance(b := group.get_metadata_builder(0), AscendDSAV41MetadataBuilder)
-                and b._uses_a5_packed_cache
-                and b._cache_kind in ("swa", "long_kv", "index_k")
-            ]
-            layouts = {
-                (
-                    b.kv_cache_spec.num_states,
-                    get_kv_cache_compression_ratio(b.kv_cache_spec) if b._cache_kind != "swa" else 1,
-                )
-                for b in builders
-            }
-            packed = None
-            if len(layouts) == 1:
-                page, ratio = layouts.pop()
+            builders_by_layout = {}
+            for group in attn:
+                builder = group.get_metadata_builder(0)
+                if not isinstance(builder, AscendDSAV41MetadataBuilder) or not builder._uses_a5_packed_cache:
+                    continue
+                if builder._cache_kind not in ("swa", "long_kv", "index_k"):
+                    continue
+                spec = builder.kv_cache_spec
+                ratio = 1 if builder._cache_kind == "swa" else get_kv_cache_compression_ratio(spec)
+                builders_by_layout.setdefault((spec.num_states, ratio), []).append(builder)
+            outputs = []
+            for (page, ratio), builders in builders_by_layout.items():
                 owner = builders[0]
                 if (
-                    page > 0
-                    and page & (page - 1) == 0
-                    and ratio in (1, 2)
-                    and owner._flat_slot_mapping.numel() >= raw_slots.shape[1]
+                    (draft and len(builders_by_layout) != 1)
+                    or page <= 0
+                    or page & (page - 1)
+                    or ratio not in (1, 2)
+                    or owner._flat_slot_mapping.numel() < raw_slots.shape[1]
                 ):
-                    packed = PackedSlotGroup(
-                        raw_slots[idx].data_ptr(),
-                        owner._slot_mapping_2d,
-                        owner._flat_slot_mapping,
-                        page.bit_length() - 1,
-                        ratio,
-                        PackedSlotBatch() if draft else batch,
-                    )
-                    for b in builders:
-                        # Capture and fallback must use these same addresses.
-                        b._slot_mapping_2d = packed.coordinates
-                        b._flat_slot_mapping = packed.flat
-                        b._producer_slots = packed
-            groups.append(packed)
-            if not draft:
-                rows.append(
-                    [packed.coordinates.data_ptr(), packed.flat.data_ptr(), 2 * packed.page_shift + packed.ratio]
-                    if packed
-                    else [0, 0, 0]
+                    continue
+                packed = PackedSlotGroup(
+                    raw_slots[idx].data_ptr(),
+                    owner._slot_mapping_2d,
+                    owner._flat_slot_mapping,
+                    page.bit_length() - 1,
+                    ratio,
+                    PackedSlotBatch() if draft else batch,
                 )
-        if not any(groups):
+                for builder in builders:
+                    builder._slot_mapping_2d = packed.coordinates
+                    builder._flat_slot_mapping = packed.flat
+                    builder._producer_slots = packed
+                outputs.append(packed)
+            # The draft producer identifies its sole destination by the raw address.
+            groups.append(outputs[0] if len(outputs) == 1 else None)
+            outputs_by_group.append(outputs)
+        width = max(map(len, outputs_by_group), default=0)
+        if width == 0:
             return None
-        descriptors = None if draft else torch.tensor(rows, dtype=torch.int64, device=raw_slots.device)
+        descriptors = None
+        if not draft:
+            # One manager group can have C1 and C2 views of the same raw slot.
+            rows = [
+                [[p.coordinates.data_ptr(), p.flat.data_ptr(), 2 * p.page_shift + p.ratio] for p in outputs]
+                + [[0, 0, 0]] * (width - len(outputs))
+                for outputs in outputs_by_group
+            ]
+            descriptors = torch.tensor(rows, dtype=torch.int64, device=raw_slots.device)
         return cls(groups, descriptors, batch)
 
     def invalidate(self):

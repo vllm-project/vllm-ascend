@@ -12,6 +12,17 @@ from vllm_ascend.ops.triton.block_table.packed_slots import _store_packed
 # PAD_SLOT_ID.
 
 
+@triton.jit
+def _store_group_layouts(layouts, offset, slot_ids, positions, mask, COUNT: tl.constexpr):
+    for i in tl.static_range(COUNT):
+        descriptor = layouts + 3 * i
+        flags = tl.load(descriptor + 2).to(tl.int32)
+        if flags != 0:
+            coordinates = _load_ptr(descriptor, tl.int32)
+            flat = _load_ptr(descriptor + 1, tl.int64)
+            _store_packed(coordinates, flat, offset, slot_ids, positions, (flags - 1) >> 1, (flags - 1) & 1, mask)
+
+
 @triton.jit(do_not_specialize=["packed_rows"])
 def _compute_slot_mappings_kernel(
     max_num_tokens,
@@ -35,16 +46,14 @@ def _compute_slot_mappings_kernel(
     PACKED_LAYOUTS=None,
     packed_rows=0,
     WRITE_PACKED: tl.constexpr = False,
+    LAYOUTS_PER_GROUP: tl.constexpr = 1,
 ):
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
     slot_mapping_ptr = slot_mappings_ptr + group_id * slot_mappings_stride
 
     if WRITE_PACKED:
-        layout = PACKED_LAYOUTS + group_id * 3
-        flags = tl.load(layout + 2).to(tl.int32)
-        coordinates = _load_ptr(layout, tl.int32)
-        flat = _load_ptr(layout + 1, tl.int64)
+        layouts = PACKED_LAYOUTS + group_id * (3 * LAYOUTS_PER_GROUP)
 
     if batch_idx == tl.num_programs(1) - 1:
         actual_num_tokens = tl.load(query_start_loc + batch_idx)
@@ -52,10 +61,9 @@ def _compute_slot_mappings_kernel(
             offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
             tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < max_num_tokens)
         if WRITE_PACKED:
-            if flags != 0:
-                for i in range(actual_num_tokens, packed_rows, TRITON_BLOCK_SIZE):
-                    tokens = i + tl.arange(0, TRITON_BLOCK_SIZE)
-                    _store_packed(coordinates, flat, tokens, -1, 0, 0, 0, tokens < packed_rows)
+            for i in range(actual_num_tokens, packed_rows, TRITON_BLOCK_SIZE):
+                tokens = i + tl.arange(0, TRITON_BLOCK_SIZE)
+                _store_group_layouts(layouts, tokens, -1, 0, tokens < packed_rows, LAYOUTS_PER_GROUP)
         return
 
     if HAS_SLOT_MAPPING_ENABLED:
@@ -68,10 +76,9 @@ def _compute_slot_mappings_kernel(
                 offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
                 tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < end_idx)
                 if WRITE_PACKED:
-                    if flags != 0:
-                        _store_packed(
-                            coordinates, flat, offset, -1, 0, 0, 0, (offset < end_idx) & (offset < packed_rows)
-                        )
+                    _store_group_layouts(
+                        layouts, offset, -1, 0, (offset < end_idx) & (offset < packed_rows), LAYOUTS_PER_GROUP
+                    )
             return
 
     block_table_ptr = _load_ptr(block_table_ptrs + group_id, tl.int32)
@@ -137,14 +144,6 @@ def _compute_slot_mappings_kernel(
 
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=valid)
         if WRITE_PACKED:
-            if flags != 0:
-                _store_packed(
-                    coordinates,
-                    flat,
-                    offset,
-                    slot_ids,
-                    positions,
-                    (flags - 1) >> 1,
-                    (flags - 1) & 1,
-                    valid & (offset < packed_rows),
-                )
+            _store_group_layouts(
+                layouts, offset, slot_ids, positions, valid & (offset < packed_rows), LAYOUTS_PER_GROUP
+            )

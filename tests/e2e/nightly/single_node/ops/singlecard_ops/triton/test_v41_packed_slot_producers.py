@@ -138,3 +138,67 @@ def test_padded_prefix_only(rows):
         c.loc_cpu.zero_()
     c.blocks.compute_slot_mappings(c.idx, c.loc, c.positions, rows)
     check(c, rows)
+
+
+def test_c1_c2_share_manager_pages_and_publish_distinct_packed_slots():
+    case = target_case(req_count=64, rows_per_req=4, capacity=256, groups=2)
+    layouts = [(64, 2), (64, 2), (128, 1), (128, 1), (16, 8)]
+    attn, builders = make_builders(layouts, case.capacity)
+    for b, kind in zip(builders, ("long_kv", "index_k", "long_kv", "index_k", "index_k_folded")):
+        b._cache_kind = kind
+        b._producer_slots = None
+    mixed = [[g[0] for g in attn], []]
+    case.blocks.packed_slots = PackedSlotPlan.bind(mixed, case.raw)
+    assert builders[0]._producer_slots is builders[1]._producer_slots
+    assert builders[2]._producer_slots is builders[3]._producer_slots
+    assert builders[0]._producer_slots is not builders[2]._producer_slots
+    assert builders[4]._producer_slots is None
+
+    def deny_fallback(*args, **kwargs):
+        pytest.fail("A regular decode step should have published the mixed target layouts")
+
+    for builder in builders[:-1]:
+        builder._device_backend = SimpleNamespace(build_packed_cache_slot_mapping=deny_fallback)
+
+    def produce():
+        case.blocks.compute_slot_mappings(case.idx, case.loc, case.positions, case.capacity)
+
+    produce()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        produce()
+    for counts, enabled in (([4] * 64, True), ([1, 3, 2, 4] * 16, True), ([2] * 64, False)):
+        case.loc_cpu = torch.tensor([0, *counts], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        case.loc.copy_(case.loc_cpu)
+        case.idx[11] = -1
+        case.blocks.slot_mapping_enabled[0] = enabled
+        graph.replay()
+        torch.npu.synchronize()
+        positions = case.positions.cpu()
+        raw = torch.full((case.capacity,), -1, dtype=torch.int64)
+        for req, (lo, hi) in enumerate(zip(case.loc_cpu[:-1], case.loc_cpu[1:])):
+            if req != 11 and enabled:
+                token_pos = positions[lo:hi]
+                raw[lo:hi] = case.host_tables[0][req, token_pos // 128] * 128 + token_pos % 128
+        torch.testing.assert_close(case.raw[0].cpu().long(), raw)
+        shared = {}
+        for builder, (page, ratio) in zip(builders[:-1], layouts):
+            builder.common_v41_metadata = shared
+            common = SimpleNamespace(
+                slot_mapping=case.raw[0], query_start_loc=case.loc, query_start_loc_cpu=case.loc_cpu
+            )
+            req = SimpleNamespace(
+                cache_kind=builder._cache_kind,
+                is_compressor_state=False,
+                storage_block_size=page,
+                compress_ratio=ratio,
+                positions=case.positions,
+                num_input_tokens=case.capacity,
+                num_actual_reqs=case.req_count,
+                num_actual_tokens=int(case.loc_cpu[-1]),
+            )
+            builder._build_cache_slots(common, req)
+            flat = raw if ratio == 1 else torch.where((raw >= 0) & (raw % 2 == 1) & (positions % 2 == 1), raw // 2, -1)
+            torch.testing.assert_close(req.flat_slot_mapping.cpu(), flat)
+            torch.testing.assert_close(req.slot_mapping.cpu(), addresses(flat, page))
+            assert req.slot_mapping.data_ptr() == builder._producer_slots.coordinates.data_ptr()
