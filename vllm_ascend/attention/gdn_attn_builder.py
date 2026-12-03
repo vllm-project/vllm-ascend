@@ -907,7 +907,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ) -> GDNAttentionMetadata | None:
         return None
 
-    def _get_decode_layout_key(self, common, draft_tokens, accepted_tokens, num_actual_reqs, shared_layout_cache=None):
+    def _get_decode_layout_key(
+        self,
+        common: CommonAttentionMetadata,
+        draft_tokens: torch.Tensor | None,
+        accepted_tokens: torch.Tensor | None,
+        num_actual_reqs: int | None,
+        shared_layout_cache: dict | None = None,
+    ) -> tuple | None:
         if shared_layout_cache is None:
             return self._compute_decode_layout_key(common, draft_tokens, accepted_tokens, num_actual_reqs)
         if not (self.supports_update_block_table and self.use_full_cuda_graph and self.use_spec_decode):
