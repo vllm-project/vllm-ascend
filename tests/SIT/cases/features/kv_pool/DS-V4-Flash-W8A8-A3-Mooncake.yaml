@@ -32,7 +32,7 @@ test_cases:
     server_cmd:
       # Disable the local prefix cache so repeated prompts exercise the pool.
       - "--prefix-cache-retention-interval"
-      - "4096"
+      - "16384"
       - "--no-enable-prefix-caching"
       - "--no-disable-hybrid-kv-cache-manager"
       - "--max-model-len"
