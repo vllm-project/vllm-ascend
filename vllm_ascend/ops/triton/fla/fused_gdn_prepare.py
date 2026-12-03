@@ -195,7 +195,7 @@ _GDN_PREPARE_KERNEL = GdnPrepareKernel()
 
 
 def register_gdn_prepare_warmup(descriptor: GdnPrepareWarmupDescriptor) -> None:
-    """Collect model metadata in the runner's active model-load window."""
+    """Collect final projection metadata in the builder's active registry window."""
     _GDN_PREPARE_KERNEL.register_warmup(descriptor)
 
 

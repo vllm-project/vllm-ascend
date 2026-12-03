@@ -4,18 +4,22 @@
 
 import importlib
 import inspect
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba import mamba_mixer2
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 from vllm_ascend.attention import gdn
-from vllm_ascend.device import hardware_profile
+from vllm_ascend.attention import gdn_attn_builder as builders
+from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.ops import head_parallel
 from vllm_ascend.ops.triton.fla import fused_gdn_prepare as ops
 
@@ -24,6 +28,15 @@ kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
 def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     config = make_mock_vllm_config(dtype=dtype, max_num_batched_tokens=maximum)
+    config.model_config.max_model_len = 32768
+    config.model_config.get_num_attention_heads = lambda _: 32 // tp
+    config.cache_config = SimpleNamespace(mamba_cache_mode="none")
+    config.num_hash_lookahead_tokens = 0
+    config.additional_config = None
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.parallel_config.decode_context_parallel_size = 1
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    config.compilation_config.max_cudagraph_capture_size = None
     return Mock(
         spec=QwenGatedDeltaNetAttention,
         vllm_config=config,
@@ -51,9 +64,19 @@ def descriptor(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
 
 def worker_for_layers(*layers):
     config = layers[0].vllm_config
-    config.compilation_config.static_forward_context = dict(enumerate(layers))
+    config.compilation_config.static_forward_context = {str(i): model for i, model in enumerate(layers)}
     registry = make_registry(config)
     return SimpleNamespace(vllm_config=config, model_runner=SimpleNamespace(jit_warmup_registry=registry)), registry
+
+
+def build_metadata(config, names, builder_cls=builders.AscendGDNAttentionMetadataBuilder):
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
+    return builder_cls(spec, names, config, torch.device("cpu"))
+
+
+@pytest.fixture(autouse=True)
+def standard_hardware(monkeypatch):
+    monkeypatch.setattr(builders, "get_current_hardware_profile", lambda: Mock(supports=lambda _: True))
 
 
 @pytest.mark.parametrize("tp", [1, 2, 8])
@@ -108,11 +131,13 @@ def test_unsupported_model_paths_have_no_keys(case):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_late_registration_collects_target_and_draft_before_compilation(enabled, monkeypatch):
+def test_builder_registration_collects_target_and_draft_before_compilation(enabled, monkeypatch):
     target = layer()
     duplicate = layer()
     draft = layer(tp=8, dtype=torch.float16, ba_dtype=torch.float32)
     worker, registry = worker_for_layers(target, duplicate, draft)
+    context = target.vllm_config.compilation_config.static_forward_context
+    draft.vllm_config.compilation_config.static_forward_context = context
     target.vllm_config.kernel_config.enable_jit_warmup = enabled
     target.vllm_config.compilation_config.static_forward_context["unrelated"] = SimpleNamespace()
     owner = ops.GdnPrepareKernel()
@@ -120,7 +145,6 @@ def test_late_registration_collects_target_and_draft_before_compilation(enabled,
     monkeypatch.setattr(kw, "HAS_TRITON", True)
     monkeypatch.setattr(kw, "_register_dcp_warmup", Mock())
     monkeypatch.setattr(kw, "_register_dspark_swa_indices_warmup", Mock(return_value=0))
-    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: Mock(supports=lambda _: True))
 
     def compile_registered():
         assert registry._registrations[owner] == [
@@ -130,16 +154,76 @@ def test_late_registration_collects_target_and_draft_before_compilation(enabled,
 
     registry.warmup = Mock(side_effect=compile_registered)
     assert len(registry) == 0
+    with registry.activate():
+        build_metadata(target.vllm_config, ["0", "1", "unrelated"])
+        # Draft builders receive the draft config but the same active registry.
+        build_metadata(draft.vllm_config, ["2"])
+    assert len(registry) == 2
+    registry.warmup.assert_not_called()
     kw.kernel_warmup(worker)
     assert registry.warmup.call_count == int(enabled)
-    assert len(registry) == 2 * int(enabled)
+    assert len(registry) == 2
 
 
-def test_late_registration_skips_hardware_without_standard_worker_patches(monkeypatch):
+def test_builder_registration_skips_hardware_without_standard_worker_patches(monkeypatch):
     worker, registry = worker_for_layers(layer())
-    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: Mock(supports=lambda _: False))
-    kw._register_gdn_prepare_warmup(worker)
+    monkeypatch.setattr(builders, "get_current_hardware_profile", lambda: Mock(supports=lambda _: False))
+    with registry.activate():
+        build_metadata(worker.vllm_config, ["0"])
     assert len(registry) == 0
+
+
+def test_runner_cache_window_collects_target_and_draft_builders(monkeypatch):
+    from vllm_ascend.worker.v2.model_runner import GPUModelRunner, NPUModelRunner
+
+    target, draft = layer(), layer(tp=8, dtype=torch.float16)
+    worker, registry = worker_for_layers(target, draft)
+    draft.vllm_config.compilation_config.static_forward_context = (
+        worker.vllm_config.compilation_config.static_forward_context
+    )
+    owner = ops.GdnPrepareKernel()
+    monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.jit_warmup_registry = registry
+
+    def initialize_cache(self, kv_cache_config, kv_cache_allocation_context):
+        # Both init_attn_backend and draft set_attn execute inside this call.
+        build_metadata(target.vllm_config, ["0"])
+        build_metadata(draft.vllm_config, ["1"])
+
+    monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", initialize_cache)
+    runner._initialize_kv_cache_upstream(Mock(), None)
+    assert registry._registrations[owner] == [
+        ((gdn.gdn_prepare_warmup_descriptor(target),), {}),
+        ((gdn.gdn_prepare_warmup_descriptor(draft),), {}),
+    ]
+    # The runner closes its window; later unrelated registrations are ignored.
+    ops.register_gdn_prepare_warmup(descriptor(tp=16))
+    assert len(registry) == 2
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize(
+    "builder_cls",
+    [
+        builders.AscendGDNAttentionMetadataBuilder,
+        builders.AscendGDNHostMetadataBuilder,
+        AscendGDNRecoverSSMMetadataBuilder,
+    ],
+)
+def test_builder_registers_only_selected_layers_in_active_window(active, builder_cls, monkeypatch):
+    selected, unselected = layer(), layer(tp=8)
+    unsupported = layer()
+    unsupported.gqa_interleaved_layout = True
+    worker, registry = worker_for_layers(selected, unselected, unsupported)
+    owner = ops.GdnPrepareKernel()
+    monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
+    with registry.activate() if active else nullcontext():
+        build_metadata(worker.vllm_config, ["0", "2"], builder_cls)
+    if active:
+        assert registry._registrations[owner] == [((gdn.gdn_prepare_warmup_descriptor(selected),), {})]
+    else:
+        assert len(registry) == 0
 
 
 @pytest.mark.parametrize("tp", [2, 8])
@@ -225,12 +309,14 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     monkeypatch.setattr(mamba_mixer2, "mamba_v2_sharded_weight_loader", lambda *args: Mock())
     monkeypatch.setattr(gdn, "initialize_packed_conv_weight", Mock())
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
-    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: Mock(supports=lambda _: True))
+    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     with registry.activate():
         assert len(registry) == 0
         gdn.shard_gdn_heads_over_pcp(model, parallel)
-        assert len(registry) == 0  # Sharding also leaves registration to orchestration.
-    kw._register_gdn_prepare_warmup(worker)
+        assert len(registry) == 0
+    # KV-cache initialization constructs the PCP builder after model loading.
+    with registry.activate():
+        build_metadata(worker.vllm_config, ["0"], builders.AscendGDNPCPMetadataBuilder)
     assert len(registry) == 1
     final_descriptor = gdn.gdn_prepare_warmup_descriptor(model)
     assert final_descriptor == descriptor(tp=tp * pcp, maximum=8192 * pcp)

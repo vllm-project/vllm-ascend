@@ -503,6 +503,23 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 (sequence_index_capacity + 1,), dtype=torch.int32, device=device
             )
 
+        if context and get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+            # Model loading (including PCP head sharding) has finished before
+            # the runner constructs builders in its active KV-cache registry
+            # window. Register only this attention group's final layer layouts.
+            from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+
+            # gdn imports this builder, so resolve the model adapter lazily.
+            from vllm_ascend.attention.gdn import gdn_prepare_warmup_descriptor
+            from vllm_ascend.ops.triton.fla.fused_gdn_prepare import register_gdn_prepare_warmup
+
+            for name in layer_names:
+                layer = context.get(name)
+                if isinstance(layer, QwenGatedDeltaNetAttention):
+                    descriptor = gdn_prepare_warmup_descriptor(layer)
+                    if descriptor is not None:
+                        register_gdn_prepare_warmup(descriptor)
+
     def _init_reorder_batch_threshold(
         self,
         reorder_batch_threshold: int | None = 1,

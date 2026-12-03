@@ -108,12 +108,15 @@ evidence, not a substitute for startup/serving compilation counts on a model.
 
 ### Startup compilation and warmup
 
-`GdnPrepareKernel` is the shared runtime and warmup launcher. The Ascend
-`kernel_warmup` orchestrator collects target and draft Qwen GDN layers from
-`static_forward_context` after model construction and projection sharding have
-finished. It activates the runner's registry, registers each final descriptor,
-and then invokes registry compilation before graph capture. The model patch
-and PCP head-sharding function do not register kernels.
+`GdnPrepareKernel` is the shared runtime and warmup launcher.
+`AscendGDNAttentionMetadataBuilder.__init__` registers descriptors for its own
+`layer_names` during KV-cache initialization, inside the runner's existing
+registry window. Target and draft builders register their selected layers;
+the inherited host, PCP and RecoverSSM builders use the same registration path.
+At this point model construction and projection sharding have finished.
+The worker's `kernel_warmup` only compiles the collected registrations before
+graph capture; it has no GDN-specific registration list. Neither the model
+patch nor the PCP head-sharding function registers kernels.
 
 The model-side helper checks the projection layout and returns a
 `GdnPrepareWarmupDescriptor` containing local QKV width, value-head count and
@@ -123,7 +126,7 @@ register. The operator checks generic descriptor bounds and selects compilation
 keys without reading Qwen layer attributes. Identical descriptors are
 deduplicated by the registry.
 
-For Qwen4Exp PCP, collection sees the final `TP * PCP` head sharding and
+For Qwen4Exp PCP, builder initialization sees the final `TP * PCP` head sharding and
 multiplies the scheduler/capture token bound by the PCP group size. No
 superseded TP-only descriptor is registered.
 
@@ -136,19 +139,20 @@ allocates no tensor payloads. Runtime and warmup compute grid, strides and all
 tile constants through the same `__call__` method.
 
 The existing `kernel_config.enable_jit_warmup` controls registry compilation;
-this operator adds no configuration or environment variable. In the verified
-vLLM revision, `enforce_eager=True` disables registry warmup. In that mode, or
-when warmup is otherwise disabled, first use of a new tile family can compile.
+this operator adds no configuration or environment variable. `enforce_eager`
+does not globally disable registry warmup. When warmup is disabled, first use
+of a new tile family can compile. Startup dummy runs can also compile before
+the worker invokes explicit warmup.
 Generic padded/broadcast layouts, different pointer alignment, unexpected output
 dtypes, new model dimensions and scalar type changes can still need variants
 outside the registered model metadata. This is not a zero-compilation guarantee
 for arbitrary public-wrapper inputs.
 
-CPU tests exercise key bounds, target/draft collection, deduplication, warmup
-enablement, registration before compilation and metadata-only compilation. PCP
-tests execute the head-sharding function with stubbed linear layers, check that
-only orchestration registers the final descriptor, and compare its compile
-metadata with launches at gathered token counts. NPU tests compile the model
+CPU tests exercise key bounds, group-local target/draft registration,
+deduplication, active/inactive registry windows, warmup enablement and
+metadata-only compilation. PCP tests execute the head-sharding function with
+stubbed linear layers, construct the real PCP metadata builder, and compare
+the registered final layout with launches at gathered token counts. NPU tests compile the model
 keys and then execute changing token counts with a compilation listener to check
 that both real compilation and persistent-cache reload remain absent after warmup.
 See [Triton JIT warmup](../../../../docs/source/developer_guide/Design_Documents/triton_jit_warmup.md).
