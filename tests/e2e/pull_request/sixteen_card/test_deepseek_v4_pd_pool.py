@@ -7,17 +7,19 @@ the pool-watch coverage of PR #22849, on the same 16-die A3 host (prefiller on
 dies 0-7, decoder on dies 8-15, both TP8).
 
 Leg A serves PD with a Mooncake KV cache pool: each role runs
-``MultiConnector`` combining ``MooncakeConnectorV2`` (the live P -> D
-transfer) with an ``AscendStoreConnector`` child (pool reuse, mooncake
-backend, non-layerwise on both roles, following the official DeepSeek-V
-1P1D PD pooling recipe) and the ``SingleNodeMooncakeManager`` pool service -
-the 16-die CI runner has no memcache AICPU kernel, so mooncake is the pool
-backend that runner can actually serve. Leg B keeps the same PD deployment
-without the pool child as the no-pool recompute control: the prefiller trims
-a finished request's hashes after the PD transfer, so a local-prefix-cache
-control group (as the colocated pool-watch cases of PR #22849 use) is not
-representable in the PD flow - repeated prompts never hit the prefiller's
-local cache (measured: 32,788 prefix tokens queried, 0 local hits).
+``MultiConnector`` combining ``MooncakeHybridConnector`` (the live P -> D
+transfer child the official DeepSeek-V 1P1D PD + Mooncake-pool recipe pairs
+with the pool's ``AscendStoreConnector`` child - they share the mooncake
+engine by design) with that ``AscendStoreConnector`` child (pool reuse,
+mooncake backend, non-layerwise on both roles) and the
+``SingleNodeMooncakeManager`` pool service - the 16-die CI runner has no
+memcache AICPU kernel, so mooncake is the pool backend that runner can
+actually serve. Leg B keeps the same PD deployment without the pool child
+as the no-pool recompute control: the prefiller trims a finished request's
+hashes after the PD transfer, so a local-prefix-cache control group (as the
+colocated pool-watch cases of PR #22849 use) is not representable in the PD
+flow - repeated prompts never hit the prefiller's local cache (measured:
+32,788 prefix tokens queried, 0 local hits).
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -129,9 +131,18 @@ def _server_args(port: int, kv_role: str, kv_port: int, engine_id: str, use_pool
     """
     children = [
         {
-            "kv_connector": "MooncakeConnectorV2",
+            # The official 1P1D PD + Mooncake-pool recipe pairs the pool's
+            # AscendStore child with MooncakeHybridConnector as the transfer
+            # child: they share the mooncake engine by design. (CI round 6
+            # paired the pool child with MooncakeConnectorV2 instead and the
+            # decoder-side pull failed with ret=-1 on every rank.)
+            "kv_connector": "MooncakeHybridConnector",
             "kv_role": kv_role,
             "kv_port": str(kv_port),
+            "kv_connector_extra_config": {
+                "prefill": {"dp_size": 1, "tp_size": TENSOR_PARALLEL_SIZE},
+                "decode": {"dp_size": 1, "tp_size": TENSOR_PARALLEL_SIZE},
+            },
         }
     ]
     if use_pool:
