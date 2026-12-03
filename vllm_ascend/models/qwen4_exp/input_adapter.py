@@ -11,6 +11,7 @@ MRoPE cache gather.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -140,25 +141,13 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
 class Qwen4ExpPreparedInputAdapter:
     """Prepare model-specific replay inputs without changing public MRV2."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
-        self._layers: tuple[Any, ...] = ()
+    def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
+        self._layers = tuple(layers)
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
-        self.register_model(model)
 
-    def register_model(self, model: torch.nn.Module) -> None:
-        """Include QSA attention layers from the target or MTP draft model."""
-        known_ids = {id(layer) for layer in self._layers}
-        added = tuple(
-            module
-            for module in model.modules()
-            if module.__class__.__name__ == "AscendQwen4ExpQSAAttention" and id(module) not in known_ids
-        )
-        if not added:
-            return
-        self._layers = (*self._layers, *added)
-        for layer in added:
+        for layer in self._layers:
             rotary = layer.rotary_emb
             if (
                 not layer.layer_name.startswith("mtp.")

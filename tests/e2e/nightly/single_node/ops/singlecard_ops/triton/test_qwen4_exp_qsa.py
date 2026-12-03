@@ -264,7 +264,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
     )
     builder = AscendQSAMetadataBuilder.__new__(AscendQSAMetadataBuilder)
     impl = AscendQSAImpl(12, 256, 256**-0.5, 1, "auto")
-    adapter = Qwen4ExpPreparedInputAdapter(torch.nn.Module())
+    adapter = Qwen4ExpPreparedInputAdapter([])
 
     def prepare(counts, lengths, *, capture=False, eager=False):
         starts = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32)

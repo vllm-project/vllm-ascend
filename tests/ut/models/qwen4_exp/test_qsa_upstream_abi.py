@@ -454,11 +454,6 @@ def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
     assert observed == [True, False]
     assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == observed
 
-    draft_model = torch.nn.Module()
-    runner = SimpleNamespace(speculator=SimpleNamespace(model=draft_model), ascend_config=None)
-    state.initialize_spec_cpu_length_sync(runner)
-    adapter.register_model.assert_called_once_with(draft_model)
-
 
 @pytest.mark.parametrize("full_graph", [True, False])
 @pytest.mark.parametrize("live_reqs", [13, 14])
@@ -846,7 +841,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", generate)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
     monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter(torch.nn.Module())
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([])
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
     impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
     impl._dispatch_qsa(

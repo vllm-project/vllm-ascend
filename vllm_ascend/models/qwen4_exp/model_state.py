@@ -55,7 +55,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             # MRV2 constructs model state inside the discardable weights pool.
             # Expose immutable PLE offsets to the worker's level-2 buffer backup.
             model.register_buffer("_qwen4_exp_ngram_context_offsets", self.ngram_context_offsets, persistent=False)
-        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
+        from vllm.config import get_layers_from_vllm_config
+
+        from .qsa import AscendQwen4ExpQSAAttention
+
+        layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
+        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -143,9 +148,6 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         """Bind length consumers once, after target and draft KV initialization."""
         from vllm_ascend.models.qwen4_exp.cpu_length_sync import can_skip_qwen_cpu_length_sync
 
-        draft_model = getattr(getattr(runner, "speculator", None), "model", None)
-        if isinstance(draft_model, nn.Module):
-            self.qsa_prepared_input_adapter.register_model(draft_model)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return

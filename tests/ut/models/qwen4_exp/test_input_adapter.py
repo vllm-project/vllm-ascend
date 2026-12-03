@@ -70,22 +70,6 @@ class AscendQwen4ExpQSAAttention:
         )
 
 
-class _Model:
-    def __init__(self, layer):
-        self.layer = layer
-
-    def modules(self):
-        return iter((self.layer,))
-
-
-class _TwoLayerModel:
-    def __init__(self, first, second):
-        self.layers = (first, second)
-
-    def modules(self):
-        return iter(self.layers)
-
-
 class _RotaryDelegate(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -139,7 +123,7 @@ def test_rotary_wrapper_preserves_delegate_fallback(monkeypatch):
 def test_mrope_slices_token_axis_and_keeps_fixed_address(tokens: int, monkeypatch):
     adapter_cls, _ = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
-    adapter = adapter_cls(_Model(layer))
+    adapter = adapter_cls([layer])
     positions = torch.stack((torch.arange(9), torch.arange(9) + 1, torch.arange(9) + 2))
 
     adapter.prepare_positions(positions, tokens)
@@ -155,7 +139,7 @@ def test_mrope_slices_token_axis_and_keeps_fixed_address(tokens: int, monkeypatc
 def test_one_dimensional_positions_keep_fixed_address(monkeypatch):
     adapter_cls, _ = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
-    adapter = adapter_cls(_Model(layer))
+    adapter = adapter_cls([layer])
 
     adapter.prepare_positions(torch.arange(8), 4)
     pointer = layer._qsa_prepared_cos_sin.data_ptr()
@@ -168,7 +152,7 @@ def test_one_dimensional_positions_keep_fixed_address(monkeypatch):
 def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch):
     adapter_cls, calls = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
-    adapter = adapter_cls(_Model(layer))
+    adapter = adapter_cls([layer])
 
     def make_metadata(lengths):
         seq_lens = torch.tensor(lengths, dtype=torch.int32)
@@ -215,7 +199,7 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
 def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
     adapter_cls, _ = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
-    adapter = adapter_cls(_Model(layer))
+    adapter = adapter_cls([layer])
     seq_lens = torch.tensor([4, 20], dtype=torch.int32)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, -1], dtype=torch.int32),
@@ -256,7 +240,7 @@ def test_compatible_layers_share_one_schedule_per_step(monkeypatch):
     second.indexer.compressed_key_cache = SimpleNamespace(prefix="compressed2")
     # Real QSA layers share the same rotary cache; model it explicitly.
     second.rotary_emb = first.rotary_emb
-    adapter = adapter_cls(_TwoLayerModel(first, second))
+    adapter = adapter_cls([first, second])
 
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, 0], dtype=torch.int32),
@@ -303,7 +287,7 @@ def test_same_geometry_with_different_dynamic_tensors_does_not_share(monkeypatch
     second.layer_name = "model.layers.1.self_attn"
     second.indexer.raw_key_cache = SimpleNamespace(prefix="raw2")
     second.indexer.compressed_key_cache = SimpleNamespace(prefix="compressed2")
-    adapter = adapter_cls(_TwoLayerModel(first, second))
+    adapter = adapter_cls([first, second])
 
     def make_side_metadata():
         seq_lens = torch.tensor([9], dtype=torch.int32)
@@ -352,7 +336,7 @@ def test_same_geometry_with_different_dynamic_tensors_does_not_share(monkeypatch
 
 def test_persistent_metadata_shape_error_names_operator_kind(monkeypatch):
     adapter_cls, _ = _load_adapter(monkeypatch)
-    adapter = adapter_cls(_Model(AscendQwen4ExpQSAAttention()))
+    adapter = adapter_cls([AscendQwen4ExpQSAAttention()])
 
     adapter._persistent_metadata(("gbsa", "signature"), torch.zeros(2, dtype=torch.int32))
     with pytest.raises(RuntimeError, match="QSA gbsa metadata shape changed"):
@@ -429,7 +413,7 @@ def test_model_state_falls_back_to_scheduler_positions():
 def test_lightning_schedule_matches_trimmed_or_padded_query(monkeypatch, full_graph, rows):
     adapter_cls, _ = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
-    adapter = adapter_cls(_Model(layer))
+    adapter = adapter_cls([layer])
     metadata = SimpleNamespace(
         num_actual_tokens=rows,
         token_to_req=torch.tensor([0, 0, 1, 1, 2, 2]),
@@ -451,7 +435,7 @@ def test_lightning_schedule_matches_trimmed_or_padded_query(monkeypatch, full_gr
 def test_gbsa_prepared_metadata_keeps_512_explicit_groups(monkeypatch, tail):
     adapter_cls, _ = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
-    adapter = adapter_cls(_Model(layer))
+    adapter = adapter_cls([layer])
     seen = []
 
     def metadata(indices, counts, *args, **kwargs):
@@ -471,7 +455,7 @@ def test_gbsa_prepared_metadata_keeps_512_explicit_groups(monkeypatch, tail):
     assert seen[0][1].tolist() == [[512], [512]]
 
 
-def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch):
+def test_graph_query_offsets_slice_oversized_buffer_and_include_mtp(monkeypatch):
     adapter_cls, calls = _load_adapter(monkeypatch)
     target = AscendQwen4ExpQSAAttention()
     mtp = AscendQwen4ExpQSAAttention()
@@ -479,9 +463,7 @@ def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch
     mtp.rotary_emb = _RotaryDelegate()
     mtp.indexer.raw_key_cache = SimpleNamespace(prefix="mtp_raw")
     mtp.indexer.compressed_key_cache = SimpleNamespace(prefix="mtp_compressed")
-    adapter = adapter_cls(_Model(target))
-    adapter.register_model(_Model(mtp))
-    adapter.register_model(_Model(mtp))
+    adapter = adapter_cls([target, mtp])
     assert isinstance(mtp.rotary_emb, _RotaryDelegate)
 
     # AscendInputBuffers allocates max_num_reqs + 2 entries for query_start_loc.
@@ -556,7 +538,7 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
     main = SimpleNamespace(num_actual_tokens=0, qsa_gbsa_metadata=torch.ones(1))
     raw = SimpleNamespace(token_to_req=torch.empty(0, dtype=torch.int32))
 
-    adapter_class(_Model(layer))._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
+    adapter_class([layer])._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
 
     assert calls["gbsa"] == 0
     assert main.qsa_gbsa_metadata is None
