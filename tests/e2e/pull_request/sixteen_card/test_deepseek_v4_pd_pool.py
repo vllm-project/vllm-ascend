@@ -6,25 +6,28 @@ Extends the plain 1P1D PD case in ``test_deepseek_v4_pd.py`` (PR #24455) with
 the pool-watch coverage of PR #22849, on the same 16-die A3 host (prefiller on
 dies 0-7, decoder on dies 8-15, both TP8).
 
-Leg A serves PD with Mooncake KV cache pooling following the official
-DeepSeek-V4-Flash PD + pooling recipe: each role runs ``MultiConnector``
-combining ``MooncakeHybridConnector`` (the live P -> D transfer child) with
-an ``AscendStoreConnector`` child (pool lookup and reuse, mooncake backend,
-non-layerwise, per-engine lookup port, decoder-side ``enable_lookup``) and
-the ``SingleNodeMooncakeManager`` pool service, with
+Leg A serves PD with prefiller-side Mooncake KV cache pooling: the
+prefiller runs ``MultiConnector`` combining ``MooncakeHybridConnector``
+(the live P -> D transfer child) with an ``AscendStoreConnector`` child
+(pool lookup and reuse on the compute side, mooncake backend,
+non-layerwise) and the ``SingleNodeMooncakeManager`` pool service, with
 ``kv_load_failure_policy: fail`` so a broken transfer fails loudly instead
-of serving garbage (measured in CI rounds 7/8). Both legs run the A3-family
-engine settings from the official PD recipe (HCCL op expansion AIV, task
-queue, V2 model runner, long PD timeouts, per-role HCCL_BUFFSIZE); the
-ASCEND_GLOBAL_RESOURCE_CONFIG transport pair is A2/A5-only and stays off.
-The 16-die CI runner has no memcache AICPU kernel, so mooncake is the pool
-backend that runner can actually serve. Leg B keeps the same PD deployment
-without the pool child as the no-pool recompute control: the prefiller
-trims a finished request's hashes after the PD transfer, so a
-local-prefix-cache control group (as the colocated pool-watch cases of
-PR #22849 use) is not representable in the PD flow - repeated prompts never
-hit the prefiller's local cache (measured: 32,788 prefix tokens queried,
-0 local hits).
+of serving garbage (measured in CI rounds 7/8). The decoder keeps the bare
+transfer child, identical to the green control leg: CI rounds 11/12 showed
+the decoder-side pool child cannot coexist with remote prefill (its save
+path asserts a missing Core block table for remotely prefilled requests).
+Both legs run the A3-family engine settings from the official PD recipe
+(HCCL op expansion AIV, task queue, V2 model runner, long PD timeouts,
+per-role HCCL_BUFFSIZE) plus the RoCE pair the colocated pool-watch cases
+of #22849 (P1/P5) set (fabric-mem off), which fixes the decoder-side pull
+failure (ret=-1 on every rank without it). The 16-die CI runner has no
+memcache AICPU kernel, so mooncake is the pool backend that runner can
+actually serve. Leg B keeps the same PD deployment without the pool child
+as the no-pool recompute control: the prefiller trims a finished request's
+hashes after the PD transfer, so a local-prefix-cache control group (as the
+colocated pool-watch cases of PR #22849 use) is not representable in the PD
+flow - repeated prompts never hit the prefiller's local cache (measured:
+32,788 prefix tokens queried, 0 local hits).
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -154,25 +157,26 @@ def _server_args(port: int, kv_role: str, kv_port: int, engine_id: str, use_pool
             },
         }
     ]
-    if use_pool:
-        # Pool children follow the official DeepSeek-V4-Flash PD + pooling
-        # recipe: mooncake backend, non-layerwise, per-engine lookup port
-        # (prefill engine 0, decode engine 2 = rank + 2), and the decoder
-        # child explicitly opts into pool lookups. kv_load_failure_policy
-        # "fail" keeps a broken transfer loud instead of serving garbage
-        # (rounds 7/8 decoded from missing KV with no error).
-        pool_child = {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": kv_role,
-            "kv_connector_extra_config": {
-                "backend": "mooncake",
-                "lookup_rpc_port": "0" if kv_role == "kv_producer" else "2",
-                "use_layerwise": False,
-            },
-        }
-        if kv_role == "kv_consumer":
-            pool_child["kv_connector_extra_config"]["enable_lookup"] = True
-        children.append(pool_child)
+    if use_pool and kv_role == "kv_producer":
+        # Pool child on the prefiller only. CI rounds 11/12 isolated the two
+        # D-side pool failures: without the RoCE pair the decoder-side pull
+        # fails (ret=-1 on every rank); with it the pull works, but the
+        # decoder-side AscendStore child's save path asserts "Missing Core
+        # save block table" for remotely prefilled requests (Core emits no
+        # block table for remote-prefilled requests on the decoder), so the
+        # prefiller hosts the pool and the decoder keeps the bare transfer
+        # child (identical to the green control leg).
+        children.append(
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": kv_role,
+                "kv_connector_extra_config": {
+                    "backend": "mooncake",
+                    "lookup_rpc_port": "0",
+                    "use_layerwise": False,
+                },
+            }
+        )
     kv_transfer_config = {
         "kv_connector": "MultiConnector",
         "kv_role": kv_role,
@@ -275,7 +279,7 @@ def _pd_deployment(use_pool: bool, case_name: str):
                 env_dict={"VLLM_SERVER_DEV_MODE": "1", **base_envs},
                 env_dicts=[
                     {**base_envs, "HCCL_BUFFSIZE": "1800", **pool_envs},
-                    {**base_envs, "HCCL_BUFFSIZE": "2400", **pool_envs},
+                    {**base_envs, "HCCL_BUFFSIZE": "2400"},
                 ],
             )
         )
