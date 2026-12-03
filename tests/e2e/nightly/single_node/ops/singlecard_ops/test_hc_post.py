@@ -1,10 +1,9 @@
 import gc
 
+import cann_ops_transformer  # noqa: F401
 import pytest
 import torch
 import torch_npu
-
-from vllm_ascend.ops.mhc import mhc_post
 
 torch_npu.npu.config.allow_internal_format = True
 
@@ -34,7 +33,7 @@ def test_npu_hc_post_matches_ordered_fp32_reference(token_shape, hidden_size, dt
         expected.add_(residual[..., head, :].float().unsqueeze(-2) * comb[..., head, :].float().unsqueeze(-1))
     expected = expected.to(dtype)
 
-    actual = mhc_post(residual.npu(), comb.npu(), x.npu(), post.npu()).cpu()
+    actual = torch.ops.cann_ops_transformer.mhc_post(residual.npu(), comb.npu(), x.npu(), post.npu()).cpu()
     assert actual.shape == residual.shape
     assert actual.dtype == dtype
     tolerance = 1e-3 if dtype == torch.float16 else 1e-2

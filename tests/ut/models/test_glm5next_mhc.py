@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
+from types import ModuleType
+
 import pytest
 import torch
 import torch_npu
@@ -8,7 +11,6 @@ from torch import nn
 from vllm.model_executor.kernels.mhc.torch import mhc_post_torch, mhc_pre_torch
 
 from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
-from vllm_ascend.ops import mhc as mhc_ops
 
 
 def _rms_norm(x, weight, epsilon):
@@ -46,8 +48,9 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
         assert post.ndim == 2 and residual.ndim == 3
         return mhc_post_torch(x, residual, post.unsqueeze(-1), comb)
 
-    monkeypatch.setattr(mhc_ops, "_get_mhc_pre_sinkhorn_op", lambda: native_pre)
-    monkeypatch.setattr(mhc_ops, "_get_mhc_post_op", lambda: native_post)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "mhc_pre_sinkhorn", native_pre, raising=False)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "mhc_post", native_post, raising=False)
     monkeypatch.setattr(torch_npu, "npu_rms_norm", lambda x, weight, epsilon: (_rms_norm(x, weight, epsilon), None))
 
     expected_post, expected_comb, expected_y = mhc_pre_torch(

@@ -1,11 +1,10 @@
 import gc
 
+import cann_ops_transformer  # noqa: F401
 import pytest
 import torch
 import torch.nn.functional as F
 import torch_npu
-
-from vllm_ascend.ops.mhc import mhc_pre_sinkhorn, mhc_pre_sinkhorn_with_pre
 
 torch_npu.npu.config.allow_internal_format = True
 
@@ -68,7 +67,7 @@ def _hc_pre_cpu(
     x_flat = x_float.flatten(-2)
     inv_rms = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + NORM_EPS)
 
-    # The adapter enables HF32 for the CANN projection.
+    # Match the CANN projection's HF32 rounding.
     mixes = F.linear(_to_hf32(x_flat), _to_hf32(hc_fn)) * inv_rms
     pre, post, comb_frag = mixes.split(
         [HC_MULT, HC_MULT, HC_MULT * HC_MULT],
@@ -88,7 +87,7 @@ def _hc_pre_cpu(
 
     mix_for_y = pre_mix.float() if pre_mix is not None else pre
     y = (mix_for_y.unsqueeze(-1) * x_float).sum(dim=-2).to(x.dtype)
-    return y, post, comb_frag, pre
+    return y, post, comb_frag.flatten(-2), pre
 
 
 def _assert_close_with_pass_rate(
@@ -120,21 +119,23 @@ def _compare_hc_pre_with_cpu(shape: tuple[int, ...], dtype: torch.dtype = torch.
         hc_scale,
         hc_base,
     )
-    y, post, comb_frag = mhc_pre_sinkhorn(
+    y, post, comb_frag, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
         x.npu(),
         hc_fn.npu(),
         hc_scale.npu(),
         hc_base.npu(),
         HC_MULT,
         HC_SINKHORN_ITERS,
-        hc_eps=HC_EPS,
-        norm_eps=NORM_EPS,
+        HC_EPS,
+        NORM_EPS,
+        False,
+        None,
     )
 
     batch_shape = shape[:-2]
     assert y.shape == (*batch_shape, shape[-1])
     assert post.shape == (*batch_shape, HC_MULT)
-    assert comb_frag.shape == (*batch_shape, HC_MULT, HC_MULT)
+    assert comb_frag.shape == (*batch_shape, HC_MULT * HC_MULT)
     assert y.dtype == x.dtype
     assert post.dtype == torch.float32
     assert comb_frag.dtype == torch.float32
@@ -205,21 +206,22 @@ def test_npu_hc_pre_v3_matches_reference(shape: tuple[int, ...], use_pre_mix: bo
     x, hc_fn, hc_scale, hc_base = _make_hc_pre_inputs(shape, dtype)
     pre_mix = torch.rand(shape[:-1], dtype=torch.float32) if use_pre_mix else None
     expected_y, expected_post, expected_comb_frag, expected_pre = _hc_pre_cpu(x, hc_fn, hc_scale, hc_base, pre_mix)
-    y, post, comb_frag, pre = mhc_pre_sinkhorn_with_pre(
+    y, post, comb_frag, pre, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
         x.npu(),
         hc_fn.npu(),
         hc_scale.npu(),
         hc_base.npu(),
-        pre_mix.npu() if pre_mix is not None else None,
-        hc_mult=HC_MULT,
-        num_iters=HC_SINKHORN_ITERS,
-        hc_eps=HC_EPS,
-        norm_eps=NORM_EPS,
+        HC_MULT,
+        HC_SINKHORN_ITERS,
+        HC_EPS,
+        NORM_EPS,
+        not use_pre_mix,
+        pre_mix.npu() if use_pre_mix else None,
     )
     batch_shape = shape[:-2]
     assert y.shape == (*batch_shape, shape[-1])
     assert post.shape == (*batch_shape, HC_MULT)
-    assert comb_frag.shape == (*batch_shape, HC_MULT, HC_MULT)
+    assert comb_frag.shape == (*batch_shape, HC_MULT * HC_MULT)
     assert pre.shape == (*batch_shape, HC_MULT)
     assert y.dtype == x.dtype
     assert post.dtype == torch.float32
@@ -250,7 +252,7 @@ def test_npu_hc_pre_rejects_unsupported_cann_inputs(hidden_size, iters, error):
     inputs = [tensor.npu() for tensor in _make_hc_pre_inputs((2, HC_MULT, hidden_size))]
     try:
         with pytest.raises(RuntimeError, match=error):
-            mhc_pre_sinkhorn(*inputs, HC_MULT, iters, hc_eps=HC_EPS, norm_eps=NORM_EPS)
+            torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(*inputs, HC_MULT, iters, HC_EPS, NORM_EPS, False, None)
     finally:
         torch.npu.empty_cache()
 
@@ -350,20 +352,21 @@ def _check_v3_row_position_invariance(
     hc_base: torch.Tensor,
 ) -> None:
     x, hc_fn, hc_scale, pre_mix = _make_identical_row_inputs(num_tokens, hidden_size)
-    y, post, comb, pre = mhc_pre_sinkhorn_with_pre(
+    y, post, comb, pre, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
         x.npu(),
         hc_fn.npu(),
         hc_scale.npu(),
         hc_base.npu(),
+        HC_MULT,
+        HC_SINKHORN_ITERS,
+        HC_EPS,
+        NORM_EPS,
+        False,
         pre_mix.npu(),
-        hc_mult=HC_MULT,
-        num_iters=HC_SINKHORN_ITERS,
-        hc_eps=HC_EPS,
-        norm_eps=NORM_EPS,
     )
     assert y.shape == (num_tokens, hidden_size)
     assert post.shape == (num_tokens, HC_MULT)
-    assert comb.shape == (num_tokens, HC_MULT, HC_MULT)
+    assert comb.shape == (num_tokens, HC_MULT * HC_MULT)
     assert pre.shape == (num_tokens, HC_MULT)
     _assert_rows_bitwise_identical("comb", comb)
     _assert_rows_bitwise_identical("post", post)
@@ -376,19 +379,21 @@ def _check_v2_row_position_invariance(
     hc_base: torch.Tensor,
 ) -> None:
     x, hc_fn, hc_scale, _ = _make_identical_row_inputs(num_tokens, hidden_size)
-    y, post, comb = mhc_pre_sinkhorn(
+    y, post, comb, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
         x.npu(),
         hc_fn.npu(),
         hc_scale.npu(),
         hc_base.npu(),
         HC_MULT,
         HC_SINKHORN_ITERS,
-        hc_eps=HC_EPS,
-        norm_eps=NORM_EPS,
+        HC_EPS,
+        NORM_EPS,
+        False,
+        None,
     )
     assert y.shape == (num_tokens, hidden_size)
     assert post.shape == (num_tokens, HC_MULT)
-    assert comb.shape == (num_tokens, HC_MULT, HC_MULT)
+    assert comb.shape == (num_tokens, HC_MULT * HC_MULT)
     _assert_rows_bitwise_identical("comb", comb)
     _assert_rows_bitwise_identical("post", post)
 
@@ -412,16 +417,17 @@ def test_npu_hc_pre_v3_row_position_invariance_small_hidden(num_tokens: int, hid
     """The residual mixing matrix is row-invariant for small hidden sizes."""
     x, hc_fn, hc_scale, pre_mix = _make_identical_row_inputs_random_hc_fn(num_tokens, hidden_size)
     hc_base = _make_hc_base("normal")
-    _, _, comb, _ = mhc_pre_sinkhorn_with_pre(
+    _, _, comb, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
         x.npu(),
         hc_fn.npu(),
         hc_scale.npu(),
         hc_base.npu(),
+        HC_MULT,
+        HC_SINKHORN_ITERS,
+        HC_EPS,
+        NORM_EPS,
+        False,
         pre_mix.npu(),
-        hc_mult=HC_MULT,
-        num_iters=HC_SINKHORN_ITERS,
-        hc_eps=HC_EPS,
-        norm_eps=NORM_EPS,
     )
     _assert_rows_bitwise_identical("comb", comb)
     torch.npu.empty_cache()

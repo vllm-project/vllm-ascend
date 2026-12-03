@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E402
 
+import sys
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,7 +17,6 @@ import torch
 from tests.deepseek_v41_utils import hc_mixes_reference, hc_post_reference
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
-from vllm_ascend.ops import mhc as mhc_ops
 
 
 def _layer() -> DeepseekV41DecoderLayer:
@@ -28,13 +29,14 @@ def _layer() -> DeepseekV41DecoderLayer:
     return layer
 
 
-def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
+@pytest.mark.parametrize("use_pre_mix", [True, False])
+def test_v41_hc_pre_dispatches_fused_operator(monkeypatch, use_pre_mix):
     layer = _layer()
     x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
     hc_fn = torch.randn(24, 32, dtype=torch.float32)
     hc_scale = torch.randn(3, dtype=torch.float32)
     hc_base = torch.randn(24, dtype=torch.float32)
-    pre_mix = torch.randn(2, 4, dtype=torch.float32)
+    pre_mix = torch.randn(2, 4, dtype=torch.float32) if use_pre_mix else None
     empty = torch.empty(0, dtype=torch.float32)
     expected = (
         torch.randn(2, 8, dtype=torch.bfloat16),
@@ -45,8 +47,9 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     raw_return = (expected[0], expected[1], expected[2].flatten(-2), expected[3], empty, empty, empty, empty)
 
     op = MagicMock(return_value=raw_return)
-    with patch.object(mhc_ops, "_get_mhc_pre_sinkhorn_op", return_value=op):
-        actual = layer.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "mhc_pre_sinkhorn", op, raising=False)
+    actual = layer.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
 
     assert actual[0] is expected[0]
     assert actual[1] is expected[1]
@@ -61,7 +64,7 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
         3,
         1e-6,
         1e-6,
-        False,
+        not use_pre_mix,
         pre_mix,
     )
 
@@ -189,7 +192,7 @@ def test_v41_hc_post_matches_reference_equation():
     torch.testing.assert_close(actual, expected)
 
 
-def test_v41_hc_post_dispatches_cann_operator():
+def test_v41_hc_post_dispatches_cann_operator(monkeypatch):
     layer = _layer()
     x = torch.randn(3, 5, dtype=torch.bfloat16)
     residual = torch.randn(3, 4, 5, dtype=torch.bfloat16)
@@ -198,8 +201,9 @@ def test_v41_hc_post_dispatches_cann_operator():
     expected = torch.randn_like(residual)
 
     op = MagicMock(return_value=expected)
-    with patch.object(mhc_ops, "_get_mhc_post_op", return_value=op):
-        actual = layer.hc_post(x, residual, post, comb)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "mhc_post", op, raising=False)
+    actual = layer.hc_post(x, residual, post, comb)
 
     assert actual is expected
     op.assert_called_once()

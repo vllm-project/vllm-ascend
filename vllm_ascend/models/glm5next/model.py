@@ -81,7 +81,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.ops.mhc import mhc_post, mhc_pre_sinkhorn
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -543,16 +542,21 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
-        layer_input, post_mix, res_mix = mhc_pre_sinkhorn(
+        import cann_ops_transformer  # noqa: F401
+
+        layer_input, post_mix, res_mix = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
             x,
             hc_fn,
             hc_scale,
             hc_base,
             self.n,
             self.mhc_sinkhorn_iterations,
-            hc_eps=self.hc_eps,
-            norm_eps=self.rms_norm_eps,
-        )
+            self.hc_eps,
+            self.rms_norm_eps,
+            False,
+            None,
+        )[:3]
+        res_mix = res_mix.unflatten(-1, (self.n, self.n))
         # CANN MhcPreSinkhornV2 uses 2 * sigmoid for post mixing; retain the model's scale.
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
@@ -567,7 +571,9 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
-        return mhc_post(residual, comb, x, post.squeeze(-1))
+        import cann_ops_transformer  # noqa: F401
+
+        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post.squeeze(-1))
 
     def hc_post_pre(
         self,
@@ -695,7 +701,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if post is None:
             return hidden_states
         assert residual is not None and comb is not None
-        completed = mhc_post(residual, comb, hidden_states, post.squeeze(-1))
+        import cann_ops_transformer  # noqa: F401
+
+        completed = torch.ops.cann_ops_transformer.mhc_post(residual, comb, hidden_states, post.squeeze(-1))
         return hc_contract(completed, self.config.hc_mult)
 
     def make_empty_intermediate_tensors(

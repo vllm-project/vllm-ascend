@@ -101,7 +101,6 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
-from vllm_ascend.ops.mhc import mhc_post, mhc_pre_sinkhorn
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
@@ -771,19 +770,26 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
     def hc_pre(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        return mhc_pre_sinkhorn(
+        import cann_ops_transformer  # noqa: F401
+
+        hin, h_post, h_res = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
             x,
             hc_fn,
             hc_scale,
             hc_base,
             self.hc_mult,
             self.hc_sinkhorn_iters,
-            hc_eps=self.hc_eps,
-            norm_eps=self.norm_eps,
-        )
+            self.hc_eps,
+            self.norm_eps,
+            False,
+            None,
+        )[:3]
+        return hin, h_post, h_res.unflatten(-1, (self.hc_mult, self.hc_mult))
 
     def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
-        return mhc_post(residual, comb, x, post)
+        import cann_ops_transformer  # noqa: F401
+
+        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
 
     def forward(
         self,
