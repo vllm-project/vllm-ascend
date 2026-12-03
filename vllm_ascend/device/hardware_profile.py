@@ -81,6 +81,10 @@ class HardwareCapability(Enum):
     # layouts (CANN_MEGAMOE_MXFP), A3 (arch22) uses the INT8 W8A8 layout. Both
     # assume the shared and routed experts share a residual width.
     CANN_MEGAMOE_SHARED_EXPERT_FUSION = auto()
+    # Reserve MegaMoe's per-token active mask directly as INT8. Profiles
+    # without this capability keep the framework's established bool buffer and
+    # convert only at the CANN MegaMoe call boundary when required.
+    CANN_MEGAMOE_INT8_ACTIVE_MASK = auto()
     # Split a mixed chunked-prefill batch into separate prefill and decode FIA calls.
     CHUNKED_PREFILL_PHASE_SPLIT = auto()
     # CANN device-side FlashAttn metadata with strided paged GQA K/V.
@@ -189,6 +193,12 @@ class HardwareCapability(Enum):
     # A2, A3, and A5 validated parity and a performance benefit at the
     # family-specific dispatch threshold; other profiles retain one-row dispatch.
     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
+    # Run the decomposed TextGR projections with prepacked BF16 NZ weights.
+    QWEN4EXP_TEXTGR_DECOMPOSED_NZ = auto()
+    # Enable the A3/A5 Qwen4Exp QSA hot-path bundle: shared projection,
+    # compact selection rows, and fused gate/cache stores. Other profiles keep
+    # the established QSA layout and operator sequence.
+    QWEN4EXP_QSA_HOTPATH = auto()
     # Inspect PCIe topology to distinguish 310P Root-Complex and endpoint deployments.
     RC_DEVICE_DISCOVERY = auto()
     # Fused RMSNorm+cast is available for the A2/A3 (CANN 9.1) path.
@@ -413,6 +423,7 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.CANN_MEGAMOE_INT8_ACTIVE_MASK,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.NATIVE_INT8_SPARSE,
@@ -423,6 +434,8 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.MC2_FULLMESH_V2_COMM,
     HardwareCapability.MM_REDUCE_SCATTER_BF16,
     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+    HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ,
+    HardwareCapability.QWEN4EXP_QSA_HOTPATH,
     HardwareCapability.RMS_NORM_CAST,
 }
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
@@ -446,6 +459,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+                HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
@@ -565,6 +579,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
                     HardwareCapability.NPUGRAPH_EX,
                     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+                    HardwareCapability.QWEN4EXP_QSA_HOTPATH,
+                    HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,

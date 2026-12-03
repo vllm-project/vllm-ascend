@@ -166,6 +166,7 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
             seq_lens=seq_lens,
             query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
             num_actual_tokens=raw.token_to_req.shape[0],
+            qsa_num_live_tokens=1,
         )
         main = SimpleNamespace(
             num_actual_tokens=1,
@@ -185,6 +186,7 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
     # same views must therefore keep the prepared schedule addresses stable.
     raw = metadata["raw"]
     raw.seq_lens.copy_(torch.tensor([12, 16], dtype=torch.int32))
+    compressed.qsa_num_live_tokens = 2
     adapter.prepare_attention_metadata(metadata, full_graph=True)
 
     assert compressed.qsa_lightning_v2_metadata.data_ptr() == li_ptr
