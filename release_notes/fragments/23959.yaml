@@ -1,4 +1,0 @@
-pr: 23959
-entries:
-  - category: documentation
-    text: Added a Qwen3.6-35B-A3B W8A8 A3 Prefill-Decode deployment example using four NPUs, TP2 per service, Mooncake KV transfer, and a Pull proxy, with startup and verification instructions.
