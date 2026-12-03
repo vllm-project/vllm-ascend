@@ -171,7 +171,7 @@ class YuanrongBackend(Backend):
         sizes: list[list[int]],
         session_ids: list[str] | None = None,
     ) -> bool:
-        # session_ids (per-key request affinity) is a MemCache-only placement
+        # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; yuanrong placement is not request-affine.
         assert self.store is not None
         failed_keys_for_log = keys

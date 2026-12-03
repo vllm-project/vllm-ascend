@@ -145,7 +145,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         token_len: int,
         num_computed_tokens: int,
     ) -> int:
-        self._get_or_create_request_tracker(request.request_id)
+        self._get_or_create_request_tracker(request.request_id, request.session_id)
         if self.cache_coordinator is not None:
             return self._lookup_layerwise_with_coordinator(
                 request, token_len, 0 if self.layerwise_offload else num_computed_tokens

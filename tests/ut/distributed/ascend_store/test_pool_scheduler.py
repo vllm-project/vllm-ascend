@@ -926,6 +926,31 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(tracker.token_ids, list(range(48)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_new_request_propagates_session_id_to_tracker(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, use_layerwise=False)
+        request = MagicMock(
+            request_id="turn-2",
+            session_id="conversation-A",
+            prompt_token_ids=list(range(32)),
+            all_token_ids=list(range(32)),
+            block_hashes=[b"h0", b"h1"],
+        )
+        scheduler._unfinished_requests["turn-2"] = (request, [[0, 1]])
+        new_request = MagicMock(
+            req_id="turn-2",
+            num_computed_tokens=0,
+            block_ids=[0, 1],
+            prompt_token_ids=list(range(32)),
+            prefill_token_ids=None,
+        )
+        output = MagicMock(num_scheduled_tokens={"turn-2": 32})
+
+        scheduler._process_new_request(new_request, output, force_skip_save=False)
+
+        self.assertEqual(scheduler._request_trackers["turn-2"].session_id, "conversation-A")
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_consumer_decode_boundary_backfills_missing_prefix(self, mock_client_cls):
         config = self._make_config(
             kv_role="kv_consumer",

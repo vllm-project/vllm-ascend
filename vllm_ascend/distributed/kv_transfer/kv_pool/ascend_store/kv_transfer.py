@@ -953,10 +953,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 return False
             if current_event is not None:
                 current_event.synchronize()
-            # Request-affinity placement: every key in this batch belongs to
-            # the same request, so pass req_id as the per-key session id and
-            # MemCache co-locates the request's KV cache on one machine.
-            put_result = self.m_store.put(keys, addrs, sizes, [req_id] * len(keys))
+            # Session-affinity placement: all keys in this batch belong to the
+            # same request/conversation. Prefer the vLLM session id so different
+            # turns of one conversation co-locate; fall back to req_id for
+            # legacy callers that do not provide a session.
+            affinity_id = req_meta.affinity_session_id
+            put_result = self.m_store.put(keys, addrs, sizes, [affinity_id] * len(keys))
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))

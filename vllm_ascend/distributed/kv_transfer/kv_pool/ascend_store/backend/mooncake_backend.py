@@ -719,7 +719,7 @@ class MooncakeBackend(Backend):
         sizes: list[list[int]],
         session_ids: list[str] | None = None,
     ) -> list[bool] | bool:
-        # session_ids (per-key request affinity) is a MemCache-only placement
+        # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; mooncake placement is governed by its own replicate config.
         self.ensure_initialized()
         assert self.store is not None

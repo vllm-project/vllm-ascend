@@ -485,8 +485,7 @@ class MemcacheBackend(Backend):
     ) -> list[bool] | bool:
         """Store a batch, optionally co-locating keys of the same request.
 
-        ``session_ids`` carries one session id per key (typically the request
-        id). When provided, MemCache places keys sharing a session id on the
+        ``session_ids`` carries one session id per key. When provided, MemCache places keys sharing a session id on the
         same node so a request's KV cache is read back from one machine. It
         must be ``None`` or match ``key`` in length; reads never need it.
         """

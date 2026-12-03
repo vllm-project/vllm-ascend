@@ -146,7 +146,7 @@ class Backend(ABC):
         lease_ttl_ms: int = 0,
         session_ids: list[str] | None = None,
     ) -> list[int]:
-        # session_ids (per-key request affinity) is a MemCache-only placement
+        # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; backends without placement control ignore it.
         raise NotImplementedError(f"{type(self).__name__} does not support batch_alloc")
 

@@ -688,6 +688,25 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertEqual(store.put_session_ids[0], ["r1", "r1"])
         store.exists.assert_not_called()
 
+    def test_handle_request_uses_session_id_for_affinity(self):
+        t, store = self._make_thread([1, 1])
+        store.requires_exists_before_put = False
+        store.exists = MagicMock(side_effect=AssertionError("exists should not be called"))
+        req = ReqMeta(
+            req_id="turn-2",
+            session_id="conversation-A",
+            token_len_chunk=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
+            current_event=None,
+        )
+        t.add_stored_request(req)
+        t.request_queue.put(req)
+
+        t._handle_request(req)
+
+        self.assertEqual(store.put_session_ids[0], ["conversation-A", "conversation-A"])
+
     def test_handle_request_keeps_exists_check_for_kv_events(self):
         t, store = self._make_thread([1, 0], enable_kv_event=True)
         store.requires_exists_before_put = False
