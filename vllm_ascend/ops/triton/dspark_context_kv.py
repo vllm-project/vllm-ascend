@@ -3,8 +3,7 @@
 """Write the three DSpark context projections to their independent A5 SWA pages."""
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 
 @triton.jit(do_not_specialize=["ROWS", "CAPACITY0", "CAPACITY1", "CAPACITY2"])
