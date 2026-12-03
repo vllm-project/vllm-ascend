@@ -161,6 +161,9 @@ a3:
   single_node:
     test_config:
       # pytest-driven tests
+      - name: openai-api-compatibility
+        os: linux-aarch64-a3-800t-4
+        tests: tests/SIT/cases/features/openai_api_compatibility
       - name: structured_output_qwen3
         os: linux-aarch64-a3-800t-2
         tests: tests/SIT/cases/features/structured_output

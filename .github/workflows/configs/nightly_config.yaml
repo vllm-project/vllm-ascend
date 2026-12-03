@@ -185,9 +185,6 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-w8a8-sleep-wakeup.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
-      - name: openai-api-compatibility
-        os: linux-aarch64-a3-800i-4
-        tests: tests/SIT/cases/features/openai_api_compatibility
       - name: qwen2-5-vl-7b-epd
         os: linux-aarch64-a3-800i-4
         config_file_path: Qwen2.5-VL-7B-Instruct-EPD.yaml
