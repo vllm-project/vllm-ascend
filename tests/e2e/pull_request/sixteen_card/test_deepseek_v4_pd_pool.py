@@ -6,16 +6,18 @@ Extends the plain 1P1D PD case in ``test_deepseek_v4_pd.py`` (PR #24455) with
 the pool-watch coverage of PR #22849, on the same 16-die A3 host (prefiller on
 dies 0-7, decoder on dies 8-15, both TP8).
 
-Leg A serves PD with a Memcache KV cache pool: each role runs
+Leg A serves PD with a Mooncake KV cache pool: each role runs
 ``MultiConnector`` combining ``MooncakeConnectorV2`` (the live P -> D
-transfer) with an ``AscendStoreConnector`` child (pool reuse), following the
-official DeepSeek-V PD pooling recipe (prefill ``use_layerwise: true``,
-decode ``false``). Leg B keeps the same PD deployment without the pool child
-as the no-pool recompute control: the prefiller trims a finished request's
-hashes after the PD transfer, so a local-prefix-cache control group (as the
-colocated pool-watch cases of PR #22849 use) is not representable in the PD
-flow - repeated prompts never hit the prefiller's local cache (measured:
-32,788 prefix tokens queried, 0 local hits).
+transfer) with an ``AscendStoreConnector`` child (pool reuse, mooncake
+backend, non-layerwise on both roles, following the official DeepSeek-V
+1P1D PD pooling recipe) and the ``SingleNodeMooncakeManager`` pool service -
+the 16-die CI runner has no memcache AICPU kernel, so mooncake is the pool
+backend that runner can actually serve. Leg B keeps the same PD deployment
+without the pool child as the no-pool recompute control: the prefiller trims
+a finished request's hashes after the PD transfer, so a local-prefix-cache
+control group (as the colocated pool-watch cases of PR #22849 use) is not
+representable in the PD flow - repeated prompts never hit the prefiller's
+local cache (measured: 32,788 prefix tokens queried, 0 local hits).
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -46,8 +48,8 @@ from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
 from vllm.utils.network_utils import get_open_port
 
-from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
-from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
+from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
+from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import DisaggPDProxy, RemotePDServer, wait_until_npu_memory_free
 from tests.e2e.pull_request.utils import PROMPTS_SHORT
 
@@ -94,20 +96,24 @@ AB_LEG_GAP_SECONDS = 10
 HITS_METRICS = ("vllm:external_prefix_cache_hits", "vllm:external_prefix_cache_hits_total")
 
 
-def _pool_config() -> MemcacheKVPoolConfig:
-    return MemcacheKVPoolConfig(
-        meta_service_port=get_open_port(),
-        config_store_port=get_open_port(),
+def _pool_config() -> MooncakeKVPoolConfig:
+    # Same single-node mooncake pool as the colocated pool-watch cases of
+    # PR #22849 (P1/P5). CI round 5 showed the 16-die runner has no memcache
+    # AICPU kernel ("hybm ... load copy kernel failed, ret: -5"), which hangs
+    # the first device_sdma pool save, so the mooncake backend - whose
+    # transfer engine the same runner already serves the P -> D transfer on -
+    # is the runnable pool backend there.
+    return MooncakeKVPoolConfig(
         config={
-            "meta": {"ock.mmc.log_level": "error"},
-            "local": {
-                "ock.mmc.log_level": "error",
-                "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
-                # 16 ranks across the prefiller and decoder contribute DRAM.
-                "ock.mmc.local_service.dram.size": "5GB",
-            },
+            "metadata_server": "P2PHANDSHAKE",
+            "protocol": "ascend",
+            "global_segment_size": "2GB",
+            "local_buffer_size": "5GB",
+            "preferred_segment": False,
+            "prefer_alloc_in_same_node": True,
         },
+        master_port=get_open_port(),
+        metrics_port=get_open_port(),
     )
 
 
@@ -134,9 +140,11 @@ def _server_args(port: int, kv_role: str, kv_port: int, engine_id: str, use_pool
                 "kv_connector": "AscendStoreConnector",
                 "kv_role": kv_role,
                 "kv_connector_extra_config": {
-                    "backend": "memcache",
+                    "backend": "mooncake",
                     "lookup_rpc_port": "0",
-                    "use_layerwise": kv_role == "kv_producer",
+                    # Both roles stay non-layerwise, following the official
+                    # 1P1D PD + Mooncake pool recipe for DeepSeek-V.
+                    "use_layerwise": False,
                 },
             }
         )
@@ -208,7 +216,7 @@ def _pd_deployment(use_pool: bool, case_name: str):
     with ExitStack() as stack:
         pool_envs: dict[str, str] = {"PYTHONHASHSEED": "0"}
         if use_pool:
-            pool = stack.enter_context(SingleNodeMemcacheManager(_pool_config(), case_name))
+            pool = stack.enter_context(SingleNodeMooncakeManager(_pool_config(), case_name))
             pool_envs.update(pool.server_envs)
         stack.enter_context(
             RemotePDServer(
