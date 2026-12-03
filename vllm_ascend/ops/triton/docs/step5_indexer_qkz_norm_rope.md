@@ -5,7 +5,7 @@
 - **Function**: Fuses the Step5 sparse-indexer post-projection chain of the
   DSA layers — per-head RMSNorm on `index_q`, per-head LayerNorm on
   `index_k`, NeoX RoPE on both, and a contiguous copy of `index_z` — into a
-  single Triton kernel. It replaces the eager chain in
+  single fused kernel. It replaces the eager chain in
   `AscendStep5DSAAttention._finish_indexer`
   (`k_norm -> q_norm -> rotary_emb -> contiguous(z)`), which materialized
   every intermediate back to global memory and forced contiguous copies of
@@ -69,6 +69,11 @@
   wrapper allocates outputs and derives the grid from shapes only). The
   fused path handles the configuration's allowed even `rotary_dim` values
   up to `proxy_dim`; there is no eager fallback.
+
+On Ascend 950, BF16 Q/K/Z inputs use CANNBot-DSL when Toolkit DSL
+0.8.2 or newer is installed. The Triton path remains available for
+other supported configurations. Both paths accept packed split
+views and return FP8 Q, BF16 K, and a bitwise copy of Z.
 
 ## Parameters
 

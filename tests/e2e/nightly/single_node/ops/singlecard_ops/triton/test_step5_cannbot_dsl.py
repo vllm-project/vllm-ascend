@@ -37,3 +37,18 @@ def test_step5_qknorm_rope_packed_projection(rotary_pairs, num_q_heads, tokens):
     assert_bf16_close(actual[0], expected[0], "q")
     assert_bf16_close(actual[1], expected[1], "k")
     assert torch.equal(actual[2].view(torch.int16), expected[2].view(torch.int16))
+
+
+@pytest.mark.skipif(not is_step5_dsl_available(), reason="Requires the CANNBot-DSL runtime on Ascend 950")
+def test_step5_qknorm_rope_uses_only_requested_cache_columns():
+    head_dim, num_heads, tokens = 192, 16, 257
+    qkv = torch.randn(tokens, (num_heads + 2) * head_dim, device="npu", dtype=torch.bfloat16)
+    qw, kw = torch.randn(2, head_dim, device="npu", dtype=qkv.dtype)
+    cos, sin = build_rope_cache(1024, 96, 1e7, "npu")
+    positions = torch.arange(tokens, device="npu", dtype=torch.int64)
+    geometry = dict(num_q_heads=num_heads, num_kv_heads=1, rotary_pairs=64, eps=1e-5, norm_weight_bias=1.0)
+    actual = fused_qknorm_rope(qkv, qw, kw, cos, sin, positions, head_dim=head_dim, **geometry)
+    expected = torch_ref(qkv, qw, kw, cos[:, :64], sin[:, :64], positions, **geometry)
+    assert_bf16_close(actual[0], expected[0], "q")
+    assert_bf16_close(actual[1], expected[1], "k")
+    assert torch.equal(actual[2].view(torch.int16), expected[2].view(torch.int16))

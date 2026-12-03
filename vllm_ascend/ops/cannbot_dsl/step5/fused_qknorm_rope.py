@@ -533,12 +533,15 @@ def _fused_qknorm_rope_impl(
         cos.ndim != 2
         or sin.shape != cos.shape
         or cos.shape[0] == 0
-        or cos.shape[1] != rotary_pairs
+        or cos.shape[1] < rotary_pairs
         or cos.stride(1) != 1
         or sin.stride(1) != 1
         or cos.stride(0) != sin.stride(0)
     ):
-        raise ValueError("cos and sin must have matching [positions, rotary_pairs] layouts")
+        raise ValueError("cos and sin must have matching layouts with at least rotary_pairs columns")
+    if rotary_pairs and cos.shape[1] > rotary_pairs:
+        cos = cos[:, :rotary_pairs]
+        sin = sin[:, :rotary_pairs]
 
     if (
         tokens >= 256

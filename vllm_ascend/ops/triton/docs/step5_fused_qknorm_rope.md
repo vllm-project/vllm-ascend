@@ -6,7 +6,7 @@
 - **Function**: Splits the fused Step5 attention QKV projection `[ q | k | v ]`,
   applies per-head RMSNorm (optional zero-centered Gemma bias) to Q and K,
   NeoX-style RoPE to the normed Q and K, and copies V through untouched, all
-  in one Triton kernel. It replaces the eager chain
+  in one fused kernel. It replaces the eager chain
   `split -> RMSNorm(q) -> RMSNorm(k) -> rotary_emb(q, k)` (plus a separate V
   copy), which wrote every intermediate back to global memory. The wrapper is
   registered as the custom op `ascend_step5_fused_qknorm_rope`
@@ -54,6 +54,13 @@
   paths both work (the wrapper allocates outputs and derives the grid from
   shapes only). Other device types keep the eager split + norm + RoPE path
   (the caller's `use_fused_qknorm_rope` guard).
+
+On Ascend 950, BF16 inputs use CANNBot-DSL when Toolkit DSL 0.8.2 or
+newer is installed. The Triton path remains available for other
+supported configurations. The SIMD path handles aligned BF16 views
+with one K/V head and 64 or 96 rotary pairs. Other DSL shapes use
+SIMT. The wrapper accepts packed projection views and reads only
+the requested columns of the RoPE tables.
 
 ## Parameters
 
