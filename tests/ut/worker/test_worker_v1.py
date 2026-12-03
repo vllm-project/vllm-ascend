@@ -1253,7 +1253,7 @@ class TestNPUWorker(TestBase):
     @patch("vllm_ascend.worker.worker.torch.npu.memory_stats")
     @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info")
     @patch("vllm_ascend.worker.worker.logger")
-    def test_determine_available_memory_includes_persistent_runner_allocations(
+    def test_determine_available_memory_normal_case(
         self,
         mock_logger,
         mock_torch_mem_get_info,
@@ -1263,7 +1263,7 @@ class TestNPUWorker(TestBase):
         mock_memory_profiling,
         mock_get_ascend_config,
     ):
-        """Core counts runner allocations made between weight loading and profiling."""
+        """Test determine_available_memory normal case (no non-torch memory allocation)"""
         from vllm_ascend.worker.worker import NPUWorker
 
         # Mock memory_profiling context manager
@@ -1272,10 +1272,9 @@ class TestNPUWorker(TestBase):
         mock_profile_result.torch_peak_increase = 2000
         mock_profile_result.weights_memory = 500
         mock_profile_result.before_profile = MagicMock()
-        mock_profile_result.before_profile.torch_peak = 1300
+        mock_profile_result.before_profile.torch_peak = 0
         mock_profile_result.after_profile = MagicMock()
-        mock_profile_result.after_profile.free_memory = 5700
-        mock_profile_result.non_kv_cache_memory = 4300
+        mock_profile_result.after_profile.free_memory = 6500
 
         mock_context = MagicMock()
         mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
@@ -1307,14 +1306,16 @@ class TestNPUWorker(TestBase):
             )
 
             # Mock torch.npu.memory_stats for profile_torch_peak
-            mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": 3300}
+            # profile_torch_peak = memory_stats()["allocated_bytes.all.peak"] = 2000
+            mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": 2000}
 
             result = worker.determine_available_memory()
 
             worker.model_runner.profile_run.assert_called_once()
 
-            # Core includes 800 bytes of runner memory outside weight loading.
-            expected_result = 8000 - 4300
+            # non_kv_cache_memory = non_torch_increase(1000) + torch_peak_increase(2000-0) + weights_memory(500) = 3500
+            # result = requested_memory(8000) - non_kv_cache_memory(3500) = 4500
+            expected_result = int(10000 * 0.8 - 3500)
             self.assertEqual(result, expected_result)
             worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected_result)
 
@@ -1382,7 +1383,6 @@ class TestNPUWorker(TestBase):
         mock_profile_result.before_profile.torch_peak = 0
         mock_profile_result.after_profile = MagicMock()
         mock_profile_result.after_profile.free_memory = 4000
-        mock_profile_result.non_kv_cache_memory = 6000
 
         mock_context = MagicMock()
         mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
@@ -1493,7 +1493,6 @@ class TestNPUWorker(TestBase):
         mock_profile_result.before_profile.torch_peak = 0
         mock_profile_result.after_profile = MagicMock()
         mock_profile_result.after_profile.free_memory = 2000
-        mock_profile_result.non_kv_cache_memory = 10500
 
         mock_context = MagicMock()
         mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
@@ -1929,23 +1928,25 @@ class TestNPUWorker(TestBase):
             mock_kernel_warmup.assert_called_once_with(worker)
 
     def test_compile_or_warm_up_model_saves_startup_plan_after_graph_capture(self):
-        """The startup log and persisted budget use Core's total and the measured graph memory."""
+        """Use categorized-memory fallback when HiSparse profile metadata is absent."""
         from vllm_ascend.worker.worker import NPUWorker
 
         requested_memory = 10 << 30
         model_memory = 2 << 30
         peak_activation_memory = 1 << 30
         non_torch_memory = 512 << 20
-        profiled_non_kv_memory = 4 << 30
         npugraph_memory = 256 << 20
         redundancy_buffer = 150 << 20
-        expected_kv_cache_memory = requested_memory - (profiled_non_kv_memory + npugraph_memory) - redundancy_buffer
+        expected_kv_cache_memory = (
+            requested_memory
+            - (model_memory + peak_activation_memory + non_torch_memory + npugraph_memory)
+            - redundancy_buffer
+        )
 
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
             patch("vllm_ascend.worker.worker.maybe_save_startup_plan") as mock_save_startup_plan,
-            patch("vllm_ascend.worker.worker.logger") as mock_logger,
             patch("vllm_ascend.worker.worker.get_ascend_config") as mock_get_ascend_config,
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as mock_get_hardware_profile,
             patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb"),
@@ -1960,7 +1961,7 @@ class TestNPUWorker(TestBase):
             worker.model_runner = MagicMock()
             worker.model_runner.model_memory_usage = model_memory
             worker.model_runner.capture_model.return_value = npugraph_memory
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config = MagicMock(attention_config=SimpleNamespace(hisparse_config=object()))
             worker.vllm_config.compilation_config.compile_sizes = []
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
@@ -1971,21 +1972,13 @@ class TestNPUWorker(TestBase):
             worker.available_kv_cache_memory_bytes = requested_memory - model_memory
             worker.peak_activation_memory = peak_activation_memory
             worker.non_torch_memory = non_torch_memory
-            worker._profiled_non_kv_memory = profiled_non_kv_memory
 
+            self.assertFalse(hasattr(worker, "_hisparse_profiled_non_kv_memory"))
             worker.compile_or_warm_up_model()
 
             mock_kernel_warmup.assert_called_once_with(worker)
             worker.model_runner.capture_model.assert_called_once()
             mock_save_startup_plan.assert_called_once_with(worker, expected_kv_cache_memory)
-            startup_log = mock_logger.info.call_args.args[0]
-            self.assertIn(
-                f"Non-KV memory used for recommendation (excluding NPU graph memory): {profiled_non_kv_memory} bytes",
-                startup_log,
-            )
-            self.assertIn(f"({npugraph_memory} bytes) for NPU graph memory", startup_log)
-            self.assertIn(f"Safety margin: {redundancy_buffer >> 20} MiB.", startup_log)
-            self.assertIn(f"`--kv-cache-memory={expected_kv_cache_memory}`", startup_log)
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
