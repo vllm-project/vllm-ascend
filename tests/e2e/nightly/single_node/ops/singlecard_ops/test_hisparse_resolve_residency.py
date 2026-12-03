@@ -346,13 +346,14 @@ def test_hisparse_resolve_residency_matches_torch_reference_all_resident(attenti
     quantization="",
     graph_mode="eager",
 )
-@pytest.mark.parametrize("mode", ["resident", "mixed", "full_cold"])
+@pytest.mark.parametrize("mode", ["resident", "mixed", "full_cold", "full_cold_compact"])
 def test_flash_resident_rows_and_cold_fallback(mode):
     block, topk, hot_size, stride = 128, 2176, 15232, 1152
     rows, valid_rows = 7, 6
     union_rows = valid_rows * topk
     torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union_rows)
-    full_cold = mode == "full_cold"
+    full_cold = mode.startswith("full_cold")
+    compact = mode != "full_cold"
     columns = rows * topk // block if full_cold else 32
     logical = torch.arange(rows * topk, dtype=torch.int32).view(rows, topk) % (columns * block)
     if not full_cold:
@@ -381,7 +382,7 @@ def test_flash_resident_rows_and_cold_fallback(mode):
         block=block,
         union_rows=union_rows,
         host_rows=(columns + 1) * block,
-        attention_capacity=0 if full_cold else 160 * stride,
+        attention_capacity=(columns + 1 + hot_size // block) * stride if compact else 0,
         attention_block_stride=stride,
         attention_output=True,
         valid_rows=valid_rows,
@@ -389,13 +390,13 @@ def test_flash_resident_rows_and_cold_fallback(mode):
     assert_matches_reference(actual, expected)
     physical = expected[0]
     mapped = torch.where(physical >= 0, physical // block * stride + physical % block, -1)
-    if not full_cold:
+    if compact:
         for row in mapped:
             active = row[row >= 0]
             row.fill_(-1)
             row[: active.numel()] = active
     torch.testing.assert_close(attention.cpu(), mapped)
-    expected_misses = {"resident": 0, "mixed": block, "full_cold": union_rows}
+    expected_misses = {"resident": 0, "mixed": block, "full_cold": union_rows, "full_cold_compact": union_rows}
     assert actual[-1][1].item() == expected_misses[mode]
 
 
