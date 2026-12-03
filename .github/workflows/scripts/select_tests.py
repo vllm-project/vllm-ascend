@@ -30,8 +30,8 @@ Test selection is driven by the coverage/AST based precision testing pipeline
   comment. Each path is routed directly to the appropriate runner.
 
 - ``--all-tests``: Full-suite mode. Scans ``tests/ut`` (routed to the CPU
-  runner) and ``tests/e2e/pull_request`` (routed by directory convention).
-  Used for full-suite runs and scheduled full scans.
+  runner) and ``tests/e2e/pull_request`` (routed by the per-file runner
+  manifest). Used for full-suite runs and scheduled full scans.
 
 - ``--curated``: Curated-suite mode. Reads the named test list from
   ``curated_tests:`` in the routing config and routes each path.
@@ -39,15 +39,16 @@ Test selection is driven by the coverage/AST based precision testing pipeline
 Pipeline (all modes):
   1. Collect    -- gather test paths (always resolved to individual files).
   2. Skip       -- remove configured ``skip_tests`` entries.
-  3. Route      -- map tests to logical partitions via runner_mapping.
+  3. Route      -- map tests to logical partitions via e2e_runners.yaml.
   4. Pin        -- move configured files to dedicated logical partitions.
   5. Partition  -- select exact runner labels and split groups by estimated time.
   6. Output     -- write test_groups / has_tests / matched_modules.
 
-Routing is driven by ``test_config.yaml`` ``runner_mapping:`` (regex patterns).
-Each entry in ``partition:`` selects an exact label from runner_label.json and
-defines the number of load-balanced groups. Per-file estimated times come from
-``estimated_times.yaml``.
+Routing is driven by ``e2e_runners.yaml``: a per-file manifest mapping every
+test under ``tests/e2e/pull_request/`` to a logical partition key. Each entry
+in ``test_config.yaml`` ``partition:`` selects an exact label from
+runner_label.json and defines the number of load-balanced groups. Per-file
+estimated times come from ``estimated_times.yaml``.
 See ``test_config.yaml`` for details.
 """
 
@@ -62,12 +63,12 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-import regex as re
 import yaml
 
 _SCRIPT_DIR = Path(__file__).parent
 _CONFIG_PATH = _SCRIPT_DIR / "test_config.yaml"
 _RUNNER_LABEL_PATH = _SCRIPT_DIR / "runner_label.json"
+_E2E_RUNNERS_PATH = _SCRIPT_DIR / "e2e_runners.yaml"
 
 
 class NpuType(str, Enum):
@@ -125,56 +126,38 @@ _A3_560T_LABEL_MAP = {
     "linux-aarch64-a3-8": "linux-aarch64-a3-800i-8",
 }
 
-# Populated by _load_runner_mapping(). Ordered list of
-# (regex, {variant: logical partition key}).
-_RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey]]] = []
+# Populated by _load_e2e_runners(). Maps every e2e test file (posix
+# repo-relative path) to its logical partition key.
+_E2E_RUNNERS: dict[str, PartitionKey] = {}
 
 
-def _load_runner_mapping(meta: dict) -> None:
-    """Load runner mapping from the config meta dict into ``_RUNNER_MAPPING``.
+def _load_e2e_runners(path: Path) -> None:
+    """Load the per-file runner manifest into ``_E2E_RUNNERS``.
 
-    Config format::
-
-        runner_mapping:
-          <regex_pattern>:
-            default: <partition_key>
-            "310p": <partition_key>   # optional override for 310P files
-
-    Patterns are sorted longest first so more specific patterns match first.
+    The e2e test tree mirrors the ``vllm_ascend/`` source layout, so the
+    runner (chip type + card count) cannot be derived from the path; it is
+    declared per file in ``e2e_runners.yaml`` (top-level key ``e2e_runners:``).
+    A missing file is treated as an empty mapping so callers that pass a
+    temporary ``--config`` without a sibling manifest still work.
     """
-    global _RUNNER_MAPPING
-    _RUNNER_MAPPING = []
-    raw = list((meta.get("runner_mapping", {}) or {}).items())
-    raw.sort(key=lambda x: -len(x[0]))
-    for pattern_str, runner_config in raw:
-        runners: dict[str, PartitionKey] = {}
-        for key, val in runner_config.items():
-            runners[key] = str(val)
-        _RUNNER_MAPPING.append((re.compile(pattern_str), runners))
+    global _E2E_RUNNERS
+    _E2E_RUNNERS = {}
+    if not path.is_file():
+        return
+    meta = yaml.safe_load(path.read_text()) or {}
+    raw = meta.get("e2e_runners", {}) or {}
+    if not isinstance(raw, dict):
+        raise ValueError("e2e_runners must be a mapping of test file paths to partition keys")
+    for file_path, partition_key in raw.items():
+        if not isinstance(file_path, str) or not isinstance(partition_key, str):
+            raise ValueError("e2e_runners entries must map file path strings to partition key strings")
+        _E2E_RUNNERS[_as_posix_path(file_path)] = partition_key
 
 
 def _resolve_partition(file_path: str) -> PartitionKey | None:
-    """Match *file_path* against ``_RUNNER_MAPPING``.
-
-    Returns the ``default`` logical partition for the first matching pattern.
-    If the filename contains ``_310p`` and the matched pattern has
-    a ``"310p"`` entry, that entry is returned instead.
-    """
+    """Look up the logical partition for an e2e test file in the manifest."""
     route_path = _as_posix_path(_pytest_node_file_path(file_path))
-    for pattern, runners in _RUNNER_MAPPING:
-        if pattern.search(route_path):
-            if "_310p" in Path(route_path).name and "310p" in runners:
-                return runners["310p"]
-            return runners.get("default")
-    return None
-
-
-def _route_e2e_dir(dir_path: str) -> PartitionKey | None:
-    return _resolve_partition(dir_path)
-
-
-def _route_e2e_file(file_path: str) -> PartitionKey | None:
-    return _resolve_partition(file_path)
+    return _E2E_RUNNERS.get(route_path)
 
 
 def _as_posix_path(path: str) -> str:
@@ -247,10 +230,11 @@ def _scan_e2e_test_dir(
     dir_path: str,
     groups: dict[PartitionKey, list[str]],
 ) -> None:
-    """Scan an E2E directory or single file and route by directory convention.
+    """Scan an E2E directory or single file and route via the runner manifest.
 
     *dir_path* may be either a directory (all ``test_*.py`` under it are
-    collected) or a single test file.
+    collected) or a single test file. Each file is routed by its entry in
+    ``e2e_runners.yaml``; files without an entry are skipped with a warning.
     """
     path = Path(_pytest_node_file_path(dir_path))
     if not path.exists():
@@ -261,38 +245,18 @@ def _scan_e2e_test_dir(
         return
 
     if path.is_file():
-        key = _route_e2e_file(dir_path)
+        test_files = [dir_path]
+    else:
+        test_files = sorted(str(f) for f in path.rglob("test_*.py"))
+    for f in test_files:
+        key = _resolve_partition(f)
         if key is not None:
-            groups[key].append(dir_path)
+            groups[key].append(f)
         else:
             print(
-                f"Warning: E2E test file {dir_path} does not match any runner pattern, skipping.",
+                f"Warning: E2E test file {f} has no e2e_runners.yaml entry, skipping.",
                 file=sys.stderr,
             )
-        return
-
-    key = _route_e2e_dir(dir_path + "/")
-    if key is not None:
-        test_files = sorted(str(f) for f in path.rglob("test_*.py"))
-        if test_files:
-            for f in test_files:
-                f_key = _route_e2e_file(f)
-                if f_key is not None:
-                    groups[f_key].append(f)
-        return
-
-    for entry in sorted(path.iterdir()):
-        if entry.is_dir():
-            sub_key = _route_e2e_dir(str(entry) + "/")
-            if sub_key is not None:
-                test_files = sorted(str(f) for f in entry.rglob("test_*.py"))
-                if test_files:
-                    for f in test_files:
-                        f_key = _route_e2e_file(f)
-                        if f_key is not None:
-                            groups[f_key].append(f)
-            else:
-                _scan_e2e_test_dir(str(entry), groups)
 
 
 def _load_test_list_file(path: Path) -> list[str]:
@@ -465,7 +429,7 @@ def _validate_runner_config(
     if unknown_labels:
         raise ValueError("Partition configuration references unknown runner label(s): " + ", ".join(unknown_labels))
 
-    referenced_partitions = {partition_key for _, variants in _RUNNER_MAPPING for partition_key in variants.values()}
+    referenced_partitions = set(_E2E_RUNNERS.values())
     unknown_partitions = sorted(referenced_partitions - partition_config.keys())
     if unknown_partitions:
         raise ValueError(
@@ -757,7 +721,7 @@ def main():
         "--all-tests",
         action="store_true",
         help="Run the full test suite: scan tests/ut (CPU) and "
-        "tests/e2e/pull_request, routing e2e tests by directory convention",
+        "tests/e2e/pull_request, routing e2e tests via e2e_runners.yaml",
     )
     input_group.add_argument(
         "--curated",
@@ -776,6 +740,12 @@ def main():
         type=Path,
         default=None,
         help="Path to estimated_times.yaml (defaults to a sibling of --config)",
+    )
+    parser.add_argument(
+        "--e2e-runners",
+        type=Path,
+        default=None,
+        help="Path to e2e_runners.yaml (defaults to a sibling of --config)",
     )
     parser.add_argument(
         "--runner-label-override",
@@ -813,7 +783,21 @@ def main():
     partition_config = _load_partition_config(meta)
     estimated_times_path = args.estimated_times or args.config.parent / "estimated_times.yaml"
     estimated_times = _load_estimated_times(estimated_times_path)
-    _load_runner_mapping(meta)
+    e2e_runners_path = args.e2e_runners or args.config.parent / "e2e_runners.yaml"
+    _load_e2e_runners(e2e_runners_path)
+    # The manifest must cover every e2e test file: an unregistered test would
+    # silently never run. Fail fast instead (coverage.py checks the reverse:
+    # stale entries for deleted files).
+    e2e_root = Path("tests/e2e/pull_request")
+    if e2e_root.is_dir():
+        unregistered = sorted(
+            _as_posix_path(str(f)) for f in e2e_root.rglob("test_*.py") if _as_posix_path(str(f)) not in _E2E_RUNNERS
+        )
+        if unregistered:
+            print("ERROR: e2e test files missing from e2e_runners.yaml:", file=sys.stderr)
+            for f in unregistered:
+                print(f"  {f}", file=sys.stderr)
+            sys.exit(1)
     accuracy_tests = _load_accuracy_tests(meta)
     curated_tests = _load_curated_tests(meta)
     skip_tests = _load_skip_tests(meta)

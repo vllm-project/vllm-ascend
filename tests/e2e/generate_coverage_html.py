@@ -20,11 +20,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
 REPO_ROOT = Path(__file__).resolve().parents[2]
 E2E_PR_ROOT = REPO_ROOT / "tests" / "e2e" / "pull_request"
+E2E_RUNNERS_PATH = REPO_ROOT / ".github" / "workflows" / "scripts" / "e2e_runners.yaml"
 OUTPUT_DEFAULT = Path(__file__).resolve().parent / "coverage.html"
 
 # Allow ``from tests.e2e.coverage_taxonomy import ...`` to resolve both when
@@ -104,19 +107,32 @@ def _extract_marker_kwargs(call_node: ast.Call) -> dict[str, list[str]]:
     return result
 
 
+def _load_e2e_runners() -> dict[str, str]:
+    """Load the per-file runner manifest (repo-relative path -> partition key)."""
+    if not E2E_RUNNERS_PATH.is_file():
+        return {}
+    with open(E2E_RUNNERS_PATH, encoding="utf-8") as f:
+        meta = yaml.safe_load(f) or {}
+    return dict(meta.get("e2e_runners", {}) or {})
+
+
+# Immutable after import; the manifest is the single source of truth for
+# which runner (chip type + card count) each e2e test file uses.
+_E2E_RUNNERS = _load_e2e_runners()
+
+
 def _detect_card_count(rel_path: str) -> int:
-    """Infer NPU card count from directory path."""
-    parts = rel_path.replace("\\", "/").split("/")
-    for p in parts:
-        if p == "one_card":
-            return 1
-        if p == "two_card":
-            return 2
-        if p == "four_card":
-            return 4
-        if p == "eight_card":
-            return 8
-    return 1
+    """Look up the NPU card count from the runner manifest partition key.
+
+    *rel_path* is relative to E2E_PR_ROOT. The partition key suffix is the
+    card count (e.g. ``a3-2`` -> 2). Files without a manifest entry default
+    to 1.
+    """
+    posix_rel = rel_path.replace("\\", "/")
+    partition = _E2E_RUNNERS.get(f"tests/e2e/pull_request/{posix_rel}")
+    if partition is None:
+        return 1
+    return int(partition.rsplit("-", 1)[1])
 
 
 def _is_marker_call(dec: ast.expr, marker_name: str) -> ast.Call | None:
