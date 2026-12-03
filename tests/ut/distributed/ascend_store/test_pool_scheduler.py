@@ -39,7 +39,7 @@ from zmq.error import ZMQError
 from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_pool_profile, make_resolved_cache_config
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -75,6 +75,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
     LookupKeyClient,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 
 @pytest.fixture(autouse=True)
@@ -90,8 +91,7 @@ def _mock_scheduler_clients():
 
 def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
-    scheduler.use_block_key_layerwise = False
-    scheduler.use_layerwise = True
+    scheduler._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
     scheduler.kv_role = "kv_both"
     scheduler.can_put = True
     scheduler._async_loading_req_ids = set()
@@ -216,7 +216,7 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     scheduler.layerwise_max_transfer_blocks = 0
     scheduler.hash_block_size = 16
     scheduler.grouped_block_size = [16, 16]
-    scheduler.use_layerwise = True
+    scheduler._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
     request = SimpleNamespace(request_id="request", block_hashes=["block-hash"])
     readable_keys: set[str] = set()
     scheduler.store_scheduler = SimpleNamespace(
@@ -404,7 +404,9 @@ def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_bloc
             )
         )
     kv_cache_config = MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16)
-    scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=kv_cache_config)
+    scheduler = create_kv_pool_scheduler(
+        config, pool_profile=make_pool_profile(config, True), kv_cache_config=kv_cache_config
+    )
     assert scheduler.num_mamba_speculative_blocks_by_group == (
         {} if num_speculative_blocks is None else {1: num_speculative_blocks}
     )
@@ -450,7 +452,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 config = self._make_config()
                 config.cache_config.prefix_cache_retention_interval = retention_interval
                 scheduler = KVPoolScheduler(
-                    config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
+                    config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
                 )
                 self.assertEqual(scheduler.retention_interval, retention_interval)
 
@@ -469,7 +471,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             with self.subTest(role=role, extra_config=extra_config):
                 config = self._make_config(role, extra_config)
                 scheduler = KVPoolScheduler(
-                    config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config)
+                    config, pool_profile=make_pool_profile(config), kv_cache_config=make_resolved_cache_config(config)
                 )
                 self.assertEqual(scheduler.enable_lookup, expected)
                 request = MagicMock(request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)))
@@ -488,7 +490,9 @@ class TestKVPoolScheduler(unittest.TestCase):
             with self.subTest(enable_lookup=enabled):
                 config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": enabled})
                 scheduler = create_kv_pool_scheduler(
-                    config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
+                    config,
+                    pool_profile=make_pool_profile(config, True),
+                    kv_cache_config=make_resolved_cache_config(config),
                 )
                 with patch.object(
                     scheduler, "_lookup_external_hit_tokens", return_value=StoreLookupResult(0)
@@ -509,7 +513,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 config.parallel_config.world_size = 2 * pcp_size
                 config.model_config.get_total_num_kv_heads.return_value = 2
                 scheduler = KVPoolScheduler(
-                    config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
+                    config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
                 )
                 self.assertEqual(scheduler.grouped_block_size, [16 * dcp_size])
                 self.assertEqual(scheduler.hash_block_size, 16 * dcp_size)
@@ -522,14 +526,32 @@ class TestKVPoolScheduler(unittest.TestCase):
                 config = self._make_config(extra_config={"backend": backend_name})
                 backend = None if backend_name == "unknown" else SimpleNamespace(layerwise_data_plane=data_plane)
                 with (
-                    patch(f"{module}.layerwise.pool_scheduler.resolve_backend", return_value=(backend_name, backend)),
+                    patch(f"{module}.profile.resolve_backend", return_value=(backend_name, backend)),
                     patch.object(BaseKVPoolScheduler, "__init__", return_value=None) as base_init,
                     self.assertRaisesRegex(ValueError, "does not support layerwise KV pooling"),
                 ):
                     create_kv_pool_scheduler(
-                        config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+                        config,
+                        kv_cache_config=make_resolved_cache_config(config),
+                        pool_profile=make_pool_profile(config, True),
                     )
                 base_init.assert_not_called()
+
+    def test_layerwise_reuses_supplied_profile_for_store_client(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+        extra_config = {"backend": "MEMCACHE"}
+        config = self._make_config(extra_config=extra_config)
+        profile = KVPoolProfile.from_config(extra_config, True)
+        with (
+            patch(f"{module}.profile.resolve_backend") as resolve_profile,
+        ):
+            scheduler = create_kv_pool_scheduler(config, profile, make_resolved_cache_config(config))
+
+        resolve_profile.assert_not_called()
+        self.assertIs(scheduler._pool_profile.backend_class, profile.backend_class)
+        self.assertEqual(scheduler._pool_profile.backend_name, "memcache")
+        self.assertTrue(scheduler._pool_profile.use_layerwise_transfer)
+        self.assertIs(scheduler.store_scheduler, profile.backend_class.create_scheduler_client.return_value)
 
     def test_mooncake_layerwise_rejects_tp_mismatch(self):
         config = self._make_config(
@@ -540,16 +562,19 @@ class TestKVPoolScheduler(unittest.TestCase):
         config.model_config.get_total_num_kv_heads.return_value = 8
 
         with self.assertRaisesRegex(ValueError, "TP mismatch"):
-            create_kv_pool_scheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True)
+            create_kv_pool_scheduler(
+                config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config, True)
+            )
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_early_returns(self, mock_client_cls):
         for role, block_size, token_count in [("kv_consumer", 16, 64), ("kv_producer", 64, 32)]:
             with self.subTest(role=role, block_size=block_size):
+                config = self._make_config(role, block_size=block_size)
                 scheduler = KVPoolScheduler(
-                    self._make_config(role, block_size=block_size),
-                    kv_cache_config=make_resolved_cache_config(self._make_config(role, block_size=block_size)),
-                    use_layerwise=False,
+                    config,
+                    kv_cache_config=make_resolved_cache_config(config),
+                    pool_profile=make_pool_profile(config),
                 )
                 request = MagicMock(prompt_token_ids=list(range(token_count)))
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
@@ -585,7 +610,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
         scheduler = KVPoolScheduler(
             config,
-            use_layerwise=False,
+            pool_profile=make_pool_profile(config),
             kv_cache_config=MagicMock(kv_cache_groups=hybrid_groups, hash_block_size=16, cache_hit_alignment_tokens=16),
         )
         self.assertEqual(scheduler.num_mamba_speculative_blocks_by_group, {1: 3, 2: 0})
@@ -617,7 +642,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         config.parallel_config.world_size = 2
         scheduler = KVPoolScheduler(
             config,
-            use_layerwise=False,
+            pool_profile=make_pool_profile(config),
             kv_cache_config=MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16),
         )
         self.assertEqual(scheduler.swa_group_ids, {0})
@@ -663,9 +688,10 @@ class TestKVPoolScheduler(unittest.TestCase):
                 SlidingWindowSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=32),
             ),
         ]
+        config = self._make_config(extra_config={"backend": "memcache"})
         scheduler = KVPoolScheduler(
-            self._make_config(extra_config={"backend": "memcache"}),
-            use_layerwise=False,
+            config,
+            pool_profile=make_pool_profile(config),
             kv_cache_config=MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16),
         )
         self.assertEqual(scheduler.swa_group_ids, set())
@@ -675,7 +701,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         config.parallel_config.tensor_parallel_size = 2
         config.model_config.get_total_num_kv_heads.return_value = 2
         scheduler = create_kv_pool_scheduler(
-            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config, True)
         )
         scheduler.store_scheduler.batch_is_readable.return_value = [True, True, True, False, True, True]
         request = MagicMock(request_id="r1", block_hashes=[b"h0", b"h1", b"h2"])
@@ -707,7 +733,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 mock_client_cls.return_value.lookup.return_value = StoreLookupResult(lookup_hit)
                 config = self._make_config(extra_config={"load_async": True} if load_async else None)
                 scheduler = KVPoolScheduler(
-                    config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
+                    config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
                 )
                 need, is_async = scheduler.get_num_new_matched_tokens(request, computed)
                 self.assertEqual((need, is_async), (expected, load_async and expected > 0))
@@ -721,10 +747,11 @@ class TestKVPoolScheduler(unittest.TestCase):
                 with self.subTest(token_count=token_count, use_eagle=use_eagle):
                     mock_client_cls.reset_mock()
                     mock_client_cls.return_value.lookup.return_value = StoreLookupResult(lookup_hit)
+                    config = self._make_config(block_size=4096)
                     scheduler = KVPoolScheduler(
-                        self._make_config(block_size=4096),
-                        kv_cache_config=make_resolved_cache_config(self._make_config(block_size=4096)),
-                        use_layerwise=False,
+                        config,
+                        kv_cache_config=make_resolved_cache_config(config),
+                        pool_profile=make_pool_profile(config),
                     )
                     scheduler.retention_interval = 4096
                     scheduler.use_eagle = use_eagle
@@ -757,10 +784,11 @@ class TestKVPoolScheduler(unittest.TestCase):
             with self.subTest(token_count=token_count):
                 mock_client_cls.reset_mock()
                 mock_client_cls.return_value.lookup.return_value = StoreLookupResult(lookup_hit)
+                config = self._make_config(block_size=4096)
                 scheduler = KVPoolScheduler(
-                    self._make_config(block_size=4096),
-                    kv_cache_config=make_resolved_cache_config(self._make_config(block_size=4096)),
-                    use_layerwise=False,
+                    config,
+                    kv_cache_config=make_resolved_cache_config(config),
+                    pool_profile=make_pool_profile(config),
                 )
                 scheduler.use_eagle = True
                 request = MagicMock(
@@ -778,7 +806,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_all_hit(self, mock_client_cls):
         config = self._make_config(block_size=16)
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         # When external hit equals num_tokens, reduce by 1
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(64)
 
@@ -795,12 +825,11 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_layerwise_mtp_hit_uses_safe_load_extent(self, mock_client_cls):
+        config = self._make_config(block_size=16, extra_config={"backend": "memcache"})
         scheduler = create_kv_pool_scheduler(
-            self._make_config(block_size=16, extra_config={"backend": "memcache"}),
-            kv_cache_config=make_resolved_cache_config(
-                self._make_config(block_size=16, extra_config={"backend": "memcache"})
-            ),
-            use_layerwise=True,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config, True),
         )
         scheduler.use_eagle = True
         scheduler.cache_transfer_granularity = 16
@@ -825,12 +854,11 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_layerwise_mtp_hit_on_final_block_boundary_not_trimmed(self, mock_client_cls):
+        config = self._make_config(block_size=16, extra_config={"backend": "memcache"})
         scheduler = create_kv_pool_scheduler(
-            self._make_config(block_size=16, extra_config={"backend": "memcache"}),
-            kv_cache_config=make_resolved_cache_config(
-                self._make_config(block_size=16, extra_config={"backend": "memcache"})
-            ),
-            use_layerwise=True,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config, True),
         )
         scheduler.use_eagle = True
         scheduler.cache_transfer_granularity = 16
@@ -855,10 +883,11 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_full_hbm_hit_skips_external_lookup(self, mock_client_cls):
+        config = self._make_config(block_size=16)
         scheduler = KVPoolScheduler(
-            self._make_config(block_size=16),
-            kv_cache_config=make_resolved_cache_config(self._make_config(block_size=16)),
-            use_layerwise=False,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config),
         )
         request = MagicMock()
         request.prompt_token_ids = list(range(64))
@@ -872,7 +901,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_update_state_after_alloc_no_load_spec(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         request = MagicMock()
         request.request_id = "r1"
         blocks = MagicMock()
@@ -882,7 +913,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_update_state_after_alloc_with_load(self, mock_client_cls):
         config = self._make_config(block_size=16)
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
 
         request = MagicMock()
@@ -900,7 +933,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_update_state_after_alloc_zero_external(self, mock_client_cls):
         config = self._make_config(block_size=16)
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
 
         scheduler.load_specs["r1"] = LoadSpec(0, 32, can_load=False)
 
@@ -914,10 +949,11 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_request_finished_early_returns(self, mock_client_cls):
         for role in ("kv_consumer", "kv_producer"):
             with self.subTest(role=role):
+                config = self._make_config(kv_role=role)
                 scheduler = KVPoolScheduler(
-                    self._make_config(kv_role=role),
-                    kv_cache_config=make_resolved_cache_config(self._make_config(kv_role=role)),
-                    use_layerwise=False,
+                    config,
+                    kv_cache_config=make_resolved_cache_config(config),
+                    pool_profile=make_pool_profile(config),
                 )
                 result = scheduler.request_finished(MagicMock(request_id="r1"), [1, 2])
                 self.assertEqual(result, (False, None))
@@ -925,7 +961,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_request_finished_no_tracker(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         request = MagicMock()
         request.request_id = "r1"
         # No tracker means nothing was saved, so there is nothing to send
@@ -936,7 +974,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_request_finished_with_saved_tokens_frees_immediately(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
         scheduler._request_trackers["r1"] = RequestTracker(
@@ -953,7 +993,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_request_finished_empty_blocks(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
         scheduler._request_trackers["r1"] = RequestTracker(
@@ -970,7 +1012,9 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_async(self, mock_client_cls):
         config = self._make_config(extra_config={"load_async": True})
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(48)
 
         request = MagicMock()
@@ -1049,7 +1093,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 4096}
         )
         return create_kv_pool_scheduler(
-            config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config, cache_config)
+            config,
+            pool_profile=make_pool_profile(config, True),
+            kv_cache_config=make_resolved_cache_config(config, cache_config),
         )
 
     def _make_running_chunk_output(self, new_block_ids, num_computed_tokens=16):
@@ -1065,8 +1111,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_chunk_passes_computed_tokens_to_tracker(self, mock_client_cls):
+        config = self._make_config()
         scheduler = KVPoolScheduler(
-            self._make_config(), kv_cache_config=make_resolved_cache_config(self._make_config()), use_layerwise=False
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
         )
         request = MagicMock()
         request.num_computed_tokens = 128
@@ -1106,7 +1153,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_new_req(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
 
         # Setup a request via update_state_after_alloc
         request = MagicMock()
@@ -1143,7 +1192,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     def test_new_request_uses_full_mrv2_reprefill_range(self, mock_client_cls):
         config = self._make_config()
         config.kv_events_config = MagicMock(enable_kv_cache_events=True)
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         request = MagicMock(
             request_id="r1",
             prompt_token_ids=list(range(32)),
@@ -1173,7 +1224,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             extra_config={"save_decode_cache": True},
         )
         config.kv_events_config = MagicMock(enable_kv_cache_events=True)
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         request = MagicMock(
             num_computed_tokens=47,
             num_prompt_tokens=35,
@@ -1209,7 +1262,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             extra_config={"backend": "memcache", "save_decode_cache": True},
         )
         scheduler = create_kv_pool_scheduler(
-            config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
+            config, pool_profile=make_pool_profile(config, True), kv_cache_config=make_resolved_cache_config(config)
         )
         request = MagicMock(
             num_computed_tokens=16,
@@ -1246,12 +1299,11 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_consumer_does_not_save_unaccepted_speculative_tokens(self, mock_client_cls):
+        config = self._make_config(kv_role="kv_consumer", extra_config={"save_decode_cache": True})
         scheduler = KVPoolScheduler(
-            self._make_config(kv_role="kv_consumer", extra_config={"save_decode_cache": True}),
-            kv_cache_config=make_resolved_cache_config(
-                self._make_config(kv_role="kv_consumer", extra_config={"save_decode_cache": True})
-            ),
-            use_layerwise=False,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config),
         )
         request = MagicMock(
             num_computed_tokens=47,
@@ -1371,7 +1423,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             num_layers=4,
         )
         scheduler = create_kv_pool_scheduler(
-            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config, True)
         )
         self._set_running_chunk(scheduler)
 
@@ -1385,7 +1437,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_finished_req(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
 
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
@@ -1410,7 +1464,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_preempted(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
 
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
@@ -1446,7 +1502,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 def test_connector_metadata_preserves_unscheduled_request_order(unfinished_ids, new_ids, cached_ids, expected_ids):
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
     scheduler.enable_partial_hash_hits = False
-    scheduler.use_layerwise = False
+    scheduler._pool_profile = KVPoolProfile.from_config({}, False)
     scheduler.num_mamba_speculative_blocks_by_group = {}
     scheduler._finished_partial_tail_metas = {}
     scheduler.kv_role = "kv_both"
@@ -1482,7 +1538,7 @@ def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cl
 
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
     scheduler.enable_partial_hash_hits = False
-    scheduler.use_layerwise = False
+    scheduler._pool_profile = KVPoolProfile.from_config({}, False)
     scheduler.num_mamba_speculative_blocks_by_group = {}
     scheduler._finished_partial_tail_metas = {}
     scheduler.kv_role = "kv_both"
@@ -1528,7 +1584,7 @@ def test_connector_metadata_filter_has_linear_key_lookup_work():
     pending_ids = ["pending-b", "pending-a"]
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
     scheduler.enable_partial_hash_hits = False
-    scheduler.use_layerwise = False
+    scheduler._pool_profile = KVPoolProfile.from_config({}, False)
     scheduler.num_mamba_speculative_blocks_by_group = {}
     scheduler._finished_partial_tail_metas = {}
     scheduler.kv_role = "kv_both"
@@ -1623,10 +1679,11 @@ class TestLookupKeyClient(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_lookup_failure_rebuilds_client(self, mock_client_cls):
+        config = make_config(block_size=16)
         scheduler = KVPoolScheduler(
-            make_config(block_size=16),
-            kv_cache_config=make_resolved_cache_config(make_config(block_size=16)),
-            use_layerwise=False,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config),
         )
         request = MagicMock(
             prompt_token_ids=list(range(64)),
@@ -1698,8 +1755,7 @@ class TestLookupKeyClient(unittest.TestCase):
 class TestKVPoolSchedulerResetStore(unittest.TestCase):
     def _scheduler(self):
         scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
-        scheduler.backend_name = "mooncake"
-        scheduler.use_layerwise = False
+        scheduler._pool_profile = KVPoolProfile.from_config({}, False)
         scheduler.vllm_config = MagicMock()
         scheduler.client = MagicMock()
         scheduler.client.reset.return_value = True
@@ -1769,8 +1825,9 @@ class TestKVPoolSchedulerFloorGranularity(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_floor(self, mock_client_cls):
+        config = make_config()
         scheduler = KVPoolScheduler(
-            make_config(), kv_cache_config=make_resolved_cache_config(make_config()), use_layerwise=False
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
         )
         scheduler.cache_transfer_granularity = 16
         self.assertEqual(scheduler._floor_to_cache_transfer_granularity(33), 32)
@@ -1783,8 +1840,9 @@ class TestKVPoolSchedulerUpdateFinished(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def _make_scheduler(self, mock_client_cls):
+        config = make_config()
         return KVPoolScheduler(
-            make_config(), kv_cache_config=make_resolved_cache_config(make_config()), use_layerwise=False
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
         )
 
     def test_update_finished(self):
@@ -1811,7 +1869,7 @@ def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_re
     cache = make_resolved_cache_config(config)
     if hisparse:
         cache.hisparse_host_num_blocks = 8
-    scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=cache)
+    scheduler = KVPoolScheduler(config, pool_profile=make_pool_profile(config), kv_cache_config=cache)
     scheduler.client = MagicMock(closed=False)
     scheduler.client.lookup.return_value = StoreLookupResult(256)
     request = SimpleNamespace(
@@ -1848,7 +1906,9 @@ def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_re
 @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
 def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     config = make_config(kv_role="kv_both", extra_config={"load_async": True})
-    store = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config))
+    store = KVPoolScheduler(
+        config, pool_profile=make_pool_profile(config), kv_cache_config=make_resolved_cache_config(config)
+    )
     request = MagicMock(request_id="req", status=RequestStatus.WAITING_FOR_REMOTE_KVS)
     request.is_finished.side_effect = lambda: RequestStatus.is_finished(request.status)
     store.load_specs["req"] = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=False)
@@ -1901,7 +1961,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     worker.kv_recv_thread.get_and_clear_receive_results.return_value = (set(), set())
     worker.kv_send_thread = None
     worker.load_async = True
-    worker.use_layerwise = False
+    worker._pool_profile = KVPoolProfile.from_config({}, False)
     worker.tp_rank = 0
     worker._failed_requests = set()
     worker._invalid_block_ids_lock = Lock()
@@ -1935,7 +1995,9 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         config = make_config()
         config.parallel_config.prefill_context_parallel_size = pcp_size
         config.parallel_config.world_size = 2 * pcp_size
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         scheduler.bind_gpu_block_pool(MagicMock())
         return scheduler
 
@@ -2123,8 +2185,9 @@ class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def _make_scheduler(self, mock_client_cls, kv_role="kv_producer"):
+        config = make_config(kv_role)
         return KVPoolScheduler(
-            make_config(kv_role), kv_cache_config=make_resolved_cache_config(make_config(kv_role)), use_layerwise=False
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
         )
 
     def test_consumer_no_put(self):
@@ -2204,7 +2267,9 @@ class TestKVPoolSchedulerMambaGroups(unittest.TestCase):
         config.model_config.hf_text_config = MagicMock(spec=[])
         config.model_config.get_total_num_kv_heads.return_value = 1
         config.model_config.get_num_layers.return_value = 2
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
+        )
         self.assertEqual(scheduler._infer_mamba_groups(), {})
         self.assertEqual(scheduler.num_mamba_speculative_blocks_by_group, {})
 
@@ -2214,10 +2279,11 @@ class TestKVPoolSchedulerGetLayerwiseHitTokens(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def _make_scheduler(self, mock_client_cls):
+        config = make_config(extra_config={"backend": "memcache"})
         return create_kv_pool_scheduler(
-            make_config(extra_config={"backend": "memcache"}),
-            kv_cache_config=make_resolved_cache_config(make_config(extra_config={"backend": "memcache"})),
-            use_layerwise=True,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config, True),
         )
 
     def test_layerwise_hit_tokens(self):
@@ -2242,10 +2308,11 @@ class TestKVPoolSchedulerUpdateStateAfterAllocBranches(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def _make_scheduler(self, mock_client_cls, extra_config=None):
+        config = make_config(extra_config=extra_config)
         return KVPoolScheduler(
-            make_config(extra_config=extra_config),
-            kv_cache_config=make_resolved_cache_config(make_config(extra_config=extra_config)),
-            use_layerwise=False,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config),
         )
 
     def test_async_adds_loading_req(self):
@@ -2264,10 +2331,11 @@ class TestKVPoolSchedulerUpdateStateAfterAllocBranches(unittest.TestCase):
         scheduler.update_state_after_alloc(MagicMock(request_id="missing"), MagicMock(), 0)
         self.assertNotIn("missing", scheduler.load_specs)
 
+        config = make_config(extra_config={"backend": "memcache"})
         scheduler = create_kv_pool_scheduler(
-            make_config(extra_config={"backend": "memcache"}),
-            kv_cache_config=make_resolved_cache_config(make_config(extra_config={"backend": "memcache"})),
-            use_layerwise=True,
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            pool_profile=make_pool_profile(config, True),
         )
         scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
         request = MagicMock(
@@ -2407,7 +2475,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         with patch.object(BaseKVPoolScheduler, "_build_cache_coordinator", return_value=coordinator):
             scheduler = create_kv_pool_scheduler(
                 config,
-                use_layerwise=True,
+                pool_profile=make_pool_profile(config, True),
                 kv_cache_config=make_resolved_cache_config(
                     config, SimpleNamespace(kv_cache_groups=coordinator.kv_cache_groups)
                 ),
@@ -2571,10 +2639,11 @@ if __name__ == "__main__":
 
 @pytest.mark.parametrize("second_hit", [0, 768])
 def test_layerwise_retry_discards_stale_load_spec(second_hit):
+    config = make_config(block_size=768, extra_config={"backend": "memcache"})
     scheduler = create_kv_pool_scheduler(
-        make_config(block_size=768, extra_config={"backend": "memcache"}),
-        kv_cache_config=make_resolved_cache_config(make_config(block_size=768, extra_config={"backend": "memcache"})),
-        use_layerwise=True,
+        config,
+        kv_cache_config=make_resolved_cache_config(config),
+        pool_profile=make_pool_profile(config, True),
     )
     scheduler._get_layerwise_hit_tokens = MagicMock(side_effect=[12288, second_hit])
     request = SimpleNamespace(
@@ -2619,7 +2688,7 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
     geometry = SimpleNamespace(
         kv_cache_groups=[group], hash_block_size=32, cache_hit_alignment_tokens=32, prefix_cache_retention_interval=None
     )
-    scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=geometry)
+    scheduler = KVPoolScheduler(config, pool_profile=make_pool_profile(config), kv_cache_config=geometry)
     assert scheduler.hash_block_size == 32
     assert scheduler.cache_transfer_granularity == 640
     tail_boundaries = (TailKeyBoundary(0, 1920),)
@@ -2644,8 +2713,9 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
 
 @pytest.mark.parametrize("early_return", ["consumer", "short_prompt", "local_hit"])
 def test_lookup_early_return_discards_stale_load_spec(early_return):
+    config = make_config()
     scheduler = KVPoolScheduler(
-        make_config(), kv_cache_config=make_resolved_cache_config(make_config()), use_layerwise=False
+        config, kv_cache_config=make_resolved_cache_config(config), pool_profile=make_pool_profile(config)
     )
     scheduler.load_specs["retry"] = LoadSpec(768, 12288, True, tail_key_boundaries=(TailKeyBoundary(0, 12288),))
     request = SimpleNamespace(request_id="retry", prompt_token_ids=list(range(32)), num_tokens=32)
@@ -2692,7 +2762,7 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
             )
         )
         cache.hash_block_size = cache.cache_hit_alignment_tokens = 4
-    scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=cache)
+    scheduler = KVPoolScheduler(config, pool_profile=make_pool_profile(config), kv_cache_config=cache)
     client = mock_client_cls.return_value
     client.closed = False
     boundaries = (TailKeyBoundary(0, 36),) if partial else ()
@@ -2713,8 +2783,7 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
 def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
     scheduler.layerwise_offload = False
-    scheduler.use_block_key_layerwise = block_key
-    scheduler.use_layerwise_transfer = not block_key
+    scheduler._pool_profile = KVPoolProfile.from_config({"backend": "mooncake" if block_key else "memcache"}, True)
     scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
     scheduler.use_eagle = False
     scheduler.cacheable_group_ids = [0]
@@ -2731,10 +2800,11 @@ def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
 
 @pytest.mark.parametrize("pool_hit_tokens", [832, 896])
 def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
+    config = make_config(block_size=256, extra_config={"backend": "memcache"})
     scheduler = create_kv_pool_scheduler(
-        make_config(block_size=256, extra_config={"backend": "memcache"}),
-        kv_cache_config=make_resolved_cache_config(make_config(block_size=256, extra_config={"backend": "memcache"})),
-        use_layerwise=True,
+        config,
+        kv_cache_config=make_resolved_cache_config(config),
+        pool_profile=make_pool_profile(config, True),
     )
     scheduler._get_layerwise_hit_tokens = MagicMock(return_value=pool_hit_tokens)
     request = SimpleNamespace(

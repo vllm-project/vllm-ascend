@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 
 def _worker(layer_entries, offset=42, total_layers=78, dcp_size=1, dcp_rank=0, block_key=False, pp_size=2):
@@ -19,8 +20,7 @@ def _worker(layer_entries, offset=42, total_layers=78, dcp_size=1, dcp_rank=0, b
     worker.num_layers = len(layer_entries)
     worker.layerwise_key_layers = worker.num_layers - 1
     worker.num_kv_cache_groups = 1
-    worker.use_layerwise_transfer = not block_key
-    worker.use_block_key_layerwise = block_key
+    worker._pool_profile = KVPoolProfile.from_config({"backend": "mooncake" if block_key else "memcache"}, True)
     worker.dcp_size = dcp_size
     worker.dcp_rank = dcp_rank
     worker.put_step = 8 if dcp_size > 1 else 1

@@ -40,7 +40,7 @@ class TestMooncakePCPKVPP(unittest.TestCase):
         worker.put_step = 1
         for metadata in worker.metadata:
             metadata.head_or_tp_rank = owner
-        worker.layerwise_keys = worker.layerwise_backend.bind_layerwise_keys(
+        worker.layerwise_keys = worker._pool_profile.backend_class.bind_layerwise_keys(
             vllm_config=config,
             kv_cache_config=worker.kv_cache_config,
             model_name=worker.model_name,

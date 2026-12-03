@@ -61,10 +61,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     LayerBatchBuilder,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.utils import vllm_version_is
 
 
 class FakeStore:
+    strict_get_results = False
+
     def __init__(self, exists_result=None):
         self.requires_exists_before_put = True
         self.exists_result = exists_result or []
@@ -1398,7 +1401,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
     def test_prepare_value_exception_drains_pending_receives_and_rejects_new_loads(self):
         db = ChunkedTokenDatabase([KeyMetadata("m", 0, 0, 0, group) for group in (0, 1)], [16, 16], None)
         db.set_group_buffers({0: [1000], 1: [2000]}, {0: [16], 1: [32]}, {0: [16], 1: [32]})
-        store = MagicMock(spec=MemcacheBackend)
+        store = MagicMock(spec=MemcacheBackend, strict_get_results=True)
         thread = KVCacheStoreRecvingThread(store, db, 16, tp_rank=0, host_memory_group_ids=frozenset({0}))
         entered = threading.Event()
         release = threading.Event()
@@ -1581,7 +1584,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         def make_receiver(rank: int, result: list[int]):
             db = ChunkedTokenDatabase([KeyMetadata("m", rank, 0, 0, group) for group in (0, 1)], [16, 16], None)
             db.set_group_buffers({0: [1000], 1: [2000]}, {0: [16], 1: [32]}, {0: [16], 1: [32]})
-            store = MagicMock(spec=MemcacheBackend)
+            store = MagicMock(spec=MemcacheBackend, strict_get_results=True)
 
             def get(keys, addrs, sizes, *, memory_location):
                 return [result[0] if memory_location is MemoryLocation.HOST else result[1]] * len(keys)
@@ -1593,7 +1596,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             worker.kv_recv_thread = thread
             worker.kv_send_thread = None
             worker.load_async = True
-            worker.use_layerwise = False
+            worker._pool_profile = KVPoolProfile.from_config({}, False)
             worker.tp_rank = rank
             worker._invalid_block_ids_lock = threading.Lock()
             worker._failed_requests = set()

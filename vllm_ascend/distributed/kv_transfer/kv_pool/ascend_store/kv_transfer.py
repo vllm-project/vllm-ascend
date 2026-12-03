@@ -1351,11 +1351,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     len(key_list),
                 )
             # A hybrid request must acknowledge a failed import as a unit.
-            if (
-                memory_locations is not None
-                or len(req_meta.block_ids_by_group) > 1
-                or getattr(self.m_store, "strict_get_results", False) is True
-            ):
+            if memory_locations is not None or len(req_meta.block_ids_by_group) > 1 or self.m_store.strict_get_results:
                 if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
                     self._finish_failed_receives([req_meta])
                     return

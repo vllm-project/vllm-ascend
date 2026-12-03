@@ -159,7 +159,7 @@ def make_shared_worker(
         prefix_cache_retention_interval=0,
     )
 
-    def create(config, use_layerwise, kv_cache_config):
+    def create(config, pool_profile, kv_cache_config):
         config.kv_transfer_config.kv_connector_extra_config["use_layerwise"] = True
         config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(
             num_hidden_layers=num_layers, kv_source_layer_ids=list(sources), compress_ratios=[2] * num_layers
@@ -177,7 +177,7 @@ def make_shared_worker(
         config.cache_config.swa_bounded_replay = bounded
         config.cache_config.enable_prefix_caching = enable_prefix_caching
         config.speculative_config = None
-        return create_kv_pool_worker(config, use_layerwise, kv_cache_config)
+        return create_kv_pool_worker(config, pool_profile, kv_cache_config)
 
     with (
         patch.object(test_pool_worker, "create_kv_pool_worker", side_effect=create),

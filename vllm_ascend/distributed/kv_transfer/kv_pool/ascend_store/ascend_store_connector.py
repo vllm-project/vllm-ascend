@@ -59,29 +59,28 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
     KVPoolScheduler,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker, KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 
 
 def create_kv_pool_scheduler(
-    vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
+    vllm_config: VllmConfig,
+    pool_profile: KVPoolProfile,
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> BaseKVPoolScheduler:
-    scheduler_class = LayerwiseKVPoolScheduler if use_layerwise else KVPoolScheduler
-    return scheduler_class(vllm_config, use_layerwise, kv_cache_config)
+    scheduler_class = LayerwiseKVPoolScheduler if pool_profile.use_layerwise else KVPoolScheduler
+    return scheduler_class(vllm_config, pool_profile, kv_cache_config)
 
 
 def create_kv_pool_worker(
     vllm_config: VllmConfig,
-    use_layerwise: bool,
+    pool_profile: KVPoolProfile,
     kv_cache_config: KVCacheConfig | None = None,
 ) -> BaseKVPoolWorker:
-    worker_class = LayerwiseKVPoolWorker if use_layerwise else KVPoolWorker
-    return worker_class(
-        vllm_config,
-        use_layerwise,
-        kv_cache_config,
-    )
+    worker_class = LayerwiseKVPoolWorker if pool_profile.use_layerwise else KVPoolWorker
+    return worker_class(vllm_config, pool_profile, kv_cache_config)
 
 
 class AscendStoreKVEvents(KVConnectorKVEvents):
@@ -182,7 +181,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = bool(self.use_layerwise)
-        self.backend_name = extra_config.get("backend", "mooncake").lower()
+        backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
             if self.use_layerwise or self.kv_role != "kv_both":
@@ -198,9 +197,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if hisparse_config is None or not hisparse_config.eager_host_mirror:
                 incompatibilities.append("requires eager_host_mirror=true for all whole-block saves")
             try:
-                pool_backend_class = get_backend_class(self.backend_name)
+                pool_backend_class = get_backend_class(backend_name)
                 if pool_backend_class is None:
-                    raise ValueError(f"unknown pool backend {self.backend_name!r}")
+                    raise ValueError(f"unknown pool backend {backend_name!r}")
                 pool_backend_class.validate_hisparse_colocated_config()
             except (ValueError, OSError, NotImplementedError) as error:
                 incompatibilities.append(str(error))
@@ -208,9 +207,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 raise ValueError(
                     "HiSparse with AscendStore has incompatible configuration:\n- " + "\n- ".join(incompatibilities)
                 )
-        self.backend_class = get_backend_class(self.backend_name) if self.use_layerwise else None
-        self.layerwise_data_plane = self.backend_class.layerwise_data_plane if self.backend_class is not None else None
-        self.use_block_key_layerwise = self.use_layerwise and self.layerwise_data_plane == "block_key"
+        self._pool_profile = KVPoolProfile.from_config(extra_config, self.use_layerwise)
         self.supports_composite_kv_loads = self.use_layerwise and has_shared_kv_sources(vllm_config)
         self.supports_composite_kv_saves = self.supports_composite_kv_loads
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
@@ -238,13 +235,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
         if role == KVConnectorRole.SCHEDULER:
             assert kv_cache_config is not None
-            self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
+            self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self._pool_profile, kv_cache_config)
         else:
-            self.connector_worker = create_kv_pool_worker(
-                vllm_config,
-                self.use_layerwise,
-                kv_cache_config,
-            )
+            self.connector_worker = create_kv_pool_worker(vllm_config, self._pool_profile, kv_cache_config)
             assert self.connector_worker is not None
             if not self.use_layerwise and vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)
@@ -256,7 +249,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         alone does not identify its SFA PD sibling. Other serving paths do not
         change their keys or layerwise hook layout.
         """
-        if not self.use_layerwise or self.layerwise_data_plane != "gva" or self.kv_role != "kv_producer":
+        if not self._pool_profile.use_layerwise_transfer or self.kv_role != "kv_producer":
             return False
         keys = DSparkPrefixKeys.from_config(vllm_config)
         if keys is None:
@@ -351,7 +344,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         assert self.connector_scheduler is not None
-        if self.connector_scheduler.use_layerwise:
+        if self._pool_profile.use_layerwise:
             return False
         return self.connector_scheduler.register_finished_partial_tail(request, block_ids, partial_tail_offloads)
 
@@ -603,7 +596,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if self.role != KVConnectorRole.SCHEDULER:
             return None
-        if self.backend_name != "mooncake":
+        if self._pool_profile.backend_name != "mooncake":
             return None
         if self.use_layerwise:
             logger.error("AscendStoreConnector reset_cache does not support Mooncake layerwise.")
