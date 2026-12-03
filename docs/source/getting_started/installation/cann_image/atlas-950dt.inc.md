@@ -33,7 +33,7 @@
         Check the host with `readlink /usr/local/Ascend/driver/lib64/driver/urma`.
         Provider directories that already live inside
         `/usr/local/Ascend/driver/lib64/` need no extra mount. See
-        [the 950DT URMA FAQ](../../../faqs.md#faq-atlas-950dt-urma-provider-mount)
+        [the 950DT URMA FAQ](../faqs.md#faq-atlas-950dt-urma-provider-mount)
         for diagnosis and verification steps.
 
     === "Ubuntu"
