@@ -714,9 +714,15 @@ def test_c8_union_superset_uses_active_pages_on_padded_block_table(monkeypatch):
     assert active_cols == 204
     assert superset_ok is True
 
-    # Over-budget batch (> 4096 actual pages) must not claim superset_ok.
-    huge_lengths = torch.tensor([131072] * 5, dtype=torch.int32)
-    huge_cols, huge_ok = ul_mod.active_superset_page_bounds(huge_lengths, 5, 1120)
+    # Prefix-cached 128K batch (20 reqs x 1024 logical pages = 20480 <= 32768) still fits superset budget.
+    prefix_128k_lengths = torch.tensor([131072] * 20, dtype=torch.int32)
+    prefix_cols, prefix_ok = ul_mod.active_superset_page_bounds(prefix_128k_lengths, 20, 1120)
+    assert prefix_cols == 1024
+    assert prefix_ok is True
+
+    # Over-budget batch (> 32768 logical pages) must not claim superset_ok.
+    huge_lengths = torch.tensor([131072] * 33, dtype=torch.int32)
+    huge_cols, huge_ok = ul_mod.active_superset_page_bounds(huge_lengths, 33, 1120)
     assert huge_cols == 1024
     assert huge_ok is False
 

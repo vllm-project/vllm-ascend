@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
-    _REQUEST_SUPERSET_PAGE_LIMIT,
+    _ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT,
     prepare_union_pages,
     uses_request_superset_pages,
 )
@@ -39,7 +39,7 @@ def active_superset_page_bounds(
     active_pages = ((lengths_cpu[:num_requests].to(torch.int64) + 127) // 128).clamp_min(0)
     total_pages = int(active_pages.sum().item())
     max_cols = min(int(active_pages.max().item()), table_cols)
-    return max_cols, 0 < total_pages <= _REQUEST_SUPERSET_PAGE_LIMIT
+    return max_cols, 0 < total_pages <= _ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT
 
 
 @dataclass(frozen=True)

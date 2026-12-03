@@ -14,6 +14,10 @@ _RESTORE_INT8_ROWS = 64
 # `compact_indices`.
 _SPARSE_MARK_ELEMENT_THRESHOLD = 16384
 _REQUEST_SUPERSET_PAGE_LIMIT = 4096
+# Prefix-cached 128K prefill batches can schedule 16-32 requests whose logical
+# page sums exceed 4096 while their shared prefix deduplicates to ~1K-3K
+# physical pages inside `_mark_request_pages`.
+_ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT = 32768
 
 
 def _vector_core_count() -> int:
