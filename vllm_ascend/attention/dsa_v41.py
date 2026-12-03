@@ -1203,6 +1203,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 if produced.matches(common, req, kwargs.get("skip_ring_state_update", False)):
                     prepared_slots = produced.coordinates[: req.num_input_tokens]
                     prepared_flat_slots = produced.flat[: req.num_input_tokens]
+                    self.common_v41_metadata[slot_key] = prepared_slots
+                    self.common_v41_metadata[flat_slot_key] = prepared_flat_slots
                 else:
                     # The fallback will overwrite the very same captured storage.
                     produced.batch.num_rows = 0

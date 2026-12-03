@@ -81,6 +81,8 @@ def check(case, num_rows, skip=False):
             num_actual_tokens=loc[-1],
         )
         b._build_cache_slots(common, meta, skip_ring_state_update=skip)
+        assert b.common_v41_metadata[f"slot:coordinates:c{ratio}:b{page}"] is meta.slot_mapping
+        assert b.common_v41_metadata[f"slot:flat:c{ratio}:b{page}"] is meta.flat_slot_mapping
         # This checks the existing metadata consumer and its graph-visible addresses.
         assert meta.slot_mapping.data_ptr() == b._slot_mapping_2d[:num_rows].data_ptr()
         assert meta.flat_slot_mapping.data_ptr() == b._flat_slot_mapping[:num_rows].data_ptr()
