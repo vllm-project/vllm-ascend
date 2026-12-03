@@ -13,7 +13,7 @@ from tilelang import tvm
 from .specification import Specification
 
 
-def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
+def prepare(spec: Specification):
     hk, hv = spec.key_heads, spec.value_heads
     ratio = spec.ratio
     kh_per_task = spec.key_heads_per_task
@@ -32,8 +32,6 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
     gspan = tvm.tir.Var("gspan", "int32")
     bspan = tvm.tir.Var("bspan", "int32")
     nc = tvm.tir.Var("nc", "int32")
-    bw = 16 if beta_dtype == "bfloat16" else 8
-    max_chunks = nc
 
     @T.prim_func
     def main(
@@ -41,16 +39,16 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
         K: T.Tensor((kspan,), "bfloat16"),
         V: T.Tensor((vspan,), "bfloat16"),
         G: T.Tensor((gspan,), "float32"),
-        B: T.Tensor((bspan,), beta_dtype),
+        B: T.Tensor((bspan,), "bfloat16"),
         MaskStrict: T.Tensor((64, 64), "float32"),
         GateIndex: T.Tensor((64,), "uint32"),
         BetaIndex: T.Tensor((64,), "uint32"),
         Desc: T.Tensor((nc, 3), "int32"),
-        QP: T.Tensor((hk, max_chunks, 64, 128), "bfloat16"),
-        KP: T.Tensor((hk, max_chunks, 64, 128), "bfloat16"),
-        U: T.Tensor((hv, max_chunks, 64, 128), "bfloat16"),
-        W: T.Tensor((hv, max_chunks, 64, 128), "bfloat16"),
-        GC: T.Tensor((hv, max_chunks, 64), "float32"),
+        QP: T.Tensor((hk, nc, 64, 128), "bfloat16"),
+        KP: T.Tensor((hk, nc, 64, 128), "bfloat16"),
+        U: T.Tensor((hv, nc, 64, 128), "bfloat16"),
+        W: T.Tensor((hv, nc, 64, 128), "bfloat16"),
+        GC: T.Tensor((hv, nc, 64), "float32"),
         Gram: T.Tensor((24, kh_per_task, 64, 64), "float32"),
         Lower: T.Tensor((24, siblings, 64, 64), "float32"),
         Inv: T.Tensor((24, siblings, 64, 64), "float32"),
@@ -74,7 +72,7 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
             k2 = T.decl_buffer((kspan, k_t), "bfloat16", data=K.data, strides=(k_t, 1))
             v2 = T.decl_buffer((vspan, v_t), "bfloat16", data=V.data, strides=(v_t, 1))
             g2 = T.decl_buffer((gspan, g_t), "float32", data=G.data, strides=(g_t, 1))
-            b2 = T.decl_buffer((bspan, b_t), beta_dtype, data=B.data, strides=(b_t, 1))
+            b2 = T.decl_buffer((bspan, b_t), "bfloat16", data=B.data, strides=(b_t, 1))
             qb = T.alloc_ub((32, 128), "bfloat16")
             kb = T.alloc_ub((32, 128), "bfloat16")
             vb = T.alloc_ub((32, 128), "bfloat16")
@@ -92,8 +90,8 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
             bs_all = T.alloc_ub((lanes, 64), "float32")
             gcol = T.alloc_ub((1, 64), "float32")
             gate_raw = T.alloc_ub((64, 8), "float32")
-            beta_raw = T.alloc_ub((64, bw), beta_dtype)
-            beta_fp = T.alloc_ub((64, bw), "float32")
+            beta_raw = T.alloc_ub((64, 16), "bfloat16")
+            beta_fp = T.alloc_ub((64, 16), "float32")
             gate_idx = T.alloc_ub((64,), "uint32")
             beta_idx = T.alloc_ub((64,), "uint32")
             mask = T.alloc_ub((64, 64), "float32")

@@ -347,17 +347,7 @@ def _build_bundle(spec, root, bridge):
             func = prepare(spec)
             readonly = {"Q", "K", "V", "G", "B", "MaskStrict", "GateIndex", "BetaIndex", "Desc"}
         else:
-            func = recurrent(
-                spec.value_heads,
-                spec.max_chunks,
-                spec.max_sequences,
-                spec.max_tokens,
-                "float32",
-                True,
-                post_norm=post,
-                key_heads=spec.key_heads,
-                activation=spec.activation,
-            )
+            func = recurrent(spec, post_norm=post)
             readonly = {"QP", "KP", "U", "W", "GC", "Desc", "Off", "S0", "MaskIncl", "Z", "Weight"}
         entries[name] = compile_one(func, name, root, readonly)
     source = Path(__file__).resolve().parent

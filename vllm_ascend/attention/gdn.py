@@ -70,8 +70,10 @@ _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 def _can_run_fused_prefill(layer, metadata, *, head_sharded_pcp, graph_mode) -> bool:
     # A PIECEWISE attention split runs eagerly on every batch. Its descriptors
     # refer to that batch's host sequence boundaries and cannot be captured.
+    config = getattr(layer, "vllm_config", None)
     return (
-        metadata is not None
+        config is not None
+        and metadata is not None
         and metadata.num_prefills > 0
         and metadata.num_decodes == 0
         and metadata.num_spec_decodes == 0
@@ -79,7 +81,7 @@ def _can_run_fused_prefill(layer, metadata, *, head_sharded_pcp, graph_mode) -> 
         and not head_sharded_pcp
         and graph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)
         and not uses_gdn_checkpoint_prefill(layer)
-        and chunkgdn.can_use_fused_prefill_mode(layer.vllm_config)
+        and chunkgdn.can_use_fused_prefill_mode(config)
         and not torch.npu.is_current_stream_capturing()
         and chunkgdn.find_layer_bundle(layer) is not None
     )

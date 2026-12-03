@@ -93,21 +93,7 @@ def try_fused_prefill(layer, q, k, v, g, beta, initial, meta, output, z):
         and (norm.activation == spec.activation or (spec.activation == "silu" and norm.activation == "swish"))
     )
     if fuse_norm:
-        fuse_norm, _ = is_supported(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial,
-            scale,
-            meta,
-            is_a3=is_a3,
-            post_norm=True,
-            z=z,
-            weight=norm.weight,
-            spec=spec,
-        )
+        fuse_norm, _ = _norm_support(q, v, z, norm.weight)
     runtime = get_runtime(fuse_norm, bundle)
     try:
         result, state = runtime(
@@ -184,18 +170,22 @@ def is_supported(
         or tuple(initial_state.shape) != (sequences, value_heads, HEAD_DIM, HEAD_DIM)
     ):
         return False, "state_contract"
-    if post_norm:
-        if z is None or weight is None or z.device != q.device or weight.device != q.device:
-            return False, "norm_inputs"
-        if z.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
-            return False, "norm_dtype"
-        shape = tuple(z.shape)
-        if len(shape) == 4 and shape[0] == 1:
-            shape = shape[1:]
-        if shape != (tokens, value_heads, HEAD_DIM) or tuple(weight.shape) != (HEAD_DIM,) or not weight.is_contiguous():
-            return False, "norm_shape"
-        strides = tuple(z.stride())[-3:]
-        span = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
-        if strides[-1] != 1 or any(s <= 0 or s >= 2**31 for s in strides) or (tokens and not 0 < span < 2**31):
-            return False, "norm_stride"
+    return _norm_support(q, v, z, weight) if post_norm else (True, "supported")
+
+
+def _norm_support(q, v, z, weight):
+    if z is None or weight is None or z.device != q.device or weight.device != q.device:
+        return False, "norm_inputs"
+    if z.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return False, "norm_dtype"
+    tokens, value_heads, _ = v.shape[-3:]
+    shape = tuple(z.shape)
+    if len(shape) == 4 and shape[0] == 1:
+        shape = shape[1:]
+    if shape != (tokens, value_heads, HEAD_DIM) or tuple(weight.shape) != (HEAD_DIM,) or not weight.is_contiguous():
+        return False, "norm_shape"
+    strides = tuple(z.stride())[-3:]
+    span = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
+    if strides[-1] != 1 or any(s <= 0 or s >= 2**31 for s in strides) or (tokens and not 0 < span < 2**31):
+        return False, "norm_stride"
     return True, "supported"

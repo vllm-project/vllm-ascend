@@ -12,8 +12,6 @@ import torch
 
 from .specification import Specification, validate_boundaries
 
-MAX_CHUNKS = 256
-MAX_SEQUENCES = 128
 RING_SIZE = 8
 
 
@@ -25,7 +23,7 @@ class DescriptorSlot(TypedDict):
 
 
 class DescriptorRing:
-    def __init__(self, device, max_chunks=MAX_CHUNKS, max_sequences=MAX_SEQUENCES):
+    def __init__(self, device, max_chunks, max_sequences):
         self.max_chunks = max_chunks
         self.desc_elements = max_chunks * 3
         slot_elements = ((self.desc_elements + max_sequences + 1 + 31) // 32) * 32
@@ -37,9 +35,6 @@ class DescriptorRing:
         ]
         self.lookup = {}
         self.cursor = 0
-        self.hits = 0
-        self.uploads = 0
-        self.overflow_waits = 0
         self.active_index = None
 
     def protect_previous(self, cu):
@@ -62,10 +57,7 @@ class DescriptorRing:
     def get(self, cu, rows, offsets):
         self.protect_previous(cu)
         index = self.lookup.get(cu)
-        if index is not None:
-            self.hits += 1
-        else:
-            index = None
+        if index is None:
             for step in range(RING_SIZE):
                 candidate = (self.cursor + step) % RING_SIZE
                 event = self.slots[candidate]["event"]
@@ -75,7 +67,6 @@ class DescriptorRing:
             if index is None:
                 index = self.cursor
                 self.slots[index]["event"].synchronize()
-                self.overflow_waits += 1
             old = self.slots[index]["cu"]
             if old is not None:
                 del self.lookup[old]
@@ -85,7 +76,6 @@ class DescriptorRing:
             self.slots[index]["cu"] = cu
             self.lookup[cu] = index
             self.cursor = (index + 1) % RING_SIZE
-            self.uploads += 1
             desc = self.device[index, : self.desc_elements].view(self.max_chunks, 3)[: len(rows)]
             off = self.device[index, self.desc_elements : self.desc_elements + len(offsets)]
             self.slots[index]["pair"] = (desc, off, index)
@@ -95,18 +85,8 @@ class DescriptorRing:
     def consumed(self, index):
         self.slots[index]["dirty"] = True
 
-    def statistics(self):
-        return {
-            "host_allocations": 1,
-            "device_allocations": 1,
-            "slots": RING_SIZE,
-            "hits": self.hits,
-            "uploads": self.uploads,
-            "overflow_waits": self.overflow_waits,
-        }
 
-
-def physical_span(tensor, heads, dim=None):
+def physical_span(tensor, heads, dim=None, *, tokens=None):
     shape, strides = tuple(tensor.shape), tuple(tensor.stride())
     rank = 3 if dim else 2
     if len(shape) == rank + 1:
@@ -115,6 +95,8 @@ def physical_span(tensor, heads, dim=None):
         shape, strides = shape[1:], strides[1:]
     if len(shape) != rank or shape[1] != heads or (dim and shape[-1] != dim):
         raise ValueError("unsupported tensor shape")
+    if tokens is not None and shape[0] != tokens:
+        raise ValueError("token count mismatch")
     if dim and strides[-1] != 1:
         raise ValueError("last stride must be one")
     if any(s < 1 for s in strides):
@@ -130,8 +112,6 @@ def descriptors(cu, chunk, spec=None):
     if chunk != spec.chunk:
         raise ValueError("Chunk size does not match bundle")
     validate_boundaries(cu, spec)
-    if len(cu) < 2 or cu[0] != 0 or any(a > b for a, b in zip(cu, cu[1:])):
-        raise ValueError("invalid CPU sequence boundaries")
     rows: list[tuple[int, int, int]] = []
     off = [0]
     for s, (a, b) in enumerate(zip(cu, cu[1:])):
@@ -174,7 +154,6 @@ class FusedGDNRuntime:
         self.root = Path(root).expanduser().resolve()
         self.spec = load_specification(str(self.root))
         self.chunk, self.post_norm = self.spec.chunk, post_norm
-        self.label = "Fused TileLang ChunkGDN"
         entries, self.handles = load_artifacts(self.root)
         self.entries = {n: entries[n] for n in ("prepare", "ho_norm" if post_norm else "ho_core")}
         specs = {}
@@ -244,21 +223,22 @@ class FusedGDNRuntime:
             raise ValueError("initial state requires contiguous FP32 [N,HV,V,K]")
         if nt == 0:
             return (output.unsqueeze(0) if output is not None else v), initial
-        for t, heads, dim in [(q, hk, 128), (k, hk, 128), (v, hv, 128), (g, hv, None), (beta, hv, None)]:
-            shape = tuple(t.shape)
-            if len(shape) == (4 if dim else 3):
-                shape = shape[1:]
-            if shape[0] != nt:
-                raise ValueError("token count mismatch")
-            physical_span(t, heads, dim)
+        scalars = {"nc": nc, "nseq": ns, "z2_s0": 128, "zh": 128, "zspan": 128}
+        for name, tensor, heads, dim in (
+            ("q", q, hk, 128),
+            ("k", k, hk, 128),
+            ("v", v, hv, 128),
+            ("g", g, hv, None),
+            ("b", beta, hv, None),
+        ):
+            stride_t, stride_h, span = physical_span(tensor, heads, dim, tokens=nt)
+            scalars.update({name + "2_s0": stride_t, name + "_h": stride_h, name + "span": span})
         if self.post_norm:
             if z is None or weight is None or z.device != q.device or weight.device != q.device:
                 raise ValueError("fused norm requires Z and weight on same device")
             if z.dtype != q.dtype or weight.dtype != q.dtype or weight.shape != (128,) or not weight.is_contiguous():
                 raise ValueError("unsupported fused norm types/shapes")
-            shape = z.shape[1:] if z.ndim == 4 else z.shape
-            if shape != (nt, hv, 128):
-                raise ValueError("invalid Z token count")
+            scalars["z2_s0"], scalars["zh"], scalars["zspan"] = physical_span(z, hv, 128, tokens=nt)
         if output is not None:
             if (
                 output.device != q.device
@@ -283,26 +263,12 @@ class FusedGDNRuntime:
             buffers["O"] = output
         if self.post_norm:
             buffers.update(Z=z, Weight=weight)
-        scalars = {"nc": nc, "nseq": ns, "z2_s0": 128, "zh": 128, "zspan": 128}
-        for n, t, heads, dim in [
-            ("Q", q, hk, 128),
-            ("K", k, hk, 128),
-            ("V", v, hv, 128),
-            ("G", g, hv, None),
-            ("B", beta, hv, None),
-        ]:
-            st, sh, span = physical_span(t, heads, dim)
-            low = n.lower()
-            scalars.update({low + "span": span, low + "2_s0": st, low + "_h": sh})
-        if self.post_norm:
-            scalars["z2_s0"], scalars["zh"], scalars["zspan"] = physical_span(z, hv, 128)
         self.launch(buffers, scalars, stream_ordered=stream_ordered)
         ring.consumed(pair[2])
-        e = self.entry
         if not self.reported:
             print(
-                f"[{getattr(self, 'label', 'FullGDN')} dispatch] chunk={self.chunk}"
-                f" post_norm={self.post_norm} kernel_sha={e['sha256']}",
+                f"[Fused TileLang ChunkGDN dispatch] chunk={self.chunk}"
+                f" post_norm={self.post_norm} kernel_sha={self.entry['sha256']}",
                 flush=True,
             )
             self.reported = True
