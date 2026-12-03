@@ -67,9 +67,8 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, self.decode_cudagraph_max_bs)
         if self._pcp_packed_output:
             self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
-            self._pcp_gather_indices = (
-                torch.empty(capacity * self.pcp_size, dtype=torch.long, device=device) if self.pcp_size > 1 else None
-            )
+            if self.pcp_size > 1:
+                self._pcp_gather_indices = torch.empty(capacity * self.pcp_size, dtype=torch.long, device=device)
             return
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self._pcp_restore_idx = torch.zeros(capacity * self.pcp_size, dtype=torch.long, device=device)
@@ -108,21 +107,21 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         return metadata
 
     def _attach_packed_pcp(self, metadata, context: "AscendPCPAttentionContext"):
-        if self.pcp_size == 1 or not uses_packed_pcp_tokens(context, self._is_pcp_decode_sharded):
+        if self.pcp_size <= 1 or not uses_packed_pcp_tokens(context, self._is_pcp_decode_sharded):
             return metadata
         local_tokens = context.local_num_tokens
         if local_tokens is None or local_tokens <= 0:
             raise ValueError("Recurrent PCP metadata requires a positive padded local token count")
         count = self.pcp_size * local_tokens
         buffer = self._pcp_gather_indices
-        if buffer is None or count > buffer.numel():
-            raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
         source = context.padded_gather_idx
         if source is not None:
             if source.numel() != count:
                 raise ValueError("Recurrent PCP packed permutation does not match the padded local token count")
             indices = _stage_pcp_indices(buffer, count, source)
         elif context.global_batch.is_dummy:
+            if count > buffer.numel():
+                raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
             global_tokens = context.global_batch.num_tokens_after_padding
             if global_tokens <= 0:
                 raise ValueError("Recurrent PCP dummy metadata requires positive global tokens")
