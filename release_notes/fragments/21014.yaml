@@ -37,8 +37,8 @@ entries:
     hardware: [Ascend 950]
   - category: performance
     text: >-
-      Added opt-in FlashMLA metadata and KV writer optimizations for Mistral Large 4 DSpARK
-      and opt-in FP8 indexer query preparation fusion.
+      Enabled FlashMLA metadata preparation fusion and the strided KV writer for eligible
+      Mistral Large 4 DSpARK workloads, plus FP8 indexer query preparation fusion.
     model: mistral-large-4
   - category: performance
     text: >-
