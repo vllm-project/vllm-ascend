@@ -168,9 +168,17 @@ def test_chunk_kda(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("dtype", "ckpt_dtype"),
+    [
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ],
+)
 @pytest.mark.parametrize(
     ("cu_seqlens", "ckpt_offsets_host"),
     [([0, 1024], [256]), ([0, 300, 700, 1024], [128, 256, 192])],
@@ -178,7 +186,7 @@ def test_chunk_kda(
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
 def test_chunk_kda_checkpoint_resume_equivalence(
-    dtype: torch.dtype, cu_seqlens: list[int], ckpt_offsets_host: list[int]
+    dtype: torch.dtype, ckpt_dtype: torch.dtype, cu_seqlens: list[int], ckpt_offsets_host: list[int]
 ):
     torch.manual_seed(42)
     B, T, H, D, N = 1, cu_seqlens[-1], 32, 128, len(cu_seqlens) - 1
@@ -189,7 +197,7 @@ def test_chunk_kda_checkpoint_resume_equivalence(
     beta = torch.rand(B, T, H, dtype=dtype, device=DEVICE).sigmoid()
     h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=DEVICE)
 
-    ckpt_state = torch.zeros((N, H, D, D), dtype=dtype, device=DEVICE)
+    ckpt_state = torch.zeros((N, H, D, D), dtype=ckpt_dtype, device=DEVICE)
     cold_o, _ = chunk_kda(
         q=q.clone(),
         k=k.clone(),
@@ -222,7 +230,8 @@ def test_chunk_kda_checkpoint_resume_equivalence(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.skip_global_cleanup
@@ -293,7 +302,8 @@ def test_chunk_kda_checkpoint_zero_offset_guard(dtype: torch.dtype):
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("D", [192, 256])
 @pytest.mark.skip_global_cleanup
