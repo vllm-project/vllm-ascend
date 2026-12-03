@@ -31,7 +31,7 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 | Weight Version | Hardware Requirements | Download Links | Notes |
 |---|---|---|---|
 | Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 Atlas 800I A3 servers total, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
-| Kimi K3.1 Pro target model (950DT Products)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | Basic, 1M, and pooled PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 950DT servers total, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for 950DT Products with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
+| Kimi K3.1 Pro target model (950DT Products)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | Basic, 1M, and pooled PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 950DT servers total.<br>High-throughput PD ([Section 5.4](#54-high-throughput-decode)):<br>1 Prefill instance (4 nodes) + 1 Decode instance (8 nodes), 12 950DT servers total.<br>Each node has 8 NPUs with 96 GB per device (96 GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for 950DT Products with `--quantization ascend`. See the [950DT server specifications](https://www.hiascend.com/hardware/ai-server) and the host RAM/storage planning guidance below. |
 | Kimi K3.1 Pro DSpark draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark-preview` | Atlas 800I A3 and 950DT Products | [Hugging Face](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. DSpark is a speculative decoding method: a draft model proposes candidate tokens, which the target model then verifies. For DSpark in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
@@ -41,6 +41,25 @@ For each role, `draft_tensor_parallel_size` must match the target model's `--ten
 **Target model paths:** Download the complete target checkpoint for your platform from the table above. A3 commands use `/root/.cache/Kimi-K3.1-Pro-w4a8` as an example; update the `vllm serve` path in each A3 template if you choose another directory. In the 950DT Products templates, `<YOUR_MODEL_PATH>` denotes the absolute local directory containing the downloaded W4A8_MXFP target checkpoint. Replace it in each template's `MODEL_PATH` assignment, for example `MODEL_PATH="/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp"`. The command `vllm serve "$MODEL_PATH"` reads that variable.
 
 **Draft model paths:** `<YOUR_DRAFT_MODEL_PATH>` denotes the absolute local directory of the DSpark draft checkpoint listed above, which is shared by A3 and 950DT Products. Set `DRAFT_MODEL_PATH` to that directory in the 950DT Products templates, or replace the placeholder in the A3 speculative configuration. Use the same target and draft paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
+
+**Host RAM and storage planning for 950DT Products**
+
+The following recommendations are capacity-planning allowances. Size each host for its role, checkpoint revision, and concurrency, then confirm peak memory use during model loading and serving.
+
+| Resource | Planning recommendation |
+|---|---|
+| Host RAM | Budget for checkpoint loading, all local workers, the OS, and any CPU KV or MemCache allocations. In [Section 5.4](#54-high-throughput-decode), each D host runs 8 ranks with a 33 GiB KV budget per rank. The [default CPU offload ratio](../../user_guide/feature_guide/preempt_offload_connector.md#configuration-parameters) is one CPU KV block per NPU KV block, so allow approximately `8 × 33 GiB = 264 GiB` per D host for CPU KV cache alone, plus model-loading and OS headroom. This is not a total host-RAM minimum; check available RAM and actual cache allocations in the startup logs. |
+| Model storage | As a planning recommendation, reserve available space of at least `2 × (target checkpoint size + draft checkpoint size)` on the filesystem holding a complete checkpoint copy, allowing for a download/cache copy and a serving copy. Budget container images, logs, and any pool/offload files separately. A shared checkpoint filesystem is counted once for capacity, but must be accessible from every model host. |
+
+After downloading the complete checkpoints, check their sizes, the backing filesystems, and available host RAM on every model host:
+
+```bash
+MODEL_PATH="<YOUR_MODEL_PATH>"
+DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
+du -shL "$MODEL_PATH" "$DRAFT_MODEL_PATH"
+df -h "$MODEL_PATH" "$DRAFT_MODEL_PATH"
+free -h
+```
 
 ### 3.2 Verify Multi-node Communication {: #32-verify-multi-node-communication}
 
