@@ -61,6 +61,7 @@ class Incident:
     block_ids: list[int] = field(default_factory=list)
     wave: int | None = None
     log_context: dict[str, Any] = field(default_factory=dict)
+    block_ids_read_waves: tuple[int, int] | None = None
 
     @property
     def ill_type_name(self) -> str:
@@ -72,14 +73,40 @@ class Incident:
             out.setdefault("ill_type", self.ill_type)
             out.setdefault("ill_type_name", self.ill_type_name)
         out.setdefault("is_ill", self.is_ill)
-        # ``block_ids`` is emitted solely by RuntimeGuardProcessor
-        # ``_enrich_detail_with_block_meta`` (always attached). Emitting it
-        # here would duplicate / race the processor enrichment path.
+        # The processor adds the group-0 pages observed while handling the alert.
         return out
 
 
 MANUAL_TRIGGER_REQ_ID = "__manual_trigger__"
 MANUAL_TRIGGER_TYPE = "manual_trigger"
+
+
+def request_state_index(owner: Any, req_id: str) -> int | None:
+    """Read the live mapping. A released state slot can already belong to another request."""
+    mapping = getattr(owner, "req_id_to_index", None)
+    if not isinstance(mapping, dict):
+        return None
+    try:
+        row = int(mapping[req_id])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return row if row >= 0 else None
+
+
+def request_row_index(owner: Any, req_id: str, hint: int | None = None) -> int | None:
+    """Locate a batch row using the IDs in that batch even when the index is incomplete."""
+    mapped = request_state_index(owner, req_id)
+    ids = getattr(owner, "req_ids", None)
+    if ids is None:
+        return mapped
+    if mapped is not None:
+        hint = mapped
+    if hint is not None and 0 <= hint < len(ids) and ids[hint] == req_id:
+        return hint
+    try:
+        return ids.index(req_id)
+    except ValueError:
+        return None
 
 
 def iter_local_request_rows(
@@ -597,9 +624,10 @@ class RequestGuardStore:
 
     # ---- IO helpers -------------------------------------------------------
 
-    def append_output_ids(self, req_id: str, token_ids: list[int]) -> None:
+    def append_output_ids(self, req_id: str, token_ids: list[int]) -> int | None:
+        """Return the cumulative length of this sample under the append lock."""
         if not req_id or not token_ids:
-            return
+            return None
         rid = str(req_id)
         with self._lock:
             state = self._by_req.get(rid)
@@ -614,9 +642,10 @@ class RequestGuardStore:
                     self._reaped_set.discard(rid)
                 self._by_req[rid] = state
             state.output_token_ids.extend(token_ids)
+            return len(state.output_token_ids)
 
-    def new_output_ids_since(self, req_id: str, consumed: int) -> tuple[int, list[int]]:
-        """Return ``(total_len, ids[consumed:])``, copying only the new tail.
+    def new_output_ids_since(self, req_id: str, consumed: int, end: int | None = None) -> tuple[int, list[int]]:
+        """Return the end offset and new tail, bounded by the sample's recorded end.
 
         Detectors fold the cumulative output stream with a per-req cursor; a
         full ``list(output_token_ids)`` copy every step is O(total) per step.
@@ -631,11 +660,11 @@ class RequestGuardStore:
             if state is None:
                 return 0, []
             ids = state.output_token_ids
-            total = len(ids)
+            total = len(ids) if end is None else min(end, len(ids))
             if consumed >= total:
                 return total, []
             start = max(consumed, 0)
-            return total, ids[start:]
+            return total, ids[start:total]
 
     # ---- prompt token ids cache (Bug #9 fix) -----------------------------
 

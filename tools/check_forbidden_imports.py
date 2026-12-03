@@ -52,6 +52,8 @@ CHECK_IMPORTS = {
         allowed_files={
             # Profiling indexes run in minimal CPU jobs without third-party dependencies.
             "tools/profiling/artifacts.py",
+            # Maintainers run the contributor collector with stock Python, Git and gh.
+            "tools/collect_contributors.py",
             # Cache key preparation and native build wrappers must work before
             # third-party Python build dependencies are installed.
             "csrc/scripts/build_cache.py",
