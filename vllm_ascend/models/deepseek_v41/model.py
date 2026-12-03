@@ -1112,7 +1112,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             self.engram_hash = create_engram_hash_state(vllm_config, config, swa_cache_layer)
 
         self.decoder_replay_start = self.end_layer
-        self.aux_hidden_state_layers = ()
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
         self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
         self.decoder_replay_layer_name: str | None = None
         if self.decoder_replay_layers is not None:
