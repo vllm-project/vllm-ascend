@@ -52,7 +52,8 @@ def forward_with_split_qkv_rmsnorm_mrope(self, positions: torch.Tensor, hidden_s
         )
     else:
         fused = None
-        if use_qk_norm:
+        fusion_state = getattr(self, "_qknorm_rope_fusion_state", None)
+        if use_qk_norm and fusion_state is not None:
             fused = maybe_fused_qknorm_rope(
                 qkv,
                 positions,
@@ -62,6 +63,7 @@ def forward_with_split_qkv_rmsnorm_mrope(self, positions: torch.Tensor, hidden_s
                 self.q_size,
                 self.kv_size,
                 self.head_dim,
+                fusion_state,
             )
         if fused is not None:
             q, k, v = fused

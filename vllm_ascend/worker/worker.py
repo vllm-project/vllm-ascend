@@ -480,6 +480,7 @@ class NPUWorker(GPUWorker):
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_recurrent_gate_biases()
+        self._refresh_qknorm_rope_fusion()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -1057,6 +1058,8 @@ class NPUWorker(GPUWorker):
         with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
 
+        self._refresh_qknorm_rope_fusion()
+
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
@@ -1495,9 +1498,31 @@ class NPUWorker(GPUWorker):
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
+    def _refresh_qknorm_rope_fusion(self) -> None:
+        if not get_current_hardware_profile().supports(HardwareCapability.QK_NORM_ROPE_FUSION):
+            return
+
+        from vllm.model_executor.models.qwen3 import Qwen3Attention
+        from vllm.model_executor.models.qwen3_moe import Qwen3MoeAttention
+
+        from vllm_ascend.ops.helper.qknorm_rope_fusion import prepare_qknorm_rope_fusion
+
+        attention_layers = [
+            module
+            for module in self.model_runner.get_model().modules()
+            if isinstance(module, (Qwen3Attention, Qwen3MoeAttention))
+        ]
+        if not attention_layers:
+            return
+
+        with set_current_vllm_config(self.vllm_config):
+            for module in attention_layers:
+                module._qknorm_rope_fusion_state = prepare_qknorm_rope_fusion(module)
+
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
+        self._refresh_qknorm_rope_fusion()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)
