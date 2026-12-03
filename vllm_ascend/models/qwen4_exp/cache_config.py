@@ -192,9 +192,6 @@ def build_qwen4_kv_cache_layout(
     for group_id, group in enumerate(kv_cache_groups):
         member_specs = _group_member_specs(group)
         for layer_name in group.layer_names:
-            # Aliases have no storage to assign in this layout.
-            if layer_name not in member_specs:
-                continue
             owner_group_ids[layer_name] = group_id
             spec = member_specs[layer_name]
             role = _classify_spec(layer_name, spec)

@@ -329,7 +329,7 @@ def _allocate_mrv2_kv_cache(
         cache_config=SimpleNamespace(cache_dtype="auto"),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(),
-            hf_text_config=SimpleNamespace(),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp"),
         ),
     )
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
@@ -882,7 +882,7 @@ def _qsa_page_test_config(manager_block_size):
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(),
-            hf_text_config=SimpleNamespace(),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
             max_model_len=4096,
             get_num_attention_heads=lambda _: 1,
             is_mm_prefix_lm=False,

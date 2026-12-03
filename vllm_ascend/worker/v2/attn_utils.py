@@ -102,6 +102,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     QSA_COMPRESSED,
     QSA_MAIN,
     QSA_RAW,
+    Qwen4KVCacheLayout,
     build_qwen4_kv_cache_layout,
     make_qsa_kernel_page_cache,
     make_slab_view,
@@ -982,6 +983,16 @@ def allocate_shared_attention_kv_cache(
     }
 
 
+def _get_qwen4_cache_layout(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+) -> Qwen4KVCacheLayout | None:
+    text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    if getattr(text_config, "model_type", None) not in ("qwen4_exp", "qwen4_exp_text"):
+        return None
+    return build_qwen4_kv_cache_layout(kv_cache_config.kv_cache_groups, kv_cache_config.num_blocks)
+
+
 def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     shared_layers: dict[str, str],
@@ -1082,10 +1093,7 @@ def _allocate_kv_cache(
     # build the layout from the cache groups themselves. Allocate
     # slot_count shared slabs plus one dense bank per PLE/hidden owner.
     # Reshape must preserve the physical byte strides used by this planner.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
+    qwen4_cache_layout = _get_qwen4_cache_layout(vllm_config, kv_cache_config)
     if qwen4_cache_layout is not None:
         backing = _allocate_int8_cache_tensor(
             qwen4_cache_layout.slot_count * qwen4_cache_layout.slot_backing_size,
@@ -1739,10 +1747,7 @@ def _reshape_kv_cache_v2(
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
     # Shared slabs hold QSA/GDN slots and indexer regions; PLE/hidden banks are private.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
+    qwen4_cache_layout = _get_qwen4_cache_layout(vllm_config, kv_cache_config)
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size

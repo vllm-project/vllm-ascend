@@ -304,6 +304,10 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
     monkeypatch.setattr(attn_utils, "_uses_single_raw_mla_cache", lambda *_args: False)
     monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_args: (512, 64))
 
+    def unexpected_qwen4_layout(*args):
+        pytest.fail("The Qwen4 layout planner must not run for generic SFA caches")
+
+    monkeypatch.setattr(attn_utils, "build_qwen4_kv_cache_layout", unexpected_qwen4_layout)
     raw_caches = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
     for name, spec in specs.items():
         assert isinstance(raw_caches[name], tuple)
