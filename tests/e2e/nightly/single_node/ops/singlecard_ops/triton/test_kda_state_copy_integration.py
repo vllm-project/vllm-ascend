@@ -238,7 +238,6 @@ def test_real_prefill_with_native_chunk_matches_existing_path(monkeypatch):
 @torch.inference_mode()
 def test_int32_fast_path_does_not_convert_or_scan_environment(monkeypatch):
     """Serving uses the caller's aligned INT32 pointer and no config scan/JIT."""
-    from vllm_ascend.ops import kda_state_copy_plan as production
 
     state = torch.randn((8, 2, 3, 4), device="npu")
     plan = _prepare_plan(KDAStateCopyPlan, state, 16)
@@ -250,7 +249,7 @@ def test_int32_fast_path_does_not_convert_or_scan_environment(monkeypatch):
     def forbidden():
         raise AssertionError("serving scanned compiler environment")
 
-    monkeypatch.setattr(production, "_configuration", forbidden)
+    monkeypatch.setattr(lowlevel, "_configuration", forbidden)
     for count in (1, 2, 8, 16):
         ids = torch.arange(count, dtype=torch.int32, device="npu") % 8
         result = plan.gather(state, ids, None)
