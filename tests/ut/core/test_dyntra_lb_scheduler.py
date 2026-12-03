@@ -1869,6 +1869,9 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
         def take_unavailable_requests(self):
             return ()
 
+        def take_events(self):
+            return ()
+
         def update_connector_output(self, connector_output):
             del connector_output
 
