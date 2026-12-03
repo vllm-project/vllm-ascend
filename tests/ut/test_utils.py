@@ -23,6 +23,7 @@ from unittest import mock
 import pytest
 import torch
 import torch_npu
+from vllm.config import KVTransferConfig
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context, utils
@@ -30,6 +31,62 @@ from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_local_kv_recompute_is_not_decode_only(monkeypatch, policy):
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_load_failure_policy=policy,
+            kv_connector_extra_config={"connectors": [{"kv_connector": "ExampleConnector", "kv_role": "kv_consumer"}]},
+        )
+    )
+    ascend = SimpleNamespace(scheduler_config=SimpleNamespace(recompute_scheduler_enable=True))
+    monkeypatch.setattr(ascend_forward_context, "get_ascend_config", lambda: ascend)
+    assert ascend_forward_context._is_decode_only_node(config) is (policy == "fail")
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+@pytest.mark.parametrize("prefill_mc2", [False, True])
+@pytest.mark.parametrize("separate_graph_modes", [False, True])
+def test_kv_recompute_coordinates_dp_when_prefill_can_switch_communication(
+    monkeypatch,
+    policy,
+    prefill_mc2,
+    separate_graph_modes,
+):
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_load_failure_policy=policy,
+            kv_connector_extra_config={"connectors": [{"kv_connector": "ExampleConnector", "kv_role": "kv_consumer"}]},
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=768),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(separate_routine=lambda: separate_graph_modes)
+        ),
+    )
+    ascend = SimpleNamespace(
+        get_mc2_comm_alg=lambda: "fullmesh",
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
+        finegrained_tp_config=FinegrainedTPConfig(),
+    )
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(ascend_forward_context, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 288)
+    monkeypatch.setattr(ascend_forward_context, "use_cann_megamoe", lambda _: False)
+    monkeypatch.setattr(
+        ascend_forward_context,
+        "select_moe_comm_method",
+        lambda n, _: MoECommType.MC2 if n <= 288 or prefill_mc2 else MoECommType.ALLTOALL,
+    )
+    expected = policy == "fail" or (prefill_mc2 and not separate_graph_modes)
+    assert utils.should_skip_allreduce_across_dp_group(config) is expected
 
 
 def test_use_updatable_graph_does_not_require_current_vllm_config():

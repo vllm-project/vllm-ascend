@@ -1620,9 +1620,10 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
                 result = connector.get_transfer_results(set())
                 worker_outputs.append(
                     SimpleNamespace(
+                        req_ids=[],
                         kv_connector_output=outputs.KVConnectorOutput(
                             finished_recving=result.finished_recving, failed_recving=result.failed_recving
-                        )
+                        ),
                     )
                 )
             return aggregator.aggregate(worker_outputs).kv_connector_output

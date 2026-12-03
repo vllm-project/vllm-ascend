@@ -27,12 +27,13 @@ from uuid import UUID, uuid4
 
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
 from zmq.constants import RCVTIMEO, REP
 from zmq.error import ZMQError
@@ -217,7 +218,7 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     scheduler.hash_block_size = 16
     scheduler.grouped_block_size = [16, 16]
     scheduler.use_layerwise = True
-    request = SimpleNamespace(request_id="request", block_hashes=["block-hash"])
+    request = SimpleNamespace(skip_reading_external_kv=False, request_id="request", block_hashes=["block-hash"])
     readable_keys: set[str] = set()
     scheduler.store_scheduler = SimpleNamespace(
         batch_is_readable=MagicMock(side_effect=lambda keys: [key in readable_keys for key in keys])
@@ -457,6 +458,25 @@ class TestKVPoolScheduler(unittest.TestCase):
     def _make_config(self, kv_role="kv_producer", extra_config=None, block_size=16):
         return make_config(kv_role, extra_config, block_size)
 
+    def test_recompute_request_skips_store_probe_and_discards_stale_load_plan(self):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config))
+        request = Request(
+            request_id="recompute",
+            prompt_token_ids=list(range(64)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+        )
+        request.prefix_cache_hit_limit = 0
+        self.assertTrue(request.skip_reading_external_kv)
+        scheduler.load_specs[request.request_id] = LoadSpec(
+            vllm_cached_tokens=0, kvpool_cached_tokens=32, can_load=True
+        )
+        with patch.object(scheduler, "_lookup_external_hit_tokens") as lookup:
+            self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+        lookup.assert_not_called()
+        self.assertNotIn(request.request_id, scheduler.load_specs)
+
     def test_enable_lookup_role_defaults_and_overrides(self):
         cases: tuple[tuple[str, dict[str, bool], bool], ...] = (
             ("kv_producer", {}, True),
@@ -472,7 +492,9 @@ class TestKVPoolScheduler(unittest.TestCase):
                     config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config)
                 )
                 self.assertEqual(scheduler.enable_lookup, expected)
-                request = MagicMock(request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)))
+                request = MagicMock(
+                    skip_reading_external_kv=False, request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64))
+                )
                 with patch.object(
                     scheduler, "_lookup_external_hit_tokens", return_value=StoreLookupResult(0)
                 ) as lookup:
@@ -483,7 +505,9 @@ class TestKVPoolScheduler(unittest.TestCase):
                     lookup.assert_not_called()
 
     def test_layerwise_consumer_enable_lookup_controls_pool_probe(self):
-        request = MagicMock(request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)))
+        request = MagicMock(
+            skip_reading_external_kv=False, request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64))
+        )
         for enabled in (False, True):
             with self.subTest(enable_lookup=enabled):
                 config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": enabled})
@@ -551,7 +575,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                     kv_cache_config=make_resolved_cache_config(self._make_config(role, block_size=block_size)),
                     use_layerwise=False,
                 )
-                request = MagicMock(prompt_token_ids=list(range(token_count)))
+                request = MagicMock(skip_reading_external_kv=False, prompt_token_ids=list(range(token_count)))
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
@@ -678,7 +702,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
         )
         scheduler.store_scheduler.batch_is_readable.return_value = [True, True, True, False, True, True]
-        request = MagicMock(request_id="r1", block_hashes=[b"h0", b"h1", b"h2"])
+        request = MagicMock(skip_reading_external_kv=False, request_id="r1", block_hashes=[b"h0", b"h1", b"h2"])
 
         hit_tokens = scheduler._lookup_block_key_contiguous(request, 48, 0)
 
@@ -690,6 +714,7 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_hit(self, mock_client_cls):
         request = MagicMock(
+            skip_reading_external_kv=False,
             prompt_token_ids=list(range(64)),
             num_tokens=64,
             request_id="r1",
@@ -729,6 +754,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                     scheduler.retention_interval = 4096
                     scheduler.use_eagle = use_eagle
                     request = MagicMock(
+                        skip_reading_external_kv=False,
                         prompt_token_ids=list(range(token_count)),
                         num_tokens=token_count,
                         request_id="retained-prefix",
@@ -764,6 +790,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 )
                 scheduler.use_eagle = True
                 request = MagicMock(
+                    skip_reading_external_kv=False,
                     prompt_token_ids=list(range(token_count)),
                     num_tokens=token_count,
                     request_id="mtp-prefix",
@@ -782,7 +809,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         # When external hit equals num_tokens, reduce by 1
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(64)
 
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.prompt_token_ids = list(range(64))
         request.num_tokens = 64
         request.request_id = "r1"
@@ -806,7 +833,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler.cache_transfer_granularity = 16
         scheduler._get_layerwise_hit_tokens = MagicMock(return_value=64)
 
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.prompt_token_ids = list(range(64))
         request.num_tokens = 64
         request.request_id = "r1"
@@ -836,7 +863,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler.cache_transfer_granularity = 16
         scheduler._get_layerwise_hit_tokens = MagicMock(return_value=96)
 
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.prompt_token_ids = list(range(100))
         request.num_tokens = 101
         request.request_id = "r1"
@@ -860,7 +887,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             kv_cache_config=make_resolved_cache_config(self._make_config(block_size=16)),
             use_layerwise=False,
         )
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.prompt_token_ids = list(range(64))
         request.num_tokens = 64
         request.request_id = "r1"
@@ -873,7 +900,7 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_update_state_after_alloc_no_load_spec(self, mock_client_cls):
         config = self._make_config()
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         blocks = MagicMock()
         scheduler.update_state_after_alloc(request, blocks, 0)
@@ -885,7 +912,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
 
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.prompt_token_ids = list(range(64))
         request.num_tokens = 64
         request.request_id = "r1"
@@ -904,7 +931,7 @@ class TestKVPoolScheduler(unittest.TestCase):
 
         scheduler.load_specs["r1"] = LoadSpec(0, 32, can_load=False)
 
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         blocks = MagicMock()
         scheduler.update_state_after_alloc(request, blocks, 0)
@@ -926,7 +953,7 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_request_finished_no_tracker(self, mock_client_cls):
         config = self._make_config()
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         # No tracker means nothing was saved, so there is nothing to send
         # asynchronously: free immediately => (False, None).
@@ -945,7 +972,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             allocated_block_ids=[0, 1],
             num_saved_tokens=32,
         )
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         delay, _ = scheduler.request_finished(request, [1, 2])
         self.assertFalse(delay)
@@ -962,7 +989,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             allocated_block_ids=[0, 1],
             num_saved_tokens=32,
         )
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         delay, _ = scheduler.request_finished(request, [])
         self.assertFalse(delay)
@@ -973,7 +1000,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(48)
 
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.prompt_token_ids = list(range(64))
         request.num_tokens = 64
         request.request_id = "r1"
@@ -1022,7 +1049,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         return config
 
     def _set_running_chunk(self, scheduler):
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.num_computed_tokens = 16
         request.num_prompt_tokens = 64
         request.prompt_token_ids = list(range(64))
@@ -1068,7 +1095,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         scheduler = KVPoolScheduler(
             self._make_config(), kv_cache_config=make_resolved_cache_config(self._make_config()), use_layerwise=False
         )
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.num_computed_tokens = 128
         request.num_prompt_tokens = 256
         request.prompt_token_ids = list(range(256))
@@ -1109,7 +1136,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
 
         # Setup a request via update_state_after_alloc
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         request.prompt_token_ids = list(range(32))
         request.num_tokens = 32
@@ -1145,6 +1172,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         config.kv_events_config = MagicMock(enable_kv_cache_events=True)
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         request = MagicMock(
+            skip_reading_external_kv=False,
             request_id="r1",
             prompt_token_ids=list(range(32)),
             all_token_ids=list(range(48)),
@@ -1175,6 +1203,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         config.kv_events_config = MagicMock(enable_kv_cache_events=True)
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         request = MagicMock(
+            skip_reading_external_kv=False,
             num_computed_tokens=47,
             num_prompt_tokens=35,
             prompt_token_ids=list(range(35)),
@@ -1212,6 +1241,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
         )
         request = MagicMock(
+            skip_reading_external_kv=False,
             num_computed_tokens=16,
             num_prompt_tokens=32,
             prompt_token_ids=list(range(32)),
@@ -1254,6 +1284,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             use_layerwise=False,
         )
         request = MagicMock(
+            skip_reading_external_kv=False,
             num_computed_tokens=47,
             num_prompt_tokens=32,
             prompt_token_ids=list(range(32)),
@@ -1332,7 +1363,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             num_layers=4,
         )
         scheduler = self._make_offload_scheduler(config)
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.num_computed_tokens = 32
         request.num_prompt_tokens = 48
         request.prompt_token_ids = list(range(48))
@@ -1629,6 +1660,7 @@ class TestLookupKeyClient(unittest.TestCase):
             use_layerwise=False,
         )
         request = MagicMock(
+            skip_reading_external_kv=False,
             prompt_token_ids=list(range(64)),
             num_tokens=64,
             request_id="r1",
@@ -1815,6 +1847,7 @@ def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_re
     scheduler.client = MagicMock(closed=False)
     scheduler.client.lookup.return_value = StoreLookupResult(256)
     request = SimpleNamespace(
+        skip_reading_external_kv=False,
         request_id="req",
         num_tokens=512,
         prompt_token_ids=list(range(512)),
@@ -1849,7 +1882,7 @@ def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_re
 def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     config = make_config(kv_role="kv_both", extra_config={"load_async": True})
     store = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config))
-    request = MagicMock(request_id="req", status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+    request = MagicMock(skip_reading_external_kv=False, request_id="req", status=RequestStatus.WAITING_FOR_REMOTE_KVS)
     request.is_finished.side_effect = lambda: RequestStatus.is_finished(request.status)
     store.load_specs["req"] = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=False)
 
@@ -1910,7 +1943,9 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
         worker.start_load_kv(meta)
         _, finished = worker.get_finished(set(), meta)
         worker_output = KVConnectorOutput(finished_recving=finished, failed_recving=worker.get_failed_requests())
-        completed = aggregator.aggregate([SimpleNamespace(kv_connector_output=worker_output)]).kv_connector_output
+        completed = aggregator.aggregate(
+            [SimpleNamespace(req_ids=[], kv_connector_output=worker_output)]
+        ).kv_connector_output
         core._update_from_kv_xfer_finished(completed)
         if rank == 0:
             assert "req" in core.requests
@@ -2068,7 +2103,7 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         scheduler = self._make_scheduler()
         scheduler._block_pool = None
         scheduler._async_loading_req_ids = {"r1", "other"}
-        request = SimpleNamespace(request_id="r1")
+        request = SimpleNamespace(skip_reading_external_kv=False, request_id="r1")
         self.assertEqual(scheduler.request_finished(request, [1]), (False, None))
         output = SimpleNamespace(
             finished_req_ids={"r1"},
@@ -2129,14 +2164,14 @@ class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):
 
     def test_consumer_no_put(self):
         scheduler = self._make_scheduler(kv_role="kv_consumer")
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         delay, extra = scheduler.request_finished_all_groups(request, ([1, 2],))
         self.assertFalse(delay)
 
     def test_no_tracker(self):
         scheduler = self._make_scheduler()
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r_nonexist"
         delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
         self.assertFalse(delay)
@@ -2152,7 +2187,7 @@ class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):
                     scheduler._request_trackers["r1"] = RequestTracker(
                         "r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=0
                     )
-                request = MagicMock(request_id=request_id)
+                request = MagicMock(skip_reading_external_kv=False, request_id=request_id)
                 delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
                 self.assertFalse(delay)
 
@@ -2161,7 +2196,7 @@ class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
         scheduler._request_trackers["r1"] = RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32)
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
         self.assertFalse(delay)
@@ -2171,7 +2206,7 @@ class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
         scheduler._request_trackers["r1"] = RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32)
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         delay, _ = scheduler.request_finished_all_groups(request, ([],))
         self.assertFalse(delay)
@@ -2231,7 +2266,7 @@ class TestKVPoolSchedulerGetLayerwiseHitTokens(unittest.TestCase):
             with self.subTest(hits=hits, computed_tokens=computed_tokens):
                 scheduler = self._make_scheduler()
                 scheduler.store_scheduler.batch_is_readable.return_value = hits
-                request = MagicMock()
+                request = MagicMock(skip_reading_external_kv=False)
                 request.block_hashes = [b"\xaa"] * hash_count
                 result = scheduler._get_layerwise_hit_tokens(request, token_count, computed_tokens)
                 self.assertEqual(result, expected)
@@ -2252,7 +2287,7 @@ class TestKVPoolSchedulerUpdateStateAfterAllocBranches(unittest.TestCase):
         scheduler = self._make_scheduler(extra_config={"load_async": True})
         scheduler.load_specs["r1"] = LoadSpec(0, 32, can_load=True)
 
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         blocks = MagicMock()
         blocks.get_block_ids.return_value = [[0, 1]]
@@ -2271,6 +2306,7 @@ class TestKVPoolSchedulerUpdateStateAfterAllocBranches(unittest.TestCase):
         )
         scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
         request = MagicMock(
+            skip_reading_external_kv=False,
             request_id="r1",
             prompt_token_ids=list(range(64)),
             num_tokens=64,
@@ -2435,7 +2471,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
 
     @staticmethod
     def _request(num_blocks: int):
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         request.block_hashes = [bytes([idx]) * 32 for idx in range(num_blocks)]
         return request
@@ -2578,7 +2614,11 @@ def test_layerwise_retry_discards_stale_load_spec(second_hit):
     )
     scheduler._get_layerwise_hit_tokens = MagicMock(side_effect=[12288, second_hit])
     request = SimpleNamespace(
-        request_id="retry", prompt_token_ids=list(range(19000)), num_tokens=19000, block_hashes=[b"h"] * 25
+        skip_reading_external_kv=False,
+        request_id="retry",
+        prompt_token_ids=list(range(19000)),
+        num_tokens=19000,
+        block_hashes=[b"h"] * 25,
     )
     assert scheduler.get_num_new_matched_tokens(request, 768) == (11520, False)
     previous = scheduler.load_specs[request.request_id]
@@ -2624,7 +2664,7 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
     assert scheduler.cache_transfer_granularity == 640
     tail_boundaries = (TailKeyBoundary(0, 1920),)
     scheduler._lookup_external_hit_tokens = MagicMock(return_value=StoreLookupResult(pool_end, tail_boundaries))
-    request = SimpleNamespace(request_id="tail", num_tokens=1920)
+    request = SimpleNamespace(skip_reading_external_kv=False, request_id="tail", num_tokens=1920)
     scheduler.load_specs["tail"] = LoadSpec(640, 1920, True)
     assert scheduler.load_async is (load_async is True)
     assert scheduler.get_num_new_matched_tokens(request, local_start) == (expected, expected > 0 and load_async is True)
@@ -2648,7 +2688,9 @@ def test_lookup_early_return_discards_stale_load_spec(early_return):
         make_config(), kv_cache_config=make_resolved_cache_config(make_config()), use_layerwise=False
     )
     scheduler.load_specs["retry"] = LoadSpec(768, 12288, True, tail_key_boundaries=(TailKeyBoundary(0, 12288),))
-    request = SimpleNamespace(request_id="retry", prompt_token_ids=list(range(32)), num_tokens=32)
+    request = SimpleNamespace(
+        skip_reading_external_kv=False, request_id="retry", prompt_token_ids=list(range(32)), num_tokens=32
+    )
     local_tokens = 0
     if early_return == "consumer":
         scheduler.kv_role = "kv_consumer"
@@ -2697,7 +2739,13 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
     client.closed = False
     boundaries = (TailKeyBoundary(0, 36),) if partial else ()
     client.lookup.return_value = StoreLookupResult(32, boundaries)
-    request = SimpleNamespace(request_id="lookup", prompt_token_ids=list(range(48)), num_tokens=48, block_hashes=[])
+    request = SimpleNamespace(
+        skip_reading_external_kv=False,
+        request_id="lookup",
+        prompt_token_ids=list(range(48)),
+        num_tokens=48,
+        block_hashes=[],
+    )
 
     result = scheduler._lookup_external_hit_tokens(request, 16)
     assert result == StoreLookupResult(32, boundaries)
@@ -2722,7 +2770,7 @@ def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
     scheduler.cache_transfer_granularity = 16
     scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=32)
     scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
-    request = SimpleNamespace(prompt_token_ids=list(range(48)))
+    request = SimpleNamespace(skip_reading_external_kv=False, prompt_token_ids=list(range(48)))
 
     assert scheduler._lookup_external_hit_tokens(request, 16) == StoreLookupResult(32)
     selected = scheduler._get_block_key_layerwise_hit_tokens if block_key else scheduler._get_layerwise_hit_tokens
@@ -2738,7 +2786,11 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     )
     scheduler._get_layerwise_hit_tokens = MagicMock(return_value=pool_hit_tokens)
     request = SimpleNamespace(
-        request_id="partial-tail", prompt_token_ids=list(range(2048)), num_tokens=2048, block_hashes=[b"h"] * 8
+        skip_reading_external_kv=False,
+        request_id="partial-tail",
+        prompt_token_ids=list(range(2048)),
+        num_tokens=2048,
+        block_hashes=[b"h"] * 8,
     )
     actual_local_tokens = 896
     partial_tail = actual_local_tokens % 256

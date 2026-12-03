@@ -306,7 +306,11 @@ class TestMooncakeHybrid(unittest.TestCase):
             scheduler.use_eagle = vllm_version_is("0.34.0") and eagle
             scheduler.vllm_config.num_hash_lookahead_tokens = 2 if eagle else 0
             request = SimpleNamespace(
-                request_id="full-hit", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
+                skip_reading_external_kv=False,
+                request_id="full-hit",
+                num_tokens=64,
+                prompt_token_ids=list(range(64)),
+                block_hashes=[b"h"] * 4,
             )
             self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (32, False))
             load = scheduler.load_specs[request.request_id]
@@ -480,7 +484,7 @@ class TestMooncakeHybrid(unittest.TestCase):
 
         scheduler.cache_coordinator.find_reachable_hit_tokens.side_effect = lookup
         scheduler.store_scheduler.batch_is_readable.side_effect = [[True, True], [True, False]]
-        req = SimpleNamespace(request_id="r", block_hashes=[b"h0", b"h1"])
+        req = SimpleNamespace(skip_reading_external_kv=False, request_id="r", block_hashes=[b"h0", b"h1"])
         self.assertEqual(scheduler._lookup_layerwise_with_coordinator(req, 32), 0)
         scheduler.store_scheduler.batch_is_exist.assert_not_called()
         scheduler.store_scheduler.batch_get_key_info.assert_not_called()
@@ -751,7 +755,9 @@ class TestMooncakeHybrid(unittest.TestCase):
                 config, kv_cache_config=make_resolved_cache_config(config, group_config), use_layerwise=True
             )
             self.assertTrue(scheduler.block_key_hybrid)
-            request = SimpleNamespace(request_id="r", block_hashes=[bytes([i]) * 32 for i in range(4)])
+            request = SimpleNamespace(
+                skip_reading_external_kv=False, request_id="r", block_hashes=[bytes([i]) * 32 for i in range(4)]
+            )
             for tail_blocks, expected in (({1, 3}, 64), ({1}, 32), (set(), 0)):
 
                 def is_readable(keys, tail_blocks=tail_blocks):
