@@ -62,6 +62,79 @@ def test_platform_builder_preserves_default_non_glm_accounting():
     assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(make_config(), groups) is None
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses the main2main native cache groups")
+def test_flash_hisparse_kpool_preserves_native_pages(monkeypatch):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole, SparseCacheRole
+
+    from vllm_ascend import hisparse
+    from vllm_ascend.core import kv_cache_config_builder as builder
+    from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+    from vllm_ascend.hisparse.layout import compact_kpool_pages
+
+    name = "model.layers.3.indexer.k_cache"
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        model_version="glm5_next",
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+    )
+    layer = FullAttentionManager.layer_config(spec)
+    expanded_layer = replace(layer, spec=spec.copy_with_new_block_size(1536))
+    expanded = KVCacheGroup.from_layers({name: expanded_layer}, role=KVCacheGroupRole.HISPARSE_INDEXER)
+    monkeypatch.setattr(builder, "_upstream_get_kv_cache_groups", lambda *_: [expanded])
+    monkeypatch.setattr(
+        hisparse,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED),
+    )
+    config = make_config()
+    config.attention_config = SimpleNamespace(hisparse_config=object(), indexer_kv_dtype="fp8")
+    config.parallel_config.data_parallel_size = 1
+    config.parallel_config.pipeline_parallel_size = 1
+    config.cache_config.cache_dtype = "fp8"
+    config.cache_config.mamba_page_size_padded = 608256
+    config.model_config.hf_text_config = SimpleNamespace(index_kpool=4, kv_lora_rank=512, qk_rope_head_dim=0)
+
+    [planned] = builder.AscendKVCacheConfigBuilder()._get_native_groups(config, {name: layer})
+
+    assert planned.block_size == 1152
+    assert planned.kv_cache_specs[name].num_states == 288
+    assert compact_kpool_pages([planned]) == {name: 38016}
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses the main2main native cache groups")
+def test_flash_hisparse_kpool_descriptors_stay_within_cann_address_range():
+    pytest.importorskip("vllm.v1.hisparse.layout")
+    from vllm_ascend.hisparse.layout import place_compact_kpool
+
+    blocks, page_bytes, slab_size = 9822, 38016, 31 * 2**30
+    layers = [f"indexer.{index}" for index in range(12)]
+    config = SimpleNamespace(
+        num_blocks=blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(size=slab_size, layers=["resident"], layer_stride=0, block_stride=4096),
+            KVCacheTensor(
+                size=slab_size, layers=layers, layer_stride=page_bytes, block_stride=page_bytes * len(layers)
+            ),
+        ],
+    )
+    place_compact_kpool(config, dict.fromkeys(layers, page_bytes))
+
+    resident, first, second = config.kv_cache_tensors
+    assert first.layers == layers[:11] and second.layers == layers[11:]
+    assert first.offset == slab_size
+    assert second.offset == slab_size + blocks * 11 * page_bytes
+    assert first.block_stride == 11 * page_bytes and second.block_stride == page_bytes
+    assert {tensor.size for tensor in (resident, first, second)} == {slab_size + blocks * len(layers) * page_bytes}
+    assert blocks * first.block_stride <= 2**32 < blocks * len(layers) * page_bytes
+
+
 def _ratio_kwargs(ratio: int) -> dict[str, int]:
     return {"tokens_per_state": ratio}
 

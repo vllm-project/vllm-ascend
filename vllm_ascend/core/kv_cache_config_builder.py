@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block as _upstream_pool_bytes_per_block
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups as _upstream_get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
@@ -31,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -40,6 +42,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
+from vllm_ascend.core.kv_cache_interface import is_pooled_hisparse_indexer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_offload_config,
     get_spec_reuse_rules,
@@ -49,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.hisparse import require_hybrid_hisparse_core, supports_pooled_hisparse, uses_pooled_hisparse
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -91,6 +95,8 @@ from vllm_ascend.utils import vllm_version_is
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from vllm_ascend.hisparse.layout import compact_kpool_pages, group_pooled_hisparse, place_compact_kpool
 
     @dataclass
     class _DSparkKVCacheGroup(KVCacheGroup):
@@ -167,6 +173,24 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
+        if uses_pooled_hisparse(vllm_config):
+            require_hybrid_hisparse_core()
+            if not supports_pooled_hisparse(vllm_config):
+                raise ValueError("Pooled HiSparse requires A5 FP8 NoPE, FP8 KPool with size 4 and DP/PP/PCP/DCP=1.")
+            transfer = vllm_config.kv_transfer_config
+            if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+                raise ValueError("AscendStore does not support pooled HiSparse.")
+            if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+                raise ValueError("Pooled HiSparse requires the hybrid KV cache manager.")
+            if not any(is_pooled_hisparse_indexer(layer.spec) for layer in configs.values()):
+                raise ValueError("Pooled HiSparse requires a declared pooled indexer cache spec.")
+            groups = _upstream_get_kv_cache_groups(vllm_config, configs)
+            text_config = vllm_config.model_config.hf_text_config
+            row_bytes = get_sfa_qsfa_packed_head_dim(text_config.kv_lora_rank, text_config.qk_rope_head_dim)
+            padded_page = vllm_config.cache_config.mamba_page_size_padded
+            if padded_page is None or padded_page < row_bytes or padded_page % row_bytes:
+                raise ValueError("Compact HiSparse KPool requires a recurrent page of whole packed KV rows.")
+            return group_pooled_hisparse(configs, groups, padded_page // row_bytes)
         attention = getattr(vllm_config, "attention_config", None)
         if getattr(attention, "hisparse_config", None) is not None:
             groups = super().get_kv_cache_groups(vllm_config, configs)
@@ -222,6 +246,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                         super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks),
                     )
                 return get_ascend_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            if supports_pooled_hisparse(vllm_config) and (pages := compact_kpool_pages(kv_cache_groups)):
+                if vllm_config.cache_config.enable_extensible_kv_cache:
+                    raise ValueError("FP8 HiSparse compact KPool requires fixed-size KV allocation.")
+                config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+                place_compact_kpool(config, pages)
+                return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None
             if is_deepseek_v41_cache(kv_cache_groups):
@@ -269,6 +299,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
     ) -> int | None:
         """Return the device memory cost per global block ID."""
+        if (
+            not vllm_version_is("0.34.0")
+            and supports_pooled_hisparse(vllm_config)
+            and (pages := compact_kpool_pages(kv_cache_groups))
+        ):
+            return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups) + sum(pages.values())
         extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
         if extra_config is not None and kv_cache_groups and get_spec_reuse_rules(vllm_config) is not None:
             probe = self.get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=1)
