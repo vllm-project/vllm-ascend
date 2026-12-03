@@ -145,28 +145,22 @@ def detect_decode_batch(
        even though the step is a decode step.
     """
     result: bool | None = None
-    reason = "no signal"
     split = _read_attn_batch_split(attn_metadata)
     if split is not None:
         num_prefills, num_decodes = split
         if num_prefills > 0:
-            result, reason = False, f"attn num_prefills={num_prefills}"
-        elif num_decodes is None:
-            result, reason = True, "attn num_prefills=0 (decode count unavailable)"
-        elif num_decodes > 0:
-            result, reason = True, f"attn num_decodes={num_decodes}"
+            result = False
+        elif num_decodes is None or num_decodes > 0:
+            result = True
     if result is None and cudagraph_runtime_mode is not None:
         if cudagraph_runtime_mode == CUDAGraphMode.FULL:
-            result, reason = True, "cudagraph FULL (decode graph)"
+            result = True
         elif cudagraph_runtime_mode != CUDAGraphMode.NONE:
-            result, reason = False, f"cudagraph {cudagraph_runtime_mode} (prefill graph)"
+            result = False
     if result is None and batch_descriptor is not None:
         uniform_decode = getattr(batch_descriptor, "uniform_decode", None)
         if uniform_decode is not None:
-            result, reason = bool(uniform_decode), f"batch_descriptor.uniform_decode={bool(uniform_decode)}"
-    # Keep this at DEBUG: it runs once per forward. VLLM_LOGGING_LEVEL=DEBUG
-    # makes the MoE decode/prefill decision auditable.
-    logger.debug("MegaMoe decode-batch detection: %s -> %s", reason, result)
+            result = bool(uniform_decode)
     return result
 
 
