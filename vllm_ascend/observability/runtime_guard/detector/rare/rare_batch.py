@@ -140,6 +140,19 @@ class RareRowBatch:
         got = self._result[row]
         return got if got is not None else Result()
 
+    def finish_rows(self, rows) -> None:
+        """Decide held tokens for many rows in one native call. Matches ``finish_row`` per row.
+
+        Rows already done (or invalid) are skipped by the native loop, and the
+        per-row results land in ``_result`` / ``_monitor`` exactly as with N
+        separate ``finish_row`` calls — the only difference is one GIL
+        release instead of N.
+        """
+        n = int(np.asarray(rows).shape[0]) if rows is not None else 0
+        if n == 0:
+            return
+        self._native.finish_batch(self, rows)
+
     def _grow(self, need: int) -> None:
         if need <= self._cap:
             return

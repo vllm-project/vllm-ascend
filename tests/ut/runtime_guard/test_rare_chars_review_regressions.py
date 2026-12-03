@@ -993,3 +993,167 @@ def test_feed_precomputed_materializes_arrays_outside_feed_lock(tmp_path: Path, 
     )
     assert in_lock["held"] is False
     RequestGuardStore.reset_for_tests()
+
+
+# ---- P9: batched finish (one lock + one native crossing per reap) --------
+
+
+class _P9FakeBatch:
+    """RareRowBatch stand-in: records finish_rows calls, decides rows in Python."""
+
+    def __init__(self, n: int = 6):
+        self._done = [False] * n
+        self._result: list = [None] * n
+        self._monitor: list = [None] * n
+        self._recent_len = [0] * n
+        self._tokens_seen = [0] * n
+        self._recent_tok = np.zeros((n, 16), np.int64)
+        self._recent_lp1 = np.zeros((n, 16), np.float64)
+        self._recent_lpc = np.zeros((n, 16), np.float64)
+        self.finish_rows_calls: list[list[int]] = []
+
+    def finish_rows(self, rows) -> None:
+        self.finish_rows_calls.append([int(r) for r in rows])
+        for r in rows:
+            if 0 <= r < len(self._done):
+                self._done[r] = True
+
+    def strict_at(self, row: int):
+        return self._result[row]
+
+    def monitor_at(self, row: int):
+        from vllm_ascend.observability.runtime_guard.detector.rare.result import Result
+
+        mon = self._monitor[row]
+        return mon if mon is not None else Result()
+
+
+def _p9_detector(batch_req_ids: list[str]):
+    """Detector with a fake row batch (no C extension needed) and a lock spy."""
+    import threading
+
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsReqState,
+        RareCharsSession,
+    )
+
+    det = object.__new__(RareCharsDetector)
+    inner = threading.RLock()
+    lock_enters: list[bool] = []
+
+    class _CountingLock:
+        def __enter__(self):
+            lock_enters.append(True)
+            inner.acquire()
+
+        def __exit__(self, *exc):
+            inner.release()
+            return False
+
+        def acquire(self, blocking=True, timeout=-1):
+            return inner.acquire(blocking=blocking, timeout=timeout)
+
+        def release(self):
+            inner.release()
+
+    det._lock = _CountingLock()
+    det._session = RareCharsSession()
+    det._runner = SimpleNamespace(
+        tp_rank=0,
+        input_batch=SimpleNamespace(req_ids=batch_req_ids),
+        runtime_guard=None,
+    )
+    det._alert_monitor = False
+    det._think_end_cfg = "none"
+    det._think_end_id = None
+    det._copy_recent_calls: list[int] = []
+    return det, lock_enters
+
+
+def test_finish_requests_one_lock_one_native_call():
+    """P9: N finishable requests must take the lock once and cross into native once."""
+    from vllm_ascend.observability.runtime_guard.detector.rare.result import Result
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsReqState,
+    )
+
+    det, lock_enters = _p9_detector(["b0", "b1", "b2", "b3"])
+    batch = _P9FakeBatch()
+    det._session.row_batch = batch
+    det._session.states.update({f"b{i}": RareCharsReqState() for i in range(4)})
+    det._session.row_by_req.update({"b0": 0, "b1": 1, "b2": 2, "b3": 3})
+    # b1 fires strict; b0/b2/b3 stay clean (monitor tier is off here).
+    batch._result[1] = Result(is_ill=True, reason="bad_utf8", fired_at=1)
+    det._copy_recent = (  # type: ignore[method-assign]
+        lambda st, b, row: det._copy_recent_calls.append(row)
+    )
+
+    alerts = det.finish_requests(["b0", "b1", "b2", "b3", "b1", "", "missing"])
+
+    assert len(batch.finish_rows_calls) == 1  # one native crossing
+    assert batch.finish_rows_calls[0] == [0, 1, 2, 3]  # dedup'd, in order
+    assert len(lock_enters) == 1  # one lock acquisition
+    assert [a.req_id for a in alerts] == ["b1"]
+    assert alerts[0].req_idx == 1  # G5: real batch position
+    assert det._copy_recent_calls == [1]  # only the alerting row copies recent
+
+
+def test_finish_requests_monitor_tier_and_alerted_skip():
+    """P9: monitor-tier alerts still fire; already-alerted requests are skipped."""
+    from vllm_ascend.observability.runtime_guard.detector.rare.result import Result
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsReqState,
+    )
+
+    det, _ = _p9_detector(["b0", "b1", "b2"])
+    batch = _P9FakeBatch()
+    det._session.row_batch = batch
+    det._session.states.update({f"b{i}": RareCharsReqState() for i in range(3)})
+    det._session.row_by_req.update({"b0": 0, "b1": 1, "b2": 2})
+    det._alert_monitor = True
+    batch._monitor[2] = Result(is_ill=True, reason="low_freq", fired_at=2)
+    det._session.states["b1"].alerted = True  # alerted before finish
+    det._copy_recent = lambda st, b, row: None  # type: ignore[method-assign]
+
+    alerts = det.finish_requests(["b0", "b1", "b2"])
+
+    assert [a.req_id for a in alerts] == ["b2"]
+    assert alerts[0].detail["tier"] == "monitor"
+    # b1 was alerted already: not finished natively either.
+    assert batch.finish_rows_calls == [[0, 2]]
+
+
+def test_finish_requests_native_failure_returns_empty():
+    """P9: a native batch failure must stay contained (reap path contract)."""
+
+    det, _ = _p9_detector(["b0"])
+    batch = _P9FakeBatch()
+
+    def _boom(rows):
+        raise RuntimeError("native finish failed")
+
+    batch.finish_rows = _boom  # type: ignore[method-assign]
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsReqState,
+    )
+
+    det._session.row_batch = batch
+    det._session.states["b0"] = RareCharsReqState()
+    det._session.row_by_req["b0"] = 0
+
+    assert det.finish_requests(["b0"]) == []
+
+
+def test_manager_finish_rare_chars_uses_batched_path():
+    """P9: the manager must call the batched detector API, not a per-request loop."""
+    from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
+
+    mgr = object.__new__(DetectorManager)
+    mgr._rare_chars_det = MagicMock()
+    mgr._rare_chars_det.finish_requests.return_value = []
+    mgr.rare_chars_enabled = lambda: True  # type: ignore[method-assign]
+
+    mgr.finish_rare_chars(["a", "", "b", "a"])
+
+    mgr._rare_chars_det.finish_requests.assert_called_once_with(["a", "b"])
+    mgr._rare_chars_det.finish_request.assert_not_called()

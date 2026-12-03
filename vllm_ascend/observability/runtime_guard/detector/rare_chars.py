@@ -955,3 +955,92 @@ class RareCharsDetector(ConfigBackedDetector):
                 log_leader=runner_tp_rank(self._runner) == 0,
                 source="guard_rare_chars_finish",
             )
+
+    def finish_requests(self, req_ids: Sequence[str]) -> list[Incident]:
+        """Flush held-back tokens for many requests (look-ahead), batched.
+
+        P9: ``finish_request`` per request held the detector lock ~220 us of
+        Python each — four numpy allocations, one GIL-releasing native call,
+        an unconditional ``recent`` copy, and an O(batch) position scan — and
+        the late-feed reap runs it for every finished request inside one
+        feed-queue job (64 reqs ≈ 14 ms under TP). That stretch starved the
+        config-bus worker's Gloo due-broadcast on the same interpreter and
+        surfaced as +11% wall on the non-output rank's end-of-wave bus wait.
+        This path takes the lock once, crosses into the native extension once
+        (``finish_rows`` loops all rows inside a single GIL release), and
+        copies ``recent`` state / attributes positions only for rows that
+        actually alert. Semantics per request match :meth:`finish_request`.
+        """
+        ids = [str(rid) for rid in req_ids if rid]
+        if not ids:
+            return []
+        # Position mapping reads runner state only, never detector state, so
+        # it can run before the lock (same contract as the P8 feed path).
+        batch_pos = {rid: i for i, rid in enumerate(self._batch_req_ids())}
+        log_leader = runner_tp_rank(self._runner) == 0
+        alerts: list[Incident] = []
+        with self._lock:
+            batch = self._row_batch
+            if batch is None:
+                return []
+            items: list[tuple[str, RareCharsReqState, int]] = []
+            seen: set[str] = set()
+            for rid in ids:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                req_state = self._states.get(rid)
+                if req_state is None or req_state.alerted:
+                    continue
+                row = self._row_by_req.get(rid)
+                if row is None:
+                    continue
+                items.append((rid, req_state, row))
+            if not items:
+                return []
+            try:
+                batch.finish_rows(np.asarray([row for _, _, row in items], np.int64))
+            except Exception as exc:
+                logger.warning(
+                    "[runtime_guard: rare_chars] finish failed reqs=%d: %s",
+                    len(items),
+                    exc,
+                )
+                return []
+            for rid, req_state, row in items:
+                if req_state.alerted:
+                    continue
+                strict_result = batch.strict_at(row)
+                monitor_result = batch.monitor_at(row)
+                fired = strict_result is not None and bool(getattr(strict_result, "is_ill", False))
+                if (
+                    not fired
+                    and self._alert_monitor
+                    and monitor_result is not None
+                    and bool(getattr(monitor_result, "is_ill", False))
+                ):
+                    fired = True
+                if not fired:
+                    # P9: the recent-copy and position attribution below feed
+                    # only the incident detail; skip them for clean rows.
+                    continue
+                self._copy_recent(req_state, batch, row)
+                # G5: attribute the finish incident to the request's real
+                # batch position (0 was wrong under MTP — it pointed at
+                # another request).
+                req_idx = batch_pos.get(rid, -1)
+                alert = self._incident_from_row(
+                    req_state,
+                    strict_result=strict_result,
+                    monitor_result=monitor_result,
+                    req_id=rid,
+                    req_idx=req_idx if req_idx >= 0 else None,
+                    token_id=None,
+                    top1=None,
+                    chosen=None,
+                    log_leader=log_leader,
+                    source="guard_rare_chars_finish",
+                )
+                if alert is not None:
+                    alerts.append(alert)
+        return alerts

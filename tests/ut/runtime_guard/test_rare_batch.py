@@ -107,3 +107,69 @@ def test_batch_matches_scalar_streams():
         det.finish(st)
         batch.finish_row(rows[i])
         assert _batch_snapshot(det, batch, rows[i]) == _snapshot(det, st)
+
+
+def test_finish_rows_matches_per_row_finish():
+    """P9: one batched finish_rows call must equal N per-row finish_row calls.
+
+    feed_impl(finish=1) loops the whole row list inside a single GIL release;
+    this pins that the batched path (row state, results, done flags) is
+    byte-identical to the scalar loop it replaces, including when the rows
+    are handed over out of order.
+    """
+    _require_native()
+    key = _table_key()
+    token_rows = [
+        np.array([1, 1, 2, 0], np.int64),
+        np.array([0, 2, 1], np.int64),
+        np.array([2, 2, 2, 1, 0], np.int64),
+    ]
+    top1_rows = [np.zeros(len(t), np.float64) for t in token_rows]
+    chosen_rows = [np.zeros(len(t), np.float64) for t in token_rows]
+    det = RareDetector(key, CONFIG_RARE, think_end=None)
+
+    def _build():
+        scalars = [det.start() for _ in token_rows]
+        batch = RareRowBatch(det)
+        rows = [batch.add() for _ in token_rows]
+        steps = max(len(tok) for tok in token_rows)
+        for step in range(steps):
+            live_rows, live_tok, live_lp, live_lc, live_i = [], [], [], [], []
+            for i, tok in enumerate(token_rows):
+                if step >= len(tok) or scalars[i].done:
+                    continue
+                one = tok[step : step + 1]
+                det.feed(scalars[i], one, top1_rows[i][step : step + 1], chosen_rows[i][step : step + 1])
+                live_i.append(i)
+                live_rows.append(rows[i])
+                live_tok.append(int(one[0]))
+                live_lp.append(float(top1_rows[i][step]))
+                live_lc.append(float(chosen_rows[i][step]))
+            if live_rows:
+                batch.feed_rows(
+                    np.asarray(live_rows, np.int64),
+                    np.asarray(live_tok, np.int64),
+                    np.asarray(live_lp, np.float64),
+                    np.asarray(live_lc, np.float64),
+                )
+        return scalars, batch, rows
+
+    scalars_a, batch_a, rows_a = _build()
+    scalars_b, batch_b, rows_b = _build()
+
+    # A: per-row finish_row (the pre-P9 path). B: one batched finish_rows.
+    for i, st in enumerate(scalars_a):
+        det.finish(st)
+        batch_a.finish_row(rows_a[i])
+    for i, st in enumerate(scalars_b):
+        det.finish(st)
+    batch_b.finish_rows(np.asarray(list(reversed(rows_b)), np.int64))  # order must not matter
+
+    for i in range(len(token_rows)):
+        snap_scalar = _snapshot(det, scalars_a[i])
+        assert _batch_snapshot(det, batch_a, rows_a[i]) == snap_scalar
+        assert _batch_snapshot(det, batch_b, rows_b[i]) == snap_scalar
+
+    # Empty batch is a no-op (reap with nothing finishable).
+    batch_b.finish_rows(np.zeros(0, np.int64))
+    assert _batch_snapshot(det, batch_b, rows_b[0]) == _snapshot(det, scalars_a[0])

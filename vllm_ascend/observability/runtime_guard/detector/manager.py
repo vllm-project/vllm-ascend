@@ -317,14 +317,18 @@ class DetectorManager:
         return []
 
     def finish_rare_chars(self, req_ids: list[str] | set[str] | tuple[str, ...]) -> list[Incident]:
-        """Flush rare_chars look-ahead state when requests finish."""
+        """Flush rare_chars look-ahead state when requests finish.
+
+        P9: one batched detector call (single lock + single GIL-releasing
+        native crossing) instead of a per-request loop. The reap path used to
+        hold the detector lock ~220 us per request of Python, which starved
+        the config-bus worker's Gloo due-broadcast under TP.
+        """
         if not self.rare_chars_enabled():
             return []
-        alerts: list[Incident] = []
-        for rid in req_ids:
-            if not rid:
-                continue
-            alert = self._rare_chars_det.finish_request(str(rid))
-            if alert is not None:
-                alerts.append(alert)
-        return alerts
+        # Order-preserving dedup: a reap list may repeat a req (MTP / late
+        # feed), and the old per-request loop tolerated that naturally.
+        ids = list(dict.fromkeys(str(rid) for rid in req_ids if rid))
+        if not ids:
+            return []
+        return list(self._rare_chars_det.finish_requests(ids))

@@ -254,6 +254,13 @@ class NativeFeed:
         self._hit_mon = np.empty(0, np.int16)
         self._hit_strict = np.empty(0, np.int16)
         self._hit_fired = np.empty(0, np.int64)
+        # P9: reusable zero columns for finish batches. feed_impl ignores the
+        # token/logprob values when finish=1 (it only checks row validity and
+        # hold state), so the same buffers serve every finish batch.
+        self._fin_n = 0
+        self._fin_tok = np.empty(0, np.int64)
+        self._fin_top1 = np.empty(0, np.float64)
+        self._fin_chosen = np.empty(0, np.float64)
         if WIN != 64:
             raise RuntimeError("native feed window is 64")
 
@@ -315,6 +322,33 @@ class NativeFeed:
             np.asarray([0.0], np.float64),
             finish=1,
         )
+
+    def _ensure_finish_dummies(self, n: int) -> None:
+        """Grow the reusable zero columns to cover an n-row finish batch."""
+        if self._fin_n >= n:
+            return
+        cap = max(n, self._fin_n * 2, 8)
+        self._fin_tok = np.zeros(cap, np.int64)
+        self._fin_top1 = np.zeros(cap, np.float64)
+        self._fin_chosen = np.zeros(cap, np.float64)
+        self._fin_n = cap
+
+    def finish_batch(self, batch, rows: np.ndarray) -> list[int]:
+        """Finish every row in one native call (one GIL release for the batch).
+
+        P9: the late-feed reap used to call :meth:`finish` once per request —
+        four fresh numpy arguments, argument parsing, and a GIL crossing each
+        time, all under the detector lock. ``feed_impl`` with ``finish=1``
+        already loops the whole row list inside a single
+        ``Py_BEGIN_ALLOW_THREADS`` section and never reads the token/logprob
+        values, so one call with shared zero columns is semantically
+        identical to N per-row calls.
+        """
+        n = int(np.asarray(rows).shape[0]) if rows is not None else 0
+        if n == 0:
+            return []
+        self._ensure_finish_dummies(n)
+        return self._call(batch, rows, self._fin_tok, self._fin_top1, self._fin_chosen, finish=1)
 
     def _call(self, batch, rows, token_ids, top1, chosen, finish: int) -> list[int]:
         rows = np.ascontiguousarray(rows, np.int64)
