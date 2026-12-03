@@ -1,4 +1,4 @@
-# Global expert pooling for resident DSpark verification
+# Global expert pooling for resident speculative verification
 
 ## Functionality and algorithm
 
@@ -7,6 +7,14 @@ resident-expert inference. It targets compatible non-hash DeepSeek-V4.1
 sqrt-softplus, Top-6 routers with ModelRunner V2, EP and MC2
 dispatch-FFN-combine. Expert weights stay on the device. Single-device expert
 offload continues to use its existing configuration and routing path.
+
+The same operator has a sigmoid specialization for single-group GLM routers.
+For GLM, the router supplies the logical expert count, Top-K, and the native
+IDs and weights. Protected positions vote for their native experts. The output
+preserves protected and unrestricted positions and falls back to native routing
+when a restricted row has too few eligible experts. Pooled rows rank biased
+sigmoid scores and use the corresponding unbiased scores for weights, with the
+router's normalization and scaling options.
 
 Each request's protected positions include the anchor and contribute their
 native Top-6. Every later verification position contributes its Top-E. The
@@ -24,6 +32,12 @@ are mutated; logits, role and bias tensors are read-only. Calls share one
 worker's sequential execution stream; concurrent independent streams must use
 separate pool instances.
 
+The `top_k`, `scoring_func`, and `renormalize` keywords default to the DeepSeek
+behavior. GLM supplies `native_weights` and `native_ids` together. The output
+dtypes match those inputs. The collective covers the TP ranks of one DP
+replica, with no collective needed at TP1. Multiple-group GLM routers use the
+reference implementation to retain their own group-eligibility rules.
+
 ## Configuration
 
 ```bash
@@ -40,7 +54,7 @@ P1E1 has no per-layer E0 exceptions. Unknown fields, including
 `zero_suffix_layers`, are rejected. This configuration changes model outputs;
 measure task accuracy for the intended workload.
 
-Admission requires TP8/EP, DP1/PP1, no PCP/DCP, fixed-width DSpark, eager or
+DeepSeek admission requires TP8/EP, DP1/PP1, no PCP/DCP, fixed-width DSpark, eager or
 `FULL_DECODE_ONLY`, and the dispatch-FFN-combine path. Adaptive verification,
 MegaMoE, expert offload, EPLB, DBO, mixed expert placement and LoRA are rejected.
 Hash, vision, grouped and custom routers retain native routing. Draft-model
@@ -59,10 +73,10 @@ prefill or short verification may replay the same graph with unrestricted real
 rows. Final routing remains inside the common router capture/post-processing
 entry. The pool does not add a second router instrumentation callback.
 
-Scratch memory is bounded by capacity: one FP32
-`ceil(max_num_tokens / TP) × 384` score buffer, one 384-entry INT32 vote buffer,
-one 384-entry FP32 zero bias, and a globally padded INT32 role buffer. It does
-not retain one score allocation per observed eager batch size.
+Scratch memory is bounded by capacity. For each logical expert width `N`, the
+worker reserves an FP32 `ceil(max_num_tokens / TP) × N` score buffer, an INT32
+vote vector and an FP32 zero-bias vector of length `N`. The worker shares a
+single globally padded INT32 role buffer across its layers.
 
 ## JIT specialization and validation
 
