@@ -8,14 +8,20 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from vllm.v1.core.single_type_kv_cache_manager import KVCacheBlock, MambaManager
-
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
     import vllm.v1.core.single_type_kv_cache_manager as single_type_kv_cache_manager
-    from vllm.v1.core.single_type_kv_cache_manager import BlockHashList, BlockPool, KVCacheSpec
-else:
+
+from vllm.v1.core.single_type_kv_cache_manager import BlockHashList, BlockPool, KVCacheBlock, MambaManager
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import KVCacheSpec
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import ManagerConfig
+
+    _original_find_longest_cache_hit = MambaManager.find_longest_cache_hit
     _original_get_num_blocks_to_allocate = MambaManager.get_num_blocks_to_allocate
 
 
@@ -48,6 +54,35 @@ class AscendMambaManager(MambaManager):
                 dcp_world_size=1,
                 pcp_world_size=pcp_world_size,
                 drop_eagle_block=drop_eagle_block,
+            )
+    else:
+
+        @classmethod
+        def find_longest_cache_hit(
+            cls,
+            block_hashes: BlockHashList,
+            max_length: int,
+            kv_cache_group_ids: list[int],
+            block_pool: BlockPool,
+            block_size: int,
+            manager_config: ManagerConfig,
+            alignment_tokens: int,
+            dcp_world_size: int = 1,
+            num_request_tokens: int | None = None,
+        ) -> tuple[list[KVCacheBlock], ...] | tuple[tuple[list[KVCacheBlock], ...], int]:
+            # Mamba recurrent states are replicated across DCP ranks, so
+            # their prefix-cache lookup keeps the ordinary logical
+            # block layout. Only attention groups shard their KV cache for DCP.
+            return _original_find_longest_cache_hit(
+                block_hashes=block_hashes,
+                max_length=max_length,
+                kv_cache_group_ids=kv_cache_group_ids,
+                block_pool=block_pool,
+                block_size=block_size,
+                manager_config=manager_config,
+                alignment_tokens=alignment_tokens,
+                dcp_world_size=1,
+                num_request_tokens=num_request_tokens,
             )
 
     def get_num_blocks_to_allocate(
@@ -114,4 +149,5 @@ class AscendMambaManager(MambaManager):
 if vllm_version_is("0.34.0"):
     single_type_kv_cache_manager.MambaManager = AscendMambaManager
 else:
+    MambaManager.find_longest_cache_hit = AscendMambaManager.__dict__["find_longest_cache_hit"]
     MambaManager.get_num_blocks_to_allocate = AscendMambaManager.get_num_blocks_to_allocate

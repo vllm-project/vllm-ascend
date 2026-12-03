@@ -151,6 +151,16 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
     scheduler.update_from_output(scheduler_output, runner_output)
 
 
+def _capture_encoder_refs_before_update(scheduler, request, captured):
+    update = scheduler._update_after_schedule
+
+    def record(output):
+        captured.append(set(scheduler.encoder_cache_manager.get_cached_input_ids(request)))
+        return update(output)
+
+    return patch.object(scheduler, "_update_after_schedule", side_effect=record)
+
+
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 @pytest.mark.parametrize("path", ["waiting", "running"])
 @pytest.mark.parametrize(

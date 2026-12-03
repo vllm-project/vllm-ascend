@@ -22,6 +22,9 @@ from vllm_ascend.ops.triton.triton_utils import (
     get_vectorcore_num,
     init_device_properties_triton,
 )
+from vllm_ascend.utils import vllm_version_is
+
+_GRAMMAR_BITMASK_BLOCK_SIZE = 8192
 
 
 @triton.jit
@@ -85,12 +88,6 @@ class _ApplyGrammarBitmaskKernelLauncher:
     """Map the upstream logical grid to the Ascend VectorCore launch grid."""
 
     def __getitem__(self, grid):
-        num_masks, num_vocab_blocks = grid
-        total_tasks = num_masks * num_vocab_blocks
-
-        init_device_properties_triton()
-        num_programs = min(get_vectorcore_num(), total_tasks)
-
         def launch(
             logits_ptr,
             logits_stride,
@@ -100,10 +97,20 @@ class _ApplyGrammarBitmaskKernelLauncher:
             bitmask_stride,
             vocab_size,
             MASK_STRIDE,
-            BLOCK_SIZE,
+            BLOCK_SIZE=None,
         ):
+            if vllm_version_is("0.34.0"):
+                assert BLOCK_SIZE is not None
+                num_masks, num_vocab_blocks = grid
+            else:
+                # vLLM main computes the grid with the launcher's block size.
+                BLOCK_SIZE = _GRAMMAR_BITMASK_BLOCK_SIZE
+                num_masks, num_vocab_blocks = grid({"BLOCK_SIZE": BLOCK_SIZE})
             if num_masks == 0:
                 return None
+            total_tasks = num_masks * num_vocab_blocks
+            init_device_properties_triton()
+            num_programs = min(get_vectorcore_num(), total_tasks)
             # Disable MULTIBUFFER to better utilize the UB buffer, which gives
             # a significant performance improvement on A2/A3. It can be enabled
             # again on A5.

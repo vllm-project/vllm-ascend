@@ -248,7 +248,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 block_tables,
                 target_input_buffers,
                 target_attn_groups,
-                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
+                *((kernel_block_sizes,) if kernel_block_sizes is not None else ()),
             )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
@@ -271,6 +271,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
+            if not vllm_version_is("0.34.0") and self.context_kv_only:
+                self.use_flashmla = False
             install_ascend_dflash_input_preparation()
 
     def _prepare_draft_dcp_metadata_inputs(
