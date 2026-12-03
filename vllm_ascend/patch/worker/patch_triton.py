@@ -7,6 +7,7 @@ from vllm.utils.math_utils import next_power_of_2
 
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.layernorm_guard import LayerNormFn
+from vllm_ascend.utils import vllm_version_is
 
 
 def _next_power_of_2(n):
@@ -146,7 +147,14 @@ speculator.gumbel_sample = categorical_sample
 base_speculator.gumbel_sample = categorical_sample
 dspark_speculator.gumbel_sample = categorical_sample
 sampler.gumbel_sample = categorical_sample
-topk_topp_sampler.apply_top_k_top_p_triton = apply_top_k_top_p
+if vllm_version_is("0.34.0"):
+    topk_topp_sampler.apply_top_k_top_p_triton = apply_top_k_top_p
+else:
+    # vLLM #66792 dispatches inside the public wrapper, whose new Triton
+    # implementation supports only CUDA and ROCm. Rebind MRV2's cached imports.
+    topk_topp_sampler.apply_top_k_top_p = apply_top_k_top_p
+    sampler.apply_top_k_top_p = apply_top_k_top_p
+    states.apply_top_k_top_p = apply_top_k_top_p
 structured_outputs._apply_grammar_bitmask_kernel = _apply_grammar_bitmask_kernel
 mamba_utils.precopy_mamba_align_fused_kernel = precopy_mamba_align_fused_kernel
 # This patch may be revisited or reverted once the compiler and Triton Ascend toolkit

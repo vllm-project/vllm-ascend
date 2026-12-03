@@ -6,13 +6,16 @@ from unittest.mock import MagicMock, create_autospec
 
 import pytest
 import torch
-from vllm.v1.worker.gpu.sample import gumbel, sampler
+from vllm.v1.sample.ops import topk_topp_sampler
+from vllm.v1.worker.gpu.sample import gumbel, sampler, states
 from vllm.v1.worker.gpu.spec_decode import speculator as base_speculator
 from vllm.v1.worker.gpu.spec_decode.dspark import speculator as dspark_speculator
 from vllm.v1.worker.gpu.spec_decode.eagle import speculator as eagle_speculator
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.patch.worker import patch_triton
+from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 
 
 @pytest.mark.parametrize(
@@ -35,6 +38,15 @@ def test_gumbel_patch_rebinds_preimported_consumers(monkeypatch, consumer):
     # vLLM-Ascend replaces gumbel_sample with categorical_sample for NPU.
     assert consumer.gumbel_sample is categorical_sample
     stale_gumbel.assert_not_called()
+
+
+def test_top_k_top_p_patch_preserves_platform_dispatch():
+    if vllm_version_is("0.34.0"):
+        assert topk_topp_sampler.apply_top_k_top_p_triton is apply_top_k_top_p
+    else:
+        assert topk_topp_sampler.apply_top_k_top_p is apply_top_k_top_p
+        assert sampler.apply_top_k_top_p is apply_top_k_top_p
+        assert states.apply_top_k_top_p is apply_top_k_top_p
 
 
 def test_dspark_sample_logits_is_not_patched():
