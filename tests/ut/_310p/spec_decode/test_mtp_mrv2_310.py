@@ -239,9 +239,8 @@ class TestMRv2Mtp310(TestBase):
             seq_lens=torch.zeros(num_tokens_padded, dtype=torch.int32),
         )
         speculator.sample_src_positions = torch.tensor([5, 6, 7, 0], dtype=torch.int64)
-        speculator.max_model_len = 128
+        speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
         speculator.max_num_reqs = num_tokens_padded
-        speculator.advance_draft_positions = True
 
         input_batch = SimpleNamespace(seq_lens=torch.tensor([10, 12, 14, 0], dtype=torch.int32))
         num_rejected = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
@@ -270,7 +269,6 @@ class TestMRv2Mtp310(TestBase):
         num_reqs = 2
         speculator = object.__new__(AscendMTPSpeculator310)
         speculator.device = torch.device("cpu")
-        speculator.advance_draft_positions = True
         speculator.current_draft_step = torch.zeros(1, dtype=torch.int32)
         speculator.idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
         speculator.draft_tokens = torch.full((num_reqs, 3), -1, dtype=torch.int32)
@@ -335,7 +333,6 @@ class TestMRv2Mtp310(TestBase):
         num_reqs = 2
         speculator = object.__new__(AscendMTPSpeculator310)
         speculator.device = torch.device("cpu")
-        speculator.advance_draft_positions = True
         speculator.current_draft_step = torch.zeros(1, dtype=torch.int32)
         speculator.idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
         speculator.input_buffers = SimpleNamespace(
