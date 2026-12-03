@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import subprocess
+import sys
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -198,7 +201,8 @@ def test_async_h2d_stager_alignment_overlap_growth_and_same_step_overflow(npu_st
     assert npu_stream_env.trace.index(("h2d-0", "wait_stream", "compute")) < npu_stream_env.trace.index(
         ("enter", "h2d-0")
     )
-    assert ("record_stream", "h2d-0") in npu_stream_env.trace
+    # Steady-state slot slabs are owned persistently; no per-step record_stream overhead.
+    assert ("record_stream", "h2d-0") not in npu_stream_env.trace
     assert ("h2d-0", "record", stager._slots[0].dma_done_event.name) in npu_stream_env.trace
     assert ("compute", "wait_event", stager._slots[0].dma_done_event.name) in npu_stream_env.trace
 
@@ -213,12 +217,13 @@ def test_async_h2d_stager_alignment_overlap_growth_and_same_step_overflow(npu_st
     assert torch.equal(views1[0], torch.tensor([1, 4], dtype=torch.int64))
     assert torch.equal(views0[0], torch.tensor([5, 2, 9], dtype=torch.int64))
     assert not any(ev[0] == "host" for ev in npu_stream_env.trace)
+    assert ("record_stream", "h2d-0") not in npu_stream_env.trace
     assert npu_stream_env.trace.index(("h2d-0", "wait_stream", "compute")) < npu_stream_env.trace.index(
         ("enter", "h2d-0")
     )
     stager.retire_active_step()
 
-    # Step 2 steady-state reuse of slot 0: NO wait_stream, syncs dma_done on host & fences consumer_done on device.
+    # Step 2 steady-state reuse of slot 0: NO wait_stream, NO record_stream, device-side consumer fence.
     npu_stream_env.trace.clear()
     idx2 = np.array([7, 8], dtype=np.int64)
     with stager.step_scope():
@@ -227,16 +232,19 @@ def test_async_h2d_stager_alignment_overlap_growth_and_same_step_overflow(npu_st
     assert ("host", "sync", stager._slots[0].dma_done_event.name) in npu_stream_env.trace
     assert ("host", "sync", stager._slots[0].consumer_done_event.name) not in npu_stream_env.trace
     assert ("h2d-0", "wait_stream", "compute") not in npu_stream_env.trace
+    assert ("record_stream", "h2d-0") not in npu_stream_env.trace
     assert ("h2d-0", "wait_event", stager._slots[0].consumer_done_event.name) in npu_stream_env.trace
     stager.retire_active_step()
 
-    # Dynamic growth exceeds 512B initial slab and re-fences the newly allocated slab once on compute_stream.
+    # Dynamic growth exceeds 512B initial slab: records h2d_stream before dropping old slab,
+    # and re-fences the newly allocated slab once on compute_stream.
     npu_stream_env.trace.clear()
     big = np.arange(300, dtype=np.int32)
     with stager.step_scope():
         grown = stager.stage_arrays([big], [torch.int32])
     assert torch.equal(grown[0], torch.arange(300, dtype=torch.int32))
     assert stager._slots[1].capacity >= 1200
+    assert ("record_stream", "h2d-0") in npu_stream_env.trace
     assert npu_stream_env.trace.index(("h2d-0", "wait_stream", "compute")) < npu_stream_env.trace.index(
         ("enter", "h2d-0")
     )
@@ -257,13 +265,14 @@ def test_async_h2d_stager_alignment_overlap_growth_and_same_step_overflow(npu_st
     assert torch.equal(call3, torch.tensor([55, 66], dtype=torch.int64))
     stager.retire_active_step()
 
-    # close() synchronizes both pending DMA and pending consumer events.
+    # close() synchronizes pending DMA/consumer events and calls record_stream(h2d) before dropping slabs.
     slot0_dma = stager._slots[0].dma_done_event
     slot0_cons = stager._slots[0].consumer_done_event
     npu_stream_env.trace.clear()
     stager.close()
     assert ("host", "sync", slot0_dma.name) in npu_stream_env.trace
     assert ("host", "sync", slot0_cons.name) in npu_stream_env.trace
+    assert ("record_stream", "h2d-0") in npu_stream_env.trace
     assert stager._slots == []
 
 
@@ -294,24 +303,31 @@ def test_real_uva_pool_growth_staged_write_and_real_uva_noop(monkeypatch, cpu_uv
         grown = pool.copy_to_uva(np.arange(10, dtype=np.int64))
     assert grown.tolist() == list(range(10))
     assert ("host", "sync", slot1_dma_evt.name) in cpu_uva_env.trace
+    assert ("record_stream", "h2d-0") in cpu_uva_env.trace
     assert ("record_stream", "compute") in cpu_uva_env.trace
     assert cpu_uva_env.trace.index(("h2d-0", "wait_stream", "compute")) < cpu_uva_env.trace.index(("enter", "h2d-0"))
     stager.retire_active_step()
 
-    # Step 3 steady-state reuse of already-fenced slot 0 uses wait_event (no wait_stream).
+    # Step 3 steady-state reuse of already-fenced slot 0 uses wait_event (no wait_stream, no record_stream).
     cpu_uva_env.trace.clear()
     with stager.step_scope():
         reused = pool.copy_to_uva(np.array([7, 8, 9], dtype=np.int64))
     assert reused.tolist() == [7, 8, 9]
     assert ("h2d-0", "wait_stream", "compute") not in cpu_uva_env.trace
+    assert ("record_stream", "h2d-0") not in cpu_uva_env.trace
     stager.retire_active_step()
 
-    # Real StagedWriteTensor.apply_write() offloads all 4 UvaBufferPool uploads onto h2d_stream.
+    # Real StagedWriteTensor.apply_write() offloads all 4 UvaBufferPool uploads onto h2d_stream
+    # coalesced behind ONE dma_event record and ONE compute_stream wait strictly before the kernel.
     captured_kernel_args: list[tuple[Any, ...]] = []
 
     class _FakeKernel:
         def __getitem__(self, _grid):
-            return lambda *args, **kwargs: captured_kernel_args.append(args)
+            def _launch(*args, **kwargs):
+                cpu_uva_env.trace.append(("compute", "kernel", "_apply_write_kernel"))
+                captured_kernel_args.append(args)
+
+            return _launch
 
     monkeypatch.setattr(buffer_utils, "_apply_write_kernel", _FakeKernel())
     swt = buffer_utils.StagedWriteTensor((4, 8), torch.int32, device=torch.device("cpu"), max_concurrency=2)
@@ -327,6 +343,37 @@ def test_real_uva_pool_growth_staged_write_and_real_uva_noop(monkeypatch, cpu_uv
     assert contents_uva.tolist() == [11, 22, 33, 44, 55]
     assert cu_lens_uva.tolist() == [3, 5]
     assert sum(1 for ev in cpu_uva_env.trace if ev == ("enter", "h2d-0")) == 4
+    assert sum(1 for ev in cpu_uva_env.trace if ev[0] == "h2d-0" and ev[1] == "record") == 1
+    wait_indices = [i for i, ev in enumerate(cpu_uva_env.trace) if ev[0] == "compute" and ev[1] == "wait_event"]
+    kernel_idx = cpu_uva_env.trace.index(("compute", "kernel", "_apply_write_kernel"))
+    assert len(wait_indices) == 1 and wait_indices[0] < kernel_idx
+    assert ("record_stream", "h2d-0") not in cpu_uva_env.trace
+    stager.retire_active_step()
+
+    # Second steady-state apply_write (after filling slot 1) dedupes consumer wait_event across all 4 pools.
+    for val in ([66], [77]):
+        swt.stage_write(0, 0, val)
+        cpu_uva_env.trace.clear()
+        with stager.step_scope():
+            swt.apply_write()
+        stager.retire_active_step()
+    assert sum(1 for ev in cpu_uva_env.trace if ev[0] == "h2d-0" and ev[1] == "wait_event") == 1
+    assert sum(1 for ev in cpu_uva_env.trace if ev[0] == "compute" and ev[1] == "wait_event") == 1
+    assert ("record_stream", "h2d-0") not in cpu_uva_env.trace
+
+    # Mid-batch CPU overwrite of a deferred buffer flushes batch DMA before host sync (zero race).
+    b0 = cast(patch_uva.UvaBufferWrapper, pool._uva_bufs[0])
+    cpu_uva_env.trace.clear()
+    with stager.step_scope(), stager.batch_uva_flushes():
+        b0.np[:2] = [100, 200]
+        _ = b0.uva(2)
+        assert not any(ev[0] == "compute" and ev[1] == "wait_event" for ev in cpu_uva_env.trace)
+        b0.np[:2] = [300, 400]
+        # Overwrite triggered flush_batched_uva -> dma record + compute wait + host sync.
+        assert any(ev[0] == "h2d-0" and ev[1] == "record" for ev in cpu_uva_env.trace)
+        assert any(ev[0] == "host" and ev[1] == "sync" for ev in cpu_uva_env.trace)
+        out_after = b0.uva(2)
+    assert out_after.tolist() == [300, 400]
     stager.retire_active_step()
 
     # Real UVA buffer (_use_real_uva=True) stays a complete no-op inside step_scope().
@@ -354,12 +401,15 @@ def test_real_uva_backed_tensor_cross_step_and_external_fences(cpu_uva_env):
     e0 = stager._last_step_consumer_event
     assert e0 is not None and buf0._consumer_done_event is e0
 
-    # Step 1 (ZOS): NO flush on `backed` (compute reads backed.gpu == buf0._uva), retires E1.
+    # Step 1 (ZOS active step): stages arrays but NO flush on `backed` (compute reads backed.gpu == buf0._uva),
+    # retires pre-allocated ring event E1 (zero new Event allocation).
+    events_before_step1 = len(cpu_uva_env.events)
     with stager.step_scope():
-        pass
+        stager.stage_arrays([np.array([1, 2], dtype=np.int32)], [torch.int32])
     stager.retire_active_step()
     e1 = stager._last_step_consumer_event
     assert e1 is not None and e1 is not e0
+    assert len(cpu_uva_env.events) == events_before_step1
 
     # Step 2 (ZOS): flushes buf1; rotating away from buf0 stamps buf0 with E1 (Step 1's reader fence).
     backed.np[:4] = [5, 6, 7, 8]
@@ -376,6 +426,22 @@ def test_real_uva_backed_tensor_cross_step_and_external_fences(cpu_uva_env):
     assert out3.tolist() == [9, 10, 11, 12]
     assert ("h2d-0", "wait_event", e1.name) in cpu_uva_env.trace
     assert ("h2d-0", "wait_event", e0.name) not in cpu_uva_env.trace
+    stager.retire_active_step()
+
+    # Idle step_scope (zero staging, zero UVA flush) retires with 0 Event alloc/record
+    # and forces a safe compute_stream fence when buf0 later rotates and reuses.
+    cpu_uva_env.trace.clear()
+    events_before_idle = len(cpu_uva_env.events)
+    with stager.step_scope():
+        pass
+    stager.retire_active_step()
+    assert cpu_uva_env.trace == []
+    assert len(cpu_uva_env.events) == events_before_idle
+    assert stager._last_step_consumer_event is None
+    backed.np[:4] = [13, 14, 15, 16]
+    with stager.step_scope():
+        backed.copy_to_uva(4)
+    assert buf0._needs_compute_stream_wait is True
     stager.retire_active_step()
 
     # Intervening non-ZOS flush sets _needs_compute_stream_wait; next ZOS flush waits compute_stream.
@@ -474,7 +540,10 @@ def _make_prepare_runner(enable_zos: bool, *, adaptive: bool = False, use_pp: bo
         num_computed_tokens_np=np.zeros(8, dtype=np.int32),
         num_computed_tokens=SimpleNamespace(gpu=torch.zeros(8, dtype=torch.int32)),
         all_token_ids=SimpleNamespace(gpu=torch.zeros((8, 64), dtype=torch.int32)),
-        prefill_len=SimpleNamespace(gpu=torch.tensor([0, 0, 16, 0, 0, 12, 0, 0], dtype=torch.int32)),
+        prefill_len=SimpleNamespace(
+            gpu=torch.tensor([0, 0, 16, 0, 0, 12, 0, 0], dtype=torch.int32),
+            np=np.array([0, 0, 16, 0, 0, 12, 0, 0], dtype=np.int32),
+        ),
         next_prefill_tokens=torch.zeros((1, 8), dtype=torch.int32),
         last_sampled_tokens=torch.zeros((8, 1), dtype=torch.int64),
         draft_tokens=torch.zeros((8, 1), dtype=torch.int64),
@@ -486,14 +555,16 @@ def _make_prepare_runner(enable_zos: bool, *, adaptive: bool = False, use_pp: bo
 
 
 @pytest.mark.parametrize(
-    ("enable_zos", "cg_mode", "has_drafts", "adaptive", "use_pp", "expect_staged"),
+    ("enable_zos", "cg_mode", "has_drafts", "adaptive", "use_fia", "use_pp", "expect_staged"),
     [
-        (True, CUDAGraphMode.NONE, False, False, False, True),
-        (True, CUDAGraphMode.PIECEWISE, True, False, False, True),
-        (True, CUDAGraphMode.FULL, False, False, False, False),
-        (True, CUDAGraphMode.NONE, True, True, False, False),
-        (True, CUDAGraphMode.NONE, False, False, True, False),
-        (False, CUDAGraphMode.NONE, False, False, False, False),
+        (True, CUDAGraphMode.NONE, False, False, False, False, True),
+        (True, CUDAGraphMode.PIECEWISE, True, False, False, False, True),
+        (True, CUDAGraphMode.FULL, False, False, False, False, False),
+        # Adaptive verification configured with zero drafts (adaptive_verification_active=False) still uses ZOS H2D.
+        (True, CUDAGraphMode.NONE, False, True, True, False, True),
+        (True, CUDAGraphMode.NONE, True, True, False, False, False),
+        (True, CUDAGraphMode.NONE, False, False, False, True, False),
+        (False, CUDAGraphMode.NONE, False, False, False, False, False),
     ],
 )
 def test_prepare_inputs_prefill_zos_h2d_routing_and_stable_query_start_loc(
@@ -503,10 +574,12 @@ def test_prepare_inputs_prefill_zos_h2d_routing_and_stable_query_start_loc(
     cg_mode,
     has_drafts,
     adaptive,
+    use_fia,
     use_pp,
     expect_staged,
 ):
     runner = _make_prepare_runner(enable_zos, adaptive=adaptive, use_pp=use_pp)
+    runner.use_fia = use_fia
     async_copy_calls: list[int] = []
 
     def fake_async_copy(data, device=None, out=None, dtype=None):
@@ -819,3 +892,225 @@ def test_execute_model_and_sample_tokens_prefill_zos_lifecycle_and_retirement(mo
     runner._shared_engram_parent_stopped = True
     runner.shutdown()
     assert stager._slots == []
+
+
+def test_prefill_zos_idle_retire_event_ring_reuse_and_full_decode_bypass(monkeypatch, cpu_uva_env):
+    stager = AsyncH2DBatchStager(torch.device("cpu"), max_concurrency=2)
+    pool = buffer_utils.UvaBufferPool(4, torch.int32, max_concurrency=2)
+    ring_size = len(stager._consumer_event_ring)
+    assert ring_size == stager.max_concurrency + 2
+
+    # 1. Idle step_scope cycles without staging/UVA flushes perform 0 Event allocs and 0 stream calls.
+    events_after_init = len(cpu_uva_env.events)
+    cpu_uva_env.trace.clear()
+    for _ in range(5):
+        with stager.step_scope():
+            pass
+        stager.retire_active_step()
+    assert len(cpu_uva_env.events) == events_after_init
+    assert cpu_uva_env.trace == []
+
+    # 2. Active steps wrap the pre-allocated consumer-event ring multiple times with 0 new Event allocs
+    #    after each pool buffer allocates its one-time _owned_dma_event.
+    for step in range(2):
+        with stager.step_scope():
+            pool.copy_to_uva(np.array([step, step + 1], dtype=np.int32))
+        stager.retire_active_step()
+    events_steady = len(cpu_uva_env.events)
+    seen_consumer_events: list[Any] = []
+    for step in range(ring_size * 2 + 1):
+        with stager.step_scope():
+            pool.copy_to_uva(np.array([step, step + 1], dtype=np.int32))
+        stager.retire_active_step()
+        seen_consumer_events.append(stager._last_step_consumer_event)
+    assert len(cpu_uva_env.events) == events_steady
+    assert set(seen_consumer_events) == set(stager._consumer_event_ring)
+
+    ring_names = [evt.name for evt in stager._consumer_event_ring]
+    cpu_uva_env.trace.clear()
+    stager.close()
+    for name in ring_names:
+        assert ("host", "sync", name) in cpu_uva_env.trace
+    assert stager._consumer_event_ring == []
+
+    # 3. FULL_DECODE_ONLY pure decode steps bypass step_scope() & UVA offload at zero NPU/event cost,
+    #    while prefill/chunked-prefill steps activate step_scope() and fence safely on return.
+    runner = _make_prepare_runner(enable_zos=True)
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    runner.is_pooling_model = False
+    runner.is_last_pp_rank = True
+    runner.debugger = None
+    runner._debugger_started = False
+    runner.kvpp = SimpleNamespace(complete_forward=lambda: None)
+    runner.model_state = SimpleNamespace(
+        kvpp_is_dummy_run=False,
+        finish_execution=MagicMock(),
+        num_new_sampled_tokens_per_step=1,
+    )
+    runner.prompt_logprobs_worker = None
+    runner.execute_model_state = None
+    runner.dcp_size = 1
+    monkeypatch.setattr(runner_mod, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(runner_mod, "should_skip_allreduce_across_dp_group", lambda _cfg: False)
+    monkeypatch.setattr(runner_mod, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(runner_mod, "d2h_retire", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "_maybe_send_draft_kv", lambda *a, **kw: None)
+
+    backed = buffer_utils.UvaBackedTensor(4, torch.int32, max_concurrency=2)
+    step_active_log: list[bool] = []
+    capture_checks = [0]
+    orig_is_capturing = torch.npu.is_current_stream_capturing
+
+    def _counting_capturing():
+        capture_checks[0] += 1
+        return orig_is_capturing()
+
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", _counting_capturing)
+
+    def _fake_exec(self, _sched, *a, **kw):
+        step_active_log.append(patch_uva.get_active_h2d_stager() is self._prefill_zos)
+        backed.np[:2] = [1, 2]
+        backed.copy_to_uva(2)
+        return None
+
+    monkeypatch.setattr(GPUModelRunner, "execute_model", _fake_exec)
+
+    # Prefill step (new request): activates step_scope() and offloads UVA flush onto h2d_stream.
+    prefill_sched = SimpleNamespace(
+        total_num_scheduled_tokens=8,
+        num_scheduled_tokens={"r0": 8},
+        scheduled_new_reqs=[SimpleNamespace(req_id="r0")],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+        scheduled_spec_decode_tokens={},
+    )
+    runner.execute_model(prefill_sched)
+    assert runner._prefill_zos is not None
+    runner._prefill_zos.retire_active_step()
+    assert step_active_log == [True]
+
+    # Pure FULL-graph decode step: bypasses step_scope(), zero h2d offload, zero Event alloc/record, zero capture check.
+    decode_sched = SimpleNamespace(
+        total_num_scheduled_tokens=1,
+        num_scheduled_tokens={"r0": 1},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=["r0"], num_computed_tokens=[16]),
+        scheduled_spec_decode_tokens={},
+    )
+    cpu_uva_env.trace.clear()
+    events_before_decode = len(cpu_uva_env.events)
+    capture_checks[0] = 0
+    runner.execute_model(decode_sched)
+    runner._prefill_zos.retire_active_step()
+    assert step_active_log == [True, False]
+    assert len(cpu_uva_env.events) == events_before_decode
+    assert capture_checks[0] == 0
+    assert cpu_uva_env.trace == []
+
+    # Chunked-prefill continuation (computed=8 < prefill_len=16, 2 new tokens): re-activates step_scope() safely.
+    chunk_sched = SimpleNamespace(
+        total_num_scheduled_tokens=2,
+        num_scheduled_tokens={"r0": 2},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=["r0"], num_computed_tokens=[8]),
+        scheduled_spec_decode_tokens={},
+    )
+    cpu_uva_env.trace.clear()
+    runner.execute_model(chunk_sched)
+    assert step_active_log == [True, False, True]
+    assert (runner._prefill_zos.h2d_stream.name, "wait_stream", "compute") in cpu_uva_env.trace
+    runner._prefill_zos.close()
+
+
+def test_prefill_zos_fused_staged_writer_coalescing(monkeypatch, cpu_uva_env):
+    stager = AsyncH2DBatchStager(torch.device("cpu"), max_concurrency=2)
+
+    class _FakeKernel:
+        def __getitem__(self, _grid):
+            return lambda *args, **kwargs: cpu_uva_env.trace.append(("compute", "kernel", "_apply_write_kernel"))
+
+    monkeypatch.setattr(buffer_utils, "_apply_write_kernel", _FakeKernel())
+    t0 = buffer_utils.StagedWriteTensor((4, 8), torch.int32, device=torch.device("cpu"), max_concurrency=2)
+    t1 = buffer_utils.StagedWriteTensor((4, 8), torch.int32, device=torch.device("cpu"), max_concurrency=2)
+    writer = buffer_utils.FusedStagedWriter(torch.device("cpu"), max_writes=8, max_concurrency=2)
+    ptrs = torch.zeros(2, dtype=torch.int64)
+    strides = torch.tensor([8, 8], dtype=torch.int64)
+
+    for step in range(3):
+        t0.stage_write(0, 0, [step + 1, step + 2])
+        t1.stage_write(1, 0, [step + 3])
+        cpu_uva_env.trace.clear()
+        with stager.step_scope():
+            writer.apply([t0, t1], ptrs, strides)
+        stager.retire_active_step()
+        assert sum(1 for ev in cpu_uva_env.trace if ev == ("enter", "h2d-0")) == 5
+        assert sum(1 for ev in cpu_uva_env.trace if ev[0] == "h2d-0" and ev[1] == "record") == 1
+        wait_indices = [i for i, ev in enumerate(cpu_uva_env.trace) if ev[0] == "compute" and ev[1] == "wait_event"]
+        kernel_idx = cpu_uva_env.trace.index(("compute", "kernel", "_apply_write_kernel"))
+        assert len(wait_indices) == 1 and wait_indices[0] < kernel_idx
+        assert ("record_stream", "h2d-0") not in cpu_uva_env.trace
+    # On step 2 (steady-state slot 0 reuse), consumer wait_event is deduplicated to 1 across all 5 pools.
+    assert sum(1 for ev in cpu_uva_env.trace if ev[0] == "h2d-0" and ev[1] == "wait_event") == 1
+    stager.close()
+
+
+def test_worker_v2_utils_and_model_runner_fresh_import_without_patch_worker():
+    repo_root = Path(__file__).resolve().parents[4]
+    code = "\n".join(
+        [
+            "import importlib.util, sys, types",
+            "from unittest.mock import MagicMock",
+            f"sys.path.insert(0, {str(repo_root)!r})",
+            "def _stub(name, is_pkg=False):",
+            "    mod = types.ModuleType(name)",
+            "    mod.__spec__ = importlib.util.spec_from_loader(name, loader=None)",
+            "    if is_pkg:",
+            "        mod.__path__ = []",
+            "    mod.__getattr__ = lambda _attr: MagicMock()",
+            "    sys.modules.setdefault(name, mod)",
+            "    return mod",
+            "tr = MagicMock()",
+            "tr.driver.active.utils.get_device_properties.return_value = {'num_aic': 8, 'num_vectorcore': 8}",
+            "sys.modules.setdefault('triton.runtime', tr)",
+            "tn = _stub('torch_npu', True)",
+            "tn.npu = MagicMock()",
+            "tn._C = MagicMock()",
+            "tn.npu_fusion_attention = MagicMock()",
+            "tn.npu_format_cast = MagicMock()",
+            "sys.modules.setdefault('torch_npu._C', tn._C)",
+            "sys.modules.setdefault('torch_npu._C._distributed_c10d', tn._C._distributed_c10d)",
+            "_stub('torch_npu.op_plugin', True)",
+            "_stub('torch_npu.op_plugin.atb', True)",
+            "_stub('torch_npu.op_plugin.atb._atb_ops')",
+            "_stub('torch_npu.profiler')",
+            "_stub('acl', True)",
+            "_stub('acl.rt')",
+            "_stub('fla_npu', True)",
+            "_stub('fla_npu.ops', True)",
+            "_stub('fla_npu.ops.ascendc')",
+            "_stub('mooncake.engine')",
+            "bi = _stub('vllm_ascend._build_info')",
+            "bi.__device_type__ = 'A2'",
+            "import torch",
+            "torch.npu = getattr(torch, 'npu', MagicMock())",
+            "torch.npu.is_available = MagicMock(return_value=False)",
+            "torch.npu.get_device_name = MagicMock(return_value='Ascend910B')",
+            "sys.modules.setdefault('torch.npu', torch.npu)",
+            "assert 'vllm_ascend.patch.worker' not in sys.modules",
+            "import vllm_ascend.worker.v2.utils as utils_mod",
+            "assert hasattr(utils_mod, 'communicator_switch')",
+            "assert hasattr(utils_mod, 'AsyncH2DBatchStager')",
+            "assert 'vllm_ascend.patch.worker' not in sys.modules",
+            "import vllm_ascend.worker.v2.model_runner as runner_mod",
+            "assert hasattr(runner_mod, 'NPUModelRunner')",
+            "assert 'vllm_ascend.patch.worker' not in sys.modules",
+            "import vllm_ascend.patch.worker.patch_uva as patch_uva",
+            "assert hasattr(patch_uva, 'get_active_h2d_stager')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Fresh import failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
