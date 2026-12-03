@@ -46,7 +46,10 @@ if not vllm_version_is("0.34.0"):
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.attention.gdn_attn_builder import (
+    AscendGDNAttentionMetadataBuilder,
+    set_current_batch_req_ids,
+)
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -416,6 +419,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         # Same wiring as default.py: rebuild the per-group table each step and feed the
         # xlite adapter's per-group consumer via the build-time callback.
         self._decoder_replay_common_metadata = {}
+        # The GDN attention metadata cache keys on the request identity. Always
+        # publish it, clearing any previous value when the batch does not carry
+        # ids so stale identity can never outlive its batch.
+        req_ids = getattr(input_batch, "req_ids", None)
+        set_current_batch_req_ids(None if req_ids is None else req_ids[: input_batch.num_reqs])
         pcp_manager = getattr(self, "pcp_manager", None)
         pcp_context = None
         if pcp_manager is not None and self._uses_global_mamba_pcp() and pcp_manager.is_target_attn_groups(attn_groups):
