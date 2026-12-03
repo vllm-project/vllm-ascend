@@ -265,6 +265,33 @@ def _external_hits(prefill_port: int) -> float:
     return sum(_metrics(prefill_port).get(name, 0.0) for name in HITS_METRICS)
 
 
+def _local_hits(prefill_port: int) -> float:
+    return sum(_metrics(prefill_port).get(name, 0.0) for name in LOCAL_HITS_METRICS)
+
+
+def _wait_for_delta(
+    reader: Any,
+    baseline: float,
+    expected: float,
+    *,
+    timeout: float = 60.0,
+    interval: float = 2.0,
+) -> float:
+    """Poll a cumulative metric until its delta reaches *expected*.
+
+    The api-server's Prometheus gauges update asynchronously with the engine
+    stats cadence, so a delta read right after a request returns may still be
+    stale; poll until the delta converges (or the timeout expires, which the
+    caller turns into an assertion failure with the stale value).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        delta = reader() - baseline
+        if delta >= expected or time.monotonic() >= deadline:
+            return delta
+        time.sleep(interval)
+
+
 def _draft_count(decode_port: int) -> float:
     return _metrics(decode_port).get("vllm:spec_decode_num_drafts_total", 0.0)
 
@@ -354,26 +381,27 @@ def _assert_hit_sequence(dep: SimpleNamespace, prompt_ids: list[int], disjoint_i
 
     # R2: first hit must report exactly the lcm-aligned hit-token count.
     text_r2 = _proxy_text(dep, prompt_ids, max_tokens=16)
-    hits_r2 = _external_hits(dep.prefill_port)
-    assert hits_r2 - hits_r1 == EXPECTED_HIT_TOKENS, (
-        f"[{tag} R2] external hit tokens {hits_r2 - hits_r1:.0f} != expected {EXPECTED_HIT_TOKENS}"
+    delta_r2 = _wait_for_delta(lambda: _external_hits(dep.prefill_port), hits_r1, EXPECTED_HIT_TOKENS)
+    assert delta_r2 == EXPECTED_HIT_TOKENS, (
+        f"[{tag} R2] external hit tokens {delta_r2:.0f} != expected {EXPECTED_HIT_TOKENS}"
     )
     assert _extract_answer(text_r2, f"{tag} R2") == POOL_SECRET
 
     # R3: a repeated hit must not decay.
     text_r3 = _proxy_text(dep, prompt_ids, max_tokens=16)
-    hits_r3 = _external_hits(dep.prefill_port)
-    assert hits_r3 - hits_r2 == EXPECTED_HIT_TOKENS, (
-        f"[{tag} R3] external hit tokens {hits_r3 - hits_r2:.0f} != expected {EXPECTED_HIT_TOKENS}"
+    hits_r2 = hits_r1 + delta_r2
+    delta_r3 = _wait_for_delta(lambda: _external_hits(dep.prefill_port), hits_r2, EXPECTED_HIT_TOKENS)
+    assert delta_r3 == EXPECTED_HIT_TOKENS, (
+        f"[{tag} R3] external hit tokens {delta_r3:.0f} != expected {EXPECTED_HIT_TOKENS}"
     )
     assert _extract_answer(text_r3, f"{tag} R3") == POOL_SECRET
 
-    # R4: a disjoint prompt must not hit (key isolation).
+    # R4: a disjoint prompt must not hit (key isolation). R2/R3 already
+    # converged, so any further increment belongs to this round.
+    hits_r3 = hits_r2 + delta_r3
     text_r4 = _proxy_text(dep, disjoint_ids, max_tokens=16)
-    hits_r4 = _external_hits(dep.prefill_port)
-    assert hits_r4 - hits_r3 == 0, (
-        f"[{tag} R4] isolation failed: disjoint prompt hit {hits_r4 - hits_r3:.0f} external tokens"
-    )
+    delta_r4 = _wait_for_delta(lambda: _external_hits(dep.prefill_port), hits_r3, expected=1e9, timeout=6.0)
+    assert delta_r4 == 0, f"[{tag} R4] isolation failed: disjoint prompt hit {delta_r4:.0f} external tokens"
     assert _extract_answer(text_r4, f"{tag} R4") == CONTROL_SECRET
 
 
@@ -381,12 +409,13 @@ def _assert_control_hit(dep: SimpleNamespace, prompt_ids: list[int]) -> None:
     """The control leg's prefiller must serve the prefix from local cache."""
     tag = "dsv4-pd-control"
     _proxy_text(dep, prompt_ids, max_tokens=16)
-    before = sum(_metrics(dep.prefill_port).get(name, 0.0) for name in LOCAL_HITS_METRICS)
+    before = _local_hits(dep.prefill_port)
     text = _proxy_text(dep, prompt_ids, max_tokens=16)
-    after = sum(_metrics(dep.prefill_port).get(name, 0.0) for name in LOCAL_HITS_METRICS)
-    assert after - before > 0, (
-        f"CONTROL_DEFECT: control leg got no local prefix-cache hit ({after - before:.0f} tokens)"
-    )
+    delta = _wait_for_delta(lambda: _local_hits(dep.prefill_port), before, expected=1)
+    if delta <= 0:
+        exposed = {name: value for name, value in _metrics(dep.prefill_port).items() if "cache" in name}
+        print(f"[{tag}] cache metrics exposed by the prefiller: {exposed}", flush=True)
+    assert delta > 0, f"CONTROL_DEFECT: control leg got no local prefix-cache hit ({delta:.0f} tokens)"
     assert _extract_answer(text, tag) == POOL_SECRET
 
 
