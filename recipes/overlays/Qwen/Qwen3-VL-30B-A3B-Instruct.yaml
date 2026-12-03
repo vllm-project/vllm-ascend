@@ -3,6 +3,7 @@
 variants:
   ascend_bf16:
     model_id: Qwen/Qwen3-VL-30B-A3B-Instruct
+    hub: modelscope
     label: BF16 (Ascend A3)
     precision: bf16
     vram_minimum_gb: 72
@@ -16,6 +17,8 @@ variants:
       - --data-parallel-size
       - '1'
       - --enable-expert-parallel
+      - --served-model-name
+      - qwen3-vl-30b
       - --seed
       - '1024'
       - --max-num-seqs
@@ -36,13 +39,14 @@ variants:
       - --additional-config
       - '{"enable_fused_mc2":1}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       HCCL_BUFFSIZE: '1024'
       HCCL_OP_EXPANSION_MODE: AIV
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.23.0-a3
+        docker_serve_command: vllm serve
+        docker_shm_size: 512g
 meta:
   hardware:
     ascend_910c: verified
