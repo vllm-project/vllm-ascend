@@ -22,12 +22,30 @@
 
 ## 调度配置
 
+### 可选量化诊断
+
+服务脚本默认关闭每次前向的额外数值诊断。使用
+`python tools/serve_vq2a8.py --model "$MODEL" --enable-quantization-checks`
+开启输出 NaN/Inf、输入及路由状态汇总检查，并在 runner 中检查每层 validity。
+该参数编码为 `--additional-config '{"vq2a8":{"enable_quantization_checks":true}}'`，
+直接使用 `vllm serve` 时也可传入此配置。选项必须是布尔值，并在建模前固定；切换需重启服务。
+
+关闭时不扫描有效输出，也不归约或同步读取每层 validity；
+同一个 `_finish_full_ffn_kernel` 根据编译期常量仅清理 padding 后提前返回，不分配诊断
+scratch，也不启动后续 validity 归约。v0.5 的单输出 FFN 消费完整 launch counts，
+因此 MC2 已量化输入仍执行 `_prepare_routed_quantized_kernel`，将无效行清零并设置中性 scale。
+`_prefill_metadata_kernel` 仍生成安全
+counts 和有效行摘要；在容量可证明不会溢出时用普通求和，开启诊断时保留分段溢出检查。
+正常 BF16 激活量化、路由边界与启动/加载校验仍保留。此模式不承诺发现额外诊断所覆盖的
+非有限值，异常可能沿后续模型计算传播。
+该选择记录在启动记录的 `serving_config.enable_quantization_checks` 中。
+
 直接使用 `vllm serve` 或 `tools/serve_vq2a8.py` 时，可通过 `--async-scheduling` 配置异步调度，
 或通过 `--no-async-scheduling` 配置同步调度。VQ2A8 配置校验不再拒绝异步调度。
 启动器默认同步，显式传入 `--async-scheduling` 后会将该参数传给 vLLM，
 并在运行记录的 `serving_config.async_scheduling` 中保存实际选择。
 
-MRV2 在 DP1 的生成路径中，将每轮 validity 在设备侧汇总到独立快照，
+开启量化诊断后，MRV2 在 DP1 的生成路径中，将每轮 validity 在设备侧汇总到独立快照，
 通过 TP 组归约覆盖非输出 rank，再异步拷回 CPU。同步与异步调度都接入原生异步输出，
 复用其 copy event，在原生 `get_output()` 完成后检查状态，再交付结果。
 状态复制先于原生输出复制排入同一条 copy stream，不再为快照单独创建同步事件。
@@ -109,7 +127,8 @@ source "$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env
 ## 完整 FFN 框架开销优化
 
 框架复用 MoE 分发/合并与通信，按逻辑专家顺序存储权重，减少额外 gather/inverse 和归位复制。
-设备侧仍保留路由、padding、非有限输入和输出检查；各 layer、stream、图桶不共享可变工作区。
+设备侧保留路由边界与 padding 处理；额外非有限值及 validity 诊断由上述开关控制。
+各 layer、stream、图桶不共享可变工作区。
 
 ## 共享专家 SwiGLU 量化融合
 

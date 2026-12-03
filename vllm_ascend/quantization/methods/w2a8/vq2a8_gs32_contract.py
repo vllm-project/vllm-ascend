@@ -11,9 +11,12 @@ def validate_gs32_options(options):
     """The packaged grouped FFN has no independently selected runtime backend."""
     if not isinstance(options, dict):
         raise ValueError("VQ2A8 options must be an object.")
-    if options:
+    if "enable_quantization_checks" in options and type(options["enable_quantization_checks"]) is not bool:
+        raise ValueError("enable_quantization_checks must be a boolean.")
+    unsupported = set(options) - {"enable_quantization_checks"}
+    if unsupported:
         raise ValueError(
-            f"Removed or unsupported VQ2A8 options: {', '.join(sorted(options))}. "
+            f"Removed or unsupported VQ2A8 options: {', '.join(sorted(unsupported))}. "
             "Use --quantization vq2a8 with the packaged Ascend operator; "
             "select eager/graphs using enforce_eager and compilation_config."
         )

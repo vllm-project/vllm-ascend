@@ -55,7 +55,7 @@ class FullNative(CpuNative):
         return output
 
 
-def make_bank(monkeypatch, execution="full_graph", experts=(0, 1, 2), capacity=384):
+def make_bank(monkeypatch, execution="full_graph", experts=(0, 1, 2), capacity=384, enable_quantization_checks=True):
     fields = {
         name: torch.empty(0)
         for name in ("gate_weight", "gate_table", "gate_row_scale", "down_weight", "down_table", "down_row_scale")
@@ -94,12 +94,34 @@ def make_bank(monkeypatch, execution="full_graph", experts=(0, 1, 2), capacity=3
         layer,
         spec,
         graph_enabled=execution == "full_graph",
+        enable_quantization_checks=enable_quantization_checks,
         graph_row_capacity=capacity,
         _test_ops=native,
         _test_activation=activation,
     )
     bank.device_router = FullRouter()
     return bank, native, activation
+
+
+@pytest.mark.parametrize("execution", ["fused", "full_graph"])
+def test_production_ffn_skips_diagnostics_and_preserves_padding(monkeypatch, execution):
+    bank, native, activation = make_bank(monkeypatch, execution, capacity=8, enable_quantization_checks=False)
+    native.capturing = execution == "full_graph"
+    native.invalid_scale = True  # Diagnostic-only failure does not trigger the checks-disabled path.
+    monkeypatch.setattr(activation, "finish_full_ffn", Mock(wraps=activation.finish_full_ffn))
+    output, _ = bank.apply(torch.ones(8, 64, dtype=torch.bfloat16), torch.tensor([1, 0, 2]), 1, 10.0)
+    assert output is native.outputs[-1]
+    assert not output[3:].count_nonzero()
+    activation.finish_full_ffn.assert_called_once()
+    assert activation.finish_full_ffn.call_args.kwargs == {"enable_quantization_checks": False}
+    from vllm_ascend.ops.fused_moe.vq2a8_gs32 import initialize_quantization_validity
+
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(quantization="vq2a8"),
+        vllm_config=SimpleNamespace(quant_config=SimpleNamespace(is_gs32=True), additional_config={}),
+    )
+    initialize_quantization_validity(runner)
+    assert runner._quantization_validity is None
 
 
 @pytest.mark.parametrize("execution", ["fused", "full_graph"])

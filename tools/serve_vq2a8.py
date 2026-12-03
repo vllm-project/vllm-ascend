@@ -41,6 +41,11 @@ def parse_args(argv=None):
     )
     parser.add_argument("--enforce-eager", action="store_true", help="Run the same full FFN without decode graphs")
     parser.add_argument(
+        "--enable-quantization-checks",
+        action="store_true",
+        help="Enable per-forward VQ numerical diagnostics and validity checks (default: disabled)",
+    )
+    parser.add_argument(
         "--async-scheduling",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -308,6 +313,8 @@ def build_command(args):
         }
         if args.diagnostics_gather != "triton":
             additional["vq2a8_diagnostics"]["gather_backend"] = args.diagnostics_gather
+    if getattr(args, "enable_quantization_checks", False):
+        additional["vq2a8"] = {"enable_quantization_checks": True}
     config = json.loads((model / "config.json").read_text(encoding="utf-8"))
     quantization = config.get("quantization_config", {})
     folded = contract["validate_source_config"](quantization)
@@ -452,6 +459,7 @@ def runtime_record(args, artifacts, command):
     tp_size = int(value("--tensor-parallel-size"))
     dp_size = int(value("--data-parallel-size"))
     serving_config = {
+        "enable_quantization_checks": getattr(args, "enable_quantization_checks", False),
         "async_scheduling": "--async-scheduling" in command,
         "multistream_dsv4_dsa_overlap": args.dsa_overlap,
         "max_model_len": int(value("--max-model-len")),

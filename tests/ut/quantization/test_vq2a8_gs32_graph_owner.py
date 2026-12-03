@@ -268,7 +268,7 @@ def quantization_runner(monkeypatch):
         quant_config=NS(is_gs32=True, layers={0: None, 1: None}),
         compilation_config=NS(cudagraph_mode="FULL_DECODE_ONLY"),
         model_config=runner.model_config,
-        additional_config={"vq2a8": {}},
+        additional_config={"vq2a8": {"enable_quantization_checks": True}},
     )
     runner.device = torch.device("cpu")
     runner.enable_enpu = False

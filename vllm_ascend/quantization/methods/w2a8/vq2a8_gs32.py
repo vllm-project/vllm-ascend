@@ -38,6 +38,7 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
         layer_spec,
         *,
         graph_enabled=False,
+        enable_quantization_checks,
         moe_config=None,
         graph_row_capacity=DEFAULT_GRAPH_ROW_CAPACITY,
         swiglu_limit=0.0,
@@ -45,6 +46,7 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
     ):
         self.layer_spec = layer_spec
         self.graph_enabled = graph_enabled
+        self.enable_quantization_checks = enable_quantization_checks
         self.moe_config = moe_config
         self.graph_row_capacity = graph_row_capacity
         self.swiglu_limit = 0.0 if swiglu_limit is None else swiglu_limit
@@ -175,6 +177,7 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
             layer,
             local_spec,
             graph_enabled=self.graph_enabled,
+            enable_quantization_checks=self.enable_quantization_checks,
             graph_row_capacity=self.graph_row_capacity,
             startup_state=self.startup_state,
         )

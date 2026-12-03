@@ -252,6 +252,7 @@ class AscendVQ2A8Config(QuantizationConfig):
 
     def bind_checkpoint(self, model_config):
         """Build typed inventories before model construction allocates banks."""
+        # Validate the checkpoint directory and source format metadata.
         root = Path(model_config.model).resolve()
         if self.checkpoint_root is not None:
             if self.checkpoint_root != root:
@@ -273,6 +274,8 @@ class AscendVQ2A8Config(QuantizationConfig):
                 validate_source_config({key: metadata.get(key) for key in ("quant_method", "format", "format_version")})
                 if metadata.get("row_order") != GS32_ROW_ORDER:
                     raise ValueError("Source-v3 requires natural_gate_then_up row order.")
+
+        # Build the tensor inventory from the index and shard headers.
         index = read_gs32_json(root / "model.safetensors.index.json")
         weight_map = index.get("weight_map")
         if (
@@ -292,6 +295,8 @@ class AscendVQ2A8Config(QuantizationConfig):
                 raise ValueError(f"Source-v3 index/header inventory mismatch: {shard}.")
             for name, value in header.items():
                 tensors[name] = {**value, "shape": tuple(value["shape"]), "source_name": name, "shard": shard}
+
+        # Derive the expected expert projection shapes from the model config.
         hf = model_config.hf_config
         if (
             type(hf.num_hidden_layers) is not int
@@ -306,6 +311,8 @@ class AscendVQ2A8Config(QuantizationConfig):
             "gate_up": GS32ProjectionSpec(2 * hf.moe_intermediate_size, hf.hidden_size),
             "down": GS32ProjectionSpec(hf.hidden_size, hf.moe_intermediate_size),
         }
+
+        # Separate MTP tensors, routed expert fields and non-routed parameters.
         inventory = {}
         roots, canonical_roots = {}, {}
         mtp_tensors = set()
@@ -338,6 +345,8 @@ class AscendVQ2A8Config(QuantizationConfig):
                     raise ValueError(f"Duplicate normalized source-v3 root: {canonical}.")
                 tensor = {**tensor, "name": canonical}
                 roots[name] = canonical_roots[canonical] = tensor
+
+        # Validate expert coverage and build per-layer quantization specs.
         vq2_fields = set(VQ2_SOURCE_FIELDS)
         layers = {}
         for layer in range(hf.num_hidden_layers):
@@ -367,6 +376,8 @@ class AscendVQ2A8Config(QuantizationConfig):
                             raise ValueError(f"Incorrect source-v3 tensor dtype/shape: {tensor['source_name']}.")
                     quant_types[kind][expert] = quant_type
             layers[layer] = VQ2A8LayerSpec(layer, expert_ids, specs, quant_types)
+
+        # Validate non-routed parameters and bind the checkpoint inventory.
         self._validate_roots(canonical_roots)
         self.layers, self.root_tensors, self.root_by_name = layers, roots, canonical_roots
         self.weight_map, self.checkpoint_root = dict(weight_map), root
@@ -510,6 +521,9 @@ class AscendVQ2A8Config(QuantizationConfig):
         scheme = scheme_cls(
             self.layer_spec(int(match.group(1))),
             graph_enabled=options["graph_enabled"],
+            enable_quantization_checks=(config.additional_config or {})
+            .get("vq2a8", {})
+            .get("enable_quantization_checks", False),
             startup_state=self._startup_state,
             moe_config=layer.moe_config,
             swiglu_limit=getattr(config.model_config.hf_config, "swiglu_limit", None),

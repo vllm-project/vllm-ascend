@@ -36,6 +36,16 @@ def test_defaults_preserve_disabled_prefix_cache_and_statistics(server_assets):
     assert "--enable-auto-tool-choice" not in command
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("eager", [False, True])
+def test_quantization_checks_are_opt_in_and_reach_worker_config(server_assets, enabled, eager):
+    options = (["--enable-quantization-checks"] if enabled else []) + (["--enforce-eager"] if eager else [])
+    command = serve.build_command(serve.parse_args(server_assets + options))
+    additional = json.loads(command[command.index("--additional-config") + 1])
+    assert additional.get("vq2a8", {}).get("enable_quantization_checks", False) is enabled
+    assert "--enable-quantization-checks" not in command  # Launcher flag is encoded in JSON for vLLM.
+
+
 def test_tau_agent_tool_calling_selects_deepseek_parser(server_assets):
     command = serve.build_command(serve.parse_args(server_assets + ["--enable-auto-tool-choice"]))
     assert "--enable-auto-tool-choice" in command
@@ -177,6 +187,7 @@ def test_runtime_record_preserves_resolved_serving_capacity(
     bridge = {"abi_version": 4}
     record = serve.runtime_record(args, bridge, command)
     assert record["serving_config"] == {
+        "enable_quantization_checks": False,
         "async_scheduling": async_scheduling,
         "multistream_dsv4_dsa_overlap": dsa_overlap,
         "max_model_len": 263168 if explicit_capacity else 128,

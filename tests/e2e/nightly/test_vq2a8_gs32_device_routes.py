@@ -8,6 +8,7 @@ boundary and its deferred flags; the native route sanitizer is tested separately
 
 import json
 import statistics
+from functools import partial
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -31,7 +32,10 @@ def route_runtime(request):
     from vllm_ascend.ops.fused_moe.vq2a8_gs32_routes import prepare_identity_metadata
 
     return SimpleNamespace(
-        **vars(runtime), metadata=prepare_metadata, identity_metadata=prepare_identity_metadata, restore=restore
+        **vars(runtime),
+        metadata=prepare_metadata,
+        identity_metadata=partial(prepare_identity_metadata, enable_quantization_checks=True),
+        restore=restore,
     )
 
 

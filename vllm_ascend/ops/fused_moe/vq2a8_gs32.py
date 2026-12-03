@@ -19,6 +19,8 @@ def initialize_quantization_validity(runner, *, breakable=False):
         return
     if breakable and gs32_graph_enabled(config):
         raise ValueError("GS32 full decode graphs require VLLM_USE_BREAKABLE_CUDAGRAPH=0.")
+    if not (config.additional_config or {}).get("vq2a8", {}).get("enable_quantization_checks", False):
+        return
     states = {}
     for module in runner.model.modules():
         weights = getattr(module, "vq2a8_weights", None)
@@ -111,6 +113,7 @@ class GS32ExpertWeights:
         layer_spec,
         *,
         graph_enabled=False,
+        enable_quantization_checks,
         graph_row_capacity=DEFAULT_GRAPH_ROW_CAPACITY,
         startup_state=None,
         _test_ops=None,
@@ -124,6 +127,9 @@ class GS32ExpertWeights:
         if type(graph_enabled) is not bool:
             raise ValueError("GS32 graph_enabled must be boolean.")
         self.graph_enabled = graph_enabled
+        if type(enable_quantization_checks) is not bool:
+            raise ValueError("enable_quantization_checks must be a boolean.")
+        self.enable_quantization_checks = enable_quantization_checks
         self.activation = _test_activation
         if self.activation is None:
             from vllm_ascend.ops.fused_moe import vq2a8_gs32_activation
@@ -169,8 +175,9 @@ class GS32ExpertWeights:
         retained = [hidden, group_list, dynamic_scale] if capturing else None
         if not hidden.shape[0]:
             result = torch.zeros((hidden.shape[0], self.specs["down"].rows), dtype=torch.bfloat16, device=hidden.device)
-            status = (group_list == 0).all()
-            self._accept_validity(status)
+            status = (group_list == 0).all() if self.enable_quantization_checks else None
+            if self.enable_quantization_checks:
+                self._accept_validity(status)
             if capturing:
                 self.capture_owners.append((*retained, result, status))
             return result
@@ -182,6 +189,7 @@ class GS32ExpertWeights:
             group_type,
             allow_padding=self.allow_padding,
             allow_quantized=dynamic_scale is not None,
+            enable_quantization_checks=self.enable_quantization_checks,
         )
         if dynamic_scale is None:
             data, scales, flags = self.activation.prepare_unchecked(
@@ -189,7 +197,11 @@ class GS32ExpertWeights:
             )
         else:
             data, scales, flags = self.activation.prepare_quantized(
-                hidden, dynamic_scale, route_flags=route_flags, route_metadata=route_metadata
+                hidden,
+                dynamic_scale,
+                route_flags=route_flags,
+                route_metadata=route_metadata,
+                enable_quantization_checks=self.enable_quantization_checks,
             )
         # Upstream requires every physical row to belong to an expert. The
         # independent launch counts assign sanitized padding to the last one;
@@ -198,12 +210,14 @@ class GS32ExpertWeights:
         self.full_ffn_submissions += 1
         # Check observable inputs, routes and final outputs. The upstream
         # single-output ABI does not expose intermediate quantization validity.
+        # Numerical diagnostics are opt-in; output padding is always defined.
         block_flags = self.activation.finish_full_ffn(
             output,
             flags,
             route_flags,
             route_metadata,
             self.validity_buffer,
+            enable_quantization_checks=self.enable_quantization_checks,
         )
         self._check_validity()
         if capturing:
@@ -232,7 +246,7 @@ class GS32ExpertWeights:
         self._check_validity()
 
     def _check_validity(self):
-        if not self.defer_validity and not bool(self.validity_buffer.cpu()):
+        if self.enable_quantization_checks and not self.defer_validity and not bool(self.validity_buffer.cpu()):
             raise ValueError("GS32 device preparation or projection failed validity checks.")
 
     @torch.inference_mode()
@@ -243,7 +257,7 @@ class GS32ExpertWeights:
         if self.graph_enabled:
             capture_query = getattr(torch.npu, "is_current_stream_capturing", None)
             capturing = capture_query is not None and capture_query()
-            if capturing and not self.defer_validity:
+            if capturing and self.enable_quantization_checks and not self.defer_validity:
                 raise RuntimeError("GS32 whole-graph capture requires a forward owner for deferred validity.")
             if capturing and hidden_states.shape[0] > graph_rows:
                 raise RuntimeError(f"GS32 whole-graph execution supports at most {graph_rows} routed rows.")

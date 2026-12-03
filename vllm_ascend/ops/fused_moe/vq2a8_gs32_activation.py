@@ -71,7 +71,7 @@ def prepare_unchecked(hidden, *, source_rows=None, route_flags=None, route_metad
         return prepare_activation(hidden, source_rows=source_rows, route_flags=route_flags, **options)
 
 
-def prepare_quantized(hidden, scales, *, route_flags, route_metadata):
+def prepare_quantized(hidden, scales, *, route_flags, route_metadata, enable_quantization_checks):
     """Validate and sanitize live fused routing output without requantizing it.
 
     Excluded rows receive zero data and neutral E8M0 scales. The upstream FFN
@@ -95,22 +95,34 @@ def prepare_quantized(hidden, scales, *, route_flags, route_metadata):
         raise ValueError("GS32 route_flags must be int32 [1].")
     if route_metadata.dtype != torch.int64 or route_metadata.shape != (2,):
         raise ValueError("GS32 route_metadata must be int64 [2].")
+    # The single-output FFN consumes launch-count padding as real input rows.
+    # Preserve zero data and neutral scales even when diagnostics are disabled.
     from vllm_ascend.ops.triton.activation.vq2a8_gs32 import prepare_routed_quantized
 
     with torch.npu.device(hidden.device):
         return prepare_routed_quantized(hidden, scales, route_flags, route_metadata)
 
 
-def finish_full_ffn(output, input_flags, route_flags, route_metadata, validity):
-    """Sanitize live outputs and overwrite the owning forward's device status.
+def finish_full_ffn(output, input_flags, route_flags, route_metadata, validity, *, enable_quantization_checks):
+    """Define output padding and optionally check the forward's device status.
 
-    Check input/route validity and finite live outputs. Excluded rows are
-    zeroed without reading their output, including stale graph storage.
-    The single-output native ABI cannot expose intermediate nonfinite values
-    that become finite after internal clipping or quantization.
-    Returns scratch block flags that the graph owner retains until release.
+    Excluded rows are zeroed without reading stale output storage. Enabled
+    checks validate observable inputs, routes and final outputs and return
+    scratch flags retained by the graph owner. The single-output native ABI
+    does not expose intermediate quantization validity. Otherwise return None.
     """
     from vllm_ascend.ops.triton.activation.vq2a8_gs32 import finish_full_ffn as launch
+
+    if not enable_quantization_checks:
+        with torch.npu.device(output.device):
+            return launch(
+                output,
+                input_flags,
+                route_flags,
+                route_metadata,
+                validity,
+                enable_quantization_checks=enable_quantization_checks,
+            )
 
     tensors = {
         "output": output,
@@ -144,4 +156,11 @@ def finish_full_ffn(output, input_flags, route_flags, route_metadata, validity):
         if any(name != writable and start < other_end and other_start < end for name, other_start, other_end in ranges):
             raise ValueError("GS32 full FFN output/validity must not overlap other tensors.")
     with torch.npu.device(output.device):
-        return launch(output, input_flags, route_flags, route_metadata, validity)
+        return launch(
+            output,
+            input_flags,
+            route_flags,
+            route_metadata,
+            validity,
+            enable_quantization_checks=enable_quantization_checks,
+        )

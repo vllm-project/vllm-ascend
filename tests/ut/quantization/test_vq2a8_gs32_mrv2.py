@@ -115,7 +115,7 @@ def v2_quantization_runner(monkeypatch, modules):
     runner.model_config = NS(quantization="vq2a8", get_vocab_size=lambda: 7, enforce_eager=False)
     runner.compilation_config = NS(cudagraph_mode=0)
     runner.vllm_config = NS(
-        additional_config={"vq2a8": {}},
+        additional_config={"vq2a8": {"enable_quantization_checks": True}},
         quant_config=NS(is_gs32=True, layers=[0, 1]),
         model_config=runner.model_config,
         compilation_config=NS(cudagraph_mode="FULL_DECODE_ONLY"),
@@ -854,7 +854,7 @@ def test_gs32_scheme_uses_runner_owned_context_and_global_to_local_map(modules, 
     layer.apply_router_weight_on_input = False
     layer.activation = "silu"
     monkeypatch.setattr(modules.method, "_EXTRA_CTX", namespace["_ExtraForwardContextProxy"]())
-    scheme = modules.method.AscendGS32FusedMoEScheme(source_layer_spec(modules))
+    scheme = modules.method.AscendGS32FusedMoEScheme(source_layer_spec(modules), enable_quantization_checks=False)
     hidden = torch.randn(2, 128, dtype=torch.bfloat16)
     topk_ids = torch.tensor([[0, 255], [255 - local_experts, 256 - local_experts]], dtype=torch.int32)
     topk_weights = torch.tensor([[0.123456, 0.876544], [0.333333, 0.666667]], dtype=torch.float32)

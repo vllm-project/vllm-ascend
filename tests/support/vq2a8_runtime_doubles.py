@@ -29,12 +29,24 @@ class CpuActivation:
         scale[padding] = 127
         return data, scale, valid.int()
 
-    def finish_full_ffn(self, output, input_flags, route_flags, route_metadata, validity):
+    def finish_full_ffn(
+        self,
+        output,
+        input_flags,
+        route_flags,
+        route_metadata,
+        validity,
+        *,
+        enable_quantization_checks,
+    ):
         live_rows, metadata_valid = route_metadata.tolist()
         route_valid = metadata_valid == 1 and 0 <= live_rows <= output.shape[0] and bool((route_flags == 1).all())
         live = (
             torch.arange(output.shape[0]) < live_rows if route_valid else torch.zeros(output.shape[0], dtype=torch.bool)
         )
+        if not enable_quantization_checks:
+            output[~live] = 0
+            return None
         finite = torch.isfinite(output[live]).all()
         output[~live] = 0
         output.masked_fill_(~torch.isfinite(output), 0)
@@ -79,6 +91,7 @@ class CpuRouter:
         *,
         allow_padding=False,
         allow_quantized=False,
+        enable_quantization_checks,
     ):
         # Independent host-integer routing double, never a GPU performance model.
         ids = list(range(groups.numel()))
