@@ -421,14 +421,14 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
 
 
 @pytest.mark.parametrize(
-    ("pcp_size", "lmhead_tp_size", "on_950", "error"),
+    ("pcp_size", "lmhead_tp_size", "device_type", "error"),
     [
-        (2, 1, True, "Set --prefill-context-parallel-size to 1"),
-        (1, 2, True, r"Set finegrained_tp_config\.lmhead_tensor_parallel_size to 1"),
-        (1, 1, False, "requires an Ascend 950DT NPU"),
+        (2, 1, AscendDeviceType.A5, "Set --prefill-context-parallel-size to 1"),
+        (1, 2, AscendDeviceType.A5, r"Set finegrained_tp_config\.lmhead_tensor_parallel_size to 1"),
+        (1, 1, AscendDeviceType._310P, "requires Atlas A2, Atlas A3 or Ascend 950DT"),
     ],
 )
-def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp_size, on_950, error):
+def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp_size, device_type, error):
     from transformers import DiffusionGemmaConfig
 
     config = TestNPUPlatform.mock_vllm_config()
@@ -438,7 +438,8 @@ def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp
     ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size = lmhead_tp_size
     with (
         patch.object(platform, "init_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.models.config.is_950", return_value=on_950),
+        patch("vllm_ascend.models.config.is_950", return_value=device_type == AscendDeviceType.A5),
+        patch("vllm_ascend.models.config.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
         pytest.raises(ValueError, match=error),
     ):
         NPUPlatform.check_and_update_config(config)
@@ -464,14 +465,18 @@ def test_validate_model_config_nano_sparse_hardware(nano_model_config, device_ty
         _validate_model_config(nano_model_config)
 
 
-def test_validate_model_config_accepts_supported_diffusion_gemma():
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+def test_validate_model_config_accepts_supported_diffusion_gemma(device_type):
     from transformers import DiffusionGemmaConfig
 
     config = TestNPUPlatform.mock_vllm_config()
     config.model_config.hf_config = DiffusionGemmaConfig()
     ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
     ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size = 1
-    with patch("vllm_ascend.models.config.is_950", return_value=True):
+    with (
+        patch("vllm_ascend.models.config.is_950", return_value=device_type == AscendDeviceType.A5),
+        patch("vllm_ascend.models.config.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
+    ):
         validate_model_config(config, ascend_config)
 
 

@@ -268,8 +268,8 @@ def validate_model_config(vllm_config: VllmConfig, ascend_config: AscendConfig) 
                 "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
                 "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
             )
-        if not is_950():
-            raise ValueError("DiffusionGemma on Ascend requires an Ascend 950DT NPU.")
+        if not is_950() and not get_current_hardware_profile().supports(HardwareCapability.FIA_BNSD_LARGE_HEADS):
+            raise ValueError("DiffusionGemma requires Atlas A2, Atlas A3 or Ascend 950DT.")
 
 
 def _restore_deepseek_v4_compress_ratios(vllm_config: VllmConfig) -> None:
