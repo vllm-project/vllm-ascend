@@ -1,190 +1,372 @@
-# Context Parallel Guide
+# Context Parallel { #context-parallel-guide }
 
-## Overview
+## Feature Introduction { #overview }
 
-Context Parallel (CP) serves long-context requests by splitting work or KV-cache storage along the sequence dimension:
+Context Parallel (CP) lets several Ascend NPUs share the work and memory needed for a long request. During **prefill**, the model processes the prompt and builds a key-value (KV) cache. During **decode**, it uses that cache to generate tokens.
 
-- Prefill Context Parallel (PCP) splits the prefill tokens of a long prefill request across additional ranks. Each rank computes a different part of the sequence, reducing time to first token (TTFT).
-- Decode Context Parallel (DCP) shards the KV cache across ranks in a DCP group, which may reuse ranks from the PCP group, the Tensor Parallel (TP) group, or both, depending on the parallel configuration. It reduces duplicated KV-cache storage and can increase decode throughput.
+| Feature | Prefill Context Parallel (PCP) | Decode Context Parallel (DCP) |
+| --- | --- | --- |
+| When to use it | Long prompts delay the first token. | Duplicate KV entries limit how many requests fit in memory. |
+| How it works | Workers process different parts of the prompt. | Each worker stores KV entries for part of the sequence. |
+| Expected benefit | Lower time to first token (TTFT) | Less KV memory per worker and potentially higher decode throughput |
+| Extra NPUs | Required if other parallel settings stay fixed | None |
+| Enable | Set `--prefill-context-parallel-size` above `1`. | Set `--decode-context-parallel-size` above `1`. |
 
-For a general introduction to these two strategies, see the upstream [vLLM Context Parallel Deployment](https://docs.vllm.ai/en/latest/serving/context_parallel_deployment/) guide.
+Both sizes default to `1` (disabled).
 
-!!! warning "GQA DCP Support Removed"
+### Working Principle
 
-    Decode Context Parallelism (DCP) for GQA models has been removed. GQA draft models maintain native TP sharding under target DCP. DCP for MLA and SFA models remains fully supported. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
+Each worker in the examples runs on one NPU. Its number within a group is called its *rank*. The diagram shows how each mode handles an 8,000-token prompt split into four equal chunks.
 
-## Supported Scenarios
+```text
+Prompt order     [ A ] [ B ] [ C ] [ D ]
 
-### Prefill Context Parallel { #prefill-context-parallel }
+PCP = 2          Rank 0 processes A and D
+                 Rank 1 processes B and C
 
-PCP support is experimental. The following table shows the basic backend support and whether each feature can be combined with PCP:
-
-| Attention Backend | Basic PCP | Prefix Caching + PCP | Chunked Prefill + PCP | MLAPO + PCP | Graph Mode + PCP | Speculative Decoding + PCP | P/D Disaggregation + PCP | KV Cache Pool + PCP | Sequence Parallelism (SP) + PCP |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| GQA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (Eagle3) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP and DSpark) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| DSA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP and DSpark) | ✅ Full compatibility (`MooncakeHybridConnector`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| DSA V4.1 | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility (`MooncakeHybridConnector`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | Unverified | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | Unverified | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-
-- ✅ **Full compatibility**: The basic path or feature combination is supported.
-- 🟠 **Partial compatibility**: The basic path or feature combination is supported with the stated limitations.
-- **Not applicable**: The feature does not apply to the attention backend.
-
-### Decode Context Parallel
-
-DCP supports eager and graph execution, prefix caching, chunked prefill, speculative decoding, P/D disaggregation, and stacking with PCP on the model and hardware combinations documented by vLLM Ascend. The following table shows whether each feature can be combined with DCP across devices and attention backends:
-
-| Device | Attention Backend | Chunked Prefill + DCP | Prefix Caching + DCP | Graph Mode + DCP | P/D Disaggregation + DCP | Speculative Decoding + DCP | PCP + DCP |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Ascend A2/A3 | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-| Ascend A2/A3 | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
-| Ascend A2/A3 | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-| 950PR&950DT Products | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-| 950PR&950DT Products | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
-| 950PR&950DT Products | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-
-- ✅ **Full compatibility**: Combining the feature with DCP is supported.
-- 🟠 **Partial compatibility**: Combining the feature with DCP is supported with the stated limitations.
-
-## Usage { #usage }
-
-### Prefill Context Parallel
-
-Set `prefill_context_parallel_size` to the number of PCP ranks:
-
-```bash
-vllm serve <supported-model> \
-    --tensor-parallel-size <tp-size> \
-    --prefill-context-parallel-size <pcp-size> \
-    --enforce-eager
+DCP = 2          Rank 0 stores KV for about 4,000 token positions
+                 Rank 1 stores KV for the remaining positions
 ```
 
-Unlike DCP, PCP adds extra ranks: `world_size_with_pcp = prefill_context_parallel_size * original_world_size`.
+1. **Prefill.** Later tokens attend to more preceding tokens. PCP pairs early and late chunks to balance the work.
+2. **Decode.** DCP distributes the cached tokens across workers. Each worker computes attention over its local share. The workers combine the results to generate the next token.
 
-With `--data-parallel-multi-port-external-lb`, each local data-parallel rank gets
-`TP × PP × PCP` devices. If you pass `--device-ids`, list the devices for all
-local ranks in the order you want them assigned.
+With PCP alone, each rank keeps the full sequence for its local attention heads. On supported models, decode requests are distributed across PCP ranks. Each request is handled by one rank per step. With PCP and DCP together, ranks work on the same decode requests and each uses its share of the cache.
 
-For supported models, decode requests are sharded when
-`--prefill-context-parallel-size` is greater than 1 and
-`--decode-context-parallel-size` is 1. Each decode request in a batch is
-assigned to one PCP rank in round-robin order, including during speculative
-target verification. When `--decode-context-parallel-size` is greater than 1,
-decode requests remain replicated across PCP ranks.
+See the [vLLM deployment guide](https://docs.vllm.ai/en/latest/serving/context_parallel_deployment/) and the [Ascend design](../../developer_guide/Design_Documents/context_parallel.md) for details.
 
-When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP×PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
+### Usage Scenarios { #supported-scenarios }
 
-With PCP enabled, O-projection weight sharding is on by default for SFA-PCP O-projection and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set `enable_pcp_o_proj_weight_sharding` to `false` to disable it. Other attention backends do not use this option. O-projection sharding is incompatible with fine-grained TP for the same modules.
+Tensor parallelism (TP) splits model weights across workers. All three examples use `TP=2` on one host. If you have two NPUs, start with the standalone DCP example after [preparing the environment](#environment-preparation).
 
-#### Speculative Decoding
+| Goal | Example model | PCP | DCP | NPUs |
+| --- | --- | --- | --- | --- |
+| [Reduce prefill time](#standalone-pcp) | Qwen3-8B | 2 | 1 | 4 |
+| [Reduce KV duplication](#standalone-dcp-pcp1) | DeepSeek-V2-Lite | 1 | 2 | 2 |
+| [Combine PCP and DCP](#combining-pcp-and-dcp) | DeepSeek-V2-Lite | 2 | 4 | 4 |
 
-PCP supports MTP with MLA, SFA, and DeepSeek-V4 DSA models, Eagle3 with
-GQA models, and DSpark with SFA, DeepSeek-V4 DSA, and DeepSeek-V4.1 DSA models. The target
-model runs with the configured PCP topology, while the draft model is replicated on every PCP rank
-and runs with a logical PCP size of `1`. Configure PCP only for the target
-model. DFlash and DFlash2 also use a replicated draft with logical PCP size `1`.
-DFlash2 candidate selection merges the target LM head's vocabulary shards across
-both PCP and TP before computing the global candidate TopK.
-For replicated DFlash/DFlash2 with `TP=1` and `DP=1`, keep EPLB disabled.
+For larger deployments, the total worker count is `DP × PP × TP × PCP`, where DP is the number of data parallel replicas and PP is the number of pipeline stages. DCP reuses TP workers, PCP workers, or both.
 
-For general speculative decoding configuration and model requirements, see [Speculative Decoding](speculative_decoding.md).
+### Constraints and Limitations { #constraints }
 
-##### MTP with MLA
+Check [Supported Models](../support_matrix/supported_models.md) for your model and device before choosing the group sizes.
+See [Advanced Usage](#advanced-usage) for speculative decoding and separate prefill and decode engines.
+
+#### Prefill Context Parallel { #prefill-context-parallel }
+
+- PCP supports prefix caching, chunked prefill, and sequence parallelism on the [listed attention backends](#pcp-compatibility).
+- Encoder-decoder models and LoRA are unsupported.
+- Use eager execution or a supported graph mode (`PIECEWISE`, `FULL_AND_PIECEWISE`, or `FULL_DECODE_ONLY`). PCP does not support `FULL`. For GLM-5.3-Flash and Kimi-K3.1-Pro with Kimi Delta Attention (KDA), the documented graph mode is `FULL_DECODE_ONLY`.
+
+#### Decode Context Parallel { #decode-context-parallel }
+
+DCP supports multi-head latent attention (MLA) and sparse flash attention (SFA). Both allow eager and graph execution, prefix caching, chunked prefill, and PCP.
+
+!!! warning "Keep DCP=1 for GQA and MQA targets"
+
+    vLLM Ascend removed DCP support for grouped-query attention (GQA) and multi-query attention (MQA) targets. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
+
+##### Valid DCP group sizes
+
+When `DCP > 1`, use the column that matches your PCP setting.
+
+| Target | Standalone DCP (`PCP=1`) | Combined PCP and DCP (`PCP > 1`) |
+| --- | --- | --- |
+| MLA | DCP must divide TP evenly. | `DCP = PCP` or `DCP = PCP × TP` |
+| SFA | `DCP = TP` | `DCP = PCP` or `DCP = PCP × TP` |
+
+For DeepSeek sparse attention (DSA) in DeepSeek-V4 and V4.1, keep `DCP=1`. Their documented PCP configurations replicate the cache.
+
+## Feature Usage { #usage }
+
+### Environment Preparation
+
+1. Follow the [installation guide](../../getting_started/installation.md#installation-hardware-software-stack) and [Quick Start](../../getting_started/quick_start.md) to prepare a Linux host. Use the model IDs below or replace them with local checkpoint paths.
+2. Check the installed packages and [select enough free NPUs](../configuration/device_selection.md) for your example.
+
+    ```bash
+    python -m pip show vllm vllm-ascend
+    npu-smi info
+    ```
+
+3. Open two Bash terminals in the same directory. Start one server in the first terminal. Use the second to [verify the result](#verifying-the-feature).
+
+### Usage Example
+
+Choose one command. For a quick check, the examples use eager execution (`--enforce-eager`) and cap the combined prompt and output length at 2,048 tokens. Increase `--max-model-len` for longer requests. See [Configuration Parameters](#configuration-parameters) for the CP settings and their defaults.
+
+Each command uses the multiprocessing executor (`mp`) so you can check worker names in `cp.log`. Stop the server before trying another example. Each launch overwrites the log.
+
+<a id="prefill-context-parallel_1"></a>
+
+#### Standalone PCP
+
+Use four NPUs. Two TP groups process different parts of the prompt on Qwen3-8B (GQA). DCP defaults to `1`.
 
 ```bash
-vllm serve <mtp-capable-mla-model> \
+vllm serve Qwen/Qwen3-8B \
+    --host 127.0.0.1 --port 8000 --served-model-name cp-demo \
+    --distributed-executor-backend mp \
     --tensor-parallel-size 2 \
     --prefill-context-parallel-size 2 \
-    --enable-chunked-prefill \
-    --enforce-eager \
-    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
+    --max-model-len 2048 --enforce-eager 2>&1 | tee cp.log
 ```
+
+<a id="decode-context-parallel_1"></a>
+
+#### Standalone DCP { #standalone-dcp-pcp1 }
+
+Use two NPUs. The two TP workers share the KV cache for DeepSeek-V2-Lite (MLA). PCP defaults to `1`.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V2-Lite \
+    --host 127.0.0.1 --port 8000 --served-model-name cp-demo \
+    --distributed-executor-backend mp \
+    --tensor-parallel-size 2 \
+    --decode-context-parallel-size 2 \
+    --max-model-len 2048 --enforce-eager 2>&1 | tee cp.log
+```
+
+#### Combined PCP and DCP { #combining-pcp-and-dcp }
+
+Use four NPUs. Two TP groups split prefill work. All four workers share the KV cache. To share the cache within pairs instead, change DCP to `2`.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V2-Lite \
+    --host 127.0.0.1 --port 8000 --served-model-name cp-demo \
+    --distributed-executor-backend mp \
+    --tensor-parallel-size 2 \
+    --prefill-context-parallel-size 2 \
+    --decode-context-parallel-size 4 \
+    --max-model-len 2048 --enforce-eager 2>&1 | tee cp.log
+```
+
+### Verifying the Feature
+
+1. Wait for `Application startup complete`. In the second terminal, check the worker names in the startup log.
+
+    ```bash
+    grep -oE 'Worker(_[[:alnum:]]+)+' cp.log | sort -u
+    ```
+
+    Look for these labels across the worker names.
+
+    | Example | Expected rank labels |
+    | --- | --- |
+    | Standalone PCP | `_PCP0` and `_PCP1` |
+    | Standalone DCP | `_DCP0` and `_DCP1` |
+    | Combined, `DCP=4` | Both PCP labels and `_DCP0` through `_DCP3` |
+
+2. Send a request to confirm that the server generates tokens.
+
+    ```bash
+    curl -sS -w '\nHTTP %{http_code}\n' http://127.0.0.1:8000/v1/completions \
+        -H 'Content-Type: application/json' \
+        -d '{"model":"cp-demo","prompt":"The capital of France is","max_tokens":16,"temperature":0}'
+    ```
+
+    Expect `HTTP 200` and generated text in `choices[0].text`. The rank labels confirm the parallel layout. The response confirms that inference works.
+
+### Advanced Usage
+
+#### PCP compatibility
+
+Use this table when adding speculative decoding or separating prefill and decode (P/D) across engines. The MLAPO column shows support for [model layer-wise adaptive parallel optimization](../configuration/additional_config.md). The connector names are explained under [KV-cache transfer](#kv-cache-transfer).
+
+| Attention backend | MLAPO | Draft methods | P/D connectors |
+| --- | --- | --- | --- |
+| MLA | Supported | MTP | V1, V2 |
+| GQA | Not applicable | Eagle3 | V1, V2 |
+| SFA | Supported | MTP, DSpark | V1, V2 |
+| DeepSeek-V4 DSA | Not applicable | MTP, DSpark | Hybrid, V2 |
+| DeepSeek-V4.1 DSA | Not applicable | DSpark | Hybrid, V2 |
+| KDA + SFA/KPool (GLM-5.3-Flash) | Unverified | MTP | V2 |
+| KDA + SFA (Kimi-K3.1-Pro) | Unverified | DSpark | V2 |
+
+#### PCP with speculative decoding { #speculative-decoding }
+
+A draft model proposes tokens and the target model verifies them. Configure PCP only on the target. Each PCP rank runs a copy of the draft with logical `PCP=1`. With PCP alone, the rank handling a decode request also verifies its draft tokens. A GQA draft paired with a DCP target keeps its usual TP layout and runs with `DCP=1`.
+
+Use a fixed draft length. PCP does not support adaptive verification. Dynamic draft lengths are unverified with PCP, and DCP rejects `num_speculative_tokens_per_batch_size`.
+
+For other methods, see [Speculative Decoding](speculative_decoding.md). DFlash and DFlash2 also replicate the draft. For these two methods, keep expert parallel load balancing (EPLB) disabled when `TP=1` and `DP=1`. DFlash2 combines the target model's vocabulary scores across PCP and TP before selecting the top candidates.
 
 ##### Eagle3 with GQA
 
+This four-NPU example adds a [matching Eagle3 draft](https://huggingface.co/RedHatAI/Qwen3-8B-speculator.eagle3) to the standalone PCP example.
+
 ```bash
-vllm serve <gqa-target-model> \
-    --tensor-parallel-size 2 \
-    --prefill-context-parallel-size 2 \
+vllm serve Qwen/Qwen3-8B \
+    --host 127.0.0.1 --port 8000 --served-model-name cp-demo \
+    --distributed-executor-backend mp \
+    --tensor-parallel-size 2 --prefill-context-parallel-size 2 \
     --enable-chunked-prefill \
-    --enforce-eager \
-    --speculative-config '{"method": "eagle3", "model": "<eagle3-draft-model>", "num_speculative_tokens": 3}'
+    --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","draft_tensor_parallel_size":2,"num_speculative_tokens":3}' \
+    --max-model-len 2048 --enforce-eager 2>&1 | tee cp.log
 ```
 
-For either method, remove `--enforce-eager` and add the following option to use a supported graph mode such as `PIECEWISE` or `FULL_DECODE_ONLY`:
+##### MTP with MLA
+
+Multi-token prediction (MTP) requires a checkpoint with trained MTP weights. This example runs GLM-4.7-Flash on four Ascend A3 NPUs. It uses the model's default BF16 precision and disables MLAPO.
 
 ```bash
---compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+vllm serve zai-org/GLM-4.7-Flash \
+    --host 127.0.0.1 --port 8000 --served-model-name cp-demo \
+    --distributed-executor-backend mp \
+    --tensor-parallel-size 2 --prefill-context-parallel-size 2 \
+    --enable-chunked-prefill \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+    --additional-config '{"enable_mlapo":false}' \
+    --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 8 \
+    --enforce-eager 2>&1 | tee cp.log
 ```
 
-#### Constraints
+For either method, you can replace `--enforce-eager` with `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` if the model supports that graph mode.
 
-- In P/D disaggregation, enable PCP only on the prefill (`kv_producer`) engine; the decode (`kv_consumer`) engine must use `prefill_context_parallel_size=1`.
-- With PCP, `MooncakeConnectorV1` and `MooncakeHybridConnector` do not support PP. `MooncakeHybridConnector` does not support DCP.
-- For PP+PCP, use `MooncakeConnectorV2` on [supported models](pipeline_parallel.md).
-- KV cache pooling with PCP supports `AscendStoreConnector`. With KVPP, Mooncake layerwise pooling (`backend="mooncake"`, `use_layerwise=true`) additionally requires `load_async=false`; see [KVPP](kvpp.md) for the supported pooling modes.
-- PCP speculative decoding supports MTP with MLA, SFA, and DeepSeek-V4 DSA models,
-  Eagle3 with GQA models, DSpark with SFA, DeepSeek-V4 DSA, and DeepSeek-V4.1 DSA models,
-  and replicated DFlash/DFlash2 drafts.
-- PCP does not support `FULL` CUDA graphs; use eager mode, `PIECEWISE`, `FULL_AND_PIECEWISE`, or `FULL_DECODE_ONLY`.
-- Encoder-decoder models and LoRA are not supported with PCP.
-- PCP and DCP can be stacked for MLA and SFA. GQA does not support DCP. See
-  [Combining PCP and DCP](#combining-pcp-and-dcp) for the supported sizes.
-- Adaptive verification is not supported with PCP speculative decoding.
-- Dynamic draft lengths are outside the currently validated scope.
+#### KV-cache transfer
 
-### Decode Context Parallel
+**P/D disaggregation.** Enable PCP only on the prefill engine (`kv_producer`). Keep `PCP=1` on the decode engine (`kv_consumer`). Follow the [Mooncake deployment guide](../../tutorials/features/pd_disaggregation_mooncake_single_node.md) and choose a connector from the [compatibility table](#pcp-compatibility).
 
-#### Standalone DCP (PCP=1)
+- **V1** (`MooncakeConnectorV1`) cannot combine PCP with PP.
+- **V2** (`MooncakeConnectorV2`) supports PCP with PP on [supported models](pipeline_parallel.md).
+- **Hybrid** (`MooncakeHybridConnector`) cannot combine PCP with PP and requires `DCP=1`.
 
-Use the following topology when PCP is disabled (`prefill_context_parallel_size=1`):
+**KV pooling.** PCP supports non-layerwise pooling on all listed backends with `AscendStoreConnector`. Additional restrictions apply to the following configurations.
 
-```bash
-vllm serve <glm-5.2-model> \
-  --tensor-parallel-size <N> \
-  --prefill-context-parallel-size 1 \
-  --decode-context-parallel-size <N> \
-  --block-size <B> \
-  --cp-kv-cache-interleave-size <B>
+- [Mooncake block-key layerwise pooling](mooncake_layerwise_adaptation_and_optimization.md#decode-context-parallelism-dcp) supports PCP or DCP separately. Match TP, PP, PCP, DCP, and PP layer partitions on both sides. For DCP, leave `--prefix-match-unit` unset. Every cache group must scale its block size with DCP, and the smallest block size must divide all others. This excludes unscaled sliding-window, recurrent/align-state, and circular-buffer groups. Hybrid DCP is experimental.
+- [KVPP](kvpp.md) requires `DCP=1`. For Mooncake layerwise pooling with PCP, set `backend="mooncake"`, `use_layerwise=true`, and `load_async=false`.
+
+**DCP interleave size.** This controls how many consecutive KV tokens go to one rank before switching to the next. For P/D or pooling, omit `--cp-kv-cache-interleave-size` and `--dcp-kv-cache-interleave-size` so vLLM Ascend uses the final KV block size. This also applies when combining PCP and DCP.
+
+For manual configuration, set `--cp-kv-cache-interleave-size` to the final block size. For example, the [GLM-5.2 deployment](../../tutorials/models/GLM5.2.md#52-1m-context-configuration) uses `TP=8, PCP=1, DCP=8` with `--block-size 128 --cp-kv-cache-interleave-size 128`. Kimi K3.1 with FP8 KV cache and Mooncake pull also accepts a smaller value that divides the final block size and is a positive multiple of the kernel block size.
+
+??? example "Run standalone DCP with a Mooncake pool (four NPUs)"
+
+    1. Complete the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend). Start the store and export `MOONCAKE_CONFIG_PATH` in both serving terminals.
+
+        On Ascend A3 with HCCS and FabricMem support, also run these commands in both terminals before starting the servers.
+
+        ```bash
+        export ACL_OP_INIT_MODE=1
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1
+        ```
+
+    2. Use the following settings in the first terminal.
+
+        ```bash
+        export ASCEND_RT_VISIBLE_DEVICES=0,1
+        PORT=8000
+        ```
+
+    3. In the second terminal, select two other NPUs. Adjust the device IDs for your host.
+
+        ```bash
+        export ASCEND_RT_VISIBLE_DEVICES=2,3
+        PORT=8001
+        ```
+
+    4. Run the same command in both terminals. Both instances can read and write the pool. The port number also gives each instance a distinct local lookup socket.
+
+        ```bash
+        export PYTHONHASHSEED=0
+        KV_CONFIG=$(cat <<EOF
+        {
+          "kv_connector": "AscendStoreConnector",
+          "kv_role": "kv_both",
+          "kv_connector_extra_config": {
+            "backend": "mooncake",
+            "lookup_rpc_port": "$PORT",
+            "use_layerwise": false
+          }
+        }
+        EOF
+        )
+        vllm serve deepseek-ai/DeepSeek-V2-Lite \
+            --host 127.0.0.1 --port "$PORT" --served-model-name cp-demo \
+            --tensor-parallel-size 2 --decode-context-parallel-size 2 \
+            --block-size 128 --enable-prefix-caching \
+            --kv-transfer-config "$KV_CONFIG" \
+            --max-model-len 2048 --enforce-eager
+        ```
+
+    5. Wait for both servers to start. In a third terminal, send a long prompt to port `8000` and allow the connector to store the KV blocks.
+
+        ```bash
+        payload=$(python -c 'import json; print(json.dumps({"model":"cp-demo", "prompt":"Shared context for this example. " * 128, "max_tokens":8}))')
+        curl -fsS http://127.0.0.1:8000/v1/completions \
+            -H 'Content-Type: application/json' -d "$payload"
+        ```
+
+    6. Check external hits on port `8001`, repeat the request there, and check again.
+
+        ```bash
+        curl -fsS http://127.0.0.1:8001/metrics | grep '^vllm:external_prefix_cache_hits_total'
+        curl -fsS -w '\n' http://127.0.0.1:8001/v1/completions \
+            -H 'Content-Type: application/json' -d "$payload"
+        curl -fsS http://127.0.0.1:8001/metrics | grep '^vllm:external_prefix_cache_hits_total'
+        ```
+
+        Both requests should return text. An increase in the counter confirms reuse from the shared pool. Use a fresh prefix for each comparison so the second instance cannot serve it from its local cache.
+
+## Configuration Parameters
+
+Use the [PCP settings](#pcp-settings), the [DCP settings](#dcp-settings), or both. [Shared settings](#shared-settings) apply to either mode.
+
+Pass options that start with `--` directly to `vllm serve`. Pass Ascend keys through [`--additional-config`](../configuration/additional_config.md), for example `--additional-config '{"enable_pcp_o_proj_weight_sharding":false}'`.
+
+### PCP settings
+
+| Parameter | Type | Default | Required | Range | Description |
+| --- | --- | --- | --- | --- | --- |
+| `--prefill-context-parallel-size` (`-pcp`) | int | `1` | To enable PCP | Positive integer | Set above `1` to split prompt processing across workers. |
+| `enable_pcp_embedding_lmhead_weight_sharding` | bool | `true` | No | `true`, `false` | Splits embedding and LM head weights across TP and PCP workers on all supported backends. Incompatible with batch-sharded sampling. |
+| `enable_pcp_o_proj_weight_sharding` | bool | `true` | No | `true`, `false` | Splits SFA `o_proj` or DSA `wo_a` and `wo_b` weights. Unsupported weight methods or partitions disable sharding with a warning. Other backends ignore this setting. |
+| `multistream_dsv4_dsa_overlap` | bool | `true` | No | `true`, `false` | During DeepSeek-V4 prefill, workers with queries can project them while preparing the KV cache. |
+
+### DCP settings
+
+| Parameter | Type | Default | Required | Range | Description |
+| --- | --- | --- | --- | --- | --- |
+| `--decode-context-parallel-size` (`-dcp`) | int | `1` | To enable DCP | `1` or a [valid group size](#valid-dcp-group-sizes) | Set above `1` to distribute cached token positions across workers. |
+| `--cp-kv-cache-interleave-size` | int | Unset | No | Positive divisor of the block size | Number of consecutive tokens assigned to one rank before switching to the next. Dense MLA without KV transfer normally uses `1`. SFA and [KV transfer](#kv-cache-transfer) normally use the block size. |
+| `--dcp-kv-cache-interleave-size` | int | `1` | No | Positive divisor of the block size | Legacy option. With DCP and KV transfer, values above `1` override `--cp-kv-cache-interleave-size`. |
+| `--dcp-comm-backend` | str | Model default or `ag_rs` | No | `ag_rs`, `a2a` | Selects the upstream communication backend. Native Ascend MLA and SFA use a fused all-to-all merge. |
+| `--dcp-q-replicate` / `--no-dcp-q-replicate` | bool | Model default or off | No | on, off | Replicates query projection weights to avoid gathering queries. Requires standalone DCP, a supported dense MLA model, and LoRA disabled. |
+| `sfa_dcp_force_tmajor_restore` | bool | `false` | No | `true`, `false` | Diagnostic option for SFA. Forces gathered queries into token-major layout. |
+
+### Shared settings
+
+| Parameter | Type | Default | Required | Range | Description |
+| --- | --- | --- | --- | --- | --- |
+| `--tensor-parallel-size` (`-tp`) | int | `1` | For standalone DCP | Positive integer supported by the model | Workers per TP group. Standalone DCP requires at least two. |
+| `--block-size` | int | Backend default | No | Positive size supported by the backend | Number of tokens in a physical KV cache block. |
+
+In the Python `LLM` API, set `prefill_context_parallel_size`, `decode_context_parallel_size`, and `tensor_parallel_size` for PCP, DCP, and TP respectively.
+
+With `--data-parallel-multi-port-external-lb`, allocate `TP × PP × PCP` devices per local DP rank. If you use `--device-ids`, list the devices for every local rank in assignment order.
+
+## FAQs
+
+For general setup issues, see the [public FAQ](../../faqs.md).
+
+### Why does startup reject my DCP size?
+
+With `TP=4` and `PCP=1`, `DCP=2` is valid for MLA. On an SFA model, the same settings produce this startup error.
+
+```text
+Assertion failed, DCP for SFA with replicated indexer is only supported when
+dcp_size(2) is pcp_size(1) or tp_size(4) * pcp_size(1) (4).
 ```
 
-Standalone DCP reuses only the TP ranks and does not increase the world size.
+For standalone SFA, set DCP equal to TP. In this example, use `--decode-context-parallel-size 4`. To disable DCP, set it to `1`. For other configurations, check [Valid DCP group sizes](#valid-dcp-group-sizes).
 
-- For an MLA model:
-    - `tensor_parallel_size >= decode_context_parallel_size`
-    - `tensor_parallel_size % decode_context_parallel_size == 0`
-- For a sparse SFA model with DCP enabled (`decode_context_parallel_size>1`):
-    - `decode_context_parallel_size == tensor_parallel_size`
-- For GQA/MQA models:
-    - Decode Context Parallelism (DCP) is not supported. GQA/MQA models must keep `decode_context_parallel_size=1`.
+### Why does KV transfer report an interleave mismatch?
 
-#### Combining PCP and DCP { #combining-pcp-and-dcp }
+In the [Mooncake pool example](#kv-cache-transfer), adding `--cp-kv-cache-interleave-size 64` with `--block-size 128` produces this startup error.
 
-When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode_context_parallel_size>1`), their supported sizes depend on the attention backend. The standalone DCP constraints above do not apply to this topology. Here, `PCP_SIZE` is `prefill_context_parallel_size`, `DCP_SIZE` is `decode_context_parallel_size`, and `TP_SIZE` is `tensor_parallel_size`:
+```text
+Value error, DCP with P/D disaggregation or KV pooling requires the interleave size
+to match the KV cache block size. Got interleave=64, block_size=128.
+```
 
-- **MLA and SFA**: Support `DCP_SIZE = PCP_SIZE` and `DCP_SIZE = PCP_SIZE * TP_SIZE`.
-- **GQA**: Decode Context Parallelism (DCP) is not supported for GQA models.
-
-DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
-
-#### KV-cache Transfer
-
-These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
-
-- **Automatic.** Omit `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`. vLLM Ascend uses the final KV cache block size.
-
-    ```shell
-    vllm serve deepseek-ai/DeepSeek-V2-Lite \
-        --tensor-parallel-size 2 \
-        --decode-context-parallel-size 2 \
-        --kv-transfer-config '{...}'
-    ```
-
-- **Manual.** Set `--cp-kv-cache-interleave-size` to the final KV cache block size. For Kimi K3.1 with FP8 KV cache and Mooncake pull, a smaller value also works if it divides the KV cache block size and is a positive multiple of the kernel block size.
-
-- Mooncake block-key layerwise KV pooling supports standalone DCP when the producer and consumer use the same DCP size. PCP and DCP cannot be enabled together for layerwise pooling, and cache groups whose block size is not scaled by DCP (sliding-window, recurrent/align-state, circular-buffer, ...) are not supported with DCP. The smallest cache-group block size must divide every other group block size, and `--prefix-match-unit` must be unset with DCP. GQA/MQA models do not support DCP. Hybrid DCP support is experimental. See [Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_optimization.md#decode-context-parallelism-dcp).
-
-For implementation details, see the [Context Parallel design document](../../developer_guide/Design_Documents/context_parallel.md).
+Remove `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`, then restart the server. vLLM Ascend selects the final block size automatically. If you need an explicit value, use `--cp-kv-cache-interleave-size 128` in this example and leave the legacy flag unset.
