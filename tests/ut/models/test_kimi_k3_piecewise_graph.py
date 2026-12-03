@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -42,6 +42,39 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExp
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+
+
+def _accelerator_stream_is_usable() -> bool:
+    """Return whether Dynamo can read the current accelerator stream.
+
+    Since torch 2.10, every Dynamo trace seeds its stream tracking with
+    torch.accelerator.current_stream() whenever torch.accelerator.is_available()
+    is truthy. CPU UT renames the privateuse1 backend to "npu" without a device
+    guard, and other UT modules may leave torch.npu as a bare MagicMock whose
+    is_available() is truthy, so that stream query raises "PyTorch is not
+    linked with support for npu devices". With real torch_npu the query works.
+    """
+    try:
+        if not torch.accelerator.is_available():
+            return True
+        torch.accelerator.current_stream()
+    except (AttributeError, RuntimeError):
+        return False
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _hide_unusable_accelerator_from_dynamo(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Trace on CPU when the mocked NPU backend cannot provide a stream."""
+    if _accelerator_stream_is_usable():
+        yield
+        return
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    yield
+    # torch.get_device_module is functools.cache'd, and the probe above cached
+    # the mocked torch.npu. Drop it so later tests in this worker that patch
+    # torch.npu themselves are not served the stale mock.
+    torch.get_device_module.cache_clear()
 
 
 def _attn_res_fwd_cpu(
