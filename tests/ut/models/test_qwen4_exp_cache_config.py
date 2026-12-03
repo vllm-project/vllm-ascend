@@ -8,7 +8,6 @@ from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
-
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -17,6 +16,10 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+
 from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
@@ -30,9 +33,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
     make_slab_view,
 )
-from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
 def _groups() -> list[KVCacheGroupSpec]:
@@ -812,6 +812,30 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
         + 7 * next(owner.spec.real_page_size_bytes for owner in layout.owners if owner.role == PLE)
     )
 
+    planned = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=7,
+                prefix_cache_retention_interval=None,
+            )
+        ),
+        groups,
+        10**9,
+    )
+    assert planned is not None
+    owners_by_group = {}
+    for owner in layout.owners:
+        owners_by_group.setdefault(owner.group_id, []).append(owner)
+    expected_offload_bytes = 0
+    for owners in owners_by_group.values():
+        if not all(owner.spec.prefix_cacheable for owner in owners):
+            continue
+        expected_offload_bytes += sum(
+            owner.spec.real_page_size_bytes if owner.role in (PLE, HIDDEN) else owner.spec.page_size_bytes
+            for owner in owners
+        )
+    assert planned.offload_bytes_per_block == expected_offload_bytes
+
 
 @pytest.mark.parametrize("override", [None, 7])
 def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
@@ -911,9 +935,8 @@ def _qsa_page_test_config(manager_block_size):
 def _create_qsa_metadata_builders(group, cache_group, runtime_config, device, kernel_block_size):
     kwargs = {}
     if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
         from tests.ut.kvpp_utils import make_layer_cache_configs
+        from vllm.v1.kv_cache_interface import KVCacheGroup
         from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 
         kwargs["kv_cache_group"] = KVCacheGroup.from_layers(
@@ -960,8 +983,9 @@ def _assert_qsa_compressed_page_boundary(cache, metadata, manager_table, manager
 
 
 def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import qsa
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+    from vllm_ascend.models.qwen4_exp import qsa
 
     groups, runtime_config = _qsa_page_test_config(256)
     config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9)
@@ -992,9 +1016,9 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
 )
 def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manager_block_size, kernel_block_size):
     from vllm.v1.worker.utils import AttentionGroup
+    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     groups, runtime_config = _qsa_page_test_config(manager_block_size)
     config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9)
@@ -1073,9 +1097,9 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     expected_compressed_factor,
 ):
     from vllm.v1.worker.utils import AttentionGroup
+    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     groups, runtime_config = _qsa_page_test_config(manager_block_size)
     specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}

@@ -35,7 +35,6 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     CanonicalPageMapping,
 )
-
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
@@ -96,6 +95,37 @@ def _make_int8_block_view(
     )
 
 
+def _padded_state_page_bounds(states: Sequence[torch.Tensor], num_blocks: int, page_size_bytes: int) -> int | None:
+    """Return a shared padded page's storage range when states fit exactly."""
+    if len(states) != 2 or any(state.shape[0] < num_blocks for state in states):
+        return None
+    first = states[0]
+    element_size = first.element_size()
+    if first.stride(0) * element_size != page_size_bytes:
+        return None
+    storage = first.untyped_storage()
+    base = first.data_ptr()
+    page_start = first.storage_offset() * element_size
+    ranges = []
+    for state in states:
+        if state.untyped_storage().data_ptr() != storage.data_ptr():
+            return None
+        offset = state.data_ptr() - base
+        size = math.prod(state.shape[1:]) * state.element_size()
+        if offset < 0 or offset + size > page_size_bytes:
+            return None
+        if state.stride(0) * state.element_size() != page_size_bytes:
+            return None
+        ranges.append((offset, offset + size))
+    ranges.sort()
+    if ranges[0][1] > ranges[1][0]:
+        return None
+    page_end = page_start + (num_blocks - 1) * page_size_bytes + page_size_bytes
+    if page_start < 0 or page_end > storage.nbytes():
+        return None
+    return page_start
+
+
 def _canonicalize_split_cache(
     cache_parts: Sequence[torch.Tensor],
     num_blocks: int,
@@ -109,6 +139,35 @@ def _canonicalize_split_cache(
     part_block_bytes = tuple(math.prod(part.shape[1:]) * part.element_size() for part in parts)
     if any(size <= 0 for size in part_block_bytes):
         raise ValueError("Ascend KV cache components must be non-empty")
+
+    if len(parts) == 2:
+        first, second = parts
+        first_bytes, second_bytes = part_block_bytes
+        pair_bytes = first_bytes + second_bytes
+        physical_stride_bytes = first.stride(0) * first.element_size()
+        if (
+            first_bytes == second_bytes
+            and first.shape == second.shape
+            and first.stride() == second.stride()
+            and first.element_size() == second.element_size()
+            and first.untyped_storage().data_ptr() == second.untyped_storage().data_ptr()
+            and first.data_ptr() + first_bytes == second.data_ptr()
+            and physical_stride_bytes == pair_bytes
+            and unpadded_page_size_bytes % pair_bytes == 0
+        ):
+            # Qwen4 QSA interleaves equally sized K/V kernel pages. The spec's
+            # unpadded manager page contains K+V, not K alone.
+            factor = unpadded_page_size_bytes // pair_bytes
+            if first.shape[0] < num_blocks * factor:
+                raise ValueError("QSA K/V pair view has too few physical pages")
+            raw = torch.empty(0, dtype=torch.int8, device=first.device).set_(first.untyped_storage())
+            view = torch.as_strided(
+                raw,
+                (num_blocks, unpadded_page_size_bytes),
+                (physical_stride_bytes * factor, 1),
+                first.storage_offset() * first.element_size(),
+            )
+            return ((view, unpadded_page_size_bytes),)
 
     # Some backends expose component views and an overlapping full-page view.
     # Use the full view only if it really contains every component's first
@@ -312,6 +371,19 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             f"tensors={unpadded_page_size_bytes}, "
                             f"spec={expected_page_size_bytes}"
                         )
+                    if layer_spec.page_size_padded is not None:
+                        page_start = _padded_state_page_bounds(layer_cache, num_blocks, layer_spec.page_size_bytes)
+                        if page_start is not None:
+                            first = layer_cache[0]
+                            raw = torch.empty(0, dtype=torch.int8, device=first.device).set_(first.untyped_storage())
+                            view = torch.as_strided(
+                                raw,
+                                (num_blocks, layer_spec.page_size_bytes),
+                                (layer_spec.page_size_bytes, 1),
+                                page_start,
+                            )
+                            add_view(layer_name, view, unpadded_page_size_bytes)
+                            continue
                     for view, copy_size_bytes in _canonicalize_split_cache(
                         layer_cache,
                         num_blocks,

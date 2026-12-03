@@ -22,19 +22,20 @@ from vllm.v1.kv_offload.config import (
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-
-import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu import NPUOffloadingSpec
+from vllm_ascend.utils import vllm_version_is
+
+import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnector,
     AscendOffloadingConnectorWorker,
     _canonicalize_split_cache,
+    _padded_state_page_bounds,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def _make_config(extra_config: dict[str, object]) -> OffloadingConfig:
@@ -155,6 +156,47 @@ def test_ascend_connector_replaces_worker_with_current_vllm_config(
     assert connector.connector_worker.spec is spec
     assert connector.connector_worker.vllm_config is vllm_config
     assert connector.connector_worker.kv_cache_config is kv_cache_config
+
+
+def test_adjacent_kv_pair_is_one_zero_copy_page() -> None:
+    # Build the actual packed K/V pair without relying on a full-page view.
+    packed = torch.empty(8 * 2 * 3, dtype=torch.bfloat16)
+    key = packed[0::2]
+    value = packed[1::2]
+
+    views = _canonicalize_split_cache(
+        (key, value),
+        num_blocks=4,
+        unpadded_page_size_bytes=24,
+    )
+
+    assert len(views) == 1
+    view, copied = views[0]
+    assert view.shape == (4, 24)
+    assert view.stride() == (24, 1)
+    assert copied == 24
+    assert view.data_ptr() == key.data_ptr()
+
+
+def test_padded_state_page_accepts_nonzero_storage_offset() -> None:
+    # Prefix state regions before GDN are legal; absolute pointer alignment is not.
+    raw = torch.empty(7 + 4 * 8, dtype=torch.int8)
+    first = raw.as_strided((4, 2), (8, 1), storage_offset=7)
+    second = raw.as_strided((4, 3), (8, 1), storage_offset=9)
+
+    assert _padded_state_page_bounds((first, second), 4, 8) == 7
+
+
+def test_padded_state_page_rejects_overlap_and_out_of_bounds() -> None:
+    raw = torch.empty(4 * 8, dtype=torch.int8)
+    first = raw.as_strided((4, 4), (8, 1))
+    overlapping = raw.as_strided((4, 5), (8, 1), storage_offset=3)
+    assert _padded_state_page_bounds((first, overlapping), 4, 8) is None
+
+    short_raw = torch.empty(3 * 8 + 7, dtype=torch.int8)
+    first = short_raw.as_strided((4, 2), (8, 1))
+    second = short_raw.as_strided((4, 3), (8, 1), storage_offset=2)
+    assert _padded_state_page_bounds((first, second), 4, 8) is None
 
 
 def test_split_kv_cache_is_canonicalized_without_copy() -> None:
@@ -322,6 +364,42 @@ def test_ascend_connector_worker_accepts_aligned_mamba_states(
     ]
     assert canonical.tensors[0].tensor.data_ptr() == first_state.data_ptr()
     assert canonical.tensors[1].tensor.data_ptr() == second_state.data_ptr()
+
+
+def test_ascend_connector_worker_accepts_bounded_padded_mamba_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layer_name = "model.layers.0.mixer"
+    spec = MambaSpec(
+        block_size=1,
+        shapes=((2,), (3,)),
+        dtypes=(torch.int8, torch.int8),
+        page_size_padded=8,
+    )
+    kv_cache_config = SimpleNamespace(
+        num_blocks=4,
+        kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_tensors=[],
+        prefix_cacheable_group_ids=(0,),
+        hisparse_host_num_blocks=None,
+    )
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = kv_cache_config
+    worker.vllm_config = object()
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
+
+    raw = torch.empty(7 + 4 * 8, dtype=torch.int8)
+    first_state = raw.as_strided((4, 2), (8, 1), storage_offset=7)
+    second_state = raw.as_strided((4, 3), (8, 1), storage_offset=9)
+    worker.register_kv_caches({layer_name: [first_state, second_state]})
+
+    canonical = captured[0]
+    assert [tensor.tensor.shape for tensor in canonical.tensors] == [(4, 8)]
+    assert [tensor.page_size_bytes for tensor in canonical.tensors] == [8]
+    assert [ref.page_size_bytes for ref in canonical.group_data_refs[0]] == [5]
+    assert canonical.tensors[0].tensor.data_ptr() == first_state.data_ptr()
 
 
 def test_offloading_connector_is_registered_with_ascend_adapter(
