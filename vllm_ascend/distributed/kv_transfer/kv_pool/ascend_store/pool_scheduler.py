@@ -929,11 +929,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             if parameter.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
         ]
         external_tokens_arg_index = next(
-            (
-                index - 2
-                for index, name in enumerate(positional_parameters)
-                if name == "num_external_computed_tokens"
-            ),
+            (index - 2 for index, name in enumerate(positional_parameters) if name == "num_external_computed_tokens"),
             None,
         )
         scheduled_reqs_arg_index = next(
