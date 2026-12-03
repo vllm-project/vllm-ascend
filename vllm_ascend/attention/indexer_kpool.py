@@ -918,6 +918,14 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             and weight.dtype == torch.bfloat16
         )
 
+    @property
+    def accepts_native_bf16_query(self) -> bool:
+        return (
+            self.supports_bf16_query_input(self.wq_b)
+            and getattr(self.wq_b, "bias", None) is None
+            and not any(getattr(self.wq_b, "mxfp8_tp_padding", (0, 0)))
+        )
+
     def _get_query_input(
         self, q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor], num_tokens: int
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:

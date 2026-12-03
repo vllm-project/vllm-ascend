@@ -74,6 +74,11 @@ class IndexerWrapper(nn.Module):
 
     # Interface consumed by the SFA impl - delegated to the backend impl.
     @property
+    def accepts_native_bf16_query(self) -> bool:
+        """Whether this backend opts into the original BF16 query instead of Prolog's quantized norm."""
+        return getattr(self.impl, "accepts_native_bf16_query", False) is True
+
+    @property
     def k_cache(self):
         return self.impl.k_cache
 

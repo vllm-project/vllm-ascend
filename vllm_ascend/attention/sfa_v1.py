@@ -33,7 +33,6 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
-from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -1191,8 +1190,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return (
             self._uses_cannbot_prolog()
             and self.has_indexer
-            and type(getattr(self.indexer, "impl", None)) is Glm5NextKPoolIndexerBackend
-            and Glm5NextKPoolIndexerBackend.supports_bf16_query_input(getattr(self.indexer, "wq_b", None))
+            and getattr(self.indexer, "accepts_native_bf16_query", False) is True
         )
 
     def _runtime_preprocess_type(self, attn_metadata: M, num_input_tokens: int) -> PreprocessType:
@@ -1335,17 +1333,15 @@ class AscendSFAImpl(MLAAttentionImpl):
         if cannbot:
             reasons.extend(self._cannbot_config_unsupported_reasons())
             projections = [("fused_qkv_a_proj", self.fused_qkv_a_proj), ("q_proj", self.q_proj)]
-            if self.has_indexer:
+            if self.has_indexer and not bf16_indexer:
                 projections.append(("indexer.wq_b", getattr(self.indexer, "wq_b", None)))
             for name, projection in projections:
                 method = self._get_layer_quant_method(projection)
                 if type(method) is AscendW8A8MXFP8DynamicLinearMethod:
                     if method.group_size != MX_GROUP_SIZE or method.dynamic_mx_quant_scale_alg != 0:
                         reasons.append(f"Cannbot requires per-32 MXFP8 scale_alg=0 for {name}")
-                elif not (name == "indexer.wq_b" and bf16_indexer):
-                    reasons.append(
-                        f"Cannbot requires an MXFP8 {name} (or BF16 wq_b with native KPool query recomputation)"
-                    )
+                else:
+                    reasons.append(f"Cannbot requires an MXFP8 {name}")
                 if getattr(projection, "bias", None) is not None:
                     reasons.append(f"Cannbot does not support {name} bias")
                 if any(getattr(projection, "mxfp8_tp_padding", (0, 0))):
@@ -1360,9 +1356,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
         if pp_type is PreprocessType.PROLOG_V3:
-            # CANNBot/KPool recomputes the native query for BF16 projections.
-            # Keep other PROLOG_V3 indexer contracts unchanged,
-            # including layers that later toggle skip_topk.
+            # An indexer opting into the native BF16 query does not consume
+            # Prolog's quantized query norm. Keep other indexer checks unchanged.
             if self.has_indexer and not bf16_indexer:
                 wq_b = getattr(self.indexer, "wq_b", None)
                 standard_nope_indexer = not cannbot and self.qk_rope_head_dim == 0 and wq_b is not None

@@ -249,17 +249,19 @@ def _projection(method=None):
     )
 
 
+@pytest.fixture(scope="module")
+def indexer_wrapper_cls():
+    return _extract_class(MLA_PATH, "IndexerWrapper", ["accepts_native_bf16_query"], {})
+
+
 @pytest.fixture
-def routing(sfa_helpers):
+def routing(sfa_helpers, indexer, indexer_wrapper_cls):
     pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
     family = SimpleNamespace(FP8_OPTIMIZED=object())
     capability = SimpleNamespace(SFA_NOPE_PROLOG_V3=object())
     profile = SimpleNamespace(device_adaptor_family=family.FP8_OPTIMIZED, supports=lambda cap: False)
     ascend = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     device_operator = _extract_class(DEVICE_PATH, "A5DeviceAdaptor", ["get_mla_prolog_backend"], {})
-    kpool_cls = _extract_class(
-        INDEXER_PATH, "Glm5NextKPoolIndexerBackend", ["supports_bf16_query_input"], _quant_globals()
-    )
     names = [
         "_select_mla_prolog_backend",
         "_uses_cannbot_prolog",
@@ -281,7 +283,6 @@ def routing(sfa_helpers):
             **sfa_helpers,
             PreprocessType=pp,
             HardwareCapability=capability,
-            Glm5NextKPoolIndexerBackend=kpool_cls,
             DeviceAdaptorFamily=family,
             DeviceOperator=device_operator,
             get_current_hardware_profile=lambda: profile,
@@ -309,7 +310,9 @@ def routing(sfa_helpers):
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.fused_qkv_a_proj = _projection()
     impl.q_proj = _projection()
-    impl.indexer = SimpleNamespace(wq_b=_projection(), impl=kpool_cls())
+    impl.indexer = indexer_wrapper_cls()
+    impl.indexer.impl = indexer
+    impl.indexer.wq_b = indexer.wq_b  # Production wrapper and backend share the projection.
     impl.has_indexer = True
     impl.q_a_layernorm = object()
     impl.kv_a_layernorm = object()
@@ -680,7 +683,7 @@ def indexer():
     cls = _extract_class(
         INDEXER_PATH,
         "Glm5NextKPoolIndexerBackend",
-        ["_get_query_input", "supports_bf16_query_input"],
+        ["_get_query_input", "supports_bf16_query_input", "accepts_native_bf16_query"],
         _quant_globals(),
     )
     impl = cls()
@@ -801,7 +804,7 @@ def _bf16_projection(width=Q_LORA_RANK):
 @pytest.mark.parametrize("cache_quant", [False, True])
 def test_cannbot_admits_bf16_kpool_without_requantizing_weights(routing, skip_topk, cache_quant):
     impl = routing.impl
-    impl.indexer.wq_b = _bf16_projection()
+    impl.indexer.wq_b = impl.indexer.impl.wq_b = _bf16_projection()
     impl._skip_topk = skip_topk
     impl.enable_sparse_sfa_c8 = cache_quant
     weight = impl.indexer.wq_b.weight
@@ -812,13 +815,56 @@ def test_cannbot_admits_bf16_kpool_without_requantizing_weights(routing, skip_to
     assert impl._nope_native_indexer_query
 
 
-@pytest.mark.parametrize("case", ["backend", "unknown", "missing", "fp16", "fp32", "bias", "padding"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+def test_cannbot_accepts_opaque_native_indexer(routing, indexer_wrapper_cls, wrapped):
+    class OpaqueIndexer:
+        accepts_native_bf16_query = True
+
+        @property
+        def wq_b(self):
+            raise AssertionError("SFA must not inspect an opted-in indexer's projection")
+
+    class OpaqueWrapper(indexer_wrapper_cls):
+        wq_b = OpaqueIndexer.wq_b
+
+    impl = routing.impl
+    backend = OpaqueIndexer()
+    if wrapped:
+        impl.indexer = OpaqueWrapper()
+        impl.indexer.impl = backend
+    else:
+        impl.indexer = backend
+    assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.PROLOG_V3
+    assert impl._nope_native_indexer_query is True
+    impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+@pytest.mark.parametrize(
+    "capability",
+    [{}, {"accepts_native_bf16_query": False}, {"accepts_native_bf16_query": 1}],
+    ids=["missing", "false", "truthy-non-bool"],
+)
+def test_cannbot_requires_explicit_native_query_opt_in(routing, wrapped, capability):
+    impl = routing.impl
+    backend = SimpleNamespace(wq_b=_bf16_projection(), **capability)
+    if wrapped:
+        impl.indexer.impl = backend
+        impl.indexer.wq_b = backend.wq_b
+        if not capability:
+            assert impl.indexer.accepts_native_bf16_query is False
+    else:
+        impl.indexer = backend
+    with pytest.raises(ValueError, match=r"MXFP8 indexer\.wq_b"):
+        impl._resolve_preprocess_type(torch.bfloat16)
+    impl._process_weights_for_fused_prolog_v3.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["unknown", "missing", "fp16", "fp32", "bias", "padding"])
 def test_cannbot_bf16_indexer_exception_is_narrow(routing, case):
     impl = routing.impl
-    layer = impl.indexer.wq_b = _bf16_projection()
-    if case == "backend":
-        impl.indexer.impl = object()
-    elif case == "unknown":
+    layer = impl.indexer.wq_b = impl.indexer.impl.wq_b = _bf16_projection()
+    if case == "unknown":
         layer.quant_method = SimpleNamespace(quant_method=None)
     elif case == "missing":
         del layer.weight
@@ -837,7 +883,7 @@ def test_non_cannbot_prolog_still_rejects_bf16_indexer(routing):
     impl = routing.impl
     impl._mla_prolog_backend = "torch_npu"
     impl.qk_rope_head_dim = 64
-    impl.indexer.wq_b = _bf16_projection()
+    impl.indexer.wq_b = impl.indexer.impl.wq_b = _bf16_projection()
     reasons = impl._get_fused_type_unsupported_reasons(routing.pp.PROLOG_V3)
     assert "PROLOG_V3 requires a quantized indexer query projection." in reasons
 
