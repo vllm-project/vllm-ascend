@@ -1178,17 +1178,17 @@ def test_dyntra_lb_paused_request_keeps_watermark_enabled(monkeypatch):
 
 def test_dyntra_lb_pause_emits_diagnostics(monkeypatch):
     messages = []
-    monkeypatch.setattr(
-        dyntra_lb_scheduler_module.logger,
-        "info",
-        lambda message, *args: messages.append(message % args if args else message),
-    )
     scheduler = _create_scheduler_with_diagnostics(True)
     request = create_request(request_id=1)
     scheduler.add_request(request)
     scheduler.schedule()
     scheduler.running.remove(request)
 
+    monkeypatch.setattr(
+        dyntra_lb_scheduler_module.logger,
+        "info",
+        lambda message, *args: messages.append(message % args if args else message),
+    )
     scheduler._lb_pause_request(request, 0.0)
 
     assert f"DYNTRA_LB_PAUSE request_id={request.request_id}" in messages
