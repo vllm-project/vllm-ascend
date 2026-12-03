@@ -20,9 +20,14 @@ from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention, KimiKDAHostMeta
 
 @contextmanager
 def parallel_groups(tp, pcp):
+    combined = SimpleNamespace(
+        world_size=tp.world_size * pcp.world_size,
+        rank_in_group=tp.rank_in_group * pcp.world_size + pcp.rank_in_group,
+    )
     with (
         patch.object(head_parallel, "get_tp_group", return_value=tp),
         patch.object(head_parallel, "get_pcp_group", return_value=pcp),
+        patch.object(head_parallel, "get_head_parallel_group", return_value=combined),
         patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=tp.rank_in_group),
         patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=tp.world_size),
     ):
@@ -172,6 +177,13 @@ def test_kda_pcp_reduction_is_required_when_tp_reduction_is_deferred(reduce_resu
     assert calls == (["pcp", "tp"] if reduce_results else ["pcp"])
 
 
+@pytest.mark.parametrize(("num_rows", "expected"), [(4096, True), (4098, False), (4100, True)])
+def test_head_parallel_reduce_scatter_requires_aligned_rows(num_rows, expected):
+    projection = object.__new__(head_parallel.HeadParallelRowLinear)
+    projection.head_parallel_group = SimpleNamespace(world_size=4)
+    assert projection.can_reduce_scatter_rows(num_rows) is expected
+
+
 def test_pcp_kda_output_projection_does_not_enter_tp_only_fusion(monkeypatch):
     tp = SimpleNamespace(world_size=4, rank_in_group=0)
     pcp = SimpleNamespace(world_size=2, rank_in_group=0)
@@ -191,10 +203,14 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
     builder.pcp_rank = pcp_rank
+    builder.head_parallel_size = 4
     builder._pcp_restore_idx = torch.zeros(capacity * 2, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(capacity * 2, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(capacity, dtype=torch.long)
     builder._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool)
+    builder._pcp_scatter_idx = torch.zeros(capacity * 2, dtype=torch.long)
+    builder._pcp_scatter_mask = torch.zeros(capacity * 2, dtype=torch.bool)
+    builder._pcp_logical_idx = torch.arange(capacity * 2, dtype=torch.long)
     return builder
 
 
@@ -224,6 +240,14 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank_inputs, restore, loca
         with (
             patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
             patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
+            # This CPU test checks metadata ordering, not Triton execution.
+            patch.object(
+                recurrent_pcp,
+                "pcp_index_mask",
+                side_effect=lambda values, indices, valid: torch.where(
+                    valid[:, None], values.index_select(0, indices), 0
+                ),
+            ),
         ):
             restored = recurrent_pcp.pcp_gather_tokens(gathered[:count], 2, "kda")
             torch.testing.assert_close(restored[: len(restore), 0], torch.arange(len(restore)).float())
@@ -258,6 +282,21 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
     assert first.pcp_restore_mask.tolist() == [True, True, False, False]
     assert first.pcp_local_idx.tolist() == [1, 0]
     assert first.pcp_local_mask.tolist() == [True, False]
+
+
+def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
+    builder = make_builder(0)
+    context = SimpleNamespace(
+        local_num_tokens=3,
+        global_batch=SimpleNamespace(num_tokens=5),
+        hidden_restore_idx=torch.tensor([0, 1, 3, 4, 5]),
+        local_token_indices=torch.tensor([0, 1, 3]),
+    )
+
+    metadata = builder._attach_pcp(SimpleNamespace(), context)
+
+    assert metadata.pcp_scatter_idx.numel() == 8
+    assert metadata.pcp_scatter_mask.tolist() == [True, True, False, True, True, True, False, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
@@ -320,6 +359,7 @@ def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
     with (
         patch.object(AscendGDNHostMetadataBuilder, "__init__", init_metadata),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch.object(recurrent_pcp, "get_tp_group", return_value=SimpleNamespace(world_size=1)),
     ):
         builder = KimiKDAHostMetadataBuilder(None, [], config, torch.device("cpu"))
     assert builder.decode_cudagraph_max_bs == 8

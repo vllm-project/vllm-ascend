@@ -15,6 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import inspect
 import os
 from functools import lru_cache
 from importlib import import_module
@@ -53,6 +54,18 @@ if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
     triton_q_rms = None  # type: ignore
+
+
+@lru_cache(maxsize=8)
+def _fla_gdn_supports_optional_beta_output(fused_fwd) -> bool:
+    """Cache the installed FLA callable's optional inference-output contract."""
+    try:
+        parameters = inspect.signature(fused_fwd).parameters
+    except (TypeError, ValueError):
+        return False
+    return "output_beta_eff" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 class BaseDeviceAdaptor:
@@ -1076,8 +1089,22 @@ class BaseDeviceAdaptor:
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_head_major: bool = False,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_head_major=output_head_major,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(
@@ -2116,6 +2143,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         # Preserve the existing chunk64 contract, including preprocessed beta.
         use_exp2 = not use_chunk32
         disable_recompute = not use_chunk32
+        # Released FLA builds without this optional keyword retain their
+        # original ABI. The inference-layout extension can omit unused beta.
+        output_options = {"output_beta_eff": False} if _fla_gdn_supports_optional_beta_output(fused_fwd) else {}
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -2135,6 +2165,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             allow_neg_eigval=False,
             disable_recompute=disable_recompute,
             state_v_first=True,
+            **output_options,
         )
         if keep_meta is not None:
             full_final_state = initial_state.clone()
@@ -2143,8 +2174,22 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_head_major: bool = False,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_head_major=output_head_major,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(
