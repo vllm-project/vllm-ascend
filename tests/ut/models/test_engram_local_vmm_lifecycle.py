@@ -174,7 +174,7 @@ def test_local_vmm_dummy_scale_under_meta_default_device(monkeypatch, tmp_path):
 
     with torch.device("meta"):
         module.LocalSharedVmmBuffer(
-            (2, 8), torch.int8, "cpu", group, scales_shape=(2, 1), scale_dtype=torch.float32, dummy_scale_value=1.0
+            (2, 8), torch.int8, "cpu", group, scales_shape=(2, 1), scale_dtype=torch.float32, dummy=True
         )
     assert bytes(backing[:16]) == bytes(16)
     assert list((ctypes.c_float * 2).from_buffer(backing, 16)) == [1.0, 1.0]

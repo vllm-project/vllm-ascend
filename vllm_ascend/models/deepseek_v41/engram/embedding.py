@@ -68,13 +68,6 @@ _HOST_OFFLOAD_PARAMS = (
 )
 
 
-def _zeros_on_device(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """Zero-initialize a device tensor without invoking NPU aclnnInplaceZero on FP8."""
-    if dtype == torch.float8_e4m3fn:
-        return torch.zeros(shape, dtype=torch.uint8, device=device).view(dtype)
-    return torch.zeros(shape, dtype=dtype, device=device)
-
-
 def register_host_offload_storage(module: nn.Module) -> None:
     """Expose a host-offloaded table's storage to reload and weight updates.
 
@@ -214,15 +207,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
                 is_shared_follower = self._shared_group is not None and self._shared_group.rank_in_group != 0
                 skip_dummy_init = self._dummy or is_shared_follower
-                weight_dummy_attrs: dict[str, object] = {"dummy_weight_value": 0}
-                if skip_dummy_init:
-                    weight_dummy_attrs[SKIP_DUMMY_INIT_ATTR] = True
-                set_weight_attrs(self.weight, weight_dummy_attrs)
-                if self.weight_scale_inv is not None:
-                    scale_dummy_attrs: dict[str, object] = {"dummy_weight_value": scale_one}
-                    if skip_dummy_init:
-                        scale_dummy_attrs[SKIP_DUMMY_INIT_ATTR] = True
-                    set_weight_attrs(self.weight_scale_inv, scale_dummy_attrs)
+                for param, value in ((self.weight, 0), (self.weight_scale_inv, scale_one)):
+                    if param is not None:
+                        set_weight_attrs(param, {"dummy_weight_value": value, SKIP_DUMMY_INIT_ATTR: skip_dummy_init})
             if cpu_offload and remote_reader is None:
                 logger.info(
                     "Engram table offloaded to %s host memory: %d rows x %d, %.2f GiB per rank",
@@ -295,20 +282,15 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         dummy = getattr(self, "_dummy", False)
         scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
         if not self.cpu_offload:
-            return (
-                # Zeroed, not empty: the engine profiles the model (and runs the
-                # Engram lookups) before the checkpoint is read, and a table of
-                # uninitialised rows poisons the stream enough to break the MoE
-                # routing later in that same forward.
-                _zeros_on_device(codes_shape, self.storage_dtype, device),
-                (
-                    torch.full(scales_shape, scale_one, dtype=self.scale_dtype, device=device)
-                    if dummy
-                    else torch.zeros(scales_shape, dtype=self.scale_dtype, device=device)
-                )
+            # Use a byte view because NPU zero_ does not support FP8.
+            codes_dtype = torch.uint8 if self.storage_dtype == torch.float8_e4m3fn else self.storage_dtype
+            codes = torch.zeros(codes_shape, dtype=codes_dtype, device=device).view(self.storage_dtype)
+            scales = (
+                torch.full(scales_shape, scale_one if dummy else 0, dtype=self.scale_dtype, device=device)
                 if quantized
-                else None,
+                else None
             )
+            return codes, scales
         if self.local_vmm:
             assert self._shared_group is not None
             try:
@@ -319,7 +301,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     self._shared_group,
                     scales_shape=scales_shape,
                     scale_dtype=self.scale_dtype,
-                    dummy_scale_value=float(scale_one) if dummy else None,
+                    dummy=dummy,
                 )
             except EngramSharedInitError as exc:
                 logger.warning("Engram Host VMM allocation failed; using HostRegister: %s", exc)

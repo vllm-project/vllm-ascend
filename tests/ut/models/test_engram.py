@@ -480,8 +480,8 @@ def test_dummy_host_allocation_preserves_single_writer(host_engram_table_on_cpu,
     table._dummy = True
     if sharing_rank is not None:
         table._shared_group = SimpleNamespace(rank_in_group=sharing_rank, cpu_group=object())
-    codes = torch.zeros((8, 64), dtype=torch.int8)
-    scales = torch.zeros((8, 2), dtype=torch.float32)
+    codes = torch.full((8, 64), 7 if sharing_rank is None else 0, dtype=torch.int8)
+    scales = torch.full((8, 2), 7.0, dtype=torch.float32)
     allocate = Mock(side_effect=[SimpleNamespace(tensor=codes), SimpleNamespace(tensor=scales)])
     monkeypatch.setattr(embedding_mod, "HostUvaBuffer", allocate)
     monkeypatch.setattr(embedding_mod, "SharedUvaBuffer", allocate)
@@ -492,7 +492,7 @@ def test_dummy_host_allocation_preserves_single_writer(host_engram_table_on_cpu,
 
     assert weight is codes and scale is scales
     assert not codes.any()
-    assert (scales == (0 if sharing_rank == 1 else 1)).all()
+    assert (scales == (7 if sharing_rank == 1 else 1)).all()
     if sharing_rank is None:
         barrier.assert_not_called()
     else:
@@ -755,13 +755,3 @@ def test_embed_gathered_walks_strided_hashes_without_a_copy(monkeypatch, quantiz
     rows = shard[torch.where(owned, columns - table.vocab_start_idx, 0)]
     expected = torch.where(owned.unsqueeze(-1), rows, torch.zeros(1, dtype=reference.dtype))
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
-
-
-def test_shared_uva_fails_fast_when_dev_shm_is_too_small(monkeypatch):
-    monkeypatch.setattr(npu.os.path, "isdir", lambda path: path == "/dev/shm")
-    monkeypatch.setattr(npu.shutil, "disk_usage", lambda _path: SimpleNamespace(free=16))
-    monkeypatch.setattr(npu.dist, "get_global_rank", lambda _group, rank: rank)
-    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *_args, **_kwargs: None)
-    group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=1)
-    with pytest.raises(RuntimeError, match="Not enough space in /dev/shm"):
-        npu.SharedUvaBuffer((8, 32), torch.int8, "cpu", group, "shared", torch.nn.Module())

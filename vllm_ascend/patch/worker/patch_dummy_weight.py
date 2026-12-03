@@ -22,36 +22,10 @@ import torch
 from vllm.model_executor.model_loader import dummy_loader, weight_utils
 
 _SKIP_DUMMY_INIT_ATTR = "_ascend_skip_dummy_init"
-_FP4_X2_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
-_SUB_16BIT_FLOAT_DTYPES = tuple(
-    dtype
-    for name in (
-        "float8_e4m3fn",
-        "float8_e5m2",
-        "float8_e4m3fnuz",
-        "float8_e5m2fnuz",
-        "float8_e8m0fnu",
-        "float4_e2m1fn_x2",
-    )
-    if (dtype := getattr(torch, name, None)) is not None
-)
-_FP8_DTYPES = tuple(dtype for dtype in _SUB_16BIT_FLOAT_DTYPES if dtype not in (torch.float8_e8m0fnu, _FP4_X2_DTYPE))
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
+_SUB_16BIT_FLOAT_DTYPES = _FP8_DTYPES + (torch.float8_e8m0fnu, torch.float4_e2m1fn_x2)
 
 _orig_initialize_single_dummy_weight = weight_utils.initialize_single_dummy_weight
-
-
-def _fill_scalar_bytes(param: torch.Tensor, value: int | float) -> None:
-    """Fill `param` with a scalar, using byte views for NPU-unsupported dtypes."""
-    if param.device.type == "npu" and param.dtype in _SUB_16BIT_FLOAT_DTYPES:
-        if param.dtype == _FP4_X2_DTYPE:
-            byte_val = int(value)
-        else:
-            byte_val = int(
-                torch.tensor(value, dtype=torch.float32, device="cpu").to(param.dtype).view(torch.uint8).item()
-            )
-        param.view(torch.uint8).fill_(byte_val)
-        return
-    param.fill_(value)
 
 
 def _fill_random_fp8_codes(param: torch.Tensor, generator: torch.Generator) -> None:
@@ -80,31 +54,29 @@ def ascend_initialize_single_dummy_weight(
     if param.device.type == "meta" or getattr(param, _SKIP_DUMMY_INIT_ATTR, False):
         return
 
-    if param.device.type != "npu":
-        _orig_initialize_single_dummy_weight(param, low=low, high=high, seed=seed, name=name)
-        return
-
-    if (dummy_weight_value := getattr(param, "dummy_weight_value", None)) is not None:
-        if param.dtype in _SUB_16BIT_FLOAT_DTYPES:
-            _fill_scalar_bytes(param, dummy_weight_value)
-        else:
-            _orig_initialize_single_dummy_weight(param, low=low, high=high, seed=seed, name=name)
-        return
-
-    if param.dtype in _FP8_DTYPES:
-        if low is None and high is None:
-            generator = torch.Generator(device=param.device)
-            generator.manual_seed(seed)
-            _fill_random_fp8_codes(param, generator)
+    if param.device.type == "npu" and param.dtype in _SUB_16BIT_FLOAT_DTYPES:
+        if (value := getattr(param, "dummy_weight_value", None)) is not None:
+            if param.dtype == torch.float4_e2m1fn_x2:
+                byte_value = int(value)
+            else:
+                byte_value = int(
+                    torch.tensor(value, dtype=torch.float32, device="cpu").to(param.dtype).view(torch.uint8).item()
+                )
+            param.view(torch.uint8).fill_(byte_value)
             return
-        cpu_gen = torch.Generator(device="cpu")
-        cpu_gen.manual_seed(seed)
-        lo = -1.0 if low is None else low
-        hi = 1.0 if high is None else high
-        tmp_cpu = torch.empty(param.shape, dtype=torch.float16, device="cpu")
-        tmp_cpu.uniform_(lo, hi, generator=cpu_gen)
-        param.view(torch.uint8).copy_(tmp_cpu.to(param.dtype).view(torch.uint8))
-        return
+
+        if param.dtype in _FP8_DTYPES:
+            if low is None and high is None:
+                generator = torch.Generator(device=param.device).manual_seed(seed)
+                _fill_random_fp8_codes(param, generator)
+            else:
+                generator = torch.Generator(device="cpu").manual_seed(seed)
+                lo = -1.0 if low is None else low
+                hi = 1.0 if high is None else high
+                tmp = torch.empty(param.shape, dtype=torch.float16, device="cpu")
+                tmp.uniform_(lo, hi, generator=generator)
+                param.view(torch.uint8).copy_(tmp.to(param.dtype).view(torch.uint8))
+            return
 
     _orig_initialize_single_dummy_weight(param, low=low, high=high, seed=seed, name=name)
 

@@ -350,4 +350,5 @@ def test_deepseek_v41_hash_tid2eid_has_unique_experts_per_row(monkeypatch):
         config=config, parallel_config=parallel_config, prefix="model.layers.0.mlp"
     ).gate.tid2eid
     assert tid2eid.dtype == torch.int32 and tid2eid.shape == (32, 4)
+    assert tid2eid.min() >= 0 and tid2eid.max() < config.n_routed_experts
     assert all(torch.unique(row).numel() == 4 for row in tid2eid)
