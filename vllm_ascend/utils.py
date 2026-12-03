@@ -1362,11 +1362,12 @@ def get_hccl_config_for_pg_options(group_name: str) -> dict | None:
         return None
     if group_name == SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME:
         return {"hccl_buffer_size": SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE}
+    if group_name == "draft_graph":
+        # Draft capture runs before current_vllm_config is installed. Do not
+        # evaluate calculate_dp_buffer_size() just to build an unrelated map.
+        return {"hccl_buffer_size": _DRAFT_GRAPH_BUFFER_SIZE}
     hccl_config_map = {
         "dp": {"hccl_buffer_size": calculate_dp_buffer_size()},
-        # A5 reserves about 2 GiB for a default domain; one small domain per
-        # captured draft graph avoids exhausting HBM during graph capture.
-        "draft_graph": {"hccl_buffer_size": _DRAFT_GRAPH_BUFFER_SIZE},
     }
     return hccl_config_map.get(group_name, get_default_buffer_config())
 

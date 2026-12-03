@@ -140,8 +140,12 @@ def test_acl_sleep_reset_handles_missing_managers():
 
 
 def test_draft_graph_hccl_group_uses_bounded_buffer_size():
-    with patch("vllm_ascend.utils.calculate_dp_buffer_size", return_value=50):
+    with patch(
+        "vllm_ascend.utils.calculate_dp_buffer_size",
+        side_effect=AssertionError("draft capture has no current vLLM config"),
+    ) as calculate_dp:
         assert get_hccl_config_for_pg_options("draft_graph") == {"hccl_buffer_size": 32}
+    calculate_dp.assert_not_called()
 
 
 def test_hccl_lifecycle_anchor_uses_minimum_supported_buffer_size():
