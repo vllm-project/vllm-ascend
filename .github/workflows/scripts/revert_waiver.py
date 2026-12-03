@@ -69,11 +69,13 @@ def label_actor_has_write_access(repo_url: str, token: str, event: dict) -> bool
 # .github/ paths that are pure runtime configuration — changing them does
 # not alter the CI pipeline selection/execution logic, so a revert PR that
 # only touches these files may still use the skip_ci fast path.
-_GITHUB_CONFIG_FILES = frozenset({
-    ".github/workflows/scripts/runner_label.json",
-    ".github/workflows/scripts/csrc_cache_targets.json",
-    ".github/workflows/scripts/resolve_csrc_cache_targets.py",
-})
+_GITHUB_CONFIG_FILES = frozenset(
+    {
+        ".github/workflows/scripts/runner_label.json",
+        ".github/workflows/scripts/csrc_cache_targets.json",
+        ".github/workflows/scripts/resolve_csrc_cache_targets.py",
+    }
+)
 
 
 def touches_github_logic(path: str) -> bool:
