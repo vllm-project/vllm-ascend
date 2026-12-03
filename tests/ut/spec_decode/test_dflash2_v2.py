@@ -713,3 +713,23 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     assert not speculator.use_flashmla
     assert not speculator.use_a3_mla_sink
     assert speculator._windowed_flashmla_builders == ()
+
+
+@pytest.mark.parametrize("release", [True, False])
+@pytest.mark.parametrize("block_stride", [384, 1536])
+def test_dflash_input_preparation_preserves_manager_block_addressing(monkeypatch, release, block_stride):
+    kernel = MagicMock()
+    monkeypatch.setattr("vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs.prepare_dflash_inputs_triton", kernel)
+    monkeypatch.setattr(dflash_module, "vllm_version_is", lambda _: release)
+    monkeypatch.setattr(dflash_module.dflash_speculator, "prepare_dflash_inputs", None)
+    inputs = [object() for _ in range(28)]
+    inputs[17] = 384  # Manager block size; preserve upstream's addressing contract.
+    inputs[-1] = True
+    native_inputs = inputs if release else [*inputs[:18], block_stride, *inputs[18:]]
+
+    dflash_module.install_ascend_dflash_input_preparation()
+    dflash_module.dflash_speculator.prepare_dflash_inputs(*native_inputs, num_reqs_override=5)
+
+    assert kernel.call_args.args[:18] == tuple(inputs[:18])
+    assert kernel.call_args.args[18:] == tuple(inputs[18:])
+    assert kernel.call_args.kwargs == {"num_reqs_override": 5, "block_stride": None if release else block_stride}
