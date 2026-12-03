@@ -94,9 +94,7 @@ def is_protected_github_path(path: str) -> bool:
     Pure-runtime data files listed in WAIVABLE_GITHUB_PATHS are not protected.
     """
     normalized = path.casefold()
-    return (
-        normalized == ".github" or normalized.startswith(".github/")
-    ) and normalized not in WAIVABLE_GITHUB_PATHS
+    return (normalized == ".github" or normalized.startswith(".github/")) and normalized not in WAIVABLE_GITHUB_PATHS
 
 
 def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
@@ -143,12 +141,7 @@ def check_waiver(*, confirm: bool = False) -> int:
         # generated 'Revert "..."' title. GitHub Community PRs commonly use the
         # latter form and otherwise cannot trigger the waiver job.
         is_revert_title = ("[revert]" in title_lower) or title_lower.startswith('revert "')
-        if not (
-            pr["state"] == "open"
-            and pr["head"]["sha"] == expected_head
-            and is_revert_title
-            and skip_ci_label(pr)
-        ):
+        if not (pr["state"] == "open" and pr["head"]["sha"] == expected_head and is_revert_title and skip_ci_label(pr)):
             raise ValueError("The PR no longer meets the waiver conditions.")
 
         label_event = active_label_event(repo_url, token, pr_number)
