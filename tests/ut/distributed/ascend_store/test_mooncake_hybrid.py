@@ -582,6 +582,86 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertFalse(worker._put_started_keys)
         self.assertFalse(errors)
 
+    def test_save_failure_does_not_release_in_flight_prefetch_session(self):
+        worker, store, _, jobs, errors = self.make_hybrid()
+        saved = self.save_prefix(worker)
+        worker.kv_role = "kv_both"
+        worker.num_prefetch_layers = 2
+        meta = AscendConnectorMetadata(set())
+        meta.add_request(
+            ReqMeta(
+                "load",
+                token_len_chunk=64,
+                block_ids_by_group=saved.block_ids_by_group,
+                block_hashes=saved.block_hashes,
+                load_spec=LoadSpec(0, 64, can_load=True),
+                is_last_chunk=True,
+            )
+        )
+        worker.prepare_layerwise_step(meta)
+        self.assertTrue(worker.layer_load_tasks[2])
+        self.assertTrue(store.open_reads)
+
+        copying = threading.Event()
+        allow_copy_to_finish = threading.Event()
+        get_ended = threading.Event()
+        range_context = threading.local()
+        handle_range = worker.kv_recv_thread._handle_range_request
+        copy_get = store.batch_copy_get
+        get_end = store.batch_get_end
+
+        def tag_layer(req_meta, shared):
+            range_context.layer_id = req_meta.layer_id
+            return handle_range(req_meta, shared)
+
+        def delayed_get(*args):
+            if range_context.layer_id == 2:
+                copying.set()
+                if not allow_copy_to_finish.wait(timeout=5):
+                    raise TimeoutError("test range read was not released")
+            return copy_get(*args)
+
+        def end_get(keys):
+            result = get_end(keys)
+            get_ended.set()
+            return result
+
+        worker.kv_recv_thread._handle_range_request = tag_layer
+        store.batch_copy_get = delayed_get
+        store.batch_get_end = end_get
+        failure = RuntimeError("sender stopped after the layer-end event")
+        save_errors = []
+
+        def save():
+            try:
+                worker.save_kv_layer(meta)
+            except RuntimeError as exc:
+                save_errors.append(exc)
+
+        save_job = threading.Thread(target=save, daemon=True)
+        with patch.object(worker.kv_send_thread, "raise_if_failed", side_effect=[None, failure]):
+            try:
+                worker.wait_for_layer_load()
+                with attention_transfer_window():
+                    pass
+                self.assertTrue(copying.wait(timeout=2))
+                save_job.start()
+                self.assertTrue(worker._layer_load_aborted.wait(timeout=2))
+                self.assertFalse(get_ended.wait(timeout=0.2))
+            finally:
+                allow_copy_to_finish.set()
+                if save_job.ident is not None:
+                    save_job.join(timeout=3)
+                for job in jobs:
+                    job.join(timeout=3)
+
+        self.assertFalse(save_job.is_alive())
+        self.assertTrue(all(not job.is_alive() for job in jobs))
+        self.assertEqual(save_errors, [failure])
+        self.assertFalse(errors)
+        self.assertTrue(get_ended.is_set())
+        self.assertFalse(store.open_reads)
+
     def test_failed_get_does_not_allow_incomplete_attention(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()
         request = self.save_prefix(worker)
