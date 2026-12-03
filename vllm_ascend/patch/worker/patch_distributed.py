@@ -31,7 +31,7 @@ from vllm_ascend.patch.worker._hccl_pg_registry import HcclPgKey, HcclPgRegistry
 from vllm_ascend.utils import create_hccl_pg_options
 
 _HCCL_PG_REGISTRY = HcclPgRegistry()
-_REQUIRE_FUNCTIONAL_ALL_REDUCE = is_torch_equal_or_newer("2.14.0")
+_REQUIRE_FUNCTIONAL_ALL_REDUCE = is_torch_equal_or_newer("2.13.0")
 logger = logging.getLogger(__name__)
 
 
