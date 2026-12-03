@@ -429,9 +429,9 @@ that includes that change to get the optimization with the same serving flags.
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
-    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. The `64`-step load window and `128`-step rearrangement interval
-    suit short benchmarks. For production, use `window_size: 1000` and
+    Prefill enables EPLB with 16 redundant experts across the EP group. The
+    `100`-step load window and `200`-step rearrangement interval suit short
+    benchmarks. For production, use `window_size: 1000` and
     `step_interval: 3000` as described in the
     [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
@@ -746,9 +746,8 @@ that includes that change to get the optimization with the same serving flags.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
+            "window_size": 100,
+            "step_interval": 200,
             "num_redundant_experts": 16
         }' \
         --max-model-len 1048576 \
@@ -1105,8 +1104,8 @@ that includes that change to get the optimization with the same serving flags.
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service IP,
     network interface, and local checkpoint path.
 
-    The `--eplb-config` settings below use `window_size: 64` and
-    `step_interval: 128` for short benchmark runs. These smaller values provide
+    The `--eplb-config` settings below use `window_size: 100` and
+    `step_interval: 200` for short benchmark runs. These smaller values provide
     faster load feedback and more frequent expert rearrangements. For production
     deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
     behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
@@ -1147,10 +1146,9 @@ that includes that change to get the optimization with the same serving flags.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size":64,
-            "step_interval":128,
-            "policy":"stair",
-            "num_redundant_experts":16
+            "window_size": 100,
+            "step_interval": 200,
+            "num_redundant_experts": 16
         }' \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -1337,17 +1335,16 @@ that includes that change to get the optimization with the same serving flags.
     - `--enable-eplb` enables expert parallel load balancing on Prefill.
       `--eplb-config` configures the following parameters:
 
-        - `window_size: 64`: Number of recent steps used to record expert load.
-        - `step_interval: 128`: Number of steps between expert rearrangement
+        - `window_size: 100`: Number of recent steps used to record expert load.
+        - `step_interval: 200`: Number of steps between expert rearrangement
           attempts. When this exceeds `window_size`, only metrics from the last
           `window_size` steps are used.
-        - `policy: "stair"`: Selects Ascend's STAIR expert load-balancing policy.
         - `num_redundant_experts: 16`: Total number of redundant physical experts
           across the EP group, not per rank. Redundant experts consume additional
           device memory, and `(num_experts + num_redundant_experts)` must be
           divisible by the expert-parallel size.
 
-        As in Section 5.2.1.2, `window_size: 64` and `step_interval: 128` are
+        As in Section 5.2.1.2, `window_size: 100` and `step_interval: 200` are
         intended for short benchmark runs, providing faster load feedback and
         more opportunities for expert rearrangement. For production deployments,
         use `window_size: 1000` and `step_interval: 3000` for more stable behavior.
@@ -2030,9 +2027,8 @@ Select the tab for the target hardware.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
+            "window_size": 100,
+            "step_interval": 200,
             "num_redundant_experts": 16
         }' \
         --max-model-len 1048576 \
@@ -2294,8 +2290,8 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
     `MEMCACHE_CONFIG_DIR` for the local environment.
 
-    The `--eplb-config` settings below use `window_size: 64` and
-    `step_interval: 128` for short benchmark runs. These smaller values provide
+    The `--eplb-config` settings below use `window_size: 100` and
+    `step_interval: 200` for short benchmark runs. These smaller values provide
     faster load feedback and more frequent expert rearrangements. For production
     deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
     behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
@@ -2341,9 +2337,8 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
+            "window_size": 100,
+            "step_interval": 200,
             "num_redundant_experts": 16
         }' \
         --seed 1024 \
