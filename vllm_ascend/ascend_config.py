@@ -314,6 +314,20 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
 
+    # LPLB：batch 级动态负载均衡（路由级分流，与放置级 EPLB 正交）。
+    # 要求存在冗余放置（mode="dynamic" 或 expert_placement_path 其一）。
+    enable_lplb: bool = False
+    lplb_min_tokens: int = 2048  # 门控级 4：batch token 数低于阈值回退静态绑定
+    lplb_dikin_iters: int = 5  # LP 求解 Dikin 迭代数
+    lplb_debug: bool = False  # 逐次调用日志（含 NPU 同步点，仅功能/耗时验证期使用）
+    lplb_use_npu_solve: bool = False  # LP 求解走 lplb_npu 内核（逻辑置换适配器）；扩展缺失/层不可映射自动回退 torch
+    lplb_use_npu_count_map: bool = False  # count/map 也走内核（虚拟部署视图）；依赖 lplb_use_npu_solve，视图缺失自动回退 torch
+    lplb_refine_from: int = 1  # NPU solve 内核精化起点（1=每步精化；5=仅末步，省 ~40% solve；旧扩展无此参数自动按 1）
+    lplb_use_fused_solve: bool = False  # solve 融合档：单算子替代「wk 构建 + solve + o_weight 填充/散射」7 个小算子；仅非 debug 内核路径生效，扩展缺算子自动按 False
+    lplb_use_relief_solve: bool = False  # Relief 整数移半求解（arXiv 2611.11402）替代 LP 本体；直接作用于边缘表，无需内核拓扑视图，开启时优先于 lplb_use_npu_solve
+    lplb_relief_passes: int = 3  # Relief 全边游走遍数（11-30 离线回放：真实环放置 I=3 起 attainment≥99.7% 饱和）
+    lplb_fail_fast: bool = False  # 验证窗专用：内核路径运行期异常直接抛出、启动期内核/算子缺失直接拒绝，禁静默回退（show1126f 教训）；生产默认 False 保持回退韧性
+
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
@@ -323,6 +337,18 @@ class EplbConfig:
 
     @model_validator(mode="after")
     def _validate_config(self):
+        if self.enable_lplb:
+            if not (self.mode == "dynamic" or self.expert_placement_path is not None):
+                raise ValueError('enable_lplb requires redundant placement: '
+                                 'set eplb_config.mode="dynamic" or expert_placement_path')
+            if self.lplb_min_tokens < 0 or not isinstance(self.lplb_min_tokens, int):
+                raise ValueError(f"lplb_min_tokens must be a non-negative integer; got {self.lplb_min_tokens}")
+            if self.lplb_dikin_iters < 1 or not isinstance(self.lplb_dikin_iters, int):
+                raise ValueError(f"lplb_dikin_iters must be a positive integer; got {self.lplb_dikin_iters}")
+            if self.lplb_refine_from < 1 or self.lplb_refine_from > 5:
+                raise ValueError(f"lplb_refine_from must be in [1, 5]; got {self.lplb_refine_from}")
+            if self.lplb_relief_passes < 1 or not isinstance(self.lplb_relief_passes, int):
+                raise ValueError(f"lplb_relief_passes must be a positive integer; got {self.lplb_relief_passes}")
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
@@ -935,6 +961,35 @@ class AscendConfig:
                 "results and accuracy are therefore invalid. This is an analysis-only "
                 "switch for measuring the EPLB performance ceiling and must not be "
                 "used in production."
+            )
+        if (
+            self.enable_force_eplb
+            and self.eplb_config.mode == "dynamic"
+            and vc.model_config is not None
+            and vc.model_config.is_moe
+        ):
+            raise ValueError("enable_force_eplb cannot be mixed with dynamic EPLB mode.")
+        if self.eplb_config.enable_lplb and vc.parallel_config.data_parallel_size > 1:
+            raise ValueError(
+                "enable_lplb cannot be combined with data_parallel_size > 1 (DP attention). "
+                "The LPLB count all-reduce is a per-MoE-layer collective every rank must enter "
+                "in the same step, but under DP attention per-rank gate decisions (min_tokens "
+                "on the local batch) and empty-batch early-exits in model forwards (no "
+                "vllm-ascend model family has been audited for the empty-token path yet) "
+                "diverge across ranks, hanging the whole group inside the collective with no "
+                "traceback. Run LPLB with pure TP/EP (data_parallel_size=1)."
+            )
+        if self.enable_dsa_cp and vc.parallel_config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "DSA-CP and PCP cannot be enabled at the same time. "
+                "Use PCP instead: remove enable_dsa_cp from additional_config "
+                "when --prefill-context-parallel-size is greater than 1."
+            )
+        if self.enable_dsa_cp and vc.use_v2_model_runner:
+            raise ValueError(
+                "DSA-CP is not supported by Model Runner V2. "
+                "Remove enable_dsa_cp from additional_config and use "
+                "prefill context parallelism (PCP) instead."
             )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
