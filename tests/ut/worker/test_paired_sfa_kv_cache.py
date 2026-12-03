@@ -333,3 +333,16 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
                 assert all(torch.count_nonzero(part) == 0 for part in other_parts)
         for part in parts:
             part.zero_()
+
+
+def test_uniform_cache_group_resolves_draft_alias_to_owner():
+    target = "model.layers.35.self_attn.attn"
+    draft = "dfly.model.layers.0.self_attn.attn"
+    spec = AscendMLAAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=512, dtype=torch.bfloat16)
+    group = KVCacheGroupSpec(
+        layer_names=[target, draft],
+        kv_cache_spec=UniformTypeKVCacheSpecs(block_size=BLOCK_SIZE, kv_cache_specs={target: spec}),
+    )
+    config = SimpleNamespace(kv_cache_groups=[group])
+
+    assert attn_utils._get_layer_kv_cache_specs(config, {draft: target}) == {target: spec, draft: spec}

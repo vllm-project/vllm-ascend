@@ -21,6 +21,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
 | [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), or [LiLiCorr](#lilicorr) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
+| [`dfly`](#dfly2) | The standalone GLM-5.3-Flash DFly2 checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
 
@@ -288,6 +289,38 @@ to 256, using one third more draft KV cache memory for those heads. MLA
 drafts fall back to FIA if the FlashMLA query-head layout is unsupported.
 
 For per-request verification lengths, see [Adaptive Verification](#adaptive-verification).
+
+#### DFly2
+
+GLM-5.3-Flash can use the standalone
+[AngelSlim/GLM-5.3-Flash-DFly2-B6](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6)
+checkpoint to propose five tokens per step. This requires a vLLM build with
+[GLM-5.3-Flash DFly2 support](https://github.com/vllm-project/vllm/pull/70843)
+and the corresponding Ascend integration.
+
+Add these flags to the GLM-5.3-Flash serving command:
+
+```bash
+--enforce-eager --kv-cache-dtype bfloat16 \
+--speculative-config '{"method":"dfly","model":"/path/to/GLM-5.3-Flash-DFly2-B6","num_speculative_tokens":5}'
+```
+
+Use a single tensor-parallel group and the same tensor-parallel size for the
+target and the draft, with BF16 KV cache.
+
+To capture the DFly2 draft forward on Ascend 950DT, use full decode ACL Graph
+mode for the target and leave the draft's `enforce_eager` disabled:
+
+```bash
+--kv-cache-dtype bfloat16 \
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--speculative-config '{"method":"dfly","model":"/path/to/GLM-5.3-Flash-DFly2-B6","num_speculative_tokens":5,"enforce_eager":false}'
+```
+
+The target's `FULL` mode also enables the draft graph. The draft falls back to
+eager execution for unsupported graph modes or batch shapes. Set
+`"enforce_eager":true` in the speculative configuration to run the draft
+eagerly while keeping the target graph enabled.
 
 #### Standalone Draft Model
 

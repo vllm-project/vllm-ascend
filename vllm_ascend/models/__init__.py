@@ -1,4 +1,8 @@
+from typing import get_args
+
 from vllm import ModelRegistry
+from vllm.config.speculative import SpeculativeMethod
+from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
 
 
 def register_model():
@@ -124,6 +128,12 @@ def register_model():
     ModelRegistry.register_model(
         "Glm5NextForConditionalGeneration",
         "vllm_ascend.models.glm5next.model:Glm5NextForConditionalGeneration",
+    )
+    if "dfly" not in get_args(SpeculativeMethod):
+        register_speculative_method("dfly", "vllm.models.glm5next.common.dfly_config.Glm5NextDFlySpeculatorConfig")
+    ModelRegistry.register_model(
+        "DFlyGlm53DraftModel",
+        "vllm_ascend.models.glm5next.dfly:AscendGlm5NextDFlyForCausalLM",
     )
     ModelRegistry.register_model(
         "Glm5NextMTPModel",

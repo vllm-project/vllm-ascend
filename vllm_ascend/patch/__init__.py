@@ -440,12 +440,14 @@
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
 #       glm5_next_text wrapper).
 #    How：
-#       Call upstream `hf_config_override` first, then apply the remaining
-#       legacy checkpoint normalizations.
+#       Preserve the architecture declared by the standalone GLM DFly2
+#       checkpoint before the legacy glm5_next_text MTP remap. For other
+#       configs, call upstream `hf_config_override`, then apply the legacy
+#       checkpoint normalizations.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
-#       DSpark recognition and default checkpoint selection. The remaining
-#       changes provide legacy checkpoint compatibility.
+#       DSpark recognition and default checkpoint selection.
+#       https://github.com/vllm-project/vllm/pull/70843 adds the GLM DFly2 drafter.
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
 #       configs and upstream handles glm5_next_text MTP remapping.

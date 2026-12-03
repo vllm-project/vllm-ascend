@@ -91,6 +91,9 @@ def _normalize_legacy_qwen3_dspark_config(
         return _orig_hf_config_override(  # type: ignore[call-arg]
             hf_config, transformers_mtp_overrides
         )
+    if "DFlyGlm53DraftModel" in (getattr(hf_config, "architectures", None) or ()):
+        # This standalone text checkpoint already declares its draft architecture.
+        return hf_config
     # #63205 renames this legacy architecture before returning to our hook.
     legacy_qwen3_dspark = hf_config.model_type == "qwen3" and "DSparkDraftModel" in (hf_config.architectures or ())
     hf_config = _orig_hf_config_override(hf_config)

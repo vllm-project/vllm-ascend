@@ -943,6 +943,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.tp_size = get_tensor_model_parallel_world_size()
         self._skip_topk = bool(kwargs.get("skip_topk", False))
         self.topk_indices_buffer = kwargs.get("topk_indices_buffer")
+        self.topk_snapshot: torch.Tensor | None = None
         # Optional platform service injected by the model runner. Attention
         # stays independent of KVPP scheduling and the concrete transport.
         self.layerwise_kv_cache_hook: Any = None
@@ -2465,6 +2466,11 @@ class AscendSFAImpl(MLAAttentionImpl):
                 topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
             elif self.use_index_cache and has_local_query:
                 self._update_indexcache_topk_indices(topk_indices)
+            if self.topk_snapshot is not None and topk_indices is not None:
+                rows, width = topk_indices.shape[0], topk_indices.shape[-1]
+                snapshot = self.topk_snapshot[:rows]
+                snapshot[:, :width].copy_(topk_indices.reshape(rows, width))
+                snapshot[:, width:].fill_(-1)
         elif self.skip_topk:
             # Static shared-index layers keep no runtime indexer cache and
             # only reuse the shared top-k indices.
