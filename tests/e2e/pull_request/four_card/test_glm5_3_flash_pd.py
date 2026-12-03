@@ -14,7 +14,7 @@ import pytest
 import requests
 from vllm.utils.network_utils import get_ip, get_open_port
 
-from tests.e2e.common.glm53flash_comm_res import prepare_comm_resources
+from tests.e2e.common.glm53flash_comm_res import comm_resource_signature, prepare_comm_resources
 from tests.e2e.common.glm53flash_pd_checks import check_checkpoint, check_completion, check_state_pulls
 from tests.e2e.common.multi_node.utils import get_net_interface
 from tests.e2e.conftest import RemotePDServer, wait_until_npu_memory_free
@@ -98,6 +98,42 @@ def hixl_log_envs(tmp_path, eager):
     return environments
 
 
+@pytest.fixture(scope="module")
+def resolve_flash_pd_resources(tmp_path_factory):
+    # Discover lazily, after the test has waited for free NPU memory. Each job
+    # runs both parameterizations in this worker and owns one resource set.
+    signature = None
+    resources = None
+    discovery_error: Exception | None = None
+
+    def resolve(environment):
+        nonlocal signature, resources, discovery_error
+        current = comm_resource_signature(environment)
+        if signature is not None:
+            assert current == signature, "Flash PD device allocation or communication environment changed between modes"
+            if discovery_error is not None:
+                raise RuntimeError("Shared Flash PD resource discovery failed") from discovery_error
+            assert resources is not None
+            print(f"Flash PD: reusing verified HIXL resources from {resources}", flush=True)
+            return resources
+
+        runner_temp = os.environ.get("RUNNER_TEMP")
+        root = (
+            Path(tempfile.mkdtemp(prefix="selected-tests-glm53flash-hixl-shared-", dir=runner_temp))
+            if runner_temp
+            else tmp_path_factory.mktemp("glm53flash-hixl-shared")
+        )
+        signature = current
+        try:
+            resources = prepare_comm_resources(root / "discovery", environment)
+        except Exception as error:
+            discovery_error = error
+            raise
+        return resources
+
+    return resolve
+
+
 class FlashPDServer(RemotePDServer):
     def __init__(self, *args, **kwargs):
         try:
@@ -160,8 +196,6 @@ def serve_args(model, port, kv_port, producer, eager, prefix_caching, comm_resou
         "--enable-chunked-prefill",
         "--use-replayssm",
         "--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching",
-        "--mamba-cache-mode",
-        "align" if prefix_caching else "none",
         "--speculative-config",
         json.dumps(
             {"method": "deepseek_mtp", "num_speculative_tokens": MTP_TOKENS, "enforce_eager": producer or eager}
@@ -235,11 +269,10 @@ def rpc(url, method, *args):
     graph_mode="eager,full_decode_only",
 )
 @wait_until_npu_memory_free()
-def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
+def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs, resolve_flash_pd_resources):
     check_checkpoint(MODEL_PATH)
     environment = serving_env()
-    log_root = Path(hixl_log_envs[0]["ASCEND_PROCESS_LOG_PATH"]).parent
-    comm_resources = prepare_comm_resources(log_root / "discovery", environment)
+    comm_resources = resolve_flash_pd_resources(environment)
     discovery = json.loads((comm_resources.parent / "discovery.json").read_text())
     p_port, d_port = get_open_port(), get_open_port()
     p_url, d_url = f"http://127.0.0.1:{p_port}", f"http://127.0.0.1:{d_port}"

@@ -1,19 +1,147 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate complete HIXL resources before isolating the P/D compute devices.
 
-Use the installed Mooncake/HIXL once per fresh probe process. Preserve its
-generated endpoint values from DEBUG logs; do not replace runtime functions.
+Probe the installed Mooncake/HIXL in a private process group. Preserve the
+generated endpoint values from DEBUG logs.
 The resulting files use the existing ascend_local_comm_res_path loader.
 """
 
 import gzip
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import regex as re
+
+PROBE_TIMEOUT_SECONDS = 180
+PROBE_STOP_TIMEOUT_SECONDS = 10
+
+
+def comm_resource_signature(serving_environment):
+    environment = {**os.environ, **serving_environment}
+    # Match RemotePDServer's ordinal slicing without expanding beyond its four devices.
+    inherited = environment.get("ASCEND_RT_VISIBLE_DEVICES")
+    assigned = tuple(inherited.split(",")[:4]) if inherited else ("0", "1", "2", "3")
+    assert len(assigned) == len(set(assigned)) == 4 and all(item.isdecimal() for item in assigned)
+    # Include inherited transport/runtime inputs as well as the explicit serving environment.
+    relevant = {
+        key: value
+        for key, value in environment.items()
+        if key in serving_environment
+        or key.startswith(("ASCEND_", "CANN_", "HCCL_", "MC_", "MOONCAKE_", "HIXL_", "TEST_MF_"))
+        or key in ("LD_PRELOAD", "LD_LIBRARY_PATH")
+    }
+    return assigned, relevant
+
+
+def probe_group_members(pgid: int) -> dict[int, str]:
+    members = {}
+    for process_dir in Path("/proc").iterdir():
+        if not process_dir.name.isdecimal():
+            continue
+        try:
+            # The command name in stat can contain spaces and closing parentheses.
+            state, _, group, *_ = (process_dir / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+        except (OSError, ValueError, IndexError):
+            continue
+        if group == str(pgid):
+            members[int(process_dir.name)] = state
+    return members
+
+
+def save_probe_wait_state(pgid: int, output: Path, phase: str) -> None:
+    processes = []
+    for pid, state in sorted(probe_group_members(pgid).items()):
+        tasks = Path(f"/proc/{pid}/task")
+        threads = []
+        try:
+            for task in tasks.iterdir():
+                try:
+                    status = (task / "status").read_text(errors="replace")
+                    thread_state = next(
+                        (line.partition(":")[2].strip() for line in status.splitlines() if line.startswith("State:")),
+                        "unknown",
+                    )
+                    wchan = (task / "wchan").read_text().strip()
+                    threads.append({"tid": int(task.name), "state": thread_state, "wchan": wchan})
+                except OSError as error:
+                    threads.append({"tid": int(task.name), "error": str(error)})
+        except OSError as error:
+            processes.append({"pid": pid, "state": state, "error": str(error)})
+        else:
+            processes.append({"pid": pid, "state": state, "threads": threads})
+    (output / "timeout.json").write_text(json.dumps({"phase": phase, "pgid": pgid, "processes": processes}, indent=2))
+
+
+def stop_probe_group(process: subprocess.Popen) -> None:
+    # Each probe owns a new session and therefore a private process group.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    deadline = time.monotonic() + PROBE_STOP_TIMEOUT_SECONDS
+    process.wait(timeout=PROBE_STOP_TIMEOUT_SECONDS)
+    while True:
+        live = {pid: state for pid, state in probe_group_members(process.pid).items() if state not in ("Z", "X")}
+        if not live:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed-out HIXL probe process group {process.pid} still has live members: {live}")
+        time.sleep(0.05)
+
+
+def run_probe(root, index, assigned, environment):
+    for attempt in (1, 2):
+        output = root / (f"full-{index}" if attempt == 1 else f"full-{index}-retry")
+        logs = output / "plogs"
+        logs.mkdir(parents=True)
+        child_env = {**environment, "ASCEND_PROCESS_LOG_PATH": str(logs)}
+        command = [
+            sys.executable,
+            "-m",
+            "tests.e2e.common.glm53flash_comm_res",
+            str(output),
+            str(index),
+            environment["VLLM_HOST_IP"],
+            str(len(assigned)),
+        ]
+        with (output / "console.log").open("wb") as stream:
+            process = subprocess.Popen(
+                command, env=child_env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True
+            )
+            try:
+                status = process.wait(timeout=PROBE_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                started = (output / "initialize-started").exists()
+                finished = (output / "initialize-finished").exists()
+                phase = "initialize" if started and not finished else "teardown" if finished else "startup"
+                print(
+                    f"Flash PD HIXL probe {index} attempt {attempt} timed out during {phase}; diagnostics: {output}",
+                    flush=True,
+                )
+                try:
+                    save_probe_wait_state(process.pid, output, phase)
+                finally:
+                    stop_probe_group(process)
+                if phase != "initialize" or attempt == 2:
+                    raise
+                print(f"Flash PD HIXL probe {index}: retrying initialization in a fresh process", flush=True)
+                continue
+            except BaseException:
+                stop_probe_group(process)
+                raise
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+        record = json.loads((output / "probe.json").read_text())
+        record["endpoints"] = read_endpoints(logs)
+        record["attempt"] = attempt
+        if attempt == 2:
+            print(f"Flash PD HIXL probe {index}: initialization recovered on the second attempt", flush=True)
+        return record
+    raise AssertionError("Probe retry loop did not produce a result")
 
 
 def read_endpoints(log_dir):
@@ -70,7 +198,9 @@ def probe_device(output, device, host_ip, expected_count):
     torch.npu.set_device(device)
     physical = current_platform.visible_device_id_to_physical_device_id(device)
     engine = TransferEngine()
+    (output / "initialize-started").touch()
     status = engine.initialize(host_ip, "P2PHANDSHAKE", "ascend", "")
+    (output / "initialize-finished").touch()
     assert status == 0, f"Discovery initialization failed: {status}"
     record = {
         "pid": os.getpid(),
@@ -94,10 +224,7 @@ def prepare_comm_resources(root, serving_environment):
     for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG"):
         assert not environment.get(key), f"Unexpected runner override prevents local mesh discovery: {key}"
     assert json.loads(environment.get("ASCEND_LOCAL_COMM_RES", "{}")) == {"version": "1.3"}
-    # Same ordinal slicing as RemotePDServer. Never expand to all host devices.
-    inherited = environment.get("ASCEND_RT_VISIBLE_DEVICES")
-    assigned = inherited.split(",")[:4] if inherited else ["0", "1", "2", "3"]
-    assert len(assigned) == len(set(assigned)) == 4 and all(item.isdecimal() for item in assigned)
+    assigned, _ = comm_resource_signature(serving_environment)
     root.mkdir(parents=True, exist_ok=False)
     # Only discovery needs DEBUG endpoint records; serving uses INFO.
     log_levels = [
@@ -105,31 +232,9 @@ def prepare_comm_resources(root, serving_environment):
         for item in environment.get("ASCEND_MODULE_LOG_LEVEL", "").split(":")
         if item and item.partition("=")[0] != "GE"
     ]
-    results = []
-    for index in range(4):
-        output = root / f"full-{index}"
-        logs = output / "plogs"
-        logs.mkdir(parents=True)
-        child_env = {
-            **environment,
-            "ASCEND_RT_VISIBLE_DEVICES": ",".join(assigned),
-            "ASCEND_PROCESS_LOG_PATH": str(logs),
-            "ASCEND_MODULE_LOG_LEVEL": ":".join([*log_levels, "GE=0"]),
-        }
-        command = [
-            sys.executable,
-            "-m",
-            "tests.e2e.common.glm53flash_comm_res",
-            str(output),
-            str(index),
-            environment["VLLM_HOST_IP"],
-            str(len(assigned)),
-        ]
-        with (output / "console.log").open("wb") as stream:
-            subprocess.run(command, env=child_env, stdout=stream, stderr=subprocess.STDOUT, timeout=180, check=True)
-        record = json.loads((output / "probe.json").read_text())
-        record["endpoints"] = read_endpoints(logs)
-        results.append(record)
+    environment["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(assigned)
+    environment["ASCEND_MODULE_LOG_LEVEL"] = ":".join([*log_levels, "GE=0"])
+    results = [run_probe(root, index, assigned, environment) for index in range(len(assigned))]
 
     full_ids = [item["physical"] for item in results]
     assert len(set(full_ids)) == 4
