@@ -13,7 +13,20 @@
 #   Until such an entry exists, the /.github owner is the fallback owner.
 #
 # Collect every domain with a matching glob. A file can match multiple domains.
+# A domain may declare `exclude` globs; a changed file matching an exclude does
+# not select that domain, which keeps a more specific domain authoritative for
+# its own paths.
 domains:
+  - name: model-tutorial
+    description: model deployment tutorials under docs/source/tutorials/models/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/tutorials/models/*.md"
+  - name: feature-guide
+    description: inference feature guides under docs/source/user_guide/feature_guide/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/user_guide/feature_guide/*.md"
   - name: doc-quality
     description: documentation accuracy, completeness, readability and Chinese translations
     paths:
@@ -22,6 +35,9 @@ domains:
       - "docs/*.md"
       - "vllm_ascend/ops/triton/docs/*.md"
       - "docs/source/locale/zh_CN/LC_MESSAGES/*.po"
+    exclude:
+      - "docs/source/tutorials/models/*.md"
+      - "docs/source/user_guide/feature_guide/*.md"
   - name: ci
     description: CI workflows, bot jobs, runner images, test selection
     paths:
