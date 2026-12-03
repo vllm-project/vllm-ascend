@@ -130,10 +130,58 @@ jobs:
 
       - name: Install packages
         run: |
-          apt-get update -y
-          apt-get install -y python3-pip git vim wget net-tools gcc g++ cmake libnuma-dev curl gnupg2 zstd
+          set -euo pipefail
+          . /etc/os-release
+          case "$ID" in
+            ubuntu)
+              apt-get update -y
+              apt-get install -y python3-pip git vim wget net-tools gcc g++ cmake libnuma-dev curl gnupg2 zstd
+              ;;
+            openEuler)
+              # Match the build dependencies of Dockerfile.a5.openEuler,
+              # including patch for CANN's third-party C++ build.
+              yum install -y python3-pip git vim wget net-tools gcc gcc-c++ make cmake \
+                numactl numactl-devel curl gnupg2 zstd clang patch \
+                protobuf protobuf-devel protobuf-compiler libibverbs-devel hiredis-devel
+              ;;
+            *) echo "Unsupported CI image OS: $ID" >&2; exit 1 ;;
+          esac
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           pip install uv
+
+      - name: Check A5 diagnostic driver tool ABI
+        if: contains(matrix.group.tests, 'test_a5_pd_device_mapping.py')
+        env:
+          IMAGE_TAG: ${{ matrix.group.image_tag }}
+          RUNNER_NAME: ${{ runner.name }}
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          case "$ID" in
+            ubuntu) apt-get install -y --no-install-recommends strace ;;
+            openEuler) yum install -y strace ;;
+            *) echo "Unsupported diagnostic image OS: $ID" >&2; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/selected-tests-a5-abi"
+          (
+            printf 'runner=%s image_tag=%s\n' "$RUNNER_NAME" "$IMAGE_TAG"
+            cat /etc/os-release
+            ldd --version
+            tool=/usr/local/Ascend/driver/tools/hccn_tool
+            test -x "$tool"
+            sha256sum "$tool"
+            # The tool is mounted from the host driver; check it against the
+            # container loader without changing the tool, libc, or library path.
+            ldd "$tool" > "$RUNNER_TEMP/a5-hccn-ldd.txt" 2>&1 || {
+              cat "$RUNNER_TEMP/a5-hccn-ldd.txt"
+              exit 1
+            }
+            cat "$RUNNER_TEMP/a5-hccn-ldd.txt"
+            if grep -q 'not found' "$RUNNER_TEMP/a5-hccn-ldd.txt"; then
+              echo "::error::Host driver tool cannot load in the CI container."
+              exit 1
+            fi
+          ) 2>&1 | tee "$RUNNER_TEMP/selected-tests-a5-abi/report.log"
 
       - name: Checkout vllm-project/vllm repo
         uses: actions/checkout@v7
@@ -270,11 +318,16 @@ jobs:
         run: |
           set -euxo pipefail
 
-          apt-get install -y --no-install-recommends \
-            libibverbs1 \
-            ibverbs-providers \
-            librdmacm1 \
-            libnuma1
+          . /etc/os-release
+          case "$ID" in
+            ubuntu)
+              apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers librdmacm1 libnuma1
+              ;;
+            openEuler)
+              yum install -y rdma-core libibverbs librdmacm numactl-libs
+              ;;
+            *) echo "Unsupported CI image OS: $ID" >&2; exit 1 ;;
+          esac
           ldconfig
 
       - name: Install vllm-project/vllm-ascend with device

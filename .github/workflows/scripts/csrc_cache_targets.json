@@ -102,5 +102,13 @@
     "os": "ubuntu",
     "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-950-ubuntu22.04-py3.12",
     "soc_version": "ascend950dt_9582"
+  },
+  "a5-arm64-openeuler": {
+    "device": "a5",
+    "cache_arch": "ARM64",
+    "runner": "linux-arm64-cpu-16",
+    "os": "openeuler",
+    "image": "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-openeuler24.03-py3.12",
+    "soc_version": "ascend950dt_9582"
   }
 }

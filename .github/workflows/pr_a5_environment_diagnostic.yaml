@@ -1,0 +1,115 @@
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+name: A5 Environment Diagnostic
+
+# /run re-arms ci-run after checking the requester. Unlike repository_dispatch
+# /e2e, this PR event loads the reusable workflows from the PR merge commit.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [main, '*-dev', 'releases/v*']
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: a5-environment-diagnostic-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event.label.name == 'ci-run'
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+    outputs:
+      has_tests: ${{ steps.scope.outputs.has_tests }}
+      test_groups: ${{ steps.scope.outputs.test_groups }}
+      cache_targets: ${{ steps.scope.outputs.csrc_cache_target_ids }}
+      versions: ${{ steps.versions.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+        id: changes
+        with:
+          filters: |
+            diagnostic:
+              - '.github/workflows/pr_a5_environment_diagnostic.yaml'
+              - '.github/workflows/_selected_tests.yaml'
+              - '.github/workflows/_ensure_csrc_cache.yaml'
+              - '.github/workflows/_build_csrc_cache.yaml'
+              - '.github/workflows/scripts/runner_label.json'
+              - '.github/workflows/scripts/csrc_cache_targets.json'
+              - 'tests/e2e/common/a5_*probe*'
+              - 'tests/e2e/pull_request/four_card/test_a5_pd_device_mapping.py'
+      - name: Select only the model-free A5 diagnostic
+        id: scope
+        if: steps.changes.outputs.diagnostic == 'true'
+        run: |
+          python3 -m pip install pyyaml
+          python3 .github/workflows/scripts/select_tests.py \
+            --explicit-e2e-tests tests/e2e/pull_request/four_card/test_a5_pd_device_mapping.py
+      - name: Resolve verified vLLM versions
+        id: versions
+        if: steps.scope.outputs.has_tests == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          main = Path('.github/vllm-main-verified.commit').read_text().strip()
+          release = Path('.github/vllm-release-tag.commit').read_text().strip()
+          assert re.fullmatch(r'[0-9a-f]{7,40}', main), main
+          assert re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?', release), release
+          versions = [release] if os.environ['BASE_REF'].startswith('releases/') else [main, release]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print('versions=' + json.dumps(versions), file=out)
+          PY
+
+  ensure-cache:
+    needs: prepare
+    if: needs.prepare.outputs.has_tests == 'true'
+    uses: ./.github/workflows/_ensure_csrc_cache.yaml
+    secrets: inherit
+    with:
+      target_ids: ${{ needs.prepare.outputs.cache_targets }}
+      repository: ${{ github.repository }}
+      source_ref: ${{ github.event.pull_request.head.sha }}
+      base_ref: ${{ github.base_ref }}
+      base_sha: ${{ github.event.pull_request.base.sha }}
+
+  diagnose:
+    needs: [prepare, ensure-cache]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.has_tests == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        vllm: ${{ fromJSON(needs.prepare.outputs.versions) }}
+    name: A5 SDK and Mooncake (${{ matrix.vllm }})
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      vllm: ${{ matrix.vllm }}
+      test_groups: ${{ needs.prepare.outputs.test_groups }}
+      ref: ${{ github.event.pull_request.head.sha }}
+      base_ref: ${{ github.base_ref }}
+      base_sha: ${{ github.event.pull_request.base.sha }}
+      upload_timing: true
