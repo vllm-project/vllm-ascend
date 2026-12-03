@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -179,6 +180,76 @@ class TestIndexerCacheUpdate:
 
 
 class TestIndexerForward:
+    @pytest.mark.parametrize("cache_write", ["separate_scale", "fused_scale", "empty"])
+    def test_multistream_forks_from_main_before_cache_and_projection(self, cache_write):
+        indexer = _make_indexer(None)
+        indexer.skip_topk = indexer.use_index_cache = False
+        indexer.n_heads, indexer.head_dim, indexer.rope_head_dim = 1, 4, 2
+        indexer.softmax_scale = 1.0
+        hidden = torch.ones(2, 4)
+        key = hidden[:0] if cache_write == "empty" else hidden
+        scale = torch.ones(2) if cache_write == "separate_scale" else None
+        indexer.compressor = MagicMock(return_value=(key, None))
+        indexer.compressor.rotate = False
+        indexer.wq_b = None
+        indexer.cv_wq_b = MagicMock()
+        indexer.cv_wq_b.quantize.return_value = (hidden, None)
+        indexer.cv_wq_b.matmul.return_value = hidden
+        indexer.weights_proj = MagicMock()
+        indexer.ops = MagicMock()
+        indexer.ops.unpack_dsa_indexer_kv_cache.return_value = (None,) * 4
+        indexer.ops.quantize_query.return_value = (hidden, None)
+        metadata, _, _ = _make_forward_metadata()
+
+        main, aux = MagicMock(), MagicMock()
+        key_ready, rope_done, projection_start = object(), object(), object()
+        main.record_event.side_effect = [key_ready, rope_done, projection_start]
+        current = main
+        forks = []
+
+        def wait_on_aux(event):
+            assert current is main
+            forks.append(event)
+
+        def on_aux(value):
+            def submit(*args):
+                assert current is aux
+                return value
+
+            return submit
+
+        @contextmanager
+        def switch(stream, *, enabled):
+            nonlocal current
+            assert enabled and stream is aux
+            current = stream
+            try:
+                yield
+            finally:
+                current = main
+
+        aux.wait_event.side_effect = wait_on_aux
+        indexer.ops.quantize_key_and_update_cache.side_effect = on_aux((key, scale))
+        indexer.ops.update_scale_cache.side_effect = on_aux(None)
+        indexer.weights_proj.side_effect = on_aux(hidden)
+        overlap = IndexerOverlapPlan(lambda: (None, None), MagicMock(), aux)
+        with (
+            patch.object(torch.npu, "current_stream", side_effect=lambda: current),
+            patch("vllm_ascend.models.deepseek_v4.indexer.npu_stream_switch", switch),
+            patch.object(torch.ops._C_ascend, "inplace_partial_rotary_mul", create=True),
+        ):
+            result = indexer("layer", hidden, hidden, (), metadata, overlap)
+
+        expected = [key_ready] if key.numel() else []
+        if scale is not None:
+            expected.append(rope_done)
+        assert forks == [*expected, projection_start]
+        assert indexer.ops.quantize_key_and_update_cache.call_count == bool(key.numel())
+        assert indexer.ops.update_scale_cache.call_count == (scale is not None)
+        indexer.weights_proj.assert_called_once_with(hidden)
+        main.wait_event.assert_called_once_with(aux.record_event.return_value)
+        assert result is indexer.ops.select_topk.return_value
+
     @pytest.mark.parametrize("use_multistream", [False, True])
     def test_routes_serial_and_multistream_paths(self, use_multistream: bool):
         indexer = _make_indexer(None)
