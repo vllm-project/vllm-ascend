@@ -77,10 +77,10 @@ For residual rows the first stage stores the sum of token masses in each block. 
 ```text
 block_max
 block_argmax
-block_sumexp = sum(exp(logit - block_max))
+block_sumexp = sum(exp(logit - block_max))  # random bonus rows only; skipped for greedy bonus rows
 ```
 
-The finalize kernel converts bonus block sums to a common global-max scale.
+The finalize kernel early-returns for greedy rows (reducing `local_max`/`local_argmax` for bonus rows and advancing `num_sampled` without touching `local_mass` or RNG), and converts random bonus block sums to a common global-max scale.
 
 For random requests it draws one value
 
@@ -144,7 +144,7 @@ def resample(
 | --- | --- | --- | --- |
 | `local_argmax` | `[num_reqs, num_blocks]` | int64 | Global token ID of each bonus block argmax; consumed by greedy bonus finalize. |
 | `local_max` | `[num_reqs, num_blocks]` | fp32 | Bonus block maximum. |
-| `local_mass` | `[num_reqs, num_blocks]` | fp32 | Residual block mass, or bonus block local sum-exp. |
+| `local_mass` | `[num_reqs, num_blocks]` | fp32 | Residual block mass, or random bonus block local sum-exp (unwritten for greedy rows). |
 
 Workspace dtype is independent of the input logits dtype. Target/draft logits are converted to fp32 before exponential, subtraction, and reduction operations.
 
@@ -173,7 +173,7 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
   0 <= expanded_idx_mapping[row] < max_num_reqs
   ```
 - For one-hot non-bonus rejection, `draft_sampled[row + 1]` must be valid.
-- Inactive branches may leave some workspace cells unwritten. `_categorical_finalize_kernel` masks those loads. Greedy non-bonus rows must never consume those workspace cells.
+- Inactive branches may leave some workspace cells unwritten (for example, `local_mass` is unwritten for greedy rows). `_categorical_finalize_kernel` early-returns for greedy rows and masks inactive loads on the random path. Greedy non-bonus rows never consume any workspace cells.
 
 ## Origin and Differences
 
