@@ -53,29 +53,52 @@ def test_cache_preserves_mutation_aliases_and_dynamic_shapes(isolated_cache):
 
 
 def test_serialization_failure_falls_back_to_uncached_graph(isolated_cache):
-    cache_modes = []
-
-    def inner(graph, inputs):
-        cache_modes.append(torch._functorch.config.enable_autograd_cache)
-        return graph
-
     def model(x):
         return x.cos() + 1
 
     def backend(graph, inputs):
-        return compile_cached_fusion(graph, inputs, inner)
+        return compile_cached_fusion(graph, inputs, lambda graph, inputs: graph)
 
-    with (
-        torch._functorch.config.patch(enable_autograd_cache=True, enable_remote_autograd_cache=True),
-        patch("vllm_ascend.compilation.fusion_cache.GraphPickler.dumps", side_effect=TypeError("unsupported")),
-    ):
+    with patch("vllm_ascend.compilation.fusion_cache.GraphPickler.dumps", side_effect=TypeError("unsupported")):
         compiled = torch.compile(model, backend=backend, fullgraph=True)
         x = torch.randn(3, 4)
         with torch.no_grad():
             torch.testing.assert_close(compiled(x), model(x))
+
+
+def test_propagated_serialization_failure_disables_aot_cache(isolated_cache):
+    from torch._dynamo.backends.common import aot_autograd
+
+    from vllm_ascend.compilation.fusion_cache import FusionCacheSerializationError
+
+    module = torch.fx.symbolic_trace(lambda x: (x.cos() + 1,))
+    cache_modes = []
+
+    def inner(graph, inputs):
+        cache_modes.append(
+            (torch._functorch.config.enable_autograd_cache, torch._functorch.config.enable_remote_autograd_cache)
+        )
+        return graph
+
+    # PyTorch may swallow persistence errors internally. Explicitly exercise
+    # the fallback for errors that propagate out of the cached compiler.
+    def fail_serialization(graph, inputs):
+        raise FusionCacheSerializationError("unsupported")
+
+    value = torch.randn(3, 4)
+    with (
+        torch._functorch.config.patch(enable_autograd_cache=True, enable_remote_autograd_cache=True),
+        patch(
+            "vllm_ascend.compilation.fusion_cache.aot_autograd",
+            side_effect=[fail_serialization, aot_autograd(fw_compiler=inner)],
+        ),
+    ):
+        with torch.no_grad():
+            compiled = compile_cached_fusion(module, [value], inner)
+            torch.testing.assert_close(compiled(value), module(value))
         assert torch._functorch.config.enable_autograd_cache
         assert torch._functorch.config.enable_remote_autograd_cache
-    assert cache_modes == [True, False]
+    assert cache_modes == [(False, False)]
 
 
 def test_triton_bypass_disables_aot_cache(isolated_cache):
