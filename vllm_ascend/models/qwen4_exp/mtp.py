@@ -18,15 +18,22 @@ from typing import Any
 
 import regex as re
 import torch
+import torch.distributed as dist
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, get_tp_group, tensor_model_parallel_all_gather
+from vllm.logger import logger
+from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.model_executor.models.config import _strip_qwen4_exp_mrope
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.qwen4_exp import mtp_embedding as _mtp_embedding  # noqa: F401
+from vllm_ascend.ops.triton.qwen4_exp import mtp_sampling as _mtp_sampling  # noqa: F401
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
@@ -35,6 +42,69 @@ from .capabilities import use_fused_mtp_entry, use_mtp_local_argmax
 from .model import prepare_qwen4_exp_lm_head_nz
 
 _MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)(?=\.)")
+
+
+def _mtp_entry_all_to_all_comm(recv_buf: torch.Tensor, send_buf: torch.Tensor) -> None:
+    dist.all_to_all_single(recv_buf, send_buf, group=get_tp_group().device_group)
+
+
+def _mtp_entry_all_to_all_impl(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
+    num_tokens, hc_count, local_hidden = local_combined.shape
+    chunk = num_tokens // tp_size
+    send_buf = local_combined.contiguous().view(tp_size, chunk, hc_count, local_hidden)
+    recv_buf = torch.empty_like(send_buf)
+    _mtp_entry_all_to_all_comm(recv_buf, send_buf)
+    return recv_buf.permute(1, 2, 0, 3).reshape(chunk, hc_count * tp_size * local_hidden)
+
+
+def _mtp_entry_all_to_all_fake(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
+    num_tokens, hc_count, local_hidden = local_combined.shape
+    return torch.empty(
+        (num_tokens // tp_size, hc_count * tp_size * local_hidden),
+        dtype=local_combined.dtype,
+        device=local_combined.device,
+    )
+
+
+direct_register_custom_op(
+    op_name="ascend_qwen4_exp_mtp_entry_all_to_all",
+    op_func=_mtp_entry_all_to_all_impl,
+    fake_impl=_mtp_entry_all_to_all_fake,
+    mutates_args=[],
+)
+
+
+def prepare_qwen4_exp_mtp_entry_nz(model: torch.nn.Module) -> int:
+    """Convert eligible BF16/FP16 MTP entry linear weights to FRACTAL_NZ in place."""
+    if not use_fused_mtp_entry():
+        return 0
+    predictor = getattr(model, "model", model)
+    converted = 0
+    for attr in ("fc_embedding", "fc_hidden"):
+        linear = getattr(predictor, attr, None)
+        weight = getattr(linear, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.device.type != "npu"
+            or weight.dtype not in (torch.bfloat16, torch.float16)
+            or weight.ndim != 2
+            or any(dim <= 0 or dim % 16 != 0 for dim in weight.shape)
+        ):
+            continue
+        import torch_npu
+
+        if torch_npu.get_npu_format(weight.data) == ACL_FORMAT_FRACTAL_NZ:
+            continue
+        try:
+            nz_weight = torch_npu.npu_format_cast(weight.detach().contiguous(), ACL_FORMAT_FRACTAL_NZ)
+        except RuntimeError as exc:
+            logger.warning_once("Qwen4Exp MTP %s FRACTAL_NZ conversion skipped: %s", attr, exc)
+            continue
+        if torch_npu.get_npu_format(nz_weight) != ACL_FORMAT_FRACTAL_NZ:
+            continue
+        weight.data = nz_weight
+        converted += 1
+    return converted
 
 
 def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
@@ -200,10 +270,56 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             and getattr(fc_hid, "quant_method", None) is not None
         )
 
+    def _can_fuse_vocab_embedding(self) -> bool:
+        if not self._fuse_mtp_entry:
+            return False
+        embed = getattr(self, "embed_tokens", None)
+        if embed is None:
+            return False
+        shard_indices = getattr(embed, "shard_indices", None)
+        reduce_group = getattr(embed, "output_reduce_group", None)
+        weight = getattr(embed, "weight", None)
+        return (
+            getattr(embed, "parallel_mode", None) is VocabParallelMode.STANDARD
+            and getattr(embed, "token_exchange_group", None) is None
+            and int(getattr(embed, "tp_size", 1)) > 1
+            and shard_indices is not None
+            and shard_indices.added_vocab_start_index == shard_indices.added_vocab_end_index
+            and isinstance(getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod)
+            and reduce_group is not None
+            and int(getattr(reduce_group, "world_size", 1)) > 1
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+        )
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self._can_fuse_vocab_embedding():
+            embed = self.embed_tokens
+            shard_indices = embed.shard_indices
+            output_parallel = torch.ops.vllm.ascend_qwen4_exp_vocab_parallel_embedding(
+                input_ids,
+                embed.weight,
+                int(shard_indices.org_vocab_start_index),
+                int(shard_indices.org_vocab_end_index),
+            )
+            return torch.ops.vllm.all_reduce(output_parallel, embed.output_reduce_group.unique_name)
+        return super().embed_input_ids(input_ids)
+
+    def _can_fuse_entry_all_to_all(self, num_tokens: int) -> bool:
+        if not self._can_fuse_entry_all_gather():
+            return False
+        tp_size = int(getattr(self.fc_embedding, "tp_size", 1))
+        if num_tokens <= 0 or num_tokens % tp_size != 0:
+            return False
+        tp_group = get_tp_group()
+        return getattr(tp_group, "device_group", None) is not None
+
     def _forward_entry_projections(
         self,
         inputs_embeds: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        shard_for_hc_sp: bool = False,
     ) -> torch.Tensor:
         hc_count = self.hc_count
         hidden_size = self.hidden_size
@@ -220,6 +336,9 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             # AllGather along shard columns is linear with respect to elementwise
             # addition: AG(E_r) + AG(H_{r,b}) == AG(E_r + H_{r,b}) (0 ULP exact).
             local_combined = emb_local.unsqueeze(1) + hid_local
+            if shard_for_hc_sp:
+                tp_size = int(self.fc_embedding.tp_size)
+                return torch.ops.vllm.ascend_qwen4_exp_mtp_entry_all_to_all(local_combined, tp_size)
             gathered = tensor_model_parallel_all_gather(local_combined, dim=-1)
             return gathered.flatten(-2)
 
@@ -249,12 +368,19 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         # target PP rank. Follow the upstream Qwen4Exp contract: the absence
         # of transported intermediates identifies that local drafter entry,
         # independently of the global target-model PP rank.
+        already_sp_sharded = False
         if intermediate_tensors is None:
             assert hidden_states is not None
             if inputs_embeds is None:
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
-            hidden_states = self._forward_entry_projections(inputs_embeds, hidden_states)
+            use_entry_a2a = self.use_hc_sequence_parallel and self._can_fuse_entry_all_to_all(hidden_states.shape[0])
+            hidden_states = self._forward_entry_projections(
+                inputs_embeds,
+                hidden_states,
+                shard_for_hc_sp=use_entry_a2a,
+            )
+            already_sp_sharded = use_entry_a2a
         else:
             hidden_states = intermediate_tensors["hidden_states"]
 
@@ -262,7 +388,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         layer = self.layers[current_step_idx]
         # Match the upstream transport contract: the drafter boundary is
         # full-token, and HC SP owns the local shard independently of MoE SP.
-        if self.use_hc_sequence_parallel:
+        if self.use_hc_sequence_parallel and not already_sp_sharded:
             hidden_states = sp_shard(hidden_states)
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
@@ -305,6 +431,7 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
             parent_hook()
         prepare_model_textgr_weights(self)
         prepare_qwen4_exp_lm_head_nz(self)
+        prepare_qwen4_exp_mtp_entry_nz(self)
 
     @property
     def prefers_local_argmax_reduction(self) -> bool:
@@ -333,25 +460,16 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         processor._mask_outside_vocab(logits, lm_head)
 
         # Use torch.argmax (ArgMaxV2 on AIV, deterministic lowest-index tie-break)
-        # + 1D index_select (GatherV2 on AIV) to avoid CANN torch.gather / max(dim) issues.
+        # + fused int32 pair packing and dim=0 AllGather (zero transpose).
         local_max_indices = torch.argmax(logits, dim=-1).to(torch.int64)
         vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
-        global_indices = local_max_indices + vocab_start
         tp_size = int(lm_head.tp_size)
         if tp_size <= 1:
-            return global_indices
+            return local_max_indices + vocab_start
 
-        row_offsets = torch.arange(rows, device=logits.device, dtype=torch.int64) * logits.shape[-1]
-        local_max_vals = logits.reshape(-1).index_select(0, row_offsets + local_max_indices).float()
-        local_pair = torch.stack([local_max_vals, global_indices.float()], dim=-1)
-        gathered = get_tp_group().all_gather(local_pair, dim=-1).view(rows, tp_size, 2)
-        vals = gathered[:, :, 0]
-        idxs = gathered[:, :, 1].to(torch.int64)
-        if tp_size == 2:
-            return torch.where(vals[:, 0] >= vals[:, 1], idxs[:, 0], idxs[:, 1])
-        best_rank = torch.argmax(vals, dim=-1).to(torch.int64)
-        pair_offsets = torch.arange(rows, device=logits.device, dtype=torch.int64) * tp_size
-        return idxs.reshape(-1).index_select(0, pair_offsets + best_rank)
+        local_pair = torch.ops.vllm.ascend_pack_local_argmax_pair(logits, local_max_indices, vocab_start)
+        gathered = get_tp_group().all_gather(local_pair, dim=0)
+        return torch.ops.vllm.ascend_reduce_tp_argmax_pairs(gathered, tp_size)
 
     def embed_input_ids(
         self,

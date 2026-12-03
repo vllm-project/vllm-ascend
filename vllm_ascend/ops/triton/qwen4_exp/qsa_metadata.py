@@ -194,6 +194,19 @@ def _build_qsa_k_work_metadata_kernel(
     )
 
 
+_K_START_LOC_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _get_k_start_loc_scratch(device: torch.device, min_size: int) -> torch.Tensor:
+    cap = max(257, 1 << int(math.ceil(math.log2(max(min_size, 2)))))
+    key = (device, cap)
+    buf = _K_START_LOC_SCRATCH.get(key)
+    if buf is None:
+        buf = torch.empty((cap,), dtype=torch.int32, device=device)
+        _K_START_LOC_SCRATCH[key] = buf
+    return buf
+
+
 def build_qsa_metadata_ascend(
     common_attn_metadata: CommonAttentionMetadata,
     token_to_req_buffer: torch.Tensor,
@@ -221,7 +234,8 @@ def build_qsa_metadata_ascend(
     if num_tokens > 0:
         block_table = common_attn_metadata.block_table_tensor
         num_search_steps = max(1, int(math.ceil(math.log2(max(num_reqs, 2)))))
-        _build_qsa_token_metadata_kernel[(cdiv(num_tokens, 128),)](
+        token_block_size = 4 if num_tokens <= 128 else (16 if num_tokens <= 1024 else 128)
+        _build_qsa_token_metadata_kernel[(cdiv(num_tokens, token_block_size),)](
             common_attn_metadata.query_start_loc,
             common_attn_metadata.seq_lens,
             common_attn_metadata.slot_mapping,
@@ -241,7 +255,7 @@ def build_qsa_metadata_ascend(
             circular_buffer_size=circular_buffer_size,
             num_block_table_columns=block_table.shape[1],
             pad_slot=PAD_SLOT_ID,
-            TOKEN_BLOCK_SIZE=128,
+            TOKEN_BLOCK_SIZE=token_block_size,
             num_warps=1,
         )
         if common_attn_metadata._token_to_req_indices_cache is None and num_tokens >= num_mapped_tokens:
@@ -253,7 +267,7 @@ def build_qsa_metadata_ascend(
     if k_work_metadata_buffer is not None and k_work_metadata_buffer.shape[0] > 0:
         cap = max(request_capacity or num_reqs, num_reqs)
         request_scan_size = max(16, 1 << int(math.ceil(math.log2(max(cap, 2)))))
-        k_start_loc = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+        k_start_loc = _get_k_start_loc_scratch(device, num_reqs + 1)
         _build_qsa_k_start_loc_kernel[(1,)](
             common_attn_metadata.query_start_loc,
             common_attn_metadata.seq_lens,
@@ -265,13 +279,14 @@ def build_qsa_metadata_ascend(
         )
         max_num_work = k_work_metadata_buffer.shape[0]
         work_search_steps = max(1, int(math.ceil(math.log2(max(num_reqs, 2)))))
-        _build_qsa_k_work_metadata_kernel[(cdiv(max_num_work, 256),)](
+        work_block_size = 8 if max_num_work <= 256 else (32 if max_num_work <= 2048 else 256)
+        _build_qsa_k_work_metadata_kernel[(cdiv(max_num_work, work_block_size),)](
             k_start_loc,
             k_work_metadata_buffer,
             num_reqs,
             max_num_work,
             work_search_steps,
-            WORK_BLOCK_SIZE=256,
+            WORK_BLOCK_SIZE=work_block_size,
             num_warps=1,
         )
 
