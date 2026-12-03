@@ -19,7 +19,7 @@ import pytest
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner
-from tests.e2e.pull_request.four_card.test_kimi_k3 import (
+from tests.e2e.pull_request.models.test_kimi_k3 import (
     _engine_args,
     _generate,
     _prompt,

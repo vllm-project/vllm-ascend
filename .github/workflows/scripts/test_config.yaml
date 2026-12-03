@@ -1,4 +1,4 @@
-﻿# Selective test routing configuration.
+# Selective test routing configuration.
 #
 # This file no longer maps source code paths to test modules. Test
 # recommendation is produced by the coverage/AST based precision testing
@@ -42,7 +42,7 @@ curated_tests:
   a5:
     - tests/e2e/pull_request/compilation/test_qli_metadata_a5.py
     - tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py
-    - tests/e2e/pull_request/distributed/weight_transfer/ipc/test_step5_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/distributed/expert_transfer/test_expert_offload_a5.py
     - tests/e2e/pull_request/models/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/distributed/test_data_parallel_tp2.py

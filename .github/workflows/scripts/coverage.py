@@ -216,8 +216,7 @@ errors = [
         for p in cpu_ut_leaked
     ),
     *(
-        f"e2e_runners.yaml: {err}. "
-        "Fix: add or remove the manifest entry in .github/workflows/scripts/e2e_runners.yaml."
+        f"e2e_runners.yaml: {err}. Fix: add or remove the manifest entry in .github/workflows/scripts/e2e_runners.yaml."
         for err in manifest_errors
     ),
     *(f"partition in {TEST_CONFIG}: {err}. Fix: update the partition key in {TEST_CONFIG}." for err in part_errors),
