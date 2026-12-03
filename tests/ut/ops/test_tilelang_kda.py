@@ -57,6 +57,10 @@ def operator(kda):
         (1, 1, False, 16, False, False, False, False, 0),
         (2, 1, True, 16, False, False, True, False, 4),
         (1, 2, True, 16, False, False, False, False, 0),
+        (1, 3, True, 16, False, False, False, False, 0),
+        (1, 4, True, 16, False, False, False, False, 0),
+        (1, 5, True, 16, False, False, False, False, 0),
+        (1, 2, False, 16, False, False, False, False, 0),
         (2, 1, False, 16, False, False, True, False, 0),
         (10, 1, True, 16, True, False, True, False, 4),
         (1, 6, True, 16, False, False, False, False, 4),
@@ -103,7 +107,7 @@ def test_whole_kda_dispatch(
         strided,
         tokens,
         output_k_group,
-        vector_checkpoint=(atlas_850e and batch == 1 and tokens == 1),
+        vector_checkpoint=(atlas_850e and batch == 1 and tokens in (1, 2, 3, 4)),
     )
     compile_kernel.return_value.assert_called_once()
     args = compile_kernel.return_value.call_args.args
@@ -313,3 +317,62 @@ def test_replay_rejects_bad_gated_norm_even_when_final_projection_matches(invali
     errors["gated_norm"] = invalid
     with pytest.raises(AssertionError, match="gated_norm"):
         check_errors(errors)
+
+
+def test_prefetch_single_output(kda):
+    # These are the lowering's L1 load and consume addresses for a 16-row output tile.
+    rotation = "(((((int64_t)((int32_t)block_idx)) >> (int64_t)2) * (int64_t)4) + ((int64_t)kk)) & (int64_t)31)"
+    tile = "((((int64_t)it) * (int64_t)32) + ((int64_t)((int32_t)block_idx)))"
+    rows = "((((int64_t)B) + (int64_t)15) >> (int64_t)4)"
+    tile32, rows32 = "((it * 32) + ((int32_t)block_idx))", "((B + 15) >> 4)"
+    dma = (
+        "131072, static_cast<asc_load_l2_cache_mode>(0), 16, "
+        "(min(128, (4096 - (((0 <= rmod_1) ? rdiv_1 : (rdiv_1 - 1)) * 128))) * 32), 4096, 0)"
+    )
+    weight_offset = f"(({rotation} * (int64_t)1048576) + ((rmod >= 0 ? rdiv : (rdiv - (int64_t)1)) * (int64_t)2048))"
+    weight_slot = "((kk & 1) * 32768)"
+    x_slot = "(((kk & 1) * 4096) + 65536)"
+    weight_read = "(((kk + 1) & 1) * 32768)"
+    x_read = "((((kk + 1) & 1) * 4096) + 65536)"
+    activation = f"((__cbuf__ bfloat16_t*)buf_dyn_l1 + {x_read})"
+    operand = f"((__cbuf__ bfloat16_t*)buf_dyn_l1 + {weight_read})"
+    source = f"""__aicore__ inline void piece_o() {{
+  __cbuf__ uint8_t *buf_dyn_l1 = (__cbuf__ uint8_t *)0;
+  for (int32_t it = 0; it < ((B + 15) >> 4); ++it) {{
+   for (int32_t kk = 0; kk < 33; ++kk) {{
+    int64_t rmod = ({tile} % {rows});
+    int64_t rdiv = ({tile} / {rows});
+    int32_t rmod_1 = ({tile32} % {rows32});
+    int32_t rdiv_1 = ({tile32} / {rows32});
+    asc_copy_gm2l1_nd2nz((__cbuf__ o_global_nz_weight*)(buf_dyn_l1 + {weight_slot}), ((&(W[{weight_offset}]))), {dma};
+    asc_copy_gm2l1_nd2nz(((__cbuf__ bfloat16_t*)buf_dyn_l1 + {x_slot}), (&(X[{rotation}])));
+    ascend_gemm_l1<16, 256, 128, 128, true, bfloat16_t>(acc, {activation}, {operand}, (kk == 1), 0, 0);
+   }}
+  }}
+}}"""
+    output, preload = kda.prefetch_single_output(source)
+    assert output.count("if (kk >= 7) asc_copy_gm2l1_nd2nz") == 1
+    assert "kk > 2 && kk <= 7" in output and "buf_dyn_l1 + kk * 65536" in output
+    assert "i < 7" in preload and "i < 2 ? i : i + 1" in preload
+    assert "(i + (core / 4) * 4) & 31" in preload
+    panel_bytes = 128 * 256 * 2
+    assert f"slot * {panel_bytes}" in preload
+    slots = [i if i < 2 else i + 1 for i in range(7)]
+    assert (max(slots) + 1) * panel_bytes == 512 * 1024
+    assert slots[2] * panel_bytes >= 2 * (65536 + 2 * 4096)
+
+    for old, new in [
+        (x_slot, "0"),
+        (weight_read, "0"),
+        (rotation, "kk"),
+        ("kk < 33", "kk < 32"),
+        (tile, "reversed_core"),
+        (tile32, "reversed_core"),
+        ("1048576", "524288"),
+        ("2048", "4096"),
+        ("131072", "65536"),
+    ]:
+        changed = source.replace(old, new)
+        assert kda.prefetch_single_output(changed) == (changed, "")
+    extra_l1_access = source.replace("  for (", "  use_scratch(buf_dyn_l1);\n  for (")
+    assert kda.prefetch_single_output(extra_l1_access) == (extra_l1_access, "")

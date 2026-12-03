@@ -336,21 +336,21 @@ def small_batch_program(
                             else:
                                 qk[t, j] = 0
                 if vector_checkpoint:
-                    # For a single token each head needs just two matrix-vector products.
-                    # The two qk rows already include the decay for this timestep.
+                    # Each timestep contributes a decay-weighted key and query vector.
                     with T.SimdVF():
                         first_lane = T.simd.pset(32, "PAT_VL1")
-                        k0 = T.simd.vld(qk[0, 0])
-                        k1 = T.simd.vld(qk[0, 64])
-                        q0 = T.simd.vld(qk[1, 0])
-                        q1 = T.simd.vld(qk[1, 64])
-                        for row in T.Serial(D):
-                            s0 = T.simd.vld(state_ub[row, 0])
-                            s1 = T.simd.vld(state_ub[row, 64])
-                            sk = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, k0), T.simd.vmul(s1, k1)))
-                            sq = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, q0), T.simd.vmul(s1, q1)))
-                            T.simd.vsts(proj[0, sid * D + row], sk, first_lane, dist="ONEPT_B32", extent=1)
-                            T.simd.vsts(proj[1, sid * D + row], sq, first_lane, dist="ONEPT_B32", extent=1)
+                        for t in T.Unroll(L):
+                            k0 = T.simd.vld(qk[t, 0])
+                            k1 = T.simd.vld(qk[t, 64])
+                            q0 = T.simd.vld(qk[t + L, 0])
+                            q1 = T.simd.vld(qk[t + L, 64])
+                            for row in T.Serial(D):
+                                s0 = T.simd.vld(state_ub[row, 0])
+                                s1 = T.simd.vld(state_ub[row, 64])
+                                sk = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, k0), T.simd.vmul(s1, k1)))
+                                sq = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, q0), T.simd.vmul(s1, q1)))
+                                T.simd.vsts(proj[t, sid * D + row], sk, first_lane, dist="ONEPT_B32", extent=1)
+                                T.simd.vsts(proj[t + L, sid * D + row], sq, first_lane, dist="ONEPT_B32", extent=1)
                 else:
                     T.dual_copy(qk, qkl1)
                     if paged:

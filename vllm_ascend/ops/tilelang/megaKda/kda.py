@@ -10,7 +10,7 @@ import tilelang.ascend.language as T
 
 from .kda_diagonal import diagonal_replay
 from .kda_gate import gate_projection_program
-from .kda_projection import pack_weight, program
+from .kda_projection import pack_weight, prefetch_single_output, program
 from .kda_recurrent import small_batch_program
 from .kda_recurrent_simd import small_batch_program as simd_middle_program
 
@@ -157,6 +157,9 @@ def compose(c, layout, lower):
         if inline_gates
         else calls["g"] + fence + "asc_sync_inter_arrive(PIPE_FIX,15); asc_sync_inter_wait(PIPE_FIX,15);\n"
     )
+    preload = ""
+    if c.batch == 1 and c.tokens == 1 and m == 16 and c.output_k_group == 4 and c.vector_checkpoint:
+        helpers[-1], preload = prefetch_single_output(helpers[-1])
     cb = (
         calls["q"]
         + fence
@@ -166,6 +169,7 @@ def compose(c, layout, lower):
         + "asc_sync_intra_arrive(PIPE_FIX,10); asc_sync_intra_arrive(PIPE_FIX,26);\n"
         + calls["mid"]
         + fence
+        + preload
         + "asc_sync_intra_wait(PIPE_MTE2,11); asc_sync_intra_wait(PIPE_MTE2,27);\n"
         + calls["o"]
         + fence
@@ -372,7 +376,7 @@ class WholeKDA:
         output_k_group = 0
         if self.atlas_850e and 1 <= batch <= 10 and tokens in (1, 6, 10):
             output_k_group = 1 if paired else 4
-        vector_checkpoint = self.atlas_850e and batch == 1 and tokens == 1
+        vector_checkpoint = self.atlas_850e and batch == 1 and tokens <= 4
         kernel = compile_hybrid(
             *self.config,
             m,
