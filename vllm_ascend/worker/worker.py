@@ -866,7 +866,7 @@ class NPUWorker(GPUWorker):
         """Fit an automatic, single-backing KV budget into the local 1 GiB page pool."""
         config = self.vllm_config
         model_type = getattr(config.model_config.hf_text_config, "model_type", None)
-        if model_type not in ("glm_moe_dsa", "deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
+        if model_type not in ("glm_moe_dsa", "glm5_next_text", "deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
             return available_memory
         if (
             available_memory < HUGE1G_PAGE_BYTES

@@ -229,6 +229,7 @@ def test_allocate_int8_cache_tensor_uses_active_slab_pool_and_falls_back_on_over
     assert pool.overflow_count == 1
 
 
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])
 @pytest.mark.parametrize(
     ("free_pages", "required_gib", "enabled", "explicit_gib", "expected_gib"),
     [
@@ -240,7 +241,7 @@ def test_allocate_int8_cache_tensor_uses_active_slab_pool_and_falls_back_on_over
     ],
 )
 def test_unified_hugepage_budget_preserves_longest_request(
-    monkeypatch, free_pages, required_gib, enabled, explicit_gib, expected_gib
+    monkeypatch, model_type, free_pages, required_gib, enabled, explicit_gib, expected_gib
 ):
     from vllm_ascend.worker import worker as worker_module
 
@@ -255,7 +256,7 @@ def test_unified_hugepage_budget_preserves_longest_request(
         cache_config=worker.cache_config,
         kv_transfer_config=None,
         model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"),
+            hf_text_config=SimpleNamespace(model_type=model_type),
             enable_sleep_mode=False,
             max_model_len=266240,
         ),
@@ -271,6 +272,7 @@ def test_unified_hugepage_budget_preserves_longest_request(
 
     profile = SimpleNamespace(
         non_torch_increase=0,
+        non_kv_cache_memory=gib,
         weights_memory=gib,
         before_profile=SimpleNamespace(torch_peak=0),
         after_profile=SimpleNamespace(free_memory=90 * gib),
