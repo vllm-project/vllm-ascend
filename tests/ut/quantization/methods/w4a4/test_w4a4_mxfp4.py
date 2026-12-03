@@ -469,31 +469,27 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         return config
 
     def test_swiglu_oai_fusion_falls_back_when_ineligible(self):
-        cases: tuple[tuple[str, dict[str, Any], dict[str, Any], DynamicMXQuantScaleAlg, bool], ...] = (
-            ("zero_limit", {"swiglu_limit": 0.0}, {}, DynamicMXQuantScaleAlg.CEIL, True),
-            ("eplb", {}, {"enable_eplb": True}, DynamicMXQuantScaleAlg.CEIL, True),
-            ("lora", {}, {"lora_config": Mock()}, DynamicMXQuantScaleAlg.CEIL, True),
-            ("non_ceil", {}, {}, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
-            ("no_custom_op", {}, {}, DynamicMXQuantScaleAlg.CEIL, False),
-            ("too_many_experts", {"num_experts": 1025}, {}, DynamicMXQuantScaleAlg.CEIL, True),
-            ("unsupported_capability", {}, {}, DynamicMXQuantScaleAlg.CEIL, True),
-            ("unaligned_n", {"n": 192, "packed_k": 64}, {}, DynamicMXQuantScaleAlg.CEIL, True),
-            ("unaligned_k", {"n": 256, "packed_k": 96}, {}, DynamicMXQuantScaleAlg.CEIL, True),
-            ("missing_moe_config_bare_layer_limit", {}, {}, DynamicMXQuantScaleAlg.CEIL, True),
+        cases: tuple[tuple[str, dict[str, Any], bool, DynamicMXQuantScaleAlg, bool], ...] = (
+            ("zero_limit", {"swiglu_limit": 0.0}, False, DynamicMXQuantScaleAlg.CEIL, True),
+            ("eplb", {}, True, DynamicMXQuantScaleAlg.CEIL, True),
+            ("lora", {}, False, DynamicMXQuantScaleAlg.CEIL, True),
+            ("non_ceil", {}, False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
+            ("no_custom_op", {}, False, DynamicMXQuantScaleAlg.CEIL, False),
+            ("unaligned_n", {"n": 192, "packed_k": 64}, False, DynamicMXQuantScaleAlg.CEIL, True),
+            ("unaligned_k", {"n": 256, "packed_k": 96}, False, DynamicMXQuantScaleAlg.CEIL, True),
+            ("missing_moe_config_bare_layer_limit", {}, False, DynamicMXQuantScaleAlg.CEIL, True),
         )
-        for name, layer_kwargs, config_overrides, scale_alg, custom_op_enabled in cases:
+        for name, layer_kwargs, enable_eplb, scale_alg, custom_op_enabled in cases:
             with self.subTest(case=name):
                 layer = self._make_swiglu_oai_layer(**layer_kwargs)
                 experts, n, packed_k = layer.w13_weight.shape
                 if name == "missing_moe_config_bare_layer_limit":
                     layer.moe_config = None
                     layer.swiglu_limit = 7.0
-                device_type = AscendDeviceType.A3 if name == "unsupported_capability" else AscendDeviceType.A5
                 config = self._make_swiglu_oai_vllm_config()
-                if "enable_eplb" in config_overrides:
-                    config.parallel_config.enable_eplb = config_overrides["enable_eplb"]
-                if "lora_config" in config_overrides:
-                    config.lora_config = config_overrides["lora_config"]
+                config.parallel_config.enable_eplb = enable_eplb
+                if name == "lora":
+                    config.lora_config = Mock()
                 # Verify stale ready state is always cleared before checking the new layer.
                 self.scheme._swiglu_oai_weight_ready = True
                 with (
@@ -502,18 +498,13 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                     ),
                     patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False),
                     patch(
-                        "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_dynamic_mx_quant_scale_alg",
+                        "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
                         return_value=scale_alg,
-                    ),
-                    patch(
-                        "vllm_ascend.quantization.utils.get_current_hardware_profile",
-                        return_value=get_hardware_profile(device_type),
                     ),
                     patch(
                         "vllm_ascend.quantization.utils.enable_custom_op",
                         return_value=custom_op_enabled,
                     ),
-                    patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
                     patch("vllm_ascend.quantization.nz.torch_npu.npu_format_cast") as mock_cast,
                 ):
                     self.scheme.process_weights_after_loading(layer)
@@ -554,15 +545,10 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
             patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config", return_value=config),
             patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False),
             patch(
-                "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_dynamic_mx_quant_scale_alg",
+                "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
                 return_value=DynamicMXQuantScaleAlg.CEIL,
             ),
-            patch(
-                "vllm_ascend.quantization.utils.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType.A5),
-            ),
             patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
-            patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
             patch(
                 "vllm_ascend.quantization.nz.torch_npu.npu_format_cast",
                 side_effect=lambda weight, _fmt, **_kwargs: weight.clone(),

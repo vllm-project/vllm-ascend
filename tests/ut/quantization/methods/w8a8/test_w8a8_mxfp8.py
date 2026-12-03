@@ -11,8 +11,6 @@ from tests.ut.quantization.conftest_quantization import (
     create_mock_vllm_config,
     create_mxfp_moe_layer,
 )
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -876,20 +874,22 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
     def test_swiglu_oai_fusion_prepares_ready_flag_and_routes_above_threshold(self):
         self.scheme.use_expert_weight_list = False
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
+        config = create_mock_vllm_config()
+        config.parallel_config.enable_eplb = False
+        config.lora_config = None
         layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=64)
         with (
             patch(
                 "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
-                return_value=create_mock_vllm_config(),
+                return_value=config,
             ),
             patch("vllm_ascend.utils._should_trans_nz", return_value=True),
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
             patch(
-                "vllm_ascend.quantization.utils.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType.A5),
+                "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
+                return_value=DynamicMXQuantScaleAlg.CEIL,
             ),
             patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
-            patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
         ):
             self.scheme.process_weights_after_loading(layer)
 
@@ -934,15 +934,14 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         with (
             patch(
                 "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
-                return_value=create_mock_vllm_config(),
+                return_value=config,
             ),
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
             patch(
-                "vllm_ascend.quantization.utils.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType.A5),
+                "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
+                return_value=DynamicMXQuantScaleAlg.CEIL,
             ),
             patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
-            patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
         ):
             self.scheme.process_weights_after_loading(layer)
         self.assertTrue(self.scheme._swiglu_oai_weight_ready)
@@ -950,25 +949,33 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
     def test_swiglu_oai_fusion_falls_back_when_unready_invalid_attrs_or_below_threshold(self):
         self.scheme.use_expert_weight_list = False
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
-        for group_size, device_type in ((64, AscendDeviceType.A5), (32, AscendDeviceType.A3)):
-            with self.subTest(group_size=group_size, device_type=device_type):
-                layer = create_mxfp_moe_layer(
-                    num_experts=2, hidden_size=128, intermediate_size=128, group_size=group_size
-                )
+        fallback_cases = (
+            ("lora", False, DynamicMXQuantScaleAlg.CEIL, True),
+            ("eplb", True, DynamicMXQuantScaleAlg.CEIL, True),
+            ("non_ceil", False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
+            ("nd_weight", False, DynamicMXQuantScaleAlg.CEIL, False),
+        )
+        for name, enable_eplb, scale_alg, internal_fmt in fallback_cases:
+            with self.subTest(case=name):
+                config = create_mock_vllm_config()
+                config.parallel_config.enable_eplb = enable_eplb
+                config.lora_config = Mock() if name == "lora" else None
+                layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=128)
                 with (
-                    patch.object(self.scheme, "group_size", group_size),
                     patch(
                         "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
-                        return_value=create_mock_vllm_config(),
+                        return_value=config,
                     ),
-                    patch("vllm_ascend.utils._should_trans_nz", return_value=True),
-                    patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
+                    patch("vllm_ascend.utils._should_trans_nz", return_value=internal_fmt),
                     patch(
-                        "vllm_ascend.quantization.utils.get_current_hardware_profile",
-                        return_value=get_hardware_profile(device_type),
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format",
+                        return_value=internal_fmt,
+                    ),
+                    patch(
+                        "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
+                        return_value=scale_alg,
                     ),
                     patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
-                    patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),
                 ):
                     self.scheme.process_weights_after_loading(layer)
 

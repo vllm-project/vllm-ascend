@@ -32,14 +32,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.quantization.nz import cast_mxfp4_swiglu_oai_weight, fp4_packed_nz
-from vllm_ascend.quantization.utils import (
-    DynamicMXQuantScaleAlg,
-    get_dynamic_mx_quant_scale_alg,
-    get_layer_swiglu_oai_attrs,
-    has_gmm_swiglu_oai_mx_quant,
-    supports_gmm_swiglu_oai_attrs,
-    supports_gmm_swiglu_oai_weight_shape,
-)
+from vllm_ascend.quantization.utils import can_use_gmm_swiglu_oai_mx_quant
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
 
 from ..base import (
@@ -239,27 +232,6 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # Stored on scheme because supports_fused_activation(activation) does not receive layer.
         self._swiglu_oai_weight_ready = False
 
-    def _can_use_swiglu_oai_fusion(self, layer: torch.nn.Module) -> bool:
-        # W4A4 uses a dedicated load-time NZ layout (irreversible at runtime), so verify full eligibility here.
-        activation = getattr(layer, "activation", None)
-        if activation != MoEActivation.SWIGLUOAI_UNINTERLEAVE:
-            return False
-        if layer.w13_weight.ndim != 3:
-            return False
-        experts, n, packed_k = layer.w13_weight.shape
-        if not supports_gmm_swiglu_oai_weight_shape(group_size=self.group_size, experts=experts, n=n, k=2 * packed_k):
-            return False
-        limit, alpha, beta = get_layer_swiglu_oai_attrs(layer)
-        if not supports_gmm_swiglu_oai_attrs(limit=limit, alpha=alpha, beta=beta):
-            return False
-        config = get_current_vllm_config()
-        return (
-            not config.parallel_config.enable_eplb
-            and config.lora_config is None
-            and get_dynamic_mx_quant_scale_alg(config) == DynamicMXQuantScaleAlg.CEIL
-            and has_gmm_swiglu_oai_mx_quant()
-        )
-
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         return super().supports_fused_activation(activation) or (
             activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and self._swiglu_oai_weight_ready
@@ -385,7 +357,8 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # hidden, inter//2) for packed FP4 — and the reshaped (not transposed)
         # E8M0 scales. Capture per-expert lists before the non-mega path
         # transposes everything below.
-        if use_cann_megamoe(get_current_vllm_config()):
+        vllm_config = get_current_vllm_config()
+        if use_cann_megamoe(vllm_config):
             # MegaMoe (FUSED_MC2) on A5 uses the packed FP4 weight format directly
             layer.cann_mega_moe_w13_weight_list = [
                 torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ) for weight in layer.w13_weight.data
@@ -415,7 +388,13 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         else:
             # The A5 MXFP4 fused grouped-matmul-swiglu op relies on the
             # transpose stride to interpret packed FP4 weights as logical K.
-            if self._can_use_swiglu_oai_fusion(layer):
+            _, n, packed_k = layer.w13_weight.shape
+            swiglu_limit = getattr(getattr(layer, "moe_config", None), "swiglu_limit", 0.0) or 0.0
+            if (
+                getattr(layer, "activation", None) == MoEActivation.SWIGLUOAI_UNINTERLEAVE
+                and swiglu_limit > 0
+                and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=2 * packed_k)
+            ):
                 # PR 16147 consumes one batched transposed-B NZ buffer.
                 layer.w13_weight.data = cast_mxfp4_swiglu_oai_weight(layer.w13_weight.data)
                 self._swiglu_oai_weight_ready = True

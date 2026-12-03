@@ -29,8 +29,8 @@
 #include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
 #include "blaze/gemm/kernel/kernel_qgmm_swiglu_mx.h"
-#include "blaze/epilogue/block/block_epilogue_swiglu_mx_quant.h"
 #include "../gmm_swiglu_oai_mx_quant_utils_kernel.h"
+#include "gmm_swiglu_oai_mx_quant_epilogue.h"
 #include "gmm_swiglu_oai_mx_quant_tiling_data.h"
 
 template <typename layoutA, typename layoutB, bool EnableSwigluAttrs = false>
@@ -50,10 +50,6 @@ __aicore__ inline void GmmSwigluOaiMxQuantTensorApiKernel(GM_ADDR x, GM_ADDR wei
     using AType = DTYPE_X;
     using BType = DTYPE_WEIGHT;
     using CType = DTYPE_Y;
-#ifndef BLAZE_SWIGLU_MXFP4_SCALE_ALG2_SUPPORTED
-    static_assert(!EnableSwigluAttrs || !AscendC::IsSameType<CType, fp4x2_e2m1_t>::value,
-                  "V3 MXFP4 scaleAlg=2 requires the companion ops-tensor SwiGLU MXFP4 epilogue update.");
-#endif
     using C1Type = float;
     using BiasType = float;
     using LayoutA = layoutA;
@@ -69,7 +65,7 @@ __aicore__ inline void GmmSwigluOaiMxQuantTensorApiKernel(GM_ADDR x, GM_ADDR wei
     using SwigluBlockMmad = Blaze::Gemm::Block::BlockMmad<BlockMmadPolicy, AType, LayoutA, BType, LayoutB, C1Type,
                                                           LayoutC1, BiasType, LayoutBias>;
 
-    using BlockEpilogue = Blaze::Epilogue::Block::BlockEpilogueSwigluMxQuant<
+    using BlockEpilogue = GmmSwigluOaiMxQuantTensorApi::GmmSwigluOaiMxQuantEpilogue<
         CType, C1Type, weightscaleType, EnableSwigluAttrs && AscendC::IsSameType<CType, bfloat16_t>::value>;
 
     using BlockScheduler = Blaze::Gemm::Block::BlockSchedulerGmmSwatWithTailSplit;
@@ -124,16 +120,6 @@ __aicore__ inline void GmmSwigluOaiMxQuantTensorApiKernel(GM_ADDR x, GM_ADDR wei
         epilogueParams.gluBias = swigluParams_.gluBias;
         epilogueParams.scaleAlg = swigluParams_.scaleAlg;
         epilogueParams.dstTypeMax = swigluParams_.dstTypeMax;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-        if constexpr (AscendC::IsSameType<CType, fp8_e4m3fn_t>::value ||
-                      AscendC::IsSameType<CType, fp4x2_e2m1_t>::value) {
-            if (!swigluParams_.mxScalePreinitialized) {
-                GmmSwigluOaiMxQuantUtils::ClearUnprocessedMxScaleRows(
-                    groupList, yScale, gmmParams.m, gmmParams.n / GmmSwigluOaiMxQuantUtils::SWIGLU_REDUCE_FACTOR,
-                    gmmParams.groupNum, gmmParams.groupListType, swigluParams_.swigluMode);
-            }
-        }
-#endif
     }
     Params params = {{gmmParams.m, gmmParams.n, gmmParams.k, static_cast<int64_t>(1)},
                      blockMmadAddressParams,

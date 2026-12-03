@@ -5,15 +5,12 @@
 #define VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_TORCH_ADPT_H
 
 #include <ATen/ATen.h>
-#include <cmath>
-
-#ifndef VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_META_ONLY
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#endif
 
 namespace vllm_ascend::gmm_swiglu_oai {
 
@@ -88,11 +85,6 @@ inline std::tuple<at::Tensor, at::Tensor> MakeOutput(const at::Tensor& x, const 
   auto scale = at::empty_symint({x.sym_size(0), n / (2 * kScalePairGroup), 2}, x.options().dtype(at::kByte));
   return {y, scale.view(kScale)};
 }
-
-}  // namespace vllm_ascend::gmm_swiglu_oai
-
-#ifndef VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_META_ONLY
-namespace vllm_ascend::gmm_swiglu_oai {
 
 struct TensorDesc {
   const at::Tensor& tensor;
@@ -195,5 +187,4 @@ inline std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant(
 }
 
 }  // namespace vllm_ascend
-#endif  // VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_META_ONLY
 #endif  // VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_TORCH_ADPT_H

@@ -90,19 +90,13 @@ def test_gmm_swiglu_oai_mx_quant_meta():
     assert enable_custom_op()
     op = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant
     e, k, n = 2, 128, 256
+    m = 513 * e
+    x = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="meta")
     w = torch.empty((e, k, n), dtype=torch.float8_e4m3fn, device="meta")
     ws = torch.empty((e, k // 64, n, 2), dtype=torch.int8, device="meta")
+    xs = torch.empty((m, k // 64, 2), dtype=torch.uint8, device="meta")
     groups = torch.empty(e, dtype=torch.int64, device="meta")
 
-    def run(m, **kwargs):
-        x = torch.empty((m, k), dtype=w.dtype, device="meta")
-        xs = torch.empty((m, k // 64, 2), dtype=torch.uint8, device="meta")
-        return op(x, [w], [ws], xs, groups, **kwargs)
-
-    with pytest.raises(RuntimeError, match="513 tokens per expert"):
-        run(512 * e + 1)
-    with pytest.raises(RuntimeError, match="dst_type_max"):
-        run(513 * e, dst_type_max=6)
-    y, scale = run(513 * e, group_list_type=None)
-    assert y.shape == (513 * e, n // 2) and y.dtype == torch.float8_e4m3fn
-    assert scale.shape == (513 * e, n // 128, 2) and scale.dtype == torch.float8_e8m0fnu
+    y, scale = op(x, [w], [ws], xs, groups, group_list_type=None)
+    assert y.shape == (m, n // 2) and y.dtype == torch.float8_e4m3fn
+    assert scale.shape == (m, n // 128, 2) and scale.dtype == torch.float8_e8m0fnu

@@ -5,10 +5,6 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
-// Meta needs only the shared validation and output shape helpers.
-#define VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_META_ONLY
-#include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
-#undef VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_META_ONLY
 #include "utils.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 
@@ -1768,13 +1764,22 @@ void npu_indexer_region_score_ids_out_meta(
 }
 
 std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
-    const at::Tensor& x, at::TensorList weight, at::TensorList weightScale, const at::Tensor& xScale,
-    const at::Tensor& groups, c10::optional<int64_t> groupListType, c10::optional<double> clampLimit,
-    c10::optional<double> gluAlpha, c10::optional<double> gluBias, c10::optional<double> dstTypeMax)
+    const at::Tensor& x, at::TensorList weight, at::TensorList, const at::Tensor&,
+    const at::Tensor&, c10::optional<int64_t>, c10::optional<double>,
+    c10::optional<double>, c10::optional<double>, c10::optional<double>)
 {
-    const bool fp4 = gmm_swiglu_oai::ValidateInputs(x, weight, weightScale, xScale, groups);
-    gmm_swiglu_oai::ValidateAttrs(fp4, groupListType, clampLimit, gluAlpha, gluBias, dstTypeMax);
-    return gmm_swiglu_oai::MakeOutput(x, weight[0], fp4);
+    TORCH_CHECK(!weight.empty(), "weight must not be empty");
+    bool fp4 = x.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 || x.scalar_type() == at::kByte;
+    auto m = x.sym_size(0);
+    auto n = weight[0].sym_size(fp4 ? 1 : 2);
+    c10::SymDimVector output_shape = {m, n / (fp4 ? 4 : 2)};
+    c10::SymDimVector scale_shape = {m, n / 128, 2};
+    auto output = at::empty_symint(output_shape, x.options().dtype(fp4 ? at::kByte : at::ScalarType::Float8_e4m3fn));
+    if (fp4) {
+        output = output.view(at::ScalarType::Float4_e2m1fn_x2);
+    }
+    auto scale = at::empty_symint(scale_shape, x.options().dtype(at::kByte));
+    return {output, scale.view(at::ScalarType::Float8_e8m0fnu)};
 }
 
 } // namespace meta

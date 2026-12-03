@@ -35,10 +35,8 @@ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import (
     DynamicMXQuantScaleAlg,
+    can_use_gmm_swiglu_oai_mx_quant,
     get_dynamic_mx_quant_scale_alg,
-    has_gmm_swiglu_oai_mx_quant,
-    supports_gmm_swiglu_oai_attrs,
-    supports_gmm_swiglu_oai_weight_shape,
 )
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
@@ -391,19 +389,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
         self._swiglu_oai_weight_ready = False
 
-    def _is_swiglu_oai_weight_ready(self, layer: torch.nn.Module) -> bool:
-        """Check static W8A8 eligibility; runtime checks stay in forward because NZ weights are shared."""
-        w13 = layer.w13_weight
-        if w13.ndim != 3:
-            return False
-        experts, k, n = w13.shape
-        return (
-            supports_gmm_swiglu_oai_weight_shape(group_size=self.group_size, experts=experts, n=n, k=k)
-            and self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.CEIL
-            and is_internal_npu_format(w13)
-            and has_gmm_swiglu_oai_mx_quant()
-        )
-
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         # Only MiniMax's A5 CEIL-scale MXFP8 path has been validated with the
         # fused clipped activation. Keep the scale and activation requirements
@@ -554,10 +539,14 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 "w2_weight_scale": tuple(layer.w2_weight_scale.data.shape),
             }
 
-        use_mega_moe = use_cann_megamoe(get_current_vllm_config())
+        vllm_config = get_current_vllm_config()
+        use_mega_moe = use_cann_megamoe(vllm_config)
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
-            self._swiglu_oai_weight_ready = self._is_swiglu_oai_weight_ready(layer)
+            _, k, n = layer.w13_weight.shape
+            self._swiglu_oai_weight_ready = is_internal_npu_format(
+                layer.w13_weight
+            ) and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
             layer._mxfp8_transformed = True
             return
 
@@ -745,13 +734,9 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         layer = getattr(mlp_compute_input, "layer", None)
         if (
             layer is not None
+            and self._swiglu_oai_weight_ready
             and mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
-            and getattr(self, "_swiglu_oai_weight_ready", False)
-            and supports_gmm_swiglu_oai_attrs(
-                limit=mlp_compute_input.swiglu_limit,
-                alpha=mlp_compute_input.swiglu_alpha,
-                beta=mlp_compute_input.swiglu_beta,
-            )
+            and mlp_compute_input.swiglu_limit > 0
             # PR 16147 selects TensorAPI only when floor(M/E) exceeds 512.
             and mlp_compute_input.hidden_states.shape[0] >= _MIN_AVG_ROWS_PER_EXPERT * layer.w13_weight.shape[0]
         ):
