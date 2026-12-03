@@ -31,6 +31,7 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.catlass_qli import check_catlass_qli_version, supports_catlass_qli, try_catlass_qli
 from vllm_ascend.attention.context_parallel.common_cp import (
     build_pcp_ordered_slot_mapping,
     get_cp_max_num_reqs,
@@ -457,6 +458,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
         vllm_config = get_current_vllm_config()
+        self.enable_catlass_qli = (
+            get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qli is True
+            and type(self) is AscendSFAIndexerBackend
+            and self.enable_sparse_li_c8
+            and not self.enable_sparse_li_c4
+            and self.c8_k_cache_dtype == torch.float8_e4m3fn
+            and supports_catlass_qli(vllm_config, self.n_head, self.head_dim, self.topk_tokens)
+        )
+        if self.enable_catlass_qli:
+            check_catlass_qli_version()
+            self.c8_k_scale_cache_dtype = torch.float8_e8m0fnu
         spec = self._build_cache_spec(self.k_cache.get_kv_cache_spec(vllm_config), vllm_config)
         # TODO: Make upstream DeepseekV32IndexerCache a PluggableLayer so the
         # Ascend cache layer can be selected directly and create its backend,
@@ -529,7 +541,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         elif self.enable_sparse_li_c8:
             head_size = self.head_dim
             dtype = self.c8_k_cache_dtype
-            scale_dim = 1
+            scale_dim = self.head_dim // 32 if getattr(self, "enable_catlass_qli", False) else 1
             scale_dtype = self.c8_k_scale_cache_dtype
         else:
             head_size = self.head_dim
@@ -585,6 +597,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and self._is_kimi_k31
             and self.enable_sparse_li_c8
             and not self.enable_sparse_li_c4
+            and not getattr(self, "enable_catlass_qli", False)
             and self.head_dim == 128
             and self.qk_rope_head_dim == 0
             and get_current_vllm_config().lora_config is None
@@ -662,10 +675,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         """Quantize the BF16 Hadamard result without repeating its Cube work."""
         shape_ori = x.shape
         x = x.view(-1, self.head_dim)
-        if self.enable_sparse_li_c4:
-            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=self.c4_k_op_dtype)
+        if self.enable_sparse_li_c4 or getattr(self, "enable_catlass_qli", False):
+            dtype = self.c4_k_op_dtype if self.enable_sparse_li_c4 else self.c8_k_cache_dtype
+            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dtype)
             scale = scale.view(*shape_ori[:-1], *scale.shape[-2:])
-            return x, scale.view(self.c4_k_scale_cache_dtype)
+            return x, scale.view(torch.float8_e8m0fnu)
         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
         return x, scale if defer_scale_cast else scale.to(self.c8_k_scale_cache_dtype)
 
@@ -831,7 +845,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.enable_sparse_li_quant:
             if quantize:
                 k_li, k_li_scale = self._quantize_li_tensor(k_li, defer_scale_cast=defer_scale_cast)
-                if self.enable_sparse_li_c8:
+                if self.enable_sparse_li_c8 and not getattr(self, "enable_catlass_qli", False):
                     k_li_scale = k_li_scale.unsqueeze(-1)
             else:
                 # Keep the exact existing Hadamard and BF16 boundary. Only
@@ -858,7 +872,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.use_pcp:
             tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
             tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
-            if self.enable_sparse_li_c4:
+            if self.enable_sparse_li_c4 or getattr(self, "enable_catlass_qli", False):
                 # HCCL and the replicated-prefix concatenation do not support
                 # packed FP4 / E8M0. Gather their one-byte storage unchanged.
                 tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
@@ -870,7 +884,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 # means every rank holds the same tokens: write them locally.
                 num_replicated_tokens = indexer_metadata.num_actual_tokens
             gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
-            if self.enable_sparse_li_c4:
+            if self.enable_sparse_li_c4 or getattr(self, "enable_catlass_qli", False):
                 gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
             k_li = gathered_tensors[0]
             assert slot_mapping.numel() == k_li.shape[0], (
@@ -1051,7 +1065,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             k_li, k_scale = k_hadamard.view(-1, self.head_dim), None
         else:
             k_li, k_scale = self._quantize_transformed_li_tensor(k_hadamard)
-            k_scale = k_scale.unsqueeze(-1)
+            if not getattr(self, "enable_catlass_qli", False):
+                k_scale = k_scale.unsqueeze(-1)
         return (q_li, q_scale, q_shape), k_li, k_scale, indexer_weights
 
     def _select_execution_paths(
@@ -1259,6 +1274,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
+        if getattr(self, "enable_catlass_qli", False):
+            indices = try_catlass_qli(
+                q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata, layer_name=self.k_cache.prefix
+            )
+            if indices is not None:
+                return indices
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
@@ -1371,7 +1392,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self.use_native_dcp_qli = self.use_sharded_dcp and DeviceOperator.native_dcp_indexer
         qli_config = (
             None
+            # MXFP8 belongs to the opt-in CATLASS path. Its device planner
+            # replaces CANN metadata; a native fallback builds it on demand.
             if self.use_sharded_dcp
+            or (kv_cache_spec.dtype == torch.float8_e4m3fn and kv_cache_spec.scale_dtype == torch.float8_e8m0fnu)
             else DeviceOperator.get_indexer_metadata_config(kv_cache_spec, vllm_config.model_config.hf_text_config)
         )
         self._qli_metadata_buffers = (

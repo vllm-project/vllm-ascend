@@ -1171,7 +1171,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if cache_spec.dtype != torch.float8_e4m3fn:
             return None
         return QLIMetadataConfig(
-            hf_config.index_n_heads, hf_config.index_head_dim, 1, topk=getattr(hf_config, "index_topk", 2048)
+            hf_config.index_n_heads,
+            hf_config.index_head_dim,
+            3 if cache_spec.scale_dtype == torch.float8_e8m0fnu else 1,
+            topk=getattr(hf_config, "index_topk", 2048),
         )
 
     @staticmethod
@@ -1947,8 +1950,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             assert q_li_shape_ori is not None
 
             if q_li_scale is not None:
-                q_li_scale = q_li_scale.view(q_li_shape_ori[:-1])
-                key_dequant_scale = kv_cache[indexer_scale_cache_idx].squeeze(-1)
+                mxfp8 = q_li_scale.dtype == torch.float8_e8m0fnu
+                if mxfp8:
+                    key_dequant_scale = kv_cache[indexer_scale_cache_idx]
+                else:
+                    q_li_scale = q_li_scale.view(q_li_shape_ori[:-1])
+                    key_dequant_scale = kv_cache[indexer_scale_cache_idx].squeeze(-1)
                 if q_li.dtype != torch.float8_e4m3fn or kv_cache[indexer_cache_idx].dtype != torch.float8_e4m3fn:
                     raise ValueError("A5 C8 V2 indexer requires FP8 E4M3 query and key cache")
                 metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
@@ -1956,7 +1963,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
                 inputs = get_qli_metadata(
                     getattr(attn_metadata, "qli_inputs", None),
-                    QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 1, topk=topk),
+                    QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 3 if mxfp8 else 1, topk=topk),
                     actual_seq_lengths_query,
                     actual_seq_lengths_key,
                     metadata_op,

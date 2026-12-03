@@ -179,6 +179,8 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    fusion_ops_catlass_qsfa: bool = False
+    fusion_ops_catlass_qli: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
