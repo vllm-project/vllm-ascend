@@ -24,7 +24,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import ForwardContext
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
@@ -83,6 +83,86 @@ direct_register_custom_op(
     op_name="ascend_moe_forward_shared_sp",
     op_func=_moe_forward_shared,
     fake_impl=_ascend_moe_forward_shared_sp_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a is b:
+        return True
+    storage_a = a.untyped_storage()
+    storage_b = b.untyped_storage()
+    return storage_a.size() > 0 and storage_a.data_ptr() == storage_b.data_ptr()
+
+
+def _ascend_moe_routed_input_transform_sp(
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    routed_out_dim: int,
+    shared_gather_factor: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run SP shared-expert async gather overlapped with routed input transform."""
+    del routed_out_dim, shared_gather_factor
+    runner = get_forward_context().no_compile_layers[layer_name]
+    routed_input, shared_input = runner._apply_routed_input_transform_sp_impl(hidden_states)
+    if _shares_storage(routed_input, hidden_states):
+        routed_input = routed_input.clone()
+    if _shares_storage(shared_input, hidden_states) or _shares_storage(shared_input, routed_input):
+        shared_input = shared_input.clone()
+    return routed_input, shared_input
+
+
+def _ascend_moe_routed_input_transform_sp_fake(
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    routed_out_dim: int,
+    shared_gather_factor: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del layer_name
+    routed_out = hidden_states.new_empty((*hidden_states.shape[:-1], routed_out_dim))
+    shared_out = hidden_states.new_empty((hidden_states.shape[0] * shared_gather_factor, *hidden_states.shape[1:]))
+    return routed_out, shared_out
+
+
+# Keep auxiliary-stream switches and events inside an opaque custom op so
+# piecewise FX splitting (split_module -> free_symbols) never sees Stream
+# objects crossing partition boundaries while preserving NPU multi-stream
+# overlap during both eager execution and ACLGraph capture.
+direct_register_custom_op(
+    op_name="ascend_moe_routed_input_transform_sp",
+    op_func=_ascend_moe_routed_input_transform_sp,
+    fake_impl=_ascend_moe_routed_input_transform_sp_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _ascend_moe_routed_output_transform_sp(
+    fused_output: torch.Tensor,
+    layer_name: str,
+    output_dim: int,
+) -> torch.Tensor:
+    """Run routed output transform and join the deferred SP shared-expert stream."""
+    del output_dim
+    runner = get_forward_context().no_compile_layers[layer_name]
+    out = runner._apply_routed_output_transform_sp_impl(fused_output)
+    if _shares_storage(out, fused_output):
+        out = out.clone()
+    return out
+
+
+def _ascend_moe_routed_output_transform_sp_fake(
+    fused_output: torch.Tensor,
+    layer_name: str,
+    output_dim: int,
+) -> torch.Tensor:
+    del layer_name
+    return fused_output.new_empty((*fused_output.shape[:-1], output_dim))
+
+
+direct_register_custom_op(
+    op_name="ascend_moe_routed_output_transform_sp",
+    op_func=_ascend_moe_routed_output_transform_sp,
+    fake_impl=_ascend_moe_routed_output_transform_sp_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
@@ -484,35 +564,112 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if self.ascend_shared_experts is not None:
             self.ascend_shared_experts.set_lora_context(lora_context)
 
+    def _sp_shared_gather_factor(self) -> int:
+        shared_experts = self.ascend_shared_experts
+        assert shared_experts is not None
+        finegrained_tp_group = getattr(shared_experts, "finegrained_tp_group", None)
+        gather_group = finegrained_tp_group if finegrained_tp_group is not None else self.moe_config.tp_group
+        return gather_group.world_size
+
+    def _routed_input_transform_out_dim(self) -> int | None:
+        transform = self.routed_input_transform
+        if transform is None:
+            return None
+        for attr in ("output_size", "out_features"):
+            out_dim = getattr(transform, attr, None)
+            if isinstance(out_dim, int):
+                return out_dim
+        moe_config = getattr(self, "moe_config", None)
+        if moe_config is not None:
+            unpadded = getattr(moe_config, "hidden_dim_unpadded", None)
+            if isinstance(unpadded, int) and unpadded > 0:
+                return unpadded
+            hidden_dim = getattr(moe_config, "hidden_dim", None)
+            if isinstance(hidden_dim, int):
+                return hidden_dim
+        return None
+
+    def _routed_output_transform_out_dim(self) -> int | None:
+        transform = self.routed_output_transform
+        if transform is None:
+            return None
+        shared_experts = getattr(self, "ascend_shared_experts", None)
+        candidates = (
+            transform,
+            getattr(transform, "up_proj", None),
+            getattr(getattr(shared_experts, "layer", None), "down_proj", None),
+        )
+        for mod in candidates:
+            for attr in ("output_size", "out_features"):
+                out_dim = getattr(mod, attr, None)
+                if isinstance(out_dim, int):
+                    return out_dim
+        return None
+
+    def _apply_routed_input_transform_sp_impl(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        shared_experts = self.ascend_shared_experts
+        assert shared_experts is not None
+        prepared_input = shared_experts.prepare_input_async(hidden_states)
+        routed_input, shared_input = super().apply_routed_input_transform(hidden_states)
+        if prepared_input.ready_event is not None:
+            torch.npu.current_stream().wait_event(prepared_input.ready_event)
+        if prepared_input.is_gathered:
+            shared_input = prepared_input.hidden_states
+        assert shared_input is not None
+        return routed_input, shared_input
+
     def apply_routed_input_transform(
         self,
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Start the SP shared-input gather before the latent down projection."""
-        prepared_input = PreparedSharedExpertInput(hidden_states)
-        shared_experts = self.ascend_shared_experts
         if self._can_overlap_sp_shared_with(self.routed_input_transform):
-            assert shared_experts is not None
-            prepared_input = shared_experts.prepare_input_async(hidden_states)
-        routed_input, shared_input = super().apply_routed_input_transform(hidden_states)
-        if prepared_input.ready_event is not None:
-            torch.npu.current_stream().wait_event(prepared_input.ready_event)
-            shared_input = prepared_input.hidden_states
-        return routed_input, shared_input
+            if torch.compiler.is_compiling():
+                routed_out_dim = self._routed_input_transform_out_dim()
+                assert routed_out_dim is not None
+                return torch.ops.vllm.ascend_moe_routed_input_transform_sp(
+                    hidden_states,
+                    self.layer_name,
+                    routed_out_dim,
+                    self._sp_shared_gather_factor(),
+                )
+            return self._apply_routed_input_transform_sp_impl(hidden_states)
+        return super().apply_routed_input_transform(hidden_states)
+
+    def _apply_routed_output_transform_sp_impl(self, fused_output: torch.Tensor) -> torch.Tensor:
+        fused_output = super().apply_routed_output_transform(fused_output)
+        shared_experts = self.ascend_shared_experts
+        assert shared_experts is not None
+        shared_experts.wait_for_output()
+        return fused_output
 
     def apply_routed_output_transform(
         self, fused_output: torch.Tensor, residual: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Run the latent up projection before joining the SP shared output."""
         if residual is not None:
+            # Only transforms that set `accumulates_residual` get the shared
+            # output here; keep the eager ordering for them.
             fused_output = super().apply_routed_output_transform(fused_output, residual=residual)
-        else:
-            fused_output = super().apply_routed_output_transform(fused_output)
-        shared_experts = self.ascend_shared_experts
+            if self._can_overlap_sp_shared_with(self.routed_output_transform):
+                shared_experts = self.ascend_shared_experts
+                assert shared_experts is not None
+                shared_experts.wait_for_output()
+            return fused_output
         if self._can_overlap_sp_shared_with(self.routed_output_transform):
-            assert shared_experts is not None
-            shared_experts.wait_for_output()
-        return fused_output
+            if torch.compiler.is_compiling():
+                output_dim = self._routed_output_transform_out_dim()
+                assert output_dim is not None
+                return torch.ops.vllm.ascend_moe_routed_output_transform_sp(
+                    fused_output,
+                    self.layer_name,
+                    output_dim,
+                )
+            return self._apply_routed_output_transform_sp_impl(fused_output)
+        return super().apply_routed_output_transform(fused_output)
 
     def _prepare_router_input(
         self,

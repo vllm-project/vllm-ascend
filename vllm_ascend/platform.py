@@ -1787,6 +1787,7 @@ def _setup_compile_backend(
                 "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
+                "vllm::kimi_kda_forward_with_output",
                 "vllm::step5_sparse_attention_forward",
             ]
         )
