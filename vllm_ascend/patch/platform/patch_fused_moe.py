@@ -43,7 +43,9 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMo
 from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
-from vllm_ascend.distributed.eplb.lplb import lplb_redirect, route_override
+from vllm_ascend.distributed.eplb.lplb import lplb_redirect
+from vllm_ascend.distributed.eplb.lplb.route_override import active as _route_override_active
+from vllm_ascend.distributed.eplb.lplb.route_override import apply as _route_override_apply
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
 from vllm_ascend.utils import vllm_version_is
@@ -84,11 +86,11 @@ def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
     if eplb_state is None:
         return topk_ids
     self._validate_eplb_state()
-    if route_override.active():
+    if _route_override_active():
         # Measurement hook (VLLM_ASCEND_ROUTE_OVERRIDE): scripted hotspot
         # workloads. Applied on logical ids so both LPLB arms see the same
         # forced load.
-        topk_ids = route_override.apply(topk_ids, getattr(self, "layer_name", ""))
+        topk_ids = _route_override_apply(topk_ids, getattr(self, "layer_name", ""))
     if getattr(self, "_lplb_enabled", False):
         # LPLB：逻辑 id 经 LP/Relief 动态分流（count→solve→map）；
         # 返回 None（无表/空批/门控拒绝）时回退上游副本路由表。
