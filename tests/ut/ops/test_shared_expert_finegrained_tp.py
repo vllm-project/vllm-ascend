@@ -129,6 +129,7 @@ def test_shared_runner_checks_linear_layout(monkeypatch, gather_output, input_is
     layer = SimpleNamespace(gate_up_proj=gate_up, down_proj=down, act_fn=torch.nn.SiLU())
     config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(shared_expert_tensor_parallel_size=2),
+        ascend_compilation_config=SimpleNamespace(enable_super_kernel=False),
         multistream_overlap_shared_expert=False,
         enable_shared_expert_dp=False,
     )
@@ -208,6 +209,7 @@ def test_shared_shards_restore_dp_owners_without_latent_projection(monkeypatch, 
             return (first + second).chunk(2, dim=dim)[rank]
 
         executor = AscendSharedExperts.__new__(AscendSharedExperts)
+        executor._enable_moe_super_kernel_scopes = False
         shard = slice(rank * 3, (rank + 1) * 3)
         executor.layer = SimpleNamespace(
             gate_up_proj=lambda x: (F.linear(x, torch.cat([gate[shard], up[shard]])), None),
