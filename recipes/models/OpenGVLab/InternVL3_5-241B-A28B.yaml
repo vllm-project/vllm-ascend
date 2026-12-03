@@ -51,8 +51,6 @@ model:
     - --revision
     - 14f6db45aad1fcc208903a1507285baa30ab0583
   base_env:
-    VLLM_USE_MODELSCOPE: "True"
-    MODELSCOPE_CACHE: /root/.cache/huggingface/modelscope
     PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     TASK_QUEUE_ENABLE: "1"
     HCCL_OP_EXPANSION_MODE: AIV
@@ -67,6 +65,7 @@ model:
       note: "InternVL3.5 is discontinued since vLLM Ascend v0.30.0. No support is claimed for later releases. Start the container using the Guide."
 variants:
   default:
+    hub: modelscope
     model_id: Eco-Tech/InternVL3_5-241B-A28B-w8a8
     precision: int8
     label: W8A8 (Ascend)
