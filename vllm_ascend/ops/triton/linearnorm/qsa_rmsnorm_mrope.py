@@ -2,106 +2,94 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice
+
+@triton.jit
+def _rotary_row(cache, position_ptr, token_id, token_stride, max_position, indexed: tl.constexpr):
+    if indexed:
+        position = tl.load(position_ptr)
+        row = tl.maximum(0, tl.minimum(position, max_position))
+        return cache + row.to(tl.int64) * token_stride
+    return cache + token_id * token_stride
 
 
-def _validate_rope_positions(
-    positions: torch.Tensor,
-    cache: torch.Tensor,
-    tensor: torch.Tensor,
-    rope_dim: int,
-) -> None:
-    """Check the direct-gather ABI using metadata only (safe during capture)."""
-    if positions.ndim not in (1, 2) or (positions.ndim == 2 and positions.shape[0] != 3):
-        raise ValueError("QSA positions must have one or three axes")
-    if positions.shape[-1] != tensor.shape[0] or positions.dtype not in (torch.int32, torch.int64):
-        raise ValueError("QSA positions must be integer positions for every token")
-    if cache.ndim != 2 or cache.shape[0] == 0 or cache.shape[1] != rope_dim or cache.stride(1) != 1:
-        raise ValueError("QSA rotary cache must have nonempty, contiguous rotary rows")
-    if tensor.dtype != torch.bfloat16 or cache.dtype != tensor.dtype:
-        raise ValueError("QSA direct rotary gathering requires a BF16 cache and input")
-    if positions.device != tensor.device or cache.device != tensor.device:
-        raise ValueError("QSA positions, rotary cache and input must share a device")
-
-
-@triton.jit(do_not_specialize=["position_stride_axis", "position_stride_token", "cache_rows"])
+@triton.jit
 def _qsa_rmsnorm_mrope_kernel(
     input_ptr,
     weight_ptr,
     cos_sin_ptr,
+    positions_ptr,
     output_ptr,
     input_stride_token,
     input_stride_head,
-    weight_stride: tl.constexpr,
     cos_sin_stride_axis,
     cos_sin_stride_token,
+    positions_stride_axis,
+    positions_stride_token,
+    max_position,
     output_stride_token,
     output_stride_head,
-    NUM_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    EPS: tl.constexpr,
-    MROPE_SECTION_H: tl.constexpr,
-    MROPE_SECTION_W: tl.constexpr,
-    ROPE_DIM: tl.constexpr,
-    HAS_MROPE: tl.constexpr,
-    BLOCK_DIM: tl.constexpr,
-    BLOCK_HEADS: tl.constexpr,
-    positions_ptr,
-    position_stride_axis,
-    position_stride_token,
-    cache_rows,
-    GATHER_CACHE: tl.constexpr,
+    num_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    eps: tl.constexpr,
+    mrope_section_h: tl.constexpr,
+    mrope_section_w: tl.constexpr,
+    rope_dim: tl.constexpr,
+    has_mrope: tl.constexpr,
+    indexed: tl.constexpr,
+    block_dim: tl.constexpr,
 ):
     token_id = tl.program_id(0)
-    head_id = tl.program_id(1) * BLOCK_HEADS + tl.arange(0, BLOCK_HEADS)[:, None]
-    # Use a row tile so Ascend can slice the normalized rotary lanes directly.
-    offsets = tl.arange(0, BLOCK_DIM)[None, :]
-    mask = (offsets < HEAD_DIM) & (head_id < NUM_HEADS)
-    input_row = input_ptr + token_id * input_stride_token + tl.minimum(head_id, NUM_HEADS - 1) * input_stride_head
+    head_id = tl.program_id(1)
+    offsets = tl.arange(0, block_dim)
+    mask = offsets < head_dim
+    input_row = input_ptr + token_id * input_stride_token + head_id * input_stride_head
     values = tl.load(input_row + offsets, mask=mask, other=0.0).to(tl.float32)
-    weight = tl.load(weight_ptr + offsets * weight_stride, mask=offsets < HEAD_DIM, other=0.0).to(tl.float32) + 1.0
-    variance = tl.sum(values * values, axis=1) / HEAD_DIM
-    reciprocal_std = tl.rsqrt(variance + EPS)
-    normalized = (values * reciprocal_std[:, None] * weight).to(tl.bfloat16)
+    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + 1.0
+    variance = tl.sum(values * values, axis=0) / head_dim
+    reciprocal_std = tl.rsqrt(variance + eps)
+    normalized = (values * reciprocal_std * weight).to(tl.bfloat16)
 
-    HALF_ROPE_DIM: tl.constexpr = ROPE_DIM // 2
-    rotary_offsets = tl.arange(0, HALF_ROPE_DIM)
-    if GATHER_CACHE:
-        if HAS_MROPE:
-            # Pair indices cycle through t/h/w (0/1/2); each section count
-            # becomes an interleaved index cutoff after multiplying by 3.
-            h_mask = (rotary_offsets % 3 == 1) & (rotary_offsets < MROPE_SECTION_H * 3)
-            w_mask = (rotary_offsets % 3 == 2) & (rotary_offsets < MROPE_SECTION_W * 3)
-            axis = tl.where(h_mask, 1, tl.where(w_mask, 2, 0))
-            position = tl.load(positions_ptr + axis * position_stride_axis + token_id * position_stride_token)
-        else:
-            # Keep the shared position scalar: an all-zero axis vector creates
-            # a repeated-address gather unsupported by Triton Ascend lowering.
-            position = tl.load(positions_ptr + token_id * position_stride_token)
-        position = tl.minimum(tl.maximum(position, 0), cache_rows - 1)
-        cache_row = cos_sin_ptr + position.to(tl.int64) * cos_sin_stride_token
-        cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
-        sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
-    elif HAS_MROPE:
-        h_mask = (rotary_offsets % 3 == 1) & (rotary_offsets < MROPE_SECTION_H * 3)
-        w_mask = (rotary_offsets % 3 == 2) & (rotary_offsets < MROPE_SECTION_W * 3)
-        cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    rotary_offsets = tl.arange(0, half_rope_dim)
+    position_ptr = positions_ptr + token_id.to(tl.int64) * positions_stride_token
+    cache_row = _rotary_row(cos_sin_ptr, position_ptr, token_id, cos_sin_stride_token, max_position, indexed)
+    if has_mrope:
+        h_mask = (rotary_offsets % 3 == 1) & (rotary_offsets < mrope_section_h * 3)
+        w_mask = (rotary_offsets % 3 == 2) & (rotary_offsets < mrope_section_w * 3)
+        cache_row_h = _rotary_row(
+            cos_sin_ptr + cos_sin_stride_axis,
+            position_ptr + positions_stride_axis,
+            token_id,
+            cos_sin_stride_token,
+            max_position,
+            indexed,
+        )
+        cache_row_w = _rotary_row(
+            cos_sin_ptr + cos_sin_stride_axis + cos_sin_stride_axis,
+            position_ptr + positions_stride_axis + positions_stride_axis,
+            token_id,
+            cos_sin_stride_token,
+            max_position,
+            indexed,
+        )
         cos_t = tl.load(cache_row + rotary_offsets).to(tl.float32)
-        cos_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets).to(tl.float32)
-        cos_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets).to(tl.float32)
-        sin_t = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
-        sin_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
-        sin_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+        cos_h = tl.load(cache_row_h + rotary_offsets).to(tl.float32)
+        cos_w = tl.load(cache_row_w + rotary_offsets).to(tl.float32)
+        sin_t = tl.load(cache_row + rotary_offsets + half_rope_dim).to(tl.float32)
+        sin_h = tl.load(cache_row_h + rotary_offsets + half_rope_dim).to(tl.float32)
+        sin_w = tl.load(cache_row_w + rotary_offsets + half_rope_dim).to(tl.float32)
         cos = tl.where(h_mask, cos_h, tl.where(w_mask, cos_w, cos_t))
         sin = tl.where(h_mask, sin_h, tl.where(w_mask, sin_w, sin_t))
     else:
-        cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
         cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
-        sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
-    # Reuse the BF16-rounded normalization in registers. Keep the product
-    # casts below: the decomposed BF16 RoPE rounds each product before adding.
-    first = extract_slice(normalized, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
-    second = extract_slice(normalized, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+        sin = tl.load(cache_row + rotary_offsets + half_rope_dim).to(tl.float32)
+    first = tl.load(input_row + rotary_offsets).to(tl.float32)
+    first_weight = tl.load(weight_ptr + rotary_offsets).to(tl.float32) + 1.0
+    first = (first * reciprocal_std * first_weight).to(tl.bfloat16)
+    second_offsets = rotary_offsets + half_rope_dim
+    second = tl.load(input_row + second_offsets).to(tl.float32)
+    second_weight = tl.load(weight_ptr + second_offsets).to(tl.float32) + 1.0
+    second = (second * reciprocal_std * second_weight).to(tl.bfloat16)
     first_cos = (first * cos).to(tl.bfloat16)
     second_sin = (second * sin).to(tl.bfloat16)
     second_cos = (second * cos).to(tl.bfloat16)
@@ -109,12 +97,10 @@ def _qsa_rmsnorm_mrope_kernel(
     rotated_first = (first_cos - second_sin).to(tl.bfloat16)
     rotated_second = (second_cos + first_sin).to(tl.bfloat16)
 
-    output_row = output_ptr + token_id * output_stride_token + tl.minimum(head_id, NUM_HEADS - 1) * output_stride_head
-    output = insert_slice(normalized, rotated_first, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
-    output = insert_slice(
-        output, rotated_second, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
-    )
-    tl.store(output_row + offsets, output, mask=mask)
+    output_row = output_ptr + token_id * output_stride_token + head_id * output_stride_head
+    tl.store(output_row + offsets, normalized, mask=mask)
+    tl.store(output_row + rotary_offsets, rotated_first)
+    tl.store(output_row + rotary_offsets + half_rope_dim, rotated_second)
 
 
 def triton_qsa_rmsnorm_mrope(
@@ -126,7 +112,6 @@ def triton_qsa_rmsnorm_mrope(
     rope_dim: int,
     positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Normalize and rotate, using a full cache when positions are supplied."""
     if tensor.ndim != 3:
         raise ValueError("QSA norm+RoPE input must be [tokens, heads, head_dim]")
     if tensor.dtype != torch.bfloat16 or weight.dtype != tensor.dtype:
@@ -137,51 +122,60 @@ def triton_qsa_rmsnorm_mrope(
         raise ValueError("QSA norm+RoPE received an invalid rotary cache view")
     if rope_dim <= 0 or rope_dim > tensor.shape[-1] or rope_dim % 2:
         raise ValueError("QSA norm+RoPE requires an even rotary width")
-    if positions is None and cos_sin.shape[-2] != tensor.shape[0]:
-        raise ValueError("QSA norm+RoPE token and rotary rows must match")
-
-    if positions is not None:
-        _validate_rope_positions(positions, cos_sin, tensor, rope_dim)
-    has_mrope = cos_sin.ndim == 3 if positions is None else positions.ndim == 2
-    if has_mrope:
-        if (positions is None and cos_sin.shape[0] != 3) or len(mrope_section) != 3:
-            raise ValueError("QSA MRoPE requires three position axes and sections")
-        cos_sin_stride_axis = cos_sin.stride(0)
+    if positions is None:
+        if cos_sin.shape[-2] != tensor.shape[0]:
+            raise ValueError("QSA norm+RoPE token and rotary rows must match")
+        rotary_indices = cos_sin
+        positions_stride_axis = positions_stride_token = max_position = 0
+        rotary_axes = cos_sin
     else:
-        cos_sin_stride_axis = 0
+        if cos_sin.ndim != 2 or not cos_sin.shape[0] or cos_sin.stride(-1) != 1:
+            raise ValueError("Indexed QSA norm+RoPE requires a nonempty cache with contiguous rows")
+        if positions.ndim not in (1, 2) or positions.shape[-1] != tensor.shape[0]:
+            raise ValueError("Indexed QSA norm+RoPE position and token counts must match")
+        if positions.dtype not in (torch.int32, torch.int64) or positions.device != tensor.device:
+            raise ValueError("Indexed QSA norm+RoPE requires integer positions on the input device")
+        rotary_indices = positions
+        positions_stride_axis = positions.stride(0) if positions.ndim == 2 else 0
+        positions_stride_token = positions.stride(-1)
+        max_position = cos_sin.shape[0] - 1
+        rotary_axes = positions
+
+    axis_rank = 3 if positions is None else 2
+    has_mrope = rotary_axes.ndim == axis_rank
+    if has_mrope:
+        if rotary_axes.shape[0] != 3 or len(mrope_section) != 3:
+            raise ValueError("QSA MRoPE requires three position axes and sections")
+    cos_sin_stride_axis = cos_sin.stride(0) if positions is None and has_mrope else 0
 
     output = torch.empty_like(tensor)
     num_tokens, num_heads, head_dim = tensor.shape
     if not num_tokens:
         return output
-    # Amortize the position/cache reads while keeping each program's UB small.
-    block_heads = min(4, triton.next_power_of_2(num_heads))
-    _qsa_rmsnorm_mrope_kernel[(num_tokens, triton.cdiv(num_heads, block_heads))](
+    _qsa_rmsnorm_mrope_kernel[(num_tokens, num_heads)](
         tensor,
         weight,
         cos_sin,
+        rotary_indices,
         output,
         tensor.stride(0),
         tensor.stride(1),
-        weight.stride(0),
         cos_sin_stride_axis,
         cos_sin.stride(-2),
+        positions_stride_axis,
+        positions_stride_token,
+        max_position,
         output.stride(0),
         output.stride(1),
-        NUM_HEADS=num_heads,
-        HEAD_DIM=head_dim,
-        EPS=eps,
-        MROPE_SECTION_H=mrope_section[1] if has_mrope else 0,
-        MROPE_SECTION_W=mrope_section[2] if has_mrope else 0,
-        ROPE_DIM=rope_dim,
-        HAS_MROPE=has_mrope,
-        BLOCK_DIM=triton.next_power_of_2(head_dim),
-        BLOCK_HEADS=block_heads,
-        positions_ptr=positions,
-        position_stride_axis=positions.stride(0) if positions is not None and positions.ndim == 2 else 0,
-        position_stride_token=positions.stride(-1) if positions is not None else 0,
-        cache_rows=cos_sin.shape[0],
-        GATHER_CACHE=positions is not None,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        eps=eps,
+        mrope_section_h=mrope_section[1] if has_mrope else 0,
+        mrope_section_w=mrope_section[2] if has_mrope else 0,
+        rope_dim=rope_dim,
+        has_mrope=has_mrope,
+        indexed=positions is not None,
+        block_dim=triton.next_power_of_2(head_dim),
         num_warps=1,
         num_stages=1,
     )

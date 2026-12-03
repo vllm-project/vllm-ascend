@@ -308,8 +308,16 @@ def set_mc2_mask(vllm_config, device):
     if _reserved_mc2_mask is not None:
         return
     if is_moe_model(vllm_config):
+        # Reserve INT8 only on profiles that validated the no-cast MegaMoe
+        # contract. Other profiles keep the established bool buffer: A2 casts
+        # at the CANN call boundary, while A5 MegaMoe ignores the mask.
+        mask_dtype = torch.bool
+        if use_cann_megamoe(vllm_config) and get_current_hardware_profile().supports(
+            HardwareCapability.CANN_MEGAMOE_INT8_ACTIVE_MASK
+        ):
+            mask_dtype = torch.int8
         _reserved_mc2_mask = torch.zeros(
-            vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
+            vllm_config.scheduler_config.max_num_batched_tokens, dtype=mask_dtype, device=device
         )
     else:
         _reserved_mc2_mask = None

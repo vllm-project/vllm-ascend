@@ -224,6 +224,7 @@ class Qwen4ExpPreparedInputAdapter:
             self._prepare_lightning(
                 layer,
                 compressed,
+                full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
@@ -259,18 +260,28 @@ class Qwen4ExpPreparedInputAdapter:
         layer: Any,
         metadata: Any,
         *,
+        full_graph: bool,
         prepared_this_step: dict[tuple[object, ...], torch.Tensor],
     ) -> None:
         # QSA forward slices query rows to this existing metadata field.
         # Keep padded request capacity and use the same device boundaries as LI.
-        rows = metadata.num_actual_tokens
+        rows = int(getattr(metadata, "qsa_num_live_tokens", metadata.num_actual_tokens))
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
-        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
-        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
+        compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
+        residual_lengths = getattr(metadata, "qsa_residual_lengths", None)
+        cu_seqlens_q = getattr(metadata, "qsa_cu_seqlens_q", None)
+        if compressed_lengths is None or residual_lengths is None or cu_seqlens_q is None:
+            compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
+            residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
+            cu_seqlens_q = query_start_loc.clamp_max(rows)
+        else:
+            compressed_lengths = compressed_lengths[:requests]
+            residual_lengths = residual_lengths[:requests]
+            cu_seqlens_q = cu_seqlens_q[: requests + 1]
         common = dict(
-            cu_seqlens_q=query_start_loc.clamp_max(rows),
+            cu_seqlens_q=cu_seqlens_q,
             seqused_k=compressed_lengths,
             cmp_residual_k=residual_lengths,
             layout_q="TND",
@@ -282,13 +293,18 @@ class Qwen4ExpPreparedInputAdapter:
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
+        # A replayed full graph must keep the metadata address captured for
+        # its physical token capacity.  qsa_num_live_tokens changes between
+        # decode steps and only controls the generated values; it must not
+        # select a different persistent buffer.
+        graph_rows = int(metadata.num_actual_tokens) if full_graph else rows
         signature = (
             "lightning_v2",
             int(layer.indexer.index_n_heads),
             head_dim,
             block_topk,
             requests,
-            rows,
+            graph_rows,
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
@@ -323,6 +339,12 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
+        if rows == 0:
+            # Uneven PCP decode partitioning can leave one rank with no local
+            # query rows. The GBSA metadata AICPU kernel rejects empty input,
+            # while the attention path already treats this shard as a no-op.
+            main.qsa_gbsa_metadata = None
+            return
         requests = int(raw.seq_lens.shape[0])
         token_to_req = raw.token_to_req[:rows].to(torch.int64)
         positions = raw.logical_positions[:rows]

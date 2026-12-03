@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING
 import torch
 from typing_extensions import Self
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -77,7 +78,26 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
 upstream_model.sp_all_gather = sp_all_gather
-upstream_model.sp_reduce_scatter = sp_reduce_scatter
+
+
+def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
+    """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
+    if get_pcp_group().world_size > 1:
+        metadata = get_forward_context().attn_metadata or {}
+        local_rows = next(
+            (
+                value.pcp_local_idx.shape[0]
+                for value in metadata.values()
+                if getattr(value, "pcp_local_idx", None) is not None
+            ),
+            None,
+        )
+        if local_rows is not None and x.shape[0] * get_tp_group().world_size == local_rows:
+            return x
+    return sp_reduce_scatter(x)
+
+
+upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter
 upstream_model.sp_shard = sp_shard
 upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
@@ -118,10 +138,17 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        model_layers = self.layers[self.start_layer : self.end_layer]
+        # The host metadata builder can prepare the first block-table column
+        # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
+        # instead of slicing/copying it again in every CausalConv1d call.
+        for layer in model_layers:
+            if hasattr(layer, "linear_attn"):
+                layer.linear_attn.use_contiguous_conv_indices = True
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
-            for layer in self.layers[self.start_layer : self.end_layer]:
+            for layer in model_layers:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
         # With max_num_seqs=1 the PLE query-start buffer has a static length of

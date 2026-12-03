@@ -54,7 +54,11 @@ def test_main_projection_dispatch_uses_real_eligibility(monkeypatch, case):
     fused_result = tuple(object() for _ in range(4))
     fallback = Mock(return_value=fallback_result)
     base = type("Base", (), {"_project_qkv_gate": fallback})
-    layer = _load_dispatch("AscendQwen4ExpQSAAttention", {"_main_fused_norm_rope_eligible", "_project_qkv_gate"}, base)
+    layer = _load_dispatch(
+        "AscendQwen4ExpQSAAttention",
+        {"_main_fused_norm_rope_eligible", "_project_qkv_gate"},
+        base,
+    )
     layer.layer_name = "mtp.layers.0" if case == "mtp" else "model.layers.0"
     layer.attn_output_gate = True
     layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 256
@@ -90,6 +94,32 @@ def test_main_projection_dispatch_uses_real_eligibility(monkeypatch, case):
         fallback.assert_called_once_with(qkv, positions)
         fused.assert_not_called()
         layer.rotary_emb._match_cos_sin_cache_dtype.assert_not_called()
+
+
+def test_main_projection_writes_gate_buffer_directly(monkeypatch):
+    fallback = Mock()
+    base = type("Base", (), {"_project_qkv_gate": fallback})
+    layer = _load_dispatch("AscendQwen4ExpQSAAttention", {"_main_fused_norm_rope_eligible", "_project_qkv_gate"}, base)
+    layer.layer_name = "model.layers.0"
+    layer.attn_output_gate = True
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 256
+    layer.q_size, layer.kv_size = 512, 256
+    layer.q_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.k_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = _rotary()
+    qkv = torch.empty(2, 1536, dtype=torch.bfloat16)
+    positions = torch.arange(2)
+    gate = torch.empty(2, 2, 256, dtype=torch.bfloat16)
+    fused_result = tuple(object() for _ in range(3))
+    fused = Mock(return_value=fused_result)
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope_with_gate_out", fused, raising=False)
+
+    result = layer._project_qkv_gate(qkv, positions, gate_out=gate)
+
+    assert result[:3] == fused_result
+    assert result[3].data_ptr() == gate.data_ptr()
+    assert fused.call_args.kwargs["gate_output"].data_ptr() == gate.data_ptr()
+    fallback.assert_not_called()
 
 
 @pytest.mark.parametrize(

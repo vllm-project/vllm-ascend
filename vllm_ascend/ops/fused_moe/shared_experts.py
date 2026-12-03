@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import wraps
 from typing import TypeAlias
@@ -84,6 +84,13 @@ class SharedExpertParallelMode(Enum):
     FINE_GRAINED_TENSOR_PARALLEL = auto()  # DP-local tokens, DP-axis weight shards.
 
 
+def shared_expert_gate_add_is_local(mode: SharedExpertParallelMode, tp_size: int) -> bool:
+    """Whether shared and routed outputs already have the same local tokens."""
+    return mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
+        mode is SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
+    )
+
+
 class SharedExpertMLPPath(Enum):
     """Shared MLP implementation selected for a quantization scenario."""
 
@@ -94,6 +101,7 @@ class SharedExpertMLPPath(Enum):
 
 
 LinearInput: TypeAlias = torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor]
+PendingRoutedOutput: TypeAlias = tuple[torch.Tensor, torch.npu.Event]
 
 
 @dataclass(frozen=True)
@@ -120,6 +128,7 @@ class SubmittedSharedExpertGateUp:
     gate_up_input_scale: torch.Tensor | None
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
+    routed_output: PendingRoutedOutput | None = None
 
 
 class AscendSharedExperts:
@@ -804,14 +813,29 @@ class AscendSharedExperts:
         self,
         hidden_states: torch.Tensor,
         down_input: LinearInput,
+        routed_output: PendingRoutedOutput | None = None,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
-        return self._apply_output_gate(hidden_states, shared_out)
+        return self._apply_output_gate(
+            hidden_states, shared_out, **({"routed_output": routed_output} if routed_output is not None else {})
+        )
 
-    def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
+    def _apply_output_gate(
+        self, hidden_states: torch.Tensor, shared_out: torch.Tensor, routed_output: PendingRoutedOutput | None = None
+    ) -> torch.Tensor:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if routed_output is not None:
+                # Lazy loading avoids initializing Triton for models without
+                # gated shared experts. The runner has checked reductions.
+                from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add
+
+                routed_tensor, ready = routed_output
+                # Only the tail reads routed output. Keep activation, Down
+                # and gate projection overlapped with routed execution.
+                torch.npu.current_stream().wait_event(ready)
+                return shared_expert_gate_add(shared_out, gate_out, routed_tensor)
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 
@@ -1203,7 +1227,15 @@ class AscendSharedExperts:
             bias=None,
             output_dtype=submitted_gate_up.hidden_states.dtype,
         )
-        return self._apply_output_gate(submitted_gate_up.hidden_states, shared_out)
+        return self._apply_output_gate(
+            submitted_gate_up.hidden_states,
+            shared_out,
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _run_a8_mxfp_mlp(
         self,
@@ -1244,7 +1276,15 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            (quantized_x, swiglu_out_scale),
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
         if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
@@ -1310,7 +1350,15 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, down_input)
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            down_input,
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _finish_shared_mlp(
         self,
@@ -1409,6 +1457,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        routed_output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._megamoe_shared_weights_disposed:
             raise RuntimeError(
@@ -1435,6 +1484,11 @@ class AscendSharedExperts:
                 milestones.router_output_ready,
             )
 
+        routed_ready = torch.npu.current_stream().record_event() if routed_output is not None else None
+        if routed_output is not None:
+            if not shared_expert_gate_add_is_local(mode, self.moe_config.tp_group.world_size):
+                raise ValueError("Gate/add fusion requires complete token-local shared experts")
+            submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)

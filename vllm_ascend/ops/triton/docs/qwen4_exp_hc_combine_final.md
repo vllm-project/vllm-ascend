@@ -13,6 +13,12 @@
   4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
 - **Supported modes**: Atlas A3 is validated by this PR's operator tests and performance runs. Atlas A2, A5, and 950PR/950DT have not been independently validated for this Qwen4Exp path.
 
+
+### Row-pair and fused-norm variants
+
+- `_hc_combine_final_rowpair`: Automatically selected on Atlas A3 (`HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ`) when `rows >= 16`, `rows % 2 == 0`, `hc_count <= 8`, `group_dim <= 4096`, and inputs are contiguous, processing two adjacent rows per program to amortize scalar addressing.
+- `_hc_combine_final_norm` / `_hc_combine_final_norm_segmented`: Fuses final-weight residual combine with grouped Gemma RMSNorm (`rows >= 80` selects the 2-segment reduction variant) for ACLGraph-captured `AscendTextGatedResidual.combine_and_mix` (`rows <= 256`), paired with `_hc_down_silu_inject` for merged down/injection activation.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -33,6 +39,17 @@
 - `GROUP_DIM`, `HC_COUNT`, `HAS_INJECTION`, and `BLOCK_SIZE` are compile-time parameters. Qwen4Exp fixes `C=4` and `H=2560`, so these do not vary with token count. `M` controls the launch grid and does not enter a `constexpr`; `injection=None` versus a tensor creates a separate specialization. Input pointer dtypes and compiler/device settings can also affect Triton cache reuse. The operator does not use autotuning.
 
 ## Origin and Differences
+
+For BF16, four HC channels and hidden width 2560, the wrapper also provides
+a channel-reuse specialization. Each program loads a block-output tile once
+and reuses it for all four residual channels. Other dtypes/geometries retain
+the original stream-tiled implementation. Both paths honor input row strides,
+optional final injection weights, FP32 arithmetic and out-of-place output.
+
+`test_qwen_v4_tiling.py` covers this specialization and fallback with empty,
+decode-sized and prefill-sized batches, strided rows and multiple dtypes.
+This added coverage does not turn the historical A3 measurements below into
+validation results for the current main-based revision.
 
 - **Origin**: Developed for the Qwen4Exp AscendC `TextGatedResidual` integration. It is not copied from the upstream logits-based combine kernel.
 - **Differences**:
