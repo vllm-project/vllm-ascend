@@ -93,6 +93,13 @@ class AscendModelState(DefaultModelState):
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
 
+    @property
+    def supports_device_sequence_lengths(self) -> bool:
+        if getattr(self.model, "supports_device_sequence_lengths", False) is True:
+            return True
+        language_model = getattr(self.model, "language_model", None)
+        return getattr(language_model, "supports_device_sequence_lengths", False) is True
+
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""
 
