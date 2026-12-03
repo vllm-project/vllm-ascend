@@ -164,9 +164,11 @@ def _run_union_gbsa(
         attn_mask=exact,
         softmax_scale=query.shape[-1] ** -0.5,
         return_softmax_lse=False,
+        out=output,
         **common,
     )
-    output.copy_(result)
+    if result is not output:
+        output.copy_(result)
     return output
 
 
