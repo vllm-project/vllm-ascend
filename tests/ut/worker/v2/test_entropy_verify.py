@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.ascend_config import RejectionSamplerConfig
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as utils
 
 
@@ -142,3 +143,24 @@ def test_disabled_entropy_preserves_upstream_block(monkeypatch, inputs, launches
     launches["_entropy_partials_kernel"].assert_not_called()
     assert launches["_probabilistic_rejection_kernel"].call_args.kwargs["USE_BLOCK_VERIFICATION"] is True
     assert launches["resample"].call_args.kwargs["use_block_verification"] is True
+
+
+def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
+    inputs["draft_logits"] = torch.zeros(1, 1, 2)
+    utils.rejection_sample(**inputs, use_block_verification=True, use_entropy_verify=False)
+
+    release_lane = vllm_version_is("0.34.0")
+    for name, draft_width_index in (
+        ("_compute_block_stats_kernel", 15),
+        ("_compute_cumulative_log_p_kernel", 11),
+        ("_compute_local_residual_mass_kernel", 12),
+    ):
+        launches[name].assert_called_once()
+        args = launches[name].call_args.args
+        if release_lane:
+            assert args[draft_width_index] is None
+        else:
+            assert args[draft_width_index] == 2
+            assert args[draft_width_index + 1] is None
+    stats_args = launches["_compute_block_stats_kernel"].call_args.args
+    assert stats_args[-2] == (2 if release_lane else 3)

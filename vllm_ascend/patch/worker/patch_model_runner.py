@@ -9,7 +9,6 @@ from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -44,14 +43,19 @@ def initialize_kv_cache(
     kv_cache_allocation_context: AbstractContextManager | None = None,
     extensible: bool = False,
 ) -> None:
-    self.extensible_kv_cache = None
-    if extensible:
-        raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
-
+    release_lane = vllm_version_is("0.34.0")
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
     self.kv_cache_config = kv_cache_config
+    self.extensible_kv_cache = None
+    if extensible:
+        self.extensible_kv_cache = upstream.ExtensibleKVCache(
+            kv_cache_config,
+            self.device,
+            self.cache_config.get_resolved_kv_cache_layout(),
+            export_handle_types=upstream.kv_cache_export_handle_types(self.vllm_config),
+        )
 
     block_table_max_model_len = self.max_model_len
     if self.is_encoder_decoder:
@@ -69,7 +73,7 @@ def initialize_kv_cache(
     dcp_sharded = []
     sliding_window_reach = []
     for kv_cache_group in kv_cache_config.kv_cache_groups:
-        if not vllm_version_is("0.34.0"):
+        if not release_lane:
             block_sizes.append(kv_cache_group.block_size)
             slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
             dcp_sharded.append(kv_cache_group.dcp_sharded)
@@ -208,7 +212,7 @@ def initialize_kv_cache(
             self.block_tables,
             self.input_buffers,
             self.attn_groups,
-            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": self.kernel_block_sizes}),
+            **({} if release_lane else {"kernel_block_sizes": self.kernel_block_sizes}),
         )
     if self.speculator is not None:
         # After set_attn, so the speculator can size its cudagraph mode
@@ -217,15 +221,9 @@ def initialize_kv_cache(
 
     # Capture warmup providers that depend on allocated KV-cache strides.
     # Ascend allocates the backend's kernel-block views directly.
-    # Keep native mapping for HiSparse tensor views. The Ascend HiSparse
-    # backend prepares Indexer tuples and handles their physical page stride.
+    # HiSparse uses the native allocator and still needs native rebinding.
     attn_groups = (
-        (
-            group
-            for groups in self.attn_groups + getattr(self.speculator, "attn_groups", [])
-            for group in groups
-            if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
-        )
+        (g for groups in self.attn_groups + getattr(self.speculator, "attn_groups", []) for g in groups)
         if self.vllm_config.attention_config.hisparse_config is not None
         else ()
     )
@@ -239,7 +237,7 @@ def initialize_kv_cache(
             kv_cache_allocation_context=kv_cache_allocation_context,
             block_tables=self.block_tables,
             attn_groups=attn_groups,
-            allocate=None,
+            allocate=self.extensible_kv_cache.allocate if self.extensible_kv_cache is not None else None,
         )
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
@@ -254,11 +252,12 @@ def initialize_kv_cache(
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    # Model-state initialization may allocate ReplaySSM trackers. Collect the
-    # final tensors after that binding so scheduler copies keep live references.
-    self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
-        self.compilation_config.static_forward_context
-    )
+    if release_lane:
+        # The release keeps trackers separate. Main includes them in the
+        # Mamba cache views already held by self.kv_caches (vLLM #65510).
+        self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
+            self.compilation_config.static_forward_context
+        )
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
