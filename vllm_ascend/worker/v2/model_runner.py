@@ -906,7 +906,11 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        skip_cpu_length_wait = self._can_skip_decode_cpu_length_wait(batch_req_state, batch_desc)
+        if skip_cpu_length_wait:
+            self._update_seq_lens_cpu(scheduler_output, req_ids, skip_wait=True)
+        else:
+            self._update_seq_lens_cpu(scheduler_output, req_ids)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1202,6 +1206,10 @@ class NPUModelRunner(GPUModelRunner):
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
 
+        input_batch.hy4_skip_cpu_length_wait = skip_cpu_length_wait
+        # Pass the current batch's request state through the existing model-state
+        # hook; no companion vLLM change or previous-batch state is required.
+        input_batch.hy4_engram_req_states = self.req_states
         input_batch.hy4_prefill = hy4_inputs
         return input_batch
 
@@ -1546,22 +1554,61 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.num_computed_tokens_event.record()
 
+    def _can_skip_decode_cpu_length_wait(self, batch_req_state, batch_desc) -> bool:
+        # This decision belongs to the current batch, never the previous replay.
+        spec = self.speculative_config
+        if (
+            spec is None
+            or (getattr(spec, "custom_method", None) or spec.method) != "dfly"
+            or self.speculator is None
+            or self.sync_spec_pp_cpu_counts
+            or self.use_pp
+            or self.pcp_manager is not None
+            or self.dcp_size != 1
+            or self.adaptive_verification is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+            or self._use_hy4_prefill_fusions
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_req_state.has_prefill
+        ):
+            return False
+        can_skip = getattr(self.model_state, "can_skip_decode_cpu_length_wait", None)
+        if not callable(can_skip):
+            return False
+        # Keep build_attn_state's no-cache test valid without reading an
+        # in-flight D2H buffer. This is the scheduler's optimistic CPU mirror.
+        computed = self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+        if not np.all(computed >= batch_req_state.prefill_len_np):
+            return False
+        eligible = can_skip(batch_req_state, batch_desc, self.cudagraph_manager) is True
+        if eligible:
+            logger.info_once("HY4 long FULL Decode skips CPU length wait; D2H snapshot production remains active.")
+        return eligible
+
     def _update_seq_lens_cpu(
         self,
         scheduler_output: SchedulerOutput,
         req_ids: list[str],
+        *,
+        skip_wait: bool = False,
     ):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
-        if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
+        if (
+            not skip_wait
+            and (self.speculator is not None or self.sync_spec_pp_cpu_counts)
+            and not self._can_skip_spec_cpu_length_sync()
+        ):
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self.num_computed_tokens_event.synchronize()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
 
+        # skip_wait also skips reading the in-flight snapshot. Its producer
+        # still runs every step, so a later eager/mixed batch can wait for it.
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
         for i, req_id in enumerate(req_ids):  # type: ignore

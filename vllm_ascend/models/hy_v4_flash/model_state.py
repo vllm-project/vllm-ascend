@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash model state."""
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,6 +12,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
@@ -174,12 +176,22 @@ class FlashAclGraphManager(ModelAclGraphManager):
             num_ubatches=num_ubatches,
         )
 
+    def has_device_length_only_graph(self, desc):
+        # Inspect the actual long capture, including operator fallback choices.
+        # Any host-update task is conservatively unsupported, even if its
+        # provider might not consume lengths. Unknown graph types also sync.
+        graph = self.graphs.get(desc)
+        return isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes
+
     def run_fullgraph(self, desc):
         metadata = self.model_runner.model_state.attn_metadata
         batch = next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
         short_graph = getattr(self, "_short_graphs", {}).get(desc)
         use_short = (
-            short_graph is not None and batch is not None and max(batch.seq_lens, default=0) <= self._short_limit
+            not self.model_runner.model_state._skip_decode_cpu_length_wait
+            and short_graph is not None
+            and batch is not None
+            and max(batch.seq_lens, default=0) <= self._short_limit
         )
         original = self.graphs[desc]
         try:
@@ -206,6 +218,7 @@ class FlashModelState(AscendModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
         self._graph_decode = False
+        self._skip_decode_cpu_length_wait = False
         self._reuse_eager_embeddings = (
             uses_prefill_ops(vllm_config)
             and vllm_config.model_config.enforce_eager
@@ -320,9 +333,95 @@ class FlashModelState(AscendModelState):
                 return PrefillSampler(sampler), None
         return super().custom_sampler(sampler)
 
-    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
+    def can_skip_decode_cpu_length_wait(self, batch, desc, manager):
+        # Prompt lengths and completed-prefill state are exact scheduler data;
+        # they do not depend on acceptance counts from the last target step.
+        # Limit the first candidate to long prompts on the audited DFly path.
+        if (
+            not self._decode_optimizations
+            or self.kvpp_is_dummy_run
+            or not getattr(self._flash_model, "uses_dfly", False)
+            or desc.cg_mode != CUDAGraphMode.FULL
+            or batch.has_prefill
+            or not batch.req_ids
+            or not isinstance(manager, FlashAclGraphManager)
+        ):
+            return False
+        short_limit = getattr(manager, "_short_limit", None)
+        return (
+            short_limit is not None
+            and all(length > short_limit for length in batch.prefill_len_np)
+            and all(done >= length for done, length in zip(batch.num_computed_prefill_tokens_np, batch.prefill_len_np))
+            and manager.has_device_length_only_graph(desc)
+        )
+
+    def _prepare_attn_metadata(self, input_batch, cudagraph_mode, *args, **kwargs):
+        self._skip_decode_cpu_length_wait = getattr(input_batch, "hy4_skip_cpu_length_wait", False)
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
+        if (
+            self._decode_optimizations
+            and self._graph_decode
+            and not getattr(input_batch, "has_prefill", True)
+            and not kwargs.get("for_capture", False)
+        ):
+            from .attention import flash_metadata_batch
+
+            with flash_metadata_batch():
+                return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
         return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+
+    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
+        req_states = getattr(input_batch, "hy4_engram_req_states", None)
+        if req_states is None:
+            return self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
+        return self.prepare_attn_with_engram(input_batch, req_states, cudagraph_mode, *args, **kwargs)
+
+    def prepare_attn_with_engram(self, input_batch, req_states, cudagraph_mode, *args, **kwargs):
+        """Overlap native CPU lookup with metadata, then join on the caller stream."""
+        self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
+        parallel = self.vllm_config.parallel_config
+        eligible = (
+            self._can_fuse_rope_hash(input_batch)
+            and not getattr(input_batch, "has_prefill", True)
+            and not kwargs.get("for_capture", False)
+            and not self._reuse_eager_embeddings
+            and getattr(self._flash_model, "uses_dfly", False)
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and self.prompt_embeds_state is None
+            and self.mm_pruner is None
+            and getattr(input_batch, "hy4_lookback_token_ids", None) is None
+        )
+        if not eligible:
+            return self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
+        if getattr(self, "_engram_pending_rows", None) is not None:
+            raise RuntimeError("Previous Engram lookup was not joined")
+        executor = getattr(self, "_engram_lookup_executor", None)
+        if executor is None:
+            executor = self._engram_lookup_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="hy4-engram-lookup"
+            )
+        self._engram_defer_lookup = True
+        try:
+            prepared = self.prepare_engram_inputs(input_batch, req_states, rope_state=self.rope_state)
+            metadata = self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
+            pending = getattr(self, "_engram_pending_rows", None)
+            if pending is not None:
+                pending.finish()
+                self._engram_pending_rows = None
+                graph_logger.info_once("HY4 Engram native CPU lookup overlaps attention metadata; joined before replay")
+            # A per-batch result avoids rehashing or reusing another batch's inputs.
+            input_batch.hy4_prepared_engram_inputs = prepared
+            return metadata
+        finally:
+            self._engram_defer_lookup = False
+            pending = getattr(self, "_engram_pending_rows", None)
+            try:
+                if pending is not None:
+                    pending.wait()
+            finally:
+                self._engram_pending_rows = None
 
     def prefill_vocab_parameters(self):
         embedding = self._prefill_vocab_embedding
@@ -401,6 +500,11 @@ class FlashModelState(AscendModelState):
         )
 
     def prepare_inputs(self, input_batch, req_states):
+        prepared = getattr(input_batch, "hy4_prepared_engram_inputs", None)
+        if prepared is not None:
+            del input_batch.hy4_prepared_engram_inputs
+            prepared["positions"] = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
+            return prepared
         if self._reuse_eager_embeddings:
             return self._prepare_prefill_inputs(input_batch, req_states)
         if not self._can_fuse_rope_hash(input_batch):
@@ -516,7 +620,11 @@ class FlashModelState(AscendModelState):
         if self._decode_optimizations:
             from .engram_ops import try_prepare_engram_rows
 
-            if try_prepare_engram_rows(self, hashes, rows, packed_hashes):
+            executor = self._engram_lookup_executor if getattr(self, "_engram_defer_lookup", False) else None
+            result = try_prepare_engram_rows(self, hashes, rows, packed_hashes, executor=executor)
+            if result:
+                if executor is not None and result is not True:
+                    self._engram_pending_rows = result
                 return
         embeddings = self._engram_embeddings
         if rows and all(
