@@ -87,6 +87,12 @@ AB_CONCURRENCY = 16
 AB_REQUESTS = AB_CONCURRENCY * 2
 AB_PERF_SETTLE_SECONDS = 1.0
 AB_LEG_GAP_SECONDS = 10
+# The PD connector pins a finished request's KV blocks for the KV lease
+# window (default 120s, heartbeat-driven release every lease/6 = 20s), so
+# the prefiller's local prefix cache can only serve a repeat request after
+# the blocks were released back to the cache. Wait out two heartbeat
+# intervals before the control leg's repeat request.
+LEASE_RELEASE_SETTLE_SECONDS = 2 * 120 // 6
 
 HITS_METRICS = ("vllm:external_prefix_cache_hits", "vllm:external_prefix_cache_hits_total")
 QUERIES_METRICS = ("vllm:external_prefix_cache_queries", "vllm:external_prefix_cache_queries_total")
@@ -409,6 +415,11 @@ def _assert_control_hit(dep: SimpleNamespace, prompt_ids: list[int]) -> None:
     """The control leg's prefiller must serve the prefix from local cache."""
     tag = "dsv4-pd-control"
     _proxy_text(dep, prompt_ids, max_tokens=16)
+    # Wait out the KV lease heartbeat before repeating: the prefiller pins
+    # the finished request's blocks for the transfer lease window, and the
+    # repeat request's prefix lookup only sees blocks already released back
+    # to the local cache (round 2: 32,788 tokens queried, 0 hit).
+    time.sleep(LEASE_RELEASE_SETTLE_SECONDS)
     before = _local_hits(dep.prefill_port)
     text = _proxy_text(dep, prompt_ids, max_tokens=16)
     delta = _wait_for_delta(lambda: _local_hits(dep.prefill_port), before, expected=1)
