@@ -161,7 +161,7 @@ __aicore__ inline bool GMMSwigluQuantPipelineSchedule<mmType>::TryProcessTwoRowB
 
     postProcess.Process(second, 1, pipe);
     if ASCEND_IS_AIV {
-        pipe->Reset();
+        pipe->Destroy();
     }
     return true;
 }
