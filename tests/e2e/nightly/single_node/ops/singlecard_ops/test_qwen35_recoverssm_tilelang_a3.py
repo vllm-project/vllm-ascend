@@ -12,16 +12,44 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
 from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
+from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.tilelang_recoverssm_a3 import backend as tl
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as tr_verify
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 pytestmark = pytest.mark.skipif(
-    not get_current_hardware_profile().supports(HardwareCapability.TILELANG_GDN_RECOVERY_FP32),
+    get_ascend_device_type() != AscendDeviceType.A3,
     reason="Requires the optional A3 TileLang FP32 recovery runtime",
 )
+
+
+def run_tilelang_commit(ctx, accepted, indices, offsets):
+    from vllm_ascend.ops.tilelang_recoverssm_a3.recovery import commit
+
+    cache, plan = ctx.layer_caches[0], ctx.commit_plan
+    return commit(
+        accepted,
+        indices,
+        offsets,
+        conv=cache.conv,
+        checkpoint=cache.checkpoint,
+        replay=cache.replay,
+        plan_rows=(
+            plan.commit_lens,
+            plan.state_commit_lens,
+            plan.boundary_commit_lens,
+            plan.final_state_indices,
+            plan.boundary_state_indices,
+            plan.boundary_recovery_lens,
+        ),
+        conv_table=tuple(ctx._conv_cache_address_stride_table.unbind(0)),
+        state_table=ctx._state_commit_cache_address_stride_table,
+        spec_query_len=ctx.spec_query_len,
+        history_len=ctx.conv_history_len,
+        conv_dim_stride=ctx.conv_shared_dim_stride,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -124,10 +152,10 @@ def test_verify_commit_compact_pooled_pages_and_graph(rows):
         layer_h = backing.clone()[:, : hv * 16384].view(pages, hv, 128, 128)
         raw_conv = conv if is_conv_state_dim_first() else conv.transpose(1, 2)
         layers.append(NS(kv_cache=(raw_conv, layer_h, replay.clone()), num_k_heads=16, tp_size=4))
-    ctx = GDNRecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=rows, backend="tilelang")
+    ctx = GDNRecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=rows)
     counts = (torch.arange(rows, device="npu", dtype=torch.int32) % 4) + 1
     old_conv = [cache.conv.clone() for cache in ctx.layer_caches]
-    ctx.commit(counts, slots, starts)
+    run_tilelang_commit(ctx, counts, slots, starts)
     torch.npu.synchronize()
     for li, layer in enumerate(layers):
         for row in range(rows):
@@ -144,7 +172,7 @@ def test_verify_commit_compact_pooled_pages_and_graph(rows):
     side = torch.npu.Stream()
     side.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(side):
-        ctx.commit(empty_counts, padding_slots, starts)
+        run_tilelang_commit(ctx, empty_counts, padding_slots, starts)
     torch.npu.current_stream().wait_stream(side)
     torch.npu.synchronize()
     for li, layer in enumerate(layers):
@@ -153,7 +181,7 @@ def test_verify_commit_compact_pooled_pages_and_graph(rows):
     # Capture occurs before live requests, after all JIT specializations are hot.
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=side):
-        ctx.commit(counts, slots, starts)
+        run_tilelang_commit(ctx, counts, slots, starts)
     graph.replay()
     torch.npu.synchronize()
     tr_kw = {**kw, "replay_cache": torch.zeros_like(replay), "use_qk_l2norm_in_kernel": True}
@@ -181,7 +209,7 @@ def test_ragged_strided_metadata_and_three_state_transitions(hv):
         num_k_heads=16,
         tp_size=64 // hv,
     )
-    ctx = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=rows, backend="tilelang")
+    ctx = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=rows)
     for iteration in range(3):
         q = torch.randn(1, tokens, hk, 128, device="npu", dtype=torch.bfloat16)
         k = torch.randn_like(q)
@@ -214,7 +242,7 @@ def test_ragged_strided_metadata_and_three_state_transitions(hv):
             n = int((starts[row + 1] - starts[row]).cpu())
             slot = int(slots[row].cpu())
             torch.testing.assert_close(replay[slot, :, :n].cpu(), records[slot, :, :n], atol=3e-5, rtol=5e-4)
-        ctx.commit(counts, slots, starts)
+        run_tilelang_commit(ctx, counts, slots, starts)
         torch.npu.synchronize()
         for row in range(1, 5):
             n = int(counts[row].cpu())
