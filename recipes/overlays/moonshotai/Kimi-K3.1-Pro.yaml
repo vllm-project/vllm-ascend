@@ -196,7 +196,7 @@ presets:
           - '--enforce-eager'
           - '--additional-config'
           - >-
-            {"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}
+            {"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2}
         env:
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
@@ -263,7 +263,7 @@ presets:
             {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30300},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer"}]}}
           - '--additional-config'
           - >-
-            {"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"gproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":8,"mlp_tensor_parallel_size":8,"embedding_tensor_parallel_size":8,"lmhead_tensor_parallel_size":8,"shared_expert_tensor_parallel_size":8},"enable_mlapo":true,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true,"enable_force_eplb":true,"scheduler_config":{"recompute_scheduler_enable":true}}
+            {"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"gproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":8,"mlp_tensor_parallel_size":8,"embedding_tensor_parallel_size":8,"lmhead_tensor_parallel_size":8,"shared_expert_tensor_parallel_size":8},"enable_mlapo":true,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}
         remove_args:
           - '--model-loader-extra-config'
           - '--profiler-config'
@@ -305,7 +305,7 @@ presets:
       embedding, lmhead, shared_expert) are all 8. These split work over
       the local DP group; the global tensor-parallel size remains 1.
       Each rank uses 33 GiB of HBM KV, FULL_DECODE_ONLY with one warmup,
-      MLAPO, ForceEPLB, shared-expert overlap, and the recompute scheduler.
+      MLAPO, shared-expert overlap, and the recompute scheduler.
       The DSpark draft uses TP1 and three speculative tokens.
 
       MooncakeConnectorV2 transfers the actual Prefill KV. Decode composes
@@ -621,7 +621,7 @@ presets:
           - '246'
           - '--enforce-eager'
           - '--additional-config'
-          - '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}'
+          - '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2}'
         env:
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
