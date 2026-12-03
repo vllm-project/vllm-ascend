@@ -6,21 +6,28 @@ Extends the plain 1P1D PD case in ``test_deepseek_v4_pd.py`` (PR #24455) with
 the pool-watch coverage of PR #22849, on the same 16-die A3 host (prefiller on
 dies 0-7, decoder on dies 8-15, both TP8).
 
-Leg A serves PD with prefiller-side Mooncake KV cache pooling: the
-prefiller runs ``MultiConnector`` combining ``MooncakeHybridConnector``
-(the live P -> D transfer child) with an ``AscendStoreConnector`` child
-(pool lookup and reuse, mooncake backend, non-layerwise) and the
-``SingleNodeMooncakeManager`` pool service. The decoder keeps the bare
-transfer child: CI showed the mooncake-pool child on the decoder breaks the
-decoder-side pull in both the MooncakeConnectorV2 and MooncakeHybridConnector
-pairings, while the prefiller-side coexistence works. The 16-die CI runner
-has no memcache AICPU kernel, so mooncake is the pool backend that runner
-can actually serve. Leg B keeps the same PD deployment without the pool
-child as the no-pool recompute control: the prefiller trims a finished
-request's hashes after the PD transfer, so a local-prefix-cache control
-group (as the colocated pool-watch cases of PR #22849 use) is not
-representable in the PD flow - repeated prompts never hit the prefiller's
-local cache (measured: 32,788 prefix tokens queried, 0 local hits).
+Leg A serves PD with Mooncake KV cache pooling following the official
+DeepSeek-V4-Flash PD + pooling recipe: each role runs ``MultiConnector``
+combining ``MooncakeHybridConnector`` (the live P -> D transfer child) with
+an ``AscendStoreConnector`` child (pool lookup and reuse, mooncake backend,
+non-layerwise, per-engine lookup port, decoder-side ``enable_lookup``) and
+the ``SingleNodeMooncakeManager`` pool service, with
+``kv_load_failure_policy: fail`` so a broken transfer fails loudly instead
+of serving garbage (measured in CI rounds 7/8). The engines set the
+official transport resource pair (``ASCEND_LOCAL_COMM_RES`` version 1.3 plus
+``ASCEND_GLOBAL_RESOURCE_CONFIG`` uboe:device) which routes the pool store to
+a store-owned TransferEngine: without it the pool child's buffer registration
+collides with the transfer child's on the shared global engine and the
+decoder-side pull fails on every rank (CI rounds 6-8, with the pool child on
+both roles, the prefiller only, and both MooncakeConnectorV2 and
+MooncakeHybridConnector transfer pairings). The 16-die CI runner has no
+memcache AICPU kernel, so mooncake is the pool backend that runner can
+actually serve. Leg B keeps the same PD deployment without the pool child
+as the no-pool recompute control: the prefiller trims a finished request's
+hashes after the PD transfer, so a local-prefix-cache control group (as the
+colocated pool-watch cases of PR #22849 use) is not representable in the PD
+flow - repeated prompts never hit the prefiller's local cache (measured:
+32,788 prefix tokens queried, 0 local hits).
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -135,43 +142,46 @@ def _server_args(port: int, kv_role: str, kv_port: int, engine_id: str, use_pool
     """
     children = [
         {
-            # The official 1P1D PD + Mooncake-pool recipe pairs the pool's
-            # AscendStore child with MooncakeHybridConnector as the transfer
-            # child: they share the mooncake engine by design. (CI round 6
-            # paired the pool child with MooncakeConnectorV2 instead and the
-            # decoder-side pull failed with ret=-1 on every rank.)
+            # The official DeepSeek-V4-Flash PD + pooling recipe pairs the
+            # pool's AscendStore child with MooncakeHybridConnector as the
+            # transfer child. (CI round 6 paired the pool child with
+            # MooncakeConnectorV2 instead and the decoder-side pull failed
+            # with ret=-1 on every rank.)
             "kv_connector": "MooncakeHybridConnector",
             "kv_role": kv_role,
             "kv_port": str(kv_port),
+            "kv_load_failure_policy": "fail",
             "kv_connector_extra_config": {
                 "prefill": {"dp_size": 1, "tp_size": TENSOR_PARALLEL_SIZE},
                 "decode": {"dp_size": 1, "tp_size": TENSOR_PARALLEL_SIZE},
             },
         }
     ]
-    if use_pool and kv_role == "kv_producer":
-        # Pool child on the prefiller only. CI rounds 6/7 showed the
-        # mooncake-pool child on the decoder breaks the decoder-side pull
-        # (Mooncake transfer failed, ret=-1 on every TP rank, in both the
-        # MooncakeConnectorV2 and MooncakeHybridConnector pairings) while the
-        # prefiller-side coexistence logs no errors, so the prefiller hosts
-        # the pool and the decoder keeps the bare transfer child.
-        children.append(
-            {
-                "kv_connector": "AscendStoreConnector",
-                "kv_role": kv_role,
-                "kv_connector_extra_config": {
-                    "backend": "mooncake",
-                    "lookup_rpc_port": "0",
-                    "use_layerwise": False,
-                },
-            }
-        )
+    if use_pool:
+        # Pool children follow the official DeepSeek-V4-Flash PD + pooling
+        # recipe: mooncake backend, non-layerwise, per-engine lookup port
+        # (prefill engine 0, decode engine 2 = rank + 2), and the decoder
+        # child explicitly opts into pool lookups. kv_load_failure_policy
+        # "fail" keeps a broken transfer loud instead of serving garbage
+        # (rounds 7/8 decoded from missing KV with no error).
+        pool_child = {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": kv_role,
+            "kv_connector_extra_config": {
+                "backend": "mooncake",
+                "lookup_rpc_port": "0" if kv_role == "kv_producer" else "2",
+                "use_layerwise": False,
+            },
+        }
+        if kv_role == "kv_consumer":
+            pool_child["kv_connector_extra_config"]["enable_lookup"] = True
+        children.append(pool_child)
     kv_transfer_config = {
         "kv_connector": "MultiConnector",
         "kv_role": kv_role,
         "kv_port": str(kv_port),
         "engine_id": engine_id,
+        "kv_load_failure_policy": "fail",
         "kv_connector_extra_config": {"connectors": children},
     }
     args = [
@@ -251,13 +261,13 @@ def _pd_deployment(use_pool: bool, case_name: str):
                     "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.protocol_desc":["uboe:device"]}',
                 }
             )
-        # Only the prefiller hosts the pool child, so only it needs the pool
-        # service environment; the decoder stays identical to the control leg.
+        # Both roles carry the pool children in the pool leg, so both get the
+        # pool service environment; the control leg stays bare.
         stack.enter_context(
             RemotePDServer(
                 servers,
                 env_dict={"VLLM_SERVER_DEV_MODE": "1"},
-                env_dicts=[dict(pool_envs), {"PYTHONHASHSEED": "0"}],
+                env_dicts=[dict(pool_envs), dict(pool_envs)],
             )
         )
         proxy = stack.enter_context(
