@@ -36,15 +36,23 @@
   the value head size. Inputs share an NPU device and have a unit feature
   stride. Token rows may be padded or broadcast, and the X head dimension
   may be strided.
+- The Qwen fast path requires `D = 128`, a non-interleaved BF16 QKVZ
+  projection, and RMSNorm before the gate with no bias or grouping. The
+  standard norm handles other cases, including PCP and token counts for
+  which the signed 32-bit packed offset bound cannot be proved.
 - A zero-token input returns a dense empty output without launching a
   kernel. The operator does not mutate the input tensors.
 - The functional operator allocates the output and kernel scratch inside
   its dispatch. The fake implementation returns matching shape, dtype,
   device, and layout metadata for graph tracing.
-- Head count, Z head offset, activation, tile sizes, and layout values
-  passed as Triton constexpr parameters contribute to JIT specialization.
-  Changes in runtime strides or tensor alignment can also affect cache
-  reuse. The model uses the same wrapper in eager and graph modes.
+- The head count, Z head offset, activation, and tile sizes are compile-time
+  parameters. `X_STRIDED_TOKENS` keeps a simple addressing path for dense token
+  rows and a separate variant for padded and broadcast rows. The runtime
+  `x_token_stride` skips value and alignment specialization. Changing its
+  value within the same variant and scalar type reuses that variant.
+  Pointer dtype and alignment class, scalar type, and compiler settings
+  can still affect specialization. Eager and graph modes use the same
+  wrapper.
 
 ## Origin and Differences
 
@@ -60,10 +68,13 @@
 
 The single-card tests compare with the existing BF16 gated RMSNorm on a
 materialized Z tensor and check the FP32 reference formula with BF16
-`rtol = atol = 2^-6`. They cover the 120-token Qwen TP4 shape, a TP8 shape,
-the empty and single-token boundaries, padded views, and broadcast token
+`rtol = atol = 2^-6`. The contribution criteria require at least 99% of
+elements within the combined tolerance and a maximum absolute error of at
+most 1. The tests cover the 120-token Qwen TP4 and 300-token TP2 shapes, a TP8
+shape, empty and single-token inputs, padded views, and broadcast token
 rows. Graph replay is checked before and after changing the inputs.
-FakeTensor cases check the output metadata for both empty and nonempty inputs.
+FakeTensor cases cover output metadata and the forward-path fallback for
+symbolic token counts.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_rms_norm_packed_z.py
