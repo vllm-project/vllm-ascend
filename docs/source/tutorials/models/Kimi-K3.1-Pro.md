@@ -379,7 +379,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     950DT Products use eight nodes in a 4P4D topology: DP1 / PP4 / PCP8 / DCP8 / TP1 on Prefill, with layer partition `24,24,24,21`, and DP4 / TP8 / DCP8 on Decode. Only P0 exposes a Prefill API; P1–P3 use `--headless`, and all four Decode nodes expose APIs.
 
-    The basic and 1M configurations both use `--max-model-len 1048576`, following the supplied deployment scripts. The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable ReplaySSM (`--use-replayssm`), Model Runner V2, and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode and `HCCL_EXEC_TIMEOUT=2040`.
+    The basic configuration uses `--max-model-len 140000` on both roles. For 1M context, use the templates in [Section 5.2](#52-long-context). The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable ReplaySSM (`--use-replayssm`), Model Runner V2, and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode and `HCCL_EXEC_TIMEOUT=2040`.
 
     Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `24576`, a sequence limit of `64`, and `--num-gpu-blocks-override 246`, with `enable_flashcomm1=true`, `enable_shared_expert_dp=true`, and `enable_fused_mc2=2` (MegaMoE). Prefill also sets DCP8 and `VLLM_SSM_CONV_STATE_LAYOUT=SD`. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
 
@@ -390,6 +390,8 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
     The templates configure `--tokenizer-mode kimi_k3`, `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together for reasoning parsing and tool calling. See [Section 10](#10-faq).
 
     Fill in a unique `<PREFILL_ENGINE_ID>` or `<DECODE_ENGINE_ID>` for each engine. Use distinct node ranks for P0–P3; the template automatically adds `--headless` on P1–P3.
+
+    Set `MODEL_PATH` to the local directory of the target checkpoint and `DRAFT_MODEL_PATH` to the compatible DSpark draft directory. Use the same paths on every node.
 
     === "Prefill"
 
@@ -412,6 +414,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
         headless_args=()
@@ -447,7 +450,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
 
-        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
+        vllm serve "$MODEL_PATH" \
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$API_PORT" \
@@ -469,7 +472,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
             --max-num-seqs 64 \
-            --max-model-len 1048576 \
+            --max-model-len 140000 \
             --max-num-batched-tokens 24576 \
             --gpu-memory-utilization 0.90 \
             --num-gpu-blocks-override 246 \
@@ -487,27 +490,27 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
-          "kv_connector": "MooncakeConnectorV2",
-          "kv_role": "kv_producer",
-          "kv_port": "'"$KV_PORT"'",
-          "engine_id": "'"$ENGINE_ID"'",
-          "kv_connector_extra_config": {
-            "prefill": {
-              "pp_size": 4,
-              "pcp_size": 8,
-              "dcp_size": 8,
-              "dp_size": 1,
-              "tp_size": 1
-            },
-            "decode": {
-              "dp_size": 4,
-              "pp_size": 1,
-              "pcp_size": 1,
-              "dcp_size": 8,
-              "tp_size": 8
-            }
-          }
-        }' \
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_producer",
+                "kv_port": "'"$KV_PORT"'",
+                "engine_id": "'"$ENGINE_ID"'",
+                "kv_connector_extra_config": {
+                    "prefill": {
+                        "pp_size": 4,
+                        "pcp_size": 8,
+                        "dcp_size": 8,
+                        "dp_size": 1,
+                        "tp_size": 1
+                    },
+                    "decode": {
+                        "dp_size": 4,
+                        "pp_size": 1,
+                        "pcp_size": 1,
+                        "dcp_size": 8,
+                        "tp_size": 8
+                    }
+                }
+            }' \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -527,6 +530,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
         export ASCEND_RT_VISIBLE_DEVICES="$1"
@@ -555,7 +559,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
 
-        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
+        vllm serve "$MODEL_PATH" \
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$2" \
@@ -575,7 +579,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
             --max-num-seqs 64 \
-            --max-model-len 1048576 \
+            --max-model-len 140000 \
             --max-num-batched-tokens 768 \
             --gpu-memory-utilization 0.92 \
             --enable-prefix-caching \
@@ -592,27 +596,27 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
-          "kv_connector": "MooncakeConnectorV2",
-          "kv_role": "kv_consumer",
-          "kv_port": "'"$KV_PORT"'",
-          "engine_id": "'"$ENGINE_ID"'",
-          "kv_connector_extra_config": {
-            "prefill": {
-              "pp_size": 4,
-              "pcp_size": 8,
-              "dcp_size": 8,
-              "dp_size": 1,
-              "tp_size": 1
-            },
-            "decode": {
-              "dp_size": 4,
-              "pp_size": 1,
-              "pcp_size": 1,
-              "dcp_size": 8,
-              "tp_size": 8
-            }
-          }
-        }' \
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_consumer",
+                "kv_port": "'"$KV_PORT"'",
+                "engine_id": "'"$ENGINE_ID"'",
+                "kv_connector_extra_config": {
+                    "prefill": {
+                        "pp_size": 4,
+                        "pcp_size": 8,
+                        "dcp_size": 8,
+                        "dp_size": 1,
+                        "tp_size": 1
+                    },
+                    "decode": {
+                        "dp_size": 4,
+                        "pp_size": 1,
+                        "pcp_size": 1,
+                        "dcp_size": 8,
+                        "tp_size": 8
+                    }
+                }
+            }' \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -797,7 +801,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | PCP / DCP | `8 / 8` | `1 / 8` |
     | `VLLM_PP_LAYER_PARTITION` | `24,24,24,21` | — |
     | `--block-size` / `--cp-kv-cache-interleave-size` | `1536 / 1536` | `1536 / 1536` |
-    | `--max-model-len` | `1048576` | `1048576` |
+    | `--max-model-len` | `140000` | `140000` |
     | `--max-num-batched-tokens` | `24576` | `768` |
     | `--num-gpu-blocks-override` | `246` | Not explicitly set |
     | `--use-replayssm` | Enabled | Enabled |
@@ -1031,7 +1035,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
 === "950DT Products"
 
-    950DT Products 1M deployment uses the same configuration as the basic templates: DP1 / PP4 / PCP8 / DCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode. Both sections follow the supplied deployment scripts with `--max-model-len 1048576`, ReplaySSM, and the same cache and scheduling settings.
+    950DT Products 1M deployment uses the same topology as the basic templates: DP1 / PP4 / PCP8 / DCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode. Increase `--max-model-len` to `1048576` on both roles, retaining ReplaySSM and the other cache and scheduling settings.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
@@ -1040,6 +1044,8 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     The templates configure `--tokenizer-mode kimi_k3`, `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together for reasoning parsing and tool calling. See [Section 10](#10-faq).
 
     Fill in a unique `<PREFILL_ENGINE_ID>` or `<DECODE_ENGINE_ID>` for each engine. Use distinct node ranks for P0–P3; the template automatically adds `--headless` on P1–P3.
+
+    Set `MODEL_PATH` to the local directory of the target checkpoint and `DRAFT_MODEL_PATH` to the compatible DSpark draft directory. Use the same paths on every node.
 
     === "Prefill"
 
@@ -1062,6 +1068,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
         headless_args=()
@@ -1097,7 +1104,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
 
-        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
+        vllm serve "$MODEL_PATH" \
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$API_PORT" \
@@ -1137,27 +1144,27 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
             --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
-          "kv_connector": "MooncakeConnectorV2",
-          "kv_role": "kv_producer",
-          "kv_port": "'"$KV_PORT"'",
-          "engine_id": "'"$ENGINE_ID"'",
-          "kv_connector_extra_config": {
-            "prefill": {
-              "pp_size": 4,
-              "pcp_size": 8,
-              "dcp_size": 8,
-              "dp_size": 1,
-              "tp_size": 1
-            },
-            "decode": {
-              "dp_size": 4,
-              "pp_size": 1,
-              "pcp_size": 1,
-              "dcp_size": 8,
-              "tp_size": 8
-            }
-          }
-        }' \
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_producer",
+                "kv_port": "'"$KV_PORT"'",
+                "engine_id": "'"$ENGINE_ID"'",
+                "kv_connector_extra_config": {
+                    "prefill": {
+                        "pp_size": 4,
+                        "pcp_size": 8,
+                        "dcp_size": 8,
+                        "dp_size": 1,
+                        "tp_size": 1
+                    },
+                    "decode": {
+                        "dp_size": 4,
+                        "pp_size": 1,
+                        "pcp_size": 1,
+                        "dcp_size": 8,
+                        "tp_size": 8
+                    }
+                }
+            }' \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -1177,6 +1184,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
         export ASCEND_RT_VISIBLE_DEVICES="$1"
@@ -1205,7 +1213,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
 
-        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
+        vllm serve "$MODEL_PATH" \
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$2" \
@@ -1242,27 +1250,27 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
             --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
-          "kv_connector": "MooncakeConnectorV2",
-          "kv_role": "kv_consumer",
-          "kv_port": "'"$KV_PORT"'",
-          "engine_id": "'"$ENGINE_ID"'",
-          "kv_connector_extra_config": {
-            "prefill": {
-              "pp_size": 4,
-              "pcp_size": 8,
-              "dcp_size": 8,
-              "dp_size": 1,
-              "tp_size": 1
-            },
-            "decode": {
-              "dp_size": 4,
-              "pp_size": 1,
-              "pcp_size": 1,
-              "dcp_size": 8,
-              "tp_size": 8
-            }
-          }
-        }' \
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_consumer",
+                "kv_port": "'"$KV_PORT"'",
+                "engine_id": "'"$ENGINE_ID"'",
+                "kv_connector_extra_config": {
+                    "prefill": {
+                        "pp_size": 4,
+                        "pcp_size": 8,
+                        "dcp_size": 8,
+                        "dp_size": 1,
+                        "tp_size": 1
+                    },
+                    "decode": {
+                        "dp_size": 4,
+                        "pp_size": 1,
+                        "pcp_size": 1,
+                        "dcp_size": 8,
+                        "tp_size": 8
+                    }
+                }
+            }' \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -1710,6 +1718,8 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
         The supplied pool scripts also contain `rejection_sample_method=synthetic` and `synthetic_acceptance_length=2.7`. These options simulate acceptance for performance tests and do not establish output correctness. The templates below omit them for functional and accuracy validation. To reproduce the synthetic performance setup, add both fields to the DSpark JSON on both roles, and remove them before validating real requests.
 
+    Set `MODEL_PATH` to the local directory of the target checkpoint and `DRAFT_MODEL_PATH` to the compatible DSpark draft directory. Use the same paths on every node.
+
     === "Prefill"
 
         Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
@@ -1731,6 +1741,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
         headless_args=()
@@ -1771,7 +1782,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         test -r "$MMC_LOCAL_CONFIG_PATH"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
-        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
+        vllm serve "$MODEL_PATH" \
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$API_PORT" \
@@ -1811,45 +1822,45 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
-          "kv_connector": "MultiConnector",
-          "kv_role": "kv_producer",
-          "engine_id": "'"$ENGINE_ID"'",
-          "kv_port": "'"$KV_PORT"'",
-          "kv_connector_extra_config": {
-            "connectors": [
-              {
-                "kv_connector": "MooncakeConnectorV2",
+                "kv_connector": "MultiConnector",
                 "kv_role": "kv_producer",
+                "engine_id": "'"$ENGINE_ID"'",
                 "kv_port": "'"$KV_PORT"'",
                 "kv_connector_extra_config": {
-                  "prefill": {
-                    "pp_size": 4,
-                    "pcp_size": 8,
-                    "dcp_size": 8,
-                    "dp_size": 1,
-                    "tp_size": 1
-                  },
-                  "decode": {
-                    "dp_size": 4,
-                    "pp_size": 1,
-                    "pcp_size": 1,
-                    "dcp_size": 8,
-                    "tp_size": 8
-                  }
+                    "connectors": [
+                        {
+                            "kv_connector": "MooncakeConnectorV2",
+                            "kv_role": "kv_producer",
+                            "kv_port": "'"$KV_PORT"'",
+                            "kv_connector_extra_config": {
+                                "prefill": {
+                                    "pp_size": 4,
+                                    "pcp_size": 8,
+                                    "dcp_size": 8,
+                                    "dp_size": 1,
+                                    "tp_size": 1
+                                },
+                                "decode": {
+                                    "dp_size": 4,
+                                    "pp_size": 1,
+                                    "pcp_size": 1,
+                                    "dcp_size": 8,
+                                    "tp_size": 8
+                                }
+                            }
+                        },
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": "kv_producer",
+                            "kv_connector_extra_config": {
+                                "backend": "memcache",
+                                "use_layerwise": true,
+                                "lookup_rpc_port": "'"$LOOKUP_RPC_PORT"'"
+                            }
+                        }
+                    ]
                 }
-              },
-              {
-                "kv_connector": "AscendStoreConnector",
-                "kv_role": "kv_producer",
-                "kv_connector_extra_config": {
-                  "backend": "memcache",
-                  "use_layerwise": true,
-                  "lookup_rpc_port": "'"$LOOKUP_RPC_PORT"'"
-                }
-              }
-            ]
-          }
-        }' \
+            }' \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -1869,6 +1880,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
         export ASCEND_RT_VISIBLE_DEVICES="$1"
@@ -1900,7 +1912,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
-        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
+        vllm serve "$MODEL_PATH" \
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$2" \
@@ -1937,36 +1949,36 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
-          "kv_connector": "MultiConnector",
-          "kv_role": "kv_consumer",
-          "engine_id": "'"$ENGINE_ID"'",
-          "kv_port": "'"$KV_PORT"'",
-          "kv_connector_extra_config": {
-            "connectors": [
-              {
-                "kv_connector": "MooncakeConnectorV2",
+                "kv_connector": "MultiConnector",
                 "kv_role": "kv_consumer",
+                "engine_id": "'"$ENGINE_ID"'",
                 "kv_port": "'"$KV_PORT"'",
                 "kv_connector_extra_config": {
-                  "prefill": {
-                    "pp_size": 4,
-                    "pcp_size": 8,
-                    "dcp_size": 8,
-                    "dp_size": 1,
-                    "tp_size": 1
-                  },
-                  "decode": {
-                    "dp_size": 4,
-                    "pp_size": 1,
-                    "pcp_size": 1,
-                    "dcp_size": 8,
-                    "tp_size": 8
-                  }
+                    "connectors": [
+                        {
+                            "kv_connector": "MooncakeConnectorV2",
+                            "kv_role": "kv_consumer",
+                            "kv_port": "'"$KV_PORT"'",
+                            "kv_connector_extra_config": {
+                                "prefill": {
+                                    "pp_size": 4,
+                                    "pcp_size": 8,
+                                    "dcp_size": 8,
+                                    "dp_size": 1,
+                                    "tp_size": 1
+                                },
+                                "decode": {
+                                    "dp_size": 4,
+                                    "pp_size": 1,
+                                    "pcp_size": 1,
+                                    "dcp_size": 8,
+                                    "tp_size": 8
+                                }
+                            }
+                        }
+                    ]
                 }
-              }
-            ]
-          }
-        }' \
+            }' \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
