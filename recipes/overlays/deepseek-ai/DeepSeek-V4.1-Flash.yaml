@@ -82,6 +82,11 @@ features:
 variants:
   ascend_w4a8:
     model_id: Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
+    hub: modelscope
+    install:
+      pip: false
+      docker:
+        command: docker pull quay.io/ascend/vllm-ascend:v0.32.0rc1
     label: W4A8 (Ascend A2)
     precision: int4
     vram_minimum_gb: 529
@@ -145,8 +150,14 @@ variants:
         install:
           pip: false
   ascend_w4a8_a3:
-    model_id: Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
+    # ModelScope resolves both spellings to the same checkpoint. The A3 ID
+    # keeps its Recipe export separate from the existing A2 endpoint.
+    model_id: Eco-Tech/DeepSeek-V4.1-Flash-1017-W4A8
     hub: modelscope
+    install:
+      pip: false
+      docker:
+        command: docker pull quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
     label: W4A8 (Ascend A3)
     precision: int4
     vram_minimum_gb: 529
@@ -173,6 +184,7 @@ variants:
       - '--served-model-name'
       - dsv41
       - Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
+      - Eco-Tech/DeepSeek-V4.1-Flash-1017-W4A8
       - '--engram-config'
       - '{"cpu_offload":true,"dp_shared_memory":true}'
     extra_env:
