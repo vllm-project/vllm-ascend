@@ -193,7 +193,7 @@ class RuntimeGuardDumpMixin:
         # stays consumed even if D2H fails mid-way (partial .pt + dump_skipped).
         # Later async torch.save failure also does not refund (see ops docs).
         arms: dict[str, dict[str, bool]] = defaultdict(lambda: {"debited": False, "ok": False})
-        seen_req: set[str] = set()
+        seen: set[tuple[str, int | None]] = set()
         drained_ids: list[str] = []
         try:
             for job in jobs:
@@ -205,11 +205,12 @@ class RuntimeGuardDumpMixin:
                     continue
                 # One finish per queued pin (dedupe only skips duplicate D2H).
                 drained_ids.append(req_id)
-                if req_id in seen_req:
-                    continue
-                seen_req.add(req_id)
-                incident_type = str(job.get("incident_type") or "unknown")
                 wave_i = parse_dump_arm_wave(job.get("wave"))
+                dump_key = (req_id, wave_i)
+                if dump_key in seen:
+                    continue
+                seen.add(dump_key)
+                incident_type = str(job.get("incident_type") or "unknown")
                 wave_dir = kv_dump_wave_dirname(wave_i)
                 out_dir = dump_root / incident_type / req_id / wave_dir / rank_tag
 
@@ -237,13 +238,19 @@ class RuntimeGuardDumpMixin:
                     if path is not None or os.path.isdir(_out_dir):
                         arms[_arm_id]["ok"] = True
 
-                # Armed jobs always attempt D2H (①). Prefer frozen arm-time
-                # block_ids; fall back to live tables. Stamp finished caveat.
+                # Copy the armed pages only while this rank can still associate
+                # them with the same logical blocks of the same request.
                 finished_at = bool(job.get(REQUEST_FINISHED_AT_DUMP_KEY)) or store.is_request_finished(req_id)
-                rows = job.get("manager_block_ids_by_group")
-                # Manual prefill can arm before pages exist. Older jobs only carry group 0.
-                if rows is None or (incident_type == MANUAL_TRIGGER_TYPE and not any(rows)):
-                    rows = request_manager_blocks(self.runner, req_id, group0_pages=job.get("block_ids"))
+                rows = job.get("manager_block_ids_by_group") or []
+                table_wave = job.get("dump_block_table_wave")
+                table_end_wave = job.get("dump_block_table_end_wave")
+                live_rows = request_manager_blocks(self.runner, req_id)
+                # Manual dumps can run locally or arm before prefill allocates pages.
+                if incident_type == MANUAL_TRIGGER_TYPE and not any(rows):
+                    rows = live_rows
+                    # The runner thread reads these rows at the end of this wave.
+                    table_wave = self.wave_tracker.current_wave()
+                    table_end_wave = None
                 if not any(rows):
                     logger.warning(
                         "[runtime_guard dump_kv] skip empty local block_ids req_id=%s rank=%s",
@@ -251,6 +258,12 @@ class RuntimeGuardDumpMixin:
                         rank_tag,
                     )
                     _skip("empty_block_ids")
+                    continue
+                if any(
+                    saved and (gid >= len(live_rows) or live_rows[gid][: len(saved)] != saved)
+                    for gid, saved in enumerate(rows)
+                ):
+                    _skip("request_blocks_unverified")
                     continue
                 # Creating the dump directory consumes the arm's auto_max_times
                 # unit even if subsequent D2H / save fails.
@@ -277,6 +290,9 @@ class RuntimeGuardDumpMixin:
                         # Stamp incident meta for async save failure markers.
                         snap.payload.setdefault("incident_type", incident_type)
                         snap.payload["dump_copy_wave"] = self.wave_tracker.current_wave()
+                        snap.payload["dump_block_table_wave"] = table_wave
+                        if table_end_wave is not None:
+                            snap.payload["dump_block_table_end_wave"] = table_end_wave
                         if wave_i is not None:
                             snap.payload.setdefault("dump_arm_wave", wave_i)
                         snap.payload.setdefault("dump_root", str(dump_root))

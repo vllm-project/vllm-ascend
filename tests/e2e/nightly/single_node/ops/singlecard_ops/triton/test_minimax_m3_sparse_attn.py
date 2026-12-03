@@ -9,7 +9,7 @@ Triton sparse-attention reference.
 Default sparse-attention backend selection runs both Triton and torch_npu.
 Select one backend with::
 
-    cd tests/e2e/nightly/single_node/ops/singlecard_ops/
+    cd tests/e2e/nightly/single_node/ops/singlecard_ops/triton/
     pytest test_minimax_m3_sparse_attn.py --msa-m3-sparse-backend=torch_npu
 
 Test cases are adapted from
@@ -96,8 +96,7 @@ PRODUCTION_LONG_PREFILL_QUERY_LEN = 64
 
 
 def _make_prepared_gbsa_builder(kv_dtype):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
-
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseMetadataBuilder
 
     config = SimpleNamespace(

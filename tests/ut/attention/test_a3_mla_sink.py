@@ -523,7 +523,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
             "vllm_ascend/attention/mla_v1.py",
             "AscendMLAImpl",
             "_forward_external_flashmla",
-            {"torch": torch, "record_attention_compute_start": lambda: None},
+            {"torch": torch},
         )
         impl = SimpleNamespace(
             kv_lora_rank=512, use_a3_mla_sink=True, use_quant_flashmla=False, _v_up_proj=lambda output: output
