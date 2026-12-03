@@ -25,6 +25,8 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
+from vllm_ascend.utils import vllm_version_is
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
@@ -40,9 +42,6 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
     ),
     "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator": (
         "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator.AscendLiLiCorrSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpineSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.dspine.speculator.AscendDSpineSpeculator"
     ),
     "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator": (
         "vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator"
@@ -66,6 +65,12 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
         "vllm_ascend.worker.v2.spec_decode.standalone_ar.speculator.AscendStandaloneARSpeculator"
     ),
 }
+
+# Remove the guard once the paired vLLM release includes DSpine.
+if not vllm_version_is("0.34.0"):
+    _UPSTREAM_TO_ASCEND_SPECULATOR["vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpineSpeculator"] = (
+        "vllm_ascend.worker.v2.spec_decode.dspine.speculator.AscendDSpineSpeculator"
+    )
 
 
 def init_speculator(
