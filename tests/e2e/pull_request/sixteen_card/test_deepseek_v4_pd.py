@@ -17,9 +17,11 @@ backing from each storage boundary instead.
 
 The pool A/B legs of the source case do not carry over: PD disaggregation
 replaces the local KV pool with the P -> D Mooncake transfer, so the oracles
-here are the transfer itself (non-empty ``remote_block_ids``), the greedy
-output prefixes shared with the DSA-PCP cases on this checkpoint, and MTP
-draft activity on the decoder.
+here are the transfer itself (non-empty ``remote_block_ids``), greedy outputs
+identical to the decoder's own local-prefill baseline (a lossless-transfer
+oracle: the same engine must decode the same tokens whether the prompt KV was
+computed locally or transferred from the prefiller), and MTP draft activity on
+the decoder.
 """
 
 import json
@@ -41,22 +43,11 @@ SERVED_MODEL_NAME = "dsv4-pd"
 # the 8 dies each instance owns here.
 TENSOR_PARALLEL_SIZE = 8
 NUM_SPECULATIVE_TOKENS = 1
-# The longest expected prefix ("Hello, my name is {name} and I am {age}
-# years old.") needs ~35 tokens; 48 keeps headroom for MTP drafting.
 MAX_TOKENS = 48
 
 # kv_port is a per-role base port; the connector adds rank offsets.
 PREFILL_KV_PORT = 26010
 DECODE_KV_PORT = 27010
-
-# Same expectations as the DSA-PCP cases on this checkpoint; they held across
-# the MTP-3 and DSpark-5 variants, so they are the cross-variant greedy oracle.
-EXPECTED_OUTPUT_PREFIXES = {
-    "Hello, my name is": "Hello, my name is {name} and I am {age} years old.",
-    "The president of the United States is": "The president of the United States is the head of the executive branch",
-    "The capital of France is": "The capital of France is Paris",
-    "The future of AI is": "The future of AI is not just about technology;",
-}
 
 
 def _server_args(port: int, kv_role: str, kv_port: int) -> list[str]:
@@ -156,7 +147,7 @@ def _draft_count(decode_port: int) -> float:
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_deepseek_v4_w4a8_1p1d_tp8_mtp() -> None:
-    """Verify P -> D KV transfer, greedy prefixes, and decoder MTP drafts."""
+    """Verify P -> D KV transfer, lossless-transfer outputs, and MTP drafts."""
     prefill_port, decode_port, proxy_port = get_open_port(), get_open_port(), get_open_port()
     servers = [
         _server_args(prefill_port, "kv_producer", PREFILL_KV_PORT),
@@ -173,7 +164,15 @@ def test_deepseek_v4_w4a8_1p1d_tp8_mtp() -> None:
         prefill_url = f"http://127.0.0.1:{prefill_port}/v1/completions"
         decode_url = f"http://127.0.0.1:{decode_port}/v1/completions"
 
-        # 1. Remote prefill only: the prefiller must cap at one token and
+        # 1. Baselines: the decoder prefills each prompt locally, so the
+        #    later P -> D runs can require bit-identical greedy outputs.
+        baselines = {}
+        for prompt in PROMPTS_SHORT:
+            text = _completion(decode_url, prompt)["choices"][0]["text"]
+            assert text, f"Decoder produced an empty local completion for {prompt!r}"
+            baselines[prompt] = text
+
+        # 2. Remote prefill only: the prefiller must cap at one token and
         #    return transferable remote blocks instead of answering the prompt.
         prompt = PROMPTS_SHORT[0]
         prefill = _completion(
@@ -187,18 +186,20 @@ def test_deepseek_v4_w4a8_1p1d_tp8_mtp() -> None:
         assert transfer["do_remote_prefill"], "Prefiller did not flag remote prefill"
         assert transfer["remote_block_ids"], "Prefiller returned no remote blocks to transfer"
 
-        # 2. The decoder consumes the transferred KV without a local prefill.
+        # 3. The decoder consumes the transferred KV without a local prefill
+        #    and must decode exactly what it produced from its own prefill.
         decoded = _completion(decode_url, prompt, kv_transfer_params=transfer)
-        assert decoded["choices"][0]["text"], "Decoder produced an empty completion from transferred KV"
+        assert decoded["choices"][0]["text"] == baselines[prompt], (
+            f"PD output for {prompt!r} diverges from the decoder's local-prefill baseline"
+        )
 
-        # 3. The full proxy flow: every short prompt runs P -> D end to end and
-        #    must keep the greedy prefixes of the colocated variants.
-        for prompt, expected in EXPECTED_OUTPUT_PREFIXES.items():
-            output = _completion(proxy.url_for("v1", "completions"), prompt)
-            text = output["choices"][0]["text"]
-            assert text.startswith(expected), (
-                f"unexpected output prefix for {prompt!r}: got {text[: len(expected)]!r}, expected {expected!r}"
+        # 4. The full proxy flow: every short prompt runs P -> D end to end and
+        #    must decode the same tokens as the local-prefill baseline.
+        for prompt in PROMPTS_SHORT:
+            text = _completion(proxy.url_for("v1", "completions"), prompt)["choices"][0]["text"]
+            assert text == baselines[prompt], (
+                f"proxy PD output for {prompt!r} diverges from the decoder's local-prefill baseline"
             )
 
-        # 4. The decoder must have kept MTP active across the PD flow.
+        # 5. The decoder must have kept MTP active across the PD flow.
         assert _draft_count(decode_port) > 0, "Decoder ran no MTP draft steps"
