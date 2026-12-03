@@ -17,7 +17,7 @@
 """
 Inference with Model Runner V2 for Mamba/hybrid model.
 
-Run `pytest -sv tests/e2e/pull_request/two_card/model_runner_v2/test_mamba_hybrid.py`.
+Run `pytest -sv tests/e2e/pull_request/worker/v2/test_mamba_hybrid.py`.
 """
 
 import os

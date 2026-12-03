@@ -7,7 +7,7 @@ Read linked documentation when it applies to the current task, using the relevan
 **Before opening a PR — do these in order, they are not optional:**
 
 1. `bash format.sh ci`
-2. If the PR adds a test file, register it as described under [Testing](tests/AGENTS.md) (`estimated_times.yaml`, plus `test_config.yaml` for A5)
+2. If the PR adds a test file, register it as described under [Testing](tests/AGENTS.md) (`e2e_runners.yaml` and `estimated_times.yaml`; `curated_tests.a5` in `test_config.yaml` only for the curated A5 suite)
 3. Decide on a release note by writing the user sentence in [Release Notes](release_notes/AGENTS.md). No user sentence means no fragment.
 4. Fill in the [PR template](.github/PULL_REQUEST_TEMPLATE.md), including the explicit release note decision
 5. Title the PR with a change-type tag from the accepted list in [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)

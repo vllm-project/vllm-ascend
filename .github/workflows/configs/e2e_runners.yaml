@@ -1,0 +1,276 @@
+# E2E runner manifest, grouped by logical partition.
+#
+# Each block key is a partition defined in test_config.yaml ``partition:``;
+# the block lists every test file that runs on that hardware. The test tree
+# mirrors the vllm_ascend/ source layout, so the runner (chip type + card
+# count) is declared here, not derived from the path.
+#
+# Rules:
+# - Every test_*.py under tests/e2e/pull_request/ MUST appear in exactly one
+#   block. select_tests.py fails at startup on a missing file or a file
+#   listed twice; coverage.py also rejects stale paths for deleted files.
+# - Blocks and the paths inside each block are sorted alphabetically.
+# - Adding a test: append its path to the right block here, and add an
+#   estimate in estimated_times.yaml.
+#
+# This file is excluded from the ci_pipeline path trigger (like
+# estimated_times.yaml): routing-only updates do not force the full suite.
+
+e2e_runners:
+  310p-1:
+    - tests/e2e/pull_request/_310p/test_classification_310p.py
+    - tests/e2e/pull_request/_310p/test_dense_model_310p.py
+    - tests/e2e/pull_request/_310p/test_embedding_310p.py
+    - tests/e2e/pull_request/_310p/test_lora_310p.py
+    - tests/e2e/pull_request/_310p/test_qwen35_dense_model_310p.py
+    - tests/e2e/pull_request/_310p/test_scoring_310p.py
+    - tests/e2e/pull_request/_310p/test_vl_model_310p.py
+    - tests/e2e/pull_request/_310p/worker/v2/sample/test_sampling_temp_310p.py
+    - tests/e2e/pull_request/_310p/worker/v2/spec_decode/test_spec_decode_mtp_310p.py
+  310p-2:
+    - tests/e2e/pull_request/_310p/test_dense_model_tp2_310p.py
+    - tests/e2e/pull_request/_310p/test_moe_model_tp2_310p.py
+    - tests/e2e/pull_request/_310p/test_vl_model_tp2_310p.py
+  310p-4:
+    - tests/e2e/pull_request/_310p/test_dense_model_tp4_310p.py
+    - tests/e2e/pull_request/_310p/test_moe_model_tp4_310p.py
+  a2-1:
+    - tests/e2e/pull_request/attention/test_attention_v1_precision.py
+    - tests/e2e/pull_request/attention/test_gdn_block_packed_states.py
+    - tests/e2e/pull_request/attention/test_gdn_layerwise_kv.py
+    - tests/e2e/pull_request/attention/test_gdn_metadata_reuse_v2.py
+    - tests/e2e/pull_request/attention/test_gdn_stable_argsort.py
+    - tests/e2e/pull_request/attention/test_minimax_qknorm_rope_cache.py
+    - tests/e2e/pull_request/attention/test_mla_precision.py
+    - tests/e2e/pull_request/attention/test_sfa_v1_precision.py
+    - tests/e2e/pull_request/compilation/passes/test_aot_cache_restart.py
+    - tests/e2e/pull_request/compilation/passes/test_graphex_norm_quant_fusion.py
+    - tests/e2e/pull_request/compilation/passes/test_graphex_qknorm_rope_fusion.py
+    - tests/e2e/pull_request/compilation/passes/test_graphex_qkvnorm_rope_fusion.py
+    - tests/e2e/pull_request/compilation/passes/test_norm_quant_fusion.py
+    - tests/e2e/pull_request/compilation/test_dsv41_adaptive_graph.py
+    - tests/e2e/pull_request/compilation/test_glm5next_adaptive_graph.py
+    - tests/e2e/pull_request/compilation/test_qsa_v_scale_reload_a5.py
+    - tests/e2e/pull_request/compilation/test_routing_ids_graph_refresh.py
+    - tests/e2e/pull_request/core/test_batch_job_aware_scheduler_e2e.py
+    - tests/e2e/pull_request/distributed/ec_transfer/test_ec_cpu_offload.py
+    - tests/e2e/pull_request/distributed/eplb/test_eplb_map_to_physical_npu.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_p2p/test_p2p_offloading_cache_reset.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_glm5next_pooled_cache_write.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_qwen38_mooncake_bulk_tier2_a2.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2.py
+    - tests/e2e/pull_request/distributed/weight_transfer/consistency/test_attention_fa3.py
+    - tests/e2e/pull_request/distributed/weight_transfer/consistency/test_fa3_mixed_batches.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_npu_device_synchronize.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_pause_resume.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_release_kv_cache.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_sleep_level2_reload.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_sleep_runtime_workspace.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_sleep_wake.py
+    - tests/e2e/pull_request/distributed/weight_transfer/test_packed_clone_order.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_int8.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_int8_prolog.py
+    - tests/e2e/pull_request/kv_offload/test_cpu_offloading.py
+    - tests/e2e/pull_request/lora/test_ilama_lora.py
+    - tests/e2e/pull_request/lora/test_llama32_lora.py
+    - tests/e2e/pull_request/lora/test_lora_with_spec_decode.py
+    - tests/e2e/pull_request/lora/test_olmoe_lora.py
+    - tests/e2e/pull_request/lora/test_qwen35_densemodel_lora.py
+    - tests/e2e/pull_request/lora/test_qwen3_multi_loras.py
+    - tests/e2e/pull_request/lora/test_qwen3_reranker_lora.py
+    - tests/e2e/pull_request/lora/test_qwenvl_lora.py
+    - tests/e2e/pull_request/model_executor/offloader/test_cpu_weight_offload.py
+    - tests/e2e/pull_request/models/test_minicpm.py
+    - tests/e2e/pull_request/models/test_qwen3_5_0_8b.py
+    - tests/e2e/pull_request/models/test_vlm.py
+    - tests/e2e/pull_request/ops/fused_moe/test_all2allv_dispatch_host_sync.py
+    - tests/e2e/pull_request/ops/fused_moe/test_mc2_local_padding.py
+    - tests/e2e/pull_request/ops/fused_moe/test_multistream_overlap_shared_expert.py
+    - tests/e2e/pull_request/ops/triton/fla/test_fla_lazy_imports.py
+    - tests/e2e/pull_request/ops/triton/fla/test_gdn_checkpoint_states.py
+    - tests/e2e/pull_request/ops/triton/test_kernel_override_table_import.py
+    - tests/e2e/pull_request/ops/triton/test_trace_replay.py
+    - tests/e2e/pull_request/quantization/methods/kv_cache/turboquant/test_turboquant_finalize.py
+    - tests/e2e/pull_request/quantization/test_linear_quantization.py
+    - tests/e2e/pull_request/quantization/test_qwen3_8b_w8a8.py
+    - tests/e2e/pull_request/worker/test_device_metadata.py
+    - tests/e2e/pull_request/worker/v2/model_states/test_classification.py
+    - tests/e2e/pull_request/worker/v2/model_states/test_completion_with_prompt_embeds.py
+    - tests/e2e/pull_request/worker/v2/model_states/test_d3.py
+    - tests/e2e/pull_request/worker/v2/model_states/test_embedding.py
+    - tests/e2e/pull_request/worker/v2/model_states/test_scoring.py
+    - tests/e2e/pull_request/worker/v2/sample/test_guided_decoding.py
+    - tests/e2e/pull_request/worker/v2/sample/test_gumbel_sampling.py
+    - tests/e2e/pull_request/worker/v2/sample/test_sampler.py
+    - tests/e2e/pull_request/worker/v2/sample/test_thinking_budget.py
+    - tests/e2e/pull_request/worker/v2/sample/test_trace_replay.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_dflash.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_eagle.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_extract_hidden_states.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_eagle_correctness.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_ngram_npu.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_suffix.py
+    - tests/e2e/pull_request/worker/v2/test_deepseek_mtp.py
+    - tests/e2e/pull_request/worker/v2/test_deepseek_v2_lite_w8a8_basic.py
+    - tests/e2e/pull_request/worker/v2/test_llama3_1_8b_eagle.py
+    - tests/e2e/pull_request/worker/v2/test_multi_instance.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_8B.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_8b_dflash.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_8b_draft_model.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_8b_dspark.py
+    - tests/e2e/pull_request/worker/v2/test_uva.py
+    - tests/e2e/pull_request/worker/v2/test_uva_prefix.py
+    - tests/e2e/pull_request/xlite/test_xlite.py
+  a3-2:
+    - tests/e2e/pull_request/attention/test_mla_prolog_head_padding.py
+    - tests/e2e/pull_request/compilation/test_aclgraph_capture_replay.py
+    - tests/e2e/pull_request/distributed/ec_transfer/test_disaggregated_encoder.py
+    - tests/e2e/pull_request/distributed/ec_transfer/test_ec_mooncake_encoder_output.py
+    - tests/e2e/pull_request/distributed/eplb/test_eplb_placement_export.py
+    - tests/e2e/pull_request/distributed/eplb/test_hixl_eplb_registration.py
+    - tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_kv_pool_accuracy.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_prefix_caching.py
+    - tests/e2e/pull_request/distributed/kv_transfer/sparse_kv_offload/test_sparse_kv_offload_lifecycle.py
+    - tests/e2e/pull_request/distributed/test_data_parallel.py
+    - tests/e2e/pull_request/distributed/test_group_coordinator_destroy_npu.py
+    - tests/e2e/pull_request/distributed/test_pipeline_parallel_pp2.py
+    - tests/e2e/pull_request/distributed/weight_transfer/consistency/test_moe_routing_replay.py
+    - tests/e2e/pull_request/distributed/weight_transfer/hccl/draft/test_deepseek_hccl.py
+    - tests/e2e/pull_request/distributed/weight_transfer/hccl/draft/test_qwen_hccl.py
+    - tests/e2e/pull_request/distributed/weight_transfer/hccl/target/test_qwen_hccl.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/draft/test_deepseek_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/draft/test_qwen_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_deepseek_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_deepseek_vision_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_glm_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_kimi_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_minimax_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_qwen_ipc.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_pause_device_idle.py
+    - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_weight_checker.py
+    - tests/e2e/pull_request/kv_offload/test_cpu_offloading_tp2.py
+    - tests/e2e/pull_request/lora/test_ilama_lora_tp2.py
+    - tests/e2e/pull_request/lora/test_llama32_lora_tp2.py
+    - tests/e2e/pull_request/lora/test_qwen35_4b_multi_lora_mtp_aclgraph.py
+    - tests/e2e/pull_request/lora/test_qwen35_densemodel_lora_tp.py
+    - tests/e2e/pull_request/lora/test_qwen3moe_lora.py
+    - tests/e2e/pull_request/models/test_gemma4.py
+    - tests/e2e/pull_request/models/test_qwen3_30b_a3b.py
+    - tests/e2e/pull_request/models/test_qwen3_5_35b_a3b_w8a8.py
+    - tests/e2e/pull_request/models/test_qwen3_6_27b_fia.py
+    - tests/e2e/pull_request/models/test_qwen3_8_27b_dense_sp.py
+    - tests/e2e/pull_request/models/test_qwen3_performance.py
+    - tests/e2e/pull_request/models/test_qwen3_vl_30b_a3b_instruct.py
+    - tests/e2e/pull_request/ops/fused_moe/test_deepseek_multistream_moe.py
+    - tests/e2e/pull_request/ops/fused_moe/test_shared_expert_dp.py
+    - tests/e2e/pull_request/ops/fused_moe/test_shared_expert_dp_graph.py
+    - tests/e2e/pull_request/ops/test_activation.py
+    - tests/e2e/pull_request/worker/v2/model_states/test_qwen3_embedding_mrv2.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_spec_decode.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_spec_decode_heavy.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_xpress.py
+    - tests/e2e/pull_request/worker/v2/test_data_parallel.py
+    - tests/e2e/pull_request/worker/v2/test_kvpp.py
+    - tests/e2e/pull_request/worker/v2/test_mamba_hybrid.py
+    - tests/e2e/pull_request/worker/v2/test_mamba_prefix_cache_hit.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_5_eagle3.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_6_dflash.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_6_dspark.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_6_mtp.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_8_dspine.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_8_lilicorr.py
+    - tests/e2e/pull_request/worker/v2/test_qwen3_8b_dspark_batch_sharded.py
+    - tests/e2e/pull_request/worker/v2/test_spec_decode_data_parallel_dp2.py
+    - tests/e2e/pull_request/xlite/test_xlite_parallel.py
+  a3-2-ops:
+    - tests/e2e/pull_request/two_card/ops/test_attn_res_fwd.py
+    - tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py
+    - tests/e2e/pull_request/two_card/ops/test_bgmv_shrink.py
+    - tests/e2e/pull_request/two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py
+    - tests/e2e/pull_request/two_card/ops/test_dequant_swiglu_quant.py
+    - tests/e2e/pull_request/two_card/ops/test_inplace_partial_rotary_mul.py
+    - tests/e2e/pull_request/two_card/ops/test_moe_gating_top_k_hash.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_bad_words.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_batch_memcpy.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_bincount.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_chunk_gated_delta_rule.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_clear_ssm_states.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_compressor_triton.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_compute_slot_mapping.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_compute_token_logprobs.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_compute_topk_logprobs.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_dflash_candidate_sampler.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_fused_gdn_gating.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_gdn_prepare.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_glm5next_output_writeback.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_glm5next_state_gather_npu.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_kda_state_copy_triton.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_l2norm.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_log_softmax.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_lora_linear.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_mamba_state_index.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_min_p.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_mrope_vit_setup.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_muls_add.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_mxfp_k_scale_scatter.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_penality.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_qsa_rmsnorm_mrope.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_qsa.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_rejection_sample_v2.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_resample.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_rms_norm.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_temperature.py
+  a3-4:
+    - tests/e2e/pull_request/attention/context_parallel/test_accuracy_v2.py
+    - tests/e2e/pull_request/attention/context_parallel/test_deepseek_v4.py
+    - tests/e2e/pull_request/attention/context_parallel/test_deepseek_v4_pool.py
+    - tests/e2e/pull_request/compilation/test_graph_mode.py
+    - tests/e2e/pull_request/distributed/ec_transfer/test_ec_mooncake_cross_encoder_store.py
+    - tests/e2e/pull_request/distributed/eplb/test_qwen3_mrv2_eplb.py
+    - tests/e2e/pull_request/distributed/test_pipeline_parallel_dp2pp2.py
+    - tests/e2e/pull_request/distributed/test_sequence_parallel_linear.py
+    - tests/e2e/pull_request/distributed/weight_transfer/consistency/batch_invariant/test_qwen.py
+    - tests/e2e/pull_request/distributed/weight_transfer/test_sparse_hccl_checkpoint.py
+    - tests/e2e/pull_request/models/test_deepseek_v3_2_w8a8_pruning.py
+    - tests/e2e/pull_request/models/test_deepseek_v4.py
+    - tests/e2e/pull_request/models/test_glm5_3_flash.py
+    - tests/e2e/pull_request/models/test_kimi_k3.py
+    - tests/e2e/pull_request/models/test_minimax_m3.py
+    - tests/e2e/pull_request/models/test_qwen38_pd_pool.py
+    - tests/e2e/pull_request/models/test_qwen3_5.py
+    - tests/e2e/pull_request/models/test_qwen3_next.py
+    - tests/e2e/pull_request/models/test_qwen3_next_w8a8.py
+    - tests/e2e/pull_request/ops/triton/gdn/test_qwen_gdn_recoverssm.py
+    - tests/e2e/pull_request/worker/sentinel/test_fault_tolerance_e2e.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_dspark_deepseekv4.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_qwen3_next.py
+    - tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_step3p5.py
+    - tests/e2e/pull_request/worker/v2/test_deepseek_v4.py
+    - tests/e2e/pull_request/worker/v2/test_kimi_k3.py
+    - tests/e2e/pull_request/worker/v2/test_kvpp_pd.py
+    - tests/e2e/pull_request/worker/v2/test_kvpp_pp.py
+    - tests/e2e/pull_request/worker/v2/test_qwen35_pp_mtp.py
+    - tests/e2e/pull_request/worker/v2/test_qwen38_pp_mtp_prefix_cache.py
+    - tests/e2e/pull_request/worker/v2/test_spec_decode_data_parallel_dp2tp2.py
+    - tests/e2e/pull_request/worker/v2/test_spec_pp_accuracy.py
+  a5-4:
+    - tests/e2e/pull_request/attention/test_flash_attn_precision.py
+    - tests/e2e/pull_request/attention/test_mla_fp8_decode_layout_a5.py
+    - tests/e2e/pull_request/compilation/test_qli_metadata_a5.py
+    - tests/e2e/pull_request/distributed/expert_transfer/test_expert_offload_a5.py
+    - tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_step5_ipc.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_attention.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_integration.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_prefill_staging.py
+    - tests/e2e/pull_request/models/test_engram_registration_performance.py
+    - tests/e2e/pull_request/models/test_glm5_3_flash_hif8.py
+    - tests/e2e/pull_request/models/test_glm5_3_flash_pd.py
+    - tests/e2e/pull_request/models/test_mistral_large4.py
+    - tests/e2e/pull_request/models/test_mistral_large4_tp2.py
+    - tests/e2e/pull_request/models/test_muse_glimmer.py
+    - tests/e2e/pull_request/models/test_qwen4_resident_fp8_ple.py
+    - tests/e2e/pull_request/ops/test_swiglu_mx_quant.py
+    - tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py

@@ -21,10 +21,11 @@
 #                        runner_label.json and controls how many
 #                        load-balanced groups are created for each bucket.
 #
-# Per-file e2e runner assignment lives in ``e2e_runners.yaml`` (the e2e tree
-# mirrors the vllm_ascend/ source layout, so runners cannot be derived from
-# paths). Per-file estimated execution times live in ``estimated_times.yaml``
-# so routing- and timing-only updates do not force the full PR suite.
+# E2E runner assignment lives in ``e2e_runners.yaml``, grouped by partition
+# (the e2e tree mirrors the vllm_ascend/ source layout, so runners cannot be
+# derived from paths). Per-file estimated execution times live in
+# ``estimated_times.yaml`` so routing- and timing-only updates do not force
+# the full PR suite.
 #
 # A3 scheduling policy: accuracy and model E2E tests run on the dedicated 560T
 # labels (``linux-aarch64-a3-800i-N``). The generic ``linux-aarch64-a3-2``
@@ -44,7 +45,7 @@ curated_tests:
   # runs (selection_mode.py mode "smoke") to exercise selection, routing,
   # runner allocation, execution and gate reporting end to end. Keep it at
   # one file per lane: the point is machinery health, not coverage. The E2E
-  # file must route to the default pools (one_card -> a2-1), not to A5.
+  # file must route to the default pool (a2-1), not to A5.
   smoke:
     - tests/ut/config/test_ascend_config.py
     - tests/e2e/pull_request/quantization/test_linear_quantization.py

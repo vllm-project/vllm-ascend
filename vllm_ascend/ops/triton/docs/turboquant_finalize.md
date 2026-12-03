@@ -70,7 +70,7 @@ The existing operator tests use the production width of 256 code bytes and a 258
 - Random code bytes and finite norms for `R=1, 17, 513`: code bytes compare exactly; decoded FP16 scales compare with `rtol=0.001, atol=0` to account for reduction rounding.
 - CPU unit coverage for transform compatibility, packed layout, norm correction, and zero input rows. CPU tests do not execute the Triton kernel.
 
-The existing NPU suite is in the one-card PR directory. This documentation change does not relocate or add tests.
+This documentation change does not relocate or add tests.
 
 ```bash
 pytest -sv tests/e2e/pull_request/quantization/methods/kv_cache/turboquant/test_turboquant_finalize.py

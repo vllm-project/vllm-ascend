@@ -15,7 +15,7 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](../
 
 **Adding a test file — update the CI metadata in the same PR:**
 
-- Every new file under `tests/e2e/pull_request/` needs a routing entry in the per-file manifest [`.github/workflows/scripts/e2e_runners.yaml`](../.github/workflows/scripts/e2e_runners.yaml), mapping the file path to a logical partition (`a2-1`, `a3-2`, `a3-4`, `a5-4`, `310p-1`, `310p-2`, `310p-4`). Without the entry, the `select-tests` job fails its configuration check.
+- Every new file under `tests/e2e/pull_request/` must be listed in the matching partition block (`a2-1`, `a3-2`, `a3-4`, `a5-4`, `310p-1`, `310p-2`, `310p-4`) of [`.github/workflows/configs/e2e_runners.yaml`](../.github/workflows/configs/e2e_runners.yaml). The test tree mirrors the `vllm_ascend/` source layout, so the runner (chip type + card count) is declared by the block a file is listed in, not derived from the path. Without an entry (or with the file listed in two blocks), the `select-tests` job fails.
 - Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/configs/estimated_times.yaml`](../.github/workflows/configs/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
 - A test that only runs on A5 (Ascend 950) declares `a5-4` in the manifest. To also include it in the curated A5 suite, append its file path to `curated_tests.a5` in [`.github/workflows/configs/test_config.yaml`](../.github/workflows/configs/test_config.yaml).
 - A new file under `tests/ut/` needs no entry anywhere.

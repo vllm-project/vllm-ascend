@@ -180,5 +180,6 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_q
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_mixed_fp8.py
 ```
 
-The same FP8-query tests are exposed to A5 PR CI through
-`tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache_fp8_a5.py`.
+The same FP8-query tests run in PR CI through
+`tests/e2e/pull_request/attention/test_minimax_qknorm_rope_cache.py`; the FP8
+cases require A5 and skip on other chips.

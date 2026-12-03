@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from tests.e2e.pull_request.one_card.test_minimax_qknorm_rope_cache import (
+from tests.e2e.pull_request.attention.test_minimax_qknorm_rope_cache import (
     isolated_fused_kernel,  # noqa: F401
     jit_variant_count,
     make_compile_case,

@@ -57,11 +57,13 @@ The PR author, or any user with triage permission or above (`triage`, `write`,
 repository, can post the `/ci e2e` command. Anyone else gets a bot error reply
 and must ask someone authorized to post it.
 
+## Runner routing
+
 The workflow routes each test file to the correct hardware runner via the
-per-file manifest
-`.github/workflows/scripts/e2e_runners.yaml`.
-Each entry maps a test file to a logical partition, which selects an exact
-runner label from `runner_label.json`:
+manifest
+`.github/workflows/configs/e2e_runners.yaml`.
+Each partition block lists the test files routed to it, and the partition
+selects an exact runner label from `runner_label.json`:
 
 | Partition | Hardware | Runner |
 |---|---|---|
@@ -98,8 +100,8 @@ suffix; their runner is declared in the manifest like every other test:
 tests/e2e/pull_request/_310p/            # 310P tests (x1 / x2 / x4 per manifest)
 ```
 
-Which runner a given path runs on is declared in the per-file manifest
-`.github/workflows/scripts/e2e_runners.yaml`. The canonical routing table lives in
+Which runner a given path runs on is declared in the runner manifest
+`.github/workflows/configs/e2e_runners.yaml`. The canonical routing table lives in
 [Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
 
 ## Comparison with PR-Selected Tests
@@ -147,7 +149,7 @@ latest commit.
 **Tests ran on the wrong hardware.**
 
 - Check that the path points to an existing test file under `tests/e2e/pull_request/`.
-  Every test file must have an entry in `.github/workflows/scripts/e2e_runners.yaml`;
+  Every test file must have an entry in `.github/workflows/configs/e2e_runners.yaml`;
   files without a manifest entry are rejected. If no path remains after filtering,
   the run fails with `No valid test paths matched`.
 

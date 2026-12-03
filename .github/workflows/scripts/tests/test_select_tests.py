@@ -2,7 +2,7 @@
 # Copyright (c) 2026 vLLM Ascend contributors.
 # Licensed under the Apache License, Version 2.0.
 #
-"""Unit tests for the output-safety guard in select_tests.py."""
+"""Unit tests for select_tests.py: output-safety guard and manifest loading."""
 
 import json
 
@@ -73,7 +73,7 @@ class TestManifestCompletenessGuard:
     def _write_manifest(root, entries):
         manifest = root / ".github" / "workflows" / "configs" / "e2e_runners.yaml"
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        lines = ["e2e_runners:"] + [f"  {e}: a2-1" for e in entries]
+        lines = ["e2e_runners:", "  a2-1:"] + [f"    - {e}" for e in entries]
         manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return manifest
 
@@ -120,3 +120,38 @@ class TestManifestCompletenessGuard:
         monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
         select_tests._load_e2e_runners(manifest)
         select_tests._check_manifest_completeness(manifest)
+
+
+class TestLoadE2eRunners:
+    def test_expands_partition_blocks_into_path_lookup(self, tmp_path):
+        manifest = tmp_path / "e2e_runners.yaml"
+        manifest.write_text(
+            "e2e_runners:\n"
+            "  a2-1:\n"
+            "    - tests/e2e/pull_request/ops/test_a.py\n"
+            "  a3-4:\n"
+            "    - tests/e2e/pull_request/ops/test_b.py\n"
+            "    - tests/e2e/pull_request/ops/test_c.py\n",
+            encoding="utf-8",
+        )
+        select_tests._load_e2e_runners(manifest)
+        assert select_tests._E2E_RUNNERS == {
+            "tests/e2e/pull_request/ops/test_a.py": "a2-1",
+            "tests/e2e/pull_request/ops/test_b.py": "a3-4",
+            "tests/e2e/pull_request/ops/test_c.py": "a3-4",
+        }
+
+    def test_rejects_file_listed_in_two_blocks(self, tmp_path):
+        # A plain path->partition mapping silently overwrote duplicate YAML
+        # keys; the grouped format must reject a file routed twice instead.
+        manifest = tmp_path / "e2e_runners.yaml"
+        manifest.write_text(
+            "e2e_runners:\n"
+            "  a2-1:\n"
+            "    - tests/e2e/pull_request/ops/test_a.py\n"
+            "  a3-4:\n"
+            "    - tests/e2e/pull_request/ops/test_a.py\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="more than one partition block"):
+            select_tests._load_e2e_runners(manifest)

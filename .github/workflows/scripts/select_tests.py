@@ -30,7 +30,7 @@ Test selection is driven by the coverage/AST based precision testing pipeline
   comment. Each path is routed directly to the appropriate runner.
 
 - ``--all-tests``: Full-suite mode. Scans ``tests/ut`` (routed to the CPU
-  runner) and ``tests/e2e/pull_request`` (routed by the per-file runner
+  runner) and ``tests/e2e/pull_request`` (routed by the runner
   manifest). Used for full-suite runs and scheduled full scans.
 
 - ``--curated``: Curated-suite mode. Reads the named test list from
@@ -44,11 +44,12 @@ Pipeline (all modes):
   5. Partition  -- select exact runner labels and split groups by estimated time.
   6. Output     -- write test_groups / has_tests / matched_modules.
 
-Routing is driven by ``e2e_runners.yaml``: a per-file manifest mapping every
-test under ``tests/e2e/pull_request/`` to a logical partition key. Each entry
-in ``configs/test_config.yaml`` ``partition:`` selects an exact label from
-runner_label.json and defines the number of load-balanced groups. Per-file
-estimated times come from ``estimated_times.yaml``.
+Routing is driven by ``e2e_runners.yaml``: a manifest grouping every test
+under ``tests/e2e/pull_request/`` into partition blocks (partition key ->
+list of test files). Each entry in ``configs/test_config.yaml`` ``partition:``
+selects an exact label from runner_label.json and defines the number of
+load-balanced groups. Per-file estimated times come from
+``configs/estimated_times.yaml``.
 See ``configs/test_config.yaml`` for details.
 """
 
@@ -68,7 +69,7 @@ import yaml
 _SCRIPT_DIR = Path(__file__).parent
 _CONFIG_PATH = _SCRIPT_DIR.parent / "configs" / "test_config.yaml"
 _RUNNER_LABEL_PATH = _SCRIPT_DIR.parent / "configs" / "runner_label.json"
-_E2E_RUNNERS_PATH = _SCRIPT_DIR / "e2e_runners.yaml"
+_E2E_RUNNERS_PATH = _SCRIPT_DIR.parent / "configs" / "e2e_runners.yaml"
 
 
 class NpuType(str, Enum):
@@ -141,11 +142,13 @@ _E2E_RUNNERS: dict[str, PartitionKey] = {}
 
 
 def _load_e2e_runners(path: Path) -> None:
-    """Load the per-file runner manifest into ``_E2E_RUNNERS``.
+    """Expand the partition-grouped runner manifest into ``_E2E_RUNNERS``.
 
     The e2e test tree mirrors the ``vllm_ascend/`` source layout, so the
     runner (chip type + card count) cannot be derived from the path; it is
-    declared per file in ``e2e_runners.yaml`` (top-level key ``e2e_runners:``).
+    declared in ``e2e_runners.yaml`` (top-level key ``e2e_runners:``), which
+    maps each partition key to the list of test files routed to it. A file
+    listed in two blocks is rejected instead of silently overriding.
     A missing file is treated as an empty mapping so callers that pass a
     temporary ``--config`` without a sibling manifest still work.
     """
@@ -156,11 +159,17 @@ def _load_e2e_runners(path: Path) -> None:
     meta = yaml.safe_load(path.read_text()) or {}
     raw = meta.get("e2e_runners", {}) or {}
     if not isinstance(raw, dict):
-        raise ValueError("e2e_runners must be a mapping of test file paths to partition keys")
-    for file_path, partition_key in raw.items():
-        if not isinstance(file_path, str) or not isinstance(partition_key, str):
-            raise ValueError("e2e_runners entries must map file path strings to partition key strings")
-        _E2E_RUNNERS[_as_posix_path(file_path)] = partition_key
+        raise ValueError("e2e_runners must be a mapping of partition keys to test file lists")
+    for partition_key, file_paths in raw.items():
+        if not isinstance(partition_key, str) or not isinstance(file_paths, list):
+            raise ValueError("e2e_runners entries must map partition key strings to lists of file paths")
+        for file_path in file_paths:
+            if not isinstance(file_path, str):
+                raise ValueError("e2e_runners file lists must contain file path strings")
+            file_path = _as_posix_path(file_path)
+            if file_path in _E2E_RUNNERS:
+                raise ValueError(f"e2e_runners lists {file_path!r} in more than one partition block")
+            _E2E_RUNNERS[file_path] = partition_key
 
 
 def _check_manifest_completeness(e2e_runners_path: Path) -> None:

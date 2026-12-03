@@ -14,7 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-# Run `pytest tests/e2e/pull_request/two_card/spec_decode/test_spec_decode_heavy.py`.
+# Run `pytest tests/e2e/pull_request/worker/v2/spec_decode/test_spec_decode_heavy.py`.
 #
 # Heavyweight spec-decode cases (dspark / MoE-MTP hang / VWN / sliding
 # window). Split from test_spec_decode.py so the two file-level targets can

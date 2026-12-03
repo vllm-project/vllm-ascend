@@ -17,7 +17,7 @@
 #
 """Qwen3.6-35B-A3B BF16 DFLASH acceptance on MRV2 over two NPUs.
 
-Run "pytest tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py".
+Run "pytest tests/e2e/pull_request/worker/v2/test_qwen3_6_dflash.py".
 """
 
 import os

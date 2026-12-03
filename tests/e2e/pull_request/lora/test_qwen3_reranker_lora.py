@@ -1,6 +1,6 @@
-from pathlib import Path
-
 from vllm import LLM
+
+from tests.e2e.assets import ASSETS_ROOT
 
 model_name = "Qwen/Qwen3-Reranker-0.6B"
 
@@ -42,9 +42,7 @@ def get_llm() -> LLM:
 def test_reranker_models_lora():
     # Load the Jinja template for formatting query-document pairs
     # The template ensures proper formatting for the reranker model
-    template_home = Path(__file__).parents[1] / "pooling" / "template"
-    template_path = "qwen3_reranker.jinja"
-    chat_template = (template_home / template_path).read_text()
+    chat_template = (ASSETS_ROOT / "qwen3_reranker.jinja").read_text()
 
     # Sample queries for testing the reranker
     queries = [

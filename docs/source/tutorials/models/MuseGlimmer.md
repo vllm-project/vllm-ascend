@@ -267,7 +267,7 @@ generated tokens.
 ```bash
 # Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
 MUSE_GLIMMER_MODEL_PATH="<YOUR_MODEL_PATH>" python -m pytest -q \
-    tests/e2e/pull_request/four_card/test_muse_glimmer.py
+    tests/e2e/pull_request/models/test_muse_glimmer.py
 ```
 
 Expect two passing tests. The multimodal regression checks text, two images and two videos with opposite color order. For dataset-level evaluation, see [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md).

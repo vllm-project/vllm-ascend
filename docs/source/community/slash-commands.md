@@ -6,7 +6,7 @@ vLLM Ascend supports slash commands in pull request and issue comments to trigge
 
 ### /ci e2e
 
-Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the per-file runner manifest (`.github/workflows/scripts/e2e_runners.yaml`). Requires one of the `ready-precise` or `main2main` labels on the PR.
+Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the runner manifest (`.github/workflows/configs/e2e_runners.yaml`). Requires one of the `ready-precise` or `main2main` labels on the PR.
 
 **Examples:**
 
@@ -23,7 +23,7 @@ Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically 
 
 **Routing rules**: the test tree mirrors the `vllm_ascend/` source layout; each
 test file's runner (chip type + card count) is declared in
-`.github/workflows/scripts/e2e_runners.yaml` (e.g. `a2-1`, `a3-2`, `a3-4`,
+`.github/workflows/configs/e2e_runners.yaml` (e.g. `a2-1`, `a3-2`, `a3-4`,
 `a5-4`, `310p-1`, `310p-2`, `310p-4`).
 
 > Only test paths under `tests/e2e/pull_request/` are supported. Tests in `tests/e2e/nightly/`, `tests/e2e/models/`, or `tests/e2e/doctests/` are not accepted by `/ci e2e`. Use `/ci nightly` for nightly tests.

@@ -17,7 +17,7 @@
 """
 Data parallel inference with Model Runner V2.
 
-Run `pytest -sv tests/e2e/pull_request/two_card/model_runner_v2/test_data_parallel.py`.
+Run `pytest -sv tests/e2e/pull_request/worker/v2/test_data_parallel.py`.
 """
 
 import pytest

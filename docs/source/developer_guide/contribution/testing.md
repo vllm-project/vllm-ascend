@@ -61,11 +61,8 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
 
     ```bash
     cd /vllm-workspace/vllm-ascend/
-    # Run all tests in a feature directory
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/attention/
-
     # Run a certain test script
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/attention/test_mla_precision.py
 
     # Run a certain case in test script
     VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py::test_qwen3_dense_graph_mode
@@ -85,7 +82,12 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
     VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_eplb
     ```
 
-For an offline inference example, see [`test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py).
+A feature directory can mix single-card and multi-card tests: routing is per
+file, declared in `.github/workflows/configs/e2e_runners.yaml`. Running a whole
+directory on one host only works when every file in it matches that host's
+card count, so prefer explicit files or check the manifest first.
+
+For an offline inference example, see `tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py`.
 
 The nightly operator tests under `tests/e2e/nightly/single_node/ops/` run the same way:
 
@@ -115,10 +117,10 @@ and name it `test_*.py`. CI picks it up from the test tree.
 
 Then register it in the CI metadata, in the same pull request:
 
-- **Every new file under `tests/e2e/pull_request/`** needs a routing entry in
-  [`.github/workflows/scripts/e2e_runners.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/e2e_runners.yaml), mapping the
-  file path to a logical partition such as `a2-1`, `a3-2`, `a3-4`, `a5-4`,
-  `310p-1`, `310p-2` or `310p-4`. Without the entry the `select-tests` job fails its configuration check.
+- **Every new file under `tests/e2e/pull_request/`** must be listed in the
+  matching partition block of [`.github/workflows/configs/e2e_runners.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/e2e_runners.yaml),
+  such as `a2-1`, `a3-2`, `a3-4`, `a5-4`, `310p-1`, `310p-2` or `310p-4`.
+  Without an entry (or with the file listed in two blocks) the `select-tests` job fails its configuration check.
 - **Every new file under `tests/e2e/pull_request/`** also needs one line under `estimated_times:` in [`.github/workflows/configs/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/estimated_times.yaml). The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
 - **A test that runs only on A5 (Ascend 950)** declares `a5-4` in the manifest. To also include it in the curated A5 suite, append its file path to `curated_tests.a5` in [`.github/workflows/configs/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/test_config.yaml).
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
@@ -135,7 +137,7 @@ python3 .github/workflows/scripts/select_tests.py --all-tests
 ```
 
 The partition-to-runner mapping is listed in
-[Run E2E tests on a PR](./e2e_ci_test.md#test-path-reference).
+[Run E2E tests on a PR](./e2e_ci_test.md#runner-routing).
 
 ### Use a reduced-layer model
 

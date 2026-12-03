@@ -84,7 +84,6 @@ estimated_times:
   tests/e2e/pull_request/kv_offload/test_cpu_offloading.py: 250
   tests/e2e/pull_request/distributed/ec_transfer/test_ec_cpu_offload.py: 280
   tests/e2e/pull_request/model_executor/offloader/test_cpu_weight_offload.py: 600
-  tests/e2e/pull_request/one_card/test_decoder_replay.py: 60
   tests/e2e/pull_request/compilation/test_routing_ids_graph_refresh.py: 40
   tests/e2e/pull_request/ops/triton/fla/test_fla_lazy_imports.py: 100
   tests/e2e/pull_request/attention/test_gdn_block_packed_states.py: 90
@@ -94,7 +93,6 @@ estimated_times:
   tests/e2e/pull_request/ops/triton/test_trace_replay.py: 30
   tests/e2e/pull_request/worker/v2/sample/test_guided_decoding.py: 270
   tests/e2e/pull_request/models/test_minicpm.py: 210
-  tests/e2e/pull_request/one_card/test_minimax_m3_sparse_attn.py: 440
   tests/e2e/pull_request/attention/test_minimax_qknorm_rope_cache.py: 170
   tests/e2e/pull_request/worker/v2/test_multi_instance.py: 180
   tests/e2e/pull_request/ops/fused_moe/test_multistream_overlap_shared_expert.py: 270
@@ -176,7 +174,6 @@ estimated_times:
   tests/e2e/pull_request/_310p/test_moe_model_tp4_310p.py: 400
   tests/e2e/pull_request/attention/context_parallel/test_accuracy_v2.py: 1410
   tests/e2e/pull_request/attention/context_parallel/test_deepseek_v4.py: 810
-  tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
   tests/e2e/pull_request/worker/v2/test_deepseek_v4.py: 1630
   tests/e2e/pull_request/worker/v2/test_qwen35_pp_mtp.py: 340
   tests/e2e/pull_request/worker/v2/test_qwen38_pp_mtp_prefix_cache.py: 990
@@ -194,7 +191,6 @@ estimated_times:
   tests/e2e/pull_request/models/test_deepseek_v4.py: 930
   tests/e2e/pull_request/distributed/test_pipeline_parallel_dp2pp2.py: 320
   tests/e2e/pull_request/models/test_qwen3_5.py: 450
-  tests/e2e/pull_request/four_card/lora/test_qwen35_27b_multi_lora_mtp_eager.py: 1200
   tests/e2e/pull_request/models/test_qwen3_next.py: 390
   tests/e2e/pull_request/models/test_qwen3_next_w8a8.py: 240
   tests/e2e/pull_request/compilation/test_graph_mode.py: 480
@@ -219,7 +215,6 @@ estimated_times:
   tests/e2e/pull_request/attention/test_gdn_layerwise_kv.py: 70
   tests/e2e/pull_request/ops/test_activation.py: 40
   tests/e2e/pull_request/distributed/eplb/test_eplb_placement_export.py: 50
-  tests/e2e/pull_request/two_card/test_kimi_kda_fused_norm_gate.py: 80
   tests/e2e/pull_request/quantization/test_linear_quantization.py: 50
   tests/e2e/pull_request/worker/v2/sample/test_gumbel_sampling.py: 200
   tests/e2e/pull_request/worker/v2/sample/test_thinking_budget.py: 60

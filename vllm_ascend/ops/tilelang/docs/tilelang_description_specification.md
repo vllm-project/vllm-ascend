@@ -65,4 +65,4 @@ pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py
 
 Show one representative input from a production caller, the selected implementation and the expected output or state update. Link the operator test that checks this case. If the operator can decline a call, give an input that takes the fallback and explain which condition changed.
 
-For the default launcher, see [TileLang JIT warmup on Ascend](../../../../docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md) and the [CopyKernel and MatmulKernel integration tests](../../../../tests/e2e/pull_request/one_card/test_tilelang_integration.py).
+For the default launcher, see [TileLang JIT warmup on Ascend](../../../../docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md) and the [CopyKernel and MatmulKernel integration tests](../../../../tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py).
