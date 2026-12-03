@@ -59,9 +59,12 @@ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
-    # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
-    if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
+    # GS32 and grouped_matmul_swiglu_quant_v2 consume per-expert counts;
+    # other MC2 grouped-matmul paths retain prefix sums.
+    if (
+        token_dispatch_input.quant.quant_type == QuantType.VQ2A8
+        or token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu
+    ):
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
 
@@ -177,7 +180,9 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # NOTE: quant_mode differs by quant feature:
         # - Legacy int communication quantization uses quant_mode=2.
         # - A5 MXFP communication uses quant_mode=4.
-        if comm_quant_mode is not None:
+        if token_dispatch_input.quant.quant_type == QuantType.VQ2A8:
+            quant_mode = 4
+        elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
         elif token_dispatch_input.quant.dispatch_with_quant:
             quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp else 2
@@ -216,10 +221,12 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
                 }
             )
         # Only dispatch-enabled MXFP paths pass y_dtype through MC2.
-        if (
-            self.need_shared_expert_args
-            and (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
-            and token_dispatch_input.quant.dispatch_with_quant
+        if self.need_shared_expert_args and (
+            token_dispatch_input.quant.quant_type == QuantType.VQ2A8
+            or (
+                (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
+                and token_dispatch_input.quant.dispatch_with_quant
+            )
         ):
             y_dtype = torch.float8_e4m3fn
             if (
@@ -304,7 +311,10 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         #   to that value regardless of quant_type
         # - A5 MXFP communication uses quant_mode=4 only for W8A8MXFP currently.
         combine_quant_mode = get_ascend_config().combine_quant_mode
-        if combine_quant_mode:
+        if quant_type == QuantType.VQ2A8:
+            # GS32 writes BF16 even when dispatch used MXFP8.
+            quant_mode = 0
+        elif combine_quant_mode:
             quant_mode = combine_quant_mode
         elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
@@ -330,7 +340,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = combine_metadata.mc2_mask
 
-        if combine_metadata.quant.dispatch_with_quant:
+        if combine_metadata.quant.dispatch_with_quant or quant_type == QuantType.VQ2A8:
             tp_recv_counts = torch.empty(1, dtype=torch.int32, device=hidden_states.device)
 
         stage3_kwargs = {
@@ -456,6 +466,23 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
+
+        # init_routing leaves stale padding. Ordinary GMM/DSpark paths need it
+        # cleared before activation. GS32 explicitly masks these rows while
+        # quantizing and defines output padding itself, so this pass is redundant.
+        # Read the capability from this invocation: target and draft may share
+        # a dispatcher without sharing their MLP's padding contract.
+        if not token_dispatch_input.mlp_ignores_dispatch_padding:
+            _pad_mask = (
+                torch.arange(sorted_hidden_states.shape[0], device=sorted_hidden_states.device) >= expert_tokens.sum()
+            )
+            # Scalar masked_fill rejects fp8 (161002). A uint8 view avoids that
+            # dtype limitation and keeps the operation device-only in graphs.
+            if sorted_hidden_states.dtype == torch.float8_e4m3fn:
+                _keep = (~_pad_mask).to(torch.uint8).unsqueeze(-1)
+                sorted_hidden_states = (sorted_hidden_states.view(torch.uint8) * _keep).view(torch.float8_e4m3fn)
+            else:
+                sorted_hidden_states.masked_fill_(_pad_mask.unsqueeze(-1), 0)
 
         return MoETokenDispatchOutput(
             hidden_states=sorted_hidden_states,

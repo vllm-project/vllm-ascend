@@ -14,6 +14,8 @@
 #
 from __future__ import annotations
 
+import json
+import logging
 import sys
 import weakref
 from contextlib import contextmanager
@@ -310,6 +312,33 @@ def test_same_hccl_group_reuses_device_pg_once(module_env):
     assert len(hccl_calls) == 1
     assert len(gloo_calls) == 2
     assert first.device_group is second.device_group
+
+
+def test_startup_records_creation_reuse_options_and_device_without_extra_groups(module_env, caplog):
+    with caplog.at_level(logging.INFO):
+        _make_group(module_env, group_name="tp")
+        _make_group(module_env, group_name="ep")
+    records = [
+        json.loads(row.message.split("ASCEND_HCCL_PG ", 1)[1])
+        for row in caplog.records
+        if "ASCEND_HCCL_PG " in row.message
+    ]
+    assert [row["action"] for row in records] == ["create_begin", "created", "bind_device", "reused", "bind_device"]
+    assert records[0]["options"]["hccl_config"] == "{'hccl_buffer_size': 200}"
+    assert records[0]["ranks"] == [0, 1] and records[0]["rank"] == 0
+    assert records[1]["handle"] == records[3]["handle"]
+    assert records[2]["device"] == "npu:0"
+    assert len(_calls_with_backend(module_env, "hccl")) == 1
+
+
+def test_failed_creation_logs_context_and_preserves_original_exception(module_env, monkeypatch, caplog):
+    error = RuntimeError("HCCL initialization failed")
+    monkeypatch.setattr(module_env.module, "_create_device_group", MagicMock(side_effect=error))
+    with pytest.raises(RuntimeError) as caught:
+        _make_group(module_env, group_name="tp")
+    assert caught.value is error
+    assert '"action": "acquire_failed"' in caplog.text
+    assert '"ranks": [0, 1]' in caplog.text
 
 
 def test_same_hccl_group_reuses_with_realistic_options_object(module_env):

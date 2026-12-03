@@ -1,0 +1,127 @@
+[INFO] Start profiling....
+E=8 M=131072 K=4096 N=4096 D=4096 warmup=10 test=100 variant=1
+workspaceSize=293601792
+min=47257.3us max=47806.6us mean=47491.5us std=131.094us
+iter 47656.5us
+iter 47314.1us
+iter 47512.4us
+iter 47642.3us
+iter 47465.6us
+iter 47806.6us
+iter 47568.1us
+iter 47395.1us
+iter 47378.8us
+iter 47443.1us
+iter 47637.2us
+iter 47535.2us
+iter 47336.9us
+iter 47547.9us
+iter 47530us
+iter 47528.2us
+iter 47301.9us
+iter 47439.3us
+iter 47566.6us
+iter 47365.7us
+iter 47327.9us
+iter 47377.5us
+iter 47402.2us
+iter 47415.2us
+iter 47603.6us
+iter 47681.9us
+iter 47394.1us
+iter 47576.2us
+iter 47476.7us
+iter 47723us
+iter 47544.8us
+iter 47640.8us
+iter 47777.7us
+iter 47394.1us
+iter 47257.3us
+iter 47574.2us
+iter 47683.3us
+iter 47436.6us
+iter 47310.6us
+iter 47418.6us
+iter 47305.5us
+iter 47484.9us
+iter 47379.8us
+iter 47613.7us
+iter 47341.1us
+iter 47281.7us
+iter 47656.1us
+iter 47449.5us
+iter 47312us
+iter 47500.6us
+iter 47294.4us
+iter 47533.2us
+iter 47616.8us
+iter 47258.9us
+iter 47532.4us
+iter 47382.4us
+iter 47412us
+iter 47376us
+iter 47507.9us
+iter 47418.4us
+iter 47688.8us
+iter 47649us
+iter 47596.3us
+iter 47368.6us
+iter 47578.7us
+iter 47651.6us
+iter 47695.4us
+iter 47694.9us
+iter 47661.6us
+iter 47541us
+iter 47569.1us
+iter 47494.4us
+iter 47512.2us
+iter 47508.1us
+iter 47328.9us
+iter 47607.6us
+iter 47311us
+iter 47634.9us
+iter 47396.9us
+iter 47447.7us
+iter 47392.2us
+iter 47618us
+iter 47479.9us
+iter 47311.9us
+iter 47295.9us
+iter 47639us
+iter 47304.8us
+iter 47471.7us
+iter 47591.4us
+iter 47607.7us
+iter 47386us
+iter 47340.6us
+iter 47575.4us
+iter 47585.5us
+iter 47599.9us
+iter 47350.8us
+iter 47492us
+iter 47590.4us
+iter 47532.5us
+iter 47404.8us
+[INFO] Start export data in PROF_000001_20261031094756995_00639249AHPEFCJH.
+Sat 31 Oct 2026 09:48:24 [WARNING] [MSVP] [642862] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 09:48:24 [INFO] [MSVP] [642862] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 09:48:24 [INFO] [MSVP] [642862] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 09:48:24 [INFO] [MSVP] [642862] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 09:48:24 [INFO] [MSVP] [642862] msprof_cpp_pipeline.py: Full C pipeline completed.
+Sat 31 Oct 2026 09:48:25 [WARNING] [MSVP] [642933] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 09:48:25 [INFO] [MSVP] [642933] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 09:48:25 [INFO] [MSVP] [642933] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 09:48:25 [INFO] [MSVP] [642933] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 09:48:25 [INFO] [MSVP] [642933] msprof_cpp_pipeline.py: Full C pipeline completed.
+[INFO] Export all data in PROF_000001_20261031094756995_00639249AHPEFCJH done.
+[INFO] Start query data in PROF_000001_20261031094756995_00639249AHPEFCJH.
+Sat 31 Oct 2026 09:48:26 [WARNING] [MSVP] [642950] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Job Info	Device ID	Dir Name	Collection Time           	Model ID	Iteration Number	Top Time Iteration	Rank ID	
+
+NA      	         	host    	2026-10-31 09:48:11.864369	N/A     	N/A             	N/A               	-1     	
+
+NA      	0        	device_0	2026-10-31 09:48:11.868646	N/A     	N/A             	N/A               	-1     	
+
+[INFO] Query all data in PROF_000001_20261031094756995_00639249AHPEFCJH done.
+[INFO] Profiling finished.
+[INFO] Process profiling data complete. Data is saved in /home/xxz/ops-transformer-master/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m128k_w2/prof/PROF_000001_20261031094756995_00639249AHPEFCJH

@@ -833,7 +833,20 @@ class NPUWorker(GPUWorker):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
-        self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        graph_memory = 0
+        graph_profiler = getattr(type(self.model_runner), "profile_graph_memory_for_kv_cache", None)
+        if graph_profiler is not None:
+            graph_memory = graph_profiler(self.model_runner)
+        if graph_memory:
+            self.graph_memory_estimate = graph_memory
+            logger.info(
+                "Automatic KV budget: %.2f GiB requested, %.2f GiB profiled non-KV, "
+                "%.2f GiB additional graph/metadata reserve.",
+                GiB(self.requested_memory),
+                GiB(self._profiled_non_kv_memory),
+                GiB(graph_memory),
+            )
+        self.available_kv_cache_memory_bytes = self.requested_memory - self._profiled_non_kv_memory - graph_memory
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1096,6 +1109,18 @@ class NPUWorker(GPUWorker):
             logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)
 
+        if (
+            self.model_config.quantization == "vq2a8"
+            and getattr(self.vllm_config.quant_config, "is_gs32", False)
+            and self.model_config.hf_text_config.model_type == "deepseek_v4"
+        ):
+            num_tokens = min(self.scheduler_config.max_num_batched_tokens, self.model_config.max_model_len)
+            # Every EP rank must execute this forward, including empty expert ranks.
+            with self.model_runner._gs32_prefill_warmup(num_tokens) as num_tokens:
+                logger.info("Warming up GS32 fresh prefill with %d tokens before graph capture.", num_tokens)
+                self.model_runner.warmup_gs32_prefill(num_tokens)
+            logger.info("GS32 fresh prefill warmup finished.")
+
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
         kernel_warmup(self)
@@ -1119,7 +1144,9 @@ class NPUWorker(GPUWorker):
                 profiled_non_kv_memory = (
                     self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
                 )
-            non_kv_memory = profiled_non_kv_memory + npugraph_memory_bytes
+            non_kv_memory = profiled_non_kv_memory + max(
+                npugraph_memory_bytes, getattr(self, "graph_memory_estimate", 0)
+            )
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer

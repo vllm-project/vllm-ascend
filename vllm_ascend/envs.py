@@ -80,6 +80,24 @@ env_variables: dict[str, Callable[[], Any]] = {
     # The path for HCCL library, it's used by pyhccl communicator backend. If
     # not set, the default value is libhccl.so.
     "HCCL_SO_PATH": lambda: os.getenv("HCCL_SO_PATH", None),
+    # The following existing CANN variables are read only for startup evidence.
+    # Defaults are None (unset); strings are preserved without choosing or
+    # validating CANN's version-dependent defaults/ranges. None are credentials.
+    # Comma-separated physical device IDs used by the runtime.
+    "ASCEND_RT_VISIBLE_DEVICES": lambda: os.getenv("ASCEND_RT_VISIBLE_DEVICES"),
+    # Operator package directory and colon-separated dynamic library paths.
+    "ASCEND_OPP_PATH": lambda: os.getenv("ASCEND_OPP_PATH"),
+    "LD_LIBRARY_PATH": lambda: os.getenv("LD_LIBRARY_PATH"),
+    # Communication expansion mode and buffer size (raw CANN option values).
+    "HCCL_OP_EXPANSION_MODE": lambda: os.getenv("HCCL_OP_EXPANSION_MODE"),
+    "HCCL_BUFFSIZE": lambda: os.getenv("HCCL_BUFFSIZE"),
+    # Transport switches, normally 0/1; validity is determined by CANN.
+    "HCCL_INTRA_ROCE_ENABLE": lambda: os.getenv("HCCL_INTRA_ROCE_ENABLE"),
+    "HCCL_INTRA_PCIE_ENABLE": lambda: os.getenv("HCCL_INTRA_PCIE_ENABLE"),
+    "HCCL_INTER_HCCS_DISABLE": lambda: os.getenv("HCCL_INTER_HCCS_DISABLE"),
+    # Socket interface selector and interface IP address.
+    "HCCL_SOCKET_IFNAME": lambda: os.getenv("HCCL_SOCKET_IFNAME"),
+    "HCCL_IF_IP": lambda: os.getenv("HCCL_IF_IP"),
     # The version of vllm is installed. This value is used for developers who
     # installed vllm from source locally. In this case, the version of vllm is
     # usually changed. For example, if the version of vllm is "0.9.0", but when
@@ -93,6 +111,25 @@ env_variables: dict[str, Callable[[], Any]] = {
 }
 
 # end-env-vars-definition
+
+
+def hccl_runtime_environment() -> dict[str, str | None]:
+    """Read only the allowlisted communication environment, without changing it."""
+    names = (
+        "ASCEND_HOME_PATH",
+        "ASCEND_OPP_PATH",
+        "ASCEND_RT_VISIBLE_DEVICES",
+        "LD_LIBRARY_PATH",
+        "HCCL_SO_PATH",
+        "HCCL_OP_EXPANSION_MODE",
+        "HCCL_BUFFSIZE",
+        "HCCL_INTRA_ROCE_ENABLE",
+        "HCCL_INTRA_PCIE_ENABLE",
+        "HCCL_INTER_HCCS_DISABLE",
+        "HCCL_SOCKET_IFNAME",
+        "HCCL_IF_IP",
+    )
+    return {name: env_variables[name]() for name in names}
 
 
 def __getattr__(name: str):

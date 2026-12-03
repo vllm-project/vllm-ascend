@@ -5,7 +5,8 @@ default_install_hook_types:
 default_stages:
   - pre-commit # Run locally
   - manual # Run in CI
-exclude: '^(\.agents|\.claude|\.gemini)/.*'
+# Imported CANN sources are checked by their pinned blob hashes, not reformatted.
+exclude: '^(\.agents|\.claude|\.gemini)/.*|^csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/|^csrc/gmm/common/op_api/gmm_tensor_storage_check\.h$|^csrc/common/include/op_host/tiling_base\.h$'
 
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -65,6 +66,12 @@ repos:
         
 - repo: local
   hooks:
+  - id: check-vq2a8-upstream
+    name: Verify pinned VQ2A8 operator sources
+    entry: python3 tools/check_vq2a8_upstream.py
+    language: python
+    pass_filenames: false
+    always_run: true
   - id: gitleaks-offline-scan
     name: Gitleaks Secret Scan(Local Binary)
     entry: .github/workflows/scripts/gitleaks.sh

@@ -655,6 +655,16 @@ class TestAscendConfig(TestBase):
         self.assertIn("flashkda", warned_text)
 
     @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_preserves_diagnostic_and_vq2a8_options(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        options = {"directory": "/tmp/vq2a8-diagnostics", "synchronize": False}
+        config.additional_config = {"vq2a8_diagnostics": options, "vq2a8_moe_comm_method": "allgather"}
+        self.assertIsNotNone(init_ascend_config(config))
+        self.assertEqual(config.additional_config["vq2a8_diagnostics"], options)
+        self.assertEqual(config.additional_config["vq2a8_moe_comm_method"], "allgather")
+
+    @_clean_up_ascend_config
     @patch("vllm_ascend.ascend_config.logger")
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_silent_triton_prefill_backend(self, mock_fix_incompatible_config, mock_logger):

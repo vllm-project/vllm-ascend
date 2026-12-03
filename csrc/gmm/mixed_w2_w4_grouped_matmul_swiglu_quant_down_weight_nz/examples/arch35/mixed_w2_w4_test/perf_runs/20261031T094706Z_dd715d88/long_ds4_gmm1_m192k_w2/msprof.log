@@ -1,0 +1,127 @@
+[INFO] Start profiling....
+E=8 M=196608 K=4096 N=4096 D=4096 warmup=10 test=100 variant=1
+workspaceSize=432013824
+min=68538.8us max=70852.1us mean=69196.5us std=254.721us
+iter 68712.2us
+iter 68743.8us
+iter 69223.5us
+iter 68861.5us
+iter 69009.2us
+iter 69202.1us
+iter 69029us
+iter 68970.7us
+iter 69085.7us
+iter 69080.6us
+iter 69364.4us
+iter 69251.7us
+iter 69394us
+iter 69225.8us
+iter 69700.4us
+iter 68538.8us
+iter 68971.3us
+iter 69210us
+iter 69091.6us
+iter 69113.4us
+iter 69444.9us
+iter 68576.2us
+iter 69057.7us
+iter 69124.8us
+iter 69347.6us
+iter 69116.3us
+iter 69291.6us
+iter 69249.2us
+iter 69127.4us
+iter 69145.1us
+iter 69142.7us
+iter 68562.3us
+iter 69196.2us
+iter 69123.8us
+iter 69158.6us
+iter 69073.7us
+iter 69100us
+iter 69360.1us
+iter 68902.5us
+iter 69322.8us
+iter 69138.6us
+iter 69285.9us
+iter 69252.8us
+iter 69280.8us
+iter 69250.4us
+iter 69079.6us
+iter 69189.9us
+iter 69302.6us
+iter 69130.6us
+iter 69119.5us
+iter 69074.2us
+iter 69236.4us
+iter 69275us
+iter 69104.4us
+iter 69273.4us
+iter 69218us
+iter 69190.8us
+iter 69111.4us
+iter 69281.6us
+iter 69211.9us
+iter 69240.6us
+iter 69304.6us
+iter 69244us
+iter 69265.5us
+iter 69281.2us
+iter 69271.4us
+iter 69231.7us
+iter 69258.1us
+iter 69190us
+iter 69253.3us
+iter 69274.7us
+iter 68993.3us
+iter 69016.6us
+iter 70852.1us
+iter 69130.3us
+iter 69264.4us
+iter 69266.8us
+iter 69281us
+iter 69087.9us
+iter 69130.3us
+iter 69269.4us
+iter 69534.3us
+iter 69221.6us
+iter 68852.4us
+iter 68997.8us
+iter 69240.9us
+iter 69261.1us
+iter 69184.5us
+iter 69139us
+iter 69359.3us
+iter 69374us
+iter 69246.7us
+iter 69245.7us
+iter 69473.8us
+iter 69591.4us
+iter 69514.2us
+iter 69221.4us
+iter 69085.4us
+iter 69177us
+iter 69615us
+[INFO] Start export data in PROF_000001_20261031095101714_00647624JAFCDJBC.
+Sat 31 Oct 2026 09:51:19 [WARNING] [MSVP] [652538] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 09:51:19 [INFO] [MSVP] [652538] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 09:51:19 [INFO] [MSVP] [652538] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 09:51:19 [INFO] [MSVP] [652538] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 09:51:19 [INFO] [MSVP] [652538] msprof_cpp_pipeline.py: Full C pipeline completed.
+Sat 31 Oct 2026 09:51:20 [WARNING] [MSVP] [652609] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 09:51:20 [INFO] [MSVP] [652609] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 09:51:20 [INFO] [MSVP] [652609] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 09:51:20 [INFO] [MSVP] [652609] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 09:51:20 [INFO] [MSVP] [652609] msprof_cpp_pipeline.py: Full C pipeline completed.
+[INFO] Export all data in PROF_000001_20261031095101714_00647624JAFCDJBC done.
+[INFO] Start query data in PROF_000001_20261031095101714_00647624JAFCDJBC.
+Sat 31 Oct 2026 09:51:21 [WARNING] [MSVP] [652622] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Job Info	Device ID	Dir Name	Collection Time           	Model ID	Iteration Number	Top Time Iteration	Rank ID	
+
+NA      	         	host    	2026-10-31 09:51:02.936691	N/A     	N/A             	N/A               	-1     	
+
+NA      	0        	device_0	2026-10-31 09:51:02.939643	N/A     	N/A             	N/A               	-1     	
+
+[INFO] Query all data in PROF_000001_20261031095101714_00647624JAFCDJBC done.
+[INFO] Profiling finished.
+[INFO] Process profiling data complete. Data is saved in /home/xxz/ops-transformer-master/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m192k_w2/prof/PROF_000001_20261031095101714_00647624JAFCDJBC

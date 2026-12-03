@@ -1,0 +1,2 @@
+# Original tau-bench environments, tasks and tools. Keep both evaluation targets on the same revision.
+tau-bench @ git+https://github.com/sierra-research/tau-bench@59a200c6d575d595120f1cb70fea53cef0632f6b

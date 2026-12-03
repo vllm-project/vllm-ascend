@@ -1,0 +1,480 @@
+{
+  "schema_version": 1,
+  "swiglu_variant": 0,
+  "output_file": "output.bin",
+  "precision": {
+    "rtol": 0.01,
+    "atol": 0.01,
+    "required_match_rate": 99.0
+  },
+  "cases": [
+    {
+      "name": "decode_ds4_up_gate_w4_g8_m1",
+      "suite": "smoke",
+      "k": 4096,
+      "n": 4096,
+      "d": 4096,
+      "group_list": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1234,
+      "swiglu_variant": 1
+    },
+    {
+      "name": "prefill_ds4_up_gate_w4_rnd",
+      "suite": "smoke",
+      "k": 4096,
+      "n": 4096,
+      "d": 4096,
+      "group_list": [
+        800,
+        400,
+        256,
+        256,
+        128,
+        128,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1235,
+      "swiglu_variant": 1
+    },
+    {
+      "name": "prefill_ds4_up_gate_w4_rnd2",
+      "suite": "smoke",
+      "k": 4096,
+      "n": 4096,
+      "d": 4096,
+      "group_list": [
+        512,
+        386,
+        255,
+        257,
+        128,
+        160,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1236,
+      "swiglu_variant": 1
+    },
+    {
+      "name": "decode_ds41_up_gate_w4_g8_m1",
+      "suite": "smoke",
+      "k": 5120,
+      "n": 4608,
+      "d": 5120,
+      "group_list": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1237,
+      "swiglu_variant": 1
+    },
+    {
+      "name": "prefill_ds41_up_gate_w4_m95",
+      "suite": "smoke",
+      "k": 5120,
+      "n": 4608,
+      "d": 5120,
+      "group_list": [
+        800,
+        400,
+        256,
+        256,
+        128,
+        128,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1238,
+      "swiglu_variant": 1
+    },
+    {
+      "name": "prefill_ds41_up_gate_w4_m96",
+      "suite": "smoke",
+      "k": 5120,
+      "n": 4608,
+      "d": 5120,
+      "group_list": [
+        512,
+        386,
+        255,
+        257,
+        128,
+        160,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1239,
+      "swiglu_variant": 1
+    },
+    {
+      "name": "decode_glm53_up_gate_w4_g8_m1",
+      "suite": "smoke",
+      "k": 6144,
+      "n": 4096,
+      "d": 6144,
+      "group_list": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1240,
+      "swiglu_variant": 0
+    },
+    {
+      "name": "prefill_glm53_up_gate_w4_m95",
+      "suite": "smoke",
+      "k": 6144,
+      "n": 4096,
+      "d": 6144,
+      "group_list": [
+        800,
+        400,
+        256,
+        256,
+        128,
+        128,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1241,
+      "swiglu_variant": 0
+    },
+    {
+      "name": "prefill_glm53_up_gate_w4_m96",
+      "suite": "smoke",
+      "k": 6144,
+      "n": 4096,
+      "d": 6144,
+      "group_list": [
+        512,
+        386,
+        255,
+        257,
+        128,
+        160,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1242,
+      "swiglu_variant": 0
+    },
+    {
+      "name": "decode_kimi_k3_up_gate_w4_g8_m1",
+      "suite": "smoke",
+      "k": 3584,
+      "n": 6144,
+      "d": 3584,
+      "group_list": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1243,
+      "swiglu_variant": 2
+    },
+    {
+      "name": "prefill_kimi_k3_up_gate_w4_m64",
+      "suite": "smoke",
+      "k": 3584,
+      "n": 6144,
+      "d": 3584,
+      "group_list": [
+        800,
+        400,
+        256,
+        256,
+        128,
+        128,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1244,
+      "swiglu_variant": 2
+    },
+    {
+      "name": "prefill_kimi_k3_up_gate_w4_m65",
+      "suite": "smoke",
+      "k": 3584,
+      "n": 6144,
+      "d": 3584,
+      "group_list": [
+        512,
+        386,
+        255,
+        257,
+        128,
+        160,
+        128,
+        32
+      ],
+      "gate_up_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "down_w4": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "seed": 1245,
+      "swiglu_variant": 2
+    }
+  ]
+}

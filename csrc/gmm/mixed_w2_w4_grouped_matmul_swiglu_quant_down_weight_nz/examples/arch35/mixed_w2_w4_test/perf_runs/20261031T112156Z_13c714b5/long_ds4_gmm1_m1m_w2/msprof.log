@@ -1,0 +1,127 @@
+[INFO] Start profiling....
+E=8 M=1048576 K=4096 N=4096 D=4096 warmup=10 test=100 variant=1
+workspaceSize=2231370240
+min=348446us max=361983us mean=356169us std=3052.74us
+iter 349776us
+iter 349498us
+iter 349609us
+iter 349499us
+iter 349439us
+iter 349523us
+iter 349554us
+iter 348446us
+iter 349284us
+iter 350173us
+iter 351283us
+iter 356399us
+iter 355432us
+iter 355124us
+iter 355555us
+iter 356933us
+iter 359048us
+iter 358227us
+iter 358496us
+iter 356426us
+iter 356296us
+iter 355577us
+iter 355793us
+iter 350797us
+iter 350725us
+iter 350762us
+iter 353633us
+iter 349742us
+iter 352373us
+iter 356519us
+iter 356513us
+iter 354701us
+iter 354996us
+iter 356329us
+iter 356882us
+iter 356134us
+iter 356506us
+iter 356651us
+iter 356572us
+iter 356611us
+iter 356682us
+iter 358521us
+iter 356066us
+iter 361983us
+iter 357962us
+iter 356605us
+iter 358016us
+iter 357583us
+iter 357938us
+iter 357886us
+iter 358236us
+iter 358275us
+iter 358020us
+iter 358320us
+iter 358183us
+iter 358382us
+iter 358054us
+iter 357050us
+iter 356578us
+iter 356970us
+iter 356841us
+iter 350280us
+iter 355546us
+iter 357665us
+iter 356527us
+iter 356501us
+iter 357996us
+iter 357339us
+iter 358291us
+iter 356968us
+iter 356658us
+iter 358177us
+iter 358317us
+iter 357447us
+iter 358092us
+iter 357908us
+iter 357328us
+iter 356764us
+iter 356671us
+iter 356713us
+iter 356888us
+iter 358150us
+iter 358217us
+iter 358406us
+iter 358305us
+iter 358610us
+iter 358168us
+iter 358381us
+iter 358497us
+iter 358404us
+iter 358540us
+iter 358486us
+iter 358804us
+iter 360724us
+iter 357522us
+iter 356220us
+iter 360774us
+iter 359947us
+iter 359170us
+iter 357474us
+[INFO] Start export data in PROF_000001_20261031112805908_00916196RMLIIIJF.
+Sat 31 Oct 2026 11:29:15 [WARNING] [MSVP] [940086] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 11:29:15 [INFO] [MSVP] [940086] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 11:29:15 [INFO] [MSVP] [940086] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 11:29:15 [INFO] [MSVP] [940086] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 11:29:16 [INFO] [MSVP] [940086] msprof_cpp_pipeline.py: Full C pipeline completed.
+Sat 31 Oct 2026 11:29:16 [WARNING] [MSVP] [940157] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 11:29:16 [INFO] [MSVP] [940157] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 11:29:16 [INFO] [MSVP] [940157] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 11:29:16 [INFO] [MSVP] [940157] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 11:29:16 [INFO] [MSVP] [940157] msprof_cpp_pipeline.py: Full C pipeline completed.
+[INFO] Export all data in PROF_000001_20261031112805908_00916196RMLIIIJF done.
+[INFO] Start query data in PROF_000001_20261031112805908_00916196RMLIIIJF.
+Sat 31 Oct 2026 11:29:17 [WARNING] [MSVP] [940174] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Job Info	Device ID	Dir Name	Collection Time           	Model ID	Iteration Number	Top Time Iteration	Rank ID	
+
+NA      	         	host    	2026-10-31 11:28:21.654342	N/A     	N/A             	N/A               	-1     	
+
+NA      	0        	device_0	2026-10-31 11:28:21.657472	N/A     	N/A             	N/A               	-1     	
+
+[INFO] Query all data in PROF_000001_20261031112805908_00916196RMLIIIJF done.
+[INFO] Profiling finished.
+[INFO] Process profiling data complete. Data is saved in /home/xxz/ops-transformer-master/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/prof/PROF_000001_20261031112805908_00916196RMLIIIJF

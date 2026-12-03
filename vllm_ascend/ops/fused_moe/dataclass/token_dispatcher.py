@@ -25,6 +25,7 @@ import torch
 
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
+from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput
@@ -72,6 +73,9 @@ class MoETokenDispatchInput:
     topk_ids: torch.Tensor
     routing: MoeRouterInput
     quant: MoEQuantParams
+    # The downstream MLP skips uninitialized dispatch rows and defines its
+    # own output padding. This is a per-invocation capability, never comm state.
+    mlp_ignores_dispatch_padding: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,4 +98,8 @@ def build_token_dispatch_input(
         topk_ids=fused_experts_input.topk_ids,
         routing=fused_experts_input.routing,
         quant=fused_experts_input.quant,
+        mlp_ignores_dispatch_padding=(
+            fused_experts_input.quant.quant_type == QuantType.VQ2A8
+            and getattr(fused_experts_input.weights.vq2a8, "ignores_dispatch_padding", False) is True
+        ),
     )

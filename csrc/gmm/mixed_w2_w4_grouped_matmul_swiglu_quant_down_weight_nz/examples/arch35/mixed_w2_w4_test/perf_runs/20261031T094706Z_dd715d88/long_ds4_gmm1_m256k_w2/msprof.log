@@ -1,0 +1,127 @@
+[INFO] Start profiling....
+E=8 M=262144 K=4096 N=4096 D=4096 warmup=10 test=100 variant=1
+workspaceSize=570425856
+min=90053.9us max=92108.9us mean=91156.5us std=326.883us
+iter 90053.9us
+iter 90211.6us
+iter 90670.3us
+iter 90908.6us
+iter 90995.4us
+iter 91227.7us
+iter 90910.2us
+iter 91020.4us
+iter 90959.9us
+iter 90743.1us
+iter 91424.5us
+iter 90896.1us
+iter 90953.9us
+iter 90892.1us
+iter 91155us
+iter 90976.7us
+iter 90987us
+iter 91638.2us
+iter 90852.9us
+iter 91028.2us
+iter 91067.3us
+iter 90847.2us
+iter 91254.1us
+iter 91514.3us
+iter 91135.1us
+iter 90938.6us
+iter 91429.3us
+iter 91008.2us
+iter 91461.3us
+iter 90974.6us
+iter 92108.9us
+iter 91192.5us
+iter 91149.3us
+iter 91170.5us
+iter 91115.4us
+iter 91073us
+iter 91941.8us
+iter 91122.3us
+iter 91873.8us
+iter 91160.2us
+iter 91093us
+iter 91201.1us
+iter 91489.3us
+iter 91270.1us
+iter 91073.7us
+iter 90981.7us
+iter 90932.1us
+iter 90991.3us
+iter 90971.7us
+iter 90976.5us
+iter 90936.6us
+iter 90989us
+iter 91794.7us
+iter 91523.4us
+iter 91731.6us
+iter 91500.3us
+iter 91890.5us
+iter 91500.4us
+iter 91032.8us
+iter 91627.1us
+iter 91287.3us
+iter 91473.8us
+iter 90989.9us
+iter 91293.3us
+iter 91020.8us
+iter 91678.2us
+iter 91306us
+iter 91501.2us
+iter 91670.3us
+iter 91027us
+iter 90998.4us
+iter 91218.8us
+iter 91135.7us
+iter 91082.8us
+iter 91075.8us
+iter 91039.9us
+iter 91189.5us
+iter 91060.2us
+iter 91150.8us
+iter 91011.9us
+iter 91343.1us
+iter 91337.4us
+iter 91663us
+iter 90950.8us
+iter 91035.6us
+iter 90974.8us
+iter 91124.9us
+iter 91529.8us
+iter 91191.8us
+iter 91101.2us
+iter 91077.8us
+iter 91112.1us
+iter 91099.9us
+iter 90754.5us
+iter 91044.6us
+iter 91340.7us
+iter 91050us
+iter 91012.7us
+iter 90643us
+iter 90495.6us
+[INFO] Start export data in PROF_000001_20261031095259394_00652862JRRLOJBI.
+Sat 31 Oct 2026 09:53:20 [WARNING] [MSVP] [659198] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 09:53:20 [INFO] [MSVP] [659198] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 09:53:20 [INFO] [MSVP] [659198] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 09:53:20 [INFO] [MSVP] [659198] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 09:53:20 [INFO] [MSVP] [659198] msprof_cpp_pipeline.py: Full C pipeline completed.
+Sat 31 Oct 2026 09:53:21 [WARNING] [MSVP] [659273] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Sat 31 Oct 2026 09:53:21 [INFO] [MSVP] [659273] prof_parallel_scheduler.py: PROF discovery finished: valid=1, pending=1.
+Sat 31 Oct 2026 09:53:21 [INFO] [MSVP] [659273] prof_parallel_scheduler.py: PROF execution mode: mode=SERIAL, workers=1, reason=SINGLE_TASK.
+Sat 31 Oct 2026 09:53:21 [INFO] [MSVP] [659273] msprof_cpp_pipeline.py: Run full C pipeline.
+Sat 31 Oct 2026 09:53:21 [INFO] [MSVP] [659273] msprof_cpp_pipeline.py: Full C pipeline completed.
+[INFO] Export all data in PROF_000001_20261031095259394_00652862JRRLOJBI done.
+[INFO] Start query data in PROF_000001_20261031095259394_00652862JRRLOJBI.
+Sat 31 Oct 2026 09:53:22 [WARNING] [MSVP] [659286] msprof_entrance.py: Msprof analysis is parsing data as root, which may cause potential system security risks.
+Job Info	Device ID	Dir Name	Collection Time           	Model ID	Iteration Number	Top Time Iteration	Rank ID	
+
+NA      	         	host    	2026-10-31 09:53:00.628193	N/A     	N/A             	N/A               	-1     	
+
+NA      	0        	device_0	2026-10-31 09:53:00.631660	N/A     	N/A             	N/A               	-1     	
+
+[INFO] Query all data in PROF_000001_20261031095259394_00652862JRRLOJBI done.
+[INFO] Profiling finished.
+[INFO] Process profiling data complete. Data is saved in /home/xxz/ops-transformer-master/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m256k_w2/prof/PROF_000001_20261031095259394_00652862JRRLOJBI

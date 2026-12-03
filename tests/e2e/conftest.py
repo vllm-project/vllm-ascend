@@ -96,6 +96,21 @@ _LONG_PROMPTS = [os.path.join(_TEST_DIR, "prompts", "long_prompt.txt")]
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
+        "--vq2a8-model", type=str, default=None, help="Source-v3 mixed GS32 checkpoint for opt-in Ascend950 tests"
+    )
+    parser.addoption(
+        "--vq2a8-dspark-model",
+        type=str,
+        default=None,
+        help="Original DeepSeek-V4 FP8 checkpoint for opt-in VQ2A8 DSpark acceptance",
+    )
+    parser.addoption(
+        "--vq2a8-gs32-ep-skip-single-card",
+        action="store_true",
+        default=False,
+        help="Skip the EP1 full-model reference when it cannot fit; retain same-EP eager/graph checks",
+    )
+    parser.addoption(
         "--msa-m3-sparse-backend",
         action="store",
         default=os.environ.get("MINIMAX_M3_SPARSE_BACKEND", "all"),

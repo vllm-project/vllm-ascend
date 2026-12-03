@@ -38,7 +38,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
-from vllm_ascend.ops.activation import AscendSiluAndMul
+from vllm_ascend.ops.activation import AscendSiluAndMul, AscendSiluAndMulWithClamp
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
@@ -186,6 +186,11 @@ class AscendSharedExperts:
         # Handed out by megamoe_shared_fusion() and filled in place once the
         # shared linears are rebuilt; see MegamoeSharedExpertFusion.
         self._megamoe_shared_fusion = MegamoeSharedExpertFusion()
+
+        if self.quant_type is QuantType.VQ2A8:
+            # Full MLP and split execution share the same activation/quant path.
+            self._unfused_activation = layer.act_fn.forward
+            layer.act_fn.forward = self._prepare_w8a8_mxfp_down_input
 
         if self.multistream_overlap:
             # Wrap the quant_method's process_weights_after_loading to validate that
@@ -1247,20 +1252,43 @@ class AscendSharedExperts:
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
+        if self.quant_type not in (QuantType.W8A8MXFP, QuantType.VQ2A8) or has_lora(self.lora_context):
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+            AscendW8A8MXFP8DSDynamicLinearMethod,
+            AscendW8A8MXFP8DynamicLinearMethod,
+        )
 
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
+        act_fn = self.layer.act_fn
+        compatible_schemes = (AscendW8A8MXFP8DynamicLinearMethod,)
+        compatible_activation = type(act_fn) is AscendSiluAndMul and self.swiglu_limit == 0.0
+        if self.quant_type == QuantType.VQ2A8:
+            if gate_up.ndim != 2 or gate_up.shape[0] == 0 or not gate_up.is_contiguous():
+                return False
+
+            from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
+
+            # Source-v3 block-FP8 shared weights normally load through ds_linear,
+            # which inherits the base method's PreparedLinearInput handling.
+            compatible_schemes += (AscendW8A8MXFP8DSDynamicLinearMethod,)
+            if type(scheme) is AscendFp8BlockLinearMethod:
+                scheme = scheme.mxfp8_method
+            if type(act_fn) in (SiluAndMulWithClamp, AscendSiluAndMulWithClamp):
+                compatible_activation = (
+                    0.0 < self.swiglu_limit < float("inf")
+                    and self.swiglu_limit == act_fn.swiglu_limit
+                    and act_fn.alpha == 1.0
+                    and act_fn.beta == 0.0
+                )
         # Prepared input bypasses the scheme's input padding and quantization.
         # Limit fusion to the existing kernel's BF16/default-MX contract.
         return (
-            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
-            and type(self.layer.act_fn) is AscendSiluAndMul
-            and self.swiglu_limit == 0.0
+            type(scheme) in compatible_schemes
+            and compatible_activation
             and scheme.dynamic_mx_quant_scale_alg == 0
             and scheme.group_size == MXFP8_ACTIVATION_GROUP_SIZE
             and not any(getattr(down_proj, "mxfp8_tp_padding", (0, 0)))
@@ -1281,11 +1309,13 @@ class AscendSharedExperts:
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
-                clamp_value=0.0,
+                clamp_value=self.swiglu_limit,
             )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 
-        shared_act = self.apply_activation(gate_up)
+        # VQ2A8 installs this helper as act_fn.forward; use its saved original
+        # activation on fallback to avoid calling back into this helper.
+        shared_act = getattr(self, "_unfused_activation", self.apply_activation)(gate_up)
         return self._prepare_linear_input_for_overlap(self.layer.down_proj, shared_act)
 
     def _finish_linear_wrapped_mlp(

@@ -28,7 +28,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -550,6 +550,20 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             topk_weights = torch.cat([topk_weights, shared_expert_weights], dim=1)
         if get_ascend_config().enable_force_eplb:
             topk_ids = get_force_eplb_topk(topk_ids, num_logical_experts)
+        elif enable_force_load_balance and self.quant_type == QuantType.VQ2A8:
+            # Profile only experts present in this checkpoint's sparse inventory.
+            stored_ids = self.vq2a8_profile_expert_ids
+            if _EXTRA_CTX.moe_comm_type == MoECommType.MC2:
+                # MC2 requires distinct expert IDs for every token, including
+                # the synthetic requests issued before graph capture.
+                top_k = topk_ids.size(1)
+                if stored_ids.numel() < top_k:
+                    raise ValueError("GS32 MC2 profiling requires at least top-k experts in the checkpoint inventory.")
+                scores = torch.rand((topk_ids.size(0), stored_ids.numel()), device=topk_ids.device)
+                slots = scores.topk(top_k, dim=1).indices
+            else:
+                slots = torch.randint(stored_ids.numel(), topk_ids.shape, device=topk_ids.device)
+            topk_ids = stored_ids[slots].to(dtype=topk_ids.dtype)
         elif enable_force_load_balance:
             random_matrix = torch.rand(
                 topk_ids.size(0),

@@ -20,11 +20,12 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, gs32_mc2_enabled, is_gs32_ep_enabled
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -65,14 +66,29 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
-def setup_moe_comm_method(moe_config):
-    if moe_config.ep_size > 1:
+def setup_moe_comm_method(moe_config, *, gs32_shared_overlap: bool = False):
+    allgather = AllGatherCommImpl(moe_config)
+    # GS32 submits one FFN and cannot signal a separate GMM2 boundary.
+    if gs32_shared_overlap:
+        allgather.shared_activation_overlaps_routed_gmm1 = True
+    _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = allgather
+
+    vllm_config = get_current_vllm_config() if moe_config.ep_size > 1 else None
+    if vllm_config is not None and is_gs32_ep_enabled(vllm_config):
+        if gs32_mc2_enabled(vllm_config):
+            mc2 = MC2CommImpl(moe_config)
+            if gs32_shared_overlap:
+                mc2.shared_activation_overlaps_routed_gmm1 = True
+            _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = mc2
+        elif (vllm_config.additional_config or {}).get("vq2a8_moe_comm_method") == "allgather":
+            logger.info_once(
+                "VQ2A8 MoE uses AllGather with EP%d; MC2 communicator initialization is disabled.",
+                moe_config.ep_size,
+            )
+    elif moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
-    else:
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
 
 
 @dataclass
@@ -153,6 +169,14 @@ class MoECommMethod(ABC):
         )
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
+        # A GS32 FFN has no separate GMM1/GMM2 event; shared activation
+        # may start once dispatch has finished on the routed stream.
+        gs32_activation_start = (
+            maybe_record_event()
+            if fused_experts_input.quant.quant_type == QuantType.VQ2A8
+            and getattr(self, "shared_activation_overlaps_routed_gmm1", False)
+            else None
+        )
         mlp_compute_input = build_mlp_compute_input(
             fused_experts_input=fused_experts_input,
             token_dispatch_output=token_dispatch_output,
@@ -178,7 +202,9 @@ class MoECommMethod(ABC):
             before_combine_evt=before_combine_evt,
             # Shared activation/quantization must follow all routed GMM1
             # Vector work, including fused kernels, on every staged backend.
-            shared_activation_overlap_start_evt=before_gmm2_evt,
+            shared_activation_overlap_start_evt=(
+                gs32_activation_start if gs32_activation_start is not None else before_gmm2_evt
+            ),
             group_list_type=token_dispatch_output.group_list_type,
             expert_tokens=token_dispatch_output.group_list,
         )

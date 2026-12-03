@@ -1,0 +1,112 @@
+{
+  "experts": 8,
+  "group_list": [
+    32768,
+    32768,
+    32768,
+    32768,
+    32768,
+    32768,
+    32768,
+    32768
+  ],
+  "group_list_semantics": "non-cumulative M_i",
+  "total_m": 262144,
+  "k": 4096,
+  "n": 4096,
+  "hidden": 2048,
+  "d": 4096,
+  "is_gate_up_weight_w4": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "is_down_weight_w4": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "valid_routes": {
+    "00": "W2+W2",
+    "01": "W2+W4",
+    "11": "W4+W4"
+  },
+  "weight_w4_bitmap_layout": "uint32 little-endian words; expert i is bit (i&31) of word (i>>5)",
+  "weight_w4_bitmap_words": 1,
+  "active_stage_mask": 5,
+  "gate_up_weight_offsets": [
+    0,
+    4194304,
+    8388608,
+    12582912,
+    16777216,
+    20971520,
+    25165824,
+    29360128,
+    33554432
+  ],
+  "gate_up_weight_aux_offsets": [
+    0,
+    524288,
+    1048576,
+    1572864,
+    2097152,
+    2621440,
+    3145728,
+    3670016,
+    4194304
+  ],
+  "down_weight_offsets": [
+    0,
+    2097152,
+    4194304,
+    6291456,
+    8388608,
+    10485760,
+    12582912,
+    14680064,
+    16777216
+  ],
+  "down_weight_aux_offsets": [
+    0,
+    262144,
+    524288,
+    786432,
+    1048576,
+    1310720,
+    1572864,
+    1835008,
+    2097152
+  ],
+  "x_shape": [
+    262144,
+    4096
+  ],
+  "x_dtype": "float8_e4m3fn",
+  "x_scale_shape": [
+    262144,
+    64,
+    2
+  ],
+  "x_scale_dtype": "float8_e8m0",
+  "output_shape": [
+    262144,
+    4096
+  ],
+  "output_dtype": "bfloat16",
+  "seed": 1234,
+  "x_mode": "normal",
+  "swiglu_variant": 1,
+  "stage_golden_gate_up_layout": "logical [Gate, Up], BF16",
+  "stage_golden_hidden_layout": "[M,N/2] E4M3FN; scale [M,N/64] E8M0"
+}

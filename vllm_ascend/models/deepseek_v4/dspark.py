@@ -44,6 +44,10 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
+from vllm_ascend.models.deepseek_v4.draft_basis import (
+    load_draft_basis_inverse,
+    recover_draft_auxiliary_states,
+)
 from vllm_ascend.models.deepseek_v4.model import (
     AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
@@ -130,6 +134,7 @@ class DeepseekV4DSparkModel(nn.Module):
             {
                 str(self.mtp_start_layer_idx + idx): DeepseekV4DecoderLayer(
                     vllm_config,
+                    config=config,
                     # Keep the parent prefix: quant description and FT reload
                     # keys use the mapper's "model.mtp.N" namespace.
                     prefix=maybe_prefix(prefix, f"mtp.{idx}"),
@@ -170,7 +175,7 @@ class DeepseekV4DSparkModel(nn.Module):
         _model_quant_cfg = getattr(config, "quantization_config", None)
         _main_proj_qconfig = (
             vllm_config.quant_config
-            if _model_quant_cfg is not None and _model_quant_cfg.get("quant_method") == "fp8"
+            if _model_quant_cfg is not None and _model_quant_cfg.get("quant_method") in ("fp8", "deepseek_v4_fp8")
             else None
         )
         self.main_proj = ColumnParallelLinear(
@@ -229,10 +234,27 @@ class DeepseekV4DSparkModel(nn.Module):
         self.norm_eps = config.rms_norm_eps
         self.hc_eps = config.hc_eps
 
+        # A mixed VQ2A8 target stores its hidden states in a rotated basis
+        # (E_target = E_original @ Q), while this draft's main_proj was trained
+        # on the original basis. Recover each concatenated auxiliary vector
+        # before the projection, otherwise the drafter sees misaligned input
+        # and its logits carry no information about the target.
+        basis_path = (vllm_config.additional_config or {}).get("dspark_draft_basis")
+        inverse = None
+        if basis_path is not None:
+            inverse = load_draft_basis_inverse(
+                basis_path,
+                config.hidden_size,
+                device=self.embed_tokens.weight.device,
+                dtype=self.embed_tokens.weight.dtype,
+            )
+        self.register_buffer("target_basis_inverse", inverse, persistent=False)
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.dsa_attn.swa_cache_layer.prefix for layer in self.layers.values()]
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
+        aux_hidden_states = recover_draft_auxiliary_states(aux_hidden_states, self.target_basis_inverse)
         return self.main_norm(self.main_proj(aux_hidden_states))
 
     def _project_shared_kv(

@@ -10,12 +10,13 @@ import unittest
 from collections import namedtuple
 from contextlib import nullcontext
 from enum import Enum, auto
+from functools import wraps
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call, patch
 
-QuantType = Enum("QuantType", "W8A8MXFP W8A8 W4A8 W4A8MXFP W8A8FP W4A4MXFP NONE")
+QuantType = Enum("QuantType", "W8A8MXFP W8A8 W4A8 W4A8MXFP W8A8FP W4A4MXFP VQ2A8 NONE")
 PreparedLinearInput = namedtuple("PreparedLinearInput", "quantized scale output_dtype")
 
 
@@ -40,6 +41,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "validate_consistency",
         }
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        methods.append(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"))
         constant_names = {
             "MXFP8_ACTIVATION_GROUP_SIZE",
             "SWIGLU_MX_INPUT_ALIGNMENT",
@@ -54,10 +56,28 @@ class TestSharedMXFPActivation(unittest.TestCase):
         ]
         self.quant = QuantType
         self.activation_cls = type("AscendSiluAndMul", (), {})
+        self.native_clamped_activation_cls = type(
+            "SiluAndMulWithClamp",
+            (),
+            {
+                "alpha": 1.0,
+                "beta": 0.0,
+                "forward": lambda self, x: "original_activation",
+                "__call__": lambda self, x: self.forward(x),
+            },
+        )
+        self.clamped_activation_cls = type("AscendSiluAndMulWithClamp", (self.native_clamped_activation_cls,), {})
         self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
+        self.ds_scheme_cls = type("AscendW8A8MXFP8DSDynamicLinearMethod", (self.scheme_cls,), {})
+        self.block_scheme_cls = type("AscendFp8BlockLinearMethod", (), {})
         scheme_module = ModuleType("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8")
         setattr(scheme_module, self.scheme_cls.__name__, self.scheme_cls)
-        patcher = patch.dict("sys.modules", {scheme_module.__name__: scheme_module})
+        setattr(scheme_module, self.ds_scheme_cls.__name__, self.ds_scheme_cls)
+        block_scheme_module = ModuleType("vllm_ascend.quantization.methods.w8a8.fp8_block")
+        setattr(block_scheme_module, self.block_scheme_cls.__name__, self.block_scheme_cls)
+        patcher = patch.dict(
+            "sys.modules", {scheme_module.__name__: scheme_module, block_scheme_module.__name__: block_scheme_module}
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.prepared_cls = PreparedLinearInput
@@ -79,6 +99,15 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "PreparedLinearInput": self.prepared_cls,
             "has_lora": bool,
             "AscendSiluAndMul": self.activation_cls,
+            "AscendSiluAndMulWithClamp": self.clamped_activation_cls,
+            "SiluAndMulWithClamp": self.native_clamped_activation_cls,
+            "SituAndMul": type("SituAndMul", (), {}),
+            "get_ascend_config": lambda: SimpleNamespace(
+                multistream_overlap_shared_expert=True, enable_shared_expert_dp=False
+            ),
+            "shared_expert_tp_enable": lambda: False,
+            "MegamoeSharedExpertFusion": SimpleNamespace,
+            "wraps": wraps,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
         }
@@ -106,7 +135,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor.situ_activation = None
         self.executor._a8_int_fused_activation_supported = None
         self.executor.swiglu_limit = 0.0
-        self.gate_up = SimpleNamespace(dtype="bf16", ndim=2, shape=(36, 4096))
+        self.gate_up = SimpleNamespace(dtype="bf16", ndim=2, shape=(36, 4096), is_contiguous=lambda: True)
         self.executor.part1 = Mock(return_value=self.gate_up)
         self.executor.apply_activation = Mock(return_value="original_activation")
         self.executor._prepare_linear_input_for_overlap = Mock(side_effect=lambda layer, x: x)
@@ -126,6 +155,52 @@ class TestSharedMXFPActivation(unittest.TestCase):
     def run_mlp(self):
         self.submitted.path = self.executor._select_mlp_path()
         return self.executor._finish_shared_mlp(self.submitted, self.events)
+
+    def configure_clamped_vq2a8(self):
+        self.executor.quant_type = self.quant.VQ2A8
+        self.executor.swiglu_limit = 10.0
+        self.executor.layer.act_fn = self.clamped_activation_cls()
+        self.executor.layer.act_fn.swiglu_limit = 10.0
+        scheme = self.ds_scheme_cls()
+        scheme.dynamic_mx_quant_scale_alg = 0
+        scheme.group_size = 32
+        self.executor.layer.down_proj.quant_method.quant_method = scheme
+        self.executor._setup_megamoe_shared_fusion = Mock()
+        self.namespace["__init__"](
+            self.executor,
+            self.executor.layer,
+            SimpleNamespace(
+                hidden_dim=6144,
+                in_dtype="bf16",
+                swiglu_limit=10.0,
+                swiglu_alpha=None,
+                swiglu_beta=None,
+                is_sequence_parallel=False,
+            ),
+            self.quant.VQ2A8,
+            SimpleNamespace(process_weights_after_loading=Mock()),
+        )
+        self.executor.apply_activation.side_effect = lambda x: self.executor.layer.act_fn(x)
+        return scheme
+
+    def test_vq2a8_ds_linear_uses_fused_clamp_and_quant(self):
+        scheme = self.configure_clamped_vq2a8()
+        wrapper = self.block_scheme_cls()
+        wrapper.mxfp8_method = scheme
+        down = self.executor.layer.down_proj
+        for method in (scheme, wrapper):
+            with self.subTest(method=type(method)):
+                down.quant_method.quant_method = method
+                down.reset_mock()
+                self.fused.reset_mock()
+                self.executor.apply_activation.reset_mock()
+                self.assertEqual(self.run_mlp(), 7)
+                self.assertIs(self.submitted.path, self.paths.LINEAR_WRAPPER)
+                self.executor.apply_activation.assert_called_once_with(self.gate_up)
+                self.fused.assert_called_once_with(
+                    self.gate_up, topk_weight=None, group_index=None, dst_type="fp8", quant_mode=2, clamp_value=10.0
+                )
+                down.assert_called_once_with(self.prepared_cls(self.quantized, "scale", "bf16"))
 
     def test_mxfp_path_preserves_gate_up_preparation_and_linear(self):
         prepared_input = self.prepared_cls("quantized_hidden", "input_scale", "bf16")
@@ -209,13 +284,15 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "W4A8": "A8_INT_FUSED",
             "W4A8MXFP": "A8_MXFP_FUSED",
             "W8A8MXFP": "W8A8_MXFP_LINEAR",
+            "VQ2A8": "LINEAR_WRAPPER",
         }
         for quant in self.quant:
             with self.subTest(quant=quant):
                 self.executor.quant_type = quant
                 self.assertEqual(self.executor._select_mlp_path().name, expected.get(quant.name, "LINEAR_WRAPPER"))
                 self.assertEqual(
-                    self.executor._can_fuse_w8a8_mxfp_activation(self.gate_up), quant is self.quant.W8A8MXFP
+                    self.executor._can_fuse_w8a8_mxfp_activation(self.gate_up),
+                    quant in (self.quant.W8A8MXFP, self.quant.VQ2A8),
                 )
 
     def test_lora_selects_generic_wrapper_for_every_quantization(self):
@@ -357,6 +434,68 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.torch.allclose.assert_called_once_with(7, 7)
                 self.assertEqual(self.fused.call_count, int(should_fuse))
                 self.assertEqual(self.executor.apply_activation.call_count, int(not should_fuse))
+
+    def test_vq2a8_startup_uses_same_fusion_and_default_tolerance_on_both_sides(self):
+        self.configure_clamped_vq2a8()
+        self.executor.layer = Mock(
+            side_effect=lambda x: self.executor.part2(x, self.executor.layer.act_fn(self.executor.part1(x))),
+            **vars(self.executor.layer),
+        )
+        self.executor.shared_expert_input_size = 6144
+        self.executor.in_dtype = "bf16"
+        self.torch.rand = Mock(return_value=0.75)
+        self.torch.allclose = Mock(return_value=True)
+        act_fn = self.executor.layer.act_fn
+        for alpha, should_fuse in ((1.0, True), (1.702, False)):
+            with self.subTest(alpha=alpha), patch.object(self.executor.layer.act_fn, "alpha", alpha):
+                self.fused.reset_mock()
+                self.executor.layer.reset_mock()
+                self.executor.apply_activation.reset_mock()
+                self.torch.allclose.reset_mock()
+                self.executor.validate_consistency()
+                self.executor.layer.assert_called_once_with(0.5)
+                self.executor.apply_activation.assert_called_once_with(self.gate_up)
+                self.assertEqual(self.fused.call_count, 2 * int(should_fuse))
+                expected_input = (
+                    self.prepared_cls(self.quantized, "scale", "bf16") if should_fuse else "original_activation"
+                )
+                self.assertEqual(self.executor.layer.down_proj.call_args_list, [call(expected_input)] * 2)
+                self.torch.allclose.assert_called_once_with(7, 7)
+                self.assertEqual(act_fn.forward, self.executor._prepare_w8a8_mxfp_down_input)
+
+    def test_vq2a8_full_mlp_and_runtime_share_fusion_without_startup_validation(self):
+        self.configure_clamped_vq2a8()
+        self.executor.layer = Mock(
+            side_effect=lambda x: self.executor.part2(x, self.executor.layer.act_fn(self.executor.part1(x))),
+            **vars(self.executor.layer),
+        )
+        for multistream_overlap in (False, True):
+            with self.subTest(multistream_overlap=multistream_overlap):
+                self.executor.multistream_overlap = multistream_overlap
+                self.fused.reset_mock()
+                self.executor.layer.down_proj.reset_mock()
+                self.assertEqual(self.executor.layer("input"), 7)
+                self.assertEqual(self.run_mlp(), 7)
+                self.assertEqual(self.fused.call_count, 2)
+                prepared = self.prepared_cls(self.quantized, "scale", "bf16")
+                self.assertEqual(self.executor.layer.down_proj.call_args_list, [call(prepared), call(prepared)])
+
+    def test_vq2a8_injected_activation_falls_back_without_recursion(self):
+        self.configure_clamped_vq2a8()
+        act_fn = self.executor.layer.act_fn
+        self.executor._unfused_activation = Mock(wraps=self.executor._unfused_activation)
+        for target, name, value in (
+            (act_fn, "alpha", 1.702),
+            (self.executor, "lora_context", object()),
+            (self.gate_up, "shape", (36, 192)),
+        ):
+            with self.subTest(name=name), patch.object(target, name, value):
+                self.fused.reset_mock()
+                self.executor._unfused_activation.reset_mock()
+                self.assertEqual(act_fn(self.gate_up), "original_activation")
+                self.assertEqual(self.executor._prepare_w8a8_mxfp_down_input(self.gate_up), "original_activation")
+                self.fused.assert_not_called()
+                self.assertEqual(self.executor._unfused_activation.call_args_list, [call(self.gate_up)] * 2)
 
     def test_fallback_keeps_preparation_before_combine_and_down_after_it(self):
         self.gate_up.shape = (36, 192)

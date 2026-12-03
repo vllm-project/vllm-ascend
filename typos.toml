@@ -76,6 +76,7 @@ extend-ignore-re = []
 
 [type.cpp.extend-identifiers]
 countr_one = "countr_one"
+DenseNdTensor = "DenseNdTensor"
 
 [type.cpp.extend-words]
 

@@ -2,6 +2,20 @@
 
 Live doc: <https://docs.vllm.ai/projects/ascend>
 
+## VQ2A8 文档
+
+VQ2A8 相关说明统一放在 [vq2a8/](vq2a8/) 目录：
+
+- [GS32 VQ2/MXFP4 混合量化推理](vq2a8/vq2a8_gs32.md)
+- [GS32 底层运行时](vq2a8/vq2a8_gs32_runtime.md)
+- [VQ2A8 v0.4 上游差异与代码审计](vq2a8/vq2a8_v0.4_review.md)
+- [NPU CI 回归](vq2a8/vq2a8_npu_ci.md)
+- [VQ2A8 1/2/4/8 卡吞吐测试](vq2a8/vq2a8_batch_throughput.md)
+- [精度评测环境安装](vq2a8/vq2a8_eval_environment.md)
+- [精度评测](vq2a8/vq2a8_accuracy.md)
+- [原始模型 baseline 精度评测](vq2a8/baseline_accuracy.md)
+- [混合专家权重导出规范](vq2a8/vq2_mixed_gs32_export_spec_20261112.md)
+
 ## Build the docs
 
 The documentation uses [MkDocs](https://www.mkdocs.org/) with the

@@ -1,0 +1,650 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "repository": "https://gitcode.com/cann/ops-transformer.git",
+    "pull_request": "https://gitcode.com/cann/ops-transformer/pull/15071/",
+    "commit": "a984d12b1751af0dcba4c1ab783d90f86b925b54",
+    "operator_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz",
+    "operator_tree": "b29eeb72bd3d1a7d2d0bce80a58ecab1f5993a8b"
+  },
+  "vendor_directory": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz",
+  "operator_file_count": 104,
+  "files": [
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/CMakeLists.txt",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/CMakeLists.txt",
+      "git_blob": "ed49bba3069916b0c7654a8322215607b6fd64ae",
+      "sha256": "e53456603ebce2a3f909a0e3f9a36314e557911c44d56414a49ba54d51a07c92"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/W2A8_UPDATE_README.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/W2A8_UPDATE_README.md",
+      "git_blob": "3e5c7948f3c3e10fbdeabd9a5ca4330a57c37ad3",
+      "sha256": "82d268637f10a22e4bee244e3f68a4bd363b4e0c03a5cf8b26af1fe3711a2ee3"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/docs/aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNz.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/docs/aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNz.md",
+      "git_blob": "f6252c1be8509fe8df08cd0e7c3a69f690db1ee0",
+      "sha256": "8477e8bd232970eb96fa104d651fcefe0bc0c26b99e74a02b9a6856d10764a52"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/README.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/README.md",
+      "git_blob": "fe6224d113994fb7016229b6293775f382a2fba5",
+      "sha256": "d15d2c12d7192ff66ff37478747120b79606d88711a4e356f6edb06953f6f6c5"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/build.sh",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/build.sh",
+      "git_blob": "99e6f759d943ad252bb47bcc6d472255db7067d0",
+      "sha256": "ce02c682ae15509a63202872b69815d6650e317731ecf66cf4a6119ce60c08f8"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/build_harness.sh",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/build_harness.sh",
+      "git_blob": "1c0ede5c0ec869c10c59e52fb71e7c60360aa7e8",
+      "sha256": "23aabc4d500f2497768a3b2aaf196bba193ad8415b1e8cd08cc953bf9345d8dc"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/build_perf.sh",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/build_perf.sh",
+      "git_blob": "d418c4fe8b59075f45897f81b3a2d2d8dc234e6d",
+      "sha256": "c54ed458e3041da7f0ea70d0ac2c53531777815ccec65ab6918949e78e75e55b"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/input/metadata.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/input/metadata.json",
+      "git_blob": "024e694ddc206f71aa759ab4fd2856438fc9c107",
+      "sha256": "201b0894072b47dfbebbeca65922738b095345a06c9e249b9c8f68aac1f8f7af"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_128k.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_128k.json",
+      "git_blob": "ff17ba2a5881639129817618f74f185e63ef38e7",
+      "sha256": "86aa7a87e5719a13f2db31677c4976218e0145da50e272eed9be73662f0db429"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_biz12.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_biz12.json",
+      "git_blob": "3d613731a9d48e2a658d140d11e5fc1cac49f50a",
+      "sha256": "a1f815ffe1e391ed7aaf5012713e1728e9b40bc4b29223df1cb5705d07ce591b"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_campaign11.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_campaign11.json",
+      "git_blob": "69d47190eddb78fc96238f91b526ccc94e191d50",
+      "sha256": "379a9e0bf12ae3606579c2c053d0d6d0ec34f68d0a9a4636b4a00dda4c02adfa"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_compare.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_compare.py",
+      "git_blob": "134e35a3af111da7b43b3bab5552dfef7f47c3a1",
+      "sha256": "63648a2df3f711888f5ab9795deb49cd63dffa894b5fe100155d43c79dd3b54e"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_first3.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_first3.json",
+      "git_blob": "863c345ea92f3fa92550bf9d55300575e5cdcd4d",
+      "sha256": "227308464fd1d58312204d6359b6fbe53e1627a43603cee8f0c24fdaf7703175"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_long_ds4.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_long_ds4.json",
+      "git_blob": "bcff5c5682036b5ce2323140c3723c797b64eefb",
+      "sha256": "b9cff421b00920deee73bd0f15b66475fafbfdbcf54e54c64985a083da6b148a"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_m1m.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_m1m.json",
+      "git_blob": "c384c048694176931f1c20ec2ab9f8d41dc7ad61",
+      "sha256": "33b94c98391fd83d3d13e8bc552207d32444971eea0939e44e109251f653b7e6"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_report_round1_biz12.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_report_round1_biz12.md",
+      "git_blob": "b3fb1221a98694b43b79debb442f4a7823e4df47",
+      "sha256": "6a049a044ad6da6033ce8bd8f68e3faf49ae59983c407db4deae8a83b5d9231e"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/README.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/README.md",
+      "git_blob": "d56783e0204d8983936699f39206189ee98cab86",
+      "sha256": "f17d83956b388f832374d3cf13a527da26449c2f6b7f596193c877f2fd4eff0f"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/blocknum_check.txt",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/blocknum_check.txt",
+      "git_blob": "92a59f28c6e6a53ac3731c439f9c7230118f1598",
+      "sha256": "abfa16d26651c8e65e9ca706223f21cf27af86d4c59fc5fe4324d3997b30ac70"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/input_sha256_biz12.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/input_sha256_biz12.json",
+      "git_blob": "cb35dd56b9acad2db4c8b3ddf90943965cfefcf2",
+      "sha256": "7c01d4da0ff044bb228145930e10c10720fec4be58d40a96c6ff28c13512e974"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/pkg_sha256.txt",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/pkg_sha256.txt",
+      "git_blob": "6af4e1399979cb3ded164ea573122b5f4c073ea5",
+      "sha256": "4bfe6a935936e5501240b5ebb9fa692ef0f704cce5f06709a8c1a926890fed1e"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v0_biz12_r1_perf_summary.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v0_biz12_r1_perf_summary.json",
+      "git_blob": "b400979e90c52969769808afc1179ce6a5b76824",
+      "sha256": "4abaf85bce54ba3e3a7c5556244a5c8f1f868b346daaaadb4a1241d60c485c64"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v2_biz12_r1_perf_summary.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v2_biz12_r1_perf_summary.json",
+      "git_blob": "71f6f79abedf322eb0888c774b5a73ba276d0eef",
+      "sha256": "d37549bd13fc066920c9ab45590a211a0be5f8b9cdbaf9d9b68417c5fa04d354"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v2b28_biz12_r1_perf_summary.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v2b28_biz12_r1_perf_summary.json",
+      "git_blob": "f2c8084a65360c86012e44a61e54cdef6890895e",
+      "sha256": "8a284e3b16c2dee59a1559b5a82c4a5dc2d40de847befa1e827e3dc88c469a8a"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v2b32_biz12_r1_perf_summary.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_round1_archive/v2b32_biz12_r1_perf_summary.json",
+      "git_blob": "bc92a79e1fdc73308b2ede72767db4f92bfb966b",
+      "sha256": "3f6a75699683c4fe251af19f94db3967d2972471dd0dac167a8fd93d4a6d1c36"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/long_ds4_gmm1_m128k_w2/gen_data.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/long_ds4_gmm1_m128k_w2/gen_data.log",
+      "git_blob": "6d184645b40cc38e7ec0397ab229f14c858562c7",
+      "sha256": "39ff80a953ec9205a758e1ae1e3b1aeadbcee0ff9d0ce4b184ef8b32ff94d9c9"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/long_ds4_gmm1_m128k_w2/input/metadata.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/long_ds4_gmm1_m128k_w2/input/metadata.json",
+      "git_blob": "1a436fb7f733ba461f821d7cc48dae77e16ad090",
+      "sha256": "003a2796710786a185349e9064fe6615045842d163cfb2020c5ef2181d8a3a71"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/long_ds4_gmm1_m128k_w2/msprof.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/long_ds4_gmm1_m128k_w2/msprof.log",
+      "git_blob": "a65a1420f061b937171a1b5c9fc3efc673b0cce4",
+      "sha256": "fd01b73713bafc15eb70b0c71ee6e3940d24da522863e5814db53ffdeff6a2c7"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/perf_summary.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261030T174942Z_472f37eb/perf_summary.json",
+      "git_blob": "3e9a1e84b1a159af794cd252c4ec4f6fa2ab36e0",
+      "sha256": "36b76a1bb862a357f51ca2295df2a6f003188cbebbc49531ca2c4c3fa3b42d5a"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m128k_w2/gen_data.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m128k_w2/gen_data.log",
+      "git_blob": "6d184645b40cc38e7ec0397ab229f14c858562c7",
+      "sha256": "39ff80a953ec9205a758e1ae1e3b1aeadbcee0ff9d0ce4b184ef8b32ff94d9c9"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m128k_w2/input/metadata.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m128k_w2/input/metadata.json",
+      "git_blob": "1a436fb7f733ba461f821d7cc48dae77e16ad090",
+      "sha256": "003a2796710786a185349e9064fe6615045842d163cfb2020c5ef2181d8a3a71"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m128k_w2/msprof.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m128k_w2/msprof.log",
+      "git_blob": "17a537ce8d6524be7527672955ea69e66209509d",
+      "sha256": "ffa331552943c541cabe4380ea1890422ebfe1416fec69e194f6f7c95f753147"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m160k_w2/gen_data.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m160k_w2/gen_data.log",
+      "git_blob": "614771a3c65b45d106869070602a067a9017accb",
+      "sha256": "7f511668e3443a95683052ef38d4de5524c198814130fe502c5ce5053c9c84ad"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m160k_w2/input/metadata.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m160k_w2/input/metadata.json",
+      "git_blob": "2e8a75c4842d92cc4aa5748f0223872e50e40e3c",
+      "sha256": "c32692f464ea61fc691a83e5ac5d6e8d8c12883c6c89b4b81865bd2e64be697a"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m160k_w2/msprof.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m160k_w2/msprof.log",
+      "git_blob": "87d5f11decb0077c6b8e88465240a59479bd74e2",
+      "sha256": "ed289b31912727d28aff4ba3222476b82ac6e08c5dbaddac0704d2f3f893ae4d"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m192k_w2/gen_data.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m192k_w2/gen_data.log",
+      "git_blob": "84c8974a889052ac65dafbd0528ddce910a15886",
+      "sha256": "bee4ee78a5a5ba2da623e73639b6769f7b1340abce3c0b3142639f0888ad7774"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m192k_w2/input/metadata.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m192k_w2/input/metadata.json",
+      "git_blob": "4a110bfafb23bea73e0455ced949a1a7d3e09919",
+      "sha256": "16e61510db94719628946760c5c5223a05b7c55e1d13151d554676ffb84b19cd"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m192k_w2/msprof.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m192k_w2/msprof.log",
+      "git_blob": "4faa53c451892e09c4f2375253f6af18f6239250",
+      "sha256": "63946a3da94c9acf763ebbef04b61140b6abc21e53d9696d017dd79fbdde3482"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m256k_w2/gen_data.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m256k_w2/gen_data.log",
+      "git_blob": "7d00b21dde0915d32ba0a58bb76e22a13f52ed3d",
+      "sha256": "9563481dd5322a6259c40b8d8a2c247d5a3eb5f246dda640db142c4373564dd8"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m256k_w2/input/metadata.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m256k_w2/input/metadata.json",
+      "git_blob": "062cf157e573b648c0e030097194606c3279f09a",
+      "sha256": "d0de283031b1692b30e7efe897d2b94838f18c92cb6331cd5af18c1868163db1"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m256k_w2/msprof.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/long_ds4_gmm1_m256k_w2/msprof.log",
+      "git_blob": "de71772b19b25222fb3ce5d850e7cc7834eb62b4",
+      "sha256": "3bd017ee9aee6e932010fa53a9925a1184fbd949a5ee0611e8184fdc16c033d5"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/perf_summary.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T094706Z_dd715d88/perf_summary.json",
+      "git_blob": "0bccf039d21761109e04001ffd881492432657f1",
+      "sha256": "30b259a5a6a8ca1b31d1f2828b24fc5da6de48639f8658d2afbc95d4dfc490fb"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/gen_data.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/gen_data.log",
+      "git_blob": "43d823ae2e1500bfaf86f630434df07c3065f9db",
+      "sha256": "95663965a7a913b947f8008a9e4a3b9973d979f97937b8f7284021659cfb23d7"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/input/metadata.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/input/metadata.json",
+      "git_blob": "830659d4d1026aaff41f403967eb2e86171bc349",
+      "sha256": "a652bcf2a155adb361ab2da8c78e84db969bf229f58e4dd8799b267e26b7f188"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/msprof.log",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/msprof.log",
+      "git_blob": "ee1d1500267293d4f275def2aef3d1bea9950a47",
+      "sha256": "8c7392e74bdff7cea11cd52c27da524b65a5ce53b6fd838d742b2922b938aa9d"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/perf_summary.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/perf_summary.json",
+      "git_blob": "c74adf425e81c8a8852071d3cc001b360cbd2a23",
+      "sha256": "20a3831605f045df17cc404148c17b94f79482b7b8460d5ff19d6cae259ff952"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases.json",
+      "git_blob": "3b135ad4ad68ceff08a2583d250026085d11ccd0",
+      "sha256": "a422b440ddfee49e5372c2ccca3603ec7d06e31a30def290d35436506dece8a8"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_200.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_200.json",
+      "git_blob": "bd771c1c1f968019f3a9efa42e7efef64e42ea27",
+      "sha256": "bdad6791b67397a0de517e3fec46eb81d0e6227830a03a9ee6c749c62f0400c6"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_opt2_opt3.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_opt2_opt3.json",
+      "git_blob": "78d0970a2d036c228292708db8bd5db661fb8bbf",
+      "sha256": "80e1be4008939f125e9368e85989e566375ac408394c5064451db8bb44f2cb63"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_perf_sched.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_perf_sched.json",
+      "git_blob": "f22f9a2534279f1f1b8a0de41038ec472298c693",
+      "sha256": "cf1e9ccfabbaecc3a5ff241efe04f326e95c8becfa0e4d3b6a16f13ee365b8f5"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_w4.json",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_cases_w4.json",
+      "git_blob": "ac9b64d9fa3fd220aa9e6265d0acb783a6c11417",
+      "sha256": "729529d789bff1f69587931bd8b3821090b148e0361401975e6f529d1967ffcb"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_report_200.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/precision_report_200.md",
+      "git_blob": "8a91718c52fda6c6fb5cd48bbe274aa01b609ac4",
+      "sha256": "03ac51f7c5d59b55025a03cb7d23cebea9a5d11247ad37133683b50b55d96a84"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/requirements.txt",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/requirements.txt",
+      "git_blob": "561a6eddb2c20cad262a4129e8469ceea4606026",
+      "sha256": "4176a00ec8f1f04f91b16911c974e09ad7c3177fdd15dc27556eda841128e23e"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/root_cause_decode_ds4_w4_g8_m1.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/root_cause_decode_ds4_w4_g8_m1.md",
+      "git_blob": "5a22cd8042e358f74f05b5629b9f7a9e784c27eb",
+      "sha256": "1cd328524f26ae85453e78e1f9368fd8c71676e68a1502c348d913473c10c420"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_perf_msprof.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_perf_msprof.py",
+      "git_blob": "79a28289758b7ce53c24c55f7850a7520be314b7",
+      "sha256": "49b9b863d87cf8c970e1061a33c91547205f9d85b5e14c5f5dd382a3ebc6d948"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_perf_shared_inputs.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_perf_shared_inputs.py",
+      "git_blob": "ac1892482e98c5779be97dcec6161097aabfbb5b",
+      "sha256": "dd1cfae26129a331caed138689a1fad61d3a23a0ced9e99fa5b51e9310be70b1"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_precision.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_precision.py",
+      "git_blob": "4bfb173fae3fdb56bae5af139cbea3f4cc9cb649",
+      "sha256": "2de06fa538f87d60745c9834dbf91f12d39ac5e385e2993b8b04abffb48a4d17"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_precision_reuse.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/run_precision_reuse.py",
+      "git_blob": "b2ca342c2bfead2b3dbfbe57ea6f23e87810586f",
+      "sha256": "2c2f91c2f7aaa46d07dbc8e113a763cd672a6bed4c78b5864c27f8837289ccb3"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/cursor_table.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/cursor_table.py",
+      "git_blob": "c2b1331531448fd2c990b73c6164be3aec95278d",
+      "sha256": "878a984f89c7c140ef8ad43dbde192a01d2d874929e31521a472e35d2a4e3bf9"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/gen_data.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/gen_data.py",
+      "git_blob": "541a664f71aa2a07cef5c3cfa3ead4dcbf67ad88",
+      "sha256": "d3694bf39519b39de27228c78668537e2d07690c8368421e3a2268e21699ba8d"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/gen_data_input_only.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/gen_data_input_only.py",
+      "git_blob": "922af47d035735cd6d3fe0183accbb57b2459d1b",
+      "sha256": "cffb1f3a49e1ec731c7d31dd36ee72bcef295cfd141e341667c91e0d508159f7"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/run_t13_tiling_regression.sh",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/run_t13_tiling_regression.sh",
+      "git_blob": "ec11c096c3268a753c34dd88e7f0d285a5e9d99c",
+      "sha256": "bcfc290d41883a945a76406822459abd41e1cbee2daab871b9efd29c522e9e0a"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/swiglu_reference.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/swiglu_reference.py",
+      "git_blob": "5cb924311bc758b450a25835f0bd2e171e293de6",
+      "sha256": "8de62369c1b2edb04d5d7f3a2d348d11ee4c16f0fa38fb910afbfd63568ca755"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/tiling_dump.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/tiling_dump.cpp",
+      "git_blob": "ee0768fe4eb3712b711219309c66f04c4b14f114",
+      "sha256": "58b477bf1d10be242e50e75ee61e581441b8ee018912efeaa1e0983f7b5a34fe"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/verify_mixed_w2_w4.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/verify_mixed_w2_w4.py",
+      "git_blob": "36ded558994f25fc6d9eb18f4e13c5ae217bb29a",
+      "sha256": "048d765624d40863940a97de14c95b99b1468b182001196df27a1e6eabc7ddf9"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/w2_layout.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/w2_layout.py",
+      "git_blob": "533e376fbdc14a6042ed133549369809e8a20207",
+      "sha256": "a96489cbda3a47bf7f4c583819683c9e875eaddce8224125ce88fc6c30879044"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/w4_layout.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/scripts/w4_layout.py",
+      "git_blob": "02779a9bea6b18a8cb2bdc8fff723b2b5a152fb9",
+      "sha256": "8ffd6fa8ae6b469461e70f15129443ee468f2a93e11a87f00a2f44df6485507f"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/test_mixed_w2_w4_dynamic.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/test_mixed_w2_w4_dynamic.cpp",
+      "git_blob": "ab47c9973d073e1fb4f890e48e7c983fcab94b82",
+      "sha256": "5281a310d4d0a6b0d75ba24a4140c34ba09912f63e8f8dd6f15a3b47fadb9934"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/test_mixed_w2_w4_perf.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/test_mixed_w2_w4_perf.cpp",
+      "git_blob": "2f518954f1c19b87bc1694146fb74c276e8c47d9",
+      "sha256": "cd58896999cf5ef3ebde81619f46c9e3a44b765b90c20722a1d14bf1ae1f134e"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/aclnn_mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/aclnn_mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.cpp",
+      "git_blob": "7d55ec0fdf9413767f30803f6e961b6d27934dd8",
+      "sha256": "417d8ac70c3b1a55fd6ef7a9a1fd41f27bc138b0271fbaa7155c90cb24d364ff"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/aclnn_mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/aclnn_mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.h",
+      "git_blob": "1a56a158e6ead069fae9c30ec4946c8ade983734",
+      "sha256": "b103b6ced46b19f12dec60efe4cd8dd396c32eb93d72a2f76fe07ed832c6191c"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.cpp",
+      "git_blob": "069ea474022ceacdb4d99b137ba1e4d89b86ff77",
+      "sha256": "2b583636debc41c5a4f6fcc00db9b38b0d9a36abdba0e681513d2eb29281e5c0"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_api/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.h",
+      "git_blob": "c215032c701eca731452c605404c7fe8143cba6b",
+      "sha256": "dbd974fec313e0a6a6d1ac6e38cd5f20a45a3d43c3a00d88b4b277097d31e3f0"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/CMakeLists.txt",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/CMakeLists.txt",
+      "git_blob": "c1db8e3d6bd65dcb330744127927f7036a8ff737",
+      "sha256": "ad320360a6ecc23dbfedce9e8f780c632a80c18d7bb0012017a0cf37c1ff8f5e"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_def.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_def.cpp",
+      "git_blob": "4859e814f23e79e79d0df7e3ca903a2915798975",
+      "sha256": "705bb214421f3dac5f74162c9008acaaffafb82941e12f502470d13c7c18ccdf"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_infershape.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_infershape.cpp",
+      "git_blob": "c233a614058106ac450ab8a2dff0f83bf6751f09",
+      "sha256": "26def4baba107fc10297b585f3dd486ed936be1c83b30759aa08a284bf13a65a"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/op_tiling/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_tiling.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/op_tiling/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_tiling.cpp",
+      "git_blob": "c1a1bfe1c92f44e37ac7f71866107cb9b806930d",
+      "sha256": "dcd3b88b3c7cc3863ce61f27656d3bc3db55274dbe23b41e3c4e3fb8e5e0b2fb"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/op_tiling/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_tiling_builders.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_host/op_tiling/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_tiling_builders.h",
+      "git_blob": "75effdda5f571e72eb16b06ddbd66c68d988b501",
+      "sha256": "e90c03f15fd4bc8d1319581ef487d87d2b4898d85d45beb92b848ecf9f814cde"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_aic_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_aic_impl.h",
+      "git_blob": "d87814c665fec4b9d5f0e839b809a62fbb3cce91",
+      "sha256": "5a0612f4eb520df7c7e67050b0abeb76c5d50c3cf648f41af3d5b2abdd9c0df8"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_aiv_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_aiv_impl.h",
+      "git_blob": "96a3501ebc666c029863d66c431a72562b0c72a4",
+      "sha256": "37802979db8103a68b6490d5a52ecb89bcda4555e067232813eb275b9f81781d"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_tiling.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_tiling.h",
+      "git_blob": "156c4312af6d77aad296e3c4247437743259cdfc",
+      "sha256": "eb613cbc254e1474c5526eb5e4ff6a9f75aaba2257ef68970c1f80993da09f24"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_tiling_builder.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w2/down_w2_tiling_builder.h",
+      "git_blob": "651948c89b59e3676de2e821d5cb105724636f5b",
+      "sha256": "dc45f8d2061a2b3d8d08863296d4f14f7a9c231ab92d0264cb81895c6e449095"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_aic_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_aic_impl.h",
+      "git_blob": "d1690b41e4161396f025a7c171e3a5ca96234aa5",
+      "sha256": "7182c90b1737233a5a8d19a675c3e4c560b5f1dbbc39a474affe43dad1e8daaa"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_aiv_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_aiv_impl.h",
+      "git_blob": "ac4d76cc07a8860c77f64a325752d15f86199a30",
+      "sha256": "92100f1ee8b8bdeabbae6b0450e8a58173f083c6d3c47a0ce716a6991f2f9e41"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_tiling.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_tiling.h",
+      "git_blob": "52c25cafd59bd0d2cd926a34d022104c790ea8bf",
+      "sha256": "cc85da319b629be43faca04ed98487a9a4921e2d3ec54147c12d6919810a0bc0"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_tiling_builder.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/down_w4/down_w4_tiling_builder.h",
+      "git_blob": "842ce09ab2805ff3d963f330e9950f025fe02749",
+      "sha256": "88d9e857129ead0b4c66a908b6a0f8bfaf036672ab675a200560210fe358c752"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_aic_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_aic_impl.h",
+      "git_blob": "c10a9490b3b9ae79be438704c6800e8a359118aa",
+      "sha256": "e1a1cbbfbb373c5c9a67ea5c5476535dd4b06b6e1654ea80c89e164fe29e86fd"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_aiv_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_aiv_impl.h",
+      "git_blob": "17901451678753e3665336889a5fbe41a67f7670",
+      "sha256": "2bec2dc73d1205b94829bf1d4886656daf49ccaeb77a9b5a96ed9d44060d22c4"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_post_tiling.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_post_tiling.h",
+      "git_blob": "ebbd55955dce227c637bcbbf4394ac7672be020d",
+      "sha256": "e8c9c4e5c2f3579b993eb07e789ab44d126e1a070348f6ae47cd4628e53c9885"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_swiglu_quant.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_swiglu_quant.h",
+      "git_blob": "52048d4e6964ccc42a49d9840078a19dd853d965",
+      "sha256": "ec6327fa79f82fa8e2eab8941792eb9af53c576e4eab70ea5555d8638a0ddfb9"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_tiling.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_tiling.h",
+      "git_blob": "a9f6efb5bd641bea6268cb1f7710ac22fa31cf8a",
+      "sha256": "c9a53ec17fb3d0508173b8b494fe15770643d5b2c46aa9c87c832e0b1dfddfb6"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_tiling_builder.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w2/gate_w2_tiling_builder.h",
+      "git_blob": "930b4c8cfb0eca834096ed916786204e7c3f5c47",
+      "sha256": "841356e1edd7173817905b3fe027f3bf0b2523e9e44bf6f61332f7561e6e2c09"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_aic_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_aic_impl.h",
+      "git_blob": "2c10f7a7bc2855e921d4877f4c1236f403a81919",
+      "sha256": "d56a539c6c45f66c66482577d4137400171fb713cfe10e1fb8404af407395b5f"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_aiv_impl.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_aiv_impl.h",
+      "git_blob": "f43df17352afd8082bce65d698192fdcb2299b55",
+      "sha256": "351b2af0bfc39310436f5cc80c5a72c2ce62b059f2557ccef0c50ee80bd60840"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_post_tiling.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_post_tiling.h",
+      "git_blob": "a899a34c20878e1d0261b84788ab9849476b49b0",
+      "sha256": "89bdf2a29d6a398ca52d965ce36776c1bd58bbc7c8ea01b61717a1e85a7d1ba4"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_swiglu_quant.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_swiglu_quant.h",
+      "git_blob": "8a03e8598d0f1cf92d69f2bffe23abc18b856a06",
+      "sha256": "03052a42053eb8834517c43a45c43c1bcd17a385ab37a95bb7ad9a4eb361ef40"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_tiling.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_tiling.h",
+      "git_blob": "4e2ff4303a3215a2c4342615983981dff7caab38",
+      "sha256": "f4bfa08de9bd6a44b3c13462e9ae15f6aef208c29667df6d9fb7020e382b32d5"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_tiling_builder.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/components/gate_w4/gate_w4_tiling_builder.h",
+      "git_blob": "bd31af67cb6489ab1fc27c436e5905c343fd7a1a",
+      "sha256": "3e9ba275024e969c917d6c142463ae190721740a5d0453d1918a042887f26fd9"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_route.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_route.h",
+      "git_blob": "7aebe2695c36333a768f7d91ea928caa9b15975f",
+      "sha256": "81b12b600492e51ce742010ba752b6f98f8a914773a8630d696843ff7e8ac72a"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_tiling_data.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_tiling_data.h",
+      "git_blob": "c81048fe7aa6c8b1a3ce63a37940dac5f4a415b8",
+      "sha256": "7b2db77dc09636649805c3c5a1ffef7a115322d464ed31e3a4922e1e2839fcdd"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/mx_scale_window.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/mx_scale_window.h",
+      "git_blob": "c5e3e3fadeae0ead2cd358cb2850d557d643f7ff",
+      "sha256": "6a653557214340f3bc3c26d90d08e54b297d87d426d8247ca686b6cf846c2599"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/swiglu_quant_common.h",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/arch35/swiglu_quant_common.h",
+      "git_blob": "6da4d48fab70e266af449d42e4fcb82f276087ea",
+      "sha256": "d9e25762934f5ecacc74e13c16148819e95bbd7156d4b5b7e6ef5d9513e71a4f"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.cpp",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/op_kernel/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.cpp",
+      "git_blob": "7678b2af5353ce2c11916248080b90772b25105e",
+      "sha256": "1369f1a0e2ebc7a3f4a4efa2ab5cbb1bc7b58e091b31f897e5ae980c1e7cde7d"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/opt1_verify_log.md",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/opt1_verify_log.md",
+      "git_blob": "84e0679a4c154291d9e5f381dc27b630d7265c64",
+      "sha256": "cee14a6756800babca76d1bc44eacf770145795d9609e98c143ed72d64822a30"
+    },
+    {
+      "path": "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/test_opt1_scheduling.py",
+      "source_path": "experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/test_opt1_scheduling.py",
+      "git_blob": "178185f5dfe43bc90f588d5ff96bdf465f8c4dff",
+      "sha256": "620cc3b94071eae4f397438140d905a827fe1741a3277ba236307e3d7e7a4c68"
+    },
+    {
+      "path": "csrc/gmm/common/op_api/gmm_tensor_storage_check.h",
+      "source_path": "gmm/common/op_api/gmm_tensor_storage_check.h",
+      "git_blob": "49df75fbe7069a4da16c5aa1e28b9c31b10b12aa",
+      "sha256": "1fabf3bef8edc702732159a0cbd155ea5c5e5617293efbbb21744e89cd0bef6d"
+    },
+    {
+      "path": "csrc/common/include/op_host/tiling_base.h",
+      "source_path": "common/include/op_host/tiling_base.h",
+      "git_blob": "a60127354b6b6aa9cfa5240297a4dfc33da4cb5c",
+      "sha256": "40d5b017e83c2f53aa3feebe2a28914e0f26c3787267d54966cef4918fcea828"
+    }
+  ]
+}

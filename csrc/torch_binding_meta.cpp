@@ -215,6 +215,18 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
 
     return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
 }
+at::Tensor mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_meta(
+    const at::Tensor& x, const at::Tensor& gate_weight, const at::Tensor& gate_aux,
+    const at::Tensor& gate_norm, const at::Tensor& down_weight, const at::Tensor& down_aux,
+    const at::Tensor& down_norm, const at::Tensor& x_scale, const at::Tensor& counts,
+    const at::Tensor& gate_bitmap, const at::Tensor& down_bitmap, int64_t swiglu_variant)
+{
+    TORCH_CHECK(x.dim() == 2 && gate_norm.dim() == 2 && down_norm.dim() == 2,
+                "x and norm scales must be rank 2");
+    c10::SymDimVector output_shape = {x.sym_size(0), down_norm.sym_size(1)};
+    return at::empty_symint(output_shape, x.options().dtype(at::kBFloat16));
+}
+
 std::tuple<at::Tensor&, at::Tensor&> dispatch_ffn_combine_meta(
     const at::Tensor& x,
     const at::TensorList& weight1,
@@ -1826,6 +1838,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_weight_nz_tensor_list", &vllm_ascend::meta::grouped_matmul_swiglu_quant_weight_nz_tensor_list_meta);
     // Grouped matmul swiglu quant v2
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
+    ops.impl("mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz",
+             &vllm_ascend::meta::mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
     // Sparse flash attention

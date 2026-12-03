@@ -81,6 +81,30 @@ class RealisticFakeHcclOptions:
     op_timeout: object = timedelta(seconds=10)
 
 
+def test_options_properties_are_audited_even_with_an_instance_dictionary():
+    class Options(FakeOptions):
+        @property
+        def is_high_priority_stream(self):
+            return True
+
+    registry = HcclPgRegistry()
+    create = MagicMock(side_effect=[object(), object()])
+    common = dict(ranks=[0, 1], backend="hccl", reuse_domain="shared", create_fn=create)
+    first = registry.acquire(pg_options=FakeOptions(), **common)
+    second = registry.acquire(pg_options=Options(), **common)
+    assert first is not second
+    assert create.call_count == 2
+
+
+def test_unreadable_option_property_disables_reuse():
+    class Options(FakeOptions):
+        @property
+        def extra_option(self):
+            raise RuntimeError("Cannot inspect option")
+
+    assert make_hccl_pg_key([0, 1], "hccl", Options(), reuse_domain="shared") is None
+
+
 def test_make_hccl_pg_key_respects_rank_order_and_reuse_domain():
     opts = FakeOptions(hccl_config={"hccl_buffer_size": 200})
     key_a = make_hccl_pg_key([0, 1], "hccl", opts, reuse_domain="shared")

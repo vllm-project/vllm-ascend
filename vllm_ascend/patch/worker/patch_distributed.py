@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import sys
 from functools import wraps
 from typing import Any, cast
 
@@ -26,7 +28,12 @@ from vllm.distributed.parallel_state import GroupCoordinator, _get_unique_name, 
 from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
 
 from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
-from vllm_ascend.patch.worker._hccl_pg_registry import HcclPgKey, HcclPgRegistry, make_hccl_pg_key
+from vllm_ascend.patch.worker._hccl_pg_registry import (
+    HcclPgKey,
+    HcclPgRegistry,
+    describe_hccl_pg_options,
+    make_hccl_pg_key,
+)
 from vllm_ascend.utils import create_hccl_pg_options
 
 _HCCL_PG_REGISTRY = HcclPgRegistry()
@@ -62,17 +69,46 @@ def _acquire_hccl_group(
     backend: str,
     hccl_pg_options: object,
     reuse_domain: str,
+    group_name: str | None = None,
+    rank: int | None = None,
+    local_rank: int | None = None,
 ):
     # Coordinator construction must remain process-serial and globally ordered:
     # new_group is collective, and the registry only deduplicates equivalent
     # HCCL groups within that ordering contract. It is not a concurrent PG factory.
     hccl_key = make_hccl_pg_key(ranks, backend, hccl_pg_options, reuse_domain)
-    device_group = _HCCL_PG_REGISTRY.acquire(
-        ranks=ranks,
-        backend=backend,
-        pg_options=hccl_pg_options,
-        reuse_domain=reuse_domain,
-        create_fn=lambda: _create_device_group(ranks, backend, hccl_pg_options),
+    context = {
+        "group_name": group_name,
+        "rank": rank,
+        "local_rank": local_rank,
+        "ranks": ranks,
+        "backend": backend,
+        "reuse_domain": reuse_domain,
+        "reuse_eligible": hccl_key is not None,
+        "options": describe_hccl_pg_options(hccl_pg_options),
+    }
+    created = False
+
+    def create_group():
+        nonlocal created
+        created = True
+        logger.info("ASCEND_HCCL_PG %s", json.dumps({**context, "action": "create_begin"}))
+        return _create_device_group(ranks, backend, hccl_pg_options)
+
+    try:
+        device_group = _HCCL_PG_REGISTRY.acquire(
+            ranks=ranks,
+            backend=backend,
+            pg_options=hccl_pg_options,
+            reuse_domain=reuse_domain,
+            create_fn=create_group,
+        )
+    except Exception:
+        logger.exception("ASCEND_HCCL_PG %s", json.dumps({**context, "action": "acquire_failed"}))
+        raise
+    logger.info(
+        "ASCEND_HCCL_PG %s",
+        json.dumps({**context, "action": "created" if created else "reused", "handle": hex(id(device_group))}),
     )
     return device_group, hccl_key
 
@@ -168,6 +204,9 @@ class GroupCoordinatorPatch(GroupCoordinator):
                 backend=self.backend,
                 hccl_pg_options=hccl_pg_options,
                 reuse_domain=reuse_domain,
+                group_name=self.unique_name,
+                rank=self.rank,
+                local_rank=self.local_rank,
             )
             if hccl_key is not None:
                 self._acquired_hccl_keys.append(hccl_key)
@@ -188,6 +227,20 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
     def _init_device_communicator(self) -> None:
         self.device = torch.npu.current_device()
+        logger.info(
+            "ASCEND_HCCL_PG %s",
+            json.dumps(
+                {
+                    "action": "bind_device",
+                    "group_name": self.unique_name,
+                    "rank": self.rank,
+                    "local_rank": self.local_rank,
+                    "device": str(self.device),
+                    "python_executable": sys.executable,
+                    "ranks": self.ranks,
+                }
+            ),
+        )
         if self.use_device_communicator and self.world_size > 1:
             self.device_communicator = NPUCommunicator(
                 cpu_group=self.cpu_group,

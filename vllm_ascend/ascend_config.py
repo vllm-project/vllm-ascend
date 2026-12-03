@@ -749,6 +749,10 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
+    # Explicit original-to-target orthogonal basis for a mixed VQ2A8 target's
+    # separate DSpark draft. The safetensors contains one 'basis' [hidden,hidden].
+    dspark_draft_basis: str | None = None
+
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
@@ -2082,6 +2086,12 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Consumed in derive_and_validate as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.
         "enable_flashcomm1",
+        # Quantization-owned options: preserve on VllmConfig for
+        # validate_vq2a8_config rather than passing to this platform schema.
+        "vq2a8",
+        "vq2a8_moe_comm_method",
+        # Explicit diagnostic worker owns and validates these options.
+        "vq2a8_diagnostics",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",

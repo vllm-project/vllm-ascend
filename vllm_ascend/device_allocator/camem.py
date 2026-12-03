@@ -18,6 +18,7 @@
 #
 import atexit
 import gc
+import importlib
 import os
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
@@ -29,30 +30,23 @@ from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import logger
 from vllm.utils.system_utils import find_loaded_library
 
-camem_available = False
-try:
-    from vllm_ascend.vllm_ascend_C import (  # type: ignore # noqa: F401
-        init_module,
-        python_create_and_map,
-        python_unmap_and_release,
-    )
 
-    lib_name = find_loaded_library("vllm_ascend_C")
-    camem_available = True
-except ImportError as e:
-    logger.warning("Failed to import vllm_ascend_C:%s. Sleep mode will be disabled. ", e)
-    init_module = None
-    python_create_and_map = None
-    python_unmap_and_release = None
-    lib_name = None
+def _get_camem_extension():
+    # Workers import this module even without sleep mode. A module-level
+    # extension import would register unrelated operators before the model's
+    # native provider is selected. Let Python cache the lazy import.
+    try:
+        return importlib.import_module("vllm_ascend.vllm_ascend_C")
+    except ImportError as error:
+        raise RuntimeError("The CaMem sleep allocator requires the vllm_ascend_C extension.") from error
 
 
 def create_and_map(allocation_handle: HandleType) -> None:
-    python_create_and_map(*allocation_handle)
+    _get_camem_extension().python_create_and_map(*allocation_handle)
 
 
 def unmap_and_release(allocation_handle: HandleType) -> None:
-    python_unmap_and_release(*allocation_handle)
+    _get_camem_extension().python_unmap_and_release(*allocation_handle)
 
 
 # TODO: Use the upstream implementation once torch_npu provides the
@@ -72,7 +66,11 @@ def get_pluggable_allocator(
     python_malloc_fn: Callable[[HandleType], None],
     python_free_func: Callable[[int], HandleType],
 ) -> torch.npu.memory.NPUPluggableAllocator:
-    init_module(python_malloc_fn, python_free_func)
+    extension = _get_camem_extension()
+    lib_name = find_loaded_library("vllm_ascend_C")
+    if lib_name is None:
+        raise RuntimeError("The loaded vllm_ascend_C library could not be located for the CaMem sleep allocator.")
+    extension.init_module(python_malloc_fn, python_free_func)
     new_alloc = torch.npu.memory.NPUPluggableAllocator(lib_name, "my_malloc", "my_free")
     return new_alloc
 
@@ -120,7 +118,7 @@ class CaMemAllocator(CuMemAllocator):
         We cannot call the constructor directly.
         Call this method to get the instance.
         """
-        assert camem_available, "camem allocator is not available"
+        _get_camem_extension()
         if CaMemAllocator.instance is None:
             CaMemAllocator.instance = CaMemAllocator()
             # Ensure MemPool/allocator wrappers are released before interpreter

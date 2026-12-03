@@ -36,6 +36,7 @@ class QuantType(Enum):
     W8A8FP = 7  # W and A are FP8
     W4A16MXFP = 8  # W is MXFP4, A is BF16 or FP16
     W8A8FP8_BLOCK = 9  # W and A are FP8 with 128x128 block-wise weight scales
+    VQ2A8 = 10
 
 
 # Quant types whose weight layouts the A5 MegaMoe (FUSED_MC2) operator supports.

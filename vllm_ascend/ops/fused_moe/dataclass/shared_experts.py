@@ -40,10 +40,9 @@ class RoutedMoEMilestones:
     Shared Gate-Up starts at ``router_output_ready``.  It can consequently
     cover the routed input AllGather, or All2All preprocessing plus its forward
     exchange, without embedding communication-type branches in the shared
-    expert implementation. All staged backends expose routed GMM2 start as
-    ``shared_activation_overlap_start``, after routed GMM1 and its activation/
-    quantization have finished. Shared activation and quantization therefore
-    overlap GMM2 without competing with the earlier routed Vector work.
+    expert implementation. Staged backends expose routed GMM2 start after
+    routed GMM1 and its activation/quantization finish. GS32 has a single FFN;
+    when shared overlap is enabled it exposes post-dispatch readiness instead.
     """
 
     shared_input_ready: torch.npu.Event | None = None

@@ -44,6 +44,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -192,7 +193,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             ):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
 
-        setup_moe_comm_method(self.moe_config)
+        setup_moe_comm_method(
+            self.moe_config,
+            gs32_shared_overlap=(
+                self.quant_type is QuantType.VQ2A8
+                and self.ascend_shared_experts is not None
+                and self.ascend_shared_experts.multistream_overlap
+            ),
+        )
         # Communication objects are shared across MoE layers. Keep the bound
         # activation with its owning layer when a later layer replaces them.
         self.routed_experts.mega_moe_activation_kwargs = getattr(

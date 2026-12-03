@@ -1,0 +1,2 @@
+numpy>=1.24
+ml_dtypes>=0.4.0

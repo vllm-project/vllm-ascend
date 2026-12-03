@@ -1,0 +1,149 @@
+{
+  "cases": [
+    {
+      "name": "decode_ds4_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/decode_ds4_w2/prof/PROF_000001_20261128165452217_02098955FAMGBCIG/msprof_20261128165503.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 54.073,
+      "mean_us": 55.262,
+      "median_us": 55.112,
+      "p95_us": 56.537,
+      "max_us": 57.996,
+      "std_us": 0.679
+    },
+    {
+      "name": "prefill1_ds4_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill1_ds4_w2/prof/PROF_000001_20261128165506531_02100642JQHOJLQD/msprof_20261128165518.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 156.378,
+      "mean_us": 157.865,
+      "median_us": 157.798,
+      "p95_us": 159.041,
+      "max_us": 159.533,
+      "std_us": 0.711
+    },
+    {
+      "name": "prefill2_ds4_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill2_ds4_w2/prof/PROF_000001_20261128165521776_02102582NMDJORME/msprof_20261128165533.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 139.2,
+      "mean_us": 140.971,
+      "median_us": 140.988,
+      "p95_us": 142.439,
+      "max_us": 142.869,
+      "std_us": 0.727
+    },
+    {
+      "name": "decode_ds41_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/decode_ds41_w2/prof/PROF_000001_20261128165536091_02104179FAQHANIA/msprof_20261128165547.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 68.533,
+      "mean_us": 70.054,
+      "median_us": 70.013,
+      "p95_us": 71.556,
+      "max_us": 72.921,
+      "std_us": 0.828
+    },
+    {
+      "name": "prefill1_ds41_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill1_ds41_w2/prof/PROF_000001_20261128165550390_02106305APKGJLIC/msprof_20261128165602.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 230.677,
+      "mean_us": 232.797,
+      "median_us": 232.637,
+      "p95_us": 234.756,
+      "max_us": 236.567,
+      "std_us": 1.059
+    },
+    {
+      "name": "prefill2_ds41_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill2_ds41_w2/prof/PROF_000001_20261128165605696_02108148JKBQEGLF/msprof_20261128165617.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 202.66,
+      "mean_us": 205.041,
+      "median_us": 205.023,
+      "p95_us": 206.927,
+      "max_us": 209.047,
+      "std_us": 0.991
+    },
+    {
+      "name": "decode_glm53_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/decode_glm53_w2/prof/PROF_000001_20261128165620945_02110251EOPLFRRA/msprof_20261128165632.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 69.853,
+      "mean_us": 71.747,
+      "median_us": 71.718,
+      "p95_us": 73.371,
+      "max_us": 73.964,
+      "std_us": 0.87
+    },
+    {
+      "name": "prefill1_glm53_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill1_glm53_w2/prof/PROF_000001_20261128165635243_02112342MQBJPKRA/msprof_20261128165646.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 221.063,
+      "mean_us": 223.234,
+      "median_us": 223.135,
+      "p95_us": 225.172,
+      "max_us": 226.692,
+      "std_us": 1.029
+    },
+    {
+      "name": "prefill2_glm53_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill2_glm53_w2/prof/PROF_000001_20261128165649511_02113773PQJMFRBR/msprof_20261128165701.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 197.003,
+      "mean_us": 200.343,
+      "median_us": 200.312,
+      "p95_us": 202.619,
+      "max_us": 203.926,
+      "std_us": 1.25
+    },
+    {
+      "name": "decode_kimi_k3_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/decode_kimi_k3_w2/prof/PROF_000001_20261128165704814_02115784ERJJDNJK/msprof_20261128165717.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 62.802,
+      "mean_us": 64.57,
+      "median_us": 64.524,
+      "p95_us": 66.352,
+      "max_us": 66.878,
+      "std_us": 0.9
+    },
+    {
+      "name": "prefill1_kimi_k3_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill1_kimi_k3_w2/prof/PROF_000001_20261128165720092_02117772NIRFEMJN/msprof_20261128165730.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 226.451,
+      "mean_us": 228.278,
+      "median_us": 228.243,
+      "p95_us": 229.986,
+      "max_us": 230.608,
+      "std_us": 0.899
+    },
+    {
+      "name": "prefill2_kimi_k3_w2",
+      "db_path": "/dev/shm/perf_runs/v2_biz12_r1/prefill2_kimi_k3_w2/prof/PROF_000001_20261128165733388_02119249RPKBHJHA/msprof_20261128165744.db",
+      "status": "PASS",
+      "n_samples": 100,
+      "min_us": 201.49,
+      "mean_us": 203.608,
+      "median_us": 203.453,
+      "p95_us": 205.196,
+      "max_us": 207.615,
+      "std_us": 1.005
+    }
+  ],
+  "status": "PASS"
+}

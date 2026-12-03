@@ -1271,6 +1271,7 @@ class TestNPUWorker(TestBase):
         mock_profile_result.non_torch_increase = 1000
         mock_profile_result.torch_peak_increase = 2000
         mock_profile_result.weights_memory = 500
+        mock_profile_result.non_kv_cache_memory = 3500
         mock_profile_result.before_profile = MagicMock()
         mock_profile_result.before_profile.torch_peak = 1300
         mock_profile_result.after_profile = MagicMock()
@@ -1378,6 +1379,7 @@ class TestNPUWorker(TestBase):
         mock_profile_result.non_torch_increase = 4000
         mock_profile_result.torch_peak_increase = 1500
         mock_profile_result.weights_memory = 500
+        mock_profile_result.non_kv_cache_memory = 6000
         mock_profile_result.before_profile = MagicMock()
         mock_profile_result.before_profile.torch_peak = 0
         mock_profile_result.after_profile = MagicMock()
@@ -1437,6 +1439,7 @@ class TestNPUWorker(TestBase):
         mock_profile_result.non_torch_increase = 0
         mock_profile_result.torch_peak_increase = 0
         mock_profile_result.weights_memory = 0
+        mock_profile_result.non_kv_cache_memory = 0
 
         mock_context = MagicMock()
         mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
@@ -1489,6 +1492,7 @@ class TestNPUWorker(TestBase):
         mock_profile_result.non_torch_increase = 1000
         mock_profile_result.torch_peak_increase = 9000
         mock_profile_result.weights_memory = 500
+        mock_profile_result.non_kv_cache_memory = 10500
         mock_profile_result.before_profile = MagicMock()
         mock_profile_result.before_profile.torch_peak = 0
         mock_profile_result.after_profile = MagicMock()

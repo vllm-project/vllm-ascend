@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "name": "long_ds4_gmm1_m128k_w2",
+      "suite": "smoke",
+      "k": 4096,
+      "n": 4096,
+      "d": 4096,
+      "m": 131072,
+      "e": 8,
+      "swiglu_variant": 1,
+      "warmup": 10,
+      "test_iters": 100,
+      "n_samples": 100,
+      "min_us": 5320.261,
+      "mean_us": 5321.944,
+      "max_us": 5324.689,
+      "std_us": 0.896,
+      "db_path": "perf_runs/20261030T174942Z_472f37eb/long_ds4_gmm1_m128k_w2/prof/PROF_000001_20261030175403337_00395583KNNOHHML/msprof_20261030175435.db",
+      "status": "PASS"
+    }
+  ],
+  "status": "PASS"
+}
