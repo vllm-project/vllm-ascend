@@ -115,6 +115,17 @@ a3:
         config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
         size: 2
+  single_node:
+    test_config:
+      - name: dsv41-memcache-colocation-64k
+        os: linux-aarch64-a3-800t-16
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py::test_dsv41_flash_memcache_colocation
+      - name: dsv4-0731-dp4-mooncake-64k
+        os: linux-aarch64-a3-800t-16
+        tests: tests/SIT/cases/features/kv_pool/test_dsv4_flash_0731_w8a8_a3.py::test_dsv4_flash_0731_mooncake_dp4_colocation
+      - name: qwen38-27b-w8a8-memcache-align
+        os: linux-aarch64-a3-800t-2
+        tests: tests/SIT/cases/features/kv_pool/test_qwen38_27B_w8a8_a3.py::test_qwen38_27B_w8a8_memcache_align
 
 a3-560t:
   single_node:

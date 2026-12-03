@@ -6,14 +6,12 @@ import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-)
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.base import TestBase
+from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -446,9 +444,9 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     worker.start_draft_weight_update()
                     worker.update_weights({})
                     worker.finish_weight_update()
-                # Upstream layerwise FINISH retains the session for finalization;
-                # START/UPDATE errors restore the default receiver immediately.
-                if operation == "finish_weight_update":
+                # The release keeps a failed layerwise FINISH active. Main
+                # ends the session on every failed FINISH so a full retry can start.
+                if operation == "finish_weight_update" and vllm_version_is("0.34.0"):
                     engine.reset_weight_update_target.assert_not_called()
                     assert worker._weight_update_active
                 else:
@@ -527,6 +525,7 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
             "linear_attn": mamba_spec,
         }
     )
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
     for use_sparse in (False, True):
         worker.model_runner = SimpleNamespace(
             supports_standardized_shared_kv_backing=True,

@@ -206,14 +206,14 @@ Exit the disposable container when finished; `--rm` removes it and the files cre
 
 ### Multi-node deployment {: #installation-multi-node }
 
-Check the physical links, the status of each node, and inter-node connectivity in order.
+Check host connectivity first, then verify the device links used between each pair of nodes.
 
 The commands below use `hccn_tool` (Huawei Collective Communication Network Tool), the Ascend NPU cluster network management tool installed with the driver; if the command is missing, check the driver installation and executable path.
 
 #### Physical link requirements {: #installation-multi-node-physical }
 
 - The physical machines must be on the same LAN and able to communicate with each other.
-- All NPUs must be connected through optical modules, and all connections must be healthy.
+- Check the physical links used by the deployment. For RoCE, verify that each participating NPU port is connected to the expected switch port.
 
 ???+ important "950DT Products server precheck"
 
@@ -225,11 +225,7 @@ The commands below use `hccn_tool` (Huawei Collective Communication Network Tool
 
 #### Check each node {: #installation-multi-node-node-check }
 
-Run the following commands on each node in order:
-
-- `-link -g` should report `link status: UP`.
-- `-net_health -g` should report `net health status: Success`.
-- LLDP, network detection, gateway, and configuration queries print their respective settings. Check these against your cluster's network configuration; they do not all print a `success` message.
+On each node, run the checks for the hardware and transports used by your deployment.
 
 === "A2"
 
@@ -248,7 +244,30 @@ Run the following commands on each node in order:
     cat /etc/hccn.conf
     ```
 
+    - `-link -g` should report `link status: UP`. If it reports `DOWN`, check the device port and its connection to the switch.
+    - `-net_health -g` should report `net health status: Success` when the configured detection IP is reachable. `Init` means the check is initializing. Use `-netdetect -g` to verify the detection IP, then recheck the status.
+    - Check the LLDP peer, gateway, and `/etc/hccn.conf` against the cluster network configuration.
+
 === "A3"
+
+    A3 servers typically use RoCE for NPU traffic over Ethernet switches. If the servers are all in the same Atlas A3 SuperPoD, they can use HCCS over the supernode interconnect. Please confirm which transport methods your actual deployment uses.
+
+    **HCCS.** Check the card and chip IDs with `npu-smi info -m`. The loop checks all 16 compute chips on an A3 node with eight dual-chip cards. Adjust the ranges if your mapping differs.
+
+    ```bash
+    npu-smi info -m
+    for card in {0..7}; do
+        for chip in 0 1; do
+            echo "NPU $card, chip $chip"
+            npu-smi info -t spod-info -i "$card" -c "$chip" | grep -E 'Super Pod ID|SDID'
+            npu-smi info -t hccs -i "$card" -c "$chip" | grep 'hccs health status'
+        done
+    done
+    ```
+
+    The nodes should report the same `Super Pod ID`, and each participating chip should report `hccs health status: OK`.
+
+    **RoCE.** Apply the port checks below to ports used for RoCE, including any used for KV cache transfer. Unused RoCE ports can report `DOWN` while HCCS is healthy.
 
     ```bash
     # Check the remote switch ports
@@ -264,6 +283,10 @@ Run the following commands on each node in order:
     # View NPU network configuration
     cat /etc/hccn.conf
     ```
+
+    - `-link -g` should report `link status: UP`. If it reports `DOWN`, check the device port and its connection to the switch.
+    - `-net_health -g` should report `net health status: Success` when the configured detection IP is reachable. `Init` means the check is initializing. Use `-netdetect -g` to verify the detection IP, then recheck the status.
+    - Check the LLDP peer, gateway, and `/etc/hccn.conf` against the cluster network configuration.
 
 === "950DT Products"
 
@@ -301,6 +324,14 @@ Run the following commands on each node in order:
 
 === "A3"
 
+    **HCCS.** On the peer node, query the destination chip and record its `SDID`. This example uses NPU 7, chip 1.
+
+    ```bash
+    npu-smi info -t spod-info -i 7 -c 1
+    ```
+
+    **RoCE.** Query the device IPv4 addresses on the peer node.
+
     ```bash
     for i in {0..15}; do hccn_tool -i $i -ip -g | grep ipaddr; done
     ```
@@ -313,9 +344,7 @@ Run the following commands on each node in order:
     urma_admin show
     ```
 
-##### Run a cross-node ping test {: #installation-multi-node-ping }
-
-A2 and A3 Products address the peer NPU by IPv4. 950DT Products connect the NPUs over UB and address them by UB EID instead; run `urma_admin show` on the peer node to obtain its EIDs.
+##### Test the inter-node link {: #installation-multi-node-ping }
 
 === "A2"
 
@@ -328,7 +357,13 @@ A2 and A3 Products address the peer NPU by IPv4. 950DT Products connect the NPUs
 
 === "A3"
 
-    On the source node, use a local NPU device ID and an NPU IP address obtained from the other node. The destination is the remote NPU's network address, not the host's management IP:
+    **HCCS.** On the source node, use the local chip’s `Phy-ID` from `npu-smi info -m` (here, `15`). Replace `<peer-sdid>` with the `SDID` you recorded on the peer node.
+
+    ```bash
+    hccn_tool -i 15 -hccs_ping -g sdid <peer-sdid>
+    ```
+
+    **RoCE.** From a local NPU port used for RoCE, ping the IP address of the peer NPU.
 
     ```bash
     # Replace 0 with the source NPU device ID and x.x.x.x with the remote NPU IP.
@@ -353,7 +388,7 @@ A2 and A3 Products address the peer NPU by IPv4. 950DT Products connect the NPUs
     `Failed to get ubagg topo, ret:-1`, the UB stack is not ready and `urma_ping` cannot
     send any packet.
 
-Successful output includes received replies and a summary with equal transmitted/received packet counts and zero packet loss. For A2 and A3 Products (`hccn_tool`), for example:
+A successful ping test reports equal transmitted and received packet counts and zero packet loss. For example, on an A2 or A3 RoCE port:
 
 ```output
 3 packets transmitted, 3 received, 0.00% packet loss
@@ -361,7 +396,7 @@ Successful output includes received replies and a summary with equal transmitted
 
 `urma_ping` reports the same counters in its own `N packets transmitted, N received, 0% packet loss` summary.
 
-Repeat for the NPU pairs used by your deployment in both directions. Missing replies or packet loss require checking the links, the NPU IP addresses (A2/A3 Products) or EIDs (950DT Products), and the network configuration. This checks basic connectivity; it does not replace a distributed inference test.
+Test each NPU pair used by the deployment in both directions. If packets are lost, check the link and the peer chip's SDID (HCCS), IPv4 address (RoCE), or EID (UB). Follow up with a distributed inference test to verify the deployment.
 
 #### Start containers on each node {: #installation-multi-node-container }
 
