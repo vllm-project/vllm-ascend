@@ -441,8 +441,8 @@ jobs:
             echo "ERROR: --os is supported only by the /presmoke command"
             exit 1
           fi
-          if [ -n "$MODULE" ] && [ "$COMMAND" != "presmoke" ]; then
-            echo "ERROR: --module is supported only by the /presmoke command"
+          if [ -n "$MODULE" ] && [ "$COMMAND" != "presmoke" ] && [ "$IS_PRESMOKE_IMAGE" != "true" ]; then
+            echo "ERROR: --module is supported only by /presmoke and /nightly --presmoke"
             exit 1
           fi
           if [ -n "$MODULE" ] && ! [[ "$MODULE" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
@@ -713,6 +713,9 @@ jobs:
           REPO='${{ github.event.client_payload.github.payload.repository.full_name }}'
           TARGET='${{ matrix.target }}'
           WORKFLOW='${{ matrix.workflow }}'
+          # Module name from --module: /presmoke appends it to the published
+          # tag, /nightly --presmoke uses it to pull that module-suffixed image.
+          MODULE='${{ needs.authorize.outputs.module }}'
           if [ "$TARGET" = "none" ]; then
             echo "No dispatch target selected for this command; nothing to do."
             exit 0
@@ -747,7 +750,6 @@ jobs:
               # Only forward source_ref when set: gh would turn an empty -f value
               # into 'true', which is not a valid ref.
               SOURCE_REF='${{ needs.authorize.outputs.source_ref }}'
-              MODULE='${{ needs.authorize.outputs.module }}'
               ARGS=(-f vllm_ascend_branch='${{ needs.authorize.outputs.branch }}' -f chips="$CHIPS" -f isolated_build='true' -f os='${{ needs.authorize.outputs.os_filter }}')
               if [ -n "$SOURCE_REF" ]; then
                 ARGS+=(-f "source_ref=$SOURCE_REF")
@@ -774,6 +776,11 @@ jobs:
                 -f vllm_ref="$VLLM_REF"
                 -f bisect_args_json="$BISECT_ARGS_JSON"
               )
+              # Only forward the module tag suffix when set: an empty -f value
+              # becomes 'true', which is not a valid tag fragment.
+              if [ -n "$MODULE" ]; then
+                ARGS+=(-f "image_tag_suffix=-$MODULE")
+              fi
               ;;
             310p)
               ARGS=(
@@ -788,6 +795,10 @@ jobs:
                 -f profile_options_json="$PROFILE_OPTIONS_JSON"
                 -f vllm_ref="$VLLM_REF"
               )
+              # Same tag-suffix forwarding as the other test targets.
+              if [ -n "$MODULE" ]; then
+                ARGS+=(-f "image_tag_suffix=-$MODULE")
+              fi
               ;;
             weekly-a2)
               ARGS=(

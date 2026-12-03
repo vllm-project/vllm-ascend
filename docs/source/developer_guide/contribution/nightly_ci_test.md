@@ -34,6 +34,7 @@ Post one of the following comments in the PR to specify which tests to run:
 | `/presmoke <chips> --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
 | `/presmoke <chips> --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann` |
 | `/nightly <tests> --presmoke` | Run the tests on the images previously published by `/presmoke` instead of the standard nightly images |
+| `/nightly <tests> --presmoke --module <name>` | Run the tests on the module-suffixed images published by `/presmoke --module` |
 
 `/nightly` without arguments does not dispatch tests. Use `/nightly all` or
 provide at least one test name.
