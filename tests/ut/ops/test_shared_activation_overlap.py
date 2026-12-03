@@ -100,6 +100,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         fused_input = SimpleNamespace(
             hidden_states=SimpleNamespace(dtype="bf16"),
             activation=activation,
+            swiglu_limit=0.0,
             quant=SimpleNamespace(quant_type=quant_type, is_quant=quant_type != self.quant_type.NONE),
             lora_context=None,
         )

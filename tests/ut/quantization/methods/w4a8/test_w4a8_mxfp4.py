@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -5,7 +6,8 @@ import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
+from tests.ut.quantization.conftest_quantization import create_mock_ascend_config, create_mock_vllm_config
+from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
@@ -20,6 +22,11 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         mx_profile.start().return_value.supports_weight_format.return_value = True
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW4A8MXFPDynamicLinearMethod()
+        nz_npu_patcher = patch("vllm_ascend.quantization.nz.torch_npu")
+        self.addCleanup(nz_npu_patcher.stop)
+        mock_nz_npu = nz_npu_patcher.start()
+        mock_nz_npu.float4_e2m1fn_x2 = 296
+        mock_nz_npu.npu_format_cast.side_effect = lambda tensor, *args, **kwargs: tensor
 
     def test_get_weight_various_input_sizes(self):
         for input_size in [64, 128, 256, 512]:
@@ -178,6 +185,90 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                 self.scheme.validate_weight_shapes(layer, 320)
                 self.scheme.validate_weight_shapes(layer, 2304)
 
+    def test_clamped_silu_fusion_is_limited_to_hy4_prefill(self):
+        cases = (
+            ("hy_v4_flash", "kv_producer", 32, True),
+            ("hy_v4_flash", "kv_consumer", 32, False),
+            ("hy_v4_flash", "kv_both", 32, False),
+            ("hy_v4_flash", None, 32, False),
+            ("hy_v4_flash", "kv_producer", 64, False),
+            ("other", "kv_producer", 32, False),
+        )
+        for model_type, kv_role, group_size, expected in cases:
+            with self.subTest(model_type=model_type, kv_role=kv_role, group_size=group_size):
+                config = create_mock_vllm_config()
+                config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+                config.quant_config.quant_description = {"group_size": group_size}
+                config.kv_transfer_config = SimpleNamespace(kv_role=kv_role) if kv_role else None
+                with (
+                    patch.object(w4a8_mxfp4, "get_current_vllm_config", return_value=config),
+                    patch.object(w4a8_mxfp4, "get_ascend_config", return_value=create_mock_ascend_config()),
+                ):
+                    self.assertEqual(AscendW4A8MXFPDynamicFusedMoEMethod().fused_clamped_silu, expected)
+
+    def test_hy4_clamped_silu_fusion_passes_token_counts_and_quantization_options(self):
+        self.scheme.fused_clamped_silu = True
+        hidden = torch.empty(4, 128, dtype=torch.bfloat16)
+        quantized = torch.empty(4, 64, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(4, 1, 2, dtype=torch.uint8)
+        for list_type, group_list in ((0, [1, 4]), (1, [1, 3])):
+            with self.subTest(list_type=list_type):
+                inputs = SimpleNamespace(
+                    activation=MoEActivation.SILU,
+                    swiglu_limit=10.0,
+                    group_list=torch.tensor(group_list),
+                    group_list_type=list_type,
+                )
+                with (
+                    patch.object(self.scheme, "apply_gmm1", return_value=hidden) as gmm1,
+                    patch.object(w4a8_mxfp4.torch_npu, "npu_swiglu_mx_quant", return_value=(quantized, scale)) as fused,
+                ):
+                    output, output_scale = self.scheme.apply_gmm1_act_quant(inputs)
+                gmm1.assert_called_once_with(inputs)
+                fused.assert_called_once()
+                self.assertIs(fused.call_args.args[0], hidden)
+                options = fused.call_args.kwargs.copy()
+                torch.testing.assert_close(options.pop("group_index"), torch.tensor([1, 3]))
+                self.assertEqual(
+                    options,
+                    dict(
+                        group_mode=0,
+                        activate_left=True,
+                        dst_type=torch.float8_e4m3fn,
+                        scale_alg=0,
+                        swiglu_mode=2,
+                        clamp_limit=10.0,
+                        glu_alpha=1.0,
+                        glu_bias=0.0,
+                    ),
+                )
+                self.assertIs(output, quantized)
+                self.assertIs(output_scale, scale)
+
+    def test_hy4_clamped_silu_unsupported_group_list_preserves_unfused_activation(self):
+        self.scheme.fused_clamped_silu = True
+        for group_list_type, group_list in ((2, None), (1, torch.ones(512, dtype=torch.int64))):
+            with self.subTest(group_list_type=group_list_type):
+                inputs = SimpleNamespace(
+                    activation=MoEActivation.SILU,
+                    swiglu_limit=10.0,
+                    group_list_type=group_list_type,
+                    group_list=group_list,
+                )
+                hidden, activated, result = object(), object(), object()
+                with (
+                    patch.object(self.scheme, "apply_gmm1", return_value=hidden),
+                    patch(
+                        "vllm_ascend.ops.fused_moe.moe_mlp._unified_apply_activation", return_value=activated
+                    ) as activate,
+                    patch.object(self.scheme, "apply_act_quant", return_value=result) as quantize,
+                    patch.object(w4a8_mxfp4.torch_npu, "npu_swiglu_mx_quant") as fused,
+                ):
+                    self.assertIs(self.scheme.apply_gmm1_act_quant(inputs), result)
+                activate.assert_called_once_with(inputs, hidden, self.scheme)
+                quantize.assert_called_once_with(inputs, activated)
+                fused.assert_not_called()
+
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
@@ -202,6 +293,32 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             result["w13_weight"].shape, (self.num_experts, 2 * self.intermediate_size, self.hidden_size // 2)
         )
         self.assertEqual(result["w2_weight"].shape, (self.num_experts, self.hidden_size, self.intermediate_size // 2))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
+    def test_unfused_gmm1_uses_mixed_fp8_fp4_contract(self, mock_npu):
+        # Clamped SwiGLU uses the unfused GMM1 path. Packed FP4 bytes need
+        # explicit logical dtypes to select the CANN mixed-precision operator.
+        mock_npu.float4_e2m1fn_x2 = 296
+        x = torch.empty(4, self.hidden_size, dtype=torch.bfloat16)
+        q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(4, self.hidden_size // 32, dtype=torch.uint8)
+        weight, weight_scale = Mock(), Mock()
+        inputs = Mock(hidden_states=x, dynamic_scale=None, layer=Mock(), group_list_type=1)
+        expected = torch.empty(4, 2 * self.intermediate_size, dtype=torch.bfloat16)
+        mock_npu.npu_grouped_matmul.return_value = [expected]
+        with (
+            patch.object(self.scheme, "_quant_hidden_states", return_value=(q, scale)),
+            patch.object(self.scheme, "_get_mlp_weights", return_value=([weight], [weight_scale], [], [])),
+            patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.dispose_tensor"),
+        ):
+            self.assertIs(self.scheme.apply_gmm1(inputs), expected)
+        kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
+        self.assertEqual(kwargs["x_dtype"], torch.float8_e4m3fn)
+        self.assertEqual(kwargs["weight_dtype"], 296)
+        self.assertIsNone(kwargs["scale"])
+        self.assertEqual(kwargs["antiquant_scale"], [weight_scale])
+        self.assertEqual(kwargs["per_token_scale"], [scale])
+        self.assertIs(kwargs["group_list"], inputs.group_list)
 
     def test_get_dynamic_quant_param_based_on_group_size(self):
         group_sizes = [16, 32, 64]

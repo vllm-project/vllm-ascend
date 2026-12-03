@@ -22,6 +22,23 @@ import importlib.util
 if importlib.util.find_spec("vllm.config.engram") is not None:
     from vllm.config.engram import EngramConfig
 
+    from dataclasses import replace
+
+    _verify_model_config = EngramConfig.verify_model_config
+
+    def verify_model_config(self, model_config):
+        # FlashEngram implements host-table sharing across Ascend DP ranks.
+        if (
+            getattr(model_config, "architecture", None)
+            in {"HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"}
+            and self.cpu_offload
+            and self.dp_shared_memory
+        ):
+            return _verify_model_config(replace(self, dp_shared_memory=False), model_config)
+        return _verify_model_config(self, model_config)
+
+    EngramConfig.verify_model_config = verify_model_config
+
     # TODO: Remove this override once all supported vLLM versions natively
     # support Engram PCP, including DP x PCP groups and parallel validation.
     def verify_parallel_config(self, parallel_config) -> None:

@@ -1,0 +1,56 @@
+pr: 22839
+entries:
+- category: feature
+  text: HY4 Flash on Ascend 950DT supports ModelSlim W4A8_MXFP checkpoints with group size 32. Pass --quantization ascend
+    to both PD services; FLOAT layers remain unquantized, including DFly layers, and FP8 KV remains supported.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: bugfix
+  text: Fixed ModelSlim W4A8_MXFP MoE startup on Ascend 950DT with clamped activations and mixed W4 routed/W8 shared experts.
+    Shared experts now follow their own quantization recipe rather than the routed experts' recipe.
+  hardware:
+  - 950DT
+- category: performance
+  text: Fuse clamped SwiGLU and MXFP8 activation quantization for ModelSlim W4A8_MXFP routed experts in dedicated HY4 Flash
+    Prefill on Ascend 950DT.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: feature
+  text: Added HY4 Flash (HY4 Next) serving on Ascend 950DT with Model Runner V2, FP8 KV cache, and DFly speculative decoding.
+    Use upstream vLLM 65ada0c4 and the HY4 Flash launch example to deploy the model.
+  highlight: true
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: performance
+  text: HY4 Flash PD Decode on Ascend 950DT with CANN 9.3 and DFly 5 automatically uses paged IndexPool selection and compact
+    C8 sparse/sliding-window attention for supported batches, reducing explicit score-matrix and FP32 KV intermediates.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: breaking
+  text: Remove hy4flash_cann_indexer_decode, hy4flash_cann_c8_decode and hy4flash_cann_c8_swa_decode from additional-config;
+    these keys are no longer accepted. Supported HY4 Flash PD Decode batches select these paths automatically; other
+    shapes retain their fallbacks. The separate hy4flash_dfly_dp_graph option remains supported.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: feature
+  text: Dedicated HY4 Flash Prefill supports TP2/PP2 in eager mode on Ascend 950DT. Configure matching Prefill topology at both Mooncake endpoints.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: feature
+  text: Enable hy4flash_dfly_dp_graph for supported local TP1/DP Draft graph capture with DFly and FULL_DECODE_ONLY. Draft
+    input preparation remains outside the graph; other supported Decode fusions are selected automatically.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: bugfix
+  text: Retain FP32 HY4 Flash C8 dequantization before the native attention input conversion, rounded MoE expert sums, and
+    IndexPool position encoding and complete short-context history during batched Decode.
+  model: hy4-flash
+  hardware:
+  - 950DT

@@ -2074,6 +2074,10 @@ def use_updatable_graph(
 
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
+    if attn_backend is None:
+        return False
+    if getattr(attn_backend, "supports_updatable_graph", False):
+        return True
     if issubclass(attn_backend, AscendAttentionBackend):
         return True
     from vllm_ascend.attention.mla_v1 import AscendMLABackend

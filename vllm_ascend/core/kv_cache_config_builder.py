@@ -65,6 +65,11 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
+from vllm_ascend.models.hy_v4_flash.cache_config import (
+    group_hy4_packed_cache,
+    hy4_transfer_layout,
+    is_hy4_packed_cache,
+)
 from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
@@ -181,7 +186,17 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             )
             return [legacy_group_view(group) for group in native]
 
-        if is_step5_kv_cache_spec(specs):
+        if specs and all(is_hy4_packed_cache(s) for s in specs.values()):
+            groups = group_hy4_packed_cache(specs)
+            transfer = vllm_config.kv_transfer_config
+            if (
+                transfer is not None
+                and transfer.kv_role == "kv_producer"
+                and vllm_config.parallel_config.pipeline_parallel_size > 1
+                and len(specs) == vllm_config.model_config.hf_text_config.num_hidden_layers
+            ):
+                vllm_config.cache_config.hy4_kv_transfer_layout = hy4_transfer_layout(groups)
+        elif is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
         elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, specs, layer_configs=configs)
@@ -240,6 +255,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = get_qwen4_exp_kv_cache_config(vllm_config, legacy_groups, 0, num_blocks=num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            if config.prefix_cache_retention_interval is None and any(
+                is_hy4_packed_cache(group.kv_cache_spec) for group in legacy_groups
+            ):
+                config.prefix_cache_retention_interval = 0
             config.kv_cache_groups = kv_cache_groups
             return _attach_transfer_and_speculation_metadata(vllm_config, config)
 

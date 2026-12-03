@@ -2476,6 +2476,49 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             init_ascend_config(vc)
 
     @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_removed_hy4_controls_are_rejected(self, mock_fix):
+        keys = (
+            "cann_indexer_decode",
+            "cann_c8_decode",
+            "cann_c8_swa_decode",
+            "decode_native_fusions",
+            "decode_rms",
+            "decode_rope_cache",
+            "decode_rope",
+            "decode_mhc_pre",
+            "decode_mhc_head",
+            "decode_add_rms_norm",
+            "decode_short_indexpool",
+            "decode_attention",
+            "decode_indexer",
+            "dfly_add_rms_norm",
+            "dfly_q_norm_quant",
+            "dfly_swiglu_quant",
+            "dfly_c8_attention",
+            "decode_data_fusions",
+            "cann_engram_rms",
+            "fused_ihc_pre_tail",
+            "fused_ihc_post",
+            "bulk_c8_decode_reads",
+            "gpu_c8_scale",
+            "precise_decode",
+            "triton_mla_logits",
+            "cannbot_mla_prolog",
+            "swa_cache",
+        )
+        for suffix in keys:
+            for enabled in (False, True):
+                with self.subTest(control=suffix, enabled=enabled):
+                    vc = VllmConfig()
+                    vc.additional_config = {"hy4flash_" + suffix: enabled}
+                    with (
+                        patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
+                        self.assertRaises(ValueError),
+                    ):
+                        init_ascend_config(vc)
+
+    @_clean_up
     @patch("vllm_ascend.ascend_config.logger.warning")
     @patch(
         "vllm_ascend.ascend_config.importlib.util.find_spec",
@@ -2706,6 +2749,29 @@ class TestEngramSharedMemoryDefaults(TestBase):
                     ascend_config.derive_and_validate(config)
                     # dp_shared_memory must remain unchanged when cpu_offload=False.
                     self.assertEqual(config.engram_config.dp_shared_memory, shared)
+
+    def test_flash_engram_keeps_tp_local_tables_with_data_parallelism(self):
+        for architecture in (
+            "HYV4FlashForCausalLM",
+            "HYV4FlashVLForConditionalGeneration",
+        ):
+            for dp in (2, 4):
+                with self.subTest(architecture=architecture, dp=dp):
+                    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                    config.model_config = SimpleNamespace(
+                        architecture=architecture,
+                        architectures=[architecture],
+                        hf_text_config=SimpleNamespace(),
+                        hf_config=SimpleNamespace(),
+                        enforce_eager=False,
+                        is_moe=True,
+                    )
+                    config.parallel_config.data_parallel_size = dp
+                    config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=False)
+                    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+                    with patch.object(_VllmConfig, "use_v2_model_runner", new_callable=PropertyMock, return_value=True):
+                        ascend_config.derive_and_validate(config)
+                    self.assertFalse(config.engram_config.dp_shared_memory)
 
     def test_no_engram_config_is_preserved(self):
         config = VllmConfig(device_config=DeviceConfig(device="cpu"))

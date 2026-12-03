@@ -16,7 +16,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -24,6 +25,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
+
+if TYPE_CHECKING:
+    from .hy4_prefill_inputs import HY4PrefillInputs
 
 
 class AscendInputBuffers(InputBuffers):
@@ -78,6 +82,8 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    hy4_prefill: "HY4PrefillInputs | None" = field(default=None, repr=False, compare=False)
+    hy4_text_vocab_embeddings: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def make_dummy(

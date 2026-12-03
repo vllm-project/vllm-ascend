@@ -1247,7 +1247,7 @@ class AscendSharedExperts:
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
+        if self._select_mlp_path() is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
@@ -1378,21 +1378,30 @@ class AscendSharedExperts:
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
+        # Routed and shared experts can use different checkpoint recipes.
+        # Preserve the routed type for legacy schemes without a declaration.
+        shared_types = []
+        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
+            method = getattr(linear, "quant_method", None)
+            scheme = getattr(method, "quant_method", method)
+            declared = getattr(scheme, "quant_type", None)
+            shared_types.append(declared if isinstance(declared, QuantType) else self.quant_type)
+        quant_type = shared_types[0] if shared_types[0] == shared_types[1] else QuantType.NONE
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
         if (
             has_quantized_shared_without_lora
-            and self.quant_type in (QuantType.W8A8, QuantType.W4A8)
+            and quant_type in (QuantType.W8A8, QuantType.W4A8)
             and self._supports_a8_int_fused_activation()
         ):
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
-        if has_quantized_shared_without_lora and self.quant_type == QuantType.W4A8MXFP:
+        if has_quantized_shared_without_lora and quant_type == QuantType.W4A8MXFP:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and self.quant_type == QuantType.W8A8MXFP:
+        if not has_lora(self.lora_context) and quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 
