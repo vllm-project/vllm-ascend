@@ -1481,7 +1481,150 @@ Check `Speed` in the output. For example, `100000Mb/s` means 100 Gb/s.
 
 ## Verification
 
-Check service health using the proxy server endpoint.
+!!! warning "Do not use ordinary generation requests to probe D directly"
+
+    Sending an ordinary request to D's `/v1/completions` or `/v1/chat/completions`
+    without KV transfer parameters can trigger local prefill. In multi-DP/EP
+    deployments that skip cross-DP coordination under decode-only assumptions,
+    this can lead to inconsistent MoE communication choices across ranks and
+    cause collective timeouts or an apparently hung curl request. Local prefill
+    can also require temporary memory that a decode-oriented configuration did
+    not reserve, causing OOM.
+
+    Send ordinary generation requests through the PD proxy. For D-only inference
+    health checks, use the virtual probes below. This restriction does not apply
+    to lightweight endpoints such as `/health`.
+
+### Lightweight service health check
+
+Check D's HTTP and engine health without submitting a generation request:
+
+```shell
+curl --fail --max-time 30 http://192.0.0.3:7100/health
+```
+
+This does not exercise model inference or verify P/D KV transfer. The D examples
+below use `192.0.0.3:7100`, matching the deployment above. Replace it with the
+actual D HTTP endpoint. In this guide, `192.0.0.1:1999` is the **proxy** endpoint;
+do not send virtual probes through that proxy.
+
+### D-only virtual inference health probe
+
+Use `MooncakeConnectorV2` with the `do_virtual` support added in
+[PR #22557](https://github.com/vllm-project/vllm-ascend/pull/22557). Both default
+Pull and Layerwise Push (`kv_connector_extra_config.use_layerwise=true`) are
+supported. See also the [single-node probe guide](pd_disaggregation_mooncake_single_node.md#decode-health-probes-without-a-prefill-service).
+
+Set both `do_remote_prefill: true` and `do_virtual: true` inside the request's
+`kv_transfer_params`. The scheduler allocates local KV blocks through the
+remote-prefill path, and the connector reports receive completion locally
+without transferring historical KV from P. D then executes the remaining
+inference work and returns a response. P does not need to be running for this
+probe; model execution is still required.
+
+**Do not set only `do_virtual: true`.** The scheduler first checks
+`do_remote_prefill`; without it, the request does not enter the virtual receive
+path and can still trigger local prefill.
+
+Use short nonempty inputs, small output limits, bounded concurrency, and a
+request timeout. Keep prefix caching disabled with `--no-enable-prefix-caching`
+for this check: virtual historical KV must not become a cache hit for normal
+requests. The 950PR/950DT deployment above enables prefix caching; use `/health`
+and normal requests through the proxy there unless virtual-probe cache isolation
+has been validated or prefix caching has been disabled.
+
+#### Default Pull mode
+
+Replace `ds_r1` with D's served model name. This example sends four token IDs, so
+`remote_num_prompt_tokens` is exactly `4`, and assumes one KV cache group:
+
+```shell
+curl --fail --max-time 30 http://192.0.0.3:7100/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "model": "ds_r1",
+        "prompt": [1,1,1,1],
+        "max_tokens": 1,
+        "kv_transfer_params": {
+            "do_remote_prefill": true,
+            "do_virtual": true,
+            "remote_block_ids": [[0]],
+            "remote_host": "127.0.0.1",
+            "remote_port": 1,
+            "remote_engine_id": "health-probe",
+            "remote_request_id": "probe-001",
+            "remote_num_prompt_tokens": 4
+        }
+    }'
+```
+
+The Pull metadata interface still requires the remote fields, even for a virtual
+request. Their meanings are:
+
+- `model`: the model name served by D.
+- `prompt`: input token IDs; this example avoids uncertainty about text tokenization.
+- `max_tokens`: the maximum number of output tokens, kept at `1` for this probe.
+- `kv_transfer_params`: per-request KV transfer controls, nested in the JSON body.
+- `do_remote_prefill`: enables the remote-prefill scheduling path.
+- `do_virtual`: completes the receive locally without a real KV transfer.
+- `remote_block_ids`: placeholder remote block IDs, grouped by KV cache group. Adjust the outer list to match the deployment's group layout; the virtual worker does not read these remote blocks.
+- `remote_host`: placeholder P host; the virtual receive path does not contact it.
+- `remote_port`: placeholder P connector port, not D's HTTP port.
+- `remote_engine_id`: placeholder producer engine identifier.
+- `remote_request_id`: placeholder producer request identifier; use a distinct value for each probe.
+- `remote_num_prompt_tokens`: actual input token count. If using text or chat messages, count tokens after tokenization and any chat template application.
+
+`-H` declares a JSON body, and `-d` sends it as an HTTP POST. `--fail` makes HTTP
+errors fail the command. `--max-time 30` bounds the client's wait to 30 seconds;
+it does not fix a server-side hang.
+
+#### Layerwise Push mode
+
+With `kv_connector_extra_config.use_layerwise=true`, only the two flags are
+required inside `kv_transfer_params`. D skips dispatch to P through the
+metaserver and completes the receive locally:
+
+```shell
+curl --fail --max-time 30 http://192.0.0.3:7100/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "model": "ds_r1",
+        "prompt": [1,1,1,1],
+        "max_tokens": 1,
+        "kv_transfer_params": {
+            "do_remote_prefill": true,
+            "do_virtual": true
+        }
+    }'
+```
+
+Do not use this shortened request in default Pull mode; it lacks the required
+remote metadata.
+
+#### Interpreting probe results
+
+A successful probe returns HTTP 200 and a completion response within the
+timeout. It checks scheduling, local receive completion, and inference for that
+request. Historical KV was not transferred, so generated text is **not an
+accuracy result**. It also does not validate P availability or the real KV
+transfer path.
+
+For deployments exposing a separate HTTP endpoint per DP rank, check each D
+endpoint. A single successful request through an internally balanced D endpoint
+does not establish coverage of every DP rank or collective path.
+
+Virtual mode does not force MC2, change cross-DP synchronization, guarantee a
+one-token forward, or repair recompute OOM. Validate the deployed combination of
+DP/EP, graph execution, speculative decoding, and recompute scheduling before
+using these probes operationally. If a virtual probe still times out, inspect
+D's scheduler, connector, and collective logs; do not fall back to ordinary
+generation requests sent directly to D. See [RFC #23632](https://github.com/vllm-project/vllm-ascend/issues/23632)
+for the probe contract and remaining validation considerations.
+
+### End-to-end PD inference through the proxy
+
+Use the proxy endpoint for normal generation and to verify the complete P/D
+inference path. Do not include `do_virtual` in these requests.
 
 ```shell
 curl http://192.0.0.1:1999/v1/completions \
