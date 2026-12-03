@@ -42,6 +42,8 @@ def fused_gdn_prepare_kernel(
     BLOCK_HEADS: tl.constexpr,
 ):
     MAX_INT32: tl.constexpr = 2**31 - 1
+    # Keep one-row tiles 1D: a size-one row axis slows narrow decode tiles
+    # on A3, while flattening multi-row tiles degrades NPU code generation.
     if BLOCK_ROWS == 1:
         row = tl.program_id(0).to(tl.int64)
         block = tl.program_id(1)

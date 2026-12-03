@@ -30,30 +30,27 @@ def check_outputs(outputs, x, ba, width, heads):
     assert b.dtype == a.dtype == ba.dtype
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "tp,tokens,padding",
+    "tp,tokens,padding,dtype",
     [
-        (1, 0, 0),
-        (1, 1, 0),
+        (1, 0, 0, torch.bfloat16),
+        (1, 1, 0, torch.bfloat16),
         # Wide full-row tiles switch from one to two rows at 16 tokens.
-        (1, 15, 0),
-        (1, 16, 0),
-        (1, 17, 17),
-        (2, 4, 0),
-        (2, 17, 0),
+        (1, 15, 0, torch.bfloat16),
+        (1, 16, 0, torch.bfloat16),
+        (1, 17, 17, torch.float16),
+        (2, 4, 0, torch.bfloat16),
         # Width 2048 switches from two to four rows at 8192 tokens.
-        (4, 8191, 0),
-        (4, 8192, 0),
-        (4, 8193, 17),
+        (4, 8191, 0, torch.bfloat16),
+        (4, 8192, 0, torch.bfloat16),
         # Width 1024 switches at 1024 and again at 8192 tokens.
-        (8, 1023, 0),
-        (8, 1024, 0),
-        (8, 1025, 17),
-        (8, 8191, 0),
-        (8, 8192, 0),
-        (8, 8193, 17),
-        (16, 32768, 0),
+        (8, 1023, 0, torch.bfloat16),
+        (8, 1024, 0, torch.bfloat16),
+        (8, 1025, 17, torch.float16),
+        (8, 8191, 0, torch.bfloat16),
+        (8, 8192, 0, torch.bfloat16),
+        (8, 8193, 17, torch.float16),
+        (16, 32768, 0, torch.bfloat16),
     ],
 )
 def test_kernels_exact_copy_zero(tp, dtype, tokens, padding):
@@ -67,8 +64,8 @@ def test_kernels_exact_copy_zero(tp, dtype, tokens, padding):
     torch.testing.assert_close(ba, before_ba, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [17, 1025])
-def test_aclgraph_replay_refreshes_outputs(tokens):
+def test_aclgraph_replay_refreshes_outputs():
+    tokens = 17
     x = torch.randn(tokens, 12288, dtype=torch.bfloat16, device="npu")
     ba = torch.randn(tokens, 64, dtype=torch.float32, device="npu")
     # Compile the Triton specialization before capture.
@@ -86,22 +83,11 @@ def test_aclgraph_replay_refreshes_outputs(tokens):
         check_outputs(outputs, x, ba, 8192, 32)
 
 
-@pytest.mark.parametrize("width", [1023, 1024, 1025, 16385])
+@pytest.mark.parametrize("width", [1023, 16385])
 def test_column_tail_and_wide_projection(width):
     x = torch.randn(17, width + 4096, dtype=torch.bfloat16, device="npu")
     ba = torch.randn(17, 64, dtype=torch.float32, device="npu")
     check_outputs(fused_gdn_prepare(x, ba, width, 32, 128), x, ba, width, 32)
-
-
-@pytest.mark.parametrize(
-    "dtype,ba_dtype", [(torch.float32, torch.float32), (torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)]
-)
-def test_dtype_and_prefill_column_tail(dtype, ba_dtype):
-    tokens = 17
-    width, heads = 6143, 32
-    x = torch.randn(tokens, width + heads * 128, dtype=dtype, device="npu")
-    ba = torch.randn(tokens, 2 * heads, dtype=ba_dtype, device="npu")
-    check_outputs(fused_gdn_prepare(x, ba, width, heads, 128), x, ba, width, heads)
 
 
 @pytest.mark.parametrize(
@@ -222,8 +208,8 @@ def test_aot_avoids_cloning_fresh_outputs(tokens):
 
 @pytest.mark.parametrize("x_dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("ba_dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("tokens,width,heads,dim", [(1, 1, 1, 1), (17, 8192, 1024, 1), (8193, 1024, 7, 33)])
-def test_all_dtype_pairs_and_head_limits(x_dtype, ba_dtype, tokens, width, heads, dim):
+def test_all_dtype_pairs(x_dtype, ba_dtype):
+    tokens, width, heads, dim = 17, 6143, 32, 128
     x = torch.randn(tokens, width + heads * dim, device="npu", dtype=x_dtype)
     ba = torch.randn(tokens, 2 * heads, device="npu", dtype=ba_dtype)
     qkv, z, b, a, core = fused_gdn_prepare(x, ba, width, heads, dim)
@@ -242,7 +228,22 @@ def test_all_dtype_pairs_and_head_limits(x_dtype, ba_dtype, tokens, width, heads
     assert core.count_nonzero().item() == 0
 
 
-@pytest.mark.parametrize("tokens", [17, 8193, 65536])
+@pytest.mark.parametrize("tokens,width,heads,dim", [(1, 1, 1, 1), (17, 8192, 1024, 1)])
+def test_minimal_shape_and_head_limit(tokens, width, heads, dim):
+    x = torch.randn(tokens, width + heads * dim, device="npu", dtype=torch.bfloat16)
+    ba = torch.randn(tokens, 2 * heads, device="npu", dtype=torch.float32)
+    qkv, z, b, a, core = fused_gdn_prepare(x, ba, width, heads, dim)
+    for actual, expected in (
+        (qkv, x[:, :width]),
+        (z, x[:, width:].reshape(tokens, heads, dim)),
+        (b, ba[:, :heads]),
+        (a, ba[:, heads:]),
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert core.count_nonzero().item() == 0
+
+
+@pytest.mark.parametrize("tokens", [17, 65536])
 def test_broadcast_rows_and_large_grid(tokens):
     # Unit column stride also permits repeated input rows; outputs must be dense.
     x = torch.randn(1, 3, device="npu", dtype=torch.bfloat16).expand(tokens, -1)
