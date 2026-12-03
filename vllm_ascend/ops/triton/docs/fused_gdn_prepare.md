@@ -109,8 +109,13 @@ evidence, not a substitute for startup/serving compilation counts on a model.
 `GdnPrepareKernel` is the shared runtime and warmup launcher. The Qwen GDN
 constructor registers it during the runner's active model-load registry window;
 registration outside that window is a no-op. Metadata expansion is deferred to
-warmup. Separate projections, interleaved layouts and replicated BA paths produce
-no warmup keys. Identical layer keys are deduplicated by the registry.
+warmup. The Qwen constructor checks the projection layout and passes a
+`GdnPrepareWarmupDescriptor` containing TP-local QKV width, value-head count
+and dimension, activation and BA dtypes, and the maximum reachable token count.
+Separate projections, interleaved layouts and replicated BA paths do not
+register. The operator checks generic descriptor bounds and selects compilation
+keys without reading Qwen layer attributes. Identical descriptors are
+deduplicated by the registry.
 
 Warmup covers aligned, dense model projections using the configured activation
 dtype and BA projection dtype. It selects one token representative per reachable

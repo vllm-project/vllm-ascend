@@ -5,6 +5,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -30,12 +31,55 @@ def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     )
 
 
+def descriptor(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
+    return ops.GdnPrepareWarmupDescriptor(
+        width=8192 // tp,
+        heads=32 // tp,
+        dim=128,
+        dtype=dtype,
+        ba_dtype=ba_dtype or dtype,
+        max_tokens=maximum,
+    )
+
+
+def model_warmup_scope():
+    source = Path(__file__).resolve().parents[4] / "vllm_ascend/patch/worker/patch_qwen3_5.py"
+    nodes = [n for n in ast.walk(ast.parse(source.read_text())) if isinstance(n, ast.FunctionDef)]
+    descriptor_node = next(n for n in nodes if n.name == "_gdn_prepare_warmup_descriptor")
+    initializer_node = next(
+        n
+        for n in nodes
+        if n.name == "_gdn_init_with_packed_weight"
+        and any(isinstance(x, ast.Name) and x.id == "initialize_gdn_checkpoints" for x in ast.walk(n))
+    )
+    initializer_node.decorator_list = []
+    scope: dict[str, Any] = {
+        name: Mock()
+        for name in (
+            "_GDN_ORIGINAL_INIT",
+            "initialize_packed_conv_weight",
+            "initialize_gdn_checkpoints",
+            "_uses_gdn_recoverssm",
+        )
+    }
+    scope["GdnPrepareWarmupDescriptor"] = ops.GdnPrepareWarmupDescriptor
+    scope["register_gdn_prepare_warmup"] = ops.register_gdn_prepare_warmup
+    exec(compile(ast.Module(body=[descriptor_node, initializer_node], type_ignores=[]), str(source), "exec"), scope)
+    return scope
+
+
+@pytest.mark.parametrize("tp", [1, 2, 8])
+def test_model_descriptor_carries_tp_local_projection_metadata(tp):
+    model = layer(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
+    describe = model_warmup_scope()["_gdn_prepare_warmup_descriptor"]
+    assert describe(model) == descriptor(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
+
+
 @pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_keys_cover_runtime_thresholds_without_duplicate_tiles(tp, dtype):
-    model = layer(tp=tp, maximum=32768, dtype=dtype, ba_dtype=torch.float32)
     owner = ops.GdnPrepareKernel()
-    keys = owner.get_warmup_keys(model)
+    keys = owner.get_warmup_keys(descriptor(tp=tp, maximum=32768, dtype=dtype, ba_dtype=torch.float32))
     warmed = {ops._prepare_config(k.tokens, k.width, k.heads * k.dim, k.dtype) for k in keys}
     assert len(keys) == len(warmed)
     assert all(k.ba_dtype == torch.float32 for k in keys)
@@ -46,11 +90,12 @@ def test_keys_cover_runtime_thresholds_without_duplicate_tiles(tp, dtype):
 def test_scheduler_capture_and_pcp_bounds_limit_keys():
     owner = ops.GdnPrepareKernel()
     model = layer(tp=4, maximum=15)
-    assert [k.tokens for k in owner.get_warmup_keys(model)] == [1]
+    describe = model_warmup_scope()["_gdn_prepare_warmup_descriptor"]
+    assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1]
     model.vllm_config.compilation_config.cudagraph_capture_sizes = [16, 4096]
-    assert [k.tokens for k in owner.get_warmup_keys(model)] == [1, 16]
+    assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1, 16]
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
-    assert [k.tokens for k in owner.get_warmup_keys(model)] == [1, 16, 8192]
+    assert [k.tokens for k in owner.get_warmup_keys(describe(model))] == [1, 16, 8192]
 
 
 @pytest.mark.parametrize("case", ["separate", "interleaved", "replicated", "heads", "dtype"])
@@ -66,31 +111,16 @@ def test_unsupported_model_paths_have_no_keys(case):
         model.num_v_heads = 4096
     else:
         model.vllm_config.model_config.dtype = torch.int8
-    assert ops.GdnPrepareKernel().get_warmup_keys(model) == []
+    descriptor = model_warmup_scope()["_gdn_prepare_warmup_descriptor"](model)
+    if case in ("separate", "interleaved", "replicated"):
+        assert descriptor is None
+    else:
+        assert descriptor is not None
+        assert ops.GdnPrepareKernel().get_warmup_keys(descriptor) == []
 
 
 def test_model_initializer_registers_only_in_active_window():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/patch/worker/patch_qwen3_5.py"
-    nodes = [
-        n
-        for n in ast.walk(ast.parse(source.read_text()))
-        if isinstance(n, ast.FunctionDef) and n.name == "_gdn_init_with_packed_weight"
-    ]
-    node = next(
-        n for n in nodes if any(isinstance(x, ast.Name) and x.id == "initialize_gdn_checkpoints" for x in ast.walk(n))
-    )
-    node.decorator_list = []
-    scope = {
-        name: Mock()
-        for name in (
-            "_GDN_ORIGINAL_INIT",
-            "initialize_packed_conv_weight",
-            "initialize_gdn_checkpoints",
-            "_uses_gdn_recoverssm",
-        )
-    }
-    scope["register_gdn_prepare_warmup"] = ops.register_gdn_prepare_warmup
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), scope)
+    scope = model_warmup_scope()
     model = layer()
     owner = ops.GdnPrepareKernel()
     registry = make_registry(model.vllm_config)
@@ -112,7 +142,7 @@ def test_compile_metadata_matches_runtime_launches(tp):
     kernel.arg_names = list(ops.fused_gdn_prepare_kernel.arg_names)
     kernel.__getitem__ = Mock(return_value=Mock())
     owner.kernel = kernel
-    keys = owner.get_warmup_keys(layer(tp=tp, maximum=32768))
+    keys = owner.get_warmup_keys(descriptor(tp=tp, maximum=32768))
     with patch.object(torch, "empty", side_effect=AssertionError("warmup must not allocate payloads")):
         for key in keys:
             inputs = owner.warmup_inputs(key)

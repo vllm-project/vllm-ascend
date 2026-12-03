@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -11,6 +9,7 @@ from vllm.triton_utils import triton
 
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
     _GDN_PREPARE_KERNEL,
+    GdnPrepareWarmupDescriptor,
     fused_gdn_prepare,
     fused_gdn_prepare_kernel,
 )
@@ -277,21 +276,13 @@ def test_aot_downstream_mutation_preserves_alias_contract():
 
 @pytest.mark.parametrize("tp", [2, 8])
 def test_registered_warmup_variants_cover_real_npu_launches(tp):
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32768),
-        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
-    )
-    layer = SimpleNamespace(
-        vllm_config=config,
-        key_dim=2048,
-        value_dim=4096,
-        num_v_heads=32,
-        head_v_dim=128,
-        tp_size=tp,
-        gqa_interleaved_layout=False,
-        in_proj_ba=SimpleNamespace(params_dtype=torch.bfloat16),
-        out_proj=SimpleNamespace(),
+    descriptor = GdnPrepareWarmupDescriptor(
+        width=8192 // tp,
+        heads=32 // tp,
+        dim=128,
+        dtype=torch.bfloat16,
+        ba_dtype=torch.bfloat16,
+        max_tokens=32768,
     )
     compiled = []
     previous = triton.knobs.compilation.listener
@@ -304,7 +295,7 @@ def test_registered_warmup_variants_cover_real_npu_launches(tp):
 
     triton.knobs.compilation.listener = listener
     try:
-        for key in _GDN_PREPARE_KERNEL.get_warmup_keys(layer):
+        for key in _GDN_PREPARE_KERNEL.get_warmup_keys(descriptor):
             _GDN_PREPARE_KERNEL.compile(key)
         warmed = len(compiled)
         width, heads = 8192 // tp, 32 // tp

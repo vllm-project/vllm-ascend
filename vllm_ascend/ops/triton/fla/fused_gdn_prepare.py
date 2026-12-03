@@ -111,6 +111,18 @@ def _prepare_config(tokens, width, core_width, dtype):
     return 1, _BLOCK_SIZE
 
 
+@dataclass(frozen=True)
+class GdnPrepareWarmupDescriptor:
+    """Model-provided metadata for dense, packed GDN projection warmup."""
+
+    width: int
+    heads: int
+    dim: int
+    dtype: torch.dtype
+    ba_dtype: torch.dtype
+    max_tokens: int
+
+
 class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
     kernel = fused_gdn_prepare_kernel
 
@@ -123,40 +135,26 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
         ba_dtype: torch.dtype
         tokens: int
 
-    def get_warmup_keys(self, layer: Any) -> list["GdnPrepareKernel.CompileKey"]:
+    def get_warmup_keys(self, descriptor: GdnPrepareWarmupDescriptor) -> list["GdnPrepareKernel.CompileKey"]:
         # The model produces aligned dense projections. Generic strided inputs
         # remain supported at runtime but are outside this model warmup scope.
-        if (
-            hasattr(layer, "in_proj_qkv")
-            or layer.gqa_interleaved_layout
-            or (getattr(layer, "disable_tp_for_ba_proj", False) and layer.tp_size > 1)
-        ):
-            return []
-        config = layer.vllm_config
-        width = (2 * layer.key_dim + layer.value_dim) // layer.tp_size
-        heads, dim = layer.num_v_heads // layer.tp_size, layer.head_v_dim
-        dtype = config.model_config.dtype
-        ba_dtype = getattr(layer.in_proj_ba, "params_dtype", dtype)
+        width, heads, dim = descriptor.width, descriptor.heads, descriptor.dim
+        dtype, ba_dtype = descriptor.dtype, descriptor.ba_dtype
         if (
             width <= 0
             or not 0 < heads <= _BLOCK_SIZE
             or dim <= 0
+            or descriptor.max_tokens <= 0
             or dtype not in (torch.float16, torch.bfloat16, torch.float32)
             or ba_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         ):
             return []
-        maximum = config.scheduler_config.max_num_batched_tokens
-        capture_sizes = getattr(config.compilation_config, "cudagraph_capture_sizes", None) or []
-        maximum = max(maximum, max(capture_sizes, default=0))
-        pcp = getattr(layer.out_proj, "pcp_group", None)
-        if pcp is not None:
-            maximum *= pcp.world_size
         # Only the thresholds in _prepare_config can introduce row-tile variants.
         # Keep one runtime token representative for each reachable configuration.
         representatives = (1, _MIN_MULTI_ROW_TOKENS, _NARROW_MULTI_ROW_TOKENS, _LONG_PREFILL_TOKENS)
         configs: dict[tuple[int, int], GdnPrepareKernel.CompileKey] = {}
         for tokens in representatives:
-            if tokens <= maximum:
+            if tokens <= descriptor.max_tokens:
                 tile = _prepare_config(tokens, width, heads * dim, dtype)
                 configs.setdefault(tile, self.CompileKey(width, heads, dim, dtype, ba_dtype, tokens))
         return list(configs.values())
@@ -213,10 +211,9 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
 _GDN_PREPARE_KERNEL = GdnPrepareKernel()
 
 
-def register_gdn_prepare_warmup(layer: Any) -> None:
+def register_gdn_prepare_warmup(descriptor: GdnPrepareWarmupDescriptor) -> None:
     """Collect model metadata in the runner's active model-load window."""
-    if not hasattr(layer, "in_proj_qkv") and not layer.gqa_interleaved_layout:
-        _GDN_PREPARE_KERNEL.register_warmup(layer)
+    _GDN_PREPARE_KERNEL.register_warmup(descriptor)
 
 
 def supports_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
