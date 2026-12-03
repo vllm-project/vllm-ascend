@@ -150,7 +150,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     On A3, the Prefill instance uses **DP1 / PP4 / PCP16 / TP1 / DCP16**, with layer partition `24,24,24,21`, and the Decode instance uses **DP4 / DCP16 / TP16**. Only P0 exposes the Prefill API; each of the four Decode nodes exposes its own API.
 
-    Both roles use Model Runner V2, ReplaysSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, FlashComm1, MegaMoE, and shared-expert DP. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.80`, with shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
+    Both roles use Model Runner V2, ReplaysSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, MegaMoE, and shared-expert DP. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.80`, with shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
 
     Leave `HCCL_OP_EXPANSION_MODE` unset on Prefill and set it to `AIV` on Decode. Use `HCCL_BUFFSIZE=2048` on Prefill and `HCCL_BUFFSIZE=1024` on Decode. The main attention cache and indexer K cache use INT8, with a block size and interleave size of `768` on both roles. The Prefill topology in the connector configuration on both roles is TP1 / PCP16 / PP4 / DCP16.
 
@@ -255,7 +255,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --skip-mm-profiling \
             --enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
+            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -419,9 +419,9 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     The basic configuration uses `--max-model-len 140000` on both roles. For 1M context, use the templates in [Section 5.2](#52-long-context). The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable ReplaySSM (`--use-replayssm`), Model Runner V2, and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode and `HCCL_EXEC_TIMEOUT=2040`.
 
-    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `24576`, a sequence limit of `64`, and `--num-gpu-blocks-override 246`, with `enable_flashcomm1=true`, `enable_shared_expert_dp=true`, and `enable_fused_mc2=2` (MegaMoE). Prefill also sets DCP8 and `VLLM_SSM_CONV_STATE_LAYOUT=SD`. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
+    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `24576`, a sequence limit of `64`, and `--num-gpu-blocks-override 246`, with `enable_shared_expert_dp=true` and `enable_fused_mc2=2` (MegaMoE). Prefill also sets DCP8 and `VLLM_SSM_CONV_STATE_LAYOUT=SD`. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
 
-    Prefill retains `enable_flashcomm1=true` in this section. The current TP1 configuration does not meet the TP > 1 requirement for generic MoE sequence parallelism or shared-expert DP, so the configured values do not imply that these paths are active; check startup logs for the matching version. All 950DT Products templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
+    The current TP1 configuration does not meet the TP > 1 requirement for shared-expert DP, so `enable_shared_expert_dp=true` does not imply that this path is active; check startup logs for the matching version. All 950DT Products templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
 
     The 950DT Products basic and 1M templates enable DSpark with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
@@ -526,7 +526,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -762,7 +762,6 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | `--kv-cache-dtype` | `int8` | `int8` |
     | `--attention_config.indexer_kv_dtype` (indexer K cache) | `int8` | `int8` |
     | `enable_fused_mc2` | `2` | Not explicitly set |
-    | `enable_flashcomm1` | `true` | Not explicitly set |
     | `enable_shared_expert_dp` | `true` | Not explicitly set |
     | `multistream_overlap_shared_expert` | `false` | `true` |
     | `enable_mlapo` | Not explicitly set | `true` |
@@ -965,7 +964,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --skip-mm-profiling \
             --enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
+            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -1216,7 +1215,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -1643,7 +1642,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --use-replayssm \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":true}' \
-            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}' \
+            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_producer",
@@ -1919,7 +1918,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
@@ -2146,7 +2145,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     | Graph mode | Eager | `FULL_DECODE_ONLY` |
     | DSpark tokens / draft TP | `3 / 1` | `3 / 16` |
     | Draft cache / eager | `bfloat16 / true` | `bfloat16 / false` |
-    | `enable_flashcomm1` / shared-expert DP | `true / false` | Not explicitly set |
+    | Shared-expert DP | `false` | Not explicitly set |
     | Shared-expert overlap / MLAPO | `false` / not explicitly set | `true / true` |
     | Allocator expandable segments | `True` | `False` |
     | Pool backend / layerwise | `memcache / true` | `memcache / true` |
@@ -2297,7 +2296,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --mm-processor-cache-gb 0 \
         --mm-encoder-tp-mode data \
         --enforce-eager \
-        --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+        --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
         --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
         --kv-transfer-config '{
             "kv_connector": "MooncakeConnectorV2",
