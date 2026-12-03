@@ -19,7 +19,6 @@ from typing import Any
 
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.utils.torch_version import is_torch_equal_or_newer
 
 try:
     import triton  # type: ignore[import-untyped]
@@ -28,8 +27,6 @@ try:
     _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
-
-_REQUIRE_EXPLICIT_SGMV_MUTATION = is_torch_equal_or_newer("2.14.0")
 
 
 def bgmv_shrink(
@@ -139,7 +136,7 @@ def sgmv_expand_slice(
 
 
 def _sgmv_expand(inputs, weights, indices, seq_len, output, slice_offset, slice_size) -> torch.Tensor:
-    if _REQUIRE_EXPLICIT_SGMV_MUTATION and torch.compiler.is_compiling():
+    if torch.compiler.is_compiling():
         # Keep the in-place update visible to AOT without returning an alias from the operator.
         torch.ops._C_ascend.sgmv_expand_inplace(inputs, weights, indices, seq_len, output, slice_offset, slice_size)
         return output

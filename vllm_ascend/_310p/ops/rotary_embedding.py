@@ -24,14 +24,12 @@ import torch_npu
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
-from vllm.utils.torch_version import is_torch_equal_or_newer
 
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding, get_cos_and_sin_slice, update_cos_sin
 
 # Filled once per model forward in NPUModelRunner310._model_forward; read by every MRoPE layer.
 _mrope_cos_slice: torch.Tensor | None = None
 _mrope_sin_slice: torch.Tensor | None = None
-_CHECK_COMPILED_ROPE_ALIASING = is_torch_equal_or_newer("2.14.0")
 
 
 def _apply_rotary_torch(
@@ -59,7 +57,7 @@ def _apply_fused_rotary(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # The 310P kernel returns input aliases despite its functional schema.
     # Torch 2.14 checks that contract on the compiled graph's first invocation.
-    if _CHECK_COMPILED_ROPE_ALIASING and torch.compiler.is_compiling():
+    if torch.compiler.is_compiling():
         # The cached views have the warm-up length during tracing. Tie their
         # token dimension to the query so broadcast does not specialize it.
         num_tokens = query.shape[1]

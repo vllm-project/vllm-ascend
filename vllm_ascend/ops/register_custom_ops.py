@@ -8,13 +8,10 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.utils.torch_version import is_torch_equal_or_newer
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.ops.rotary_embedding import rope_forward_oot
 from vllm_ascend.ops.triton.muls_add import muls_add_triton
-
-_REQUIRE_FUNCTIONAL_CUSTOM_OPS = is_torch_equal_or_newer("2.14.0")
 
 
 def _get_ep_local_sizes(dp_metadata, ep_group) -> list[int] | None:
@@ -271,9 +268,7 @@ def _rope_forward_oot_impl_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if out_dtype is not None and out_dtype != torch.float8_e4m3fn:
         raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
-    if out_dtype is not None or _REQUIRE_FUNCTIONAL_CUSTOM_OPS:
-        return torch.empty_like(query, dtype=out_dtype), torch.empty_like(key, dtype=out_dtype)
-    return query, key
+    return torch.empty_like(query, dtype=out_dtype), torch.empty_like(key, dtype=out_dtype)
 
 
 def _muls_add_impl_fake(
@@ -302,24 +297,16 @@ direct_register_custom_op(
 
 direct_register_custom_op(
     op_name="maybe_all_reduce_tensor_model_parallel",
-    op_func=(
-        _maybe_all_reduce_tensor_model_parallel_npu
-        if _REQUIRE_FUNCTIONAL_CUSTOM_OPS
-        else _maybe_all_reduce_tensor_model_parallel_impl
-    ),
-    fake_impl=lambda states, layer_name: torch.empty_like(states) if _REQUIRE_FUNCTIONAL_CUSTOM_OPS else states,
+    op_func=_maybe_all_reduce_tensor_model_parallel_npu,
+    fake_impl=lambda states, layer_name: torch.empty_like(states),
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
 
 direct_register_custom_op(
     op_name="maybe_all_reduce_shared_expert",
-    op_func=(
-        _maybe_all_reduce_shared_expert_npu if _REQUIRE_FUNCTIONAL_CUSTOM_OPS else _maybe_all_reduce_shared_expert_impl
-    ),
-    fake_impl=lambda shared_output, layer_name: (
-        torch.empty_like(shared_output) if _REQUIRE_FUNCTIONAL_CUSTOM_OPS else shared_output
-    ),
+    op_func=_maybe_all_reduce_shared_expert_npu,
+    fake_impl=lambda shared_output, layer_name: torch.empty_like(shared_output),
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
@@ -334,7 +321,7 @@ direct_register_custom_op(
 
 direct_register_custom_op(
     op_name="npu_rotary_embedding",
-    op_func=_rope_forward_oot_functional if _REQUIRE_FUNCTIONAL_CUSTOM_OPS else rope_forward_oot,
+    op_func=_rope_forward_oot_functional,
     fake_impl=_rope_forward_oot_impl_fake,
     mutates_args=[],
     dispatch_key="PrivateUse1",
