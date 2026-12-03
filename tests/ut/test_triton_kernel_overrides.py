@@ -179,6 +179,41 @@ def test_fla_ops_reexport_is_identity_sweepable():
         assert shared.func is chunk_gated_delta_rule
 
 
+_FLA_CHUNK_KEY = "vllm.third_party.flash_linear_attention.ops.chunk.chunk_gated_delta_rule"
+
+
+def test_gdn_wrapper_checkpoint_params_mirror_and_refuse_loudly():
+    """The pin-65ada0c40 checkpoint names mirror the original's contract.
+
+    The original's public wrapper grew checkpoint_state and checkpoint_offsets
+    for in-place per-chunk state export, so the impl must carry the names
+    verbatim for the signature mirror. The plain-call export itself is not
+    wired on NPU: a real request must fail loudly instead of silently
+    dropping states, and the co-presence rule matches the original's own
+    misuse error.
+    """
+    q = torch.zeros(1, 8, 2, 16, dtype=torch.bfloat16)
+    k = torch.zeros(1, 8, 2, 16, dtype=torch.bfloat16)
+    v = torch.zeros(1, 8, 2, 16, dtype=torch.bfloat16)
+    g = torch.zeros(1, 8, 2, dtype=torch.bfloat16)
+    beta = torch.ones(1, 8, 2, dtype=torch.bfloat16)
+    buf = torch.zeros(1, 2, 16, 16, dtype=torch.float32)
+
+    impl = TRITON_KERNEL_OVERRIDES[_FLA_CHUNK_KEY]
+    with pytest.raises(ValueError, match="go together"):
+        impl(q, k, v, g, beta, checkpoint_state=buf)
+    with pytest.raises(NotImplementedError, match="checkpoint_state"):
+        impl(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            checkpoint_state=buf,
+            checkpoint_offsets=torch.zeros(1, dtype=torch.int32),
+        )
+
+
 def _kernel_arg_names(kernel):
     """The dispatcher's own extraction, mirrored for the contract test."""
     names = getattr(kernel, "arg_names", None)
