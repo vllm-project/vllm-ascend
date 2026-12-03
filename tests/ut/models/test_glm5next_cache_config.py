@@ -509,6 +509,7 @@ def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse
 
 
 def test_glm5_next_collector_aligned_planner_characterization():
+    from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
@@ -520,7 +521,8 @@ def test_glm5_next_collector_aligned_planner_characterization():
         for name, spec in specs.items()
     }
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, aligned)
+    aligned_inputs = aligned if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned)
+    groups = builder.get_kv_cache_groups(config, aligned_inputs)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
 
     assert [g.layer_names for g in groups] == [
@@ -551,6 +553,7 @@ def test_glm53_flash_small_pool_does_not_pad_main_pool():
 
 
 def test_glm5_next_planner_is_identical_and_pure_across_raw_and_aligned_specs():
+    from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
@@ -561,14 +564,16 @@ def test_glm5_next_planner_is_identical_and_pure_across_raw_and_aligned_specs():
         name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
         for name, spec in raw_specs.items()
     }
-    raw_padded_before = {name: spec.page_size_padded for name, spec in raw_specs.items()}
-    aligned_padded_before = {name: spec.page_size_padded for name, spec in aligned_specs.items()}
+    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
+    aligned_inputs = aligned_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned_specs)
+    raw_snapshot = dict(raw_inputs)
+    aligned_snapshot = dict(aligned_inputs)
 
     builder = AscendKVCacheConfigBuilder()
-    raw_groups = builder.get_kv_cache_groups(config, raw_specs)
-    aligned_groups = builder.get_kv_cache_groups(config, aligned_specs)
-    assert {name: spec.page_size_padded for name, spec in raw_specs.items()} == raw_padded_before
-    assert {name: spec.page_size_padded for name, spec in aligned_specs.items()} == aligned_padded_before
+    raw_groups = builder.get_kv_cache_groups(config, raw_inputs)
+    aligned_groups = builder.get_kv_cache_groups(config, aligned_inputs)
+    assert raw_inputs == raw_snapshot
+    assert aligned_inputs == aligned_snapshot
     assert raw_groups == aligned_groups
 
     raw_plan = builder.get_kv_cache_config_from_groups(config, raw_groups, num_blocks=4)

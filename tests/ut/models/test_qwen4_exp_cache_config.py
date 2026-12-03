@@ -1258,12 +1258,19 @@ def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
         max_in_flight_tokens=4096,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_compat import get_group_layout
+    from vllm_ascend.utils import vllm_version_is
+
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(vllm_config, aligned)
+    aligned_inputs = aligned if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned)
+    groups = builder.get_kv_cache_groups(vllm_config, aligned_inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=5)
 
     assert len(groups) == 6
-    assert [(len(g.layer_names), g.kv_cache_spec.block_size, g.kv_cache_spec.page_size_bytes) for g in groups] == [
+    assert [
+        (len(g.layer_names), get_group_layout(g).block_size, get_group_layout(g).page_size_bytes) for g in groups
+    ] == [
         (26, 256, 26 * main_page),
         (13, 8, 13 * main_page),
         (12, 128, 12 * main_page),
@@ -1302,8 +1309,6 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
         )
         for name, spec in raw_specs.items()
     }
-    raw_snapshot = dict(raw_specs)
-    aligned_snapshot = dict(aligned_specs)
 
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -1324,11 +1329,19 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
         max_in_flight_tokens=4096,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.utils import vllm_version_is
+
+    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
+    aligned_inputs = aligned_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned_specs)
+    raw_snapshot = dict(raw_inputs)
+    aligned_snapshot = dict(aligned_inputs)
+
     builder = AscendKVCacheConfigBuilder()
-    raw_groups = builder.get_kv_cache_groups(vllm_config, raw_specs)
-    aligned_groups = builder.get_kv_cache_groups(vllm_config, aligned_specs)
-    assert raw_specs == raw_snapshot
-    assert aligned_specs == aligned_snapshot
+    raw_groups = builder.get_kv_cache_groups(vllm_config, raw_inputs)
+    aligned_groups = builder.get_kv_cache_groups(vllm_config, aligned_inputs)
+    assert raw_inputs == raw_snapshot
+    assert aligned_inputs == aligned_snapshot
     assert raw_groups == aligned_groups
 
     raw_plan = builder.get_kv_cache_config_from_groups(vllm_config, raw_groups, num_blocks=5)

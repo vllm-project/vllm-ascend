@@ -337,7 +337,8 @@ def test_paired_sfa_builder_characterization():
     specs, config = make_specs(), make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, specs)
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = builder.get_kv_cache_groups(config, inputs)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
 
     assert [len(g.layer_names) for g in groups] == [48, 23, 23, 23]
@@ -367,16 +368,18 @@ def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
         )
     }
     raw_specs = {**draft, **dict(reversed(target.items()))}
-    raw_keys = list(raw_specs.keys())
-    raw_copy = dict(raw_specs)
+    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
+    raw_keys = list(raw_inputs.keys())
+    raw_copy = dict(raw_inputs)
 
     builder = AscendKVCacheConfigBuilder()
-    raw_groups = builder.get_kv_cache_groups(config, raw_specs)
-    assert raw_specs == raw_copy
-    assert list(raw_specs.keys()) == raw_keys
+    raw_groups = builder.get_kv_cache_groups(config, raw_inputs)
+    assert raw_inputs == raw_copy
+    assert list(raw_inputs.keys()) == raw_keys
 
     reordered = {**target, **draft}
-    reordered_groups = builder.get_kv_cache_groups(config, reordered)
+    reordered_inputs = reordered if vllm_version_is("0.34.0") else make_layer_cache_configs(reordered)
+    reordered_groups = builder.get_kv_cache_groups(config, reordered_inputs)
     assert raw_groups == reordered_groups
 
     raw_plan = builder.get_kv_cache_config_from_groups(config, raw_groups, num_blocks=2)
