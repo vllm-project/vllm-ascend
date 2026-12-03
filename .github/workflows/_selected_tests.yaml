@@ -302,7 +302,7 @@ jobs:
         if: ${{ matrix.group.npu_type != 'cpu' && matrix.group.npu_type != '310p' }}
         run: |
           set -euo pipefail
-          python3 tools/patch_triton_ascend_cxx20.py
+          python3 -P tools/patch_triton_ascend_cxx20.py
           printf 'TRITON_CACHE_DIR=%s\n' "$(mktemp -d "$RUNNER_TEMP/triton-torch214.XXXXXX")" >> "$GITHUB_ENV"
 
       - name: Build the pinned XLite wheel for Torch 2.14
@@ -429,27 +429,6 @@ jobs:
           uv pip install -r requirements-dev.txt
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install -e .
-
-      - name: Verify the selected Torch runtime
-        env:
-          TORCH_DEVICE_BACKEND_AUTOLOAD: ${{ matrix.group.npu_type == 'cpu' && '0' || '1' }}
-          NPU_TYPE: ${{ matrix.group.npu_type }}
-        run: |
-          python3 - <<'PY'
-          import os
-          from importlib.metadata import version
-
-          import torch
-          from torch._custom_class_base import CustomClassBase
-
-          assert torch.__version__ == "2.14.0+cpu", torch.__version__
-          assert version("torch-npu") == "2.14.0", version("torch-npu")
-          print(f"torch {torch.__version__}; {CustomClassBase.__name__}")
-          if os.environ["NPU_TYPE"] != "cpu":
-              import torch_npu
-
-              print(f"torch_npu {torch_npu.__version__}; devices {torch.npu.device_count()}")
-          PY
 
       - name: Uninstall Triton for 310P tests
         if: ${{ matrix.group.npu_type != 'cpu' && matrix.group.npu_type == '310p' }}

@@ -24,7 +24,7 @@ stack.
 
 By default, update all files listed for a component.
 
-PyTorch 2.14 uses C++20 headers. After installing Triton Ascend 3.6.0.post2 for a source checkout, run `python3 tools/patch_triton_ascend_cxx20.py` with the
+PyTorch 2.14 uses C++20 headers. After installing Triton Ascend 3.6.0.post2 for a source checkout, run `python3 -P tools/patch_triton_ascend_cxx20.py` with the
 same Python interpreter before first using its NPU runtime. The container builds
 and main2main CI apply the launcher fix as part of installation. Follow
 [Triton Ascend #1411](https://github.com/triton-lang/triton-ascend/issues/1411)
