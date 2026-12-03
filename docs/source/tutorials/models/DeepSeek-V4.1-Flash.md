@@ -2106,7 +2106,7 @@ Select the tab for the target hardware.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-Check `GET /health` on every backend API endpoint (`7100-7107` on each
+    Check `GET /health` on every backend API endpoint (`7100-7107` on each
     node) before sending requests through the proxy. The proxy's
     `/healthcheck` reports configured instance counts, not backend readiness.
     Verify the proxy and model entry with:
