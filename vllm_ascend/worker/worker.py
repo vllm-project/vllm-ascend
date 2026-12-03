@@ -195,7 +195,6 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
 def _direct_host_submission_for_aclgraph_capture(mode: CUDAGraphMode) -> Iterator[None]:
     if (
         mode == CUDAGraphMode.NONE
-        or getattr(torch_npu, "__version__", "") != "2.14.0"
         or not get_current_hardware_profile().aclgraph_capture_requires_direct_host_submission
     ):
         yield
@@ -208,7 +207,7 @@ def _direct_host_submission_for_aclgraph_capture(mode: CUDAGraphMode) -> Iterato
 
     # TorchNPU drains pending launches when switching modes. Limit the switch
     # to startup capture, before the worker begins accepting requests.
-    logger.info_once("Using direct host submission during TorchNPU 2.14 ACL graph capture.")
+    logger.info_once("Using direct host submission during ACL graph capture.")
     torch_npu.npu.set_task_queue_enable(0)
     try:
         yield
