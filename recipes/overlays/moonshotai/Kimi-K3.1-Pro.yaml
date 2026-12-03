@@ -84,6 +84,7 @@ presets:
     label: 950DT MXFP PP4/PCP8 + DP64/EP64 (local TP8)
     hardware: ascend_950dt
     strategy: pd_cluster
+    default: true
     variants:
       - ascend_mxfp
     description: >-
@@ -103,6 +104,7 @@ presets:
         tool_calling: true
         reasoning: true
         spec_decoding: true
+    remove_args: ['--override-generation-config']
     args:
       - '--host'
       - 0.0.0.0
@@ -352,6 +354,7 @@ presets:
         tool_calling: true
         reasoning: true
         spec_decoding: true
+    remove_args: ['--override-generation-config']
     args:
       - '--host'
       - '0.0.0.0'
@@ -519,7 +522,6 @@ presets:
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_mxfp]
-    default: true
     description: >-
       Eight hosts with eight NPUs per host. Prefill uses DP1 / PP4 / PCP8 /
       DCP8 / TP1 with layer partition 24,24,24,21. Decode uses DP4 / TP8 /
@@ -537,6 +539,7 @@ presets:
         tool_calling: true
         reasoning: true
         spec_decoding: true
+    remove_args: ['--override-generation-config']
     args:
       - '--host'
       - '0.0.0.0'
