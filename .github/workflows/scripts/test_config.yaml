@@ -155,6 +155,10 @@ runner_mapping:
     310p: 310p-2
   tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
     default: a5-4
+  # 1P1D PD tests host one TP8 producer and one TP8 consumer on the same
+  # 16-die A3 machine (dies 0-7 prefill, dies 8-15 decode).
+  tests/e2e/pull_request/sixteen_card:
+    default: a3-16
   tests/e2e/pull_request/four_card:
     default: a3-4
     310p: 310p-4
@@ -184,6 +188,9 @@ partition:
   a3-4:
     runner_label: linux-aarch64-a3-800i-4
     count: 5
+  a3-16:
+    runner_label: linux-aarch64-a3-800t-16
+    count: 1
   cpu-0:
     runner_label: linux-amd64-cpu-8-hk
     count: 1
