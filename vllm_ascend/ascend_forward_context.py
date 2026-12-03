@@ -56,6 +56,10 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
     )
     if not (is_decode_bench or is_kv_consumer):
         return False
+    if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
+        # KV load recovery can run prefill locally even when memory-pressure
+        # preemption is delegated to P by RecomputeScheduler.
+        return False
 
     scheduler_config = getattr(get_ascend_config(), "scheduler_config", None)
     # RecomputeScheduler is enabled only on D. It first tries to preserve the

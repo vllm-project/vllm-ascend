@@ -26,7 +26,7 @@ KV Cache supports the following three external storage backends, choose the stor
 | :--- | :--- |
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |
 | Software Dependencies | For HDK/CANN requirements of each series, see the [HDK and CANN Version Compatibility Reference](#hdk-and-cann-version-compatibility-reference). |
-| Model | `kv_load_failure_policy=recompute` does not yet support hybrid attention models (e.g., DeepSeekV4, Qwen 3.5). |
+| Load failure recovery | Hybrid synchronous bulk loads support `kv_load_failure_policy=recompute` with `use_layerwise=false` and `load_async=false`, together with vLLM request-level synchronous failure recovery. Layerwise and asynchronous hybrid recovery are outside this support scope. |
 | Feature Mutex | On Mooncake and Memcache, `use_layerwise` on Decode requires `save_decode_cache=true`; otherwise, `use_layerwise` is supported only on Prefill. |
 
 **Backend-specific**
@@ -51,6 +51,21 @@ KV Cache supports the following three external storage backends, choose the stor
     | :--- | :--- |
     | Software Dependencies | Requires `openyuanrong-datasystem` |
     | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• Under `P2P_TRANSFER` or FabricMem mode, client-side device memory pre-registration is always skipped regardless of `enable_dev_mem_pregister` value. |
+
+### Recovering Synchronous Hybrid Load Failures
+
+For synchronous bulk loading (`use_layerwise=false`, `load_async=false`), a failed
+hybrid Store read is reported by request ID. With `kv_load_failure_policy="recompute"`,
+vLLM discards the failed step's request output and restarts the request through
+its normal preemption path. The retry bypasses both local and external prefix
+cache reads. Successful requests in the batch continue normally.
+
+This requires vLLM's request-level synchronous failure recovery and worker-output
+aggregation support. Set the failure policy once on the top-level `MultiConnector`
+configuration: it applies to Store and peer transfers alike. A recovering Decode
+node can execute local prefill, so it retains the required DP coordination even
+when the memory-pressure recompute scheduler is enabled. This does not extend
+support to hybrid layerwise loading or every asynchronous connector implementation.
 
 ### Upgrading Pools with Strided MLA Caches
 
@@ -1614,7 +1629,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeekV4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
+| `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` restarts a failed hybrid synchronous bulk load locally and bypasses cache reads on retry; `fail` terminates the request. With MultiConnector, set this on the top-level `kv-transfer-config`; every child inherits the same policy and a conflicting child value is rejected. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |

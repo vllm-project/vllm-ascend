@@ -418,7 +418,9 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.cacheable_group_ids = [0]
         scheduler.original_block_size = [16]
         scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=32)
-        request = SimpleNamespace(request_id="same-prefix", prompt_token_ids=list(range(49)), num_tokens=49)
+        request = SimpleNamespace(
+            skip_reading_external_kv=False, request_id="same-prefix", prompt_token_ids=list(range(49)), num_tokens=49
+        )
 
         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 32), (0, False))
         load_spec = scheduler.load_specs[request.request_id]
@@ -439,7 +441,9 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler._floor_to_cache_transfer_granularity = lambda value: value // 16 * 16
         scheduler.use_block_key_layerwise = True
         scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=16)
-        request = SimpleNamespace(request_id="aligned-prefix", prompt_token_ids=list(range(32)), num_tokens=32)
+        request = SimpleNamespace(
+            skip_reading_external_kv=False, request_id="aligned-prefix", prompt_token_ids=list(range(32)), num_tokens=32
+        )
         self.assertEqual(scheduler._lookup_external_hit_tokens(request, 0).hit_length, 16)
         scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
         scheduler._get_block_key_layerwise_hit_tokens.return_value = 0

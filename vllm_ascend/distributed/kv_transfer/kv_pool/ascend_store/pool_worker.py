@@ -1684,47 +1684,41 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            try:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            except Exception:
+                logger.exception("KV pool get failed for request %s", request.req_id)
+                self._record_failed_request(request)
+                continue
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
-                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
+            if (
+                ret is None
+                or len(ret) != len(key_list_c)
+                or (
+                    (self.backend_name == "memcache" or self.enable_partial_hash_hits or self.num_kv_cache_groups > 1)
+                    and any(r != 0 for r in ret)
+                )
             ):
+                logger.warning(
+                    "KVPool synchronous load failed request=%s keys=%d result_count=%s error_codes=%s",
+                    request.req_id,
+                    len(key_list_c),
+                    len(ret) if ret is not None else None,
+                    sorted({code for code in ret or () if code != 0}),
+                )
                 self._record_failed_request(request)
                 continue
-            if ret is not None and any(r != 0 for r in ret):
+            if any(r != 0 for r in ret):
                 missing_block_ids = record_failed_blocks(
                     block_id_list_c,
                     ret,
                 )
                 if len(request.block_ids_by_group) == 1:
                     self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
-            elif ret is None:
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    [1] * len(block_id_list_c),
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
             logger.debug(
                 "KV pool worker backend get returned request=%s token_len=%d groups=%s keys=%d",
                 request.req_id,

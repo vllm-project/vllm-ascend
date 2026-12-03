@@ -189,7 +189,11 @@ class TestGLM53Store(unittest.TestCase):
                     scheduler.client.closed = False
                     scheduler.client.lookup.return_value = SimpleNamespace(hit_length=hit, tail_key_boundaries=())
                     request = SimpleNamespace(
-                        request_id="hit", prompt_token_ids=[1] * prompt_len, num_tokens=prompt_len, block_hashes=[]
+                        skip_reading_external_kv=False,
+                        request_id="hit",
+                        prompt_token_ids=[1] * prompt_len,
+                        num_tokens=prompt_len,
+                        block_hashes=[],
                     )
                     self.assertEqual(
                         scheduler.get_num_new_matched_tokens(request, 0),
@@ -444,7 +448,11 @@ class TestGLM53Store(unittest.TestCase):
         )
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable for key in keys]
         hit_request = SimpleNamespace(
-            request_id="hit", prompt_token_ids=[1] * 513, num_tokens=513, block_hashes=[block_hash]
+            skip_reading_external_kv=False,
+            request_id="hit",
+            prompt_token_ids=[1] * 513,
+            num_tokens=513,
+            block_hashes=[block_hash],
         )
         self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (512, False))
         self.assertEqual(len(scheduler._make_layerwise_hit_check_keys(2, block_hash.hex())), pp_size * state_shards)
