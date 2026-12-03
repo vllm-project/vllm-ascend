@@ -1,4 +1,4 @@
-# Source: https://github.com/vllm-project/vllm-ascend/pull/24364
+# Source: https://github.com/vllm-project/vllm-ascend/blob/dfe02e7af08699b65dd3a32497303c1861db86d1/docs/source/tutorials/models/Kimi-K3.1-Pro.md
 meta:
   hardware:
     ascend_910c: supported
@@ -24,6 +24,9 @@ variants:
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
+        install:
+          docker:
+            vllm_version: "0.34.0"
         docker_serve_command: vllm serve
 
   ascend_mxfp:
@@ -45,6 +48,9 @@ variants:
     hardware_overrides:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+        install:
+          docker:
+            vllm_version: "0.34.0"
         docker_shm_size: 512g
         docker_serve_command: vllm serve
 
@@ -84,6 +90,7 @@ presets:
     label: MXFP PP4/PCP8 + DP64/EP64 (local TP8)
     hardware: ascend_950dt
     strategy: pd_cluster
+    router_port: 30000
     default: true
     variants:
       - ascend_mxfp
@@ -93,7 +100,7 @@ presets:
       limit. Plan six concurrent requests per Decode rank.
     source:
       label: 950DT eight-host DP64/TP1/EP64 Decode configuration
-      href: https://github.com/vllm-project/vllm-ascend/pull/23164
+      href: https://github.com/vllm-project/vllm-ascend/blob/dfe02e7af08699b65dd3a32497303c1861db86d1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2156-L2164
       key: kimi-k31-pro-a5-pp4-pcp8-dp64-ep64-local-tp8
     select:
       frontend: python
@@ -300,8 +307,11 @@ presets:
       then the other Decode hosts. Global start ranks are 0,8,16,24,32,40,48,56.
       All Decode hosts use D0:22564 as the DP coordinator. NPU IDs 0-7 map
       to HTTP ports 18564-18571; port 18572 is supervisor health only.
-      The router registers P0 and all 64 Decode rank endpoints, excluding
-      the supervisor ports. Wait for every rank endpoint before starting it.
+      Select Ascend Router for this preset. It registers P0:8000 and all
+      64 Decode rank endpoints on ports 18564-18571. The vLLM Router
+      option generates a different endpoint list. Set `ROUTER_HOST` to the
+      router host's IP reachable by clients and `ROUTER_PORT` to `30000`.
+      Start the router once all 64 rank endpoints are ready.
 
       The seven fine-grained TP sizes (qkv_iproj, gproj, oproj, mlp,
       embedding, lmhead, shared_expert) are all 8. These split work over
@@ -312,10 +322,13 @@ presets:
 
       MooncakeConnectorV2 transfers the actual Prefill KV. Decode composes
       it with PreemptOffloadConnector so fine-grained TP requests can retain
-      KV on preemption. CPU cache sizing follows the connector's defaults;
-      no per-rank CPU byte budget is set. The A5 Docker commands allow
-      512 GiB of shared memory. The runtime must include fine-grained TP,
-      EP weight filtering, and multi-port external-DP support.
+      KV on preemption. By default, it allocates one CPU KV block per device
+      KV block. At 33 GiB per rank and eight ranks per Decode host, budget
+      about 264 GiB of pinned host RAM per host, plus memory for the processes.
+      Check the actual offload allocation in the Decode startup logs.
+      `--shm-size=512g` sets the container's shared-memory limit.
+      The runtime must include fine-grained TP, EP weight filtering, and
+      multi-port external-DP support.
 
       The source Decode-only benchmark used DecodeBenchConnector and
       synthetic acceptance length 2.7. This PD preset uses real KV transfer
@@ -334,16 +347,17 @@ presets:
     label: W4A8 PP4/PCP16 + DP4
     hardware: ascend_910c
     strategy: pd_cluster
+    router_port: 30000
     variants: [ascend_w4a8]
     default: true
     description: >-
-      Eight hosts with 16 NPUs per host. One Prefill instance uses DP1 /
-      PP4 / PCP16 / DCP16 / TP1 with layer partition 24,24,24,21. One
+      Eight hosts, each with 16 logical Ascend devices (eight dual-die cards).
+      One Prefill instance uses DP1 / PP4 / PCP16 / DCP16 / TP1 with layer partition 24,24,24,21. One
       Decode instance uses DP4 / TP16 / DCP16 / PP1. Both roles use INT8
       attention and indexer caches and a 1,048,576-token context.
     source:
       label: Kimi K3.1 Pro A3 1M PD configuration
-      href: https://github.com/vllm-project/vllm-ascend/pull/24341
+      href: https://github.com/vllm-project/vllm-ascend/blob/dfe02e7af08699b65dd3a32497303c1861db86d1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L846-L850
       key: kimi-k31-pro-a3-pp4-pcp16-1m
     select:
       frontend: python
@@ -492,7 +506,8 @@ presets:
             enforce_eager: false
     runbook: |
       Use this non-pooled preset with four Atlas 800I A3 Prefill hosts and four
-      Decode hosts, each with 16 NPUs. The Prefill commands and Mooncake
+      Decode hosts. Each host has eight dual-die cards exposing 16 logical
+      Ascend devices. The Prefill commands and Mooncake
       metadata specify PCP16. The builder's topology summary omits PCP for
       this preset.
 
@@ -513,7 +528,9 @@ presets:
       Each Decode host serves its own API endpoint and all four share D0's
       address and DP RPC port 16331.
 
-      Start Ascend Router after P0 and all four Decode endpoints are ready.
+      Set `ROUTER_HOST` to the router host's IP reachable by clients and
+      `ROUTER_PORT` to `30000`. Start Ascend Router after P0 and all four
+      Decode endpoints are ready.
       Send requests with model `kimi-k3.1-pro`. The router registers P0 and
       D0-D3. The context limit counts input and output tokens together.
 
@@ -521,6 +538,7 @@ presets:
     label: MXFP PP4/PCP8 + DP4
     hardware: ascend_950dt
     strategy: pd_cluster
+    router_port: 30000
     variants: [ascend_mxfp]
     description: >-
       Eight hosts with eight NPUs per host. Prefill uses DP1 / PP4 / PCP8 /
@@ -528,7 +546,7 @@ presets:
       DCP8 / PP1. Both roles enable ReplaySSM and a 1,048,576-token context.
     source:
       label: Kimi-K3.1-Pro 950DT 0.34 PD deployment configuration
-      href: https://github.com/vllm-project/vllm-ascend/pull/24364
+      href: https://github.com/vllm-project/vllm-ascend/blob/dfe02e7af08699b65dd3a32497303c1861db86d1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L846-L850
       key: kimi-k31-pro-950dt-pp4-pcp8-1m
     select:
       frontend: python
@@ -711,6 +729,7 @@ presets:
       Both roles use three speculative tokens, FP8 attention/indexer caches,
       ReplaySSM, and a 1048576-token limit covering input and output together.
 
-      Once P0 and all four Decode APIs are healthy, start the Ascend Router
-      and send a request with model `kimi-k3.1-pro`. The router registers
-      only P0 as the prefiller and D0-D3 as decoders.
+      Set `ROUTER_HOST` to the router host's IP reachable by clients and
+      `ROUTER_PORT` to `30000`. Once P0 and all four Decode APIs are healthy,
+      start Ascend Router and send a request with model `kimi-k3.1-pro`.
+      The router registers P0 as the prefiller and D0-D3 as decoders.
