@@ -263,6 +263,7 @@ def test_metadata_builder_rejects_unknown_phase_instead_of_guessing():
 @pytest.mark.parametrize(
     "pad_size,starts",
     [
+        (-1, [0, 1, 2]),
         (5, [0, 3, 5]),
         (-1, [0, 5, 5]),
         (-1, [1, 3, 5]),
@@ -276,7 +277,7 @@ def test_request_page_table_requires_packed_queries(pad_size, starts):
     common = SimpleNamespace(
         is_prefilling=torch.tensor([False, False]),
         num_reqs=2,
-        num_actual_tokens=5,
+        num_actual_tokens=2 if starts == [0, 1, 2] else 5,
         graph_pad_size=pad_size,
         block_table_tensor=torch.zeros(2, 4, dtype=torch.int32),
         query_start_loc_cpu=boundaries,

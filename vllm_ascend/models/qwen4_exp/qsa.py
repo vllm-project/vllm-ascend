@@ -740,7 +740,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             n = common_attn_metadata.num_reqs
             starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
             if (
-                n > 0
+                # With nonempty segments, extra tokens imply at least one multi-query request.
+                0 < n < metadata.num_actual_tokens
                 and n == metadata.block_table.shape[0]
                 and len(starts) == n + 1
                 and starts[0] == 0
