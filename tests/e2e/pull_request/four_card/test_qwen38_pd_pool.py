@@ -60,7 +60,7 @@ PROXY_SCRIPT = (
     Path(__file__).resolve().parents[4]
     / "examples"
     / "disaggregated_prefill_v1"
-    / "load_balance_proxy_server_example.py"
+    / "load_balance_proxy_layerwise_server_example.py"
 )
 
 CASE_NAME = "qwen38_tp2_pd_mooncake_pool_watch"
@@ -118,7 +118,7 @@ def _transfer_config(role: str, kv_port: str, *, use_pool: bool) -> str:
         "kv_connector": "MooncakeConnectorV2",
         "kv_role": role,
         "kv_port": kv_port,
-        "kv_connector_extra_config": {"use_layerwise": False},
+        "kv_connector_extra_config": {"use_layerwise": True},
     }
     if not use_pool:
         return json.dumps(handoff)
@@ -256,8 +256,8 @@ class _PDRunner:
 
 
 @contextmanager
-def _plain_proxy(prefill_port: int, decode_port: int):
-    """The pull connector is prefiller-first, so it keeps the plain proxy."""
+def _layerwise_proxy(prefill_port: int, decode_port: int):
+    """The push connector is decoder-first and dispatches prefill by metaserver."""
     port = get_open_port()
     command = [
         sys.executable,
@@ -274,7 +274,6 @@ def _plain_proxy(prefill_port: int, decode_port: int):
         "127.0.0.1",
         "--decoder-ports",
         str(decode_port),
-        "--enable-prefill-affinity",
     ]
     process = subprocess.Popen(command, start_new_session=True)
     try:
@@ -303,7 +302,7 @@ def _leg(use_pool: bool, case_name: str):
                 max_wait_seconds=READY_TIMEOUT_S,
             )
         )
-        proxy_url = stack.enter_context(_plain_proxy(prefill_port, decode_port))
+        proxy_url = stack.enter_context(_layerwise_proxy(prefill_port, decode_port))
         time.sleep(LEG_SETTLE_S)
         yield _PDRunner(proxy_url, prefill_port, decode_port)
 
