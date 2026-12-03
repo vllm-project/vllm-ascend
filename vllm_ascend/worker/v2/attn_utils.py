@@ -917,7 +917,7 @@ def _reshape_combined_mla_kv_cache(
             storage_offset=(storage_offset_bytes + offset_bytes) // dtype_size,
         )
 
-    if plane_major and num_blocks_per_kv_block == 1:
+    if plane_major:
         # One dense plane per component for the whole layer: K pages first, then
         # the RoPE pages. Both views become contiguous, which is what the DSL SFA
         # operator requires and what keeps `prepare_sfa_kv_pair` from copying.
