@@ -181,11 +181,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     """
 
     _logged = False
-    # Operator-contract mode decided once at the first eager warmup call:
-    # "metadata" (V6 paged metadata from quant_flash_attn_metadata, the new
-    # contract) or "none" (the retired metadata=None contract). Shared by
-    # every layer in the process; warmup always precedes graph capture.
-    _paged_metadata_mode: str | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -244,27 +239,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         seqused_kv: torch.Tensor,
         max_seqlen_q: int,
         mask_mode: int,
-    ) -> torch.Tensor | None:
-        """Per-step V6 paged metadata (new operator contract), shared across layers.
+    ) -> torch.Tensor:
+        """Per-step V6 paged metadata, shared across layers.
 
         Builds the metadata tensor via ``quant_flash_attn_metadata`` with the
         same geometry as the upcoming main call (lengths, heads, mask and
         layouts must match). The op runs inside the captured graph through
         the step cache, so replayed graphs re-derive the plan from the actual
         per-step lengths.
-
-        Contract transition: the first eager warmup call decides the mode
-        once per process. When the installed operator package still speaks
-        the old contract (its metadata op rejects the INT8 paged mode), stay
-        on ``metadata=None`` and log once.
         """
-        if type(self)._paged_metadata_mode == "none":
-            return None
         cache = self._step_cache(attn_metadata)
         meta = cache.get("paged_metadata")
-        if meta is not None:
-            return meta
-        try:
+        if meta is None:
             from cann_ops_transformer.ops import quant_flash_attn_metadata
 
             meta = quant_flash_attn_metadata(
@@ -284,17 +270,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 layout_kv="PA_NZ",
                 layout_out="TND",
             )
-            if type(self)._paged_metadata_mode is None:
-                logger.info("A3 QFA INT8: V6 paged metadata contract active (per-step quant_flash_attn_metadata)")
             cache["paged_metadata"] = meta
-            type(self)._paged_metadata_mode = "metadata"
-        except Exception as exc:  # noqa: BLE001
-            type(self)._paged_metadata_mode = "none"
-            logger.info(
-                "A3 QFA INT8: quant_flash_attn_metadata does not support the INT8 paged mode (%s); "
-                "staying on the metadata=None operator contract",
-                exc,
-            )
         return meta
 
     def _step_slot_index(self, attn_metadata: AscendMetadata, slot_mapping: torch.Tensor):
