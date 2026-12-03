@@ -18,6 +18,7 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from functools import lru_cache
 from math import lcm
 
 import torch
@@ -65,18 +66,23 @@ from vllm_ascend.utils import (
 _DEFAULT_VECTORCORE_NUM = 48
 
 
-def _vpe_max_progs() -> int:
+@lru_cache(maxsize=1)
+def _query_vectorcore_num() -> int:
     try:
         n = int(get_vectorcore_num())
     except AssertionError:
-        try:
-            init_device_properties_triton()
-            n = int(get_vectorcore_num())
-        except Exception:
-            return _DEFAULT_VECTORCORE_NUM
+        init_device_properties_triton()
+        n = int(get_vectorcore_num())
+    if n <= 0:
+        raise ValueError(f"Invalid vector core count: {n}")
+    return n
+
+
+def _vpe_max_progs() -> int:
+    try:
+        return _query_vectorcore_num()
     except Exception:
         return _DEFAULT_VECTORCORE_NUM
-    return n if n > 0 else _DEFAULT_VECTORCORE_NUM
 
 
 def _pytorch_vocab_parallel_embedding(
@@ -141,19 +147,25 @@ if HAS_TRITON:
         pid = tl.program_id(0)
         num_progs = tl.num_programs(0)
         offs_base = tl.arange(0, BLOCK_H)
+        org_start_64 = org_start.to(tl.int64)
+        org_end_64 = org_end.to(tl.int64)
+        if HAS_ADDED:
+            added_start_64 = added_start.to(tl.int64)
+            added_end_64 = added_end.to(tl.int64)
+            added_offset_64 = added_offset.to(tl.int64)
         for tile_id in range(pid, total_tiles, num_progs):
             m = tile_id // n_h_tiles
             h_tile = tile_id - m * n_h_tiles
             m64 = m.to(tl.int64)
             tok = tl.load(input_ptr + m64).to(tl.int64)
-            in_org = (tok >= org_start) & (tok < org_end)
+            in_org = (tok >= org_start_64) & (tok < org_end_64)
             if HAS_ADDED:
-                in_added = (tok >= added_start) & (tok < added_end)
+                in_added = (tok >= added_start_64) & (tok < added_end_64)
                 valid = in_org | in_added
-                local_idx = tl.where(in_org, tok - org_start, tok - added_offset)
+                local_idx = tl.where(in_org, tok - org_start_64, tok - added_offset_64)
             else:
                 valid = in_org
-                local_idx = tok - org_start
+                local_idx = tok - org_start_64
             safe_idx = tl.where(valid, local_idx, 0)
             offs_h = h_tile * BLOCK_H + offs_base
             h_mask = offs_h < H

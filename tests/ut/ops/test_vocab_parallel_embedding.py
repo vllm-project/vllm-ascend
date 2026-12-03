@@ -32,6 +32,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     _ascend_fused_vocab_parallel_embedding,
     _ascend_fused_vocab_parallel_embedding_fake,
+    _query_vectorcore_num,
     _resolve_vocab_parallel_plan,
     _vpe_max_progs,
 )
@@ -940,6 +941,7 @@ def test_fused_vpe_falls_back_to_pytorch_for_internal_npu_format(monkeypatch):
 
 def test_vpe_max_progs_initializes_triton_properties_on_assertion(monkeypatch):
     module = "vllm_ascend.ops.vocab_parallel_embedding"
+    _query_vectorcore_num.cache_clear()
     calls = {"init": 0, "get": 0}
 
     def fake_get():
@@ -953,5 +955,9 @@ def test_vpe_max_progs_initializes_triton_properties_on_assertion(monkeypatch):
 
     monkeypatch.setattr(f"{module}.get_vectorcore_num", fake_get)
     monkeypatch.setattr(f"{module}.init_device_properties_triton", fake_init)
-    assert _vpe_max_progs() == 40
-    assert calls == {"init": 1, "get": 2}
+    try:
+        assert _vpe_max_progs() == 40
+        assert _vpe_max_progs() == 40
+        assert calls == {"init": 1, "get": 2}
+    finally:
+        _query_vectorcore_num.cache_clear()
