@@ -229,17 +229,17 @@ def test_custom_op_fake_tensor_and_compile(compilations):
 
 
 @pytest.mark.parametrize(
-    ("batch", "tokens", "mode"),
+    ("batch", "tokens", "vendor_gemm"),
     [
-        (batch, tokens, "fused")
-        for batch, tokens in ((2, 1), (4, 6), (7, 6), (10, 6), (2, 9), (10, 9), (8, 10), (1, 16), (10, 16))
+        (batch, tokens, False)
+        for batch, tokens in ((1, 1), (2, 1), (4, 6), (7, 6), (10, 6), (2, 9), (10, 9), (8, 10), (1, 16), (10, 16))
     ]
-    + [(2, 1, "split"), (4, 6, "split"), (7, 6, "split"), (8, 10, "vendor")],
+    + [(8, 10, True), (32, 10, True)],
 )
 @torch.inference_mode()
-def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, mode):
+def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendor_gemm):
     from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
-    from vllm_ascend.ops.tilelang.megaKda.kda import SplitWholeKDA, WholeKDA
+    from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
 
     torch.npu.set_device(0)
     config = KDAConfig(batch=batch, tokens=tokens)
@@ -253,7 +253,7 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, mode)
     expected = native()
 
     # The convolution and ReplaySSM pages need not have the same physical IDs.
-    # Reverse convolution page order for the fused run while preserving the same
+    # Reverse convolution page order for WholeKDA while preserving the same
     # logical history and reference outputs for each request.
     conv_ids = native.indices.flip((0,))
     conv = torch.zeros_like(native.cs_base)
@@ -290,37 +290,41 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, mode)
         o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
     )
     metadata = torch.stack((conv_ids, native.indices, native.accepted))
-    verify = WholeKDA(layer) if mode == "fused" else SplitWholeKDA(layer, vendor_gemm=mode == "vendor")
+    verify = WholeKDA(layer, vendor_gemm=vendor_gemm)
     workspace = verify.allocate(native.x)
     for scratch in workspace:
         scratch.fill_(float("nan"))
-    output = verify(native.x, metadata, workspace)
-    if mode != "fused":
-        conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
-        graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph):
-            output = verify(native.x, metadata, workspace)
-        conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
-        correction.fill_(float("nan"))
-        kg.fill_(float("nan"))
-        graph.replay()
-    torch.npu.synchronize()
 
-    check_errors(
-        {
-            "in_proj": relative_error(workspace[0][: len(projection)], projection),
-            "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
-            "o_proj": relative_error(output, expected),
-            "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
-            # The native reference stores records in request order. WholeKDA
-            # stores the same records on the explicitly supplied checkpoint pages.
-            "correction": relative_error(correction[1:, :, :tokens], native.correction[:batch]),
-            "kg": relative_error(kg[1:, :, :tokens], native.kg[:batch]),
-        }
-    )
-    torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
-    assert conv[0].count_nonzero().item() == 0
-    if padded_storage is not None and padding is not None:
-        assert padded_storage[padding].isnan().all().item()
-    assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
-    assert correction[:, :, tokens:].isnan().all().item() and kg[:, :, tokens:].isnan().all().item()
+    def check_result(output):
+        torch.npu.synchronize()
+        check_errors(
+            {
+                "in_proj": relative_error(workspace[0][: len(projection)], projection),
+                "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
+                "o_proj": relative_error(output, expected),
+                "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
+                # The native reference stores records in request order. WholeKDA
+                # stores the same records on the explicitly supplied checkpoint pages.
+                "correction": relative_error(correction[1:, :, :tokens], native.correction[:batch]),
+                "kg": relative_error(kg[1:, :, :tokens], native.kg[:batch]),
+            }
+        )
+        torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
+        assert conv[0].count_nonzero().item() == 0
+        if padded_storage is not None and padding is not None:
+            assert padded_storage[padding].isnan().all().item()
+        assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
+        assert correction[:, :, tokens:].isnan().all().item() and kg[:, :, tokens:].isnan().all().item()
+
+    check_result(verify(native.x, metadata, workspace))
+    conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = verify(native.x, metadata, workspace)
+    conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+    correction.fill_(float("nan"))
+    kg.fill_(float("nan"))
+    for scratch in workspace:
+        scratch.fill_(float("nan"))
+    graph.replay()
+    check_result(output)

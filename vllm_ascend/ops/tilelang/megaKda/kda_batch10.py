@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Schedule seven to ten six-token requests on 32 paired Atlas 850E Cube/Vector cores."""
 
-PROJECTION = r"""
+INPUT_PROJECTION = r"""
 template<int N>
 __aicore__ inline void limited_q(__gm__ bfloat16_t* W, __gm__ bfloat16_t* X, __gm__ bfloat16_t* Y, int32_t rows, int first, int count, int out_col, int pitch) {
 
@@ -36,6 +36,9 @@ __aicore__ inline void limited_q(__gm__ bfloat16_t* W, __gm__ bfloat16_t* X, __g
   asc_sync_wait(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
 }
 
+"""  # noqa: E501 - Preserve the embedded Ascend C source.
+
+GATE_PROJECTION = r"""
 template<int Panels=16>
 __aicore__ inline void gate_blocks(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* low,
                                    int pitch, __gm__ bfloat16_t* weights, int rows, int first=0) {
@@ -96,31 +99,44 @@ __aicore__ inline void queue_state(__gm__ float* state,__gm__ int32_t* meta,int 
     asc_sync_notify(PIPE_MTE2,PIPE_MTE1,event);
 }
 
-__aicore__ inline void queue_output(__gm__ bfloat16_t* w,int k,int offset) {
-OUTPUT_K_ROTATION    asc_copy_gm2l1_align((__cbuf__ uint8_t*)0+offset,(__gm__ uint8_t*)(w+k*1048576+(int)block_idx*2048),16,4096,0,0,false,static_cast<asc_load_l2_cache_mode>(0),131072,4096);
-}
 """  # noqa: E501 - Preserve the embedded Ascend C source.
 
+BALANCED_INPUT = """const int bid = (int)block_idx;
+const int rows = B * 6;
+const int first = bid * 784;
+limited_q<784>(Wi,X,P,rows,first,min(784,24896-first),first,24896);
+"""
 
-CUBE_START = """
+INPUT = """
 const int bid = (int)block_idx;
 const int rows = B * 6;
-// Place the dedicated F and G producers on physical cores 0 and 2.
 if (bid == 0 || bid == 2) {
     bool g = bid == 2;
     if (g) limited_q<128>(Wi,X,P,rows,24768,128,24768,24896);
     else limited_q<192>(Wi,X,P,rows,24576,192,24576,24896);
     asc_sync_pipe(PIPE_ALL);
-    gate_blocks(g ? GG : GF, P+(g ? 24768 : 24640), 24896, g ? WG : WF, rows);
 } else {
     int first = (bid == 1 ? 0 : bid-2)*832;
     limited_q<832>(Wi,X,P,rows,first,min(832,24576-first),first,24896);
 }
+"""
+
+MIDDLE_START = """const int bid = (int)block_idx;
+const int rows = B * 6;
+bool g = (bid & 1) != 0;
+int first = bid / 2;
+gate_blocks<1>(g ? GG : GF, P+(g ? 24768 : 24640), 24896, g ? WG : WF, rows, first);
 asc_sync_pipe(PIPE_ALL);
 asc_sync_intra_arrive(PIPE_FIX,10);
 asc_sync_intra_arrive(PIPE_FIX,26);
 queue_state(State,Accepted,B,state_rows,0);
 """
+
+
+def paired_projection(projection, *, balanced):
+    prelude = projection[: projection.index("__aicore__ inline void piece_q(")]
+    body = BALANCED_INPUT if balanced else INPUT
+    return prelude + INPUT_PROJECTION, body + "asc_sync_pipe(PIPE_ALL);\n"
 
 
 def _replace_once(source, old, new):
@@ -134,18 +150,11 @@ def _line(source, *parts):
     return line
 
 
-def schedule_batch10(helpers, calls, layout, *, output_k_group=0):
-    """Return rewritten phases and entry bodies, retaining the lowered Vector arithmetic."""
-    projection, _, middle, output = helpers
-    projection = projection[: projection.index("__aicore__ inline void piece_q(")] + PROJECTION
+def schedule_batch10(middle, call, layout):
+    """Schedule gate production and checkpoint DMA in the fused middle launch."""
     pos = middle.index("__aicore__ inline void piece_mid(")
-    # Preload the same physical K panels that the output GEMM will consume.
-    rotation = ""
-    if output_k_group:
-        rotation = f"    k = (k + ((int)block_idx / {output_k_group}) * {output_k_group}) & 31;\n"
-    dma = DMA.replace("STATE_STRIDE", str(layout[2])).replace("OUTPUT_K_ROTATION", rotation)
-    middle = middle[:pos] + dma + middle[pos:]
-    middle = _replace_once(middle, "int32_t state_rows) {", "int32_t state_rows, __gm__ bfloat16_t* Wo) {")
+    prelude = GATE_PROJECTION + DMA.replace("STATE_STRIDE", str(layout[2]))
+    middle = middle[:pos] + prelude + middle[pos:]
     a = middle.index("    asc_sync_notify(PIPE_MTE1, PIPE_MTE2", pos)
     z = middle.index("    asc_disable_hf32();", a)
     middle = middle[:a] + middle[z:]
@@ -155,7 +164,6 @@ def schedule_batch10(helpers, calls, layout, *, output_k_group=0):
         middle[:a]
         + """      int r=it-1;
       if(r>=0 && r+1<B) queue_state(State,Accepted,B,state_rows,r+1);
-      if(it==1) queue_output(Wo,2,294912);
       if(r>=0 && r<B) {
         asc_sync_wait(PIPE_MTE2,PIPE_MTE1,static_cast<event_t>(4+r%2));
 """
@@ -169,18 +177,9 @@ def schedule_batch10(helpers, calls, layout, *, output_k_group=0):
         z = middle.index("      if (1 <= it) {\n        asc_sync_wait(PIPE_M, PIPE_FIX,", a)
     else:
         z = middle.index("      if (2 <= it)", a)
-    # The last state reader releases the low L1 slots for the first two Wo panels.
     middle = (
         middle[:a]
         + """        if(r+2<B) asc_sync_notify(PIPE_MTE1,PIPE_MTE2,static_cast<event_t>(4+r%2));
-      }
-      if(it==4) queue_output(Wo,3,360448);
-      if(it==6) queue_output(Wo,4,425984);
-      if(it==B) {
-        asc_sync_notify(PIPE_MTE1,PIPE_MTE2,static_cast<event_t>(7));
-        asc_sync_wait(PIPE_MTE1,PIPE_MTE2,static_cast<event_t>(7));
-        queue_output(Wo,0,0);
-        queue_output(Wo,1,65536);
       }
 """
         + middle[z:]
@@ -212,26 +211,5 @@ def schedule_batch10(helpers, calls, layout, *, output_k_group=0):
         middle = _replace_once(middle, wg + "\n", "")
         middle = _replace_once(middle, wf, wg + "\n" + wf)
         middle = _replace_once(middle, qkv, wait + qkv)
-    weight = _line(output, "(&(W[")
-    output = _replace_once(output, weight, "        if (kk>=5) " + weight.strip())
-    gemm = _line(output, "ascend_gemm_l1<")
-    ptr = "((__cbuf__ bfloat16_t*)buf_dyn_l1 + (((kk + 1) & 1) * 32768))"
-    resident = "(__cbuf__ bfloat16_t*)(buf_dyn_l1+294912+(kk-3)*65536)"
-    output = _replace_once(output, gemm, _replace_once(gemm, ptr, f"((kk>2 && kk<=5) ? {resident} : {ptr})"))
-    x = _line(output, "asc_copy_gm2l1_nd2nz", "(&(X[")
-    output = _replace_once(
-        output,
-        x,
-        "        if (it==0 && kk==0) { asc_sync_intra_wait(PIPE_MTE2,11); asc_sync_intra_wait(PIPE_MTE2,27); }\n" + x,
-    )
-    mid_call = calls["mid"].replace(");", ", Wo);")
     fence = "asc_sync_pipe(PIPE_ALL);\n"
-    cube = CUBE_START + mid_call + fence + calls["o"] + fence
-    vector = (
-        vector_wait
-        + mid_call
-        + fence
-        + "asc_sync_inter_arrive(PIPE_MTE3,13); asc_sync_inter_wait(PIPE_MTE3,13);\n"
-        + ("asc_sync_intra_arrive(PIPE_MTE3,11);\n")
-    )
-    return [projection, middle, output], cube, vector
+    return middle, MIDDLE_START + call + fence, vector_wait + call + fence

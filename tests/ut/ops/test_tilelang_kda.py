@@ -5,7 +5,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -45,6 +45,7 @@ def operator(kda):
     op.config = (1e-6, -5, (10, 2, 3, 4, 5, 16, 16))
     op.tokens_capacity = 16
     op.atlas_850e = True
+    op._vendor_gemm = False
     for field in ("win", "wo", "wf", "wg", "cw", "conv", "state", "a", "dt", "nw", "corr", "kg"):
         setattr(op, field, object())
     return op
@@ -97,19 +98,13 @@ def test_whole_kda_dispatch(
     workspace = None if workspace_size is None else op.allocate(x)[:workspace_size]
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         result = op(x, metadata, workspace)
-    compile_kernel.assert_called_once_with(
-        *op.config,
-        tile_rows,
-        batch == 1,
-        simd,
-        paired,
-        diagonal,
-        strided,
-        tokens,
-        output_k_group,
-        vector_checkpoint=(atlas_850e and batch == 1 and tokens in (1, 2, 3, 4)),
-    )
-    compile_kernel.return_value.assert_called_once()
+    schedule = (*op.config, tile_rows, batch == 1, simd, paired, diagonal, strided, tokens, output_k_group)
+    vector_checkpoint = atlas_850e and batch == 1 and tokens in (1, 2, 3, 4)
+    first = "balanced_input" if paired and batch == 7 else "input"
+    assert compile_kernel.call_args_list == [
+        call(*schedule, vector_checkpoint=vector_checkpoint, part=part) for part in (first, "middle", "output")
+    ]
+    assert compile_kernel.return_value.call_count == 3
     args = compile_kernel.return_value.call_args.args
     assert args[0] is x and args[10] is metadata
     buffers = (args[4], args[14], args[3], args[16], args[17])
@@ -123,35 +118,42 @@ def test_whole_kda_dispatch(
     assert result._base is buffers[2]
 
 
-@pytest.mark.parametrize(("batch", "tokens", "first"), [(2, 1, "input"), (7, 6, "balanced_input"), (8, 6, "input")])
-def test_split_kda_launches_projections_around_the_middle(kda, operator, batch, tokens, first):
-    split = kda.SplitWholeKDA.__new__(kda.SplitWholeKDA)
-    split.__dict__.update(operator.__dict__)
-    x = torch.empty(batch * tokens, 4096, dtype=torch.bfloat16, device="meta")
-    metadata = torch.empty(3, batch, dtype=torch.int32, device="meta")
-    workspace = split.allocate(x)
+def test_vendor_projections_wrap_the_fused_middle(kda, operator):
+    operator._vendor_gemm = True
+    operator._input_weight_t = object()
+    operator._output_weight_t = object()
+    x = torch.empty(20, 4096, dtype=torch.bfloat16, device="meta")
+    metadata = torch.empty(3, 2, dtype=torch.int32, device="meta")
+    workspace = operator.allocate(x)
     launched = []
 
     def compile_part(*args, part, **kwargs):
         return lambda *buffers: launched.append((part, buffers))
 
-    with patch.object(kda, "compile_hybrid", side_effect=compile_part):
-        output = split(x, metadata, workspace)
+    def gemm(a, b, *, out):
+        launched.append(("gemm", (a, b, out)))
 
-    assert [part for part, _ in launched] == [first, "middle", "output"]
-    assert all(buffers[4] is workspace[0] and buffers[14] is workspace[1] for _, buffers in launched)
-    assert output._base is workspace[2]
+    with patch.object(kda, "compile_hybrid", side_effect=compile_part), patch.object(torch, "mm", side_effect=gemm):
+        result = operator(x, metadata, workspace)
+
+    assert [part for part, _ in launched] == ["gemm", "middle", "gemm"]
+    a, b, out = launched[0][1]
+    assert a is x and b is operator._input_weight_t and out._base is workspace[0]
+    assert launched[1][1][4] is workspace[0] and launched[1][1][14] is workspace[1]
+    a, b, out = launched[2][1]
+    assert a._base is workspace[1] and b is operator._output_weight_t and out._base is workspace[2]
+    assert result._base is workspace[2]
 
 
 @pytest.mark.parametrize("tokens", range(1, 17))
-def test_each_window_length_launches_one_kernel(kda, operator, tokens):
+def test_each_window_length_dispatches_three_stages(kda, operator, tokens):
     batch = 10
     rows = batch * tokens
     x = torch.empty(rows, 4096, dtype=torch.bfloat16, device="meta")
     metadata = torch.empty(3, batch, dtype=torch.int32, device="meta")
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         assert operator(x, metadata).shape == x.shape
-    compile_kernel.assert_called_once_with(
+    schedule = (
         *operator.config,
         ((rows + 15) // 16) * 16,
         False,
@@ -161,9 +163,11 @@ def test_each_window_length_launches_one_kernel(kda, operator, tokens):
         False,
         tokens,
         {1: 4, 6: 1, 10: 4}.get(tokens, 0),
-        vector_checkpoint=False,
     )
-    compile_kernel.return_value.assert_called_once()
+    assert compile_kernel.call_args_list == [
+        call(*schedule, vector_checkpoint=False, part=part) for part in ("input", "middle", "output")
+    ]
+    assert compile_kernel.return_value.call_count == 3
 
 
 @pytest.mark.parametrize(("tokens", "separate_gates"), [(8, False), (9, True), (16, True)])
@@ -187,7 +191,7 @@ def test_single_request_gate_schedule(kda, tokens, separate_gates):
         patch.object(kda, "gate_projection_program"),
         patch.object(kda, "small_batch_program") as middle,
     ):
-        source, _, _ = kda.compose(config, (), lambda _: phase)
+        source, _, _ = kda.compose(config, (), lambda _: phase, part="middle")
     assert middle.call_args.kwargs["batch_gates"] is separate_gates
     assert ("piece_g(B);" in source) is separate_gates
 
@@ -204,8 +208,18 @@ def test_long_window_with_padded_history(kda, operator, conv_row, atlas_850e, st
     metadata = torch.empty(3, batch, dtype=torch.int32, device="meta")
     with patch.object(kda, "compile_hybrid") as compile_kernel:
         operator(x, metadata)
-    compile_kernel.assert_called_once_with(
-        *operator.config, 80, False, True, False, True, strided, tokens, 4 if atlas_850e else 0, vector_checkpoint=False
+    compile_kernel.assert_any_call(
+        *operator.config,
+        80,
+        False,
+        True,
+        False,
+        True,
+        strided,
+        tokens,
+        4 if atlas_850e else 0,
+        vector_checkpoint=False,
+        part="middle",
     )
 
 
@@ -233,13 +247,12 @@ def test_strided_history_keeps_flat_launch_abi(kda):
         patch.object(kda, "gate_projection_program"),
         patch.object(kda, "small_batch_program"),
     ):
-        source, _, fields = kda.compose(config, (6200, 193), lambda _: next(phases))
+        source, _, fields = kda.compose(config, (6200, 193), lambda _: next(phases), part="middle")
     assert fields == ["B", "conv_rows"]
     assert "piece_mid((conv_rows / 193 + (conv_rows % 193 != 0)));" in source
 
 
-@pytest.mark.parametrize("output_k_group", [0, 1])
-def test_batch10_same_iteration_cube_drain(kda, output_k_group):
+def test_batch10_same_iteration_cube_drain(kda):
     # Retain the instruction boundaries the scheduler consumes from the Ascend lowering.
     # The final Cube-to-Vector copy occurs at it == B. WF and WG have different read windows.
     drain = """      if (1 <= it) {
@@ -279,23 +292,19 @@ def test_batch10_same_iteration_cube_drain(kda, output_k_group):
         + gate_reads
         + "\n    }\n  }\n}"
     )
-    output = (
-        entry
-        + """  asc_copy_gm2l1_nd2nz(buf, (&(W[kk])));
-  ascend_gemm_l1<64, 256, 128>(acc, x, ((__cbuf__ bfloat16_t*)buf_dyn_l1 + (((kk + 1) & 1) * 32768)));
-  asc_copy_gm2l1_nd2nz(buf, (&(X[kk])));
-}"""
-    )
-    # compose() silently falls back when a lowering no longer matches.
-    phases = iter(
-        SimpleNamespace(kernel_source=source, device_mod=SimpleNamespace(functions={}))
-        for source in (entry + "}", entry + "}", middle, output)
-    )
+
+    def compose(part):
+        phases = iter(
+            SimpleNamespace(kernel_source=source, device_mod=SimpleNamespace(functions={}))
+            for source in (entry + "}", entry + "}", middle, entry + "}")
+        )
+        return kda.compose(config, (0, 0, 8192), lambda _: next(phases), part=part)[0]
+
     package = ModuleType(kda.__package__)
     package.__path__ = [str(Path(kda.__file__).parent)]
     with (
         patch.dict(sys.modules, {package.__name__: package}),
-        patch.object(kda, "program") as projection,
+        patch.object(kda, "program"),
         patch.object(kda, "gate_projection_program"),
         patch.object(kda, "simd_middle_program"),
     ):
@@ -307,17 +316,24 @@ def test_batch10_same_iteration_cube_drain(kda, output_k_group):
             paired=True,
             diagonal=True,
             strided_history=False,
-            output_k_group=output_k_group,
+            output_k_group=1,
         )
-        source, _, _ = kda.compose(config, (0, 0, 8192), lambda _: next(phases))
+        middle_source = compose("middle")
+        input_source = compose("input")
+        balanced_source = compose("balanced_input")
+        output_source = compose("output")
 
-    assert projection.call_args.kwargs["k_group"] == output_k_group
-    assert ("k = (k + ((int)block_idx / 1) * 1) & 31;" in source) == bool(output_k_group)
-    assert "limited_q<832>(Wi,X,P,rows" in source
-    assert drain in source and gate_reads in source
-    vector = source.split("inline int fused_tilelang_body_v(", 1)[1]
+    assert "limited_q<832>(Wi,X,P,rows" in input_source
+    assert "limited_q<784>(Wi,X,P,rows" in balanced_source
+    assert "gate_blocks<1>(" in middle_source
+    assert "limited_q" not in middle_source and "piece_o(" not in middle_source
+    assert "queue_output" not in middle_source
+    assert "gate_blocks" not in input_source and "piece_mid(" not in input_source
+    assert "piece_o(B, state_rows);" in output_source and "piece_mid(" not in output_source
+    assert drain in middle_source and gate_reads in middle_source
+    vector = middle_source.split("inline int fused_tilelang_body_v(", 1)[1]
     assert vector.index("asc_sync_intra_wait(PIPE_MTE2,10)") < vector.index("asc_sync_inter_arrive(PIPE_MTE2,15)")
-    assert vector.index("asc_sync_inter_wait(PIPE_MTE2,15)") < vector.index("piece_mid(B, state_rows, Wo)")
+    assert vector.index("asc_sync_inter_wait(PIPE_MTE2,15)") < vector.index("piece_mid(B, state_rows)")
 
 
 @pytest.mark.parametrize(("rows", "batch", "capacity"), [(0, 1, 16), (10, 0, 16), (11, 2, 16), (17, 1, 17), (6, 1, 5)])
@@ -337,62 +353,3 @@ def test_replay_rejects_bad_gated_norm_even_when_final_projection_matches(invali
     errors["gated_norm"] = invalid
     with pytest.raises(AssertionError, match="gated_norm"):
         check_errors(errors)
-
-
-def test_prefetch_single_output(kda):
-    # These are the lowering's L1 load and consume addresses for a 16-row output tile.
-    rotation = "(((((int64_t)((int32_t)block_idx)) >> (int64_t)2) * (int64_t)4) + ((int64_t)kk)) & (int64_t)31)"
-    tile = "((((int64_t)it) * (int64_t)32) + ((int64_t)((int32_t)block_idx)))"
-    rows = "((((int64_t)B) + (int64_t)15) >> (int64_t)4)"
-    tile32, rows32 = "((it * 32) + ((int32_t)block_idx))", "((B + 15) >> 4)"
-    dma = (
-        "131072, static_cast<asc_load_l2_cache_mode>(0), 16, "
-        "(min(128, (4096 - (((0 <= rmod_1) ? rdiv_1 : (rdiv_1 - 1)) * 128))) * 32), 4096, 0)"
-    )
-    weight_offset = f"(({rotation} * (int64_t)1048576) + ((rmod >= 0 ? rdiv : (rdiv - (int64_t)1)) * (int64_t)2048))"
-    weight_slot = "((kk & 1) * 32768)"
-    x_slot = "(((kk & 1) * 4096) + 65536)"
-    weight_read = "(((kk + 1) & 1) * 32768)"
-    x_read = "((((kk + 1) & 1) * 4096) + 65536)"
-    activation = f"((__cbuf__ bfloat16_t*)buf_dyn_l1 + {x_read})"
-    operand = f"((__cbuf__ bfloat16_t*)buf_dyn_l1 + {weight_read})"
-    source = f"""__aicore__ inline void piece_o() {{
-  __cbuf__ uint8_t *buf_dyn_l1 = (__cbuf__ uint8_t *)0;
-  for (int32_t it = 0; it < ((B + 15) >> 4); ++it) {{
-   for (int32_t kk = 0; kk < 33; ++kk) {{
-    int64_t rmod = ({tile} % {rows});
-    int64_t rdiv = ({tile} / {rows});
-    int32_t rmod_1 = ({tile32} % {rows32});
-    int32_t rdiv_1 = ({tile32} / {rows32});
-    asc_copy_gm2l1_nd2nz((__cbuf__ o_global_nz_weight*)(buf_dyn_l1 + {weight_slot}), ((&(W[{weight_offset}]))), {dma};
-    asc_copy_gm2l1_nd2nz(((__cbuf__ bfloat16_t*)buf_dyn_l1 + {x_slot}), (&(X[{rotation}])));
-    ascend_gemm_l1<16, 256, 128, 128, true, bfloat16_t>(acc, {activation}, {operand}, (kk == 1), 0, 0);
-   }}
-  }}
-}}"""
-    output, preload = kda.prefetch_single_output(source)
-    assert output.count("if (kk >= 7) asc_copy_gm2l1_nd2nz") == 1
-    assert "kk > 2 && kk <= 7" in output and "buf_dyn_l1 + kk * 65536" in output
-    assert "i < 7" in preload and "i < 2 ? i : i + 1" in preload
-    assert "(i + (core / 4) * 4) & 31" in preload
-    panel_bytes = 128 * 256 * 2
-    assert f"slot * {panel_bytes}" in preload
-    slots = [i if i < 2 else i + 1 for i in range(7)]
-    assert (max(slots) + 1) * panel_bytes == 512 * 1024
-    assert slots[2] * panel_bytes >= 2 * (65536 + 2 * 4096)
-
-    for old, new in [
-        (x_slot, "0"),
-        (weight_read, "0"),
-        (rotation, "kk"),
-        ("kk < 33", "kk < 32"),
-        (tile, "reversed_core"),
-        (tile32, "reversed_core"),
-        ("1048576", "524288"),
-        ("2048", "4096"),
-        ("131072", "65536"),
-    ]:
-        changed = source.replace(old, new)
-        assert kda.prefetch_single_output(changed) == (changed, "")
-    extra_l1_access = source.replace("  for (", "  use_scratch(buf_dyn_l1);\n  for (")
-    assert kda.prefetch_single_output(extra_l1_access) == (extra_l1_access, "")

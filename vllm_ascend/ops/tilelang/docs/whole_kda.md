@@ -1,9 +1,14 @@
 # WholeKDA verification on Ascend 950
 
-`WholeKDA` verifies a uniform window of 1–16 BF16 tokens per request in one
-device launch. The kernel runs the merged input projection, two gate projections,
-four-tap Q/K/V convolution, ReplaySSM recurrence, gated RMSNorm and output
-projection. It updates convolution history and writes correction and key/gate
+`WholeKDA` verifies a uniform window of 1–16 BF16 tokens per request with three
+ordered launches on the current stream.
+
+1. The merged Q/K/V and gate-input projection writes the projected activations.
+2. The fused TileLang KDA stage runs the F/G gate projections, four-tap Q/K/V
+   convolution, ReplaySSM recurrence and gated RMSNorm.
+3. The output projection reads the normalized activations.
+
+The fused middle updates convolution history and writes correction and key/gate
 records. The FP32 checkpoint is read-only.
 
 ## Calling the operator
@@ -36,17 +41,15 @@ At small batch sizes, the recurrent stage can compute just the two within-head
 checkpoint products and transfer several convolution-history rows per DMA.
 For 9–11 tokens and 2–10 requests, the SIMD recurrence also groups those
 transfers when the cache has padding between consecutive history rows.
-For 7–10 six-token requests on Atlas 850E, two Cube cores produce the F and G
-gates while the other cores handle the Q/K/V projection.
-The operator is called explicitly and uses the cache interface above.
+For 7–10 six-token requests on Atlas 850E, the fused middle distributes the F/G
+gate projections across Cube cores and stages checkpoints in its recurrent loop.
+The standalone input projection uses a schedule tuned for the same shapes.
 
-## Separate projections
+## Projection backends and graph replay
 
-`SplitWholeKDA(layer)` uses the same input, cache and workspace interface.
-It launches the merged Q/K/V and gate-A projection, the recurrent stage, and
-the output projection separately on the current stream. Optional
-`vendor_gemm=True` uses the platform BF16 GEMM for both projections and keeps
-the dense weights in addition to the packed weights.
+TileLang GEMMs are the default for the two standalone projections. Set
+`WholeKDA(layer, vendor_gemm=True)` to use the platform BF16 GEMMs for both.
+`SplitWholeKDA` is an alias for `WholeKDA`.
 
 Compile the chosen verify shape once outside capture. Capture with a fixed
 workspace, input tensor and metadata tensor. To replay with new values, copy
@@ -69,7 +72,7 @@ pytest -qs tests/e2e/pull_request/one_card/test_tilelang_a5.py -k whole_kda
 
 The hardware test compares the result, intermediate activations and cache writes
 with an unfused reference. It uses distinct convolution and checkpoint pages
-and checks that unused record slots and the checkpoint are preserved. For the
-split operator it also checks NPU graph replay.
+and checks that unused record slots and the checkpoint are preserved in eager
+execution and NPU graph replay.
 The [PR measurements](https://github.com/vllm-project/vllm-ascend/pull/22370)
 include the input and output projections in the measured single-layer latency.
