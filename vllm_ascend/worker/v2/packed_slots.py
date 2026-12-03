@@ -35,6 +35,11 @@ class PackedSlotGroup:
     ratio: int
     batch: PackedSlotBatch
 
+    def descriptor(self):
+        flags = 2 * self.page_shift + self.ratio
+        # Signed width selects the pointee of the untyped flat buffer address.
+        return [self.coordinates.data_ptr(), self.flat.data_ptr(), -flags if self.flat.dtype == torch.int32 else flags]
+
     def matches(self, common, req, skip_update):
         # Other runners may provide an alternate carrier or repack a subset of
         # queries. The CPU upper bound is already available, including for
@@ -84,6 +89,13 @@ class PackedSlotPlan:
             outputs = []
             for (page, ratio), builders in builders_by_layout.items():
                 owner = builders[0]
+                narrow = next((b for b in builders if b._flat_slot_mapping.dtype == torch.int32), None)
+                if narrow is not None:
+                    # Index consumers can share either width. Other writers own
+                    # their slot ABI, including a non-native long writer in a mixed group.
+                    if any(b._cache_kind != "index_k" and b._flat_slot_mapping.dtype != torch.int32 for b in builders):
+                        continue
+                    owner = narrow
                 if (
                     (draft and len(builders_by_layout) != 1)
                     or page <= 0
@@ -115,9 +127,7 @@ class PackedSlotPlan:
         if not draft:
             # One manager group can have C1 and C2 views of the same raw slot.
             rows = [
-                [[p.coordinates.data_ptr(), p.flat.data_ptr(), 2 * p.page_shift + p.ratio] for p in outputs]
-                + [[0, 0, 0]] * (width - len(outputs))
-                for outputs in outputs_by_group
+                [p.descriptor() for p in outputs] + [[0, 0, 0]] * (width - len(outputs)) for outputs in outputs_by_group
             ]
             descriptors = torch.tensor(rows, dtype=torch.int64, device=raw_slots.device)
         return cls(groups, descriptors, batch)

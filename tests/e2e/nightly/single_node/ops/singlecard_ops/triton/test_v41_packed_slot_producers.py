@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_slot_mapping
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
 from vllm_ascend.worker.v2.packed_slots import PackedSlotPlan
@@ -140,14 +141,18 @@ def test_padded_prefix_only(rows):
     check(c, rows)
 
 
-def test_c1_c2_share_manager_pages_and_publish_distinct_packed_slots():
+@pytest.mark.parametrize("native_long", [False, True])
+def test_c1_c2_share_manager_pages_and_publish_distinct_packed_slots(native_long):
     case = target_case(req_count=64, rows_per_req=4, capacity=256, groups=2)
     layouts = [(64, 2), (64, 2), (128, 1), (128, 1), (16, 8)]
     attn, builders = make_builders(layouts, case.capacity)
     for b, kind in zip(builders, ("long_kv", "index_k", "long_kv", "index_k", "index_k_folded")):
         b._cache_kind = kind
         b._producer_slots = None
-    mixed = [[g[0] for g in attn], []]
+        if kind == "long_kv" and native_long:
+            b._flat_slot_mapping = b._flat_slot_mapping.int()
+    # The manager can enumerate an index builder before its long writer.
+    mixed = [[attn[i][0] for i in (1, 0, 3, 2, 4)], []]
     case.blocks.packed_slots = PackedSlotPlan.bind(mixed, case.raw)
     assert builders[0]._producer_slots is builders[1]._producer_slots
     assert builders[2]._producer_slots is builders[3]._producer_slots
@@ -199,6 +204,64 @@ def test_c1_c2_share_manager_pages_and_publish_distinct_packed_slots():
             )
             builder._build_cache_slots(common, req)
             flat = raw if ratio == 1 else torch.where((raw >= 0) & (raw % 2 == 1) & (positions % 2 == 1), raw // 2, -1)
-            torch.testing.assert_close(req.flat_slot_mapping.cpu(), flat)
+            dtype = torch.int32 if native_long else torch.int64
+            torch.testing.assert_close(req.flat_slot_mapping.cpu(), flat.to(dtype))
             torch.testing.assert_close(req.slot_mapping.cpu(), addresses(flat, page))
             assert req.slot_mapping.data_ptr() == builder._producer_slots.coordinates.data_ptr()
+            if native_long:
+                assert req.flat_slot_mapping.to(torch.int32).contiguous().data_ptr() == req.flat_slot_mapping.data_ptr()
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("width, expected", [(288, torch.int32), (320, torch.int64)])
+def test_long_writer_slot_width_matches_physical_spec(ratio, width, expected):
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=width,
+        dtype=torch.uint8,
+        tokens_per_state=ratio,
+        model_version="deepseek_v41",
+    )
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        cache_config=SimpleNamespace(block_size=128),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(head_dim=512, qk_rope_head_dim=64)),
+        speculative_config=None,
+    )
+    builder = AscendDSAV41MetadataBuilder(spec, [], config, torch.device("cpu"))
+    assert builder._flat_slot_mapping.dtype == expected
+
+
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_unbound_native_long_slots_after_index_metadata(device, ratio):
+    # An alternate carrier (e.g. restored/gathered slots) can miss the producer.
+    # Keep the typed private buffers correct even if the index publishes first.
+    page = 128 // ratio
+    slots = torch.tensor([126, 127, 128, 129, 511, -1, -1, -1], device=device, dtype=torch.int64)
+    positions = torch.tensor([126, 127, 128, 129, 254, 255, 256, 257], device=device)
+    loc = torch.tensor([0, 6], dtype=torch.int32)
+    common = SimpleNamespace(slot_mapping=slots, query_start_loc=loc.to(device), query_start_loc_cpu=loc)
+    shared = {}
+    for kind, dtype in (("index_k", torch.int64), ("long_kv", torch.int32)):
+        builder = object.__new__(AscendDSAV41MetadataBuilder)
+        builder._uses_a5_packed_cache = device == "npu"
+        builder._device_backend = SimpleNamespace(build_packed_cache_slot_mapping=build_packed_cache_slot_mapping)
+        builder._slot_mapping_2d = torch.empty((slots.numel(), 2), dtype=torch.int32, device=device)
+        builder._flat_slot_mapping = torch.empty_like(slots, dtype=dtype)
+        builder.common_v41_metadata = shared
+        req = SimpleNamespace(
+            cache_kind=kind,
+            is_compressor_state=False,
+            storage_block_size=page,
+            compress_ratio=ratio,
+            positions=positions,
+            num_input_tokens=slots.numel(),
+            num_actual_reqs=1,
+            num_actual_tokens=6,
+        )
+        builder._build_cache_slots(common, req)
+        expected = slots.cpu() if ratio == 1 else torch.tensor([-1, 63, -1, 64, -1, -1, -1, -1])
+        torch.testing.assert_close(req.flat_slot_mapping.cpu(), expected.to(dtype))
+        torch.testing.assert_close(req.slot_mapping.cpu(), addresses(expected, page))

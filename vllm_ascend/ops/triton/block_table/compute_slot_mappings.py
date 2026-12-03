@@ -17,10 +17,15 @@ def _store_group_layouts(layouts, offset, slot_ids, positions, mask, COUNT: tl.c
     for i in tl.static_range(COUNT):
         descriptor = layouts + 3 * i
         flags = tl.load(descriptor + 2).to(tl.int32)
-        if flags != 0:
+        if flags > 0:
             coordinates = _load_ptr(descriptor, tl.int32)
             flat = _load_ptr(descriptor + 1, tl.int64)
             _store_packed(coordinates, flat, offset, slot_ids, positions, (flags - 1) >> 1, (flags - 1) & 1, mask)
+        elif flags < 0:
+            coordinates = _load_ptr(descriptor, tl.int32)
+            flat = _load_ptr(descriptor + 1, tl.int32)
+            layout = -flags - 1
+            _store_packed(coordinates, flat, offset, slot_ids, positions, layout >> 1, layout & 1, mask)
 
 
 @triton.jit(do_not_specialize=["packed_rows"])

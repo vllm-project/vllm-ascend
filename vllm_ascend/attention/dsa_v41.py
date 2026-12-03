@@ -68,6 +68,7 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 V41_METADATA_BUFFER_SIZE = 1024
+FLASHMLA_FP4_ROW_BYTES = 288
 
 
 @eager_break_during_capture
@@ -933,7 +934,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         compressor_reqs = max_reqs if build_compressor_metadata else 0
         self._slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
         self._slot_mapping_2d = torch.full((max_tokens, 2), -1, dtype=torch.int32, device=device)
-        self._flat_slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
+        # Match the writer's physical ABI, including specs without cache_dtype_str.
+        native_long = (
+            self._cache_kind == "long_kv"
+            and kv_cache_spec.head_size == FLASHMLA_FP4_ROW_BYTES
+            and kv_cache_spec.dtype == torch.uint8
+        )
+        self._flat_slot_mapping = torch.full(
+            (max_tokens,), -1, dtype=torch.int32 if native_long else torch.int64, device=device
+        )
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._max_tokens = max_tokens
         self._dspark_swa_indices = None
@@ -1196,6 +1205,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # group owns a distinct mapping buffer.
             slot_key = f"slot:coordinates:c{req.compress_ratio}:b{req.storage_block_size}"
             flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}"
+            if self._flat_slot_mapping.dtype == torch.int32:
+                # An unbound index builder may have published an int64 view first.
+                slot_key += ":i32"
+                flat_slot_key += ":i32"
             prepared_slots = self.common_v41_metadata.get(slot_key)
             prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
             produced = getattr(self, "_producer_slots", None)
