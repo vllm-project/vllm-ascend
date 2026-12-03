@@ -238,15 +238,31 @@ def test_the_cast_travels_from_the_quant_method_to_the_receive_buffers():
         assert communicator._destination_cast_kwargs(destination) == spec.cast_kwargs()
 
 
-def test_every_layer_must_agree_with_the_shared_receive_buffers():
-    """One buffer set serves every layer, so a layer cast differently cannot work."""
-    spec = NzCastSpec(customize_dtype=torch.float8_e4m3fn)
-    expert_buffer = [EplbExpertTensorList([MagicMock()], spec)]
-    divergent_layer = [EplbExpertTensorList([MagicMock()])]
+def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
+    """Only the layers sharing the first layer's expert layout can reuse its buffer.
 
-    with pytest.raises(ValueError, match="NZ cast layout has to match"):
-        AscendGlooEplbCommunicator(
-            cpu_group=MagicMock(),
-            expert_buffer=expert_buffer,
-            all_expert_weights=[divergent_layer],
-        )
+    A model mixing quantization formats exports views of other shapes, and a layer cast with other parameters also
+    needs its buffer to carry that cast.
+    """
+    spec = NzCastSpec(customize_dtype=torch.float8_e4m3fn)
+    packed_spec = NzCastSpec(customize_dtype=torch.bfloat16)
+    shared = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)], spec)]
+    same_layout_layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)], spec)]
+    # An int4-packed layer keeps per-channel scales and adds scale_bias views.
+    packed_layer = [
+        EplbExpertTensorList([torch.ones(2, 2, dtype=torch.int8) for _ in range(2)], packed_spec),
+        EplbExpertTensorList([torch.ones(4, 1) for _ in range(2)]),
+    ]
+
+    communicator = AscendGlooEplbCommunicator(
+        cpu_group=MagicMock(),
+        expert_buffer=shared,
+        all_expert_weights=[same_layout_layer, packed_layer],
+    )
+
+    assert communicator.expert_buffer_for_layer(0) is shared
+    packed = communicator.expert_buffer_for_layer(1)
+    assert packed is not shared
+    assert [tuple(tensor.shape) for tensor in packed[0]] == [(2, 2), (2, 2)]
+    assert packed[0].nz_cast_spec is packed_spec
+    assert communicator._destination_cast_kwargs(packed[0][1]) == packed_spec.cast_kwargs()

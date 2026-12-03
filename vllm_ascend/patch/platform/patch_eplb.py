@@ -357,8 +357,8 @@ def _wrap_communicator_factory(original_factory):
                 cpu_group=bound.arguments["group_coordinator"].cpu_group,
                 # Host staging has to rebuild an NZ source for each receive
                 # destination, which needs the cast behind the buffer it
-                # receives into. The weights come along to validate that every
-                # layer agrees with those shared buffers.
+                # receives into. The weights come along so that layers of
+                # another expert layout get their own receive buffer.
                 expert_buffer=bound.arguments["expert_buffer"],
                 all_expert_weights=bound.arguments["expert_weights"],
             )
@@ -656,7 +656,7 @@ def _wrap_async_worker(original_worker):
                         "old_layer_indices": old_mapping[layer_idx],
                         "new_layer_indices": new_mapping[layer_idx],
                         "expert_weights": model_state.model.expert_weights[layer_idx],
-                        "expert_weights_buffer": model_state.expert_buffer,
+                        "expert_weights_buffer": model_state.communicator.expert_buffer_for_layer(layer_idx),
                         "communicator": model_state.communicator,
                         "ep_group": eplb_group,
                         "is_profile": is_profile,
@@ -767,7 +767,7 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
         assert result.new_logical_replica_count is not None
         _eplb_state.move_from_buffer(
             expert_weights=model_state.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=model_state.expert_buffer,
+            expert_weights_buffers=model_state.communicator.expert_buffer_for_layer(result.layer_idx),
             transfer_metadata=result.transfer_metadata,
             new_indices=result.new_physical_to_logical_map.numpy(),
             ep_rank=ep_rank,
