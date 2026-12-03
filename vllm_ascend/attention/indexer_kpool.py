@@ -966,8 +966,6 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         q_values = None
         weights = None
         if compute_topk:
-            if isinstance(q_c, tuple):
-                raise TypeError("GLM KPool backend requires an unquantized q_c tensor.")
             # Under TP row sharding only the rank's slice of the query
             # projections is scored; the cache writes below still consume the
             # full batch hidden states.
@@ -975,8 +973,35 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             row_start, row_stop = 0, num_tokens
             if row_shard is not None:
                 row_start, row_stop = row_shard.start, row_shard.stop
-            q_values = self.wq_b(q_c[row_start:row_stop])[0].view(row_stop - row_start, self.n_head, self.head_dim)
-            weights = F.linear(hidden[row_start:row_stop].float(), self._head_weight_f32).to(q_values.dtype)
+            if isinstance(q_c, tuple):
+                # QMLAP returns (fp8 qr, E8M0 per-32 scales). Consume the pair
+                # with the MXFP8 copy of wq_b prepared at QMLAP init instead of
+                # dequantizing the QR output with elementwise glue.
+                q_t, q_scale = q_c
+                w_fp8 = getattr(self, "_qmlap_wq_b_fp8", None)
+                w_scale = getattr(self, "_qmlap_wq_b_scale", None)
+                if w_fp8 is None or w_scale is None:
+                    raise TypeError("QMLAP tuple q_c requires the MXFP8 wq_b.")
+                q_ml = q_t[row_start:row_stop]
+                s_ml = q_scale.reshape(q_t.shape[0], -1, 2)[row_start:row_stop]
+                q_li = torch_npu.npu_quant_matmul(
+                    q_ml,
+                    w_fp8,
+                    w_scale,
+                    scale_dtype=torch_npu.float8_e8m0fnu,
+                    pertoken_scale=s_ml,
+                    pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                    group_sizes=[1, 1, getattr(self, "_qmlap_wq_b_group_size", 32)],
+                    output_dtype=torch.bfloat16,
+                )
+                q_values = q_li.view(row_stop - row_start, self.n_head, self.head_dim)
+            else:
+                q_values = self.wq_b(q_c[row_start:row_stop])[0].view(
+                    row_stop - row_start, self.n_head, self.head_dim
+                )
+            weights = F.linear(
+                hidden[row_start:row_stop].float(), self._head_weight_f32
+            ).to(q_values.dtype)
             weights = weights * (self.softmax_scale * self.n_head**-0.5)
 
         indexer_cache, *scale_caches = self._bound_caches(self.k_cache)

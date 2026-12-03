@@ -958,23 +958,38 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 bias=None,
                 output_dtype=hidden_states.dtype,
             )
+            qmlap_weight = getattr(self, "_qmlap_wq_b_fp8", None)
+            qmlap_scale = getattr(self, "_qmlap_wq_b_scale", None)
             if q_c_tensor.dtype == torch.float8_e4m3fn:
                 if q_c_scale.dim() == 2:
                     q_c_scale = q_c_scale.view(q_c_scale.shape[0], -1, 2)
+                if qmlap_weight is not None and qmlap_scale is not None:
+                    group_size = getattr(self, "_qmlap_wq_b_group_size", 32)
+                else:
+                    group_size = getattr(self.wq_b.quant_method.quant_method, "group_size", 32)
                 quant_matmul_kwargs.update(
                     scale_dtype=torch_npu.float8_e8m0fnu,
                     pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-                    group_sizes=[1, 1, getattr(self.wq_b.quant_method.quant_method, "group_size", 32)],
+                    group_sizes=[1, 1, group_size],
                 )
             elif q_c_scale.dim() > 1 and q_c_scale.shape[-1] == 1:
                 q_c_scale = q_c_scale.squeeze(dim=-1)
-            q_li = torch_npu.npu_quant_matmul(
-                q_c_tensor,
-                self.wq_b.weight,
-                self.wq_b.weight_scale,
-                pertoken_scale=q_c_scale,
-                **quant_matmul_kwargs,
-            )
+            if qmlap_weight is not None and qmlap_scale is not None:
+                q_li = torch_npu.npu_quant_matmul(
+                    q_c_tensor,
+                    qmlap_weight,
+                    qmlap_scale,
+                    pertoken_scale=q_c_scale,
+                    **quant_matmul_kwargs,
+                )
+            else:
+                q_li = torch_npu.npu_quant_matmul(
+                    q_c_tensor,
+                    self.wq_b.weight,
+                    self.wq_b.weight_scale,
+                    pertoken_scale=q_c_scale,
+                    **quant_matmul_kwargs,
+                )
         else:
             q_li, _ = self.wq_b(q_c)
         q_li = q_li.view(-1, self.n_head, self.head_dim)
