@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Regression tests for the dynamic speculative-decoding schedule helpers."""
 
+import ast
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -18,8 +20,10 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
+import vllm_ascend.ops.triton.spec_decode.dflash_candidate_sampler as dflash_cand_mod
 import vllm_ascend.worker.v2.spec_decode.dflash.aclgraph as dflash_aclgraph_mod
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as ascend_dflash_mod
+import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as ascend_dflash2_mod
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as ascend_dspark_mod
 from vllm_ascend.models.qwen3_dflash2 import _score_edges
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -430,12 +434,16 @@ def test_dflash2_narrowed_score_and_generate_draft(monkeypatch, sample_from_anch
     )
     torch.testing.assert_close(narrow_scores, expected_scores)
 
-    # Narrowed _generate_draft updates conv block size, runs narrowed sampler, and slices adaptive scores.
-    spec.sample_indices = torch.arange(num_reqs * narrow_steps, dtype=torch.int64)
-    spec.sample_idx_mapping = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+    # Narrowed and full-width dynamic-SD _generate_draft both update conv block size and
+    # route through _sample_candidates_narrowed so both Triton kernels compile once at startup.
+    spec.sample_indices = torch.arange(num_reqs * max_steps, dtype=torch.int64)
+    spec.sample_idx_mapping = torch.arange(num_reqs, dtype=torch.int64).repeat_interleave(max_steps)
     spec.candidate_sampler = SimpleNamespace(scores=torch.zeros(4, max_steps, top_k))
-    spec._run_model = lambda *a: torch.randn(num_reqs * narrow_q, rank)
-    spec.model.compute_candidates = lambda h: (cand_ids.reshape(-1, top_k), unary.reshape(-1, top_k))
+    spec._run_model = lambda nt, *a: torch.randn(nt, rank)
+    spec.model.compute_candidates = lambda h: (
+        torch.zeros((h.shape[0], top_k), dtype=torch.int64),
+        torch.zeros((h.shape[0], top_k), dtype=torch.float32),
+    )
     narrowed_calls: list[tuple[int, int]] = []
     spec._sample_candidates_narrowed = lambda c, s, nr, ns: narrowed_calls.append((nr, ns))
     spec.acceptance_estimator = SimpleNamespace(num_speculative_steps=max_steps)
@@ -443,21 +451,38 @@ def test_dflash2_narrowed_score_and_generate_draft(monkeypatch, sample_from_anch
     spec._maybe_predict_acceptance = lambda sc, idx, col: adaptive_calls.append(
         (sc.shape[0], col.shape[0], spec.acceptance_estimator.num_speculative_steps)
     )
-    with spec._draft_block_width(narrow_steps):
-        spec._generate_draft(num_reqs, num_reqs * narrow_q, None, None, None)
-    assert block_sizes == [narrow_q]
-    assert narrowed_calls == [(num_reqs, narrow_steps)]
-    assert adaptive_calls == [(num_reqs * narrow_steps, num_reqs * narrow_steps, narrow_steps)]
-    assert spec.acceptance_estimator.num_speculative_steps == max_steps
-
-    # Full-width pass still resets conv block size and delegates to upstream DFlash2Speculator._generate_draft.
     super_called: list[int] = []
     monkeypatch.setattr(
         DFlash2Speculator,
         "_generate_draft",
         lambda self, *a: super_called.append(self.num_speculative_steps),
     )
+
+    with spec._draft_block_width(narrow_steps):
+        spec._generate_draft(num_reqs, num_reqs * narrow_q, None, None, None)
+    assert block_sizes == [narrow_q]
+    assert narrowed_calls == [(num_reqs, narrow_steps)]
+    assert adaptive_calls == [(num_reqs * narrow_steps, num_reqs * narrow_steps, narrow_steps)]
+    assert spec.acceptance_estimator.num_speculative_steps == max_steps
+    assert super_called == []
+
+    # Dynamic-SD full-width pass (startup warmup / max-K serving) stays on _sample_candidates_narrowed.
     spec._generate_draft(num_reqs, num_reqs * max_q, None, None, None)
+    assert block_sizes == [narrow_q, max_q]
+    assert narrowed_calls == [(num_reqs, narrow_steps), (num_reqs, max_steps)]
+    assert adaptive_calls[-1] == (num_reqs * max_steps, num_reqs * max_steps, max_steps)
+    assert super_called == []
+
+    # Static-SD DFlash2 delegates unchanged to upstream DFlash2Speculator._generate_draft.
+    static_spec = _make_dynamic_speculator(
+        AscendDFlash2Speculator,
+        max_steps=max_steps,
+        max_num_reqs=4,
+        schedule=None,
+        sample_from_anchor=sample_from_anchor,
+        model=SimpleNamespace(model=inner_model),
+    )
+    static_spec._generate_draft(num_reqs, num_reqs * max_q, None, None, None)
     assert block_sizes == [narrow_q, max_q]
     assert super_called == [max_steps]
 
@@ -546,3 +571,164 @@ def test_draft_block_width_syncs_estimator_and_watermarker(num_reqs: int) -> Non
         raise RuntimeError("restore-check")
     assert spec.acceptance_estimator.num_speculative_steps == max_steps
     assert spec.draft_watermarker.num_speculative_steps == max_steps
+
+
+def test_dflash_candidate_sampler_specialization_contract() -> None:
+    """Verify Triton constexpr naming, do_not_specialize, and pointer alignment controls."""
+    repo_root = Path(__file__).resolve().parents[3]
+    op_path = repo_root / "vllm_ascend/ops/triton/spec_decode/dflash_candidate_sampler.py"
+    tree = ast.parse(op_path.read_text(encoding="utf-8"))
+    kernels = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    expected_specs = {
+        "_selector_walk_kernel_ascend": (
+            {"BLOCK_K", "SAMPLE_PROBABILISTIC", "USE_FP64"},
+            {"num_steps", "top_k", "tokens_stride"},
+        ),
+        "_cache_draft_logits_kernel_ascend": (
+            {"BLOCK_K"},
+            {"draft_logits_stride_0", "draft_logits_stride_1", "num_steps", "cache_steps", "top_k"},
+        ),
+    }
+    for kernel_name, (expected_constexprs, expected_dns) in expected_specs.items():
+        node = kernels[kernel_name]
+        args = {arg.arg: arg for arg in node.args.args}
+        constexprs = {
+            name
+            for name, arg in args.items()
+            if arg.annotation is not None and ast.unparse(arg.annotation) == "tl.constexpr"
+        }
+        assert constexprs == expected_constexprs
+        assert all(name == name.upper() for name in constexprs)
+        decorator = node.decorator_list[0]
+        assert isinstance(decorator, ast.Call)
+        kw_map = {kw.arg: ast.literal_eval(kw.value) for kw in decorator.keywords if kw.arg is not None}
+        assert expected_dns <= set(kw_map["do_not_specialize"])
+        ptr_args = {name for name in args if name.endswith("_ptr")}
+        assert ptr_args == set(kw_map["do_not_specialize_on_alignment"])
+        for name in expected_dns:
+            assert args[name].annotation is None
+
+        runtime_kernel = getattr(dflash_cand_mod, kernel_name)
+        if hasattr(runtime_kernel, "params"):
+            params = {p.name: p for p in runtime_kernel.params}
+            assert {n for n, p in params.items() if p.is_constexpr} == expected_constexprs
+            for name in expected_dns:
+                assert params[name].do_not_specialize
+            for name in ptr_args:
+                assert params[name].do_not_specialize_on_alignment
+
+    # Verify worker module re-exports the extracted walk kernel and does not define inline cache kernels.
+    assert ascend_dflash2_mod._selector_walk_kernel_ascend is dflash_cand_mod._selector_walk_kernel_ascend
+    assert not hasattr(ascend_dflash2_mod, "_cache_draft_logits_kernel_ascend")
+    assert not hasattr(dflash_cand_mod, "selector_walk")
+    assert not hasattr(dflash_cand_mod, "cache_draft_logits")
+
+
+def test_dflash_candidate_sampler_wrapper_validation_and_dispatch(monkeypatch) -> None:
+    """Verify wrapper input validation, empty-batch no-op, and speculator launch wiring."""
+    max_reqs, num_reqs, max_steps, num_steps, top_k, vocab = 4, 2, 7, 3, 5, 32
+    cand_ids = torch.zeros((num_reqs, num_steps, top_k), dtype=torch.int64)
+    scores = torch.zeros((num_reqs, num_steps, top_k, top_k), dtype=torch.float32)
+    sample_pos = torch.arange(max_reqs * max_steps, dtype=torch.int64)
+    idx_mapping = torch.arange(num_reqs, dtype=torch.int32).repeat_interleave(num_steps)
+    temperature = torch.zeros(max_reqs, dtype=torch.float32)
+    seeds = torch.zeros(max_reqs, dtype=torch.int64)
+    draft_tokens = torch.full((max_reqs, max_steps), -1, dtype=torch.int64)
+    realized = torch.zeros((max_reqs, max_steps, top_k), dtype=torch.float32)
+    cached_ids = torch.zeros((max_reqs, max_steps, top_k), dtype=torch.int64)
+    draft_logits = torch.full((max_reqs, max_steps, vocab), -float("inf"), dtype=torch.float32)
+    row_mapping = torch.arange(max_reqs, dtype=torch.int32)
+
+    base_kw: dict[str, Any] = dict(
+        candidate_ids=cand_ids,
+        scores=scores,
+        sample_pos=sample_pos,
+        idx_mapping=idx_mapping,
+        temperature=temperature,
+        seeds=seeds,
+        draft_tokens=draft_tokens,
+        realized_scores=realized,
+        num_reqs=num_reqs,
+        num_steps=num_steps,
+        top_k=top_k,
+        cached_candidate_ids=cached_ids,
+        cache_steps=max_steps,
+        draft_logits=draft_logits,
+        draft_logits_row_mapping=row_mapping,
+        use_fp64=False,
+    )
+
+    # Validation guards reject bool scalars, invalid bounds, fp64, bad dtypes, and non-contiguous outputs.
+    for overrides, pattern in (
+        ({"num_steps": True}, "num_steps must be an integer"),
+        ({"num_reqs": -1}, "num_reqs must be >= 0"),
+        ({"num_steps": 0}, "num_steps must be >= 1"),
+        ({"top_k": 0}, "top_k must be >= 1"),
+        ({"use_fp64": True}, "fp64 gumbel is not supported on NPU"),
+        ({"candidate_ids": cand_ids.to(torch.int16)}, "candidate_ids dtype"),
+        ({"seeds": seeds.to(torch.int32)}, "seeds dtype"),
+        ({"draft_tokens": draft_tokens[:, ::2]}, "2-D draft_tokens"),
+        ({"realized_scores": realized.transpose(0, 1)}, "realized_scores must be contiguous"),
+        ({"draft_logits": None, "draft_logits_row_mapping": row_mapping}, "draft_logits_row_mapping requires"),
+        ({"cached_candidate_ids": None}, "cached_candidate_ids and cache_steps are required"),
+        ({"cache_steps": num_steps - 1}, "cache_steps must be >= 3"),
+        ({"draft_logits": draft_logits.to(torch.float16)}, "realized_scores dtype"),
+        ({"cached_candidate_ids": cached_ids.transpose(0, 1)}, "cached_candidate_ids must be contiguous"),
+    ):
+        kw = dict(base_kw)
+        kw.update(overrides)
+        with pytest.raises(ValueError, match=pattern):
+            dflash_cand_mod.sample_dflash_candidates(**kw)
+
+    launches: list[tuple[str, tuple[int, ...], dict[str, Any]]] = []
+
+    def _recorder(name: str) -> Any:
+        class _Rec:
+            def __getitem__(self, grid: tuple[int, ...]) -> Any:
+                def _call(*args: Any, **kwargs: Any) -> None:
+                    launches.append((name, grid, {"args": args, **kwargs}))
+
+                return _call
+
+        return _Rec()
+
+    monkeypatch.setattr(dflash_cand_mod, "_selector_walk_kernel_ascend", _recorder("walk"))
+    monkeypatch.setattr(dflash_cand_mod, "_cache_draft_logits_kernel_ascend", _recorder("cache"))
+
+    # Empty batch (num_reqs == 0) is a validated no-op.
+    dflash_cand_mod.sample_dflash_candidates(**{**base_kw, "num_reqs": 0})
+    assert launches == []
+
+    # Speculator _sample_candidates_narrowed dispatches through sample_dflash_candidates with expected launch metadata.
+    spec = _make_dynamic_speculator(
+        AscendDFlash2Speculator, max_steps=max_steps, max_num_reqs=max_reqs, schedule=[(1, 4, max_steps)]
+    )
+    spec.top_k = top_k
+    spec.sample_pos = sample_pos
+    spec.sample_idx_mapping = idx_mapping
+    spec.temperature = temperature
+    spec.seeds = seeds
+    spec.use_fp64_gumbel = False
+    spec.candidate_sampler = SimpleNamespace(scores=realized, cached_candidate_ids=cached_ids, num_steps=max_steps)
+    spec.draft_logits = SimpleNamespace(values=draft_logits, row_mapping=row_mapping)
+    spec._sample_candidates_narrowed(cand_ids, scores, num_reqs, num_steps)
+
+    assert [name for name, _, _ in launches] == ["walk", "cache"]
+    assert launches[0][1] == (num_reqs,)
+    assert launches[0][2]["BLOCK_K"] == 8
+    assert launches[0][2]["SAMPLE_PROBABILISTIC"] is True
+    assert launches[0][2]["tokens_stride"] == max_steps
+    assert launches[0][2]["num_steps"] == num_steps
+    assert launches[1][1] == (num_reqs * num_steps,)
+    assert launches[1][2]["BLOCK_K"] == 8
+    assert launches[1][2]["cache_steps"] == max_steps
+    assert launches[1][2]["num_steps"] == num_steps
+    assert launches[1][2]["args"][5] is row_mapping
+
+    # Greedy path (draft_logits=None) runs only _selector_walk_kernel_ascend with SAMPLE_PROBABILISTIC=False.
+    launches.clear()
+    spec.draft_logits = None
+    spec._sample_candidates_narrowed(cand_ids, scores, num_reqs, num_steps)
+    assert [name for name, _, _ in launches] == ["walk"]
+    assert launches[0][2]["SAMPLE_PROBABILISTIC"] is False

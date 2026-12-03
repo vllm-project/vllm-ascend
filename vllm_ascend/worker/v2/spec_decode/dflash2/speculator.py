@@ -20,135 +20,17 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
-from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
-from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
+from vllm_ascend.ops.triton.spec_decode.dflash_candidate_sampler import (
+    _selector_walk_kernel_ascend,
+    sample_dflash_candidates,
+)
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
 
-
-@triton.jit
-def _selector_walk_kernel_ascend(
-    scores_ptr,
-    candidate_ptr,
-    sample_pos_ptr,
-    req_state_ptr,
-    temperature_ptr,
-    seeds_ptr,
-    tokens_ptr,
-    realized_scores_ptr,
-    num_steps: tl.constexpr,
-    top_k: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    SAMPLE_PROBABILISTIC: tl.constexpr,
-    USE_FP64: tl.constexpr,
-    tokens_stride: tl.constexpr = 0,
-):
-    """Ascend variant of upstream ``_selector_walk_kernel``.
-
-    The upstream stable ``log1p(-u)`` helper avoids libdevice log1p and
-    preserves the positive Gumbel tail for small uniform draws.
-    The signature mirrors upstream so the shared ``CandidateSampler`` can
-    call it unmodified:
-    ``SAMPLE_PROBABILISTIC`` gates greedy vs. probabilistic, and ``USE_FP64``
-    is rejected via ``tl.static_assert`` (NPU Triton has no fp64
-    philox/rand path), matching the other vllm_ascend gumbel kernels.
-    ``tokens_stride`` defaults to ``0`` (interpreted as ``num_steps``) for
-    backward compatibility with upstream full-width callers and accepts the
-    full ``draft_tokens.stride(0)`` when narrowed under dynamic SD.
-    """
-    tl.static_assert(not USE_FP64, "fp64 gumbel is not supported on NPU")
-    row = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK_K)
-    mask = offsets < top_k
-    req_state = tl.load(req_state_ptr + row * num_steps)
-    valid = req_state >= 0
-    temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
-    seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
-    # Match upstream: a non-probabilistic draft is always greedy, regardless
-    # of the request temperature
-    effective_temp = temperature if SAMPLE_PROBABILISTIC else 0.0
-    row_stride = tokens_stride if tokens_stride > 0 else num_steps
-    previous = 0
-    for step in range(num_steps):
-        flat = row * num_steps + step
-        score_base = (flat * top_k + previous) * top_k
-        scores = tl.load(
-            scores_ptr + score_base + offsets,
-            mask=mask & valid,
-            other=float("-inf"),
-        ).to(tl.float32)
-        candidate_base = flat * top_k
-        candidates = tl.load(
-            candidate_ptr + candidate_base + offsets,
-            mask=mask & valid,
-            other=0,
-        )
-
-        if effective_temp == 0.0:
-            # torch.argmax picks the first NaN even when another candidate is +inf.
-            is_nan = scores != scores
-            choice_scores = tl.where(tl.max(is_nan.to(tl.int32), axis=0) != 0, is_nan.to(tl.float32), scores)
-        else:
-            # Verification uses a probability-ratio test, so draft and target
-            # draws must use independent noise streams, as in Ascend's sampler.
-            position = tl.load(sample_pos_ptr + flat) - 1 + _DRAFT_NOISE_SALT
-            # Int32 offsets select the 32-bit Philox counter path, which
-            # consumes both halves of the seed.
-            step_seed = spec_step_seed(seed, step)
-            gumbel_seed = tl.randint(step_seed, position.to(tl.int32))
-            uniform = tl_rand32(gumbel_seed, candidates.to(tl.int32), includes_zero=False)
-            noise = -tl.log(-_log1p_neg_stable(uniform))
-            sampled_scores = scores / effective_temp + noise
-            # An all-NaN proposal ties at -inf and selects the first candidate.
-            choice_scores = tl.where(sampled_scores == sampled_scores, sampled_scores, -float("inf"))
-
-        _, index = tl.max(tl.where(mask, choice_scores, -float("inf")), axis=0, return_indices=True)
-        tl.store(
-            realized_scores_ptr + candidate_base + offsets,
-            scores,
-            mask=mask & valid,
-        )
-        token = tl.load(candidate_ptr + candidate_base + index, mask=valid, other=0)
-        tl.store(tokens_ptr + row * row_stride + step, token, mask=valid)
-        previous = index
-
-
-@triton.jit
-def _cache_draft_logits_kernel_ascend(
-    draft_logits_ptr,
-    cached_candidate_ptr,
-    candidate_ptr,
-    scores_ptr,
-    req_state_ptr,
-    draft_logits_row_mapping_ptr,
-    draft_logits_stride_0,
-    draft_logits_stride_1,
-    num_steps: tl.constexpr,
-    cache_steps: tl.constexpr,
-    top_k: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """Scatter narrowed DFlash2 candidate scores into full-width draft-logits cache rows."""
-    flat = tl.program_id(0)
-    req_state = tl.load(req_state_ptr + flat)
-    step = flat % num_steps
-    offsets = tl.arange(0, BLOCK_K)
-    row = draft_logits_row(req_state, draft_logits_row_mapping_ptr)
-    mask = (row >= 0) & (offsets < top_k)
-    candidate_base = flat * top_k
-    # Keep full-width cache rows so a later wider pass clears every cached entry.
-    cache_base = (row * cache_steps + step) * top_k
-    old_token_ids = tl.load(cached_candidate_ptr + cache_base + offsets, mask=mask)
-    logits_base = draft_logits_ptr + row * draft_logits_stride_0 + step * draft_logits_stride_1
-    tl.store(logits_base + old_token_ids, -float("inf"), mask=mask)
-    token_ids = tl.load(candidate_ptr + candidate_base + offsets, mask=mask)
-    scores = tl.load(scores_ptr + candidate_base + offsets, mask=mask)
-    tl.store(logits_base + token_ids, scores, mask=mask)
-    tl.store(cached_candidate_ptr + cache_base + offsets, token_ids, mask=mask)
+__all__ = ["AscendDFlash2Speculator", "_selector_walk_kernel_ascend"]
 
 
 class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
@@ -205,44 +87,25 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
         num_reqs: int,
         num_steps: int,
     ) -> None:
-        candidate_ids = candidate_ids.contiguous()
-        sample_pos = self.sample_pos.contiguous()
-        idx_mapping = self.sample_idx_mapping.contiguous()
-        block_k = triton.next_power_of_2(self.top_k)
         draft_tokens = getattr(self, "_full_draft_tokens", self.draft_tokens)
-        _selector_walk_kernel_ascend[(num_reqs,)](
-            scores.contiguous(),
-            candidate_ids,
-            sample_pos,
-            idx_mapping,
-            self.temperature,
-            self.seeds,
-            draft_tokens,
-            self.candidate_sampler.scores,
+        sample_dflash_candidates(
+            candidate_ids=candidate_ids,
+            scores=scores,
+            sample_pos=self.sample_pos,
+            idx_mapping=self.sample_idx_mapping,
+            temperature=self.temperature,
+            seeds=self.seeds,
+            draft_tokens=draft_tokens,
+            realized_scores=self.candidate_sampler.scores,
+            num_reqs=num_reqs,
             num_steps=num_steps,
             top_k=self.top_k,
-            BLOCK_K=block_k,
-            SAMPLE_PROBABILISTIC=self.draft_logits is not None,
-            USE_FP64=self.use_fp64_gumbel,
-            tokens_stride=draft_tokens.stride(0),
-            num_warps=1,
+            cached_candidate_ids=self.candidate_sampler.cached_candidate_ids,
+            cache_steps=self.candidate_sampler.num_steps,
+            draft_logits=self.draft_logits.values if self.draft_logits is not None else None,
+            draft_logits_row_mapping=self.draft_logits.row_mapping if self.draft_logits is not None else None,
+            use_fp64=self.use_fp64_gumbel,
         )
-        if self.draft_logits is not None:
-            _cache_draft_logits_kernel_ascend[(num_reqs * num_steps,)](
-                self.draft_logits.values,
-                self.candidate_sampler.cached_candidate_ids,
-                candidate_ids,
-                self.candidate_sampler.scores,
-                idx_mapping,
-                self.draft_logits.row_mapping,
-                self.draft_logits.values.stride(0),
-                self.draft_logits.values.stride(1),
-                num_steps=num_steps,
-                cache_steps=self.candidate_sampler.num_steps,
-                top_k=self.top_k,
-                BLOCK_K=block_k,
-                num_warps=1,
-            )
 
     def _generate_draft(
         self,
@@ -253,16 +116,7 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
-        num_steps = self.num_speculative_steps
-        if self._can_narrow_draft_block():
-            # Record the active block width inside each FULL graph so one
-            # compiled DFlash2 backbone serves every dynamic-SD width.
-            inner_model = getattr(self.model, "model", None)
-            set_block_size = getattr(inner_model, "set_draft_block_size", None)
-            if set_block_size is not None:
-                set_block_size(self._query_len_for_steps(num_steps))
-        max_steps = getattr(self, "_max_speculative_steps", num_steps)
-        if num_steps == max_steps:
+        if not self._can_narrow_draft_block():
             super()._generate_draft(
                 num_reqs,
                 num_tokens_padded,
@@ -272,6 +126,16 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
                 cudagraph_runtime_mode,
             )
             return
+        num_steps = self.num_speculative_steps
+        # Record the active block width inside each FULL graph so one
+        # compiled DFlash2 backbone serves every dynamic-SD width, and route
+        # all dynamic-SD widths (including startup warmup at max_steps)
+        # through sample_dflash_candidates so both kernels compile once at
+        # startup.
+        inner_model = getattr(self.model, "model", None)
+        set_block_size = getattr(inner_model, "set_draft_block_size", None)
+        if set_block_size is not None:
+            set_block_size(self._query_len_for_steps(num_steps))
         last_hidden_states = self._run_model(
             num_tokens_padded,
             attn_metadata,
