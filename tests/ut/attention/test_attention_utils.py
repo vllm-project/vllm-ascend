@@ -142,6 +142,15 @@ def test_select_seq_lens_cross_attention_uses_npu_seq_lens() -> None:
     assert seq_lens is NPU_SEQ_LENS
 
 
+def test_kimi_dspark_device_lengths_without_cpu_mirror() -> None:
+    common = _common_attn_metadata()
+    common._seq_lens_cpu = common.seq_lens_cpu = None
+    # A meta tensor rejects a D2H copy, including one whose result gets discarded.
+    common.seq_lens = torch.empty(NUM_REQS, dtype=torch.int32, device="meta")
+    selected = _select_seq_lens(common, None, _spec_config("dspark", True), _vllm_config("kimi_k31"))
+    assert selected is common.seq_lens
+
+
 def test_get_or_register_attention_buffer() -> None:
     module_a = torch.nn.Module()
     module_b = torch.nn.Module()

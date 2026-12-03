@@ -919,11 +919,15 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
-
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        spec_decode = bool(draft_tokens) and not batch_req_state.has_prefill and self.adaptive_verification is None
+        idx_mapping = (
+            self.input_buffers.spec_decode_input("idx_mapping", idx_mapping_np)
+            if spec_decode
+            else async_copy_to_gpu(idx_mapping_np, device=self.device)
+        )
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -935,17 +939,7 @@ class NPUModelRunner(GPUModelRunner):
                 ],
                 dtype=np.int32,
             )
-        attn_state = build_attn_state(
-            self.vllm_config,
-            self.input_buffers.seq_lens_np,
-            num_reqs,
-            num_scheduled_tokens_np,
-            num_valid_tokens,
-            kv_cache_config=self.kv_cache_config,
-        )
-
         # Get the number of draft tokens for each request.
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
         if not draft_tokens:
             # No draft token scheduled (common case).
@@ -968,7 +962,6 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -1004,7 +997,17 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if spec_decode and np.array_equal(query_start_loc_np[: num_reqs + 1], cu_num_logits_np):
+            # One logit per query token during ordinary spec verification.
+            # Keep cu_num_logits immutable for deferred sampling. Refresh the
+            # graph-bound query buffer even when dummy runs have overwritten it.
+            offsets = self.input_buffers.spec_decode_input("offsets", query_start_loc_np)
+            query_start_loc.copy_(offsets)
+            cu_num_logits = offsets[: num_reqs + 1]
+        else:
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+            if draft_tokens and not adaptive_verification_active:
+                cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
         if adaptive_verification_active:
             cu_num_logits, query_start_loc, total_num_draft_tokens = adaptive_verification_manager.reallocate_drafts(
@@ -1062,6 +1065,18 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        # prepare_pos_seq_lens uses the rejection-corrected device counters.
+        # Submit input preparation before waiting on their host mirror for FIA.
+        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        attn_state = build_attn_state(
+            self.vllm_config,
+            self.input_buffers.seq_lens_np,
+            num_reqs,
+            num_scheduled_tokens_upper_bound,
+            num_valid_tokens,
+            kv_cache_config=self.kv_cache_config,
+        )
+
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 

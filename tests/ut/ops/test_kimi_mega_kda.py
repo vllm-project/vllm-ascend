@@ -438,6 +438,23 @@ def test_tracker_no_draft_decode_then_verify_uses_previous_accepted_count(runtim
     assert tracker.update(slots, torch.tensor([1, 22]), ~prefill, ~no_spec).tolist() == [1, 0]
 
 
+def test_fia_padding_caps_existing_offsets_without_host_upload(runtime, monkeypatch):
+    _definitions("vllm_ascend/ops/gdn_attn_builder.py", {"_remove_spec_graph_padding_queries"}, runtime)
+    offsets = torch.tensor([0, 8, 16, 24], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=3,
+        seq_lens_cpu_upper_bound=torch.tensor([12, 0, 0]),
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets.clone(),
+        replace=lambda **fields: SimpleNamespace(**fields),
+    )
+    monkeypatch.setattr(torch.Tensor, "to", MagicMock(side_effect=AssertionError("unexpected offset upload")))
+    normalized = runtime["_remove_spec_graph_padding_queries"](common, torch.tensor([7, -1, -1]))
+    assert normalized.num_actual_tokens == 8
+    assert normalized.query_start_loc.tolist() == normalized.query_start_loc_cpu.tolist() == [0, 8, 8, 8]
+    assert common.query_start_loc.tolist() == common.query_start_loc_cpu.tolist() == [0, 8, 16, 24]
+
+
 @pytest.mark.parametrize("graph_batch", [2, 4])
 def test_builder_uses_bound_capacity_and_resets_folded_prefill(runtime, graph_batch):
     class BaseBuilder:
@@ -449,18 +466,17 @@ def test_builder_uses_bound_capacity_and_resets_folded_prefill(runtime, graph_ba
             self.use_spec_decode = True
             self.num_spec = 7
 
-        def build(self, *args):
+        def _build_with_common(self, common, *args):
             return SimpleNamespace(
                 num_spec_decodes=2,
                 spec_state_indices_tensor=torch.zeros(graph_batch, 8),
                 num_accepted_tokens=torch.full((graph_batch,), 2, dtype=torch.int32),
-            )
+            ), common
 
     runtime.update(
         AscendGDNHostMetadataBuilder=BaseBuilder,
         mamba_get_block_table_tensor=lambda table, *args: table,
     )
-    _definitions("vllm_ascend/ops/gdn_attn_builder.py", {"_remove_spec_graph_padding_queries"}, runtime)
     _definitions(
         "vllm_ascend/ops/gdn_attn_builder.py",
         {"AscendMegaKDAHostMetadataBuilder"},

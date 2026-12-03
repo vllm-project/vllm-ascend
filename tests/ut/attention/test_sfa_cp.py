@@ -242,10 +242,13 @@ def test_sfa_dcp_local_seq_lens_uses_configured_rank_and_interleave(rank):
     builder = AscendSFADCPMetadataBuilder.__new__(AscendSFADCPMetadataBuilder)
     builder.dcp_size = 2
     builder.dcp_rank = rank
+    builder.arange_buffer = torch.arange(builder.dcp_size, dtype=torch.int32)
     builder.cp_kv_cache_interleave_size = 128
     lengths = torch.tensor([[0, 1, 127, 128], [129, 255, 256, 257]], dtype=torch.int64)
     expected = [[0, 1, 127, 128], [128, 128, 128, 129]] if rank == 0 else [[0, 0, 0, 0], [1, 127, 128, 128]]
-    torch.testing.assert_close(builder._get_dcp_local_seq_lens(lengths), torch.tensor(expected, dtype=torch.int32))
+    with patch("torch.tensor", side_effect=AssertionError("DCP rank must already be device-resident")):
+        local_lengths = builder._get_dcp_local_seq_lens(lengths)
+    torch.testing.assert_close(local_lengths, torch.tensor(expected, dtype=torch.int32))
 
 
 class _PCPOProjLinearMethod(WeightSwitchMixin):

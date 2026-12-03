@@ -17,9 +17,11 @@
 # This file is a part of the vllm-ascend project.
 #
 from dataclasses import dataclass, fields
+from typing import Literal
 
 import numpy as np
 import torch
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -61,12 +63,24 @@ class AscendInputBuffers(InputBuffers):
         # define seq_lens_np for easier calculation with numpy.
         self.seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
 
+        # Roll over each immutable snapshot independently on a layout change.
+        self._spec_decode_inputs: dict[str, tuple[np.dtype, bytes, torch.Tensor]] = {}
+
         # Logical query token count, scoped to _dummy_run before graph padding.
         # None keeps the default layout for other dummy/capture paths.
         self.dummy_num_tokens: int | None = None
         # CPP latency profiling must model one real prefill request. The generic
         # MRV2 dummy path otherwise describes every dummy batch as decode-only.
         self.profile_cpp: bool = False
+
+    def spec_decode_input(self, name: Literal["idx_mapping", "offsets"], data: np.ndarray) -> torch.Tensor:
+        """Keep the last request mapping and padded offsets read-only for deferred sampling."""
+        raw = data.tobytes()
+        cached = self._spec_decode_inputs.get(name)
+        if cached is None or cached[0] != data.dtype or cached[1] != raw:
+            cached = data.dtype, raw, async_tensor_h2d(data, device=self.device)
+            self._spec_decode_inputs[name] = cached
+        return cached[2]
 
 
 @dataclass

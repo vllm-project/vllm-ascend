@@ -87,9 +87,12 @@ def _remove_spec_graph_padding_queries(
         raise ValueError("GDN speculative graph padding must be a request suffix")
     query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu.clone()
     query_start_loc_cpu[first_inactive + 1 :] = query_start_loc_cpu[first_inactive]
+    # The common device offsets are already staged. Cap them at the last
+    # active offset on device, leaving FIA's shared view intact.
+    query_start_loc = common_attn_metadata.query_start_loc
     return common_attn_metadata.replace(
         query_start_loc_cpu=query_start_loc_cpu,
-        query_start_loc=query_start_loc_cpu.to(common_attn_metadata.query_start_loc.device),
+        query_start_loc=torch.minimum(query_start_loc, query_start_loc[first_inactive : first_inactive + 1]),
         num_actual_tokens=int(query_start_loc_cpu[-1]),
     )
 
@@ -407,6 +410,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             dtype=torch.int64,
             device=device,
         )
+        self._all_spec_masks = torch.ones_like(self.spec_sequence_masks)
+        self._all_spec_indices = torch.arange(sequence_index_capacity, dtype=torch.int64, device=device)
         self.spec_actual_seq_lengths: torch.Tensor | None = None
         self.non_spec_actual_seq_lengths: torch.Tensor | None = None
         if self._USE_COMMON_KERNEL_METADATA:
@@ -705,6 +710,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
     ) -> GDNAttentionMetadata:
+        metadata, _ = self._build_with_common(
+            common_attn_metadata, num_accepted_tokens, num_decode_draft_tokens_cpu, num_actual_reqs
+        )
+        return metadata
+
+    def _build_with_common(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_accepted_tokens: torch.Tensor | None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None,
+        num_actual_reqs: int | None,
+    ) -> tuple[GDNAttentionMetadata, CommonAttentionMetadata]:
         # Normalize FIA's full-width dummy queries before slicing requests:
         # its common token count may still include those inactive rows.
         if self.use_full_cuda_graph and self.use_spec_decode:
@@ -765,6 +782,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             if num_spec_decodes == 0:
                 spec_sequence_masks = None
                 spec_sequence_masks_cpu = None
+            elif num_spec_decodes == num_reqs:
+                # Pure verify always selects every logical row in input order.
+                # Keep these constants separate from the mixed/graph scratch.
+                spec_sequence_masks = self._all_spec_masks[:num_reqs]
+                spec_sequence_indices = self._all_spec_indices[:num_reqs]
+                non_spec_sequence_indices = self.non_spec_sequence_indices[:0]
             else:
                 spec_sequence_masks = self.spec_sequence_masks[:num_reqs]
                 spec_sequence_masks.copy_(spec_sequence_masks_cpu, non_blocking=True)
@@ -790,7 +813,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_query_start_loc_cpu = query_start_loc_cpu
             num_accepted_tokens = None
         else:
-            query_lens = query_start_loc[1:] - query_start_loc[:-1]
             query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
             assert spec_sequence_masks_cpu is not None
             assert spec_sequence_indices is not None
@@ -835,6 +857,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
             else:
+                query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 spec_token_masks = torch.repeat_interleave(
                     spec_sequence_masks,
                     query_lens,
@@ -1002,7 +1025,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         )
         self._attach_spec_decode_metadata(attn_metadata)
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
-        return attn_metadata
+        return attn_metadata, common_attn_metadata
 
     def _build_prefill_has_initial_state(
         self,
@@ -1096,17 +1119,12 @@ class AscendMegaKDAHostMetadataBuilder(AscendGDNHostMetadataBuilder):
         num_actual_reqs=None,
         mega_first_verify=None,
     ):
-        metadata = super().build(
-            common_prefix_len,
+        metadata, m = self._build_with_common(
             common_attn_metadata,
             num_accepted_tokens,
             num_decode_draft_tokens_cpu,
-            fast_build,
             num_actual_reqs,
         )
-        m = common_attn_metadata
-        if self.use_full_cuda_graph and self.use_spec_decode:
-            m = _remove_spec_graph_padding_queries(m, num_decode_draft_tokens_cpu)
         count = m.num_reqs if num_actual_reqs is None else num_actual_reqs
         m = m.unpadded(m.num_actual_tokens, count)
         query_lens = torch.diff(m.query_start_loc_cpu)
@@ -1143,7 +1161,7 @@ class AscendMegaKDAHostMetadataBuilder(AscendGDNHostMetadataBuilder):
             )
             spec_mask = spec_mask_cpu.to(device=m.query_start_loc.device, non_blocking=True)
             first = self._mega_tracker.update(
-                block_table[:, 0],
+                block_table[:count, 0],
                 m.compute_num_computed_tokens(),
                 is_prefilling.to(device=m.query_start_loc.device, non_blocking=True),
                 spec_mask,
@@ -1154,9 +1172,9 @@ class AscendMegaKDAHostMetadataBuilder(AscendGDNHostMetadataBuilder):
             graph_batch = metadata.spec_state_indices_tensor.shape[0]
             first_buffer = self._mega_first_verify[:graph_batch]
             first_buffer.zero_()
-            first_buffer[: metadata.num_spec_decodes].copy_(
-                first.index_select(0, self.spec_sequence_indices[: metadata.num_spec_decodes])
-            )
+            if metadata.num_spec_decodes != count:
+                first = first.index_select(0, self.spec_sequence_indices[: metadata.num_spec_decodes])
+            first_buffer[: metadata.num_spec_decodes].copy_(first)
             metadata.mega_first_verify = first_buffer
             # One preparation per metadata group/step, shared by every KDA
             # layer. Keep the output address stable across FULL replays.

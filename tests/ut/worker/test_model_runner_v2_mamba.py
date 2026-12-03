@@ -45,6 +45,44 @@ if not hasattr(_cp_utils, "prepare_dcp_local_seq_lens") and hasattr(_cp_utils, "
     )
 
 
+@pytest.mark.parametrize(
+    ("drafts", "prefill", "expected_spec", "pure_verify"),
+    [
+        ([3, 1, -1], [False, False, True], [True, True], True),
+        ([-1, 0, 3], [True, False, False], [False, True], False),
+        (None, [False, False, False], [False, False], False),
+    ],
+)
+def test_mega_verify_flags_use_live_rows_and_reuse_device_masks(drafts, prefill, expected_spec, pure_verify):
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state.vllm_config = SimpleNamespace(additional_config={"enable_mega_kda_replayssm": True})
+    state._mega_request_tracker = MagicMock()
+    state._mega_decode_prefill = torch.zeros(4, dtype=torch.bool)
+    state._mega_decode_spec = torch.ones(4, dtype=torch.bool)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        seq_lens=torch.tensor([14, 8, 0]),
+        query_start_loc=torch.tensor([0, 4, 6, 6]),
+        idx_mapping=torch.tensor([2, 0]),
+    )
+    metadata = SimpleNamespace(
+        num_decode_draft_tokens_cpu=None if drafts is None else torch.tensor(drafts),
+        is_prefilling=torch.tensor(prefill),
+        num_accepted_tokens=None,
+    )
+    state._with_mega_request_history(batch, metadata, for_capture=False)
+    slots, context, flags, spec = state._mega_request_tracker.update.call_args.args
+    assert slots.tolist() == [3, 1]
+    assert context.tolist() == [10, 6]
+    assert flags.tolist() == prefill[:2]
+    assert spec.tolist() == expected_spec
+    if pure_verify:
+        assert flags.data_ptr() == state._mega_decode_prefill.data_ptr()
+        assert spec.data_ptr() == state._mega_decode_spec.data_ptr()
+    else:
+        assert flags.untyped_storage().data_ptr() == spec.untyped_storage().data_ptr()
+
+
 def _mock_vllm_config():
     # Config for get_kv_cache_spec: attn_utils reads attention_config.indexer_kv_dtype.
     config = MagicMock()

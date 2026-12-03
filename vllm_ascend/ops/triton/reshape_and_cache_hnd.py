@@ -23,6 +23,8 @@ def _reshape_and_cache_hnd_kernel(
     KEY_HEAD_STRIDE: tl.constexpr,
     VALUE_TOKEN_STRIDE: tl.constexpr,
     VALUE_HEAD_STRIDE: tl.constexpr,
+    K_PAGE_STRIDE: tl.constexpr,
+    V_PAGE_STRIDE: tl.constexpr,
     SLOT_STRIDE: tl.constexpr,
 ):
     features = tl.arange(0, HEAD_SIZE)
@@ -33,11 +35,11 @@ def _reshape_and_cache_hnd_kernel(
         if (slot >= 0) & (slot < num_blocks.to(tl.int64) * BLOCK_SIZE):
             block = slot // BLOCK_SIZE
             offset = slot % BLOCK_SIZE
-            cache_row = (block * NUM_HEADS + head) * BLOCK_SIZE + offset
+            within_page = (head * BLOCK_SIZE + offset) * HEAD_SIZE + features
             k = tl.load(key + token * KEY_TOKEN_STRIDE + head * KEY_HEAD_STRIDE + features)
             v = tl.load(value + token * VALUE_TOKEN_STRIDE + head * VALUE_HEAD_STRIDE + features)
-            tl.store(key_cache + cache_row * HEAD_SIZE + features, k)
-            tl.store(value_cache + cache_row * HEAD_SIZE + features, v)
+            tl.store(key_cache + block * K_PAGE_STRIDE + within_page, k)
+            tl.store(value_cache + block * V_PAGE_STRIDE + within_page, v)
 
 
 def reshape_and_cache_hnd(
@@ -57,8 +59,6 @@ def reshape_and_cache_hnd(
         or any(t.device != key.device or t.dtype != torch.bfloat16 for t in (key, value, key_cache, value_cache))
         or key.stride(-1) != 1
         or value.stride(-1) != 1
-        or not key_cache.is_contiguous()
-        or not value_cache.is_contiguous()
         or slots.device != key.device
         or slots.dtype not in (torch.int32, torch.int64)
         or slots.shape != (key.shape[0],)
@@ -69,6 +69,16 @@ def reshape_and_cache_hnd(
     num_blocks, cache_heads, block_size, cache_head_size = key_cache.shape
     if (num_heads, head_size) != (cache_heads, cache_head_size) or head_size not in (64, 128) or not block_size:
         return False
+    # MRV2 can place both planes in each physical page. Each HND page
+    # is dense, but the next page starts after the other plane and padding.
+    for cache in (key_cache, value_cache):
+        if (
+            cache.stride(-1) != 1
+            or (block_size > 1 and cache.stride(2) != head_size)
+            or (num_heads > 1 and cache.stride(1) != block_size * head_size)
+            or (num_blocks > 1 and cache.stride(0) < num_heads * block_size * head_size)
+        ):
+            return False
     if not num_tokens or not num_heads:
         return True
 
@@ -91,6 +101,8 @@ def reshape_and_cache_hnd(
         key.stride(1),
         value.stride(0),
         value.stride(1),
+        key_cache.stride(0),
+        value_cache.stride(0),
         slots.stride(0),
     )
     return True

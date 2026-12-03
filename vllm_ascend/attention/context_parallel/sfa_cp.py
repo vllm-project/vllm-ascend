@@ -564,7 +564,7 @@ class AscendSFADSACPMetadataBuilder(AscendSFAMetadataBuilder):
             local_start,
             local_end_with_pad,
         )
-        actual_seq_lengths_query[0] = 0
+        # Each persistent buffer starts with a zero cumulative offset.
         actual_seq_lengths_query[1 : num_segs + 1] = local_query_lens
         actual_seq_lengths_key[:num_segs] = local_key_lens
 
@@ -1073,7 +1073,9 @@ class AscendSFADCPMetadataBuilder(
         return get_dcp_local_seq_lens(
             seq_lens,
             dcp_size=self.dcp_size,
-            dcp_rank=self.dcp_rank,
+            # The replicated column range includes every rank. Its scalar view
+            # avoids staging the same Python rank to device on every build.
+            dcp_rank=self.arange_buffer[self.dcp_rank],
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
 

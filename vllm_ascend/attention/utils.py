@@ -734,33 +734,26 @@ def _select_seq_lens(
 ) -> torch.Tensor:
     """Choose the seq_lens tensor carried by the built attention metadata.
 
-    Defaults to the CPU mirror: ``_seq_lens_cpu`` is always available and
-    updated during draft iterations, while ``seq_lens_cpu`` is None in async
-    spec decode mode. Cross-attention and generic parallel drafting override
+    Defaults to the CPU mirror, preferring the copy updated during draft
+    iterations when available. Cross-attention and generic parallel drafting override
     this with the NPU ``seq_lens``; the one exception is DSpark on the GLM5.2
     family, whose CPU mirror carries the same post-rejection-sampling lengths
     across draft iterations, so building from it skips the NPU->CPU sync at
     ``seq_lens.tolist()`` in the metadata build.
     """
-    # Prefer _seq_lens_cpu (always available, updated during draft
-    # iterations) over seq_lens_cpu (None in async spec decode mode).
-    model_config = vllm_config.model_config
+    if isinstance(kv_cache_spec, CrossAttentionSpec):
+        return common_attn_metadata.seq_lens
+    if speculative_config is not None and speculative_config.parallel_drafting:
+        if not (speculative_config.use_dspark() and _is_glm_model(vllm_config.model_config)):
+            return common_attn_metadata.seq_lens
+
+    # Only fetch a host mirror when this backend actually consumes it.
     num_reqs = common_attn_metadata.num_reqs
     if common_attn_metadata._seq_lens_cpu is not None:
-        seq_lens = common_attn_metadata._seq_lens_cpu[:num_reqs]
-    elif common_attn_metadata.seq_lens_cpu is not None:
-        seq_lens = common_attn_metadata.seq_lens_cpu[:num_reqs]
-    else:
-        seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
-
-    if isinstance(kv_cache_spec, CrossAttentionSpec):
-        seq_lens = common_attn_metadata.seq_lens
-    if speculative_config is not None and speculative_config.parallel_drafting:
-        # PARD / DFlash (and DSpark on other models) keep the NPU seq_lens;
-        # only DSpark on the GLM5.2 family keeps the CPU mirror above.
-        if not (speculative_config.use_dspark() and _is_glm_model(model_config)):
-            seq_lens = common_attn_metadata.seq_lens
-    return seq_lens
+        return common_attn_metadata._seq_lens_cpu[:num_reqs]
+    if common_attn_metadata.seq_lens_cpu is not None:
+        return common_attn_metadata.seq_lens_cpu[:num_reqs]
+    return common_attn_metadata.seq_lens[:num_reqs].to("cpu")
 
 
 def merge_prefill_chunks(

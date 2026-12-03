@@ -299,10 +299,15 @@ def test_sparse_mla_rejects_noncontiguous_oversized_storage_pages():
         sparse_mla._view_cache_as_operator_pages(cache, 128)
 
 
-def test_rope_sfa_keeps_rotary_tables_and_kernel_pages(monkeypatch):
+@pytest.mark.parametrize("host_lengths", [None, "seq_lens_cpu", "_seq_lens_cpu"])
+def test_rope_sfa_keeps_rotary_tables_and_kernel_pages(monkeypatch, host_lengths):
     builder = _builder(384, False, monkeypatch, rope_dim=64)
     common = _common(384)
-    common.seq_lens_cpu = common.seq_lens.clone()
+    if host_lengths is not None:
+        setattr(common, host_lengths, common.seq_lens.clone())
+    # A meta tensor has no data to copy to the host, as in async decode
+    # where exact lengths are exclusively device-resident.
+    common.seq_lens = common.seq_lens.to("meta")
     cos, sin = torch.randn(4, 64), torch.randn(4, 64)
     with patch.object(sfa, "get_cos_and_sin_mla", return_value=(cos, sin)) as rotary:
         metadata = builder.build(0, common)
@@ -312,6 +317,10 @@ def test_rope_sfa_keeps_rotary_tables_and_kernel_pages(monkeypatch):
     assert metadata.cos.data_ptr() == cos.data_ptr()
     assert metadata.sin.data_ptr() == sin.data_ptr()
     assert metadata.block_table.data_ptr() == common.block_table_tensor.data_ptr()
+    if host_lengths is None:
+        assert metadata.seq_lens_cpu is None
+    else:
+        assert metadata.seq_lens_cpu.data_ptr() == getattr(common, host_lengths).data_ptr()
     assert not builder.nope_states and metadata.smla_metadata is None
 
 

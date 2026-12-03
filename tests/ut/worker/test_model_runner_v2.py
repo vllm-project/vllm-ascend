@@ -1532,6 +1532,48 @@ def _run_prepare_inputs(
         return runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc), batch
 
 
+def test_spec_decode_reuses_padded_offsets_and_keeps_prior_logits_alive():
+    runner, scheduler, batch, desc = _prepare_inputs_runner(draft=True, full_cg=True)
+    runner.decode_query_len = 2
+    batch.has_prefill = False
+    batch.is_prefilling_np[:] = False
+    batch.num_computed_prefill_tokens_np[:] = batch.prefill_len_np
+    desc.num_reqs, desc.num_tokens = 4, 8
+    scheduler.scheduled_spec_decode_tokens = {"r0": [9], "r1": [8]}
+    logits_offsets = []
+    row_mappings = []
+
+    def remember_logits(*args):
+        logits_offsets.append(args[7])
+        row_mappings.append(args[1])
+        return torch.zeros(4, dtype=torch.int32)
+
+    with patch("vllm_ascend.worker.v2.input_batch.async_tensor_h2d", side_effect=_fake_async_copy) as upload:
+        _run_prepare_inputs(runner, scheduler, batch, desc, combine_tokens=remember_logits)
+        saved = logits_offsets[-1]
+        # A dummy/capture path can overwrite the fixed-address input buffer.
+        runner.input_buffers.query_start_loc.zero_()
+        _run_prepare_inputs(runner, scheduler, batch, desc, combine_tokens=remember_logits)
+        expected = torch.tensor([0, 2, 4, 6, 8], dtype=torch.int32)
+        torch.testing.assert_close(runner.input_buffers.query_start_loc[:5], expected)
+        assert saved.data_ptr() == logits_offsets[-1].data_ptr()
+        assert saved.data_ptr() != runner.input_buffers.query_start_loc.data_ptr()
+        assert row_mappings[0].data_ptr() == row_mappings[1].data_ptr()
+        assert upload.call_count == 2
+
+        batch.idx_mapping_np = np.array([1, 0], dtype=np.int32)
+        scheduler.scheduled_spec_decode_tokens = {"r0": [7]}
+        scheduler.num_scheduled_tokens["r1"] = 1
+        batch.num_scheduled_tokens[:] = [2, 1]
+        batch.num_tokens = 3
+        _run_prepare_inputs(runner, scheduler, batch, desc, combine_tokens=remember_logits)
+        torch.testing.assert_close(logits_offsets[-1], torch.tensor([0, 2, 3], dtype=torch.int32))
+        torch.testing.assert_close(saved, expected[:3])
+        assert row_mappings[0].tolist() == [0, 1]
+        assert row_mappings[-1].tolist() == [1, 0]
+        assert upload.call_count == 4
+
+
 def test_prepare_inputs_common_path():
     runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner()
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)

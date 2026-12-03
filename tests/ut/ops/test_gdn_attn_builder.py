@@ -174,6 +174,7 @@ def _make_vllm_config(
         compilation_config=SimpleNamespace(
             cudagraph_mode=cudagraph_mode,
             max_cudagraph_capture_size=None,
+            static_forward_context={},
         ),
         speculative_config=speculative_config,
         scheduler_config=SimpleNamespace(
@@ -1479,13 +1480,18 @@ def test_mega_metadata_accepts_single_state_page_with_full_verify_window(graph_m
     common = create_common_attn_metadata(BatchSpec([12] * 8, [4] * 8), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(1, 9, dtype=torch.int32).reshape(8, 1)
     common.is_prefilling = torch.zeros(8, dtype=torch.bool)
-    metadata = builder.build(
-        0,
-        common,
-        num_accepted_tokens=torch.ones(8, dtype=torch.int32),
-        num_decode_draft_tokens_cpu=torch.full((8,), 3, dtype=torch.int32),
-        mega_first_verify=torch.ones(8, dtype=torch.int32),
-    )
+    # Pure verification must ignore scratch from a preceding mixed step.
+    builder.spec_sequence_indices.fill_(-1)
+    first = torch.tensor([0, 1] * 4, dtype=torch.int32)
+    with patch.object(builder, "_copy_sequence_indices_to_device", side_effect=AssertionError("unexpected upload")):
+        metadata = builder.build(
+            0,
+            common,
+            num_accepted_tokens=torch.full((8,), 2, dtype=torch.int32),
+            num_decode_draft_tokens_cpu=torch.full((8,), 3, dtype=torch.int32),
+            mega_first_verify=first,
+        )
     assert metadata.num_spec_decodes == 8 and metadata.mega_query_lens == (4,) * 8
     assert metadata.spec_state_indices_tensor[:8, 0].tolist() == list(range(1, 9))
-    assert metadata.mega_first_verify[:8].tolist() == metadata.mega_conv_accepted_tokens[:8].tolist() == [1] * 8
+    assert metadata.mega_first_verify[:8].tolist() == first.tolist()
+    assert metadata.mega_conv_accepted_tokens[:8].tolist() == [2, 1] * 4
