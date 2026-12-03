@@ -166,14 +166,13 @@ def test_thread_factory_injects_reader_and_leaves_startup_to_public_worker(monke
     reader = MagicMock()
     monkeypatch.setattr(worker_module, "MooncakeSFAStagingReader", MagicMock(return_value=reader))
     worker._build_recving_thread = MagicMock()
+    worker._sfa_staging_reader = reader
+    worker._sfa_buffers_registered = True
     ready = object()
     thread = worker._create_recving_thread(ready)
     worker._build_recving_thread.assert_called_once_with(MooncakeSFAPullRecvingThread, ready, staging_reader=reader)
-    worker_module.MooncakeSFAStagingReader.assert_called_once_with(
-        worker.engine,
-        worker._sfa_host_kv,
-        worker.xfer_handshake_metadata.block_lens,
-    )
+    worker_module.MooncakeSFAStagingReader.assert_not_called()
+    reader._ensure_dsa_pd_mooncake_staging_tensor.assert_called_once_with()
     thread.start.assert_not_called()
 
 
