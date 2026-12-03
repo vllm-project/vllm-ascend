@@ -14,13 +14,20 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheConfig,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import LayerPoolKey
@@ -213,6 +220,9 @@ def _get_layer_compress_ratio(
 
 
 def _get_group_spec_ratios(group: object) -> set[int | None]:
+    if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
+        # Projected PP groups still need the whole group's physical layouts.
+        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()
@@ -263,23 +273,29 @@ def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[Any] |
         kv_cache_groups
         and not getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False)
         and len(kv_cache_groups) > 1
-        and any(not isinstance(group.kv_cache_spec, FullAttentionSpec) for group in kv_cache_groups)
+        and any(not isinstance(get_group_layout(group), FullAttentionSpec) for group in kv_cache_groups)
     )
 
 
 def infer_group_block_sizes(
     cache_block_size: int,
     kv_cache_groups: Sequence[Any] | None,
+    *,
+    dcp_size: int = 1,
 ) -> list[int]:
+    """Resolve token spans using the same sharding rule as Core's managers."""
     if not kv_cache_groups:
-        return [cache_block_size]
+        return [cache_block_size * dcp_size]
 
     block_sizes: list[int] = []
     for group in kv_cache_groups:
-        spec = group.kv_cache_spec
+        spec = get_group_layout(group)
         if isinstance(spec, UniformTypeKVCacheSpecs):
             spec = next(iter(spec.kv_cache_specs.values()))
-        block_sizes.append(spec.block_size)
+        # Mamba is head-sharded, not token-sharded. Older vLLM specs do not
+        # declare dcp_sharded; preserve their attention behavior explicitly.
+        token_sharded = not isinstance(spec, MambaSpec) and getattr(spec, "dcp_sharded", True)
+        block_sizes.append(spec.block_size * (dcp_size if token_sharded else 1))
     return block_sizes
 
 
@@ -290,7 +306,7 @@ def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[in
     group_ids: set[int] = set()
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
         for name in group.layer_names:
-            spec = group.kv_cache_spec
+            spec = get_group_layout(group)
             if isinstance(spec, UniformTypeKVCacheSpecs):
                 spec = spec.kv_cache_specs[name]
             if not isinstance(spec, MambaSpec):
@@ -304,7 +320,15 @@ def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[in
 def infer_cacheable_group_ids(kv_cache_groups: Sequence[Any] | None) -> list[int]:
     if not kv_cache_groups:
         return [0]
-    group_ids = [i for i, group in enumerate(kv_cache_groups) if is_prefix_cacheable(group.kv_cache_spec)]
+    group_ids = [
+        i
+        for i, group in enumerate(kv_cache_groups)
+        if (
+            group.prefix_cacheable
+            if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup)
+            else is_prefix_cacheable(get_group_layout(group))
+        )
+    ]
     assert group_ids, "AscendStore requires at least one prefix-cacheable KV cache group"
     return group_ids
 
@@ -366,6 +390,9 @@ class ChunkedTokenDatabase:
         self.partitions = partitions
         self.hash_block_size = self.block_size[0] if hash_block_size is None else hash_block_size
         self._key_prefix_cache: dict[tuple[int, str, str], str] = {}
+        # Immutable descriptors for a whole logical block, independent of its
+        # physical block ID. Shared by the send and receive threads.
+        self._full_block_layouts: dict[int, tuple[tuple[tuple[int, int], ...], tuple[int, ...]]] = {}
         self.cache_coordinator: Any | None = None
 
     def _get_key_prefix(
@@ -468,16 +495,47 @@ class ChunkedTokenDatabase:
             # DSV4 branch stores compressor/indexer states in kv_caches.
             pass
         else:
+            strides_by_group = group_block_stride or {}
+            segments_by_group = group_cache_entry_segments or {}
+            layouts: dict[int, tuple[tuple[tuple[int, int], ...], tuple[int, ...]]] = {}
+            for group_id, addresses in group_kv_caches_base_addr.items():
+                if group_id not in group_block_len:
+                    continue
+                lengths = group_block_len[group_id]
+                strides = strides_by_group.get(group_id) or lengths
+                segments = segments_by_group.get(group_id)
+                group_block_size = self.get_block_size(group_id)
+                descriptors: list[tuple[int, int]] = []
+                sizes: list[int] = []
+                if lengths:
+                    for index, base_addr in enumerate(addresses):
+                        segment_index, segment_count = segments[index] if segments else (0, 1)
+                        segment_tokens = group_block_size // segment_count
+                        segment_start = segment_index * segment_tokens
+                        if segment_tokens <= 0 or not 0 <= segment_start < group_block_size:
+                            continue
+                        entry = index % len(lengths)
+                        overlap = min(segment_tokens, group_block_size - segment_start)
+                        descriptors.append((base_addr, strides[entry]))
+                        sizes.append(lengths[entry] * overlap // segment_tokens)
+                layouts[group_id] = (tuple(descriptors), tuple(sizes))
+
             self.group_kv_caches_base_addr = group_kv_caches_base_addr
             self.group_block_len = group_block_len
-            self.group_block_stride = group_block_stride or {}
+            self.group_block_stride = strides_by_group
             self.group_layer_cache_entry_offsets = group_layer_cache_entry_offsets or {}
-            self.group_cache_entry_segments = group_cache_entry_segments or {}
+            self.group_cache_entry_segments = segments_by_group
+            # Publish the completed snapshot once. Transfer threads only read it.
+            self._full_block_layouts = layouts
         if group_cache_families is not None:
             self.group_cache_families[cache_role] = group_cache_families.copy()
             self._key_prefix_cache.clear()
         if group_num_layers is not None:
             self.group_num_layers[cache_role] = group_num_layers.copy()
+
+    def project_group_ids(self, group_ids: list[int]) -> list[int]:
+        """Project global cache-group IDs onto locally registered regions."""
+        return [group_id for group_id in group_ids if self.group_block_len.get(group_id)]
 
     def _get_group_buffers(
         self, kv_cache_group_id: int, cache_role: str = "kv"
@@ -507,14 +565,20 @@ class ChunkedTokenDatabase:
             if block_idx >= len(block_ids):
                 return addr_list, size_list, 0
             block_id = block_ids[block_idx]
+        if cache_role == "state":
+            return addr_list, size_list, block_id
+        block_start = start // group_block_size * group_block_size
+        start_in_block = start - block_start
+        end_in_block = end - block_start
+        if start_in_block == 0 and end_in_block == group_block_size:
+            descriptors, sizes = self._full_block_layouts[kv_cache_group_id]
+            return [base + block_id * stride for base, stride in descriptors], list(sizes), block_id
+
         group_addrs, group_block_len, group_block_stride = self._get_group_buffers(kv_cache_group_id, cache_role)
         length = len(group_block_len)
         if length == 0:
             return addr_list, size_list, block_id
         segments = self.group_cache_entry_segments.get(kv_cache_group_id)
-        block_start = start // group_block_size * group_block_size
-        start_in_block = start - block_start
-        end_in_block = end - block_start
         for index, base_addr in enumerate(group_addrs):
             segment_index, segment_count = segments[index] if segments else (0, 1)
             segment_tokens = group_block_size // segment_count
@@ -1024,6 +1088,9 @@ class ReqMeta:
     # First token that has not been saved before this metadata was built.
     save_start_token: int = 0
 
+    # Tokens computed before this step of an uninterrupted running request.
+    computed_prefix_tokens: int = 0
+
     can_save: bool | None = None
     # load_spec
     load_spec: LoadSpec | None = None
@@ -1093,6 +1160,7 @@ class ReqMeta:
         boundary_puts: list[BoundaryPut] | None = None,
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
+        computed_prefix_tokens: int = 0,
     ) -> None:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
@@ -1101,6 +1169,7 @@ class ReqMeta:
         self.save_end_token = token_len_chunk if save_end_token is None else save_end_token
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
+        self.computed_prefix_tokens = computed_prefix_tokens
         if block_ids_by_group is None:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
         self.block_ids_by_group = block_ids_by_group
@@ -1334,10 +1403,14 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         self,
         preempted_req_ids,
         loading_req_ids: set[str] | None = None,
+        *,
+        cancelled_load_req_ids: set[str] | None = None,
     ):
         self.requests: list[ReqMeta] = []
         self.preempted_req_ids = preempted_req_ids
         self.loading_req_ids = loading_req_ids or set()
+        self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
+        self.snapshot_batch_id: str | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
         """Add a request to the metadata."""

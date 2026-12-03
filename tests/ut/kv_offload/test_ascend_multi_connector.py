@@ -1,5 +1,6 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -8,10 +9,215 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from vllm.config import KVTransferConfig  # noqa: E402
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole  # noqa: E402
+
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa: E402
     AscendMultiConnector,
     MultiConnector,
 )
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
+
+
+def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
+    children = [
+        {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"},
+    ]
+    if with_hisparse:
+        children.insert(0, {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"})
+    return SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": children},
+        ),
+        parallel_config=SimpleNamespace(nnodes=nnodes),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=None,
+    )
+
+
+@pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
+def test_hisparse_rejects_duplicate_children_and_legacy_store_alias(child):
+    config = _hisparse_store_multi_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    if child == "MooncakeConnectorStoreV1":
+        children.pop()
+    children.append({"kv_connector": child, "kv_role": "kv_both"})
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        pytest.raises(ValueError, match="AscendStoreConnector"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    initialize_children.assert_not_called()
+
+
+@pytest.mark.parametrize("store_name", ["AscendStoreConnector", "MooncakeConnectorStoreV1"])
+def test_ordinary_store_connector_creation(store_name):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+    from vllm_ascend.distributed.kv_transfer import register_connector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import ascend_store_connector
+
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][0]["kv_connector"] = store_name
+    with (
+        patch.object(KVConnectorFactory, "_registry", {}),
+        patch.dict(OffloadingSpecFactory._registry),
+        patch.object(ascend_store_connector, "create_kv_pool_scheduler") as create_scheduler,
+    ):
+        register_connector()
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, SimpleNamespace(kv_cache_groups=[]))
+
+    (store,) = connector._connectors
+    assert isinstance(store, ascend_store_connector.AscendStoreConnector)
+    assert store.connector_scheduler is create_scheduler.return_value
+
+
+@pytest.mark.parametrize("source_first", [True, False])
+def test_hisparse_source_outlives_store_receive(source_first):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+    config = _hisparse_store_multi_config()
+    if not source_first:
+        config.kv_transfer_config.kv_connector_extra_config["connectors"].reverse()
+    get_entered = Event()
+    release_get = Event()
+    host_released = Event()
+    host_live_when_get_resumes = []
+
+    class Receiver(Thread):
+        def run(self):
+            get_entered.set()
+            if release_get.wait(timeout=5):
+                host_live_when_get_resumes.append(not host_released.is_set())
+
+        def stop(self):
+            release_get.set()
+
+    receiver = Receiver()
+    store = KVPoolWorker.__new__(KVPoolWorker)
+    store.kv_recv_thread = receiver
+    store.kv_send_thread = None
+    store.m_store = SimpleNamespace(close=MagicMock())
+    store._closed = False
+    source = SimpleNamespace(shutdown=host_released.set)
+    children = [source, store] if source_first else [store, source]
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+
+    receiver.start()
+    try:
+        assert get_entered.wait(timeout=5)
+        connector.shutdown()
+        assert host_live_when_get_resumes == [True]
+        assert host_released.is_set()
+        assert not receiver.is_alive()
+        store.m_store.close.assert_called_once_with()
+    finally:
+        release_get.set()
+        receiver.join(timeout=5)
+
+
+def test_hisparse_source_stays_live_if_store_shutdown_fails():
+    source = SimpleNamespace(shutdown=MagicMock())
+    store = SimpleNamespace(shutdown=MagicMock(side_effect=RuntimeError("Store could not stop")))
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", [source, store])):
+        connector = AscendMultiConnector(_hisparse_store_multi_config(), KVConnectorRole.SCHEDULER, None)
+    with pytest.raises(RuntimeError, match="Store could not stop"):
+        connector.shutdown()
+    source.shutdown.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ["outer", "hisparse", "store"])
+@pytest.mark.parametrize("pd_role", ["kv_producer", "kv_consumer"])
+def test_hisparse_store_rejects_pd_roles_before_constructing_children(target, pd_role):
+    config = _hisparse_store_multi_config()
+    transfer = config.kv_transfer_config
+    if target == "outer":
+        transfer.kv_role = pd_role
+    else:
+        child = transfer.kv_connector_extra_config["connectors"][0 if target == "hisparse" else 1]
+        child["kv_role"] = pd_role
+
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        pytest.raises(ValueError, match="PD disaggregation is unsupported"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    initialize_children.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["MooncakeConnector", "SfaRemoteD2HConnector", "MultiConnector"])
+def test_hisparse_store_rejects_extra_connectors_even_with_both_role(name):
+    config = _hisparse_store_multi_config()
+    config.kv_transfer_config.kv_connector_extra_config["connectors"].append(
+        {"kv_connector": name, "kv_role": "kv_both"}
+    )
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        pytest.raises(ValueError, match="supports only HiSparseConnector and AscendStoreConnector children"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    initialize_children.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("role", "configured_nodes", "actual_nodes"),
+    [(KVConnectorRole.SCHEDULER, 2, 1), (KVConnectorRole.WORKER, 1, 2)],
+    ids=["configured-multi-node", "runtime-multi-node"],
+)
+def test_hisparse_store_requires_single_node(role, configured_nodes, actual_nodes):
+    config = _hisparse_store_multi_config(nnodes=configured_nodes)
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        patch("vllm.distributed.parallel_state.get_node_count", return_value=actual_nodes) as count_nodes,
+        pytest.raises(ValueError, match="requires single-node colocated Prefill and Decode, got 2 nodes"),
+    ):
+        AscendMultiConnector(config, role, None)
+    initialize_children.assert_not_called()
+    assert count_nodes.call_count == int(role == KVConnectorRole.WORKER)
+
+
+@pytest.mark.parametrize("with_hisparse", [True, False], ids=["single-node-colocated", "ordinary-pd-store"])
+def test_hisparse_store_validation_preserves_supported_topologies(with_hisparse):
+    config = _hisparse_store_multi_config(with_hisparse=with_hisparse, nnodes=1 if with_hisparse else 2)
+    if not with_hisparse:
+        transfer = config.kv_transfer_config
+        transfer.kv_role = "kv_producer"
+        transfer.kv_connector_extra_config["connectors"][0]["kv_role"] = "kv_producer"
+    children = [object(), object()] if with_hisparse else []
+    with (
+        patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)),
+        patch("vllm.distributed.parallel_state.get_node_count", return_value=1) as count_nodes,
+    ):
+        AscendMultiConnector(config, KVConnectorRole.WORKER, None)
+    assert count_nodes.call_count == int(with_hisparse)
+
+
+@pytest.mark.parametrize("order", ["hisparse-first", "store-first", "store-subclass"])
+def test_pcp_uses_only_the_exact_hisparse_store_pair(order):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    class StoreSubclass(AscendStoreConnector):
+        pass
+
+    config = _hisparse_store_multi_config()
+    source = HiSparseConnector.__new__(HiSparseConnector)
+    store_class = StoreSubclass if order == "store-subclass" else AscendStoreConnector
+    children = [source, store_class.__new__(store_class)]
+    if order == "store-first":
+        config.kv_transfer_config.kv_connector_extra_config["connectors"].reverse()
+        children.reverse()
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    if order == "store-subclass":
+        with pytest.raises(ValueError, match="HiSparse PCP requires the exact"):
+            connector.get_hisparse_child()
+    else:
+        assert connector.get_hisparse_child() is source
 
 
 def test_load_ready_observer_does_not_advance_child_attention_hooks():
@@ -51,7 +257,7 @@ def test_dspark_full_prompt_policy_is_sfa_producer_only(producer, consumer, meth
     with patch.object(MultiConnector, "__init__", return_value=None):
         connector = AscendMultiConnector.__new__(AscendMultiConnector)
         connector._connectors = []
-        connector.__init__(config, object(), None)
+        AscendMultiConnector.__init__(connector, config, object(), None)
     assert connector._requires_full_dspark_prompt is (full_prompt and pd_connector == "SfaRemoteD2HConnector")
 
 
@@ -97,7 +303,7 @@ def test_dspark_complete_prefix_provider_enables_only_its_lookup():
         connector = AscendMultiConnector.__new__(AscendMultiConnector)
         connector._connectors = [target_only, joint_store]
         connector._requests_to_connector = {}
-        connector.__init__(config, object(), None)
+        AscendMultiConnector.__init__(connector, config, object(), None)
 
     assert connector._requires_full_dspark_prompt is False
     assert connector._dspark_prefix_provider_index == 1
@@ -222,8 +428,10 @@ def test_kv_cache_events_combines_child_events_and_workers(num_event_sources):
 class _FakeBlocks:
     def __init__(self) -> None:
         self.empty = object()
+        self.new_empty_calls = 0
 
     def new_empty(self):
+        self.new_empty_calls += 1
         return self.empty
 
 
@@ -252,7 +460,10 @@ def test_update_state_after_alloc_forwards_full_blocks_to_observer():
         blocks,
         16,
     )
-    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks.empty, 0)
+    # Upstream forwards the request's real blocks to every child connector and
+    # only the external token count differs (vllm-project/vllm#46865).
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert blocks.new_empty_calls == 0
 
 
 def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
@@ -271,6 +482,93 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
         blocks,
         0,
     )
+    assert blocks.new_empty_calls == 0
+
+
+def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen():
+    """A sibling connector's allocation must reach the offloading scheduler.
+
+    The upstream offloading scheduler records the allocated block IDs before
+    its ``num_external_tokens == 0`` early return, so the re-allocation flush
+    can drop the store jobs that still reference those blocks
+    (vllm-project/vllm#47046). It can only see them when the fan-out hands
+    over the request's real blocks.
+
+    The regression wires the real upstream ``OffloadingConnectorScheduler``
+    as the non-chosen child, which is what ``AscendOffloadingConnector``
+    delegates to, so it fails on the pre-fix fan-out (``set()``) and passes
+    after it (``{7, 8, 12}``).
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    offloading_scheduler._current_batch_allocated_block_ids = set()
+    sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
+
+    chosen = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [chosen, sibling]
+    connector._requests_to_connector = {"req-0": 0}
+    request = SimpleNamespace(request_id="req-0")
+    if not vllm_version_is("0.34.0"):
+        offloading_scheduler._req_status = {request.request_id: SimpleNamespace(num_locally_computed_tokens=0)}
+        offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
+        offloading_scheduler._group_configs_by_id = {
+            group_id: SimpleNamespace(sliding_window_size_in_chunks=None, tokens_per_block=16)
+            for group_id in offloading_scheduler._groups_sharing_offload_pool
+        }
+    blocks = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
+            [KVCacheBlock(block_id=12)],
+        )
+    )
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
+    # The null block (block_id == 0) is filtered out by the upstream scheduler.
+    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
+
+
+@pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
+def test_mooncake_shared_buffers_require_a_push_fence(has_layout, has_fence):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": True}},
+                    {"kv_connector": "MooncakePushConnector"},
+                ]
+            },
+        ),
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+    )
+    layout = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"_layerwise_reuse_layout": object()})
+    )
+    store = SimpleNamespace(set_external_slot_release_waiter=MagicMock(return_value=True))
+    push = SimpleNamespace(
+        is_producer=True,
+        connector_worker=object(),
+        supports_layerwise_buffer_reuse=has_fence,
+        wait_for_layer_reuse=MagicMock(),
+    )
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [store, push]
+    with patch.object(MultiConnector, "__init__", return_value=None):
+        if has_layout and not has_fence:
+            with pytest.raises(ValueError, match="slot-release fence for every PD connector"):
+                connector.__init__(config, KVConnectorRole.WORKER, layout)
+        else:
+            connector.__init__(config, KVConnectorRole.WORKER, layout if has_layout else None)
+    assert store.set_external_slot_release_waiter.called is has_fence
 
 
 def test_layerwise_reuse_completion_is_wired_and_provider_hooks_run_first():
