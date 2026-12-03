@@ -46,15 +46,17 @@ The table below describes the model and hardware scope of this release. Features
 ### Dependencies
 
 - **Upstream vLLM**: v0.34.0.
-- **CANN**: 9.3.0_20261128161700.
+- **CANN**: 9.3.0_20261128161700 (pre-installed in the v0.34.0rc1 release images and CANN base images `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-*`).
 - **PyTorch / TorchNPU**: 2.10.0 / 2.10.0.post7.
 - **Triton Ascend**: 3.6.0.post2.
 - **mooncake-transfer-engine-npu**: 0.3.14.post1.
-- **flash-linear-attention-npu**: 26.11.0.dev20261126.
+- **flash-linear-attention-npu**: 26.11.0.dev20261126 (install `flash-linear-attention-npu-{a2,a3,a5}==26.11.0.dev20261126` from the Ascend nightly PyPI index `https://repo.huaweicloud.com/ascend/repos/pypi/nightly`).
 - **flash-attn-npu**: 0.6.0.
 - **memfabric-hybrid / memcache-hybrid**: 1.3.1 / 1.3.1.
 - **ray**: >= 2.47.1, <= 2.48.0.
 - **Python**: 3.12 (release image base).
+
+For complete installation commands and package index URLs, see the [Installation Guide](../getting_started/installation.md).
 
 ### Deprecation and Configuration Changes
 
@@ -110,8 +112,6 @@ The table below describes the model and hardware scope of this release. Features
 - Fixed MiniMax-M3 vision-encoder compilation and SparseFlashMLA metadata failures. Corrected batch-invariant initialization, ACL graph capture, and RMSNorm execution. [#19129](https://github.com/vllm-project/vllm-ascend/pull/19129) [#21588](https://github.com/vllm-project/vllm-ascend/pull/21588) [#22383](https://github.com/vllm-project/vllm-ascend/pull/22383) [#21527](https://github.com/vllm-project/vllm-ascend/pull/21527) [#21176](https://github.com/vllm-project/vllm-ascend/pull/21176) [#21057](https://github.com/vllm-project/vllm-ascend/pull/21057)
 - Fixed W4A8-MXFP loading under TP, quantized MoE router-gate startup failures, and EPLB transfers of NZ-formatted quantized weights. [#21399](https://github.com/vllm-project/vllm-ascend/pull/21399) [#23230](https://github.com/vllm-project/vllm-ascend/pull/23230) [#21316](https://github.com/vllm-project/vllm-ascend/pull/21316)
 - Fixed PCP/DP device assignment, unintended NPU initialization outside `--device-ids`, worker health check NPU card mapping, operator loading for non-root users, and API server log-directory handling. [#23428](https://github.com/vllm-project/vllm-ascend/pull/23428) [#22495](https://github.com/vllm-project/vllm-ascend/pull/22495) [#23272](https://github.com/vllm-project/vllm-ascend/pull/23272) [#21887](https://github.com/vllm-project/vllm-ascend/pull/21887) [#22482](https://github.com/vllm-project/vllm-ascend/pull/22482)
-
-### Known Issues
 
 ## v0.32.0rc1 - 2026.11.10
 
