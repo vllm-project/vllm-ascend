@@ -279,7 +279,7 @@
 /tests/e2e/nightly @wenjun91
 /tests/e2e/nightly/single_node/ops @Foriv
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
-/tests/e2e/nightly/single_node/ops/tilelang/ @Foriv @Biuapha @lijiahang226 @Bybbbb11
+/tests/e2e/nightly/single_node/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11
 /tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
