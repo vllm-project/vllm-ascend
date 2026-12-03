@@ -30,15 +30,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
@@ -48,6 +40,14 @@ from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    LegacyMLAAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map, get_backend_class
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
@@ -90,6 +90,7 @@ def _mock_scheduler_clients():
 
 def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.use_block_key_layerwise = False
     scheduler.use_layerwise = True
     scheduler.kv_role = "kv_both"
     scheduler.can_put = True
@@ -245,9 +246,9 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
 ):
     from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
-    from vllm_ascend.core import kv_cache_config_builder
+    from vllm_ascend.utils import vllm_version_is
 
-    target = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    target = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     # Ownership comes from is_draft, independently of the attention mask.
     target = replace(target, non_causal_multi_token_decode=non_causal)
     draft = replace(target, is_draft=True)
@@ -255,9 +256,51 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     mixed = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=layer_specs)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
+        attention_config=SimpleNamespace(hisparse_config=None),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )
+    if vllm_version_is("0.34.0"):
+        result, original_groups = _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_pp_layers)
+    else:
+        result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
+    assert result.dspark_draft_only_group_ids == (0, 3)
+    scheduler_config = generate_scheduler_kv_cache_config([result])
+    assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
+    assert scheduler_config.kv_cache_groups[0].layer_names == []
+    if vllm_version_is("0.34.0"):
+        assert scheduler_config.kv_cache_groups[1].kv_cache_spec == next(iter(layer_specs.values()))
+    else:
+        assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
+    assert result.kv_cache_groups == original_groups
+
+    # A mixed group must retain target keys even when this PP stage has no
+    # local layers. A standalone draft group has no target object.
+    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.sharded_mamba_group_ids = set()
+    scheduler.layerwise_keys = SimpleNamespace(
+        make_hit_check_keys=MagicMock(side_effect=lambda group_id, *_: [f"target-group{group_id}"])
+    )
+    scheduler.tp_size, scheduler.put_step = 4, 4
+    scheduler.num_mamba_speculative_blocks_by_group = {}
+    scheduler._finished_partial_tail_metas = {}
+    scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4)
+    scheduler.dspark_draft_only_group_ids = frozenset(scheduler_config.dspark_draft_only_group_ids)
+    draft_keys = scheduler.dspark_prefix_keys.make_hit_check_keys("block-hash")
+    for group_id in (0, 3):
+        assert scheduler._make_layerwise_hit_check_keys(group_id, "block-hash") == draft_keys
+    scheduler.layerwise_keys.make_hit_check_keys.assert_not_called()
+    for group_id in (1, 2):
+        assert scheduler._make_layerwise_hit_check_keys(group_id, "block-hash") == [
+            f"target-group{group_id}",
+            *draft_keys,
+        ]
+    assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 2
+
+
+def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_pp_layers):
+    from vllm_ascend.core import kv_cache_config_builder
+
     kv_config = SimpleNamespace(
         num_blocks=4,
         hisparse_host_num_blocks=0,
@@ -279,39 +322,36 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
             return_value=kv_config,
         ),
     ):
-        result = kv_cache_config_builder.get_ascend_kv_cache_config_from_groups(
-            config, kv_config.kv_cache_groups, num_blocks=0
-        )
-    assert result.dspark_draft_only_group_ids == (0, 3)
-    scheduler_config = generate_scheduler_kv_cache_config([result])
-    assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
-    assert scheduler_config.kv_cache_groups[0].layer_names == []
-    assert scheduler_config.kv_cache_groups[1].kv_cache_spec == next(iter(layer_specs.values()))
-    assert result.kv_cache_groups == original_groups
+        result = kv_cache_config_builder.get_ascend_kv_cache_config_from_groups(config, kv_config.kv_cache_groups, 0)
+    return result, original_groups
 
-    # Feed the preserved ownership to its real consumer. A mixed group must
-    # retain target keys even if its representative is draft or this PP stage
-    # has no local layers; standalone draft groups have no target object.
-    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
-    scheduler.sharded_mamba_group_ids = set()
-    scheduler.layerwise_keys = SimpleNamespace(
-        make_hit_check_keys=MagicMock(side_effect=lambda group_id, *_: [f"target-group{group_id}"])
+
+def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers):
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _project_kv_cache_groups_to_worker
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    layer_configs = make_layer_cache_configs(
+        {**layer_specs, "draft-only": draft, "target-only": target, "draft-hidden": draft}
     )
-    scheduler.tp_size, scheduler.put_step = 4, 4
-    scheduler.num_mamba_speculative_blocks_by_group = {}
-    scheduler._finished_partial_tail_metas = {}
-    scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4)
-    scheduler.dspark_draft_only_group_ids = frozenset(scheduler_config.dspark_draft_only_group_ids)
-    draft_keys = scheduler.dspark_prefix_keys.make_hit_check_keys("block-hash")
-    for group_id in (0, 3):
-        assert scheduler._make_layerwise_hit_check_keys(group_id, "block-hash") == draft_keys
-    scheduler.layerwise_keys.make_hit_check_keys.assert_not_called()
-    for group_id in (1, 2):
-        assert scheduler._make_layerwise_hit_check_keys(group_id, "block-hash") == [
-            f"target-group{group_id}",
-            *draft_keys,
-        ]
-    assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 2
+    groups = [
+        KVCacheGroup.from_layers({"draft-only": layer_configs["draft-only"]}),
+        KVCacheGroup.from_layers({name: layer_configs[name] for name in layer_specs}),
+        KVCacheGroup.from_layers({"target-only": layer_configs["target-only"]}),
+        KVCacheGroup.from_layers({"draft-hidden": layer_configs["draft-hidden"]}),
+    ]
+    builder = AscendKVCacheConfigBuilder()
+    with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=groups):
+        annotated = builder.get_kv_cache_groups(config, layer_configs)
+    worker_names = {"target-only"} if empty_pp_layers else {"target-only", *layer_specs}
+    projected = _project_kv_cache_groups_to_worker(annotated, {name: layer_configs[name] for name in worker_names})
+    before = copy.deepcopy(projected)
+    planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
+    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
+        result = builder.get_kv_cache_config_from_groups(config, projected, 4)
+    return result, before
 
 
 def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
@@ -354,7 +394,7 @@ def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_bloc
         groups.append(
             KVCacheGroupSpec(
                 ["layer.1"],
-                MambaSpec(
+                LegacyMambaSpec(
                     shapes=((4,),),
                     dtypes=(torch.float32,),
                     block_size=16,
@@ -520,7 +560,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         # Cover the UniformType wrapper path handled by _infer_mamba_groups.
         wrapped_mamba_spec = UniformTypeKVCacheSpecs.from_specs(
             {
-                "layer.1": MambaSpec(
+                "layer.1": LegacyMambaSpec(
                     shapes=((4,),),
                     dtypes=(torch.float32,),
                     block_size=16,
@@ -537,7 +577,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             KVCacheGroupSpec(["layer.1"], wrapped_mamba_spec),
             KVCacheGroupSpec(
                 ["layer.2"],
-                MambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align"),
+                LegacyMambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align"),
             ),
         ]
         config = self._make_config(extra_config={"backend": "memcache"})
@@ -1253,26 +1293,35 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_chunk_reloads_prefix_with_layer_reuse(self, mock_client_cls):
-        config = self._make_config(
-            extra_config={
-                "backend": "memcache",
-                "layerwise_num_shared_buffers": 1,
-            },
-            num_layers=4,
-        )
-        scheduler = self._make_offload_scheduler(config)
-        self._set_running_chunk(scheduler)
+        for backend in ("memcache", "mooncake"):
+            with self.subTest(backend=backend):
+                config = self._make_config(
+                    extra_config={
+                        "backend": backend,
+                        "layerwise_num_shared_buffers": 1,
+                    },
+                    num_layers=4,
+                )
+                scheduler = self._make_offload_scheduler(config)
+                self._set_running_chunk(scheduler)
+                request, _ = scheduler._unfinished_requests["r1"]
+                # Verifier rows past the known input must not extend the saved checkpoint.
+                request.all_token_ids = range(32)
+                output = self._make_running_chunk_output([])
+                output.num_scheduled_tokens["r1"] = 19
 
-        meta = self._build_connector_meta(scheduler, self._make_running_chunk_output([]))
+                meta = self._build_connector_meta(scheduler, output)
 
-        self.assertTrue(scheduler.layerwise_offload)
-        self.assertEqual(len(meta.requests), 1)
-        load_spec = meta.requests[0].load_spec
-        self.assertIsNotNone(load_spec)
-        self.assertEqual(load_spec.vllm_cached_tokens, 16)
-        self.assertEqual(load_spec.kvpool_cached_tokens, 16)
-        self.assertTrue(load_spec.can_load)
-        self.assertTrue(load_spec.layerwise_previous_step)
+                self.assertTrue(scheduler.layerwise_offload)
+                self.assertEqual(len(meta.requests), 1)
+                self.assertEqual(meta.requests[0].target_token_len, 32)
+                self.assertEqual(meta.snapshot_batch_id is not None, backend == "mooncake")
+                load_spec = meta.requests[0].load_spec
+                self.assertIsNotNone(load_spec)
+                self.assertEqual(load_spec.vllm_cached_tokens, 16)
+                self.assertEqual(load_spec.kvpool_cached_tokens, 16)
+                self.assertTrue(load_spec.can_load)
+                self.assertTrue(load_spec.layerwise_previous_step)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_prefill_preserves_partial_block_with_layer_reuse(self, mock_client_cls):
@@ -2640,7 +2689,7 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
         cache.kv_cache_groups.append(
             KVCacheGroupSpec(
                 ["model.layers.mamba"],
-                MambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align"),
+                LegacyMambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align"),
             )
         )
         cache.hash_block_size = cache.cache_hit_alignment_tokens = 4
@@ -2664,8 +2713,10 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
 @pytest.mark.parametrize("block_key", [False, True])
 def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.layerwise_offload = False
     scheduler.use_block_key_layerwise = block_key
     scheduler.use_layerwise_transfer = not block_key
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
     scheduler.use_eagle = False
     scheduler.cacheable_group_ids = [0]
     scheduler.original_block_size = [16]

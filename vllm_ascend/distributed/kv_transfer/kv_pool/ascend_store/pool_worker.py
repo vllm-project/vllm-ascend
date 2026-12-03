@@ -5,7 +5,7 @@ import math
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
 import vllm.envs as envs
@@ -23,12 +23,16 @@ from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupRole,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import (
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
@@ -85,6 +89,7 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -226,12 +231,16 @@ class BaseKVPoolWorker(ABC):
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
-        use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-        self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.use_eagle = False
+        if vllm_version_is("0.34.0"):
+            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
+            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
-        self.grouped_block_size = [block_size * self.dcp_size for block_size in self.original_block_size]
+        self.grouped_block_size = infer_group_block_sizes(
+            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+        )
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
@@ -346,6 +355,18 @@ class BaseKVPoolWorker(ABC):
             self.effective_heads_per_rank = tp_mismatch_info.effective_heads_per_rank
             self.num_sub_keys = tp_mismatch_info.num_sub_keys
 
+    def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
+        if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
+            return ()
+        assert self.kv_cache_config is not None
+        groups = []
+        for group_id in self.cacheable_group_ids:
+            group = self.kv_cache_config.kv_cache_groups[group_id]
+            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+                raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
+            groups.append((group_id, self.get_group_tp_size(group_id)))
+        return tuple(groups)
+
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
         if self.kv_role == "kv_consumer" and self.can_put:
@@ -371,7 +392,11 @@ class BaseKVPoolWorker(ABC):
                         partitions[-i] += 1
 
         pool_key_namespace = build_pool_key_namespace(
-            vllm_config, self.kv_cache_config, self.dcp_size, self.cache_transfer_granularity
+            vllm_config,
+            self.kv_cache_config,
+            self.dcp_size,
+            self.cache_transfer_granularity,
+            group_sharding=self._hisparse_pcp_group_sharding(),
         )
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
@@ -473,7 +498,7 @@ class BaseKVPoolWorker(ABC):
 
         group_uses_align_state: list[bool] = []
         for group in self.kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 specs = [kv_cache_spec.kv_cache_specs[layer_name] for layer_name in group.layer_names]
             else:
@@ -490,7 +515,7 @@ class BaseKVPoolWorker(ABC):
         if not use_hybrid or kv_cache_config is None:
             return False
         for group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 if any(isinstance(spec, MambaSpec) for spec in kv_cache_spec.kv_cache_specs.values()):
                     return True
@@ -712,7 +737,7 @@ class BaseKVPoolWorker(ABC):
         result = dict(kv_caches)
         copy_funcs = None
         for group in self.kv_cache_config.kv_cache_groups:
-            specs = group.kv_cache_spec
+            specs = get_group_layout(group)
             for name in group.layer_names:
                 spec = specs.kv_cache_specs[name] if isinstance(specs, UniformTypeKVCacheSpecs) else specs
                 if not isinstance(spec, MambaSpec):
@@ -902,11 +927,12 @@ class BaseKVPoolWorker(ABC):
             self._kv_stats = AscendStoreKVConnectorStats()
             return stats
 
-    def _record_invalid_blocks_ids(self, block_ids: list[int]) -> None:
-        if not block_ids:
+    def _record_invalid_blocks_ids(self, block_ids: Iterable[int]) -> None:
+        new_block_ids = tuple(block_ids)
+        if not new_block_ids:
             return
         with self._invalid_block_ids_lock:
-            self._invalid_block_ids.update(block_ids)
+            self._invalid_block_ids.update(new_block_ids)
 
     def _record_failed_request(self, request: ReqMeta) -> None:
         request.can_save = False
@@ -1237,7 +1263,9 @@ class BaseKVPoolWorker(ABC):
             if not keys:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(self.hash_block_size, present)
+            pool = ExternalCachedBlockPool(
+                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+            )
             hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
@@ -1526,7 +1554,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.m_store,
                 self.token_database,
                 self.grouped_block_size,
-                self.tp_rank,
+                self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
                 self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
@@ -1679,7 +1707,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     ret,
                 )
                 if len(request.block_ids_by_group) == 1:
-                    self._invalid_block_ids.update(missing_block_ids)
+                    self._record_invalid_blocks_ids(missing_block_ids)
                 elif missing_block_ids:
                     logger.error(
                         "KV load failed for hybrid request %s. "
@@ -1694,7 +1722,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     [1] * len(block_id_list_c),
                 )
                 if len(request.block_ids_by_group) == 1:
-                    self._invalid_block_ids.update(missing_block_ids)
+                    self._record_invalid_blocks_ids(missing_block_ids)
                 elif missing_block_ids:
                     logger.error(
                         "KV load failed for hybrid request %s. "

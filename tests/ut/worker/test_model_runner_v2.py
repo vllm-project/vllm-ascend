@@ -48,6 +48,7 @@ from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
+    runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -67,7 +68,7 @@ def _make_runner(*args, **kwargs):
     )
     runner.kv_cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     runner.kvpp = SimpleNamespace(complete_forward=lambda: None)  # type: ignore[assignment]
-    runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock())
+    runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock(), postprocess_state=Mock())
     runner.prompt_logprobs_worker = None
     runner.execute_model_state = None
     runner.dcp_size = 1
@@ -902,6 +903,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner = _make_runner(need_timing=False)
     runner.device = torch.device("cpu")
     runner.load_config = SimpleNamespace(load_format="auto")
+    runner.pp_handler = None
     runner.vllm_config.load_config = runner.load_config
     runner.model_config.dtype = torch.bfloat16
     runner.model_config.logits_processors = None
@@ -922,7 +924,11 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.use_aux_hidden_state_outputs = False
     runner.encoder_cache = None
     runner.num_speculative_steps = int(with_draft)
-    runner.speculative_config = SimpleNamespace(prefill_context_kv_only=False) if with_draft else None
+    runner.speculative_config = (
+        SimpleNamespace(prefill_context_kv_only=False, draft_model_config=SimpleNamespace(model="draft"))
+        if with_draft
+        else None
+    )
     runner.is_first_pp_rank = True
     runner._draft_workspace_lane = object()
     model = SimpleNamespace()
@@ -984,7 +990,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     if runner.speculator:
         # vLLM main reads the draft-logits cache while loading the model.
         runner.speculator.draft_logits = None
-    if runner.speculator:
+        runner.speculator.model = torch.nn.Module()
         runner.speculator.load_model.side_effect = lambda _target: load_attention("draft.attn")
 
     @contextmanager
@@ -1091,6 +1097,7 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner.device = torch.device("cpu")
     runner.is_first_pp_rank = runner.is_last_pp_rank = True
     runner.max_num_tokens, runner.max_num_reqs = 8, 2
+    runner.max_model_len = runner.max_num_tokens
     runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
     runner.input_buffers = InputBuffers(2, 32, runner.device)
@@ -1900,7 +1907,7 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
     runner.model_config = SimpleNamespace(
         rswa_window=(4 if rswa else None), hf_config=SimpleNamespace(model_type="other_model"), use_mla=False
     )
-    runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1)
+    runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1, postprocess_state=Mock())
     runner.eplb = SimpleNamespace(set_batch_phase=MagicMock())
     runner.pcp_manager = None
     runner.speculator = object() if speculator else None
@@ -2130,7 +2137,7 @@ def test_postprocess_sampled_copies_only_with_speculator():
     runner._copy_num_computed_tokens_to_cpu = MagicMock()
     with patch.object(GPUModelRunner, "postprocess_sampled") as parent:
         runner.postprocess_sampled("idx", "tok", 1, 0, query_start_loc="q")
-    parent.assert_called_once_with("idx", "tok", 1, 0, "q")
+    parent.assert_called_once_with("idx", "tok", 1, 0, "q", None)
     runner._copy_num_computed_tokens_to_cpu.assert_called_once_with()
 
     runner.speculator = None
@@ -2505,7 +2512,7 @@ def test_device_only_postprocess_keeps_device_update_without_d2h():
     runner.num_computed_tokens_event = MagicMock()
     with patch.object(GPUModelRunner, "postprocess_sampled") as parent:
         runner.postprocess_sampled("idx", "tok", 3, 2, query_start_loc="q")
-    parent.assert_called_once_with("idx", "tok", 3, 2, "q")
+    parent.assert_called_once_with("idx", "tok", 3, 2, "q", None)
     runner.num_computed_tokens_event.record.assert_not_called()
 
 
@@ -2955,7 +2962,7 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
     runner.req_states.num_computed_tokens.gpu[:] = torch.tensor([98, 195, 0, 0])
     expected_device = runner.req_states.num_computed_tokens.gpu.clone()
 
-    def reject(_self, idx_mapping, _tokens, _num_sampled, num_rejected, _query_start_loc):
+    def reject(_self, idx_mapping, _tokens, _num_sampled, num_rejected, _query_start_loc, _draft_tokens=None):
         runner.req_states.num_computed_tokens.gpu[idx_mapping] -= num_rejected
 
     for req_ids in (["r1", "r0"], ["r0", "r1"]):
