@@ -384,7 +384,7 @@ def test_v41_draft_context_store_routes_packed_a5_cache_to_device_writer():
         # routes through the device writer; without it the call falls back to
         # the scatter path this test is not exercising.
         packed_cache_ops=SimpleNamespace(uses_a5_packed_cache=True, write_attention_cache=writer),
-        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=cache)),
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=[cache])),
     )
     slots = torch.tensor([129, -1, 258])
     values = torch.randn(3, 1, 8)

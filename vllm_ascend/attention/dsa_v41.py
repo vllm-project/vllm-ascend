@@ -357,7 +357,6 @@ def _packed_cache_ready(backend, *caches: torch.Tensor | None) -> bool:
         return all(cache is not None and cache.dtype == torch.int8 and cache.shape[-1] == 608 for cache in caches)
     return False
 
-
 def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
     """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk]."""
     if indices.shape[-1] < topk:
@@ -430,7 +429,7 @@ class AscendDSAV41Impl:
         # Replicated-cache collectives and packaged A5 prefill/mixed writes
         # run on the current stream after the independent Q/KV work joins.
         # A missing prefill classification also cannot qualify as pure decode.
-        cache = attn.dsa_attn.swa_cache_layer.kv_cache[0]
+        cache = attn.dsa_attn.swa_cache_layer.kv_cache
         return metadata.global_metadata is not None or (
             _packed_cache_ready(getattr(attn, "packed_cache_ops", None), cache)
             and (metadata.num_prefills > 0 or metadata.num_decodes != metadata.num_reqs)
@@ -678,7 +677,7 @@ class AscendDSAV41Impl:
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         backend = getattr(attn, "packed_cache_ops", None)
-        cache = attn.long_kv_cache.kv_cache[0]
+        cache = attn.long_kv_cache.kv_cache
         if _packed_cache_ready(backend, cache):
             backend.write_attention_cache(
                 cache,
@@ -742,7 +741,8 @@ class AscendDSAV41Impl:
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
         backend = getattr(attn, "packed_cache_ops", None)
-        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache[0]
+        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+
         if _packed_cache_ready(backend, swa_cache, source_cache):
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
