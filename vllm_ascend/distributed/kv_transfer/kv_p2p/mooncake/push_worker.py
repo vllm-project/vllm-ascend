@@ -332,7 +332,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 setattr(self, name, getattr(self.transfer_metadata, name))
             self._zmq_context = Context()
             self._sender_executor = ThreadPoolExecutor(
-                max_workers=self._get_transfer_max_workers(self.vllm_config),
+                max_workers=self._get_transfer_max_workers(self.vllm_config, default=64),
                 initializer=torch.npu.set_device,
                 initargs=(self._device,),
                 thread_name_prefix="MooncakePushSending",
@@ -1194,12 +1194,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         while self._pending_sends:
             self._process_sending_requests(wait=True)
         self._send_completions()
-        wait_futures(
-            dest.completion
-            for state in self._reqs_send_state.values()
-            for dest in state.destinations.values()
-            if dest.completion is not None
-        )
+        # WRITEs no longer access source blocks; DONE/ACK only carries status.
+        # Keep notifications in the background and retire their bookkeeping in
+        # get_transfer_results() once every destination is terminal.
         self._prefilling_request_ids = ()
 
     def maybe_raise_thread_error(self) -> None:
