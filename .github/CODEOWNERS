@@ -283,7 +283,7 @@
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kda_recoverssm_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/pull_request/four_card/test_qwen_gdn_recoverssm.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/ops/triton/gdn/test_qwen_gdn_recoverssm.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/models/test_glm5next_recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /tests/ut/models/test_glm5next_recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /tests/ut/models/test_kimi_recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha

@@ -37,22 +37,22 @@
 # Named test lists selected via ``select_tests.py --curated <name>``.
 curated_tests:
   kvpp:
-    - tests/e2e/pull_request/two_card/test_kvpp.py
+    - tests/e2e/pull_request/worker/v2/test_kvpp.py
   # A5 (Ascend 950) curated test suite
   a5:
-    - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
-    - tests/e2e/pull_request/one_card/test_tilelang_a5.py
-    - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
-    - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
-    - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
-    - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
-    - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
-    - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
-    - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
-    - tests/e2e/pull_request/two_card/ops/test_pcp_quantized_routing.py
-    - tests/e2e/pull_request/one_card/test_hisparse_attention.py
-    - tests/e2e/pull_request/one_card/test_hisparse_integration.py
-    - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
+    - tests/e2e/pull_request/compilation/test_qli_metadata_a5.py
+    - tests/e2e/pull_request/ops/tilelang/test_tilelang_a5.py
+    - tests/e2e/pull_request/distributed/expert_transfer/test_expert_offload_a5.py
+    - tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
+    - tests/e2e/pull_request/models/test_engram_registration_performance.py
+    - tests/e2e/pull_request/models/test_glm5_3_flash_hif8.py
+    - tests/e2e/pull_request/attention/test_mla_fp8_decode_layout_a5.py
+    - tests/e2e/pull_request/attention/test_flash_attn_precision.py
+    - tests/e2e/pull_request/ops/test_swiglu_mx_quant.py
+    - tests/e2e/pull_request/ops/fused_moe/test_pcp_quantized_routing.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_attention.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_integration.py
+    - tests/e2e/pull_request/hisparse/test_hisparse_prefill_staging.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -62,54 +62,54 @@ curated_tests:
 # rotation once the underlying issue is fixed, and remove it from this list.
 skip_tests:
   # Temporarily skipped: intermittent output mismatch with MRV2 + PP; investigating.
-  - tests/e2e/pull_request/four_card/model_runner_v2/test_kvpp_pp.py
+  - tests/e2e/pull_request/worker/v2/test_kvpp_pp.py
   # Temporarily skipped: the precision check in test_graph_mode.py is
   # unstable; re-enable once the graph mode precision issue is fixed.
-  - tests/e2e/pull_request/four_card/test_graph_mode.py
+  - tests/e2e/pull_request/compilation/test_graph_mode.py
   # Probabilistic failure, need fix (pooling classification)
-  - tests/e2e/pull_request/one_card/_310p/test_classification_310p.py
+  - tests/e2e/pull_request/_310p/test_classification_310p.py
   # Broken after CANN and triton-ascend upgrade
-  - tests/e2e/pull_request/one_card/model_runner_v2/test_uva.py
+  - tests/e2e/pull_request/worker/v2/test_uva.py
   # Temporarily skipped due to flaky failures, pending investigation
-  - tests/e2e/pull_request/two_card/test_qwen3_performance.py
+  - tests/e2e/pull_request/models/test_qwen3_performance.py
   # Temporarily skipped: this test is currently broken
-  - tests/e2e/pull_request/two_card/lora/test_llama32_lora_tp2.py
+  - tests/e2e/pull_request/lora/test_llama32_lora_tp2.py
   # Temporarily skipped: capture/replay metrics unstable
-  - tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py
+  - tests/e2e/pull_request/compilation/test_aclgraph_capture_replay.py
   # Temporarily skipped: this test is currently broken
-  - tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py
+  - tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_step3p5.py
   # Temporarily skip while A3 NPU startup timeouts are investigated in PR #23118.
-  - tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py
+  - tests/e2e/pull_request/distributed/kv_transfer/sparse_kv_offload/test_sparse_kv_offload_lifecycle.py
 
 # === Accuracy Tests ===
 # The accuracy test files. All A3 partitions now target 560T labels directly,
 # so this list no longer changes routing; it is kept as the canonical record
 # of the accuracy-critical suite.
 accuracy_tests:
-  - tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py
-  - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_lilicorr.py
-  - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py
-  - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dspark.py
-  - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_mtp.py
-  - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py
-  - tests/e2e/pull_request/two_card/test_shared_expert_dp.py
-  - tests/e2e/pull_request/two_card/test_shared_expert_dp_graph.py
-  - tests/e2e/pull_request/two_card/lora/test_ilama_lora_tp2.py
-  - tests/e2e/pull_request/two_card/lora/test_llama32_lora_tp2.py
-  - tests/e2e/pull_request/two_card/lora/test_qwen35_densemodel_lora_tp.py
-  - tests/e2e/pull_request/two_card/lora/test_qwen3moe_lora.py
-  - tests/e2e/pull_request/two_card/spec_decode/test_spec_decode.py
-  - tests/e2e/pull_request/two_card/spec_decode/test_spec_decode_heavy.py
-  - tests/e2e/pull_request/two_card/test_pipeline_parallel.py
-  - tests/e2e/pull_request/four_card/test_deepseek_v4.py
-  - tests/e2e/pull_request/four_card/test_graph_mode.py
-  - tests/e2e/pull_request/four_card/test_pipeline_parallel.py
-  - tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py
-  - tests/e2e/pull_request/four_card/context_parallel/test_deepseek_v4.py
-  - tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py
-  - tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py
-  - tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py
-  - tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py
+  - tests/e2e/pull_request/attention/test_mla_prolog_head_padding.py
+  - tests/e2e/pull_request/worker/v2/test_qwen3_8_lilicorr.py
+  - tests/e2e/pull_request/worker/v2/test_qwen3_6_dflash.py
+  - tests/e2e/pull_request/worker/v2/test_qwen3_6_dspark.py
+  - tests/e2e/pull_request/worker/v2/test_qwen3_6_mtp.py
+  - tests/e2e/pull_request/worker/v2/test_qwen3_8b_dspark_batch_sharded.py
+  - tests/e2e/pull_request/ops/fused_moe/test_shared_expert_dp.py
+  - tests/e2e/pull_request/ops/fused_moe/test_shared_expert_dp_graph.py
+  - tests/e2e/pull_request/lora/test_ilama_lora_tp2.py
+  - tests/e2e/pull_request/lora/test_llama32_lora_tp2.py
+  - tests/e2e/pull_request/lora/test_qwen35_densemodel_lora_tp.py
+  - tests/e2e/pull_request/lora/test_qwen3moe_lora.py
+  - tests/e2e/pull_request/worker/v2/spec_decode/test_spec_decode.py
+  - tests/e2e/pull_request/worker/v2/spec_decode/test_spec_decode_heavy.py
+  - tests/e2e/pull_request/distributed/test_pipeline_parallel_pp2.py
+  - tests/e2e/pull_request/models/test_deepseek_v4.py
+  - tests/e2e/pull_request/compilation/test_graph_mode.py
+  - tests/e2e/pull_request/distributed/test_pipeline_parallel_dp2pp2.py
+  - tests/e2e/pull_request/attention/context_parallel/test_accuracy_v2.py
+  - tests/e2e/pull_request/attention/context_parallel/test_deepseek_v4.py
+  - tests/e2e/pull_request/worker/v2/test_deepseek_v4.py
+  - tests/e2e/pull_request/worker/v2/spec_decode/test_dspark_deepseekv4.py
+  - tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_qwen3_next.py
+  - tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_step3p5.py
 
 # === Partition Configuration ===
 # Maps logical test buckets to exact labels from runner_label.json and controls

@@ -32,14 +32,6 @@ msgid "## Available Commands"
 msgstr "## 可用命令"
 
 msgid ""
-"Run specific E2E tests under `tests/e2e/pull_request/`. Tests are "
-"automatically routed to the appropriate NPU runner based on the test path."
-msgstr "运行 `tests/e2e/pull_request/` 下的特定 E2E 测试。测试会根据路径自动路由到相应的 NPU 运行器。"
-
-msgid "**Routing rules** (matched in order):"
-msgstr "**路由规则**（按顺序匹配）："
-
-msgid ""
 "> Only test paths under `tests/e2e/pull_request/` are supported. Tests in "
 "`tests/e2e/nightly/`, `tests/e2e/models/`, or `tests/e2e/doctests/` are not "
 "accepted by `/e2e`. Use `/nightly` for nightly tests."
@@ -164,9 +156,6 @@ msgstr "**用法：**"
 msgid "**Examples:**"
 msgstr "**示例：**"
 
-msgid "| Test path contains | Runner |"
-msgstr "| 测试路径包含 | 运行器 |"
-
 msgid "| Syntax | Scope |"
 msgstr "| 语法 | 作用域 |"
 
@@ -178,24 +167,6 @@ msgstr "| 命令 | PR评论 | Issue评论 |"
 
 msgid "| Command | Who can trigger |"
 msgstr "| 命令 | 触发者 |"
-
-msgid "| `four_card/_310p` | 310P 4-card |"
-msgstr "| `four_card/_310p` | 310P 四卡 |"
-
-msgid "| `two_card/_310p` | 310P 2-card |"
-msgstr "| `two_card/_310p` | 310P 双卡 |"
-
-msgid "| `one_card/_310p` | 310P single card |"
-msgstr "| `one_card/_310p` | 310P 单卡 |"
-
-msgid "| `four_card` | A3 4-card |"
-msgstr "| `four_card` | A3 四卡 |"
-
-msgid "| `two_card` | A3 2-card |"
-msgstr "| `two_card` | A3 双卡 |"
-
-msgid "| Others (e.g. `one_card`) | A2 single card |"
-msgstr "| 其他（例如 `one_card`） | A2 单卡 |"
 
 msgid "| `/nightly <test_cases>` | Runs on `main` branch |"
 msgstr "| `/nightly <test_cases>` | 在 `main` 分支上运行 |"
@@ -717,3 +688,22 @@ msgstr ""
 "相同的路径，并归档本地存在的那些路径。配置中缺失的路径\n"
 "在该节点上会被跳过。`--log-path` 请求会为该次运行添加路径，并\n"
 "继续使用请求中指定的节点映射。"
+
+msgid ""
+"Run specific E2E tests under `tests/e2e/pull_request/`. Tests are "
+"automatically routed to the appropriate NPU runner based on the per-file "
+"runner manifest (`.github/workflows/scripts/e2e_runners.yaml`)."
+msgstr ""
+"运行 `tests/e2e/pull_request/` 下的特定 E2E "
+"测试。测试会根据逐文件运行器清单（`.github/workflows/scripts/e2e_runners.yaml`）自动路由到相应的 NPU "
+"运行器。"
+
+msgid ""
+"**Routing rules**: the test tree mirrors the `vllm_ascend/` source layout; each\n"
+"test file's runner (chip type + card count) is declared in\n"
+"`.github/workflows/scripts/e2e_runners.yaml` (e.g. `a2-1`, `a3-2`, `a3-4`,\n"
+"`a5-4`, `310p-1`, `310p-2`, `310p-4`)."
+msgstr ""
+"**路由规则**：测试树镜像 `vllm_ascend/` 源码布局；每个测试文件的运行器（芯片类型 + 卡数）在\n"
+"`.github/workflows/scripts/e2e_runners.yaml` 中声明（例如 `a2-1`、`a3-2`、`a3-4`、\n"
+"`a5-4`、`310p-1`、`310p-2`、`310p-4`）。"

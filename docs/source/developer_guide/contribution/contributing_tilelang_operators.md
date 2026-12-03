@@ -9,7 +9,7 @@ for the TileLang integration roadmap.
 - [ ] PR description.
 - [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`.
 - [ ] Markdown operator document: `vllm_ascend/ops/tilelang/docs/<operator>.md`, covering functionality, algorithm, parameters, constraints, origin and test entry points.
-- [ ] Operator tests (single-card operator tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/` or PR integration tests under `tests/e2e/pull_request/one_card/`); warmup unit tests, when applicable: `tests/ut/model_executor/warmup/`.
+- [ ] Operator tests (single-card operator tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/` or PR integration tests under `tests/e2e/pull_request/ops/tilelang/`); warmup unit tests, when applicable: `tests/ut/model_executor/warmup/`.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
 ## Overall objectives
@@ -200,7 +200,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_ji
 In a 950PR&950DT Products image with a visible NPU, run the infrastructure smoke test:
 
 ```bash
-pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py
+pytest -q tests/e2e/pull_request/ops/tilelang/test_tilelang_a5.py
 ```
 
 These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. Each production operator also requires the operator and model coverage described above; follow the [PR testing requirements](testing.md#pr-testing-requirements) and [PR selective testing](testing.md#pr-selective-testing-ci) for validation and runner selection.

@@ -73,6 +73,6 @@ The existing operator tests use the production width of 256 code bytes and a 258
 The existing NPU suite is in the one-card PR directory. This documentation change does not relocate or add tests.
 
 ```bash
-pytest -sv tests/e2e/pull_request/one_card/test_turboquant_finalize.py
+pytest -sv tests/e2e/pull_request/quantization/methods/kv_cache/turboquant/test_turboquant_finalize.py
 pytest -sv tests/ut/quantization/methods/kv_cache/turboquant/test_latent.py
 ```

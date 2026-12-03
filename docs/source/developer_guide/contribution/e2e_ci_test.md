@@ -27,10 +27,10 @@ Post a comment on the PR specifying which test paths to run:
 
 | Comment format | Effect |
 |---|---|
-| `/e2e tests/e2e/pull_request/one_card/test_foo.py` | Run one test file on one_card |
-| `/e2e tests/e2e/pull_request/two_card/test_bar.py` | Run one test file on two_card |
-| `/e2e path1 path2 path3` | Run multiple files, routed by path pattern |
-| `/e2e tests/e2e/pull_request/one_card/test_foo.py::test_case` | Run a specific test case |
+| `/e2e tests/e2e/pull_request/attention/test_mla_precision.py` | Run one test file |
+| `/e2e tests/e2e/pull_request/distributed/test_data_parallel_tp2.py` | Run one test file |
+| `/e2e path1 path2 path3` | Run multiple files, each routed by the runner manifest |
+| `/e2e tests/e2e/pull_request/attention/test_mla_precision.py::test_case` | Run a specific test case |
 
 The comment itself triggers the workflow — no label is required.
 
@@ -41,40 +41,44 @@ the provided test paths will run, which saves CI resources.
 
 ## Path Routing Rules
 
-The workflow routes each test path to the correct hardware runner via the
-`runner_mapping` regex patterns in
-[`.github/workflows/scripts/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml). Each pattern maps
-to a logical partition, which selects an exact runner label from `runner_label.json`:
+The workflow routes each test file to the correct hardware runner via the
+per-file manifest
+`.github/workflows/scripts/e2e_runners.yaml`.
+Each entry maps a test file to a logical partition, which selects an exact
+runner label from `runner_label.json`:
 
-| Path pattern | Hardware | Runner |
+| Partition | Hardware | Runner |
 |---|---|---|
-| `two_card` in path | two_card A3 NPU (560T) | `linux-aarch64-a3-800i-2` |
-| `four_card` in path | four_card A3 NPU (560T) | `linux-aarch64-a3-800i-4` |
-| `_310p` in filename under one_card | Ascend 310P x1 | `linux-aarch64-310p-1` |
-| `_310p` in filename under two_card | Ascend 310P x2 | `linux-aarch64-310p-2` |
-| `_310p` in filename under four_card | Ascend 310P x4 | `linux-aarch64-310p-4` |
-| All other paths | one_card A2 NPU (B1/B3 mixed pool) | `linux-aarch64-a2b1b3-1-hk-001` |
+| `a3-2` | A3 NPU x2 (560T) | `linux-aarch64-a3-800i-2` |
+| `a3-4` | A3 NPU x4 (560T) | `linux-aarch64-a3-800i-4` |
+| `a2-1` | A2 NPU x1 (B1/B3 mixed pool) | `linux-aarch64-a2b1b3-1-hk-001` |
+| `a5-4` | A5 NPU x4 | `linux-aarch64-a5-4` |
+| `310p-1` | Ascend 310P x1 | `linux-aarch64-310p-1` |
+| `310p-2` | Ascend 310P x2 | `linux-aarch64-310p-2` |
+| `310p-4` | Ascend 310P x4 | `linux-aarch64-310p-4` |
 
-When paths from multiple categories are listed in a single comment, each category's
+When paths from multiple partitions are listed in a single comment, each partition's
 tests run on its respective hardware in parallel.
 
 ## Test Path Reference
 
-The `tests/e2e/pull_request/` directory is organized by hardware category:
+The `tests/e2e/pull_request/` directory mirrors the `vllm_ascend/` source
+layout, so a test lives next to the module it covers:
 
 ```text
 tests/e2e/pull_request/
-├── one_card/          # Single card tests → A2 NPU x1 runner
-├── two_card/          # Two card tests → A3 NPU x2 runner
-├── four_card/         # Four card tests → A3 NPU x4 runner
+├── attention/         # tests for vllm_ascend/attention/
+├── distributed/       # tests for vllm_ascend/distributed/
+├── ops/               # tests for vllm_ascend/ops/
+├── worker/            # tests for vllm_ascend/worker/
+├── ...
 ```
 
-310P tests use a subdirectory whose name contains `_310p` under the corresponding card directory:
+310P-specific tests keep the `_310p/` directory and the `_310p` filename
+suffix; their runner is declared in the manifest like every other test:
 
 ```text
-tests/e2e/pull_request/one_card/_310p/   # 310P single card
-tests/e2e/pull_request/two_card/_310p/   # 310P two card
-tests/e2e/pull_request/four_card/_310p/  # 310P four card
+tests/e2e/pull_request/_310p/            # 310P tests (x1 / x2 / x4 per manifest)
 ```
 
 ## Comparison with PR-Selected Tests
@@ -88,22 +92,22 @@ tests/e2e/pull_request/four_card/_310p/  # 310P four card
 
 ## Examples
 
-Run a single one_card test:
+Run a single-card test:
 
 ```text
-/e2e tests/e2e/pull_request/one_card/test_offline_inference.py
+/e2e tests/e2e/pull_request/attention/test_mla_precision.py
 ```
 
-Run a two_card test:
+Run a two-card test:
 
 ```text
-/e2e tests/e2e/pull_request/two_card/test_data_parallel.py
+/e2e tests/e2e/pull_request/distributed/test_data_parallel.py
 ```
 
 Run tests across multiple hardware categories in one comment:
 
 ```text
-/e2e tests/e2e/pull_request/one_card/test_offline_inference.py tests/e2e/pull_request/two_card/test_data_parallel.py
+/e2e tests/e2e/pull_request/attention/test_mla_precision.py tests/e2e/pull_request/distributed/test_data_parallel.py
 ```
 
 Re-trigger after fixing an issue: pushing a new commit does not start CI by itself.
@@ -121,9 +125,9 @@ latest commit.
 
 **Tests ran on the wrong hardware.**
 
-- Check that the path includes the expected directory segment (`one_card`, `two_card`,
-  `four_card`, or `_310p`). Paths that do not match any of these patterns are routed to
-  the one_card runner by default.
+- Check that the path points to an existing test file under `tests/e2e/pull_request/`.
+  Every test file must have an entry in `.github/workflows/scripts/e2e_runners.yaml`;
+  files without a manifest entry are rejected.
 
 **The `parse-comment` job skipped with a permission error.**
 
