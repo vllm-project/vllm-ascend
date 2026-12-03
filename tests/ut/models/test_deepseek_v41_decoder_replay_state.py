@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,6 +15,7 @@ from vllm_ascend.attention.utils import uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
@@ -179,7 +181,8 @@ def test_decoder_replay_builder_prepares_pcp_rope(state, monkeypatch):
 
 
 @pytest.mark.parametrize("actual_tokens", [0, 2])
-def test_replay_metadata_preserves_pcp_layout_contract(state, monkeypatch, actual_tokens):
+@pytest.mark.parametrize("deferred", [False, True])
+def test_replay_metadata_preserves_pcp_layout_contract(state, monkeypatch, actual_tokens, deferred):
     state.num_tokens = 2
     state.num_actual_tokens = actual_tokens
     state.config.model_config = SimpleNamespace(max_model_len=16)
@@ -207,7 +210,11 @@ def test_replay_metadata_preserves_pcp_layout_contract(state, monkeypatch, actua
         assert common.num_input_tokens == 2
         return metadata
 
-    state.builders = [(1, ["decoder.swa_cache"], SimpleNamespace(build=build, take_device_metadata_tasks=lambda: []))]
+    run = Mock()
+    task = DeviceMetadataTask(DeviceMetadataStage.ATTENTION, run, id(metadata))
+    state.builders = [
+        (1, ["decoder.swa_cache"], SimpleNamespace(build=build, take_device_metadata_tasks=lambda: [task]))
+    ]
     batch = SimpleNamespace(
         num_reqs=1,
         seq_lens=torch.tensor([8], dtype=torch.int32),
@@ -219,8 +226,14 @@ def test_replay_metadata_preserves_pcp_layout_contract(state, monkeypatch, actua
     replay_inputs = replay_mod.DecoderReplayInputs(
         batch, (torch.zeros(1, 1), torch.zeros(1, 1)), state.slots, [], torch.zeros(1)
     )
-    result = replay_mod.DecoderReplayState._build_metadata(state, replay_inputs, offsets)
+    tasks: list[DeviceMetadataTask] | None = [] if deferred else None
+    result = replay_mod.DecoderReplayState._build_metadata(state, replay_inputs, offsets, tasks=tasks)
     assert result["decoder.swa_cache"] is metadata
+    if deferred:
+        run.assert_not_called()
+        assert tasks == [task]
+        tasks[0].run()
+    run.assert_called_once()
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
@@ -361,7 +374,7 @@ def test_compacted_pcp_rank_uses_padded_dp_count(synchronized_dp, monkeypatch, a
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("sequence_parallel", [False, True])
-def test_replay_context_preserves_layout_masks_and_restores_mc2(state, monkeypatch, compact, fail, sequence_parallel):
+def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch, compact, fail, sequence_parallel):
     original_padding = torch.tensor([False, True, False, True])
     state.layers.sequence_parallel = sequence_parallel
     gather_padding = Mock(side_effect=lambda *args, **kwargs: original_padding.clone())
@@ -372,6 +385,7 @@ def test_replay_context_preserves_layout_masks_and_restores_mc2(state, monkeypat
         slot_mapping={"original": torch.arange(4)},
         is_padding=original_padding[:2] if sequence_parallel else original_padding,
         additional_kwargs={"eplb_heat_collection_status": True},
+        moe_layer_index=21,
     )
     state.num_tokens = 4
     state.num_actual_tokens = 2 if compact else 3
@@ -381,7 +395,7 @@ def test_replay_context_preserves_layout_masks_and_restores_mc2(state, monkeypat
     state.metadata = {"compacted": object()}
     mask = torch.tensor([False, True, False, True, True, False])
     saved_mask = mask.clone()
-    inner = SimpleNamespace(additional_kwargs={"mc2_mask": mask})
+    inner = SimpleNamespace(additional_kwargs={"mc2_mask": mask}, moe_layer_index=0)
     current = [outer]
     monkeypatch.setattr(replay_mod, "get_forward_context", lambda: current[0])
     monkeypatch.setattr(replay_mod, "get_mc2_mask", lambda: mask)
@@ -407,23 +421,140 @@ def test_replay_context_preserves_layout_masks_and_restores_mc2(state, monkeypat
                 [True, True, False, False, False, False] if compact else [True, False, True, False, False, False]
             )
             assert inner.additional_kwargs["eplb_heat_collection_status"] is True
+            assert inner.moe_layer_index == 21
+            inner.moe_layer_index += 19
             if fail:
                 raise RuntimeError("decoder failure")
     except RuntimeError:
         assert fail
+    assert current[0] is outer and outer.moe_layer_index == 21
     assert torch.equal(mask, saved_mask)
     assert torch.equal(original_padding, torch.tensor([False, True, False, True]))
     assert gather_padding.call_count == int(sequence_parallel)
 
 
-@pytest.mark.parametrize("prompt_logprobs", [None, 0, 3])
-def test_request_reuse_refreshes_prompt_logprob_retention(state, monkeypatch, prompt_logprobs):
+@pytest.mark.parametrize(
+    ("sampling_params", "keeps_rows"),
+    [
+        pytest.param(None, False, id="no-sampling-params"),
+        pytest.param(
+            SimpleNamespace(prompt_logprobs=None, prompt_logprob_token_ids=None),
+            False,
+            id="generation",
+        ),
+        pytest.param(
+            SimpleNamespace(prompt_logprobs=0, prompt_logprob_token_ids=None),
+            True,
+            id="prompt-logprobs",
+        ),
+        pytest.param(
+            SimpleNamespace(
+                prompt_logprobs=None,
+                prompt_logprob_token_ids=np.array([[1]], dtype=np.int32),
+            ),
+            True,
+            id="target-token-scoring",
+        ),
+    ],
+)
+def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sampling_params, keeps_rows):
     monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
     model_state = EngramModelState.__new__(EngramModelState)
     model_state.decoder_replay_state = state
     model_state._replay_start_np = np.zeros(4, dtype=np.int32)
     state.keeps_rows[1] = True
-    request = SimpleNamespace(replay_start=7, sampling_params=SimpleNamespace(prompt_logprobs=prompt_logprobs))
+    request = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
     model_state.add_request(1, request)
-    assert state.keeps_rows[1] == (prompt_logprobs is not None)
+    assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7
+
+
+@pytest.mark.parametrize("uses_pcp_replay", [False, True])
+def test_only_pcp_compaction_waits_for_batch_producer(state, monkeypatch, uses_pcp_replay):
+    producer = object()
+    calls = Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: calls.stream)
+    monkeypatch.setattr(state, "_prepare_compact_replay", calls.prepare_compact_replay)
+    replay_inputs = replace(inputs(), metadata_producer_stream=producer)
+    plan = replace(state._build_replay_plan(replay_inputs), uses_pcp_replay=uses_pcp_replay)
+    monkeypatch.setattr(state, "_build_replay_plan", lambda _: plan)
+
+    state.prepare(replay_inputs, CUDAGraphMode.NONE)
+
+    calls.prepare_compact_replay.assert_called_once()
+    if uses_pcp_replay:
+        calls.stream.wait_stream.assert_called_once_with(producer)
+        assert calls.mock_calls[0][0] == "stream.wait_stream"
+    else:
+        calls.stream.wait_stream.assert_not_called()
+
+
+@pytest.mark.parametrize("has_tasks", [False, True])
+@pytest.mark.parametrize("task_fails", [False, True])
+def test_compact_metadata_orders_production_and_first_consumption(state, monkeypatch, has_tasks, task_fails):
+    calls = Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: calls.main)
+
+    @contextmanager
+    def producer_scope(stream):
+        assert stream is calls.producer
+        calls.enter_producer()
+        yield
+
+    monkeypatch.setattr(torch.npu, "stream", producer_scope)
+    metadata = {"swa": object()}
+
+    def run():
+        calls.run()
+        if task_fails:
+            raise RuntimeError("planner failed")
+
+    def build(*args, tasks):
+        if has_tasks:
+            tasks.append(SimpleNamespace(run=run))
+        return metadata
+
+    monkeypatch.setattr(state, "_build_metadata", build)
+    if has_tasks and task_fails:
+        with pytest.raises(RuntimeError, match="planner failed"):
+            state._submit_compact_metadata(inputs(), np.array([0, 1]), calls.producer)
+        calls.main.wait_stream.assert_called_once_with(calls.producer)
+        calls.producer.record_event.assert_not_called()
+        assert state.metadata_ready is None
+        return
+
+    state._submit_compact_metadata(inputs(), np.array([0, 1]), calls.producer)
+    assert state.metadata is metadata
+    if has_tasks:
+        assert [call[0] for call in calls.mock_calls] == [
+            "producer.wait_stream",
+            "enter_producer",
+            "run",
+            "producer.record_event",
+        ]
+        calls.producer.wait_stream.assert_called_once_with(calls.main)
+        calls.main.wait_event.assert_not_called()
+        state.wait_for_metadata()
+        state.wait_for_metadata()
+        calls.main.wait_event.assert_called_once_with(calls.producer.record_event.return_value)
+    else:
+        assert not calls.mock_calls
+    assert state.metadata_ready is None
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_retirement_joins_replay_metadata_before_releasing_inputs(state, monkeypatch, failed):
+    calls = Mock()
+    monkeypatch.setattr(state, "wait_for_metadata", calls.wait)
+    monkeypatch.setattr(AscendModelState, "finish_execution", lambda self, **kwargs: calls.finish(**kwargs))
+    model_state = EngramModelState.__new__(EngramModelState)
+    model_state.decoder_replay_state = state
+    model_state._engram_inputs = object()
+    model_state.model = SimpleNamespace(retire_engram_lookups=calls.retire)
+
+    model_state.finish_execution(failed=failed)
+
+    assert [call[0] for call in calls.mock_calls] == ["wait", "retire", "finish"]
+    calls.retire.assert_called_once_with(reset_events=failed)
+    calls.finish.assert_called_once_with(failed=failed)
+    assert model_state._engram_inputs is None

@@ -29,7 +29,7 @@ class MockSubscriber:
         self.sub.setsockopt(zmq.SUBSCRIBE, self.topic_bytes)  # type: ignore
         self.sub.connect(endpoint)
 
-        self.decoder = msgspec.msgpack.Decoder(type=KVEventBatch)
+        self.decoder: msgspec.msgpack.Decoder[KVEventBatch] = msgspec.msgpack.Decoder(type=KVEventBatch)
 
     def get_new_cpu_stored_events(self) -> list[BlockStored]:
         cpu_stored_events: list[BlockStored] = []

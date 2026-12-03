@@ -13,6 +13,13 @@ entries:
       layout and graph mode checks.
   - category: bugfix
     text: >-
+      Native AscendStore no longer inherits the legacy CANN Store PCP=1/DCP=1
+      replay restriction. Request-level replay retains the CANN branch's
+      asynchronous loading and load-failure protections. Native layerwise Store
+      uses its own lifecycle; CANN range/workspace protocols keep their layout
+      checks and existing backend behavior.
+  - category: bugfix
+    text: >-
       Retained CANN P/D validation of the original generation budget before
       prefill and explicit retryable errors for attributed Mooncake KV load
       failures, including expired transfer handles.

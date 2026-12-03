@@ -347,7 +347,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
             logger.exception("Mooncake scheduler sending thread failed on %s", path)
 
     def _run_busy_loop(self, sock: Any) -> None:
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while not self.stop_event.is_set():
             try:
                 frames = sock.recv_multipart()

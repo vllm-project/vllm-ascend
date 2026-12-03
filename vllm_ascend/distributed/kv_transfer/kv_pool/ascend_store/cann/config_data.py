@@ -13,7 +13,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 from vllm.v1.core.sched.output import NewRequestData
 
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.swa_replay import store_replay_enabled  # noqa: F401
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.swa_replay import store_replay_enabled  # noqa: F401
 
 _GROUPED_BLOCK_HASH_DOMAIN = b"vllm-ascend-grouped-block-hash-v1\0"
 _GROUPED_BLOCK_HASH_LENGTH_PREFIX_BYTES = 4

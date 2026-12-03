@@ -200,7 +200,7 @@ class HostListeningThread(threading.Thread):
         self.ready_lock = threading.Lock()
         self.host_ip = get_ip()
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.remote_sockets_lock = threading.Lock()
         self.remote_sockets: dict[  # type: ignore
             str, deque[zmq.Socket]
@@ -232,7 +232,7 @@ class HostListeningThread(threading.Thread):
             logger.exception("Mooncake KVCacheSendingThread exception: %s", e)
 
     def run_busy_loop(self, sock: zmq.Socket):  # type: ignore
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while True:
             try:
                 frames = sock.recv_multipart()
@@ -784,7 +784,7 @@ class D2RHThread(threading.Thread):
         self.remote_metadata_lock = threading.Lock()
         self.timeout = 1.0
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.engine = engine
         self.host_ip = get_ip()
         self.cpu_kvcache_manager = cpu_kvcache_manager
@@ -851,7 +851,7 @@ class D2RHThread(threading.Thread):
             )
 
     def run_busy_loop(self, sock: zmq.Socket) -> None:  # type: ignore[name-defined]
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while True:
             try:
                 frames = sock.recv_multipart()
@@ -1754,7 +1754,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         self.is_deepseek_mla = vllm_config.model_config.is_deepseek_mla
         self.use_sparse = False
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.remote_sockets: dict[str, deque[zmq.Socket]] = defaultdict(deque)  # type: ignore[name-defined]
         self.remote_poller = zmq.Poller()  # type: ignore
         self.timeout = 1.0
