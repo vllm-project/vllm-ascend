@@ -728,7 +728,7 @@ class TestNPUWorker(TestBase):
     @patch("vllm_ascend.worker.worker.current_platform")
     @patch("vllm_ascend.worker.worker.MemorySnapshot")
     @patch("vllm_ascend.worker.worker.NPUWorker._init_worker_distributed_environment")
-    @patch("vllm_ascend.worker.worker.init_device_properties_triton")
+    @patch("vllm_ascend.ops.triton.triton_utils.init_device_properties_triton")
     @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
     @patch("vllm_ascend.worker.worker.torch.npu.set_device")
     @patch("vllm_ascend.worker.worker.torch.npu.empty_cache")
@@ -791,6 +791,7 @@ class TestNPUWorker(TestBase):
             with (
                 patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res") as setup_endpoint,
                 patch("vllm_ascend.worker.worker.set_random_seed") as seed,
+                patch("vllm_ascend.worker.worker.supports_triton", return_value=False),
             ):
                 result = worker._init_device()
 
@@ -801,6 +802,7 @@ class TestNPUWorker(TestBase):
             self.assertEqual(worker.local_rank, 0)
 
             mock_init_dist_env.assert_called_once()
+            mock_init_triton.assert_not_called()
             self.assertEqual(str(result), "npu:1")
             self.assertEqual(worker.init_snapshot, mock_snapshot)
             self.assertEqual(worker.requested_memory, 2000 * 0.5)

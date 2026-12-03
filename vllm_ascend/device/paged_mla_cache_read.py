@@ -6,7 +6,7 @@
 import torch
 import torch_npu
 
-from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
+from vllm_ascend.device.pcp_kv_cache import copy_pcp_kv_cache
 
 PCP_COPY_MAX_TILE_ROWS = 8
 

@@ -425,26 +425,17 @@ For this workload, try adding [`--prefix-cache-retention-interval None`](https:/
 to the serving command (Prefill in a PD deployment). Denser retention can
 increase cache use. Compare against the default using fresh prefixes in each
 run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
+
 ### 28. Why is a Triton optimization disabled on 310P?
 
-Atlas 300I DUO and Atlas 200I Pro use the 310P compatibility path and do not
-support Triton Ascend. vLLM Ascend therefore disables Triton kernels from the
-hardware capability profile before worker patches, custom-op registration, or
-kernel warmup runs. Installing `triton` or `triton-ascend` does not enable those
-kernels on 310P.
+310P does not support Triton Ascend. `supports_triton()` requires both hardware
+support and an available backend. Installing `triton` or `triton-ascend` cannot
+enable it on 310P.
 
-When a native implementation exists, vLLM Ascend selects it automatically. A
-Triton-only configuration is either skipped with a warning (for example, a
-graph fusion pass) or rejected during initialization with a supported
-alternative in the error message. For example, use `ngram` instead of
-`ngram_gpu` for 310P speculative decoding. Do not install Triton to work around
-these messages; verify that the environment uses a 310P build and select the
-documented 310P implementation instead.
-
-Use `dtype="float16"` for 310P models whose configuration defaults to BF16.
-If ACL graph capture exhausts stream resources, follow FAQ 17 and reduce capture
-coverage or concurrency, or use `enforce_eager=True` while diagnosing the issue.
-For a small text-generation smoke test, start with `max_model_len=128`,
-`max_num_seqs=1`, and `max_num_batched_tokens=128`, then validate eager and
-supported ACL graph modes separately. These settings are not a hardware
- concurrency limit or a recommended production configuration.
+The first migration applies this check to worker setup, patch registration,
+warmup, PCP cache packing, and MLA/SFA output gating. These operator examples
+select native fallbacks. Model inspection skips known Triton-only candidates
+while preserving the first successful supported choice; if none succeeds, the
+error identifies the unsupported architectures and a supported alternative.
+Other Triton call sites are being migrated separately. Use the documented 310P
+build and supported models rather than installing Triton to bypass the error.

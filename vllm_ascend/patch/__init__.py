@@ -36,11 +36,11 @@
 #   Related PR: https://github.com/vllm-project/vllm/pull/69664
 #   Future plan: Remove once both the release and verified-main pins include the fix.
 # * device/triton_gate.py (platform/model pre-registration):
-#   Target: vllm.model_executor.models.registry._ModelRegistry.inspect_model_cls.
+#   Target: vllm.model_executor.models.registry._ModelRegistry inspection methods.
 #   Why: ModelConfig inspects lazy model modules before the platform config hook;
 #        those modules may import Triton implementations at module scope on 310P.
-#   How: Reject known Triton-only architectures before delegating to inspection,
-#        preserving native and supported-hardware registry behavior.
+#   How: Skip unsupported candidates before module inspection, preserve ordered
+#        selection, and report an error only if the full lookup fails.
 #   Future plan: Remove when upstream inspection invokes verify_model_arch before
 #                importing a model, as its model-loading path already does.
 # --------------------------------

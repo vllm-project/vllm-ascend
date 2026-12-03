@@ -86,66 +86,45 @@ worker patch registration, custom-op registration, and kernel warmup. The worker
 bundle imports `patch_ascend_ops` before `patch_triton` on supported hardware
 because the latter overrides the causal-convolution implementation.
 
-The `vllm_ascend.ops.triton` package also enforces the same boundary. This is a
-last-resort guard for a model module that imports a Triton-only implementation
-directly instead of selecting it lazily. On 310P, or when the Triton backend is
-unavailable, such a configuration fails with an actionable error before model
-construction. Native implementations should still use an explicit
-`supports_triton()` branch so supported fallback paths remain selectable.
+Model registration also installs a gate on vLLM's per-candidate registry
+inspection. Unsupported Triton-only candidates are skipped before their model
+modules can be imported. The upstream registry still selects the first candidate
+that succeeds, with its usual architecture normalization and backend fallback.
+If no candidate succeeds and the list contains Triton-only architectures, report
+an actionable error. The later platform config hook checks only
+`ModelConfig.architecture`, the architecture actually selected by the registry.
 
-Select a native fallback when one exists. If a requested feature has no fallback,
-validate it before initializing the model runner or allocating device resources,
-and include a supported alternative in the error. For example, a KDA state-copy
-plan rejects hardware without Triton support before importing its compiled
-launchers. Select a model supported by 310P.
-The platform pre-registration and model-registration entry points wrap vLLM's
-lazy model-registry inspection before `ModelConfig` can import a registered
-implementation. This also covers direct `ModelConfig` construction and registry
-subprocesses. The later config hook repeats the model-level check for already-built configurations. Current
-Triton-only OOT model families fail with the model name and a native-model or
-hardware alternative, so a 310P cold start never reaches their module-level
-Triton imports.
-Environment switches may select optimizations only within the hardware's
-capabilities; they must not override an unsupported capability.
+This first migration covers worker initialization, worker patch registration,
+JIT warmup, PCP cache packing, and MLA/SFA output gating. Other call sites and a
+global Triton namespace guard belong to later migration steps; these examples
+do not establish that every 310P inference path is free of Triton imports.
 
-Cover patch order and combinations in `tests/ut/patch/worker/test_triton_gate.py`.
-Test 310P with both an absent Triton package and a discoverable package, and test
-supported hardware with Triton enabled and disabled. Use real hardware E2E runs
-to verify the selected fallback; mocked capabilities do not establish kernel
-correctness or performance.
+PCP cache packing selects its kernel through `device.pcp_kv_cache`, preserving
+strided cache rows and packed bytes while zeroing padding slots. MLA/SFA output
+gating selects through `device.flash_attention_output`, with native in-place
+sigmoid/multiply and no Triton warmup on unsupported hardware. TileLang warmup
+remains independent of Triton capability.
 
-Run the capability, patch-combination, warmup, and fallback tests together:
+Run the corresponding unit tests in the prepared CPU environment:
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
+  tests/ut/test_utils.py \
   tests/ut/device/test_hardware_profile.py \
   tests/ut/device/test_triton_cold_start.py \
   tests/ut/device/test_pcp_kv_cache_gate.py \
   tests/ut/device/test_flash_attention_output_gate.py \
-  tests/ut/device/test_paged_mla_cache_read.py \
   tests/ut/patch/worker/test_triton_gate.py \
-  tests/ut/model_executor/warmup/test_sampling_warmup_gate.py \
-  tests/ut/ops/test_kda_state_copy_gate.py \
-  tests/ut/models/test_triton_fallbacks.py \
-  tests/ut/attention/test_sfa_cp.py \
-  tests/ut/attention/test_sfa_triton_gate.py
+  tests/ut/model_executor/warmup/test_kernel_warmup_gate.py \
+  tests/ut/model_executor/warmup/test_kernel_warmup.py \
+  tests/ut/model_executor/warmup/test_jit_warmup_tilelang.py
 ```
-
-SFA and paged MLA cache preparation must import the device-level PCP wrapper,
-which selects the Triton implementation lazily. Its native path preserves
-strided cache rows and packed FP8 bytes, and fills negative padding slots with
-zeros. Importing the Triton PCP module directly bypasses the hardware gate.
-
-MLA and SFA output gating uses `device.flash_attention_output`: unsupported
-devices apply the native in-place sigmoid/multiply and skip Triton warmup.
-SFA query gathering keeps physical PCP head-shard selection in both paths;
-the native sparse-index remap uses integer arithmetic to preserve large INT64
-indices and the original top-k order.
 
 For hardware validation, record the plugin and vLLM revisions, CANN, Torch,
 TorchNPU, Triton versions, model revision, device, and complete engine settings.
-On 310P, inspect the worker process as well as the parent: `supports_triton()`
-must be false and no `vllm_ascend.ops.triton.*` implementation should be loaded.
+For the completed migration, inspect both parent and worker processes on
+310P: `supports_triton()` must be false and no
+`vllm_ascend.ops.triton.*` implementation should be loaded.
 Compare generated token IDs and log probabilities in eager and supported graph
 modes. A text-only run of a vision model does not validate its vision path.
 

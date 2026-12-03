@@ -11,28 +11,18 @@ from unittest.mock import Mock
 import pytest
 
 
-@pytest.mark.parametrize(
-    "architecture",
-    [
-        "Qwen4ExpForCausalLM",
-        "Step5ForCausalLM",
-        "Glm5NextForCausalLM",
-        "DeepseekV41ForCausalLM",
-        "MiniMaxM3SparseForCausalLM",
-    ],
-)
-def test_cold_model_config_rejects_before_lazy_registry_import(monkeypatch, tmp_path, architecture):
-    from vllm.config import ModelConfig
+@pytest.fixture
+def cold_registry(monkeypatch, tmp_path):
     from vllm.model_executor.models import registry as registry_module
 
     from vllm_ascend.device import triton_gate
     from vllm_ascend.models import register_model
-    from vllm_ascend.platform import NPUPlatform
 
-    # Start from an unwrapped registry, with both memory and disk caches cold.
-    registry_type = type(registry_module.ModelRegistry)
-    monkeypatch.setattr(registry_type, "inspect_model_cls", inspect.unwrap(registry_type.inspect_model_cls))
-    monkeypatch.setattr(registry_module.ModelRegistry, "models", dict(registry_module.ModelRegistry.models))
+    registry = registry_module.ModelRegistry
+    registry_type = type(registry)
+    for name in ("inspect_model_cls", "_try_inspect_model_cls"):
+        monkeypatch.setattr(registry_type, name, inspect.unwrap(getattr(registry_type, name)))
+    monkeypatch.setattr(registry, "models", dict(registry.models))
     registry_module._try_inspect_model_cls.cache_clear()
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "cache"))
     monkeypatch.setattr(
@@ -40,19 +30,20 @@ def test_cold_model_config_rejects_before_lazy_registry_import(monkeypatch, tmp_
         "get_current_hardware_profile",
         lambda: SimpleNamespace(supports=lambda capability: False),
     )
-    lazy_inspect = Mock(side_effect=AssertionError("Cold startup reached a model-module import"))
-    monkeypatch.setattr(registry_module._LazyRegisteredModel, "inspect_model_cls", lazy_inspect)
-    later_hook = Mock(side_effect=AssertionError("The late config hook must not be needed"))
-    monkeypatch.setattr(NPUPlatform, "check_and_update_config", later_hook)
-
-    # Model registration is a general plugin entry point, also used by the
-    # registry subprocess. Do not call the later platform config hook here.
+    # General plugin registration also installs the gate in registry subprocesses.
     register_model()
+    yield registry_module
+    registry_module._try_inspect_model_cls.cache_clear()
+
+
+def make_model_config(tmp_path, architectures):
+    from vllm.config import ModelConfig
+
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
                 "model_type": "llama",
-                "architectures": [architecture],
+                "architectures": architectures,
                 "hidden_size": 64,
                 "intermediate_size": 128,
                 "num_hidden_layers": 1,
@@ -63,10 +54,66 @@ def test_cold_model_config_rejects_before_lazy_registry_import(monkeypatch, tmp_
             }
         )
     )
+    return ModelConfig(model=str(tmp_path), tokenizer=str(tmp_path), dtype="float16", max_model_len=64)
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Qwen4ExpForCausalLM",
+        "Step5ForCausalLM",
+        "Glm5NextForCausalLM",
+        "DeepseekV41ForCausalLM",
+        "MiniMaxM3SparseForCausalLM",
+    ],
+)
+def test_cold_model_config_rejects_before_lazy_registry_import(monkeypatch, tmp_path, cold_registry, architecture):
+    from vllm_ascend.platform import NPUPlatform
+
+    lazy_inspect = Mock(side_effect=AssertionError("Cold startup reached a model-module import"))
+    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "inspect_model_cls", lazy_inspect)
+    later_hook = Mock(side_effect=AssertionError("The late config hook must not be needed"))
+    monkeypatch.setattr(NPUPlatform, "check_and_update_config", later_hook)
 
     with pytest.raises(ValueError, match=rf"requires Triton-Ascend.*{architecture}.*native 310P implementation"):
-        ModelConfig(model=str(tmp_path), tokenizer=str(tmp_path), dtype="float16", max_model_len=64)
+        make_model_config(tmp_path, [architecture])
 
     lazy_inspect.assert_not_called()
     later_hook.assert_not_called()
     assert not (tmp_path / "cache" / "modelinfos").exists()
+
+
+@pytest.mark.parametrize("blocked_first", [False, True])
+def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_path, cold_registry, blocked_first):
+    import torch
+
+    from vllm_ascend.device.triton_gate import validate_model_triton_compatibility
+
+    class NativeModel(torch.nn.Module):
+        def forward(self, *args, **kwargs):
+            raise AssertionError("Model execution is not part of config inspection")
+
+        def compute_logits(self, *args, **kwargs):
+            raise AssertionError("Model execution is not part of config inspection")
+
+    # Real vLLM metadata, with a CPU-only model standing in for the native module.
+    info = cold_registry._ModelInfo.from_model_cls(NativeModel)
+    native_entry = cold_registry.ModelRegistry.models["Qwen2ForCausalLM"]
+    entries = []
+
+    def inspect_native(entry):
+        assert entry is native_entry, "Triton-only candidate reached its module inspector"
+        entries.append(entry)
+        return info
+
+    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "inspect_model_cls", inspect_native)
+    architectures = ["Qwen2ForCausalLM", "Qwen4ExpForCausalLM"]
+    if blocked_first:
+        architectures.reverse()
+    config = make_model_config(tmp_path, architectures)
+
+    assert config.architecture == "Qwen2ForCausalLM"
+    assert entries
+    # The late platform check must validate the selected architecture, even
+    # though both candidates remain in the HF configuration.
+    validate_model_triton_compatibility(config)
