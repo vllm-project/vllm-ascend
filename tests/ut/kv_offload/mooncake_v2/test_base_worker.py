@@ -99,6 +99,41 @@ def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
     assert worker.layer_name_to_spec_index == {"layer.0": 0, "layer.1": 1}
 
 
+def test_only_global_groups_in_cache_only_handshake(monkeypatch) -> None:
+    from tests.ut.kvpp_utils import make_kvpp_config
+
+    caches = {name: torch.zeros((2, 16, 1, 8), dtype=torch.float16) for name in ("main", "indexer", "swa")}
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = make_kvpp_config(tp=1, pcp=1)
+    worker.vllm_config.parallel_config.cp_kv_cache_interleave_size = 16
+    worker.vllm_config.uses_dsv41_encoder_only_handoff = True
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank = worker.tp_rank = 0
+    worker.pcp_size = worker.tp_size = 1
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=cache.nbytes, layers=[name], layer_stride=cache.nbytes, block_stride=cache.nbytes // 2
+            )
+            for name, cache in caches.items()
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["main", "indexer"], make_full_spec()),
+            KVCacheGroupSpec(["swa"], make_sliding_spec(), enable_kv_transfer=False),
+        ],
+    )
+    worker.engine_id, worker.te_rpc_port = "producer", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+
+    worker.register_kv_caches(caches)
+
+    assert worker.xfer_handshake_metadata.layer_names == ["main", "indexer"]
+    assert worker.xfer_handshake_metadata.group_indices == [0, 0]
+    assert worker.kv_caches is caches
+
+
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
 @pytest.mark.parametrize("spec_factory", [make_full_spec, make_sliding_spec])
 def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monkeypatch, layout, spec_factory) -> None:

@@ -39,6 +39,7 @@ def params(virtual=False):
 
 def scheduler():
     s = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
+    s.cache_only_handoff = False
     s.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
     s._heartbeat_thread = MagicMock()
     s._recving_thread = MagicMock()

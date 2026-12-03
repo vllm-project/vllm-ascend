@@ -158,6 +158,7 @@ class ReqMeta:
     remote_num_prompt_tokens: int
     local_full_block_ids: BlockIds
     do_virtual: bool = False
+    cache_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -232,6 +233,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_num_prompt_tokens=kv_transfer_params["remote_num_prompt_tokens"],
             local_full_block_ids=local_full_block_ids or tuple(),
             do_virtual=kv_transfer_params.get("do_virtual", False),
+            cache_only=kv_transfer_params.get("cache_only") is True,
         )
 
     def add_new_push_req(
