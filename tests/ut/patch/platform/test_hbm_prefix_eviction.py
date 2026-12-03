@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU regression contracts for HBM-only prefix eviction before RPC return."""
+"""CPU regression contracts for DP-local prefix reset before the recovery vote."""
 
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -8,20 +8,20 @@ from unittest.mock import Mock
 import pytest
 
 
-def sentinel_for(manager, plans, events):
+def sentinel_for(manager, hits, events):
     from vllm_ascend.core.hbm_recovery import AscendEngineCoreSentinel
+
+    workers = [NS(worker_sentinel=NS(prefix_reset_required=hit)) for hit in hits]
 
     def rpc(method, **kwargs):
         if method == "handle_ft_command":
             events.append("workers")
         else:
-            events.append("plans")
-            return plans
+            events.append("hits")
+            return [method(worker) for worker in workers]
 
     sentinel = AscendEngineCoreSentinel.__new__(AscendEngineCoreSentinel)
-    sentinel.engine = NS(
-        model_executor=NS(collective_rpc=rpc), batch_queue=None, scheduler=NS(kv_cache_manager=manager)
-    )
+    sentinel.engine = NS(model_executor=NS(collective_rpc=rpc), batch_queue=None, scheduler=manager)
     sentinel._initial_dp_size = 1
     sentinel._reinit_groups = Mock()
     return sentinel
@@ -32,39 +32,29 @@ def request(instruction="retry", abort=True):
 
 
 @pytest.mark.parametrize("mode", ["hbm", "other_dp", "ordinary", "scale_down"])
-def test_prefix_eviction_precedes_vote(mode):
+def test_prefix_reset_precedes_vote(mode):
     events = []
-    blocks = [3] if mode == "hbm" else []
-    plan = dict(request_id="round", blocks=blocks, hbm_detected=mode in ("hbm", "other_dp"))
-    manager = NS(block_pool=NS(blocks=range(8)), evict_blocks=lambda ids: events.append(ids))
-    sentinel = sentinel_for(manager, [plan, plan], events)
+    hits = [False, mode == "hbm"]
+    scheduler = NS(reset_prefix_cache=Mock(return_value=True))
+    sentinel = sentinel_for(scheduler, hits, events)
     sentinel._recover_and_vote(request("scale_down" if mode == "scale_down" else "retry"), False)
-    expected = ["workers"] if mode == "scale_down" else ["workers", "plans"]
-    assert events == (expected + [set(blocks)] if plan["hbm_detected"] else expected)
+    assert events == (["workers"] if mode == "scale_down" else ["workers", "hits"])
+    assert scheduler.reset_prefix_cache.call_count == int(mode == "hbm")
 
 
-@pytest.mark.parametrize("failure", ["missing", "stale", "disagree", "invalid_id", "evict", "no_abort"])
-def test_prefix_eviction_failure_prevents_resume(failure):
-    events = []
-    plan = dict(
-        request_id="stale" if failure == "stale" else "round",
-        blocks=[8 if failure == "invalid_id" else 1],
-        hbm_detected=True,
-    )
-    plans = [] if failure == "missing" else [plan, {} if failure == "disagree" else plan]
-    manager = NS(
-        block_pool=NS(blocks=range(8)), evict_blocks=Mock(side_effect=RuntimeError() if failure == "evict" else None)
-    )
-    sentinel = sentinel_for(manager, plans, events)
+@pytest.mark.parametrize("failure", ["missing", "invalid", "in_use", "no_abort"])
+def test_prefix_reset_failure_prevents_resume(failure):
+    hits = [] if failure == "missing" else [None] if failure == "invalid" else [True]
+    scheduler = NS(reset_prefix_cache=Mock(return_value=failure != "in_use"))
+    sentinel = sentinel_for(scheduler, hits, [])
     with pytest.raises(RuntimeError):
         sentinel._recover_and_vote(request(abort=failure != "no_abort"), False)
     with pytest.raises(RuntimeError, match="engine restart required"):
         sentinel._recover_and_vote(request("scale_down"), False)
 
 
-@pytest.mark.parametrize("damaged_index", [0, 1])
-def test_warmed_prompt_recomputed_after_recovery(damaged_index):
-    """Use the native cache index to reject a damaged page on the same prompt."""
+def test_warmed_prompt_recomputed_after_recovery():
+    """Repeat a warmed prompt after resetting all cached prefixes."""
     # Keep native dependencies isolated from the lightweight RPC contract tests.
     torch = pytest.importorskip("torch")
     from vllm.sampling_params import SamplingParams
@@ -103,21 +93,15 @@ def test_warmed_prompt_recomputed_after_recovery(damaged_index):
     )
     warm = prompt("warm")
     assert manager.allocate_slots(warm, num_new_tokens=len(tokens)) is not None
-    ids = manager.get_block_ids(warm.request_id)[0]
     manager.cache_blocks(warm, len(tokens))
     manager.free(warm)
     cached, num_cached, *_ = manager.get_computed_blocks(prompt("before"))
     assert num_cached == 2 * block_size
-    damaged_id = ids[damaged_index]
-    assert damaged_id in cached.get_block_ids()[0]
-
-    plan = dict(request_id="round", blocks=[damaged_id], hbm_detected=True)
-    sentinel_for(manager, [plan, plan], [])._recover_and_vote(request(), False)
+    sentinel_for(manager, [False, True], [])._recover_and_vote(request(), False)
 
     repeated = prompt("after")
     cached, num_cached, *_ = manager.get_computed_blocks(repeated)
-    assert num_cached == damaged_index * block_size
-    assert damaged_id not in cached.get_block_ids()[0]
+    assert num_cached == 0
     assert (
         manager.allocate_slots(
             repeated,
@@ -127,7 +111,7 @@ def test_warmed_prompt_recomputed_after_recovery(damaged_index):
         )
         is not None
     )
-    # The damaged suffix is scheduled for recomputation, not reused as KV.
+    # The full prompt is scheduled for recomputation.
     manager.cache_blocks(repeated, len(tokens))
     manager.free(repeated)
     assert manager.get_computed_blocks(prompt("rewarmed"))[1] == 2 * block_size

@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Evict damaged local prefixes inside the upstream recovery vote."""
+"""Reset the affected DP prefix cache inside the upstream recovery vote."""
 
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 
 
-def get_hbm_cache_plan(worker):
-    return worker.worker_sentinel.retry_cache_plan
+def take_prefix_reset_required(worker):
+    # A worker may finish before a peer fails. Keep its fault visible until EngineCore drains the round.
+    sentinel = worker.worker_sentinel
+    required = sentinel.prefix_reset_required
+    sentinel.prefix_reset_required = False
+    return required
 
 
 class AscendEngineCoreSentinel(EngineCoreSentinel):
@@ -18,27 +22,19 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             self._retry_request = None
 
     def _drain_batch_queue(self):
-        if getattr(self, "_prefix_eviction_failed", False):
-            raise RuntimeError("Previous HBM prefix eviction failed; engine restart required")
+        if getattr(self, "_prefix_reset_failed", False):
+            raise RuntimeError("Previous HBM prefix reset failed; engine restart required")
         request = self._retry_request
-        # Upstream calls this after worker recovery, inside its vote's error handler.
-        # A later retry must not skip eviction if collecting or applying this plan fails.
-        self._prefix_eviction_failed = request is not None
+        self._prefix_reset_failed = request is not None
         super()._drain_batch_queue()
         if request is None:
             return
-        plans = self.engine.model_executor.collective_rpc(get_hbm_cache_plan)
-        if not plans or not isinstance(plans[0], dict) or any(plan != plans[0] for plan in plans):
-            raise RuntimeError("Missing or inconsistent HBM cache plans")
-        plan = plans[0]
-        if plan["request_id"] != request.request_id:
-            raise RuntimeError("Stale HBM cache plan")
-        if plan["hbm_detected"]:
+        hits = self.engine.model_executor.collective_rpc(take_prefix_reset_required)
+        if not hits or any(type(hit) is not bool for hit in hits):
+            raise RuntimeError("Missing local KV UCE status")
+        if any(hits):
             if not request.params.get("abort", False):
                 raise RuntimeError("HBM prefix recovery requires retry with abort=True")
-            manager = self.engine.scheduler.kv_cache_manager
-            blocks = set(plan["blocks"])
-            if any(type(block) is not int or not 0 <= block < len(manager.block_pool.blocks) for block in blocks):
-                raise RuntimeError("Invalid block IDs in HBM prefix eviction plan")
-            manager.evict_blocks(blocks)
-        self._prefix_eviction_failed = False
+            if not self.engine.scheduler.reset_prefix_cache():
+                raise RuntimeError("Failed to reset the affected DP prefix cache")
+        self._prefix_reset_failed = False

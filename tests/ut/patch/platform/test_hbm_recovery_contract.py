@@ -70,7 +70,6 @@ def test_retry_consensus_keeps_first_decision(existing, ready, expired, race, ex
     [
         None,
         "classification",
-        "invalid_block",
         "peer_kept_requests",
         "non_kv",
         "peer_non_kv",
@@ -81,7 +80,7 @@ def test_retry_consensus_keeps_first_decision(existing, ready, expired, race, ex
         "stop",
     ],
 )
-def test_retry_plan_uses_local_blocks_and_rejects_failed_phases(failure):
+def test_retry_plan_coordinates_global_graph_recovery_and_rejects_failed_phases(failure):
     import json
     import time
     from datetime import timedelta
@@ -93,15 +92,15 @@ def test_retry_plan_uses_local_blocks_and_rejects_failed_phases(failure):
         name: load_method(path, "WorkerSentinel", name)
         for name in (
             "_build_retry_context",
-            "_classify_and_report_local_blocks",
+            "_classify_and_report_uce",
             "_wait_for_classification",
         )
     }
     prefix = "ascend_hbm_retry_classification/round"
-    values = {f"{prefix}/ready/1/0": b"[8,[7],true]", f"{prefix}/ready/1/1": b"[8,[],true]"}
-    values[f"{prefix}/ready/0/1"] = b"[8,[8],true]" if failure == "invalid_block" else b"[8,[3],true]"
+    values = {f"{prefix}/ready/1/0": b"[true,true]", f"{prefix}/ready/1/1": b"[false,true]"}
+    values[f"{prefix}/ready/0/1"] = b"[false,true]"
     if failure == "peer_kept_requests":
-        values[f"{prefix}/ready/1/1"] = b"[8,[],false]"
+        values[f"{prefix}/ready/1/1"] = b"[false,false]"
     if failure == "peer_non_kv":
         values[f"{prefix}/ready/1/0"] = b"non_kv"
     if failure == "missing":
@@ -112,9 +111,7 @@ def test_retry_plan_uses_local_blocks_and_rejects_failed_phases(failure):
     class NonKvFault(RuntimeError):
         pass
 
-    class UnrecoverableFault(RuntimeError):
-        def __init__(self, **kwargs):
-            super().__init__(kwargs["reason"])
+    UnrecoverableFault = RuntimeError
 
     def set_value(key, value):
         values[key] = value.encode() if isinstance(value, str) else value
@@ -129,23 +126,23 @@ def test_retry_plan_uses_local_blocks_and_rejects_failed_phases(failure):
         check=lambda keys: all(k in values for k in keys),
         compare_set=compare_set,
     )
-    registry = NS(regions=[object()], num_blocks=8, hit_blocks={2})
     sentinel = NS(
         worker=NS(
             rank=0,
             parallel_config=NS(world_size=2, fault_tolerance_config=NS(engine_recovery_timeout_sec=1)),
-            model_runner=NS(kv_cache_region_registry=registry),
         ),
+        prefix_reset_required=False,
         _mooncake_decode_worker=lambda: None,
         _stop_device=Mock(side_effect=RuntimeError("stop failed") if failure == "stop" else None),
         _classify_uce=Mock(
+            return_value=False,
             side_effect=(
                 NonKvFault("non-KV UCE")
                 if failure in ("non_kv", "restart", "missing", "peer_error")
                 else RuntimeError("classification failed")
                 if failure == "classification"
                 else None
-            )
+            ),
         ),
         _wait_for_retry_decision=wait,
         _non_kv_repair_attempted=failure == "repeated",
@@ -192,18 +189,17 @@ def test_retry_plan_uses_local_blocks_and_rejects_failed_phases(failure):
             "peer_non_kv": "engine restart required",
             "repeated": "already attempted",
             "missing": "timed out",
-            "invalid_block": "Invalid DP-local",
             "peer_kept_requests": "abort=True",
         }.get(failure, failure)
         sentinel._prepare_retry = prepare.__get__(sentinel)
         retry = load_method(path, "WorkerSentinel", "retry")
         with pytest.raises(RuntimeError, match=message):
             retry(sentinel, request)
-        assert sentinel.retry_cache_plan is None
         assert sentinel.worker_faulted
     else:
         prepare(sentinel, request)
-        assert sentinel.retry_cache_plan == {"request_id": "round", "blocks": [2, 3], "hbm_detected": True}
+        assert sentinel._hbm_recovery_pending
+        assert not sentinel.prefix_reset_required
     if failure in ("non_kv", "peer_non_kv", "restart"):
         sentinel._restart_device.assert_called_once()
         # A new round must fail without repeating repair, including healthy peers.
@@ -217,59 +213,42 @@ def test_retry_plan_uses_local_blocks_and_rejects_failed_phases(failure):
         sentinel._restart_device.assert_not_called()
 
 
-@pytest.mark.parametrize("kind", ["non_kv", "kv", "malformed", "query_failed", "non_pta"])
-def test_only_classified_non_kv_ranges_allow_repair_before_restart(kind):
+@pytest.mark.parametrize("kind", ["no_uce", "kv", "gap", "mixed", "malformed", "non_pta", "empty"])
+def test_classify_live_kv_storage(kind):
     path = "vllm_ascend/worker/sentinel/uce_fault.py"
-    tree = ast.parse((ROOT / path).read_text())
-    namespace = {"logger": Mock()}
-    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *classes],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), path, "exec"), namespace)
     classify = load_method(path, None, "classify_uce_after_stop")
-    query_error = namespace["HbmUceUnrecoverableFault"]("unknown", None, "query failed")
-    entries = [{"ptr": 4096, "size": 64} if kind != "malformed" else {"ptr": 4096}]
-    registry = Mock(regions=[object()], num_blocks=8)
-    registry.recover_uce_addresses.return_value = (
-        NS(layer_name="kv", kind="backing", rank=0, device_id=0) if kind == "kv" else None
-    )
+    device = NS(index=0)
+    tensors = [
+        NS(device=device, untyped_storage=lambda ptr=ptr: NS(data_ptr=lambda: ptr, nbytes=lambda: 16))
+        for ptr in (100, 100, 130 if kind == "gap" else 116)
+    ]
+    entries = [{"ptr": 108, "size": 16}]
+    if kind == "mixed":
+        entries.append({"ptr": 999, "size": 1})
+    if kind == "malformed":
+        del entries[0]["size"]
+    if kind == "empty":
+        entries.clear()
+    npu = Mock()
+    npu.check_uce_in_memory.return_value = {"no_uce": 0, "non_pta": 1}.get(kind, 3)
+    npu._get_uce_addr.return_value = entries
+
+    class NonKvFault(RuntimeError):
+        pass
+
     classify.__globals__.update(
-        namespace,
         _UCE_NO_ADDRESS=0,
         _UCE_NON_PTA_MEMORY=1,
-        _check_uce_in_memory=Mock(side_effect=query_error)
-        if kind == "query_failed"
-        else Mock(return_value=1 if kind == "non_pta" else 3),
-        _get_uce_addr=lambda: entries,
-        _first_uce_address=lambda entries: 4096,
+        torch_npu=NS(npu=npu),
+        HbmUceUnrecoverableFault=RuntimeError,
+        HbmUceNonKvFault=NonKvFault,
     )
-    if kind == "query_failed":
-        with pytest.raises(namespace["HbmUceUnrecoverableFault"]):
-            classify(registry, 0)
+    if kind in ("kv", "no_uce"):
+        assert classify(tensors, device) == (kind == "kv")
     else:
-        fault = classify(registry, 0)
-        assert isinstance(fault, namespace["HbmUceNonKvFault"]) == (kind == "non_kv")
-        assert isinstance(fault, namespace["HbmUceKvCacheFault"]) == (kind == "kv")
-    if kind in ("malformed", "query_failed", "non_pta"):
-        registry.recover_uce_addresses.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "start,size,expected",
-    [(100, 100, [0]), (150, 100, [0, 1]), (50, 50, None), (99, 2, None), (299, 2, None), (100, 0, None)],
-)
-def test_uce_range_requires_complete_kv_coverage(start, size, expected):
-    covered = load_method(
-        "vllm_ascend/worker/sentinel/kv_cache_region_registry.py", "KvCacheRegionRegistry", "_covered_allocations"
-    )
-    registry = NS(regions=[NS(data_ptr=100, nbytes=100), NS(data_ptr=200, nbytes=100)])
-    if expected is None:
-        with pytest.raises(ValueError):
-            covered(registry, start, size)
-    else:
-        assert covered(registry, start, size) == expected
+        with pytest.raises(NonKvFault if kind in ("gap", "mixed") else RuntimeError):
+            classify(tensors, device)
+    assert npu._recovery.update_npu_storage_to_safe.call_count == (2 if kind == "kv" else 0)
 
 
 @pytest.mark.parametrize("mooncake", [False, True])

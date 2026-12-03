@@ -254,9 +254,8 @@ def test_only_uce_recaptures_and_failure_keeps_worker_quarantined(hbm, failure):
     sentinel.worker_faulted = True
     sentinel._mooncake_decode_worker = Mock(return_value=None)
 
-    registry = NS(refresh_pointers=Mock())
-    sentinel.worker = NS(rank=0, model_runner=NS(kv_cache_region_registry=registry))
-    sentinel.retry_cache_plan = {"blocks": [], "hbm_detected": hbm}
+    sentinel.worker = NS(rank=0, model_runner=NS())
+    sentinel._hbm_recovery_pending = hbm
     sentinel._prepare_retry = Mock(side_effect=lambda _: events.append("classify"))
     sentinel._restart_device = Mock(side_effect=lambda: events.append("restart"))
     sentinel._release_fault_state = Mock(side_effect=lambda: events.append("release"))
@@ -299,7 +298,6 @@ def test_only_uce_recaptures_and_failure_keeps_worker_quarantined(hbm, failure):
         with pytest.raises(RuntimeError, match="Previous HBM recovery failed; engine restart required"):
             sentinel.retry(NS(instruction="retry", request_id="round-2", params={"abort": True}))
         assert sentinel.worker_faulted
-        assert sentinel.retry_cache_plan is None
         sentinel._classify_uce.assert_not_called()
         sentinel._restart_device.assert_not_called()
         sentinel._release_fault_state.assert_not_called()

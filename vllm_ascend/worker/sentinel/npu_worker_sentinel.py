@@ -165,7 +165,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._unrecoverable_uce = None
         self._non_kv_repair_attempted = False
         self._hbm_recovery_pending = False
-        self.retry_cache_plan = None
+        self.prefix_reset_required = False
         self._fault_keepalive: list[object] = []
         self._completed_async_outputs: list[object] = []
         _sentinel = self
@@ -179,22 +179,14 @@ class WorkerSentinel(GPUWorkerSentinel):
         NPUPlatform.set_device(self.device)
         torch_npu.npu.stop_device(self.device.index)
 
-    def _classify_uce(self) -> None:
-        """Classify current UCE ranges, mark recoverable KV tensors safe, and retain unrecoverable faults."""
+    def _classify_uce(self) -> bool:
         if self._unrecoverable_uce is not None:
             raise self._unrecoverable_uce
-        registry = getattr(self.worker.model_runner, "kv_cache_region_registry", None)
-        if registry is not None:
-            registry.hit_blocks.clear()
-            registry.refresh_pointers()
         try:
-            fault = classify_uce_after_stop(registry, self.device.index)
+            return classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
         except HbmUceUnrecoverableFault as fault:
             self._unrecoverable_uce = fault
             raise
-        if isinstance(fault, HbmUceUnrecoverableFault):
-            self._unrecoverable_uce = fault
-            raise fault
 
     def _restart_device(self) -> None:
         """Restart the device, reinitialize its process groups, and wait for completion."""
@@ -271,10 +263,9 @@ class WorkerSentinel(GPUWorkerSentinel):
             return worker
         return None
 
-    def _classify_and_report_local_blocks(self, context: _RetryContext, abort: bool) -> None:
-        """Classify UCE, mark recoverable KV tensors safe, and publish worker-local affected blocks to the store."""
+    def _classify_and_report_uce(self, context: _RetryContext, abort: bool) -> None:
+        """Classify UCE, mark recoverable KV tensors safe, and publish the local fault status."""
         decision_key = f"{context.prefix}/decision"
-        registry = getattr(self.worker.model_runner, "kv_cache_region_registry", None)
         try:
             if getattr(self, "_hbm_recovery_pending", False):
                 raise RuntimeError("Previous HBM recovery failed; engine restart required")
@@ -284,10 +275,8 @@ class WorkerSentinel(GPUWorkerSentinel):
             if connector_worker is not None:
                 connector_worker.prepare_hbm_retry()
             self._stop_device()
-            self._classify_uce()
-            if registry is None or not registry.regions:
-                raise RuntimeError("HBM retry requires registered KV cache regions")
-            report = json.dumps((registry.num_blocks, sorted(registry.hit_blocks), abort))
+            self.prefix_reset_required |= self._classify_uce()
+            report = json.dumps((self.prefix_reset_required, abort))
         except HbmUceNonKvFault as exc:
             report = _RETRY_CLASSIFICATION_NON_KV
             logger.error("[FT] Non-KV UCE requires device repair and engine restart: %s", exc)
@@ -323,43 +312,18 @@ class WorkerSentinel(GPUWorkerSentinel):
                 self.worker.rank,
             )
             self._restart_device()
-            raise HbmUceUnrecoverableFault(
-                region="non_kv_cache",
-                address=None,
-                reason="device repair completed; engine restart required",
-            )
+            raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
 
-        # Every worker validates the same immutable reports before entering device collectives.
-        local_blocks = set()
-        hbm_detected = False
-        all_aborted = True
-        for dp in range(context.dp_size):
-            first = dp * context.local_size
-            block_count = None
-            for report in reports[first : first + context.local_size]:
-                count, blocks, abort = json.loads(report)
-                all_aborted &= abort
-                if block_count is not None and count != block_count:
-                    raise ValueError("KV allocations disagree on DP-local block count")
-                if any(type(block) is not int or not 0 <= block < count for block in blocks):
-                    raise RuntimeError("Invalid DP-local KV block ID")
-                block_count = count
-                hbm_detected |= bool(blocks)
-                if dp == context.dp_rank:
-                    local_blocks.update(blocks)
-        if hbm_detected and not all_aborted:
+        statuses = [json.loads(report) for report in reports]
+        hbm_detected = any(hit for hit, _ in statuses)
+        if hbm_detected and not all(abort for _, abort in statuses):
             raise RuntimeError("HBM prefix recovery requires retry with abort=True on every worker")
-        self.retry_cache_plan = {
-            "request_id": context.round_id,
-            "blocks": sorted(local_blocks),
-            "hbm_detected": hbm_detected,
-        }
+        self._hbm_recovery_pending = hbm_detected
 
     def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
         context = self._build_retry_context(ft_request)
         self.worker_faulted = True
-        self.retry_cache_plan = None
-        self._classify_and_report_local_blocks(context, bool(ft_request.params.get("abort", False)))
+        self._classify_and_report_uce(context, bool(ft_request.params.get("abort", False)))
         self._wait_for_classification(context, time.monotonic() + context.timeout)
 
     def retry(self, ft_request: FaultToleranceRequest):
@@ -372,20 +336,18 @@ class WorkerSentinel(GPUWorkerSentinel):
         )
         if ft_request.instruction == "retry":
             self._prepare_retry(ft_request)
-            self._hbm_recovery_pending = self.retry_cache_plan["hbm_detected"]
             self._restart_device()
             logger.info("[FT] Retry device restarted: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         else:
             # scale_down must not resume a worker with partially rebuilt graphs.
-            if getattr(self, "_hbm_recovery_pending", False):
+            if self._hbm_recovery_pending or self.prefix_reset_required:
                 raise RuntimeError("Previous HBM recovery failed; engine restart required")
             self.reset_device()
         super().retry(ft_request)
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if ft_request.instruction == "retry":
-            self.worker.model_runner.kv_cache_region_registry.refresh_pointers()
             self._restore_kv_connector_after_retry()
-            # The flag is agreed across DP/TP, unlike the local damaged blocks.
+            # The flag is agreed across DP/TP, unlike the local UCE status.
             # Every participant must recapture in the same collective order.
             if self._hbm_recovery_pending:
                 recover_acl_graphs(self.worker, ft_request.request_id)
