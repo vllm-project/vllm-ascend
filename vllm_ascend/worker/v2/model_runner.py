@@ -169,6 +169,7 @@ class NPUModelRunner(GPUModelRunner):
     # backing allocation. Ascend MRV2 preserves that allocation and exposes
     # backend-specific views; MLA may use a page-strided fused/component view.
     supports_standardized_shared_kv_backing = True
+    _pcp_draft_aux_logits_hook: torch.utils.hooks.RemovableHandle | None = None
 
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
@@ -570,6 +571,16 @@ class NPUModelRunner(GPUModelRunner):
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
+                if (
+                    getattr(self.speculator, "_owner_graph_manager", None) is not None
+                    and self.batch_sharder is None
+                    and self._pcp_draft_aux_logits_hook is None
+                ):
+                    self.pcp_manager.enable_draft_aux_overlap()
+                    target = getattr(self.model, "language_model", self.model)
+                    self._pcp_draft_aux_logits_hook = target.logits_processor.register_forward_hook(
+                        self._start_pcp_draft_aux_restore
+                    )
                 self.model_state.pcp_manager = self.pcp_manager
         bind_dspark_context_receiver(
             self.vllm_config,
@@ -1291,6 +1302,10 @@ class NPUModelRunner(GPUModelRunner):
             if dp_sync is not None:
                 pad_size = min(pad_size, int(dp_sync.num_tokens_across_dp.max().item()))
         return pad_size
+
+    def _start_pcp_draft_aux_restore(self, _module, _inputs, _logits) -> None:
+        # The logits processor has already submitted any target PCP vocab gather.
+        self.pcp_manager.start_draft_aux_restore()
 
     def sample(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed

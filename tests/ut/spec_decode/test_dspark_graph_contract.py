@@ -22,6 +22,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
@@ -308,6 +309,7 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
     cls = module.AscendDSparkSpeculator if module is speculator_module else module.AscendDFlashSpeculator
     parent = DSparkSpeculator if module is speculator_module else dflash_module.DFlashSpeculator
     speculator = cls.__new__(cls)
+    speculator.pcp_manager = None
     speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
     speculator.update_stream = object()
     modes = []
@@ -322,6 +324,68 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
     assert modes == [CUDAGraphMode.NONE if enforce_eager else CUDAGraphMode.FULL_DECODE_ONLY]
     assert speculator.query_cudagraph_manager.speculator is speculator
     assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
+
+
+@pytest.mark.parametrize("mode", [VocabParallelMode.STANDARD, VocabParallelMode.PCP_X_TP])
+@pytest.mark.parametrize("instance_override", [False, True])
+@pytest.mark.parametrize("capture_fails", [False, True])
+def test_dspark_owner_graph_capture_restores_draft_logits(monkeypatch, mode, instance_override, capture_fails):
+    class DraftModel(torch.nn.Module):
+        def compute_draft_logits(self):
+            return "default"
+
+        def compute_pcp_owner_draft_logits(self):
+            return "owner"
+
+    model = DraftModel()
+    model.lm_head = SimpleNamespace(parallel_mode=mode)
+    if instance_override:
+        model.compute_draft_logits = lambda: "wrapped"
+    original_logits = model.compute_draft_logits
+    expected_logits = original_logits()
+    captured = []
+
+    def capture_default(self):
+        captured.append(self.model.compute_draft_logits())
+
+    def capture_owner(*args, **kwargs):
+        captured.append(model.compute_draft_logits())
+        if capture_fails:
+            raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(DSparkSpeculator, "capture", capture_default)
+    speculator = _speculator(
+        model=model,
+        _owner_graph_manager=SimpleNamespace(capture=capture_owner),
+        input_buffers=object(),
+        block_tables=object(),
+        attn_groups=[],
+        kv_cache_config=object(),
+        max_model_len=128,
+        _group_causal=False,
+    )
+    with pytest.raises(RuntimeError, match="capture failed") if capture_fails else nullcontext():
+        speculator.capture()
+
+    assert captured == [expected_logits, "owner" if mode is VocabParallelMode.PCP_X_TP else expected_logits]
+    assert model.compute_draft_logits == original_logits
+    assert ("compute_draft_logits" in vars(model)) == instance_override
+
+
+def test_owner_graph_uses_global_context_and_local_attention_shape(monkeypatch):
+    speculator = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    speculator.max_num_reqs = 32
+    speculator._owner_pcp_size = 4
+    speculator.supports_decode_metadata_update = True
+    speculator._update_draft_decode_metadata = MagicMock()
+    prepare_context = MagicMock()
+    monkeypatch.setattr(DSparkSpeculator, "_prepare_graph_forward", prepare_context)
+
+    metadata = {"draft.0": object()}
+    speculator._prepare_owner_graph_forward(8, metadata)
+
+    prepare_context.assert_called_once_with(32, None)
+    speculator._update_draft_decode_metadata.assert_called_once_with(metadata, 8)
 
 
 @pytest.mark.parametrize("needs_capture", [False, True])
