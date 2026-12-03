@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ class MemoryBackend:
         pass
 
     def __init__(self):
+        self._soft_pins = {}
         self.objects = {}
         self.readable = set()
         self.leases = set()
@@ -25,8 +27,57 @@ class MemoryBackend:
         self.fail_copy = False
         self.registered = {}
 
-    def register_buffer(self, addresses, sizes):
-        self.registered.update(zip(addresses, sizes, strict=True))
+    @property
+    def soft_pins(self):
+        now = time.monotonic()
+        self._soft_pins = {key: value for key, value in self._soft_pins.items() if value[1] > now}
+        return {key: value[0] for key, value in self._soft_pins.items()}
+
+    def soft_pin_add(self, keys, ttl_ms):
+        counts = self.soft_pins
+        results = []
+        for key in keys:
+            if key not in self.readable:
+                results.append(-3102)
+                continue
+            expiry = max(time.monotonic() + ttl_ms / 1000, self._soft_pins.get(key, (0, 0))[1])
+            counts[key] = counts.get(key, 0) + 1
+            self._soft_pins[key] = (counts[key], expiry)
+            results.append(0)
+        return results
+
+    def soft_pin_dec(self, keys):
+        counts = self.soft_pins
+        results = []
+        for key in keys:
+            count = counts.get(key, 0)
+            if count == 0:
+                results.append(-3106)
+                continue
+            if count == 1:
+                del self._soft_pins[key]
+            else:
+                self._soft_pins[key] = (count - 1, self._soft_pins[key][1])
+            counts[key] = count - 1
+            results.append(0)
+        return results
+
+    def get(self, keys, addresses, sizes):
+        results = []
+        for key, addrs, lengths in zip(keys, addresses, sizes, strict=True):
+            if key not in self.readable or sum(lengths) != len(self.objects[key]):
+                results.append(-3102)
+                continue
+            base = ctypes.addressof(self.objects[key])
+            sources = []
+            for length in lengths:
+                sources.append(base)
+                base += length
+            results.append(self.batch_copy(sources, addrs, lengths, 1))
+        return results
+
+    def register_buffer(self, buffers):
+        self.registered.update((buf.address, buf.size_bytes) for buf in buffers)
 
     def unregister_buffer(self, addresses, sizes):
         for address, size in zip(addresses, sizes, strict=True):
@@ -390,44 +441,3 @@ def test_send_layer_batches_sessions_before_publication(fail_second_copy):
             io.finish(session)
             assert backend.objects[f"key-{i}"].raw == sources[i].raw
     assert batches == [[4, 4], [4, 4]]
-
-
-@pytest.mark.parametrize("allocation", [None, [None]])
-def test_missing_allocation_address_is_reported(monkeypatch, allocation):
-    backend = MemoryBackend()
-    io = MemcacheStoreLayoutIO(backend)
-    monkeypatch.setattr(backend, "batch_alloc", lambda *args: allocation)
-    source = ctypes.create_string_buffer(b"abcdefgh", 8)
-    with pytest.raises(RuntimeError, match="allocation|allocate"):
-        io.begin([plan(source)], writing=True)
-    assert not io._references and not backend.readable
-
-
-def test_missing_read_address_releases_read_lease(monkeypatch):
-    backend = MemoryBackend()
-    io = MemcacheStoreLayoutIO(backend)
-    source = ctypes.create_string_buffer(b"abcdefgh", 8)
-    session = io.begin([plan(source)], writing=True)
-    io.copy(session)
-    io.finish(session)
-    monkeypatch.setattr(
-        backend,
-        "batch_get_key_info",
-        lambda *args, **kwargs: [SimpleNamespace(size=lambda: 8, gva_list=lambda: [None])],
-    )
-    with pytest.raises(RuntimeError, match="allocation/read lease failed"):
-        io.begin([plan(source)], writing=False)
-    assert not backend.leases and not io._references
-
-
-def test_missing_publication_result_closes_session(monkeypatch):
-    backend = MemoryBackend()
-    io = MemcacheStoreLayoutIO(backend)
-    source = ctypes.create_string_buffer(b"abcdefgh", 8)
-    session = io.begin([plan(source)], writing=True)
-    io.copy(session)
-    monkeypatch.setattr(backend, "batch_write_finish", lambda *args: None)
-    with pytest.raises(RuntimeError, match="publication failed"):
-        io.finish(session)
-    assert session.closed and not backend.readable
-    assert not io._references

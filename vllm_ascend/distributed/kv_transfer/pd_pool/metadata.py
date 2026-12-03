@@ -16,8 +16,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendStoreKVConnectorWorkerMetadata,
 )
 
-POOL_PD_PROTOCOL = "ascend_shared_v2"
-POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_v2"
+POOL_PD_PROTOCOL = "ascend_shared_softpin_v1"
+POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_softpin_v2"
 
 
 def _encode_prompt_tokens(tokens: list[int]) -> bytes:
@@ -70,6 +70,7 @@ class PoolPDRequest:
     load_error: str | None = None
     draft_key_suffixes: list[int | str] = field(default_factory=list)
     handoff_id: str | None = None
+    handoff_deadline: float = 0
 
 
 @dataclass
@@ -77,6 +78,7 @@ class PoolPDMetadata(KVConnectorMetadata):
     pool: AscendConnectorMetadata
     receives: list[PoolPDRequest] = field(default_factory=list)
     tails: list[PoolPDRequest] = field(default_factory=list)
+    releases: list[PoolPDRequest] = field(default_factory=list)
 
 
 @dataclass

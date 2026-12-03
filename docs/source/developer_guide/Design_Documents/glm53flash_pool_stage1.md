@@ -184,31 +184,3 @@ backend internal lease accounting.
 
 See [shared layout and lifecycle](ascend_store_shared_layout.md) for the
 generic object format, interfaces and reuse boundary.
-
-
-## Handoff protection lifetime
-
-`handoff_ttl_s` in `kv_connector_extra_config` defaults to 600 seconds and
-accepts 5 through 3600 seconds. It bounds producer handoff protection while
-the consumer has not acknowledged a completed restore; it is not an object
-retention period or a cache deletion timer. Native leases include a 30-second
-cleanup grace period.
-
-Every publication carries a random `pool_pd_handoff_id` through the existing
-proxy envelope. After its synchronous native copy and read-session cleanup,
-each D rank publishes metadata-only completion markers for its logical Store
-shards. P releases its protection once all consumer shards have acknowledged,
-including while P is idle (the completion poll interval is 200 ms). Full KV,
-partial tails, recurrent state and draft state share this lifetime. Objects
-remain eligible for ordinary prefix reuse until the pool evicts them.
-
-Concurrent handoffs and ordinary local read sessions reference-count shared
-leases; completing one handoff cannot release another active reader's hold.
-Failed or cancelled copies do not acknowledge completion. Lost notifications,
-marker allocation failure, process failure and legacy peers fall back to TTL.
-Completion notification failure does not invalidate a successful model read.
-The tiny completion markers are evictable metadata objects in the same pool;
-their eviction can delay early release until TTL, never cause early release.
-No new control port, model-step collective, proxy logic or environment variable
-is required. The initial P publication is still required for the current
-handoff; the acknowledgement only removes forced retention afterwards.

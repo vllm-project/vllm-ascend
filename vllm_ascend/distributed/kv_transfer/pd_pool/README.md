@@ -93,10 +93,19 @@ When the last prompt token alone starts a new block, D skips that one-token
 tail object: its block is allocated later for local recomputation. Larger
 tails are restored into the allocated tail block before D resumes.
 
+The current experimental backend mocks `soft_pin_add` and `soft_pin_dec`:
+both immediately return per-key success without calling the native API.
+There is no handoff eviction protection. Run with enough pool capacity to
+avoid eviction; the soft-pin lifecycle below describes the intended native
+integration, not protection supplied by this mock.
+
 Do not delete tails after a request completes. Let the pool's normal eviction
-policy reclaim them. Normal read/write leases protect active copies and end
-through the existing I/O lifecycle. Receive completion remains necessary before
-D uses the restored cache; it does not trigger tail deletion.
+policy reclaim them. P soft-pins published objects; D reads complete objects
+by key through the SDK, then unpins its share, including local cache hits.
+The SDK owns read protection during these copies. D sends no release message
+to P. Receive completion remains necessary before D uses the restored cache;
+it does not trigger tail deletion. See the shared pool design for the finite
+TTL, single-consumer-replica dispatch and synchronized-clock requirements.
 
 ## Proxy and MTP
 
@@ -150,11 +159,13 @@ flowchart TD
     Tail --> PW
     PW --> Pool[SharedPoolLayout + MemcacheStoreLayoutIO]
     Pool --> Done[wait_for_save completes publication]
-    Done --> Reply[request_finished: protocol version and prompt length]
+    Done --> Pin[P soft_pin_add for every consumer share]
+    Pin --> Reply[request_finished: protocol version and prompt length]
     Reply --> Forward[Existing proxy forwards kv_transfer_params unchanged]
     Forward --> DS[PoolPDScheduler: prompt length minus one external tokens]
     DS --> DW[Queue whole-request read on each D rank]
-    DW --> Result{All ranks completed?}
+    DW --> Unpin[SDK keyed read succeeds, then D soft_pin_dec]
+    Unpin --> Result{All ranks completed?}
     Result -->|pending| Wait[Keep destination blocks pinned while older requests decode]
     Wait --> Result
     Result -->|yes| Decode[D recomputes final prompt token, then decodes]
@@ -164,7 +175,8 @@ flowchart TD
 ```
 
 The response envelope contains `do_remote_prefill`, `do_remote_decode`,
-`pool_pd_protocol`, `remote_num_prompt_tokens`, and, for stateful or speculative
+`pool_pd_protocol`, `remote_num_prompt_tokens`, `pool_pd_handoff_id`,
+`pool_pd_deadline`, and, for stateful or speculative
 handoffs, `pool_pd_mtp_tokens`. The last field checks the configured draft
 width. The envelope contains no object keys,
 physical block addresses or producer ranks. Full hashes are the
