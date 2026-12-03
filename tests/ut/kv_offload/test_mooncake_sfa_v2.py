@@ -8,9 +8,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -170,7 +171,14 @@ def test_v2_registration_publishes_only_persistent_components(monkeypatch):
     monkeypatch.setattr(manager_module, "get_sparse_kv_offload_manager", lambda: manager)
     engine = MagicMock()
     monkeypatch.setattr(base_worker, "global_te", engine)
+    monkeypatch.setattr(sfa_worker, "global_te", engine)
+    engine.registered_buffers = []
+    engine.register_buffer.side_effect = lambda ptrs, sizes: engine.registered_buffers.extend(zip(ptrs, sizes))
+    reader = MagicMock()
+    reader.get_register_region.return_value = (0x100000000000000, 32 << 20)
+    monkeypatch.setattr(sfa_worker, "MooncakeSFAStagingReader", MagicMock(return_value=reader))
     worker = MooncakeSFAConnectorWorker.__new__(MooncakeSFAConnectorWorker)
+    worker.engine = object()
     worker.kv_cache_config = manager.kv_cache_config
     worker.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
     worker.ascend_config = SimpleNamespace(
@@ -235,7 +243,7 @@ def test_main_blocks_are_partitioned_once_while_indexer_stays_replicated(tp_size
                 src: list[int] = []
                 dst: list[int] = []
                 lengths: list[int] = []
-                thread._append_spec_transfer_addresses(
+                thread._append_sfa_spec_transfer_addresses(
                     layer,
                     0,
                     0,

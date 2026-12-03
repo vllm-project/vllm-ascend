@@ -9,6 +9,7 @@
 # do not trigger the full CI suite.
 
 estimated_times:
+  tests/e2e/pull_request/one_card/test_tilelang_a5.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py: 600
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py: 30
@@ -16,7 +17,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py: 70
   tests/e2e/pull_request/one_card/model_runner_v2/test_uva_prefix.py: 60
   tests/e2e/pull_request/one_card/test_kv_pool_accuracy.py: 420
-  tests/e2e/pull_request/one_card/test_kv_trace.py: 630
   tests/e2e/pull_request/one_card/test_flash_attn_precision.py: 50
   tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py: 20
   tests/e2e/pull_request/one_card/test_hisparse_attention.py: 30
@@ -131,7 +131,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_gpt_oss_distributed.py: 160
   tests/e2e/pull_request/two_card/test_hixl_eplb_registration.py: 310
   tests/e2e/pull_request/two_card/test_group_coordinator_destroy_npu.py: 60
-  tests/e2e/pull_request/two_card/rlhf/consistency/test_moe_routing_replay.py: 430
+  tests/e2e/pull_request/two_card/rlhf/consistency/test_moe_routing_replay.py: 900
   tests/e2e/pull_request/two_card/test_pipeline_parallel.py: 250
   tests/e2e/pull_request/two_card/test_prefix_caching.py: 360
   tests/e2e/pull_request/two_card/test_qwen3_30b_a3b.py: 220
@@ -144,7 +144,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_qwen3_vl_30b_a3b_instruct.py: 250
   tests/e2e/pull_request/two_card/test_shared_expert_dp.py: 210
   tests/e2e/pull_request/two_card/test_shared_expert_dp_graph.py: 200
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_qwen_ipc.py: 580
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_qwen_ipc.py: 760
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_glm_ipc.py: 730
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_kimi_ipc.py: 600
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_minimax_ipc.py: 670
@@ -244,3 +244,4 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_resample.py: 150
   tests/e2e/pull_request/two_card/ops/triton/test_rms_norm.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_temperature.py: 30
+  tests/e2e/pull_request/four_card/fault_tolerance/test_fault_tolerance_e2e.py: 900
