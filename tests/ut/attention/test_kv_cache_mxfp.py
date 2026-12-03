@@ -433,7 +433,13 @@ def test_platform_hybrid_alignment_uses_mxfp_customized_page_size(monkeypatch, m
         def get_mamba_state_dtype_from_config(_cfg):
             return (torch.bfloat16,)
 
-    cache_config = CacheConfig(block_size=512, cache_dtype="mxfp8", mamba_cache_mode="none")
+    from vllm_ascend.utils import vllm_version_is
+
+    cache_config = CacheConfig(
+        block_size=512,
+        cache_dtype="mxfp8",
+        **({"mamba_cache_mode": "none"} if vllm_version_is("0.34.0") else {}),
+    )
     vllm_config = SimpleNamespace(
         cache_config=cache_config,
         model_config=SimpleNamespace(
