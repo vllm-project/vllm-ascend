@@ -210,8 +210,33 @@ class AscendEPLBController(EPLBController):
 
     def maybe_register_model(self, model: nn.Module, model_config: Any, *args: Any, **kwargs: Any) -> bool:
         if self.mode == "static":
+            self._maybe_init_lplb(model)
             return bool(self.state is not None and self._has_registered_models)
-        return super().maybe_register_model(model, model_config, *args, **kwargs)
+        registered = super().maybe_register_model(model, model_config, *args, **kwargs)
+        if registered:
+            self._maybe_init_lplb(model)
+        return registered
+
+    def _maybe_init_lplb(self, model: nn.Module) -> None:
+        """LPLB planner init once, after layer states are bound (fail → disable)."""
+        if getattr(self, "_lplb_init_done", False):
+            return
+        self._lplb_init_done = True
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if not get_ascend_config().eplb_config.enable_lplb:
+            return
+        from vllm_ascend.distributed.eplb.eplb_state import _LplbMainLayerView
+        from vllm_ascend.distributed.eplb.lplb import init_lplb_planner
+
+        moe_model = _unwrap_moe(model)
+        layers = list(getattr(moe_model, "moe_layers", ()) or ())
+        try:
+            init_lplb_planner(get_ascend_config().eplb_config, [_LplbMainLayerView(l) for l in layers])
+        except Exception as e:  # noqa: BLE001 —— LPLB 失败不击穿 EPLB 控制器
+            logger.warning("[lplb] planner init failed, LPLB disabled: %s", e)
+        else:
+            logger.info("[lplb] LPLB planner enabled for %s layers", len(layers))
 
     def maybe_register_speculator(
         self,

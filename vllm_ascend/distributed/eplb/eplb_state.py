@@ -245,6 +245,43 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
                 self.allgather_expert_replica_routing_table.copy_(common_table, non_blocking=True)
 
 
+def _lplb_placement_views(layer_state: "AscendEplbLayerState") -> tuple[torch.Tensor, torch.Tensor]:
+    """Derive the old-format placement views LPLB's table builder consumes.
+
+    Returns ``(global_expert_map, log2phy_static)``:
+    ``global_expert_map``: [ep_size, n_logical] local slot of each logical
+    expert per rank (-1 = not placed) — the init_eplb_config-era contract;
+    ``log2phy_static``: [n_logical] int32 first-replica static binding.
+    """
+    l2p = layer_state.logical_to_physical_map
+    if l2p is None:
+        raise RuntimeError("LPLB placement views require initialized EPLB layer state.")
+    local_count = layer_state.local_expert_count
+    ep_size = get_ep_group().world_size
+    n_logical = l2p.shape[0]
+    ids = l2p.to(torch.int64)
+    valid = ids >= 0
+    flat_e = torch.arange(n_logical, device=l2p.device)[:, None].expand_as(ids)[valid]
+    flat_r = ids[valid] // local_count
+    flat_s = ids[valid] % local_count
+    global_map = torch.full((ep_size, n_logical), -1, dtype=torch.int64, device=l2p.device)
+    global_map[flat_r, flat_e] = flat_s
+    log2phy_static = ids[:, 0].clamp_min(-1).to(torch.int32)
+    return global_map, log2phy_static
+
+
+class _LplbMainLayerView:
+    """Old-API layer view fed to ``init_lplb_planner`` (log2phy/global_expert_map)."""
+
+    def __init__(self, layer: Any) -> None:
+        global_map, log2phy_static = _lplb_placement_views(layer.eplb_state)
+        self.global_expert_map = global_map
+        self.log2phy = log2phy_static
+
+    def get_log2phy_map(self) -> torch.Tensor:
+        return self.log2phy
+
+
 def refresh_model_routing_tables(
     model_state: Any,
     layer_idx: int | None = None,
@@ -256,6 +293,17 @@ def refresh_model_routing_tables(
         layer_state = layer.eplb_state
         if isinstance(layer_state, AscendEplbLayerState):
             layer_state.refresh_expert_replica_routing_table()
+    # LPLB：放置更新时同步重建边缘表（与旧 VllmEplbAdaptor.update_lplb_tables
+    # 同事件同时机；heat/presolve=None = 主进程全量路径）
+    from vllm_ascend.distributed.eplb.lplb.planner import get_lplb_planner
+
+    planner = get_lplb_planner()
+    if planner is not None:
+        for layer_id, layer in selected_layers:
+            layer_state = layer.eplb_state
+            if isinstance(layer_state, AscendEplbLayerState):
+                global_map, log2phy_static = _lplb_placement_views(layer_state)
+                planner.update_layer_tables(layer_id, global_map, log2phy_static, None, None)
     if hasattr(model_state, "_allgather_physical_map"):
         current_map = model_state.physical_to_logical_map
         # Async layer refreshes follow changed-layer commits. Comparing the
