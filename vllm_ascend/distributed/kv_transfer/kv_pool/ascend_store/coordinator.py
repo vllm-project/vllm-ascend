@@ -252,13 +252,19 @@ class AscendStoreCoordinator:
         lookahead = self.num_hash_lookahead_tokens or hash_lookahead
         if lookahead:
             max_length = self.align_lookup_length(max(0, token_len - lookahead))
-            _, hit = self.find_longest_cache_hit(
-                core_hashes,
-                max_length,
-                cached_block_pool,
-                apply_eagle=not hash_lookahead or hbm_hit_tokens > 0,
-            )
-            return hit
+            external_hit = 0
+            if hash_lookahead:
+                # Prove the entire path from the external data. Core can then
+                # keep its local prefix and load just the rest of this hit.
+                _, external_hit = self.find_longest_cache_hit(
+                    block_hashes, max_length, cached_block_pool, apply_eagle=False
+                )
+                if not hbm_hit_tokens or external_hit == max_length:
+                    return external_hit
+            # Evicted external ancestors can still be supplied by HBM under
+            # the normal conservative EAGLE policy for a plain local prefix.
+            _, hit = self.find_longest_cache_hit(core_hashes, max_length, cached_block_pool)
+            return max(hit, external_hit)
 
         _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(token_len), cached_block_pool)
         if hit >= token_len:

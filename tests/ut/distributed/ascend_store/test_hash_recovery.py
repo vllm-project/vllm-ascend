@@ -122,7 +122,8 @@ class ByteStore:
 
 
 @pytest.mark.parametrize("lookahead", [1, 3])
-def test_cold_partial_hit_requires_the_drafters_input_tokens(monkeypatch, lookahead):
+@pytest.mark.parametrize("hbm", [0, 16])
+def test_partial_hit_requires_the_drafters_input_tokens(monkeypatch, lookahead, hbm):
     monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"fixed seed", raising=False)
     config = SimpleNamespace(
         cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
@@ -158,11 +159,17 @@ def test_cold_partial_hit_requires_the_drafters_input_tokens(monkeypatch, lookah
         expected = 24 if shared == 24 + lookahead else 16
         assert (
             coord.find_partial_hit_tokens(
-                pool_hashes(sibling), len(tokens), store, hbm_hit_tokens=0, hash_lookahead=lookahead
+                pool_hashes(sibling), len(tokens), store, hbm_hit_tokens=hbm, hash_lookahead=lookahead
             )
             == expected
         )
     assert coord.find_partial_hit_tokens(seed.block_hashes, len(tokens), store, hbm_hit_tokens=0) == 0
+    # A plain local hit up to 16 does not establish the external draft KV
+    # when the sibling changes inside that boundary's lookahead.
+    fork = request(tokens[:16] + [99] * 16)
+    assert (
+        coord.find_partial_hit_tokens(pool_hashes(fork), 32, store, hbm_hit_tokens=hbm, hash_lookahead=lookahead) <= hbm
+    )
 
     # An appended committed token completes exactly one more hash. Earlier
     # metadata retains the chain of Core hashes used for HBM and cache salts.
@@ -288,12 +295,53 @@ def test_exact_lookup_requires_compatible_partial_coordinator():
     worker._build_lookup_keys.assert_not_called()
 
 
-def bare_worker(coord, db, store):
+def bare_worker(coord, db, store, tp_size=1):
     worker = object.__new__(KVPoolWorker)
     worker.cache_coordinator, worker.token_database, worker.m_store = coord, db, store
     worker.num_kv_cache_groups, worker.hash_block_size = 2, 4
-    worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key]
+    worker._group_pp_ranks = None
+    worker.pp_size = worker.dcp_size = 1
+    worker.get_group_tp_size = lambda group: tp_size
     return worker
+
+
+def test_warm_extension_requires_all_external_pages_or_a_conservative_mixed_hit():
+    coord = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, [16, 16], ["default", "default"], use_eagle=True, enable_partial_hash_hits=True
+    )
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(8)]
+    store = ByteStore()
+    worker = bare_worker(coord, db, store, tp_size=2)
+    worker._pool_lookahead = 1
+
+    def keys(group, end):
+        key = db._get_key_prefix(group) + hashes[end // 4 - 1].hex()
+        replicas = worker._expand_lookup_keys_by_rank([key], group)
+        assert len(set(replicas)) == 2
+        return replicas
+
+    def lookup():
+        return worker._lookup_with_coordinator(32, hashes, [0, 1], True, hbm_hit_tokens=16, hash_lookahead=1)
+
+    ancestor = keys(0, 16)
+    tail = keys(0, 24) + keys(1, 24)
+    store.values = dict.fromkeys(ancestor + tail)
+    result = lookup()
+    assert result.hit_length == 24
+    assert result.tail_key_boundaries == ((0, 24), (1, 24))
+    for missing in [ancestor[1], tail[-1]]:
+        store.values = dict.fromkeys(ancestor + tail)
+        del store.values[missing]
+        assert lookup().hit_length <= 16
+    store.values = dict.fromkeys(tail)
+    assert lookup().hit_length <= 16
+    # With the additional attention block verified, the original mixed path
+    # can still extend HBM even after the external ancestor was evicted.
+    store.values.update(dict.fromkeys(keys(0, 28)))
+    assert lookup().hit_length == 24
 
 
 @pytest.mark.parametrize("store_job_id", [None, 99])
