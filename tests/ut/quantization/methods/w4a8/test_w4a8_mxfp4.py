@@ -233,7 +233,8 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
 
         mock_npu.npu_grouped_matmul.assert_called_once()
         kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
-        self.assertIsNone(kwargs.get("scale"))
+        self.assertIsNone(kwargs["scale"])
+        self.assertIsNone(kwargs["scale_dtype"])
         self.assertIs(kwargs["antiquant_scale"][0], layer.w13_weight_scale)
         self.assertIs(kwargs["per_token_scale"][0], inputs.dynamic_scale)
         self.assertEqual(kwargs["per_token_scale_dtype"], mock_npu.float8_e8m0fnu)
