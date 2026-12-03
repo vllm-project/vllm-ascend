@@ -109,6 +109,109 @@ def test_flash_hisparse_kpool_preserves_native_pages(monkeypatch):
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses the main2main native cache groups")
+def test_flash_hisparse_budgets_dspark_bf16_sliding_window(monkeypatch):
+    from vllm.config import KVTransferConfig
+    from vllm.config.attention import HiSparseConfig
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+    from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend import hisparse
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+
+    monkeypatch.setattr(
+        hisparse,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED),
+    )
+    monkeypatch.setattr("vllm.v1.hisparse.runtime.get_hisparse_backend", AscendHiSparseBackend)
+    config = make_config()
+    config.attention_config = AttentionConfig(hisparse_config=HiSparseConfig(), indexer_kv_dtype="fp8")
+    config.model_config.hf_text_config = SimpleNamespace(index_kpool=4, kv_lora_rank=512, qk_rope_head_dim=0)
+    config.parallel_config.tensor_parallel_size = 8
+    config.parallel_config.data_parallel_size = 1
+    config.parallel_config.pipeline_parallel_size = 1
+    config.cache_config.cache_dtype = "fp8"
+    config.cache_config.mamba_page_size_padded = 128 * 9 * 528
+    config.cache_config.enable_extensible_kv_cache = False
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC
+    config.speculative_config = SimpleNamespace(
+        method="dspark", num_speculative_tokens=5, max_num_new_slots_for_drafting=0
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 8}
+    )
+
+    main_name = "model.layers.3.self_attn.attn"
+    indexer_name = "model.layers.3.self_attn.indexer.k_cache"
+    kda_name = "model.layers.0.self_attn"
+    source = {
+        main_name: FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=528,
+                dtype=torch.float8_e4m3fn,
+                state_content_bytes=528,
+                cache_role=SparseCacheRole.SPARSE,
+                topk_buffer_width=2176,
+            )
+        ),
+        indexer_name: FullAttentionManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+                model_version="glm5_next",
+                tokens_per_state=4,
+                cache_role=SparseCacheRole.INDEXER,
+                scale_dim=1,
+                scale_dtype=torch.float32,
+            )
+        ),
+    }
+    draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    draft_layer = replace(SlidingWindowManager.layer_config(draft, sliding_window=draft.sliding_window), is_draft=True)
+    draft_layers = {f"draft.layers.{index}.self_attn.attn": draft_layer for index in range(5)}
+    kda = MambaSpec(block_size=128, shapes=((8, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
+    layers = {
+        **source,
+        **get_hisparse_page_layer_configs(config, source),
+        **draft_layers,
+        kda_name: MambaManager.layer_config(kda, enable_prefix_caching=True, num_speculative_blocks=5),
+    }
+
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=17)
+    draft_groups = [group for group in plan.kv_cache_groups if set(draft_layers) & set(group.layer_names)]
+    assert {name for group in draft_groups for name in group.layer_names} == set(draft_layers)
+    for group in draft_groups:
+        assert group.role is KVCacheGroupRole.DEFAULT
+        assert not group.host_resident
+        assert group.manager_cls is SlidingWindowManager
+        assert set(group.kv_cache_specs.values()) == {draft}
+
+    placement = {name: tensor for tensor in plan.kv_cache_tensors for name in tensor.layers}
+    assert placement[indexer_name].layer_stride == 38016
+    assert placement[indexer_name].block_stride == 38016
+    assert placement[kda_name].block_stride >= kda.page_size_bytes
+    for name in draft_layers:
+        tensor = placement[name]
+        assert not tensor.host_resident
+        page_offset = tensor.offset + tensor.layers.index(name) * tensor.layer_stride
+        assert page_offset + draft.page_size_bytes <= placement[indexer_name].offset
+        assert tensor.block_stride >= draft.page_size_bytes
+    device_bytes = builder._get_pool_bytes_per_block(config, groups)
+    assert device_bytes * plan.num_blocks == placement[indexer_name].size
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses the main2main native cache groups")
 def test_flash_hisparse_kpool_descriptors_stay_within_cann_address_range():
     pytest.importorskip("vllm.v1.hisparse.layout")
     from vllm_ascend.hisparse.layout import place_compact_kpool
