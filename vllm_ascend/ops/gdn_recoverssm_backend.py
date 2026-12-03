@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Resolve the optional TileLang implementation once during layer init."""
+"""Resolve the optional TileLang implementation (Ascend A5 / A3) at layer init."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,13 +44,14 @@ def _contiguous_plan_slab(commit_plan: Any) -> torch.Tensor:
 
 
 def bind_commit(ctx: Any) -> Callable[..., None]:
-    """Bind group-owned cache descriptors to the tensor-only TileLang commit."""
+    """Bind group-owned cache descriptors to the A5 tensor-only TileLang commit."""
     cache = ctx.layer_caches[0]
     pages, hv, v, k = cache.checkpoint.shape
     if (v, k) != (128, 128):
         raise ValueError("TileLang GDN expects K=V=128")
     plan = _contiguous_plan_slab(ctx.commit_plan)
     from vllm_ascend.ops.tilelang_recoverssm.commit import commit
+
     state_table = ctx._state_commit_cache_address_stride_table.view(-1)
     conv_table = ctx._conv_cache_address_stride_table.view(-1)
     state_layout = (
@@ -99,6 +100,78 @@ def bind_commit(ctx: Any) -> Callable[..., None]:
     return commit_step
 
 
+def bind_commit_a3(ctx: Any) -> Callable[..., None]:
+    """Bind group-owned cache descriptors to the A3 FP32 TileLang commit."""
+    from vllm_ascend.ops.tilelang_recoverssm_a3.backend import commit as a3_commit
+    from vllm_ascend.ops.tilelang_recoverssm_a3.backend import compact as a3_compact
+    from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
+
+    reference = ctx.layer_caches[0]
+    plan = ctx.commit_plan
+    conv_table = ctx._conv_cache_address_stride_table
+    state_table = ctx._state_commit_cache_address_stride_table
+
+    def commit_step(
+        accepted,
+        indices,
+        offsets,
+        mapping=None,
+        table=None,
+        computed=None,
+        block_size=None,
+        commit_conv=True,
+    ) -> None:
+        align_mode = table is not None
+        prepare_commit_plan(
+            accepted,
+            indices,
+            offsets,
+            plan.commit_lens,
+            plan.state_commit_lens,
+            plan.boundary_commit_lens,
+            plan.final_state_indices,
+            plan.boundary_state_indices,
+            plan.boundary_recovery_lens,
+            spec_query_len=ctx.spec_query_len,
+            null_block_id=0,
+            request_indices=mapping,
+            block_table=table,
+            num_computed_tokens=computed,
+            mamba_block_size=block_size,
+        )
+        if commit_conv:
+            a3_compact(
+                reference.conv,
+                conv_table[0],
+                conv_table[1],
+                conv_table[2],
+                conv_table[3],
+                indices,
+                plan.commit_lens,
+                plan.final_state_indices,
+                plan.boundary_state_indices,
+                plan.boundary_recovery_lens,
+                conv_history_len=ctx.conv_history_len,
+                align_mode=align_mode,
+                dim_stride=ctx.conv_shared_dim_stride,
+                null_block_id=0,
+            )
+        a3_commit(
+            reference.checkpoint,
+            reference.replay,
+            state_table,
+            indices,
+            plan.commit_lens,
+            plan.final_state_indices,
+            plan.boundary_state_indices,
+            plan.boundary_recovery_lens,
+            spec_query_len=ctx.spec_query_len,
+            align_mode=align_mode,
+        )
+
+    return commit_step
+
+
 def load_gdn_recoverssm_backend(name: str) -> GDNRecoverSSMOps:
     if name == "triton":
         from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
@@ -106,17 +179,25 @@ def load_gdn_recoverssm_backend(name: str) -> GDNRecoverSSMOps:
         return GDNRecoverSSMOps(gdn_recoverssm_verify)
     if name != "tilelang":
         raise ValueError(f"Unknown GDN RecoverSSM backend: {name}")
-    from vllm_ascend.device.device_config import is_950
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
 
-    if not is_950():
-        raise ValueError("TileLang GDN RecoverSSM requires Ascend A5")
-    try:
-        import tilelang.ascend.language  # noqa: F401 - validate optional dependency at initialization
+    device_type = get_ascend_device_type()
+    if device_type == AscendDeviceType.A5:
+        try:
+            import tilelang.ascend.language  # noqa: F401 - validate optional dependency at initialization
 
-        from vllm_ascend.ops.tilelang_recoverssm.verify import gdn_recoverssm_verify
-    except ImportError as exc:
-        raise ImportError("TileLang GDN RecoverSSM requires TileLang with Ascend support") from exc
-    return GDNRecoverSSMOps(gdn_recoverssm_verify, bind_commit)
+            from vllm_ascend.ops.tilelang_recoverssm.verify import gdn_recoverssm_verify
+        except ImportError as exc:
+            raise ImportError("TileLang GDN RecoverSSM requires TileLang with Ascend support") from exc
+        return GDNRecoverSSMOps(gdn_recoverssm_verify, bind_commit)
+    if device_type == AscendDeviceType.A3:
+        try:
+            from vllm_ascend.ops.tilelang_recoverssm_a3.backend import verify_step
+        except ImportError as exc:
+            raise ImportError("A3 TileLang GDN RecoverSSM requires TileLang with Ascend A3 support") from exc
+        return GDNRecoverSSMOps(verify_step, bind_commit_a3)
+    raise ValueError("TileLang GDN RecoverSSM requires Ascend A3 or A5")
 
 
 def initialize_gdn_recoverssm_backend(layer: Any) -> None:

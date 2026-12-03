@@ -508,6 +508,14 @@ class ExpertOffloadConfig:
 
 
 @config
+class GDNRecoverSSMExecutionConfig:
+    """Synchronous GDN recovery options; eager execution remains the default."""
+
+    capture_commit: bool = False
+    merge_groups: bool = True
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -733,6 +741,9 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    gdn_recoverssm_execution_config: GDNRecoverSSMExecutionConfig = dataclasses.field(
+        default_factory=GDNRecoverSSMExecutionConfig
+    )
     gdn_recoverssm_backend: Literal["triton", "tilelang"] = "triton"
     """Execution provider for GDN RecoverSSM; requires --use-replayssm."""
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)

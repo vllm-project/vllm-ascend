@@ -68,7 +68,26 @@ def test_bind_commit_rejects_non_contiguous_plan_rows():
 
 def test_tilelang_rejects_unsupported_device(monkeypatch):
     from vllm_ascend.device import device_config
+    from vllm_ascend.device.hardware import AscendDeviceType
 
-    monkeypatch.setattr(device_config, "is_950", lambda: False)
-    with pytest.raises(ValueError, match="requires Ascend A5"):
+    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    with pytest.raises(ValueError, match="requires Ascend A3 or A5"):
         provider.load_gdn_recoverssm_backend("tilelang")
+
+
+def test_tilelang_selects_a3_backend_on_a3(monkeypatch):
+    import sys
+
+    from vllm_ascend.device import device_config
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    verify_step = Mock()
+    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A3)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.tilelang_recoverssm_a3.backend",
+        SimpleNamespace(verify_step=verify_step),
+    )
+    ops = provider.load_gdn_recoverssm_backend("tilelang")
+    assert ops.verify is verify_step
+    assert ops.bind_commit is provider.bind_commit_a3
