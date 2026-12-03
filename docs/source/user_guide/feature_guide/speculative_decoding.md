@@ -245,7 +245,7 @@ Set `"enforce_eager": true` in `speculative_config`.
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
 
-##### DSpine
+#### DSpine
 
 Use a matching `DSpineDraftModel` checkpoint and set `num_speculative_tokens`
 to the checkpoint block size minus one. Both Tencent and Speculators checkpoint
