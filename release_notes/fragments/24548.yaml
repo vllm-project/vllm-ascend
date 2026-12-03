@@ -1,0 +1,9 @@
+pr: 24548
+entries:
+  - category: feature
+    text: >-
+      Added opt-in HiSparse support for GLM-5.3-Flash with DSpark5 on a single
+      eight-device Ascend 950DT node. Enable `attention_config.hisparse_config`
+      and use `HiSparseConnector` with FP8 target KV and BF16 draft KV.
+    model: GLM-5.3-Flash
+    hardware: [A5]
