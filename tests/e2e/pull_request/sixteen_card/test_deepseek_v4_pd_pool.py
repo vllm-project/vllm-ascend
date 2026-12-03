@@ -13,21 +13,18 @@ an ``AscendStoreConnector`` child (pool lookup and reuse, mooncake backend,
 non-layerwise, per-engine lookup port, decoder-side ``enable_lookup``) and
 the ``SingleNodeMooncakeManager`` pool service, with
 ``kv_load_failure_policy: fail`` so a broken transfer fails loudly instead
-of serving garbage (measured in CI rounds 7/8). The engines set the
-official transport resource pair (``ASCEND_LOCAL_COMM_RES`` version 1.3 plus
-``ASCEND_GLOBAL_RESOURCE_CONFIG`` uboe:device) which routes the pool store to
-a store-owned TransferEngine: without it the pool child's buffer registration
-collides with the transfer child's on the shared global engine and the
-decoder-side pull fails on every rank (CI rounds 6-8, with the pool child on
-both roles, the prefiller only, and both MooncakeConnectorV2 and
-MooncakeHybridConnector transfer pairings). The 16-die CI runner has no
-memcache AICPU kernel, so mooncake is the pool backend that runner can
-actually serve. Leg B keeps the same PD deployment without the pool child
-as the no-pool recompute control: the prefiller trims a finished request's
-hashes after the PD transfer, so a local-prefix-cache control group (as the
-colocated pool-watch cases of PR #22849 use) is not representable in the PD
-flow - repeated prompts never hit the prefiller's local cache (measured:
-32,788 prefix tokens queried, 0 local hits).
+of serving garbage (measured in CI rounds 7/8). Both legs run the A3-family
+engine settings from the official PD recipe (HCCL op expansion AIV, task
+queue, V2 model runner, long PD timeouts, per-role HCCL_BUFFSIZE); the
+ASCEND_GLOBAL_RESOURCE_CONFIG transport pair is A2/A5-only and stays off.
+The 16-die CI runner has no memcache AICPU kernel, so mooncake is the pool
+backend that runner can actually serve. Leg B keeps the same PD deployment
+without the pool child as the no-pool recompute control: the prefiller
+trims a finished request's hashes after the PD transfer, so a
+local-prefix-cache control group (as the colocated pool-watch cases of
+PR #22849 use) is not representable in the PD flow - repeated prompts never
+hit the prefiller's local cache (measured: 32,788 prefix tokens queried,
+0 local hits).
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -247,27 +244,30 @@ def _pd_deployment(use_pool: bool, case_name: str):
         if use_pool:
             pool = stack.enter_context(SingleNodeMooncakeManager(_pool_config(), case_name))
             pool_envs.update(pool.server_envs)
-            # The official A3 mooncake-store PD templates set these transport
-            # resources on every engine: ASCEND_GLOBAL_RESOURCE_CONFIG routes
-            # the AscendStore mooncake backend to a store-owned TransferEngine
-            # (store.register_buffer) instead of the shared global_te - without
-            # it, the pool child's buffer registration collides with the
-            # transfer child's on the same engine and the decoder-side pull
-            # fails on every rank (Mooncake transfer failed, ret: -1; CI
-            # rounds 6-8, including with the decoder pool-free).
-            pool_envs.update(
-                {
-                    "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
-                    "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.protocol_desc":["uboe:device"]}',
-                }
-            )
-        # Both roles carry the pool children in the pool leg, so both get the
-        # pool service environment; the control leg stays bare.
+        # A3-family engine settings from the official DeepSeek-V4-Flash PD
+        # recipe: HCCL op expansion, task queue, V2 model runner, OMP pinning,
+        # and the long PD timeouts. The ASCEND_GLOBAL_RESOURCE_CONFIG /
+        # ASCEND_LOCAL_COMM_RES transport pair belongs to the A2/A5 recipes,
+        # not A3. Per-role HCCL_BUFFSIZE: prefill 1800, decode 2400.
+        base_envs: dict[str, str] = {
+            "VLLM_USE_V2_MODEL_RUNNER": "1",
+            "TASK_QUEUE_ENABLE": "1",
+            "HCCL_OP_EXPANSION_MODE": "AIV",
+            "OMP_PROC_BIND": "false",
+            "OMP_NUM_THREADS": "10",
+            "VLLM_RPC_TIMEOUT": "3600000",
+            "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "30000",
+            "HCCL_EXEC_TIMEOUT": "3600",
+            "HCCL_CONNECT_TIMEOUT": "120",
+        }
         stack.enter_context(
             RemotePDServer(
                 servers,
-                env_dict={"VLLM_SERVER_DEV_MODE": "1"},
-                env_dicts=[dict(pool_envs), dict(pool_envs)],
+                env_dict={"VLLM_SERVER_DEV_MODE": "1", **base_envs},
+                env_dicts=[
+                    {**base_envs, "HCCL_BUFFSIZE": "1800", **pool_envs},
+                    {**base_envs, "HCCL_BUFFSIZE": "2400", **pool_envs},
+                ],
             )
         )
         proxy = stack.enter_context(
