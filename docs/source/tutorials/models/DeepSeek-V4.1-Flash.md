@@ -49,7 +49,7 @@ The following table summarizes the hardware-specific configurations.
 
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
 | --- | --- | --- | --- |
-| A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Four nodes: Prefill DP4/TP4 and Decode DP8/TP2; optional Mooncake pooling. |
+| A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Two nodes (W4A8): Prefill DP2/TP1/PCP4 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
 | A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes, DP16/TP1 per role; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
 | 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache pooling. |
 
@@ -207,7 +207,7 @@ vLLM Ascend revision.
     [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and
     recovery commands.
 
-### 5.1 Single-Node Colocated Deployment
+### 5.1 Single-Node Colocated Deployment {: #51-single-node-colocated-deployment }
 
 === "950DT products"
 
@@ -395,7 +395,7 @@ the draft graph path avoids a redundant attention metadata build before
 eligible V4.1 FULL draft replays without context parallelism. Use a build
 that includes that change to get the optimization with the same serving flags.
 
-### 5.2 1P1D PD Disaggregated Deployment
+### 5.2 1P1D PD Disaggregated Deployment {: #52-1p1d-pd-disaggregated-deployment }
 
 === "950DT products"
 
@@ -955,7 +955,7 @@ that includes that change to get the optimization with the same serving flags.
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
 
-    #### 5.2.1.1 Prepare the DP Launcher
+    #### 5.2.1.1 Prepare the DP Launcher {: #5211-prepare-the-dp-launcher }
 
     Save the following script from the [official example](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
     as `launch_online_dp.py` on both nodes, beside the node's `run_dp_template.sh`.
@@ -1093,7 +1093,7 @@ that includes that change to get the optimization with the same serving flags.
     | `$8` | `args.pcp_size` | `--prefill-context-parallel-size` |
     | `$9` | `args.pp_size` | Unused; PP remains `1`. |
 
-    #### 5.2.1.2 Start the Prefill Node
+    #### 5.2.1.2 Start the Prefill Node {: #5212-start-the-prefill-node }
 
     On the Prefill node, save the following script as `run_dp_template.sh`. Set
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service IP,
@@ -1196,7 +1196,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.1.3 Start the Decode Node
+    #### 5.2.1.3 Start the Decode Node {: #5213-start-the-decode-node }
 
     On the Decode node, save the following script as `run_dp_template.sh`. Set
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Decode node's service IP,
@@ -1289,7 +1289,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.1.4 Deploy the PD Proxy
+    #### 5.2.1.4 Deploy the PD Proxy {: #5214-deploy-the-pd-proxy }
 
     After all Prefill and Decode engines are ready, run the following command
     in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
@@ -1440,7 +1440,7 @@ that includes that change to get the optimization with the same serving flags.
     | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4) | 7100, 7101 |
     | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 | 7100-7107 |
 
-    #### 5.2.2.1 Prepare the DP Launcher
+    #### 5.2.2.1 Prepare the DP Launcher {: #5221-prepare-the-dp-launcher }
 
     Save the DP launcher from
     [Section 5.2.1.1](#5211-prepare-the-dp-launcher) as `launch_online_dp.py`
@@ -1465,7 +1465,7 @@ that includes that change to get the optimization with the same serving flags.
     `visible_devices`, `vllm_engine_port`, `dp_size`, `dp_rank`,
     `dp_address`, `dp_rpc_port`, `tp_size`, and `pcp_size`.
 
-    #### 5.2.2.2 Start the Prefill Node
+    #### 5.2.2.2 Start the Prefill Node {: #5222-start-the-prefill-node }
 
     On the Prefill node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service
@@ -1520,6 +1520,7 @@ that includes that change to get the optimization with the same serving flags.
         --enable-auto-tool-choice \
         --safetensors-load-strategy lazy \
         --gpu-memory-utilization 0.97 \
+        --kv-cache-memory-bytes 4900000000 \
         --quantization ascend \
         --enforce-eager \
         --swa-bounded-replay \
@@ -1527,18 +1528,16 @@ that includes that change to get the optimization with the same serving flags.
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "enable_fused_mc2":1,
+            "enable_fused_mc2":2,
             "enable_flashcomm1":false,
             "enable_shared_expert_dp":true
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeHybridConnector",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_producer",
             "kv_port":"30000",
-            "engine_id":"0",
             "kv_connector_extra_config":{
-                "prefill":{"dp_size":2,"tp_size":1},
-                "decode":{"dp_size":8,"tp_size":1}
+                "pull_transfer_mode":"batch"
             }
         }'
     ```
@@ -1559,7 +1558,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.2.3 Start the Decode Node
+    #### 5.2.2.3 Start the Decode Node {: #5223-start-the-decode-node }
 
     On the Decode node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Decode node's service
@@ -1587,6 +1586,7 @@ that includes that change to get the optimization with the same serving flags.
     export HCCL_BUFFSIZE=1800
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_RT_VISIBLE_DEVICES=$1
 
@@ -1621,13 +1621,11 @@ that includes that change to get the optimization with the same serving flags.
         --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeHybridConnector",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_consumer",
             "kv_port":"30100",
-            "engine_id":"1",
             "kv_connector_extra_config":{
-                "prefill":{"dp_size":2,"tp_size":1},
-                "decode":{"dp_size":8,"tp_size":1}
+                "pull_transfer_mode":"batch"
             }
         }' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
@@ -1659,7 +1657,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.2.4 Deploy the PD Proxy
+    #### 5.2.2.4 Deploy the PD Proxy {: #5224-deploy-the-pd-proxy }
 
     After all ten engines are ready (two Prefill and eight Decode), deploy
     the proxy as described in
@@ -1688,11 +1686,11 @@ that includes that change to get the optimization with the same serving flags.
       devices: 2 × 4 on Prefill and 8 × 1 on Decode.
     - `--max-num-batched-tokens` is a per-DP-rank budget, not a per-node
       budget. Because PCP4 leaves only two Prefill ranks, `4096` keeps the
-      node-level chunk size comparable to a four-rank layout. `4096` is also
-      the largest value that preserves the 1M-token context: it leaves about
-      6.0 GiB of KV cache per device, while a 1M-token request needs about
-      4.9 GiB. Lowering the value to `2048` roughly halves Prefill
-      throughput, and `8192` leaves too little KV cache for the 1M context.
+      node-level chunk size comparable to a four-rank layout and is the
+      validated value for the A2 1M-context configuration. Lowering it to
+      `2048` roughly halves Prefill throughput. Raising it above `4096`
+      increases Prefill activation and MegaMoE workspace pressure at 1M
+      context and has not been validated.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode
       engine up to 36,000 seconds to finish startup, including weight loading
       and graph preparation.
@@ -1704,14 +1702,20 @@ that includes that change to get the optimization with the same serving flags.
       rank), and the host-memory table must still be shared across the node's
       local DP ranks. That requires the container to run with `--ipc=host`
       or a `/dev/shm` of at least 320 GiB.
+    - Prefill uses `--kv-cache-memory-bytes 4900000000` (about 4.56 GiB) to
+      fix the KV cache budget. A 1M-token request needs about 4.49 GiB per
+      device, so the fixed budget keeps 1M support with about 1.5% headroom.
+      Without the explicit budget, `0.97` utilization leaves too little free
+      HBM for the eager dummy batch and the MegaMoE symmetric buffer, and
+      idle DP ranks can fail during dummy-batch execution.
     - The Decode role uses `--kv-cache-memory-bytes 4600000000` (about
-      4.28 GiB) to fix the KV cache budget. On A2 with DP8/TP1 a device
-      holds about 53.6 GiB of weights, so at `0.97` utilization the KV cache
-      would otherwise consume nearly all remaining HBM and leave no room for
-      the eager dummy batch that idle DP ranks run while other ranks execute.
+      4.28 GiB) for the same reason. On A2 with DP8/TP1 a device holds about
+      53.6 GiB of weights, so at `0.97` utilization the KV cache would
+      otherwise consume nearly all remaining HBM and leave no room for the
+      eager dummy batch that idle DP ranks run while other ranks execute.
       A 1M-token request needs about 4.18 GiB of KV cache per device, so the
-      fixed budget keeps 1M support with about 2% headroom. When this option
-      is set, vLLM skips KV memory profiling and
+      fixed budget keeps 1M support with about 2% headroom. When these
+      options are set, vLLM skips KV memory profiling and
       `--gpu-memory-utilization` no longer determines the KV cache size; it
       still applies to the other memory budgeting logic.
     - Prefix caching is enabled only on Prefill. Decode disables it and
@@ -1722,15 +1726,26 @@ that includes that change to get the optimization with the same serving flags.
       and sets `--no-swa-bounded-replay` because its
       `recompute_scheduler_enable` path cannot perform bounded replay.
     - Both roles set `enable_flashcomm1` to `false`; on Prefill this is required
-      for compatibility with SWA bounded replay. Prefill enables
-      `enable_fused_mc2` and `enable_shared_expert_dp`; Decode enables
+      for compatibility with SWA bounded replay. Prefill sets
+      `enable_fused_mc2: 2`, which selects CANN MegaMoE on A2, and
+      `enable_shared_expert_dp: true`. A2 does not support
+      `enable_fused_mc2: 3` (MegaMoE with shared-expert fusion); it fails at
+      startup. Mode `1` selects the legacy dispatch/FFN-combine path and does
+      not enable MegaMoE. Decode does not enable fused MC2 and uses
       `multistream_overlap_shared_expert` instead.
+    - Both roles use `MooncakeConnectorV2` with
+      `"pull_transfer_mode": "batch"`. The default `request` mode can trigger
+      `507001` on idle DP-rank dummy-batch graph replay; batch mode was used
+      for the validated 16K, 128K, and 1M matrix, including high-concurrency
+      pure-Decode and PD runs.
     - `HCCL_IF_IP` and the socket interface variables must select the same
       high-speed service network used by the configured node IPs.
       `HCCL_INTRA_ROCE_ENABLE=1` enables RoCE transport for intra-node HCCL
       on A2. `HCCL_BUFFSIZE` is `1024` on Prefill and `1800` on Decode;
       retain these role-specific values unless another setting has been
-      validated. `HCCL_OP_EXPANSION_MODE="AIV"` is set on Prefill only.
+      validated. Both roles set `HCCL_OP_EXPANSION_MODE="AIV"`; leaving
+      Decode unset selects the default `AI_CPU` expansion, which can stall
+      its DP AllGather.
     Wait until every engine finishes loading weights and Decode finishes graph
     capture. A successful startup includes output similar to:
 
@@ -1746,7 +1761,7 @@ Select the tab for the target hardware.
 
 === "950DT products"
 
-    #### 5.3.1 Memcache KV Cache Pool
+    #### 5.3.1 Memcache KV Cache Pool {: #531-memcache-kv-cache-pool }
 
     This example adds a DRAM KV Cache Pool to the two-server DP8 Prefill / DP8
     Decode deployment in [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode). The model layout and ports are
@@ -2066,7 +2081,7 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.1.4 Start the Proxy and Verify Pooling
+    ##### 5.3.1.4 Start the Proxy and Verify Pooling {: #5314-start-the-proxy-and-verify-pooling }
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
@@ -2089,7 +2104,7 @@ Select the tab for the target hardware.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Check `GET /health` on every backend API endpoint (`7100-7107` on each
+Check `GET /health` on every backend API endpoint (`7100-7107` on each
     node) before sending requests through the proxy. The proxy's
     `/healthcheck` reports configured instance counts, not backend readiness.
     Verify the proxy and model entry with:
@@ -2564,332 +2579,374 @@ Select the tab for the target hardware.
     For Memcache configuration, capacity tuning, and troubleshooting, refer to the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
-### 5.4 1P1D Deployment with Mooncake KV Cache Pool
+=== "A2 series"
 
-This configuration extends the A2 1P1D deployment in [Section 5.2](#52-1p1d-pd-disaggregated-deployment) with a
-Mooncake KV Cache Pool. `MooncakeHybridConnector` continues to transfer KV
-cache from Prefill to Decode, while `AscendStoreConnector` stores reusable KV
-cache in Mooncake. Both connectors are configured as children of
-`MultiConnector`.
+    #### 5.3.3 Memcache KV Cache Pool
 
-DeepSeek-V4.1-Flash does not support layerwise KV Cache Pool access because its
-CED hybrid-attention model structure is incompatible with layer-by-layer KV
-save and load. Keep `use_layerwise` set to `false` on both Prefill and Decode.
+    This configuration extends the A2 1P1D deployment in
+    [Section 5.2](#52-1p1d-pd-disaggregated-deployment) with a Memcache KV
+    Cache Pool. `MultiConnector` combines `MooncakeConnectorV2` with
+    `pull_transfer_mode: batch` for P-to-D transfer and
+    `AscendStoreConnector` for Memcache access. Both roles use the
+    non-layerwise pool path.
 
-Before starting vLLM, configure `mooncake.json` for Prefill and
-`mooncake_d.json` for Decode, and start the mooncake_master Service. The
-Prefill and Decode nodes must export `MOONCAKE_CONFIG_PATH` pointing at the
-configuration file for their role.
+    This recipe uses Prefill DP2/PCP4/TP1 with MegaMoE, Decode DP8/TP1, and
+    the same W4A8 checkpoint and scheduling parameters as the A2 1P1D
+    deployment.
 
-#### 5.4.1 Prepare the Mooncake Services
+    ##### 5.3.3.1 Prepare Memcache
 
-Prepare two Mooncake configuration files: `mooncake.json` for the Prefill
-ranks, which contribute the pool DRAM and offload evicted objects to SSD, and
-`mooncake_d.json` for the Decode ranks, which are pure consumers: they only
-read the pool and must not reserve host memory for it.
+    On both nodes, create a working directory for the pooled deployment:
 
-Configure the Prefill `mooncake.json`:
+    ```shell
+    mkdir -p ~/dsv41-memcache
+    cd ~/dsv41-memcache
+    ```
 
-```json
-{
-    "metadata_server": "P2PHANDSHAKE",
-    "protocol": "ascend",
-    "device_name": "",
-    "master_server_address": "xx.xx.xx.xx:50088",
-    "global_segment_size": "24GB",
-    "local_buffer_size": "1GB",
-    "preferred_segment": false,
-    "prefer_alloc_in_same_node": true,
-    "enable_ssd_offload": true,
-    "ssd_offload_path": "/ssd_offload",
-    "tenant_id": "default"
-}
-```
+    Reuse `launch_online_dp.py` from
+    [Section 5.2.2.1](#5221-prepare-the-dp-launcher). Save it beside the
+    corresponding pooled `run_dp_template.sh` below. Set
+    `MEMCACHE_INSTALL_PATH` to the `Location` reported by
+    `pip show memcache_hybrid`, and `MEMCACHE_CONFIG_DIR` to the absolute
+    directory containing `mmc-local.conf`.
 
-Keep `ssd_offload_path` equal to `SSD_OFFLOAD_ROOT` in the Prefill launcher
-script below. The two Prefill DP engines run with PCP4, so each of the eight
-devices registers one pool client and contributes `24GB`, giving the pool
-about `192GB` of DRAM capacity. Configure the Decode `mooncake_d.json` with
-zero contributed capacity and SSD offload disabled:
+    Install `memfabric-hybrid` and `memcache-hybrid` on both nodes using the
+    [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+    A2 uses `device_rdma`. If `libbio_sdk.so` cannot load
+    `libboundscheck.so`, add the `memfabric_hybrid/lib` directory from
+    `pip show memfabric_hybrid` to `LD_LIBRARY_PATH` for both roles.
 
-```json
-{
-    "metadata_server": "P2PHANDSHAKE",
-    "protocol": "ascend",
-    "device_name": "",
-    "master_server_address": "xx.xx.xx.xx:50088",
-    "global_segment_size": "0",
-    "local_buffer_size": "0",
-    "preferred_segment": false,
-    "prefer_alloc_in_same_node": true,
-    "enable_ssd_offload": false,
-    "tenant_id": "default"
-}
-```
+    Create `meta.conf` on the MetaService node:
 
-After the configurations are ready, start the mooncake_master process on the
-Prefill node; the validated configuration runs it there, and any node reachable
-from both roles works as well. Wait until the process stays alive and port
-`50088` is listening, which takes a few seconds:
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8000
+    ock.mmc.log_level = info
+    ock.mmc.evict_threshold_high = 70
+    ock.mmc.evict_threshold_low = 60
+    ```
 
-```bash
-mooncake_master --port 50088 --eviction_high_watermark_ratio 0.9 --eviction_ratio 0.1 --default_kv_lease_ttl 11000 --enable_offload=true --offload_on_evict=true --offload_force_evict=false --client_ttl=120
-```
+    Create `mmc-local.conf` on both Prefill and Decode nodes, using the same
+    MetaService IP. This configuration uses 200 GB of L2 DRAM per node and a
+    200 GB dedicated SSD device for the L3 tier.
 
-- `eviction_high_watermark_ratio`: Determines the high watermark where Mooncake Store triggers eviction.
-- `eviction_ratio`: Determines the share of stored objects to be evicted.
-- `default_kv_lease_ttl`: Controls the default lease TTL (milliseconds) for KV objects. Configured via `--default_kv_lease_ttl`, and should be larger than `ASCEND_CONNECT_TIMEOUT` and `ASCEND_TRANSFER_TIMEOUT`.
-- `--enable_offload` and `--offload_on_evict`: Enable the SSD tier. Objects evicted from the DRAM pool are written to the Prefill node's `ssd_offload_path` rather than dropped.
-- `--client_ttl=120`: Avoid slow-compiling workers from being removed from the pool during startup.
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_rdma
+    ock.mmc.local_service.dram.size = 25GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path = <DEDICATED_SSD_DEVICE>
+    ubsio.mem.size_in_gb = 10
+    ubsio.standalone.device_count = 8
+    ubsio.standalone.force_new_disk = true
+    ```
 
-#### 5.4.2 Start the Prefill Node with Pooling
+    Each vLLM worker starts an embedded LocalService. `dram.size` is the
+    DRAM contributed by each LocalService. With eight workers per node,
+    `25GB` per worker contributes 200 GB per node. `10` GiB of UBS IO per
+    worker reserves another 80 GiB per node; reserve host memory for Engram,
+    model loading, and the operating system on top of that. `max.dram.size`
+    must be at least the largest `dram.size` contributed by any LocalService;
+    it does not limit total pool capacity. `world_size` is the maximum number
+    of LocalServices in the pool, not the DP size; changing it after
+    LocalServices connect requires restarting MetaService. No standalone
+    LocalService is needed for this configuration.
 
-Complete [Section 5.4.3](#543-start-the-decode-node-with-pooling) first: the
-Prefill engines must start only after all Decode engines are ready.
+    For a DRAM-only pool, set `storage.enabled = false` and remove the
+    `ubsio.*` entries. For the three-tier configuration, use a 200 GB
+    dedicated device per node.
 
-On the Prefill node, save the following script as `run_dp_template.sh`. Set
-`LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MOONCAKE_CONFIG_DIR`, and
-`SSD_OFFLOAD_ROOT` for the local environment.
+    On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to
+    find an unassigned SSD device with no partitions or mount points. Run
+    `sudo wipefs --no-act '<DEDICATED_SSD_DEVICE>'` with the candidate
+    device's path to check for existing signatures. `force_new_disk: true`
+    clears the device whenever the service starts. The container must be
+    able to see the device; pass it at container creation, for example
+    `--device <DEDICATED_SSD_DEVICE>`.
 
-`SSD_OFFLOAD_ROOT` must be a directory on a real SSD mount of the Prefill node,
-for example `/ssd_offload`. The script only runs `mkdir -p`: if the path points
-at the system disk, evicted objects are written there and can fill it, because
-each rank may cache up to `20GiB`.
+    Start one MetaService before starting vLLM:
 
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
-unset https_proxy
-unset http_proxy
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
-export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_IP>,<DECODE_NODE_IP>"
-NIC_NAME="<NETWORK_INTERFACE>"
-LOCAL_IP="<PREFILL_NODE_IP>"
-MODEL_PATH="<YOUR_MODEL_PATH>"
-MOONCAKE_CONFIG_DIR="<MOONCAKE_CONFIG_DIR>"
-SSD_OFFLOAD_ROOT="<SSD_OFFLOAD_ROOT>"
+    ```shell
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
 
-export HCCL_IF_IP="$LOCAL_IP"
-export GLOO_SOCKET_IFNAME="$NIC_NAME"
-export TP_SOCKET_IFNAME="$NIC_NAME"
-export HCCL_SOCKET_IFNAME="$NIC_NAME"
-export VLLM_USE_V2_MODEL_RUNNER=1
-export HCCL_INTRA_ROCE_ENABLE=1
-export VLLM_ENGINE_READY_TIMEOUT_S=36000
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_BUFFSIZE=1024
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export HCCL_EXEC_TIMEOUT=3600
-export HCCL_OP_EXPANSION_MODE="AIV"
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export ASCEND_RT_VISIBLE_DEVICES=$1
+    Keep MetaService running in its terminal. Wait until ports `5000`,
+    `6000`, and `8000` are listening before starting the engines.
 
-# Parameters required by the Mooncake KV Cache Pool.
-export PYTHONHASHSEED=0
-export MOONCAKE_CONFIG_PATH="$MOONCAKE_CONFIG_DIR/mooncake.json"
-# SSD tier: each Prefill rank offloads under $SSD_OFFLOAD_ROOT/rank_<rank>/.
-export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=21474836480
-export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=21474836480
-export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY="lru"
-export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824
-mkdir -p "$SSD_OFFLOAD_ROOT"
+    ##### 5.3.3.2 Start the Prefill Node with Pooling
 
-vllm serve "$MODEL_PATH" \
-    --host 0.0.0.0 \
-    --port $2 \
-    --data-parallel-size $3 \
-    --data-parallel-rank $4 \
-    --data-parallel-address $5 \
-    --data-parallel-rpc-port $6 \
-    --tensor-parallel-size $7 \
-    --prefill-context-parallel-size $8 \
-    --enable-expert-parallel \
-    --seed 1024 \
-    --served-model-name dsv41 \
-    --max-model-len 1048576 \
-    --max-num-batched-tokens 4096 \
-    --max-num-seqs 16 \
-    --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
-    --trust-remote-code \
-    --block-size 128 \
-    --tokenizer-mode deepseek_v41 \
-    --reasoning-parser deepseek_v41 \
-    --tool-call-parser deepseek_v41 \
-    --enable-auto-tool-choice \
-    --safetensors-load-strategy lazy \
-    --gpu-memory-utilization 0.97 \
-    --quantization ascend \
-    --enforce-eager \
-    --swa-bounded-replay \
-    --enable-prefix-caching \
-    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-    --additional-config '{
-        "enable_cpu_binding":true,
-        "enable_fused_mc2":1,
-        "enable_flashcomm1":false,
-        "enable_shared_expert_dp":true
-    }' \
-    --kv-transfer-config '{
-        "kv_connector":"MultiConnector",
-        "kv_role":"kv_producer",
-        "kv_port":"30000",
-        "engine_id":"0",
-        "kv_connector_extra_config":{
-            "connectors":[
-                {
-                    "kv_connector":"MooncakeHybridConnector",
-                    "kv_role":"kv_producer",
-                    "kv_port":"30000",
-                    "kv_connector_extra_config":{
-                        "prefill":{"dp_size":2,"tp_size":1},
-                        "decode":{"dp_size":8,"tp_size":1}
+    On the Prefill node, save the following as
+    `~/dsv41-memcache/run_dp_template.sh`, beside `launch_online_dp.py`.
+    Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
+    `MEMCACHE_CONFIG_DIR` for the local environment.
+
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset https_proxy
+    unset http_proxy
+
+    NIC_NAME="<NETWORK_INTERFACE>"
+    LOCAL_IP="<PREFILL_NODE_IP>"
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    MEMCACHE_INSTALL_PATH="<MEMCACHE_INSTALL_PATH>"
+    MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+    export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_IP>,<DECODE_NODE_IP>"
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=36000
+    export HCCL_BUFFSIZE=1024
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+
+    # Parameters required by the Memcache KV Cache Pool.
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+    export LD_LIBRARY_PATH="$MEMCACHE_INSTALL_PATH/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port $2 \
+        --data-parallel-size $3 \
+        --data-parallel-rank $4 \
+        --data-parallel-address $5 \
+        --data-parallel-rpc-port $6 \
+        --tensor-parallel-size $7 \
+        --prefill-context-parallel-size $8 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name dsv41 \
+        --max-model-len 1048576 \
+        --max-num-batched-tokens 4096 \
+        --max-num-seqs 16 \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --trust-remote-code \
+        --block-size 128 \
+        --tokenizer-mode deepseek_v41 \
+        --reasoning-parser deepseek_v41 \
+        --tool-call-parser deepseek_v41 \
+        --enable-auto-tool-choice \
+        --safetensors-load-strategy lazy \
+        --gpu-memory-utilization 0.97 \
+        --kv-cache-memory-bytes 4900000000 \
+        --quantization ascend \
+        --enforce-eager \
+        --swa-bounded-replay \
+        --enable-prefix-caching \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --additional-config '{
+            "enable_cpu_binding":true,
+            "enable_fused_mc2":2,
+            "enable_flashcomm1":false,
+            "enable_shared_expert_dp":true
+        }' \
+        --kv-transfer-config '{
+            "kv_connector":"MultiConnector",
+            "kv_role":"kv_producer",
+            "kv_connector_extra_config":{
+                "connectors":[
+                    {
+                        "kv_connector":"MooncakeConnectorV2",
+                        "kv_role":"kv_producer",
+                        "kv_port":"30000",
+                        "kv_connector_extra_config":{"pull_transfer_mode":"batch"}
+                    },
+                    {
+                        "kv_connector":"AscendStoreConnector",
+                        "kv_role":"kv_producer",
+                        "kv_connector_extra_config":{
+                            "backend":"memcache",
+                            "lookup_rpc_port":"0",
+                            "use_layerwise":false
+                        }
                     }
-                },
-                {
-                    "kv_connector":"AscendStoreConnector",
-                    "kv_role":"kv_producer",
-                    "kv_connector_extra_config":{
-                        "lookup_rpc_port":"0",
-                        "backend":"mooncake",
-                        "use_layerwise":false
+                ]
+            }
+        }'
+    ```
+
+    Start the two DP2/PCP4/TP1 Prefill engines with the launcher command
+    from [Section 5.2.2.2](#5222-start-the-prefill-node).
+
+    ##### 5.3.3.3 Start the Decode Node with Pooling
+
+    On the Decode node, save the following as
+    `~/dsv41-memcache/run_dp_template.sh`, beside its own
+    `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`,
+    `MEMCACHE_INSTALL_PATH`, and `MEMCACHE_CONFIG_DIR` for this node.
+
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset https_proxy
+    unset http_proxy
+
+    NIC_NAME="<NETWORK_INTERFACE>"
+    LOCAL_IP="<DECODE_NODE_IP>"
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    MEMCACHE_INSTALL_PATH="<MEMCACHE_INSTALL_PATH>"
+    MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+    export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_IP>,<DECODE_NODE_IP>"
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=36000
+    export HCCL_BUFFSIZE=1800
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+
+    # Parameters required by the Memcache KV Cache Pool.
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+    export LD_LIBRARY_PATH="$MEMCACHE_INSTALL_PATH/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port $2 \
+        --data-parallel-size $3 \
+        --data-parallel-rank $4 \
+        --data-parallel-address $5 \
+        --data-parallel-rpc-port $6 \
+        --tensor-parallel-size $7 \
+        --prefill-context-parallel-size $8 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name dsv41 \
+        --max-model-len 1048576 \
+        --max-num-batched-tokens 512 \
+        --max-num-seqs 72 \
+        --block-size 128 \
+        --no-enable-prefix-caching \
+        --no-swa-bounded-replay \
+        --trust-remote-code \
+        --tokenizer-mode deepseek_v41 \
+        --reasoning-parser deepseek_v41 \
+        --tool-call-parser deepseek_v41 \
+        --enable-auto-tool-choice \
+        --safetensors-load-strategy lazy \
+        --gpu-memory-utilization 0.97 \
+        --kv-cache-memory-bytes 4600000000 \
+        --quantization ascend \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --kv-transfer-config '{
+            "kv_connector":"MultiConnector",
+            "kv_role":"kv_consumer",
+            "kv_connector_extra_config":{
+                "connectors":[
+                    {
+                        "kv_connector":"MooncakeConnectorV2",
+                        "kv_role":"kv_consumer",
+                        "kv_port":"30100",
+                        "kv_connector_extra_config":{"pull_transfer_mode":"batch"}
+                    },
+                    {
+                        "kv_connector":"AscendStoreConnector",
+                        "kv_role":"kv_consumer",
+                        "kv_connector_extra_config":{
+                            "backend":"memcache",
+                            "lookup_rpc_port":"1",
+                            "save_decode_cache":true,
+                            "use_layerwise":false
+                        }
                     }
-                }
-            ]
-        }
-    }'
-```
+                ]
+            }
+        }' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --additional-config '{
+            "ascend_compilation_config":{
+                "enable_npugraph_ex":true,
+                "enable_static_kernel":false
+            },
+            "enable_cpu_binding":true,
+            "enable_flashcomm1":false,
+            "multistream_overlap_shared_expert":true,
+            "recompute_scheduler_enable":true
+        }'
+    ```
 
-Start the two DP2/TP1/PCP4 Prefill engines with the launcher command from [Section 5.2.2.2](#5222-start-the-prefill-node) after all Decode engines are ready.
+    Start the eight DP8/TP1 Decode engines with the launcher command from
+    [Section 5.2.2.3](#5223-start-the-decode-node).
 
-#### 5.4.3 Start the Decode Node with Pooling
+    > The Decode script below omits `--async-scheduling`: with the Memcache
+    > `MultiConnector`, the A2 build can finish the KV transfer but stall
+    > before decoding when async scheduling is enabled. The non-pooled A2
+    > Decode recipe in [Section 5.2](#52-1p1d-pd-disaggregated-deployment)
+    > keeps its setting.
 
-On the Decode node, save the following script as `run_dp_template.sh`. Set
-`LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, and
-`MOONCAKE_CONFIG_DIR` for the local environment.
+    ##### 5.3.3.4 Startup and Verification
 
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
-unset https_proxy
-unset http_proxy
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
-export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_IP>,<DECODE_NODE_IP>"
-NIC_NAME="<NETWORK_INTERFACE>"
-LOCAL_IP="<DECODE_NODE_IP>"
-MODEL_PATH="<YOUR_MODEL_PATH>"
-MOONCAKE_CONFIG_DIR="<MOONCAKE_CONFIG_DIR>"
+    Start the components in this order: MetaService, Prefill engines, Decode
+    engines, and then the PD proxy. Decode must not start until MetaService
+    is ready; starting it earlier can leave the Decode DP group stuck in
+    `shm_broadcast` during initialization. After both roles are ready, start
+    the proxy with the endpoint mapping from
+    [Section 5.2.2.4](#5224-deploy-the-pd-proxy).
 
-export HCCL_IF_IP="$LOCAL_IP"
-export GLOO_SOCKET_IFNAME="$NIC_NAME"
-export TP_SOCKET_IFNAME="$NIC_NAME"
-export HCCL_SOCKET_IFNAME="$NIC_NAME"
-export VLLM_USE_V2_MODEL_RUNNER=1
-export VLLM_ENGINE_READY_TIMEOUT_S=36000
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_BUFFSIZE=1800
-export HCCL_INTRA_ROCE_ENABLE=1
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export HCCL_EXEC_TIMEOUT=3600
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export ASCEND_RT_VISIBLE_DEVICES=$1
+    Verify the service using [Section 5.5](#55-service-verification).
+    Send a long prompt to populate the pool, then reuse its prefix with a
+    different suffix. Local prefix caching is enabled on Prefill, so an HBM
+    hit alone does not demonstrate Memcache reuse. For an external-pool
+    validation run, start all Prefill ranks with
+    `--no-enable-prefix-caching`, populate the pool, and then repeat the
+    prefix. Restore `--enable-prefix-caching` for the serving configuration.
 
-# Parameters required by the Mooncake KV Cache Pool.
-# Decode is a pure consumer: use mooncake_d.json (zero contributed capacity).
-export PYTHONHASHSEED=0
-export MOONCAKE_CONFIG_PATH="$MOONCAKE_CONFIG_DIR/mooncake_d.json"
+    Check Prefill external prefix-cache hits and MetaService DRAM get hits:
 
-vllm serve "$MODEL_PATH" \
-    --host 0.0.0.0 \
-    --port $2 \
-    --data-parallel-size $3 \
-    --data-parallel-rank $4 \
-    --data-parallel-address $5 \
-    --data-parallel-rpc-port $6 \
-    --tensor-parallel-size $7 \
-    --prefill-context-parallel-size $8 \
-    --enable-expert-parallel \
-    --seed 1024 \
-    --served-model-name dsv41 \
-    --max-model-len 1048576 \
-    --max-num-batched-tokens 512 \
-    --max-num-seqs 72 \
-    --async-scheduling \
-    --block-size 128 \
-    --no-enable-prefix-caching \
-    --no-swa-bounded-replay \
-    --trust-remote-code \
-    --tokenizer-mode deepseek_v41 \
-    --reasoning-parser deepseek_v41 \
-    --tool-call-parser deepseek_v41 \
-    --enable-auto-tool-choice \
-    --safetensors-load-strategy lazy \
-    --gpu-memory-utilization 0.97 \
-    --kv-cache-memory-bytes 4600000000 \
-    --quantization ascend \
-    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --kv-transfer-config '{
-        "kv_connector":"MultiConnector",
-        "kv_role":"kv_consumer",
-        "kv_port":"30100",
-        "engine_id":"1",
-        "kv_connector_extra_config":{
-            "connectors":[
-                {
-                    "kv_connector":"MooncakeHybridConnector",
-                    "kv_role":"kv_consumer",
-                    "kv_port":"30100",
-                    "kv_connector_extra_config":{
-                        "prefill":{"dp_size":2,"tp_size":1},
-                        "decode":{"dp_size":8,"tp_size":1}
-                    }
-                },
-                {
-                    "kv_connector":"AscendStoreConnector",
-                    "kv_role":"kv_consumer",
-                    "kv_connector_extra_config":{
-                        "lookup_rpc_port":"0",
-                        "backend":"mooncake",
-                        "use_layerwise":false
-                    }
-                }
-            ]
-        }
-    }' \
-    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-    --additional-config '{
-        "ascend_compilation_config":{
-            "enable_npugraph_ex":true,
-            "enable_static_kernel":false
-        },
-        "enable_cpu_binding":true,
-        "enable_flashcomm1":false,
-        "multistream_overlap_shared_expert":true,
-        "recompute_scheduler_enable":true
-    }'
-```
+    ```shell
+    P_IP="<PREFILL_NODE_IP>"
+    META_IP="<META_SERVICE_IP>"
 
-Start the eight DP8/TP1 Decode engines with the launcher command from [Section 5.2.2.3](#5223-start-the-decode-node).
+    for port in 7100 7101; do
+        curl --noproxy '*' -fsS "http://$P_IP:$port/metrics" | \
+            grep -E 'external_prefix_cache_(hits|queries)_total'
+    done
+    curl --noproxy '*' -fsS "http://$META_IP:8000/metrics" | \
+        grep -E 'memcache_get_hits_dram_total|get_hits_ssd_total|rewarm_total'
+    ```
 
-#### 5.4.4 Startup and Verification
+    Confirm that external hit tokens and Memcache DRAM get hits increase, and
+    that Prefill logs show a successful external load. Decode external hits
+    also include P-to-D transfer, so they do not identify a DRAM pool hit by
+    themselves.
 
-Start the components in this order: Mooncake Master Service, Decode engines, Prefill engines, and then the PD proxy. The Mooncake Store clients are embedded in the vLLM processes; no standalone Store process is required for this configuration.
-Wait until the Mooncake master process reports successful initialization before starting the Decode engines and the Prefill engines. After every Prefill engine and every Decode engine is ready, start the proxy with the same endpoint mapping described in [Section 5.2.2.4](#5224-deploy-the-pd-proxy).
+    Key pooling parameters:
 
-Send the same request twice with a reusable prefix. Confirm that Prefill logs show Mooncake lookup, get, put, and hit activity, and that Decode logs still show normal Prefill-to-Decode KV transfer.
+    - `MultiConnector` combines live P-to-D transfer through
+      `MooncakeConnectorV2` with persistent prefix reuse through
+      `AscendStoreConnector`.
+    - `backend: "memcache"` selects Memcache as the KV Cache Pool backend.
+    - Prefill uses `lookup_rpc_port: "0"`; Decode uses `"1"` and sets
+      `save_decode_cache: true` so decode-time KV increments are also stored.
+    - Both roles set `PYTHONHASHSEED=0`. The pool key is derived from block
+      hashes; if the two sides disagree, lookups never hit.
+    - Keep `use_layerwise` at `false` on A2. The A2 recipe uses the
+      non-layerwise pool path.
+    - Eight workers per node each contribute 25 GB of DRAM, for 200 GB per
+      node. `world_size` is the maximum number of LocalServices, not the DP
+      size.
 
-Key pooling parameters:
-
-- `MultiConnector` combines live P-to-D transfer through `MooncakeHybridConnector` with persistent prefix reuse through `AscendStoreConnector`.
-- `backend: "mooncake"` selects Mooncake as the KV Cache Pool backend.
-- `use_layerwise: false` is required for DeepSeek-V4.1-Flash. Do not enable layerwise pooling for this model because its CED hybrid-attention structure is not supported by the layerwise path.
-- Prefill contributes the pool capacity (`global_segment_size` = `24GB` per rank) and enables SSD offload. Decode sets both `global_segment_size` and `local_buffer_size` to `0` and disables SSD offload, so it only reads the pool. Reserving pool DRAM on Decode can fail with `rtsHostRegister` out-of-memory errors and reduces the host memory available to the engines.
-- `PYTHONHASHSEED` must be `0` on both roles. The pool key is derived from block hashes; if the two sides disagree, lookups never hit.
-- The `MOONCAKE_OFFLOAD_*` variables cap each Prefill rank's SSD bucket at `20GiB` and its staging buffer at `1GiB`. Adjust them to the SSD capacity available on the Prefill node.
-
-For Mooncake configuration, and troubleshooting, refer to the [KV Cache Pool guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend).
-
-### 5.5 Multi-Node Colocated Deployment
+### 5.4 Multi-Node Colocated Deployment
 
 === "A2 series"
 
@@ -2973,7 +3030,7 @@ For Mooncake configuration, and troubleshooting, refer to the [KV Cache Pool gui
 
     Omit `--data-parallel-start-rank` on Node 0. Start Node 0 first, then start Node 1. Only Node 0 exposes the API endpoint. Each server contributes one TP8 rank to the global DP2 topology.
 
-### 5.6 Service Verification {: #56-service-verification }
+### 5.5 Service Verification {: #55-service-verification }
 
 Set `SERVICE_URL` to the host and port configured when starting the service.
 For colocated deployment, use the vLLM API endpoint with `HEALTH_PATH=health`;
@@ -2997,7 +3054,7 @@ readiness. Reuse `SERVICE_URL` for the requests in [Section 6](#6-functional-ver
 
 ### 6.1 Text Request {: #61-text-request }
 
-Use `SERVICE_URL` from [Section 5.6](#56-service-verification). To set
+Use `SERVICE_URL` from [Section 5.5](#55-service-verification). To set
 reasoning effort to an integer from 1 to 100, pass it through
 `chat_template_kwargs.reasoning_effort`. The following example uses `50`.
 
@@ -3103,11 +3160,12 @@ optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment,
 or DP16/TP1 on both nodes for A3 W4A8 PD deployment, until an
 alternative configuration has been validated. For A2 PD deployment, keep
-Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096` and Decode
-DP8/TP1 with `--kv-cache-memory-bytes` fixed, until an alternative
-configuration has been validated. On A2, `--max-num-batched-tokens` is a
-per-DP-rank budget, and raising it above `4096` on Prefill leaves too little
-KV cache for the 1M-token context. For the A2 two-node colocated deployment,
+Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096`, Prefill KV
+fixed with `--kv-cache-memory-bytes`, and Decode DP8/TP1 with its KV budget
+fixed, until an alternative configuration has been validated. On A2,
+`--max-num-batched-tokens` is a per-DP-rank budget; raising it above `4096`
+increases Prefill activation and MegaMoE workspace pressure at 1M context and
+is not validated. For the A2 two-node colocated deployment,
 keep `--gpu-memory-utilization` at `0.9`: each 64GB device already reports
 about 61.4 GiB of HBM in use at that setting, so higher values leave no
 headroom for the KV cache.
@@ -3221,10 +3279,10 @@ For common environment, installation, and parameter issues, refer to the
   DP2/TP8/EP16 colocated mode. The A2 two-node colocated configuration has been
   validated with W4A8 weights for startup, smoke requests, and 16k-input
   serving only; long-context and high-concurrency performance remain
-  unqualified. The A2 Mooncake KV Cache Pool variant has been validated with
-  W4A8 weights for startup, smoke requests, 16k-input saturation, and 128K
-  multi-prefix serving; other workloads are not qualified.
-- In the A2 PD example, the Decode KV cache is fixed with
+  unqualified. The A2 Memcache KV Cache Pool variant has been validated with
+  W4A8 weights for startup, smoke requests, and 128K multi-prefix serving at
+  concurrency 30; higher concurrency and other workloads are not qualified.
+- In the A2 PD example, both Prefill and Decode fix the KV cache with
   `--kv-cache-memory-bytes`, so `--gpu-memory-utilization` does not determine
   the KV cache size there.
 - In the A3 PD example, Prefill runs in eager mode. Decode uses
