@@ -518,6 +518,78 @@ jobs:
         run: |
           pip uninstall -y triton-ascend triton
 
+      - name: Record release DP performance and cache budget for PR 22176
+        if: >-
+          ${{ github.repository == 'vllm-project/vllm-ascend' &&
+            github.event.pull_request.number == 22176 &&
+            github.event.label.name == 'ci-run' &&
+            inputs.vllm == 'v0.34.0' &&
+            contains(matrix.group.partition, '-dp-perf') }}
+        env:
+          PROBE_PARTITION: ${{ matrix.group.partition }}
+        run: |
+          set -euo pipefail
+          echo 'VLLM_LOGGING_LEVEL=INFO' >> "$GITHUB_ENV"
+          python3 - "$PROBE_PARTITION" <<'PY'
+          import sys
+          from pathlib import Path
+
+          def replace(path, old, new):
+              path = Path(path)
+              source = path.read_text(encoding="utf-8")
+              if source.count(old) != 1:
+                  raise ValueError(f"Unexpected diagnostic anchor in {path}: {old}")
+              path.write_text(source.replace(old, new), encoding="utf-8")
+
+          use_prior_budget = sys.argv[1].endswith("-prior-budget")
+          budget_line = "        self._profiled_non_kv_memory = profile_result.non_kv_cache_memory"
+          before_budget = """        prior_budget = (
+                      profile_result.non_torch_increase
+                      + profile_torch_peak - profile_result.before_profile.torch_peak
+                      + profile_result.weights_memory
+                  )
+                  print(
+                      f"[dp-budget] device={self.device} measured={profile_result.non_kv_cache_memory} "
+                      f"prior={prior_budget} requested={self.requested_memory}",
+                      flush=True,
+                  )
+          """
+          if use_prior_budget:
+              before_budget += "        profile_result.non_kv_cache_memory = prior_budget\n"
+          replace("vllm_ascend/worker/worker.py", budget_line, before_budget + budget_line)
+
+          perf = "tests/e2e/pull_request/kv_pool_watch.py"
+          replace(
+              perf,
+              "    for _ in range(AB_WARMUP_ROUNDS):\n",
+              "    for round_index in range(AB_WARMUP_ROUNDS):\n"
+              "        print(f'[dp-perf] pool={pool_leg} warmup={round_index + 1} start', flush=True)\n",
+          )
+          replace(
+              perf,
+              "        wave_begin = time.perf_counter()",
+              "        print(f'[dp-perf] pool={pool_leg} wave={wave} start', flush=True)\n"
+              "        wave_begin = time.perf_counter()",
+          )
+          generate = """            if command == "generate":
+                          req_outputs = llm.generate(
+                              request["inputs"], sampling_params=request["sampling_params"], **request["kwargs"]
+                          )
+          """.rstrip()
+          traced = """            if command == "generate":
+                          import faulthandler
+
+                          faulthandler.dump_traceback_later(90)
+                          try:
+                              req_outputs = llm.generate(
+                                  request["inputs"], sampling_params=request["sampling_params"], **request["kwargs"]
+                              )
+                          finally:
+                              faulthandler.cancel_dump_traceback_later()
+          """.rstrip()
+          replace("tests/e2e/conftest.py", generate, traced)
+          PY
+
       - name: Run selected tests with device
         id: tests-with-device
         if: ${{ matrix.group.npu_type != 'cpu' }}

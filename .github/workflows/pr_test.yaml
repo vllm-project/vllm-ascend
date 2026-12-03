@@ -784,7 +784,7 @@ jobs:
           import json
           import os
 
-          remaining = set(json.loads('["tests/ut/attention/test_glm_cache_views.py","tests/ut/core/test_dyntra_lb_scheduler.py","tests/ut/core/test_paired_sfa_cache.py","tests/ut/kv_offload/test_ascend_multi_connector.py","tests/ut/models/test_qwen4_exp_cache_config.py"]'))
+          remaining = {"tests/ut/xlite/test_xlite.py"}
           selected = []
           for group in json.loads(os.environ["ALL_UT_TEST_GROUPS"]):
               tests = [path for path in group["tests"].split() if path in remaining]
@@ -810,14 +810,10 @@ jobs:
           import os
 
           pool_probe = "tests/e2e/pull_request/four_card/model_runner_v2/test_spec_decode_data_parallel.py"
-          incomplete = {
-              pool_probe,
-              "tests/e2e/pull_request/four_card/test_deepseek_v4.py",
-              "tests/e2e/pull_request/four_card/test_kimi_k3.py",
-              "tests/e2e/pull_request/four_card/test_pipeline_parallel.py",
-              "tests/e2e/pull_request/four_card/test_qwen3_next.py",
+          plan = {
+              "main": {"tests/e2e/pull_request/one_card/test_xlite.py"},
+              "release": {pool_probe},
           }
-          plan = {"main": incomplete | {"tests/e2e/pull_request/one_card/test_xlite.py"}, "release": incomplete}
           groups = json.loads(os.environ["ALL_TEST_GROUPS"])
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               for lane, files in plan.items():
@@ -827,8 +823,12 @@ jobs:
                       tests = [path for path in group["tests"].split() if path in remaining]
                       remaining.difference_update(tests)
                       if pool_probe in tests:
-                          # The DP timeout blocked other paths in both original shards.
-                          selected.append({**group, "partition": f"{group['partition']}-dp", "tests": pool_probe})
+                          for suffix in ("-dp-perf", "-dp-perf-prior-budget"):
+                              selected.append({
+                                  **group,
+                                  "partition": f"{group['partition']}{suffix}",
+                                  "tests": pool_probe,
+                              })
                           tests.remove(pool_probe)
                       if tests:
                           selected.append({**group, "tests": " ".join(tests)})
