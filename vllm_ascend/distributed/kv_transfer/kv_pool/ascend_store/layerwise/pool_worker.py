@@ -678,6 +678,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
+        self._gva_load_boundary: torch.npu.Event | None = None
         reset_attention_load_gate()
         if self.use_kvpp:
             assert self.layer_load_finished_events is not None
@@ -1691,6 +1692,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 and not getattr(self, "has_shared_kv", False)
             ):
                 load_gate = get_attention_load_gate()
+            if (gva_boundary := getattr(self, "_gva_load_boundary", None)) is not None:
+                # The receiving thread processes tasks in order. A single
+                # event on the first queued task protects the entire step.
+                boundary = gva_boundary
+                self._gva_load_boundary = None
             recv_thread.add_request(
                 LayerLoadTask(  # type: ignore[arg-type]
                     wait_for_save_layers=reuse_sources,
@@ -1777,6 +1783,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.save_kv_layer(metadata)
         self._drain_deferred_last_save()
 
+    def wait_for_save(self, metadata: AscendConnectorMetadata) -> None:
+        self.save_dflash_draft_kv(metadata)
+        if not self.use_layerwise_transfer or self.kv_send_thread is None:
+            return
+        expected_layers = (self.layerwise_key_layers or self.num_layers) if self.pp_size > 1 else self.num_layers
+        if 0 < self.current_layer < expected_layers:
+            # A chunk can skip its draft layers. The nominal final-layer
+            # fence then never runs, but the next step can reuse these pages.
+            self._drain_attention_transfers(drain_recv=False, full=True)
+
     def _shared_read_ahead_enabled(self) -> bool:
         # Only extend the window for the persistent full-attention pages.
         return (
@@ -1790,6 +1806,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return
         assert self.layer_load_finished_events is not None
         assert self.kv_recv_thread is not None
+        if (
+            self.current_layer == 0
+            and any(self.layer_load_tasks)
+            and self.use_layerwise_transfer
+            and self.kv_role in ("kv_producer", "kv_both")
+        ):
+            # The native GVA receiver has its own stream. Order its first read
+            # after KV block initialization while the model can keep issuing work.
+            self._gva_load_boundary = torch.npu.Event()
+            self._gva_load_boundary.record()
         load_gate = reset_attention_load_gate()
         try:
             self.kv_recv_thread.raise_if_failed()
