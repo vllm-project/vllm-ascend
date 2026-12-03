@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import EncoderOnlyAttentionSpec, FullAttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_interface import KVQuantMode
 
 import vllm_ascend.attention.attention_v1 as attn_module
 from tests.ut.base import TestBase
