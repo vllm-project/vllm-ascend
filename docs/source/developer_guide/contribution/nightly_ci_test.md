@@ -132,21 +132,13 @@ docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
 ```
 
 The snapshot includes CANN, PyTorch, TorchNPU (FrameworkPTAdapter), vLLM,
-Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. Nightly images also
-report the AISBench package version and source commit. Each architecture
-reports its own installed versions. The collector reports `not found` when a
-probe confirms that the component or its version is missing. Other probe
-failures report `unknown`.
+vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. A2,
+A3, and A5 images also report the `flash_attn_npu` version. Nightly images
+include the AISBench package version and source commit. Each architecture
+reports its own installed versions. Missing versions report `not found`.
+Other probe failures report `unknown`.
 
-Maintain the probes in `.github/workflows/build-info/commands.json`. Each probe
-has a `key` and an `argv` array. The collector loads `general` first and then
-merges every regex key that matches the original Dockerfile basename, in file
-order. A later matching rule replaces an earlier probe with the same `key`
-before commands run. A Dockerfile with no matching rule uses `general` alone.
-Each `argv` is a standalone command that runs with `build-info` as its working
-directory. Define custom scripts under `build-info/probes/` and reference them
-with a path such as `probes/cann_version.py`. Probes print the value on standard
-output, or exit with status `3` when the component or its version is missing.
+Probe definitions and maintenance instructions are in `tools/image_versions/`.
 
 ## Test Matrix Data Source
 

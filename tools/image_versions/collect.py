@@ -68,9 +68,7 @@ def collect(dockerfile: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    collect_parser = subparsers.add_parser("collect")
-    collect_parser.add_argument("dockerfile")
+    parser.add_argument("dockerfile", help="Basename of the Dockerfile being built")
     args = parser.parse_args()
     collect(args.dockerfile)
 
