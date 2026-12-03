@@ -37,6 +37,7 @@ def _make_vllm_config(
     cudagraph_capture_sizes: list[int] | None = None,
     max_cudagraph_capture_size: int = 0,
     max_num_batched_tokens: int = 0,
+    max_num_seqs: int = 256,
     hidden_size: int = 2048,
     kv_connector: str | None = None,
     kv_role: str | None = None,
@@ -79,6 +80,7 @@ def _make_vllm_config(
         compilation_config=compilation_config,
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=max_num_seqs,
             recompute_scheduler_enable=recompute_scheduler_enable,
         ),
         kv_transfer_config=kv_transfer_config,
@@ -103,6 +105,15 @@ def _patch_select_moe_comm_method_deps(
         "get_ascend_config",
         lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
     )
+    # enable_fused_mc2=1 keeps the plain dispatch_ffn_combine path: no MegaMoe
+    # weights are prepared, so use_cann_megamoe() must stay false regardless of
+    # whether cann_ops_transformer happens to be installed in the test image.
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: False)
+    # MegaMoe is decode-only on A2/A3; A5 keeps the fused operator for every
+    # batch. Patching it here keeps the selector tests independent of the
+    # hardware profile of the machine running them.
+    decode_only = device_type in (AscendDeviceType.A2, AscendDeviceType.A3)
+    monkeypatch.setattr(afc, "is_mega_moe_decode_only", lambda: decode_only, raising=False)
 
 
 def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
