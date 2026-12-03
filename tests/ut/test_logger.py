@@ -186,7 +186,7 @@ class TestLoggerModule(TestBase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch("vllm_ascend.logger.datetime") as mock_datetime:
                 mock_datetime.now.return_value = datetime(2026, 8, 6, 0, 27, 15)
-                handler = RotatingAscendFileHandler(tmpdir, max_bytes=100)
+                handler = RotatingAscendFileHandler(tmpdir, max_bytes=100, max_files=0, max_total_bytes=0)
             base_filename = os.path.basename(handler.baseFilename)
             rotated_filename = f"{base_filename.removesuffix('.log')}_002.log"
             self.assertIn("_002715_", base_filename)
@@ -205,3 +205,354 @@ class TestLoggerModule(TestBase):
             self.assertGreaterEqual(len(files), 2)
             self.assertIn(base_filename, files)
             self.assertIn(rotated_filename, files)
+
+    def test_disabled_file_logging_creates_no_directory(self):
+        import os
+        import tempfile
+
+        import vllm_ascend.logger as logger_module
+        from vllm_ascend.logger import configure_ascend_file_logging
+
+        logger_module._file_logging_configured = False
+        logger_module._file_handler = None
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                log_dir = os.path.join(tmpdir, "vllm_ascend")
+                configure_ascend_file_logging(log_dir, {"enabled": False})
+                self.assertFalse(os.path.exists(log_dir))
+                self.assertIsNone(logger_module._file_handler)
+        finally:
+            logger_module._file_logging_configured = False
+            logger_module._file_handler = None
+
+    def test_explicit_file_level_survives_debug_apply(self):
+        import tempfile
+
+        import vllm_ascend.logger as logger_module
+        from vllm_ascend.logger import RotatingAscendFileHandler, _setup_file_logging, apply_ascend_log_level
+
+        root_level = logging.root.level
+        vllm_logger = logging.getLogger("vllm")
+        ascend_logger = logging.getLogger("vllm_ascend")
+        vllm_level = vllm_logger.level
+        ascend_level = ascend_logger.level
+        before_vllm = list(vllm_logger.handlers)
+        before_ascend = list(ascend_logger.handlers)
+        logger_module._file_logging_configured = False
+        logger_module._file_handler = None
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                _setup_file_logging(
+                    tmpdir,
+                    {"level": "WARNING", "max_files": 0, "max_total_bytes": 0},
+                )
+                handler = logger_module._file_handler
+                assert isinstance(handler, RotatingAscendFileHandler)
+                self.assertEqual(handler.level, logging.WARNING)
+                apply_ascend_log_level("DEBUG")
+                self.assertEqual(handler.level, logging.WARNING)
+                self.assertTrue(handler._keeps_own_level)
+        finally:
+            if logger_module._file_handler is not None:
+                logger_module._file_handler.close()
+            for handler in list(vllm_logger.handlers):
+                if handler not in before_vllm:
+                    vllm_logger.removeHandler(handler)
+            for handler in list(ascend_logger.handlers):
+                if handler not in before_ascend:
+                    ascend_logger.removeHandler(handler)
+            logger_module._file_handler = None
+            logger_module._file_logging_configured = False
+            logging.root.setLevel(root_level)
+            vllm_logger.setLevel(vllm_level)
+            ascend_logger.setLevel(ascend_level)
+
+    def test_max_files_keeps_only_newest_segments(self):
+        import os
+        import tempfile
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            handler = RotatingAscendFileHandler(tmpdir, max_bytes=80, max_files=2, max_total_bytes=0)
+            first_name = os.path.basename(handler.baseFilename)
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            logger = logging.getLogger("test_rotate_keep_two")
+            logger.addHandler(handler)
+            logger.setLevel(logging.DEBUG)
+            try:
+                for i in range(40):
+                    logger.info("line %04d padding to fill size", i)
+                current_name = os.path.basename(handler.baseFilename)
+            finally:
+                handler.close()
+                logger.removeHandler(handler)
+
+            files = sorted(name for name in os.listdir(tmpdir) if name.endswith(".log"))
+            self.assertEqual(len(files), 2)
+            self.assertNotIn(first_name, files)
+            self.assertIn(current_name, files)
+
+    def test_directory_budget_drops_old_logs_but_not_the_open_file(self):
+        import os
+        import tempfile
+        import time
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            old = os.path.join(tmpdir, "vllm_ascend_20000101_000000_2147483647.log")
+            with open(old, "w", encoding="utf-8") as fh:
+                fh.write("x" * 50)
+            stale = time.time() - 3600
+            os.utime(old, (stale, stale))
+
+            handler = RotatingAscendFileHandler(tmpdir, max_bytes=10**9, max_files=0, max_total_bytes=40)
+            try:
+                self.assertFalse(os.path.exists(old))
+                self.assertTrue(os.path.isfile(handler.baseFilename))
+            finally:
+                handler.close()
+
+    def test_directory_budget_keeps_newest_segment_of_a_live_process(self):
+        import os
+        import tempfile
+        import time
+        from unittest.mock import patch
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        other_pid = 424242
+
+        def alive(pid):
+            return pid == other_pid or pid == os.getpid()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            closed = os.path.join(tmpdir, f"vllm_ascend_20000101_000000_{other_pid}.log")
+            active = os.path.join(tmpdir, f"vllm_ascend_20000101_000000_{other_pid}_002.log")
+            with open(closed, "w", encoding="utf-8") as fh:
+                fh.write("x" * 50)
+            with open(active, "w", encoding="utf-8") as fh:
+                fh.write("y" * 50)
+            stale = time.time() - 3600
+            os.utime(closed, (stale, stale))
+            with patch("vllm_ascend.logger._pid_alive", side_effect=alive):
+                handler = RotatingAscendFileHandler(tmpdir, max_bytes=10**9, max_files=0, max_total_bytes=40)
+            try:
+                self.assertFalse(os.path.exists(closed))
+                self.assertTrue(os.path.isfile(active))
+                self.assertTrue(os.path.isfile(handler.baseFilename))
+            finally:
+                handler.close()
+
+    def test_directory_budget_keeps_unrotated_file_of_a_live_process(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        other_pid = 424242
+        with tempfile.TemporaryDirectory() as tmpdir:
+            active = os.path.join(tmpdir, f"vllm_ascend_20000101_000000_{other_pid}.log")
+            with open(active, "w", encoding="utf-8") as fh:
+                fh.write("x" * 80)
+            with patch("vllm_ascend.logger._pid_alive", return_value=True):
+                handler = RotatingAscendFileHandler(tmpdir, max_bytes=10**9, max_files=0, max_total_bytes=40)
+            try:
+                self.assertTrue(os.path.isfile(active))
+                self.assertTrue(os.path.isfile(handler.baseFilename))
+            finally:
+                handler.close()
+
+    def test_directory_budget_treats_eperm_as_alive(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        other_pid = 424242
+
+        def kill(pid, _sig):
+            if pid == other_pid:
+                raise PermissionError(pid)
+            raise ProcessLookupError(pid)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            active = os.path.join(tmpdir, f"vllm_ascend_20000101_000000_{other_pid}.log")
+            with open(active, "w", encoding="utf-8") as fh:
+                fh.write("x" * 80)
+            with patch("vllm_ascend.logger.os.kill", side_effect=kill):
+                handler = RotatingAscendFileHandler(tmpdir, max_bytes=10**9, max_files=0, max_total_bytes=40)
+            try:
+                self.assertTrue(os.path.isfile(active))
+            finally:
+                handler.close()
+
+    def test_directory_budget_keeps_segment_opened_after_the_snapshot(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        other_pid = 424242
+        peer_name = f"vllm_ascend_20000101_000000_{other_pid}_002.log"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            peer = os.path.join(tmpdir, peer_name)
+            real_live = RotatingAscendFileHandler._live_active_paths
+
+            def open_peer_after_snapshot(handler):
+                protected = real_live(handler)
+                with open(peer, "w", encoding="utf-8") as fh:
+                    fh.write("z" * 80)
+                return protected
+
+            with patch.object(
+                RotatingAscendFileHandler,
+                "_live_active_paths",
+                open_peer_after_snapshot,
+            ):
+                handler = RotatingAscendFileHandler(
+                    tmpdir,
+                    max_bytes=10**9,
+                    max_files=0,
+                    max_total_bytes=40,
+                )
+            try:
+                self.assertTrue(os.path.isfile(peer))
+                self.assertTrue(os.path.isfile(handler.baseFilename))
+            finally:
+                handler.close()
+
+    def test_directory_budget_counts_files_already_removed_for_max_files(self):
+        import os
+        import tempfile
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            handler = RotatingAscendFileHandler(tmpdir, max_bytes=10**9, max_files=0, max_total_bytes=0)
+            try:
+                first = handler.baseFilename
+                with open(first, "w", encoding="utf-8") as fh:
+                    fh.write("a" * 10)
+                handler._rotate()
+                with open(handler.baseFilename, "w", encoding="utf-8") as fh:
+                    fh.write("b" * 10)
+                handler._rotate()
+                with open(handler.baseFilename, "w", encoding="utf-8") as fh:
+                    fh.write("c" * 10)
+                current = handler.baseFilename
+                handler._max_files = 2
+                handler._max_total_bytes = 20
+                handler._prune()
+                remaining = [os.path.join(tmpdir, name) for name in os.listdir(tmpdir) if name.endswith(".log")]
+                self.assertFalse(os.path.exists(first))
+                self.assertTrue(os.path.isfile(current))
+                self.assertEqual(len(remaining), 2)
+                self.assertEqual(sum(os.path.getsize(path) for path in remaining), 20)
+            finally:
+                handler.close()
+
+    def test_file_log_section_reads_additional_config_only(self):
+        from vllm_ascend.logger import file_log_section
+
+        top = {"enabled": False}
+        nested = {"enabled": True, "level": "WARNING"}
+        self.assertEqual(file_log_section(None), {})
+        self.assertIs(file_log_section({"ascend_log": {"file": top}}), top)
+        self.assertEqual(file_log_section({"runtime_config": {"ascend_log": {"file": nested}}}), {})
+        self.assertIs(
+            file_log_section(
+                {
+                    "ascend_log": {"file": top},
+                    "runtime_config": {"ascend_log": {"file": nested}},
+                }
+            ),
+            top,
+        )
+        self.assertEqual(file_log_section({"ascend_log": None}), {})
+        self.assertEqual(file_log_section({"ascend_log": {"file": None}}), {})
+        self.assertEqual(file_log_section({}), {})
+        with self.assertRaises(ValueError):
+            file_log_section({"ascend_log": "off"})
+        with self.assertRaises(ValueError):
+            file_log_section({"ascend_log": {"file": False}})
+        with self.assertRaises(ValueError):
+            file_log_section({"ascend_log": {"file": "off"}})
+
+    def test_clearing_stays_off_unless_enable_clear(self):
+        from vllm_ascend.logger import resolve_file_log_settings
+
+        kept = resolve_file_log_settings({})
+        self.assertTrue(kept.enabled)
+        self.assertFalse(kept.enable_clear)
+        self.assertEqual(kept.max_files, 0)
+        self.assertEqual(kept.max_total_bytes, 0)
+
+        still_kept = resolve_file_log_settings({"max_files": 2, "max_total_bytes": 100})
+        self.assertFalse(still_kept.enable_clear)
+        self.assertEqual(still_kept.max_files, 0)
+        self.assertEqual(still_kept.max_total_bytes, 0)
+
+        cleared = resolve_file_log_settings({"enable_clear": True})
+        self.assertTrue(cleared.enable_clear)
+        self.assertEqual(cleared.max_files, 4)
+        self.assertEqual(cleared.max_total_bytes, 256 * 1024 * 1024)
+        custom = resolve_file_log_settings({"enable_clear": True, "max_files": 2, "max_total_bytes": 100})
+        self.assertEqual(custom.max_files, 2)
+        self.assertEqual(custom.max_total_bytes, 100)
+
+        with self.assertRaises(ValueError):
+            resolve_file_log_settings({"retention_days": 7})
+        with self.assertRaises(ValueError):
+            resolve_file_log_settings({"enabled": []})
+        self.assertTrue(resolve_file_log_settings({"enabled": None}).enabled)
+
+    def test_oversize_or_non_ascii_pid_does_not_crash_startup(self):
+        import os
+        import tempfile
+
+        from vllm_ascend.logger import RotatingAscendFileHandler, _pid_alive
+
+        self.assertTrue(_pid_alive(os.getpid()))
+        self.assertFalse(_pid_alive(0))
+        self.assertFalse(_pid_alive(2**31))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name in ("log_2026_12_02_99999999999.log", "log_2026_12_02_\u00b2.log"):
+                with open(os.path.join(tmpdir, name), "w", encoding="utf-8") as fh:
+                    fh.write("x")
+            # A positive limit forces the directory scan. The default
+            # constructor returns before listing files.
+            handler = RotatingAscendFileHandler(tmpdir, max_total_bytes=10**9)
+            try:
+                self.assertTrue(os.path.isfile(handler.baseFilename))
+                for name in ("log_2026_12_02_99999999999.log", "log_2026_12_02_\u00b2.log"):
+                    self.assertTrue(os.path.isfile(os.path.join(tmpdir, name)))
+            finally:
+                handler.close()
+
+    def test_prune_does_not_scan_when_both_limits_are_off(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stray = os.path.join(tmpdir, "vllm_ascend_20000101_000000_1.log")
+            with open(stray, "w", encoding="utf-8") as fh:
+                fh.write("keep")
+            with (
+                patch.object(RotatingAscendFileHandler, "_series_segments", side_effect=AssertionError("scanned")),
+                patch.object(RotatingAscendFileHandler, "_directory_logs", side_effect=AssertionError("scanned")),
+                patch.object(RotatingAscendFileHandler, "_live_active_paths", side_effect=AssertionError("scanned")),
+            ):
+                handler = RotatingAscendFileHandler(tmpdir)
+            try:
+                self.assertTrue(os.path.isfile(handler.baseFilename))
+                self.assertEqual(os.path.getsize(stray), 4)
+            finally:
+                handler.close()
