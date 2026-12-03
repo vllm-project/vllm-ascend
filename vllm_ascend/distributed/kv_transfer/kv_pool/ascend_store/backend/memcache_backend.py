@@ -13,6 +13,7 @@ from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
+from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
@@ -45,9 +46,18 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
     parallel = vllm_config.parallel_config
     model = vllm_config.model_config
     cache = copy(vllm_config.cache_config)
-    # Core can rewrite CacheConfig.block_size after workers are spawned.
-    # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
+    groups = kv_cache_config.kv_cache_groups
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, groups))
+    # With local APC off, the scheduler may retain max_model_len while the
+    # workers resolve mamba_block_size to the checkpoint span. The group
+    # specs (and every per-group span in block_sizes) describe the stored KV.
+    for group in groups:
+        spec = group.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = next(iter(spec.kv_cache_specs.values()))
+        if isinstance(spec, MambaSpec):
+            cache.mamba_block_size = spec.block_size
+            break
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)

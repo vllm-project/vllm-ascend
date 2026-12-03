@@ -368,6 +368,45 @@ class TestMemcachePCPDCP(unittest.TestCase):
         config.model_config.revision = "different-revision"
         self.assertNotEqual(namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes), expected)
 
+    def test_projected_mamba_checkpoint_size_matches_all_pp_dcp_writer_keys(self):
+        config = self.config(pcp=4, dcp=4, pp=2, interleave=2176)
+        attention = SimpleNamespace(block_size=2176, dcp_sharded=True)
+        tail = SimpleNamespace(block_size=4, dcp_sharded=False)
+        state = _MambaSpec()
+        state.block_size = 2176
+        specs = [attention, tail, state, state, state]
+        bind = self.production["MemcacheBackend"].bind_layerwise_keys
+
+        def keys(specs, *, projected):
+            groups = [
+                SimpleNamespace(layer_names=["layer"], kv_cache_spec=_UniformSpecs(spec) if projected else spec)
+                for spec in specs
+            ]
+            return bind(
+                vllm_config=config,
+                kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+                model_name="glm",
+                use_hybrid=True,
+                grouped_block_size=self.production["infer_group_block_sizes"](2176, groups, dcp_size=4),
+            )
+
+        config.cache_config.mamba_block_size = 133120  # scheduler's max_model_len default with local APC disabled
+        reader = keys(specs, projected=False)
+        self.assertEqual(config.cache_config.mamba_block_size, 133120)
+        config.cache_config.mamba_block_size = 2176
+        writer = keys(specs, projected=True)
+        for group in (0, 2, 3, 4):
+            written = {
+                writer.make_full_key(group, "common-prefix-8704", 0, pp, rank, rank)
+                for pp in range(2)
+                for rank in range(4)
+            }
+            self.assertEqual(set(reader.make_hit_check_keys(group, "common-prefix-8704", 1)), written)
+        # A different later group must invalidate keys even if the first state span is unchanged.
+        other_state = _MambaSpec()
+        other_state.block_size = 4352
+        self.assertNotEqual(keys([*specs[:-1], other_state], projected=True).namespace, reader.namespace)
+
     def test_state_span_upgrade_also_invalidates_standalone_dcp_objects(self):
         builder = self.bind(tp=8, pcp=1, dcp=8)
         self.assertTrue(builder.namespace.startswith("memcache-cp-v2:"))
