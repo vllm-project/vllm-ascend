@@ -417,11 +417,25 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     @wraps(_GDN_ORIGINAL_INIT)
     def _gdn_init_with_packed_weight(self, *args, **kwargs):
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
+        from vllm_ascend.ops.layernorm import AscendRMSNormGated
+
+        transfer = self.vllm_config.kv_transfer_config
+        self._use_packed_prefill_norm = (
+            transfer is not None
+            and transfer.kv_role == "kv_producer"
+            and self.model_config.dtype == torch.bfloat16
+            and not hasattr(self, "in_proj_qkv")
+            and not self.gqa_interleaved_layout
+            and isinstance(self.norm, AscendRMSNormGated)
+            and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+            and hasattr(torch.ops.vllm, "qwen_gdn_attention_core_fused_norm_packed")
+        )
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
+    _GDN_PATCH_TARGET._forward_core_fused_norm_packed = AscendGatedDeltaNetAttention._forward_core_fused_norm_packed
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels

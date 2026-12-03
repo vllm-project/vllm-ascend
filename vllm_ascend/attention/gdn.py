@@ -542,6 +542,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
+        if getattr(self, "_use_packed_prefill_norm", False) and pcp_group is None:
+            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            ba, _ = self.in_proj_ba(hidden_states)
+            normalized = mixed_qkvz.new_zeros((mixed_qkvz.size(0), self.num_v_heads // self.tp_size, self.head_v_dim))
+            torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(mixed_qkvz, ba, normalized, self.prefix)
+            out, _ = self.out_proj(normalized.flatten(1))
+            if output is not None:
+                output[: out.shape[0]] = out
+            return out
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
@@ -614,12 +623,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             output[: out.shape[0]] = out
         return out
 
+    def _forward_core_fused_norm_packed(self, mixed_qkvz, ba, core_attn_out):
+        z_size = self.value_dim // self.tp_size
+        mixed_qkv, z = mixed_qkvz.split([mixed_qkvz.size(-1) - z_size, z_size], dim=-1)
+        b, a = self._split_ba_for_tp(ba)
+        self._forward_core(mixed_qkv, b.contiguous(), a.contiguous(), core_attn_out, output_gate=z)
+
     def _forward_core(
         self,
         mixed_qkv: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        output_gate: torch.Tensor | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -1219,6 +1235,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
+        if output_gate is not None and not has_spec_decode and attn_metadata.num_decodes == 0 and num_actual_tokens:
+            from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
+
+            head_dim = core_attn_out.size(-1)
+            x = core_attn_out_non_spec.reshape(-1, head_dim).to(core_attn_out.dtype)
+            layer_norm_fwd_npu(
+                x,
+                self.norm.weight,
+                None,
+                self.norm.eps,
+                z=output_gate[:num_actual_tokens].reshape(-1, head_dim),
+                out=core_attn_out[:num_actual_tokens].view(-1, head_dim),
+                group_size=self.norm.group_size,
+                norm_before_gate=self.norm.norm_before_gate,
+                is_rms_norm=True,
+                activation=self.norm.activation,
+            )
+            maybe_save_kv_layer_to_connector(self.prefix, [])
+            return
         if has_spec_decode and core_attn_out_non_spec is not None:
             merged_out = torch.empty(
                 (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
@@ -1233,3 +1268,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
         maybe_save_kv_layer_to_connector(self.prefix, [])
+        if output_gate is not None:
+            head_dim = core_attn_out.size(-1)
+            normalized = self.norm(core_attn_out.view(-1, head_dim), output_gate.reshape(-1, head_dim))
+            core_attn_out.copy_(normalized.view_as(core_attn_out))

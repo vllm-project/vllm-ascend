@@ -1,0 +1,4 @@
+pr: 23769
+entries:
+  - category: performance
+    text: Qwen BF16 GDN prefill on eligible Ascend KV producer workers avoids copying attention outputs before gated normalization.

@@ -16,6 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 from torch import nn
 from vllm.forward_context import ForwardContext, override_forward_context
@@ -161,7 +162,8 @@ def _make_prefill_metadata(device: torch.device | str = "cpu") -> GDNAttentionMe
     return metadata
 
 
-def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
+@pytest.mark.parametrize("direct_norm", [False, True])
+def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache(direct_norm):
     model = _GDNForwardWrapper()
     ssm_storage = torch.zeros(16)
     model.ssm_state = torch.as_strided(
@@ -199,7 +201,20 @@ def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
     # Fused prefill paths are gated on bfloat16 inputs; use bf16 so the
     # request keeps dispatching to the fused FLA prefill path.
     mixed_qkv = torch.arange(4, dtype=torch.bfloat16).reshape(2, 2)
-    core_attn_out = torch.empty(2, 1, 2)
+    core_attn_out = torch.zeros(3, 1, 2)
+    gate = torch.arange(6).reshape(3, 2)
+    model.norm.weight = nn.Parameter(torch.ones(2))
+    model.norm.eps = 1e-6
+    model.norm.group_size = None
+    model.norm.norm_before_gate = True
+    model.norm.activation = "swish"
+
+    def norm_into(x, weight, bias, eps, *, z, out, **kwargs):
+        assert out.data_ptr() == core_attn_out.data_ptr()
+        assert x.shape == (2, 2)
+        torch.testing.assert_close(z, gate[:2])
+        out.fill_(17)
+
     gating = (
         torch.zeros(1, 2, 1),
         torch.ones(1, 2, 1),
@@ -223,6 +238,7 @@ def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
 
     with (
         override_forward_context(forward_context),
+        patch("vllm_ascend.ops.triton.layernorm_gated.layer_norm_fwd_npu", side_effect=norm_into) as norm,
         patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
         patch(
             "vllm_ascend.attention.gdn.get_current_hardware_profile",
@@ -244,8 +260,15 @@ def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
             torch.zeros(2, 1),
             torch.zeros(2, 1),
             core_attn_out,
+            output_gate=gate if direct_norm else None,
         )
 
+    if direct_norm:
+        norm.assert_called_once()
+        torch.testing.assert_close(core_attn_out[:2], torch.full_like(core_attn_out[:2], 17))
+    else:
+        norm.assert_not_called()
+    assert not core_attn_out[2].any()
     gather_mock.assert_called_once()
     scatter_mock.assert_called_once()
     fla_mock.assert_called_once()
