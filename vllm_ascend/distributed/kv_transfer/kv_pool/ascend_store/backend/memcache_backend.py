@@ -1,43 +1,118 @@
 # Standard
+import hashlib
+import json
 import os
 import threading
 import time
+from copy import copy
 from enum import Enum
 from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
-from vllm.distributed.parallel_state import get_dp_group
+from vllm.config.utils import hash_config
+from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
+    QOS_WARNING_THRESHOLD,
     Backend,
     BatchResultShapeError,
     get_scheduler_device_id,
     parse_qos_from_extra_config,
+    require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+    BufferDescriptor,
+    MemoryLocation,
+    buffer_arrays,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    get_sharded_mamba_group_ids,
+    infer_group_block_sizes,
+)
+
+_MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
+_PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
-def _is_device_sdma() -> bool:
+def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    """Bind one identity shared by the scheduler and every projected PP stage."""
+    parallel = vllm_config.parallel_config
+    model = vllm_config.model_config
+    cache = copy(vllm_config.cache_config)
+    # Core can rewrite CacheConfig.block_size after workers are spawned.
+    # Use the resolved group specs, never worker-local layer membership.
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
+    partitions = [
+        get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
+        for stage in range(parallel.pipeline_parallel_size)
+    ]
+    speculative = vllm_config.speculative_config
+    load_config = getattr(vllm_config, "load_config", None)
+    revision = getattr(model, "revision", None)
+    identity = (
+        str(model.model),
+        str(getattr(revision, "resolved", revision)),
+        str(getattr(model, "code_revision", None)),
+        hash_config(model),
+        hash_config(cache),
+        hash_config(speculative) if speculative is not None else None,
+        hash_config(load_config) if load_config is not None else None,
+        parallel.tensor_parallel_size,
+        parallel.prefill_context_parallel_size,
+        parallel.decode_context_parallel_size,
+        parallel.cp_kv_cache_interleave_size,
+        partitions,
+        block_sizes,
+    )
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
+
+
+def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
     config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
     if not config_path:
         raise ValueError("The environment variable 'MMC_LOCAL_CONFIG_PATH' is not set.")
+    protocol = None
     with open(config_path, encoding="utf-8") as config_file:
         for line in config_file:
             line = line.strip()
             if not line or line.startswith(("#", ";")):
                 continue
             key, separator, value = line.partition("=")
-            if separator and key.strip() == "ock.mmc.local_service.protocol":
-                return value.strip() == "device_sdma"
-    return False
+            if separator and key.strip() == _MEMCACHE_PROTOCOL_KEY:
+                if protocol is not None:
+                    raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {_MEMCACHE_PROTOCOL_KEY} entries.")
+                protocol = value.strip()
+                if not reject_duplicates:
+                    # Keep first-match semantics for regular device_sdma lazy initialization.
+                    return protocol
+    return protocol
+
+
+def require_hisparse_host_tcp() -> None:
+    protocol = _get_memcache_protocol(reject_duplicates=True)
+    if protocol != "host_tcp":
+        raise ValueError(
+            f"HiSparse with AscendStore requires {_MEMCACHE_PROTOCOL_KEY}=host_tcp "
+            f"in MMC_LOCAL_CONFIG_PATH, got {protocol!r}."
+        )
 
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
 MEMCACHE_SSD_MEDIA_TYPE = 2
+_HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
+
+# memfabric (hybm) validates the host Ascend driver against its internal
+# minimum-version whitelist at store init time. The Innerversion field is read
+# from the driver version.info; a missing or empty file (e.g. a container that
+# only mounts driver/lib64) makes that check fail with a misleading
+# "driver does not support mf" error, so surface the file path explicitly.
+ASCEND_DRIVER_VERSION_INFO_PATH = "/usr/local/Ascend/driver/version.info"
 
 
 def _validate_device_ub_qos() -> None:
@@ -60,6 +135,40 @@ def _validate_device_ub_qos() -> None:
         raise ValueError(
             f"Invalid MF_DEVICE_UB_QOS value {qos}: QoS must be an integer in [{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
         )
+    if qos > QOS_WARNING_THRESHOLD:
+        logger.warning(
+            "QoS %d in MF_DEVICE_UB_QOS exceeds %d. "
+            "Verify that the transfer backend and switch are configured for this priority.",
+            qos,
+            QOS_WARNING_THRESHOLD,
+        )
+
+
+def _read_driver_innerversion() -> str | None:
+    """Read the Ascend driver Innerversion used by memfabric's whitelist check.
+
+    Returns ``None`` when the version file is missing, empty, or lacks both the
+    ``Innerversion`` and ``Version`` fields, which is exactly the situation
+    that makes memfabric fail with a misleading "driver does not support mf".
+    """
+    if not os.path.isfile(ASCEND_DRIVER_VERSION_INFO_PATH):
+        return None
+    innerversion = None
+    fallback_version = None
+    try:
+        with open(ASCEND_DRIVER_VERSION_INFO_PATH, encoding="utf-8", errors="replace") as version_file:
+            for line in version_file:
+                key, separator, value = line.strip().partition("=")
+                if not separator:
+                    continue
+                key = key.strip()
+                if key == "Innerversion":
+                    innerversion = value.strip() or None
+                elif key == "Version":
+                    fallback_version = value.strip() or None
+    except OSError:
+        return None
+    return innerversion or fallback_version
 
 
 class MmcDirect(Enum):
@@ -70,48 +179,14 @@ class MmcDirect(Enum):
 
 
 # =========================================================================
-# Layerwise transfer protocol
+# Layerwise key helpers
 # =========================================================================
 # The generic layers (worker / scheduler / layout) resolve these functions
-# through backend/__init__.py:get_layerwise_protocol -- a module-convention
-# lookup, they never import this module by name. The key strings are wire
+# through the backend class; the key strings are wire
 # formats shared with deployed clusters: a single character of drift turns
 # hits into misses after an upgrade.
 # tests/ut/distributed/ascend_store/test_backend.py locks the key formats
 # with snapshot assertions.
-
-LAYERWISE_DATA_PLANE = "gva"
-
-
-def bind_layerwise_keys(
-    *,
-    vllm_config: Any,
-    kv_cache_config: Any,
-    model_name: str,
-    use_hybrid: bool,
-    grouped_block_size: list[int],
-) -> LayerwiseKeyBuilder:
-    """Bind GVA key identity behind the same interface as block-key stores."""
-    num_groups = len(grouped_block_size)
-    pp_size = vllm_config.parallel_config.pipeline_parallel_size
-
-    def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
-        return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
-
-    return LayerwiseKeyBuilder(make_key, pp_size)
-
-
-def extract_layout_config(extra_config: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the connector's extra config when it opts into the layerwise
-    transfer, None otherwise.
-
-    Called by the generic layout layer through the backend registry; the
-    protocol itself owns the opt-in check so the layout layer never spells
-    out the gate.
-    """
-    if extra_config.get("use_layerwise", False):
-        return extra_config
-    return None
 
 
 def make_full_key(
@@ -133,39 +208,6 @@ def make_full_key(
     if num_groups > 1:
         return f"{model_name}@{group_id}{pp_tag}@{block_hash_hex}@{head_or_tp_rank}"
     return f"{model_name}{pp_tag}@{block_hash_hex}@{head_or_tp_rank}"
-
-
-def make_partial_key(
-    model_name: str,
-    req_id: str,
-    group_id: int,
-    block_index: int,
-    end_token: int,
-    head_or_tp_rank: int,
-    pp_rank: int = 0,
-    pp_size: int = 1,
-) -> str:
-    pp_tag = f"@pp{pp_rank}" if pp_size > 1 else ""
-    return f"{model_name}@partial@{req_id}@{group_id}@{block_index}@{end_token}{pp_tag}@{head_or_tp_rank}"
-
-
-def make_hit_check_keys(
-    model_name: str,
-    group_id: int,
-    block_hash_hex: str,
-    num_ranks: int,
-    num_groups: int,
-    pp_size: int = 1,
-) -> list[str]:
-    """All-rank keys for scheduler-side hit check.
-
-    Returns one key per PP stage and head_or_tp_rank.
-    """
-    return [
-        make_full_key(model_name, group_id, block_hash_hex, rank, num_groups, pp_rank, pp_size)
-        for pp_rank in range(pp_size)
-        for rank in range(num_ranks)
-    ]
 
 
 def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
@@ -190,6 +232,55 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
 
 
 class MemcacheBackend(Backend):
+    layerwise_data_plane = "gva"
+
+    @classmethod
+    def bind_layerwise_keys(
+        cls,
+        *,
+        vllm_config: Any,
+        kv_cache_config: Any,
+        model_name: str,
+        use_hybrid: bool,
+        grouped_block_size: list[int],
+    ) -> LayerwiseKeyBuilder:
+        num_groups = len(grouped_block_size)
+        parallel = vllm_config.parallel_config
+        pp_size = parallel.pipeline_parallel_size
+        pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
+        dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
+        pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
+
+        # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
+        # Their GVA payloads start at offset zero: use separate objects instead
+        # of the shared-region layout used by standalone TP+DCP. Recurrent
+        # states already have separate PCP head-shard keys, not DCP token shards.
+        separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
+        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        raw_block_sizes = infer_group_block_sizes(1, groups)
+        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
+            size * dcp_size for size in raw_block_sizes
+        ]
+        namespace = (
+            _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+            if separate_dcp_shards or corrected_state_spans
+            else ""
+        )
+
+        def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
+            return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
+
+        return LayerwiseKeyBuilder(
+            make_key,
+            pp_size,
+            pcp_size,
+            pcp_sharded_group_ids,
+            dcp_size=dcp_size if separate_dcp_shards else 1,
+            dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
+            # Old objects may contain overwritten shards; never reuse them.
+            namespace=namespace,
+        )
+
     def __init__(
         self,
         parallel_config: ParallelConfig,
@@ -197,22 +288,18 @@ class MemcacheBackend(Backend):
         init_bm: bool = True,
         lazy_init: bool = False,
         extra_config: dict[str, Any] | None = None,
-        dp_init_barrier: bool = True,
     ):
-        if not isinstance(dp_init_barrier, bool):
-            raise ValueError("memcache_dp_init_barrier in kv_connector_extra_config must be a boolean.")
         _inject_device_ub_qos(extra_config)
         _validate_device_ub_qos()
         self.device_id = torch.npu.current_device() if device_id is None else device_id
         self._init_bm = init_bm
-        self._lazy_init = lazy_init and _is_device_sdma()
-        # Lazy initialization can be triggered independently by each DP rank.
-        self._dp_init_barrier = dp_init_barrier and parallel_config.data_parallel_size > 1 and not self._lazy_init
+        self._lazy_init = lazy_init and _get_memcache_protocol() == "device_sdma"
 
         self.store: Any | None = None
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
-        self._pending_buffers: tuple[list[int], list[int]] | None = None
+        self._pending_buffers: tuple[list[int], list[int], bool] | None = None
+        self._checked_buffer_sizes: dict[int, int] = {}
 
         if not self._lazy_init:
             self.store = self._setup_store()
@@ -223,6 +310,7 @@ class MemcacheBackend(Backend):
             self.store.close()
             self.store = None
             self._store_initialized = False
+            self._checked_buffer_sizes.clear()
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -253,6 +341,13 @@ class MemcacheBackend(Backend):
             self.set_device()
         store = DistributedObjectStore()
 
+        # memfabric validates the host driver version during init. Surface the
+        # effective version for diagnosis; the init failure below includes the
+        # missing-file and mount hints when validation fails.
+        driver_version = _read_driver_innerversion()
+        if driver_version is not None:
+            logger.info("Memcache driver Innerversion=%s", driver_version)
+
         try:
             res = store.init(self.device_id, init_bm=self._init_bm)
         except ValueError as e:
@@ -262,13 +357,17 @@ class MemcacheBackend(Backend):
             logger.error("Store initialization failed. error=%s. Check memcache setup and dependencies.", exc)
             raise
 
-        assert res == 0
-        if self._init_bm and self._dp_init_barrier:
-            # Keep early ranks from entering NPU work while peers are still
-            # establishing MemCache channels. Metadata-only clients must not join.
-            logger.info("Waiting for all DP MemCache initializations")
-            torch.distributed.barrier(group=get_dp_group().cpu_group)
-            logger.info("All DP MemCache initializations completed")
+        if res != 0:
+            raise RuntimeError(
+                f"MemCache (hybm) store initialization failed with return code {res}. "
+                "A common cause is an Ascend driver version that does not meet "
+                "the memfabric minimum requirement, or a missing/empty driver "
+                f"version file at {ASCEND_DRIVER_VERSION_INFO_PATH} "
+                f"(detected Innerversion: {driver_version or '<unknown>'}). "
+                "Ensure the host Ascend driver directory is mounted into the "
+                "container (e.g. -v /usr/local/Ascend/driver:/usr/local/Ascend/driver) "
+                "and that the installed driver is supported by memfabric."
+            )
         time.sleep(MEMCACHE_THREAD_START_WAIT_S)
         return store
 
@@ -291,8 +390,47 @@ class MemcacheBackend(Backend):
     def set_device(self):
         torch.npu.set_device(self.device_id)
 
-    def register_buffer(self, ptrs: list[int], sizes: list[int]):
-        self._pending_buffers = (list(ptrs), list(sizes))
+    strict_get_results = True
+
+    @classmethod
+    def validate_hisparse_colocated_config(cls) -> None:
+        require_hisparse_host_tcp()
+
+    def _get_registered(
+        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], *, memory_location: MemoryLocation
+    ) -> list[int] | None:
+        if not len(keys) == len(addrs) == len(sizes):
+            raise ValueError("MemCache bulk GET requires one buffer list per key")
+        self.ensure_initialized()
+        assert self.store is not None
+        direction = MmcDirect.COPY_G2H if memory_location is MemoryLocation.HOST else MmcDirect.COPY_G2L
+        result = []
+        begin, batch_bytes = 0, 0
+        # Both copy directions acquire read leases per SDK call. Bound each
+        # call's payload, and send an indivisible oversized key on its own.
+        try:
+            for end in range(len(keys) + 1):
+                key_bytes = sum(sizes[end]) if end < len(keys) else 0
+                if end > begin and (end == len(keys) or batch_bytes + key_bytes > _HISPARSE_GET_MAX_BYTES):
+                    result.extend(
+                        require_aligned_batch_results(
+                            "HiSparse Memcache GET",
+                            keys[begin:end],
+                            self.store.batch_get_into_layers(
+                                keys[begin:end], addrs[begin:end], sizes[begin:end], direction.value
+                            ),
+                        )
+                    )
+                    begin, batch_bytes = end, 0
+                batch_bytes += key_bytes
+            return result
+        except Exception:
+            logger.exception("MemCache bulk GET failed for %d keys", len(keys))
+            return None
+
+    def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
+        ptrs, sizes = buffer_arrays(buffers)
+        self._pending_buffers = (ptrs, sizes, any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers))
         self._register_buffers_if_needed()
 
     def unregister_buffer(self, ptrs: list[int], sizes: list[int]):
@@ -302,16 +440,51 @@ class MemcacheBackend(Backend):
             return
         assert self.store is not None
         for ptr, size in zip(ptrs, sizes):
-            self.store.unregister_buffer(ptr, size)
+            result = self.store.unregister_buffer(ptr, size)
+            if result == 0 and self._checked_buffer_sizes.get(ptr) == size:
+                del self._checked_buffer_sizes[ptr]
 
     def _register_buffers_if_needed(self):
         if self._pending_buffers is None or not self._store_initialized:
             return
         assert self.store is not None
-        ptrs, sizes = self._pending_buffers
-        for ptr, size in zip(ptrs, sizes):
-            self.store.register_buffer(ptr, size)
-        self._pending_buffers = None
+        ptrs, sizes, check_result = self._pending_buffers
+        if not check_result:
+            for ptr, size in zip(ptrs, sizes):
+                self.store.register_buffer(ptr, size)
+            self._pending_buffers = None
+            return
+
+        # An SDK success can mean the same range was already registered. Keep
+        # earlier successful registrations out of this call's rollback set.
+        registered: dict[int, int] = {}
+        try:
+            for ptr, size in zip(ptrs, sizes, strict=True):
+                previous_size = registered.get(ptr, self._checked_buffer_sizes.get(ptr))
+                if previous_size == size:
+                    continue
+                if previous_size is not None:
+                    raise RuntimeError(
+                        f"HiSparse MemCache buffer registration failed: already registered with size={previous_size}, "
+                        f"requested size={size}."
+                    )
+                result = self.store.register_buffer(ptr, size)
+                if result != 0:
+                    raise RuntimeError(f"HiSparse MemCache buffer registration failed: size={size}, result={result}.")
+                registered[ptr] = size
+        except Exception:
+            for ptr, size in reversed(registered.items()):
+                try:
+                    result = self.store.unregister_buffer(ptr, size)
+                    if result != 0:
+                        logger.error("HiSparse MemCache buffer rollback failed: size=%s, result=%s", size, result)
+                except Exception:
+                    logger.exception("HiSparse MemCache buffer rollback failed: size=%s", size)
+            raise
+        else:
+            self._checked_buffer_sizes.update(registered)
+        finally:
+            self._pending_buffers = None
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
@@ -463,7 +636,11 @@ class MemcacheBackend(Backend):
         key: list[str],
         addr: list[list[int]],
         size: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
     ):
+        if memory_location is not None:
+            return self._get_registered(key, addr, size, memory_location=memory_location)
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
@@ -504,11 +681,19 @@ class MemcacheBackend(Backend):
         key: list[str],
         addr: list[list[int]],
         size: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
     ) -> list[bool] | bool:
+        if memory_location is not None and not (len(key) == len(addr) == len(size)):
+            logger.error("Invalid HiSparse MemCache PUT metadata: expected one address and size per key")
+            return False
         self.ensure_initialized()
         assert self.store is not None
         try:
-            res = self.store.batch_put_from_layers(key, addr, size, MmcDirect.COPY_L2G.value)
+            direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
+            res = self.store.batch_put_from_layers(key, addr, size, direction.value)
+            if memory_location is not None:
+                res = require_aligned_batch_results("HiSparse Memcache PUT", key, res)
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:

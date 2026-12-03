@@ -31,12 +31,13 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
-from transformers import DeepseekV2Config, DeepseekV3Config
+
+# DeepseekV4Config is provided by Transformers on both supported versions.
+from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -53,13 +54,8 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
-# vLLM #61392 switched DeepseekV4Config to the upstream Transformers class on
-# main; the v0.31.0 lane still ships it under
-# `vllm.transformers_utils.configs.deepseek_v4`.
-if vllm_version_is("0.31.0"):
-    from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config  # type: ignore[import-not-found]
-else:
-    from transformers import DeepseekV4Config
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -119,16 +115,19 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     up front, instead of failing later with a cryptic ACLNN dtype mismatch.
     """
     if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
-        supported, default_kv_dtype = _A5_INDEXER_KV_DTYPES, "fp8"
+        supported, default_kv_dtype, expected_dtype = _A5_INDEXER_KV_DTYPES, "fp8", torch.float8_e4m3fn
     else:
-        supported, default_kv_dtype = _A3_INDEXER_KV_DTYPES, "int8"
+        supported, default_kv_dtype, expected_dtype = _A3_INDEXER_KV_DTYPES, "int8", torch.int8
     indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(default_kv_dtype)
     if indexer_kv_dtype not in supported:
         raise ValueError(
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the DeepSeek V4 "
             f"indexer on this platform (expected one of {supported})."
         )
-    return kv_cache_dtype_str_to_dtype(indexer_kv_dtype, vllm_config.model_config)
+    # The compute dtype the indexer kernels expect. Do not derive it from
+    # upstream's ``STR_DTYPE_TO_TORCH_DTYPE``: that table maps ``"fp8"`` to the
+    # storage dtype ``torch.uint8``, not ``torch.float8_e4m3fn``.
+    return expected_dtype
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
@@ -142,16 +141,19 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
     ):
         super().__init__(head_dim, dtype, prefix, cache_config, compress_ratio)
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            return FullAttentionManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
-        storage_block_size = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
-        # vLLM #51718 replaced MLAAttentionSpec.compress_ratio with
-        # AttentionSpec.tokens_per_state on main.
-        ratio_kwargs = {"tokens_per_state": self.compress_ratio}
+        num_states = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
         return AscendMLAAttentionSpec(
-            block_size=storage_block_size * self.compress_ratio,
+            block_size=num_states * self.compress_ratio,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
@@ -161,7 +163,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             scale_dtype=torch.float
             if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
             else torch.float16,
-            **ratio_kwargs,
+            tokens_per_state=self.compress_ratio,
         )
 
     def forward(self): ...
@@ -169,9 +171,9 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
     def get_attn_backend(self):
         # Keep these imports lazy to avoid a model-inspection circular import.
         if self.compress_ratio == 4:
-            from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend
+            from vllm_ascend.attention.dsa_v1 import AscendDSAIndexerBackend
 
-            return AscendDSAC4Backend
+            return AscendDSAIndexerBackend
         if self.compress_ratio == 128:
             from vllm_ascend.attention.dsa_v1 import AscendDSAC128Backend
 
@@ -452,6 +454,7 @@ class DeepseekV4Indexer(nn.Module):
         if self.skip_topk:
             topk_indices = self._get_cached_topk_indices(num_tokens)
         elif aux_stream is not None:
+            torch.npu.super_kernel_scope_begin(None)
             indexer_q = self._cv_compute_query_and_update_cache_multistream(
                 hidden_states,
                 qr,
@@ -474,6 +477,7 @@ class DeepseekV4Indexer(nn.Module):
                     compress_slot_mapping,
                 ),
             )
+            torch.npu.super_kernel_scope_end(None)
         else:
             topk_indices = self._select_topk_serial(
                 hidden_states,

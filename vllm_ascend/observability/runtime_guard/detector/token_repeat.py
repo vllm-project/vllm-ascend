@@ -183,11 +183,17 @@ class TokenRepeatDetector(ConfigBackedDetector):
         self._consumed_len.pop(req_id, None)
         self._alerted.discard(req_id)
 
+    def on_disabled(self) -> None:
+        self._states.clear()
+        self._consumed_len.clear()
+        self._alerted.clear()
+
     def check_all(
         self,
         sampled_token_ids: list[list[int]] | None,
         req_ids: list[str] | None = None,
         skip_req_ids: set[str] | None = None,
+        output_ends: dict[str, int] | None = None,
     ) -> list[Incident]:
         """Fold new cumulative output ids into per-req windows.
 
@@ -197,8 +203,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         unit tests), tokens are appended here first.
 
         Always advances via Store ``cumulative_output_since`` + ``_consumed_len``
-        so a second call in the same wave cannot re-score ids that append
-        dedupe skipped (W1-1 / R-04).
+        so a second call does not re-score ids already folded.
         """
         if not self._precheck():
             return []
@@ -218,12 +223,15 @@ class TokenRepeatDetector(ConfigBackedDetector):
             if not req_id:
                 continue
             consumed = self._consumed_len.get(req_id, 0)
-            total, new_ids = io_mgr.cumulative_output_since(req_id, consumed)
+            end = output_ends.get(req_id) if output_ends is not None else None
+            if output_ends is not None and (end is None or end <= consumed):
+                continue
+            total, new_ids = io_mgr.cumulative_output_since(req_id, consumed, end)
             if consumed > total:
                 # Buffer was reset / replaced; restart from current stream.
                 consumed = 0
                 self._states.pop(req_id, None)
-                total, new_ids = io_mgr.cumulative_output_since(req_id, 0)
+                total, new_ids = io_mgr.cumulative_output_since(req_id, 0, end)
             # Advance cursor even when skipping/alerted so we never re-push.
             self._consumed_len[req_id] = total
 
@@ -240,6 +248,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 log_leader=log_leader,
             )
             if alert is not None:
+                alert.detail["output_token_count"] = total
                 alerts.append(alert)
         return alerts
 

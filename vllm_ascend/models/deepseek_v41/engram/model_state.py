@@ -119,12 +119,16 @@ class EngramModelState(AscendModelState):
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
         if self.decoder_replay_state is not None:
             params = new_req_data.sampling_params
-            self.decoder_replay_state.keeps_rows[req_index] = params is not None and params.prompt_logprobs is not None
+            self.decoder_replay_state.keeps_rows[req_index] = params is not None and (
+                params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
+            )
 
     def finish_execution(self, *, failed: bool) -> None:
         # Engram owns its lookup buffers and events. Keep their retirement
         # beside the input preparation instead of exposing them to the runner.
         try:
+            if self.decoder_replay_state is not None:
+                self.decoder_replay_state.wait_for_metadata()
             self._engram_inputs = None
             self.model.retire_engram_lookups(reset_events=failed)
         finally:
@@ -146,9 +150,10 @@ class EngramModelState(AscendModelState):
         # this step is only known here; engram overlap dispatch keys off it.
         self._cg_mode = cudagraph_mode
         if self._replay_groups is None:
+            from vllm_ascend.core.kv_cache_compat import get_group_layout
             from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
-            specs = [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups]
+            specs = [get_group_layout(group) for group in kv_cache_config.kv_cache_groups]
             windows = [int(getattr(spec, "prefix_replay_tokens", getattr(spec, "sliding_window", 0))) for spec in specs]
             self._replay_groups = (
                 max(windows, default=0),
@@ -235,7 +240,15 @@ class EngramModelState(AscendModelState):
         if self.decoder_replay_state is not None:
             self.decoder_replay_state.prepare(
                 DecoderReplayInputs(
-                    input_batch, block_tables, slot_mappings, attn_groups, replay_start, self.pcp_context
+                    input_batch,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    replay_start,
+                    self.pcp_context,
+                    metadata_producer_stream=(
+                        self.device_metadata.executor.stream if self.device_metadata is not None else None
+                    ),
                 ),
                 cudagraph_mode,
                 for_capture=for_capture,

@@ -13,18 +13,19 @@ from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader
 from vllm.model_executor.offloader.prefetch import PrefetchOffloader
-from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
 
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.attention.utils import supports_strided_mla_cache
+from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.model_executor.offloader.prefetch import AscendPrefetchOffloader
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8FP8DynamicLinearMethod,
     AscendW8A8LinearMethod,
 )
+from vllm_ascend.utils import enable_sfa, vllm_version_is
 
 NOPE_DIM = 512
 ROPE_DIM = 64
@@ -36,6 +37,9 @@ def _make_impl() -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.layer_name = "model.layers.0.self_attn.attn"
     impl.use_flashmla = False
+    impl.use_quant_flashmla = False
+    impl._is_k3_dspark_draft = False
+    impl.dcp_q_replicate_enabled = False
     impl.use_mla_rope = True
     impl.qk_rope_head_dim = ROPE_DIM
     impl.dtype = torch.bfloat16
@@ -77,10 +81,13 @@ def _make_impl() -> AscendMLAImpl:
 def _construct_impl(pcp_size: int, dcp_size: int) -> AscendMLAImpl:
     """Construct the production MLA implementation without weight processing."""
     config = SimpleNamespace(
-        model_config=SimpleNamespace(runner_type="generate", dtype=torch.float16),
+        model_config=SimpleNamespace(
+            runner_type="generate", dtype=torch.float16, hf_config=SimpleNamespace(model_type="deepseek_v3")
+        ),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=pcp_size,
             decode_context_parallel_size=dcp_size,
+            pcp_shard_decode_requests=pcp_size > 1 and dcp_size == 1,
         ),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         speculative_config=None,
@@ -170,7 +177,6 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
         speculative_config=None,
         kv_transfer_config=None,
         compilation_config=SimpleNamespace(static_forward_context={}),
-        use_v2_model_runner=False,
     )
     owner = MLAAttention.__new__(MLAAttention)
     nn.Module.__init__(owner)
@@ -179,6 +185,9 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
     owner.indexer = None
     owner.kv_cache_dtype = "auto"
     owner.head_size = impl.kv_lora_rank + impl.qk_rope_head_dim
+    # vLLM main's ``MLAAttention.get_kv_cache_spec`` reads this instance
+    # attribute set by ``__init__``; this stub bypasses ``__init__``.
+    owner.topk_buffer_width = None
     owner.sliding_window = None
     owner.non_causal_multi_token_decode = False
     impl.vllm_config.compilation_config.static_forward_context[impl.layer_name] = owner
@@ -202,11 +211,9 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
     return impl
 
 
-@pytest.mark.parametrize("use_v2_runner", [False, True])
 @pytest.mark.parametrize("native_weights", [False, True])
-def test_post_load_prepares_private_prolog_weights(monkeypatch, use_v2_runner, native_weights):
+def test_post_load_prepares_private_prolog_weights(monkeypatch, native_weights):
     impl = _make_post_load_impl(monkeypatch)
-    impl.vllm_config.use_v2_model_runner = use_v2_runner
     if native_weights:
         for projection in (impl.fused_qkv_a_proj, impl.q_proj):
             projection.weight = projection.weight.T.contiguous()
@@ -222,14 +229,17 @@ def test_post_load_prepares_private_prolog_weights(monkeypatch, use_v2_runner, n
     assert prepared["weight_uk"] is impl.mlapo_W_UK_T
 
 
-@pytest.mark.parametrize("use_v2_runner", [False, True])
-def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch, use_v2_runner):
+def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
     impl = _make_post_load_impl(monkeypatch)
     config = impl.vllm_config
-    config.use_v2_model_runner = use_v2_runner
     owner = config.compilation_config.static_forward_context[impl.layer_name]
     owner.sliding_window = BLOCK_SIZE
-    assert isinstance(owner.get_kv_cache_spec(config), SlidingWindowMLASpec)
+    if vllm_version_is("0.34.0"):
+        assert isinstance(owner.get_kv_cache_spec(config), SlidingWindowMLASpec)
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        assert owner.get_kv_cache_config(config).manager_cls is SlidingWindowManager
 
     impl.process_weights_after_loading(torch.bfloat16)
 
@@ -305,7 +315,6 @@ def test_post_load_offloader_keeps_prolog_weights_lazy(monkeypatch, offloader_ty
         "sharded_pcp",
         "nz",
         "indexer",
-        "sparse",
         "sparse_offload",
         "compress",
         "fa_quant",
@@ -331,8 +340,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
         impl.enable_kv_nz = True
     elif excluded_path == "indexer":
         owner.indexer = nn.Identity()
-    elif excluded_path == "sparse":
-        config.model_config.hf_text_config.index_topk = 4
     elif excluded_path == "sparse_offload":
         monkeypatch.setattr(
             mla_v1,
@@ -359,7 +366,12 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
 
     impl.process_weights_after_loading(torch.bfloat16)
 
-    assert impl._prolog_v3_weights is None
+    # V2 no longer keeps these global cache modes on the legacy writer layout,
+    # so the sparse-offload/compress paths prepare the private weights.
+    if excluded_path in ("sparse_offload", "compress"):
+        assert impl._prolog_v3_weights is not None
+    else:
+        assert impl._prolog_v3_weights is None
 
 
 @pytest.mark.parametrize(
@@ -375,17 +387,17 @@ def test_post_load_generic_spec_uses_same_layout_exclusions(monkeypatch, field, 
     impl = _make_post_load_impl(monkeypatch)
     config = impl.vllm_config
     owner = config.compilation_config.static_forward_context[impl.layer_name]
-    cache_spec = owner.get_kv_cache_spec(config)
+    cache_spec = (
+        owner.get_kv_cache_spec(config) if vllm_version_is("0.34.0") else owner.get_kv_cache_config(config).spec
+    )
     assert supports_strided_mla_cache(config, owner, cache_spec)
     object.__setattr__(cache_spec, field, value)
 
     assert not supports_strided_mla_cache(config, owner, cache_spec)
 
 
-@pytest.mark.parametrize("use_v2_runner", [False, True])
-def test_dcp_post_load_prepares_prolog_weights_after_current_kv_buffers(monkeypatch, use_v2_runner):
+def test_dcp_post_load_prepares_prolog_weights_after_current_kv_buffers(monkeypatch):
     impl = _make_post_load_impl(monkeypatch, AscendMlaDCPImpl)
-    impl.vllm_config.use_v2_model_runner = use_v2_runner
     prepare = impl._prepare_prolog_v3_weights
 
     def prepare_after_buffers():
@@ -741,11 +753,12 @@ def test_dcp_post_load_allocates_only_consumed_workspaces(use_dcp, use_pcp, deco
         assert impl._dcp_prefill_current_kv_buffers[2].numel() == 8192
 
 
-def test_dcp_current_kv_buffers_survive_reloads():
+@pytest.mark.parametrize("block_size", [128, 1536])
+def test_dcp_current_kv_buffers_survive_reloads(block_size):
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
     impl.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=256, max_num_seqs=256),
-        cache_config=SimpleNamespace(block_size=128),
+        cache_config=SimpleNamespace(block_size=block_size),
     )
     impl.speculative_config = None
     impl.num_kv_heads = 1
@@ -772,11 +785,12 @@ def test_dcp_current_kv_buffers_survive_reloads():
     )
 
 
-def test_dcp_prolog_buffers_survive_reloads_and_use_disjoint_workspaces():
+@pytest.mark.parametrize("block_size", [128, 1536])
+def test_dcp_prolog_buffers_survive_reloads_and_use_disjoint_workspaces(block_size):
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
     impl.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4096, max_num_seqs=32),
-        cache_config=SimpleNamespace(block_size=128),
+        cache_config=SimpleNamespace(block_size=block_size),
     )
     impl.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     impl.num_kv_heads = 1
@@ -937,7 +951,7 @@ def test_forward_routes_strided_cache_with_runtime_exclusions(
     impl._decode_requires_current_kv = MagicMock(return_value=requires_current_kv)
     impl._cache_requires_prolog_v3_writer = MagicMock(return_value=True)
     impl.mla_preprocess_prolog_v3 = MagicMock(return_value=(None, None))
-    impl._mla_preprocess = MagicMock(return_value=(None, None))
+    impl._mla_preprocess = MagicMock(return_value=(None, None, None))
     impl.o_proj = MagicMock(side_effect=lambda tensor, **_kwargs: (tensor,))
 
     hidden = torch.zeros(3, 128)
@@ -981,7 +995,7 @@ def test_forward_falls_back_when_dcp_current_buffer_is_too_small():
     impl._decode_requires_current_kv = MagicMock(return_value=True)
     impl._cache_requires_prolog_v3_writer = MagicMock(return_value=True)
     impl.mla_preprocess_prolog_v3 = MagicMock(return_value=(None, None))
-    impl._mla_preprocess = MagicMock(return_value=(None, None))
+    impl._mla_preprocess = MagicMock(return_value=(None, None, None))
     impl.o_proj = MagicMock(side_effect=lambda tensor, **_kwargs: (tensor,))
 
     hidden = torch.zeros(2, 128)
@@ -1025,7 +1039,7 @@ def test_forward_falls_back_when_dcp_prefill_current_buffer_is_too_small():
     impl._prefill_requires_current_kv = MagicMock(return_value=True)
     impl._cache_requires_prolog_v3_writer = MagicMock(return_value=True)
     impl.mla_preprocess_prolog_v3 = MagicMock(return_value=(None, None))
-    impl._mla_preprocess = MagicMock(return_value=(None, None))
+    impl._mla_preprocess = MagicMock(return_value=(None, None, None))
     impl.o_proj = MagicMock(side_effect=lambda tensor, **_kwargs: (tensor,))
 
     hidden = torch.zeros(2, 128)
@@ -1533,7 +1547,7 @@ def test_wide_draft_forward_uses_regular_projection_for_fused_cache():
     impl.enable_mlapo = True  # The adapter must take priority even over the older decode fusion.
     impl.mla_preprocess_prolog_v3 = MagicMock(return_value=(None, None))
     impl.mla_preprocess_only_decode = MagicMock(return_value=(None, None))
-    impl._mla_preprocess = MagicMock(return_value=(None, None))
+    impl._mla_preprocess = MagicMock(return_value=(None, None, None))
     impl.o_proj = MagicMock(side_effect=lambda tensor, **_kwargs: (tensor,))
     hidden = torch.zeros(1, 14336)
     output = torch.empty(1, impl.num_heads * impl.v_head_dim)
@@ -1547,3 +1561,31 @@ def test_wide_draft_forward_uses_regular_projection_for_fused_cache():
     impl._mla_preprocess.assert_called_once()
     impl.mla_preprocess_prolog_v3.assert_not_called()
     impl.mla_preprocess_only_decode.assert_not_called()
+
+
+def test_dense_writer_prepares_weights_with_sparse_target(monkeypatch):
+    impl = _make_post_load_impl(monkeypatch)
+    impl.vllm_config.parallel_config.decode_context_parallel_size = 1
+    impl.vllm_config.model_config.hf_text_config.index_topk = 2048
+    impl.use_flashmla = True
+    impl._flashmla_writer_buffers = None
+    assert enable_sfa(impl.vllm_config)
+
+    impl.process_weights_after_loading(torch.bfloat16)
+
+    assert impl._prolog_v3_weights is not None
+
+
+def test_fia_draft_skips_unused_prolog_weights_with_sparse_target(monkeypatch):
+    impl = _make_post_load_impl(monkeypatch)
+    config = impl.vllm_config
+    config.model_config.hf_text_config.index_topk = 2048
+    config.parallel_config.decode_context_parallel_size = 1
+    assert enable_sfa(config)
+    assert not impl.use_flashmla and not impl.enable_mlapo
+    cache = (torch.empty(2, BLOCK_SIZE, 1, 4), torch.empty(2, BLOCK_SIZE, 1, 2))
+    assert not impl._cache_requires_prolog_v3_writer(cache)
+
+    impl.process_weights_after_loading(torch.bfloat16)
+
+    assert impl._prolog_v3_weights is None

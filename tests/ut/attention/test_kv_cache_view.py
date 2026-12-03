@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from vllm_ascend.attention import attention_v1
 from vllm_ascend.attention.kv_cache_view import (
@@ -13,6 +14,7 @@ from vllm_ascend.attention.kv_cache_view import (
     dense_paged_kv_write_views,
     remap_paged_block_table,
     remap_paged_slots,
+    validate_paged_block_table_buffer,
 )
 
 
@@ -51,6 +53,30 @@ def test_dense_writer_maps_slots_without_mutating_scheduler_input(dtype):
     torch.testing.assert_close(slots, before)
 
 
+@pytest.mark.parametrize("device", ["meta", "fake-cpu"])
+def test_dense_paged_aliases_skip_tensors_without_real_storage(device):
+    with FakeTensorMode() if device == "fake-cpu" else torch.device("meta"):
+        cache = torch.empty_strided((3, 4, 1, 8), (64, 8, 8, 1), dtype=torch.float16)
+        cache_view = cache.view(3, 4, 8)
+        table = torch.empty((1, 2), dtype=torch.int32)
+        slots = torch.empty(4, dtype=torch.int32)
+        mapped_table = torch.empty_like(table)
+
+    read_key, read_value, read_stride = dense_paged_kv_views(cache_view, cache_view, table)
+    write_key, write_value, write_stride = dense_paged_kv_write_views(cache, cache, slots)
+    assert read_key is cache_view and read_value is cache_view and read_stride == 1
+    assert write_key is cache and write_value is cache and write_stride == 1
+    with pytest.raises(ValueError, match="requires real source and destination storage"):
+        validate_paged_block_table_buffer(table, mapped_table)
+
+
+def test_dense_paged_aliases_skip_missing_scheduler_metadata():
+    cache = torch.empty_strided((3, 4, 1, 8), (64, 8, 8, 1), dtype=torch.float16)
+    cache_view = cache.view(3, 4, 8)
+    assert dense_paged_kv_views(cache_view, cache_view, None)[2] == 1
+    assert dense_paged_kv_write_views(cache, cache, None)[2] == 1
+
+
 @pytest.mark.parametrize("entrypoint", ["do_kv_cache_update", "reshape_and_cache"])
 def test_backend_writer_passes_aliases_and_mapped_slots(monkeypatch, entrypoint):
     block, pages, dim, factor = 4, 7, 8, 3
@@ -63,7 +89,9 @@ def test_backend_writer_passes_aliases_and_mapped_slots(monkeypatch, entrypoint)
         key_cache=key,
         value_cache=value,
         attn_type=attention_v1.AttentionType.DECODER,
-        vllm_config=SimpleNamespace(speculative_config=None),
+        vllm_config=SimpleNamespace(
+            speculative_config=None, parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
         use_bnsd_kv_cache=False,
         use_pcp=False,
         enable_c8_quant=False,
@@ -72,7 +100,6 @@ def test_backend_writer_passes_aliases_and_mapped_slots(monkeypatch, entrypoint)
         kv_sharing_target_layer_name=None,
     )
     monkeypatch.setattr(attention_v1, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False))
-    monkeypatch.setattr(attention_v1, "is_dcp_enabled", lambda: False)
     monkeypatch.setattr(attention_v1, "notify_kv_cache_written", Mock())
     writer = Mock()
     monkeypatch.setattr(attention_v1.DeviceOperator, "reshape_and_cache", writer)
@@ -92,7 +119,9 @@ def test_dense_paged_path_is_limited_to_supported_backend(monkeypatch):
     backend = attention_v1.AscendAttentionBackendImpl.__new__(attention_v1.AscendAttentionBackendImpl)
     backend.__dict__.update(
         attn_type=attention_v1.AttentionType.DECODER,
-        vllm_config=SimpleNamespace(speculative_config=None),
+        vllm_config=SimpleNamespace(
+            speculative_config=None, parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
         use_bnsd_kv_cache=False,
         use_pcp=False,
         enable_c8_quant=False,
@@ -101,31 +130,66 @@ def test_dense_paged_path_is_limited_to_supported_backend(monkeypatch):
         kv_sharing_target_layer_name=None,
     )
     monkeypatch.setattr(attention_v1, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False))
-    monkeypatch.setattr(attention_v1, "is_dcp_enabled", lambda: False)
     assert backend._supports_dense_paged_kv()
     backend.enable_c8_quant = True
     assert not backend._supports_dense_paged_kv()
 
     backend.enable_c8_quant = False
+    backend.vllm_config.parallel_config.decode_context_parallel_size = 2
+    assert not backend._supports_dense_paged_kv()
+
     backend.__dict__.pop("vllm_config")
     assert not backend._supports_dense_paged_kv()
 
 
-def test_graph_providers_resolve_dynamic_block_table_and_stable_output():
+def test_graph_capture_remaps_each_replay_into_the_fia_block_table(monkeypatch):
     source = torch.tensor([[1, 3]], dtype=torch.int32)
     current = torch.tensor([[4, 2]], dtype=torch.int32)
-    mapped = torch.empty_like(source)
+    cache = torch.empty_strided((5, 4, 1, 8), (96, 8, 8, 1), dtype=torch.float16)
+    backend = attention_v1.AscendAttentionBackendImpl.__new__(attention_v1.AscendAttentionBackendImpl)
+    backend.__dict__.update(
+        key_cache=cache,
+        value_cache=cache,
+        use_bnsd_kv_cache=False,
+        enable_c8_quant=False,
+        sliding_window=None,
+        num_kv_heads=1,
+        num_heads=1,
+        scale=1.0,
+        _layer_name="layer",
+        _use_max_workspace_for_fia_graph=False,
+    )
     metadata = SimpleNamespace(
-        block_tables=current,
+        attn_state=attention_v1.AscendAttentionState.DecodeOnly,
+        causal=True,
+        block_tables=source,
         actual_seq_lengths_q=[1],
         seq_lens_list=[1],
+        num_actual_tokens=1,
     )
-    context = {"layer": metadata}
-    table_provider = attention_v1.DensePagedBlockTableParamProvider("layer", mapped)
-    fia_provider = attention_v1.DensePagedFIAParamProvider("layer", None, False, mapped)
+    monkeypatch.setattr(backend, "_supports_dense_paged_kv", lambda: True)
+    monkeypatch.setattr(backend, "_get_fia_mask_params", lambda *_: (None, 3, 16, 16))
+    monkeypatch.setattr(attention_v1, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False))
+    monkeypatch.setattr(attention_v1, "get_capture_resource", Mock(return_value=None))
+    monkeypatch.setattr(attention_v1, "torch_npu", SimpleNamespace(npu_fused_infer_attention_score=Mock()))
+    register = Mock()
+    monkeypatch.setattr(attention_v1, "register_task", register)
+    query = torch.empty((1, 1, 8), dtype=cache.dtype)
+    backend.full_graph_fia(query, query, query, metadata, torch.empty_like(query))
 
-    params = table_provider.resolve(context)
-    torch.mul(params["input"], 3, out=mapped)
-    assert params["input"] is current
-    assert fia_provider.resolve(context)["block_table"] is mapped
-    torch.testing.assert_close(mapped, torch.tensor([[12, 6]], dtype=torch.int32))
+    remap, remap_args, table_provider = register.call_args_list[0].args
+    _, fia_args, fia_provider = register.call_args_list[1].args
+    assert fia_args["key"].is_contiguous()
+    assert fia_args["block_table"] is remap_args["out"]
+    remap(**remap_args)
+    torch.testing.assert_close(fia_args["block_table"], torch.tensor([[3, 9]], dtype=torch.int32))
+
+    replay_context = {"layer": SimpleNamespace(**{**vars(metadata), "block_tables": current, "max_query_len": 1})}
+    replay_input = table_provider.resolve(replay_context)
+    assert replay_input["input"] is current
+    remap(**(remap_args | replay_input))
+    fia_params = fia_provider.resolve(replay_context)
+    assert fia_params["block_table"] is fia_args["block_table"]
+    assert fia_params["atten_mask"] is None and fia_params["sparse_mode"] == 0
+    torch.testing.assert_close(fia_params["block_table"], torch.tensor([[12, 6]], dtype=torch.int32))
+    torch.testing.assert_close(source, torch.tensor([[1, 3]], dtype=torch.int32))

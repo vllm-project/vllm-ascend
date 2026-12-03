@@ -16,6 +16,7 @@ from vllm_ascend.compilation.acl_graph import (
     weak_ref_workspaces,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
@@ -39,6 +40,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
         cache_dtype: str | None = None,
+        excluded_cache_components: set[tuple[str, int]] | None = None,
     ) -> None:
         # The upstream constructor changed between v0.28 and main. Set the two
         # fields consumed by this subclass directly, then delegate each logical
@@ -46,6 +48,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         self.device = device
         self._meta = None
         runner_only_attn_layers = runner_only_attn_layers or set()
+        excluded_cache_components = excluded_cache_components or set()
         groups = list(attn_groups_iter)
         # The 4th component of an mxfp8 tuple is the static checkpoint V
         # scale: clearing a recycled block must preserve it.
@@ -71,6 +74,9 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 layer_names: list[str] = []
                 for layer_name in group.layer_names:
                     if layer_name in runner_only_attn_layers:
+                        continue
+                    # Offload TopK views are query-row scratch, not paged KV.
+                    if (layer_name, component_id) in excluded_cache_components:
                         continue
                     kv_cache = layer_caches[layer_name]
                     component = None
@@ -217,15 +223,20 @@ def torch_npu_graph_wrapper(*args, **kwargs):
 
 
 def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
-    """Validate and cache V4.1 source RoPE tables on compressor builders."""
-    # Lazy import avoids the model/cache registration cycle.
+    """Prepare V4.1 RoPE and stable PCP buffer owners before capture."""
+    # Lazy imports avoid the model/cache registration cycle.
+    from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 
+    pcp_builders = []
     for groups in runner.attn_groups:
         for attn_group in groups:
             for builder in attn_group.metadata_builders:
                 if isinstance(builder, AscendDSAV41MetadataBuilder):
                     builder.prepare_source_rope()
+                if isinstance(builder, AscendDSAV41PCPMetadataBuilder):
+                    pcp_builders.append(builder)
+    AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers(pcp_builders)
 
 
 def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
@@ -233,7 +244,7 @@ def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> Non
     if ring_state_update_skipped():
         return
     for gid, group in enumerate(runner.kv_cache_config.kv_cache_groups):
-        if not is_circular_kv_cache_spec(group.kv_cache_spec):
+        if not is_circular_kv_cache_spec(get_group_layout(group)):
             continue
         if num_reqs >= runner.kv_cache_config.num_blocks:
             raise ValueError("Insufficient ring pages for dummy graph requests")

@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 
 def dense_paged_kv_views(
-    key: torch.Tensor, value: torch.Tensor, block_table: torch.Tensor
+    key: torch.Tensor, value: torch.Tensor, block_table: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Expose paged KV caches as dense aliases without copying their contents.
 
@@ -15,7 +16,7 @@ def dense_paged_kv_views(
     """
     if key.is_contiguous() and value.is_contiguous():
         return key, value, 1
-    if block_table.device != key.device or block_table.dtype != torch.int32:
+    if block_table is None or block_table.device != key.device or block_table.dtype != torch.int32:
         return key, value, 1
     return _dense_paged_kv_aliases(key, value)
 
@@ -47,6 +48,8 @@ def _dense_paged_kv_aliases(key: torch.Tensor, value: torch.Tensor) -> tuple[tor
     if physical_blocks > torch.iinfo(torch.int32).max:
         return key, value, 1
     for cache in (key, value):
+        if cache.is_meta or is_fake(cache):
+            return key, value, 1
         end = cache.storage_offset() + physical_blocks * page_elements
         if end * cache.element_size() > cache.untyped_storage().nbytes():
             return key, value, 1
@@ -57,7 +60,7 @@ def _dense_paged_kv_aliases(key: torch.Tensor, value: torch.Tensor) -> tuple[tor
 
 
 def dense_paged_kv_write_views(
-    key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor
+    key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Return contiguous 4D aliases accepted by ScatterPaKvCache's ref inputs.
 
@@ -67,7 +70,8 @@ def dense_paged_kv_write_views(
     if key.is_contiguous() and value.is_contiguous():
         return key, value, 1
     if (
-        key.ndim != 4
+        slot_mapping is None
+        or key.ndim != 4
         or value.shape != key.shape
         or slot_mapping.ndim != 1
         or slot_mapping.dtype not in (torch.int32, torch.int64)
@@ -101,15 +105,20 @@ def remap_paged_slots(slot_mapping: torch.Tensor, block_size: int, block_stride:
     return torch.add(slot_mapping, pages, alpha=(block_stride - 1) * block_size)
 
 
-def validate_paged_block_table_buffer(block_table: torch.Tensor, mapped_block_table: torch.Tensor) -> None:
+def validate_paged_block_table_buffer(block_table: torch.Tensor | None, mapped_block_table: torch.Tensor) -> None:
     """Reject resizing or scheduler aliasing before starting a graph update."""
     if (
-        mapped_block_table.shape != block_table.shape
+        block_table is None
+        or mapped_block_table.shape != block_table.shape
         or mapped_block_table.dtype != block_table.dtype
         or mapped_block_table.device != block_table.device
     ):
         raise ValueError("Mapped KV block table must match source shape, dtype and device; recapture the graph")
-    if mapped_block_table.untyped_storage().data_ptr() == block_table.untyped_storage().data_ptr():
+    if block_table.is_meta or is_fake(block_table) or is_fake(mapped_block_table):
+        raise ValueError("Mapped KV block table requires real source and destination storage")
+    if block_table.numel() and (
+        mapped_block_table.untyped_storage().data_ptr() == block_table.untyped_storage().data_ptr()
+    ):
         raise ValueError("Mapped KV block table must not share scheduler storage")
 
 
