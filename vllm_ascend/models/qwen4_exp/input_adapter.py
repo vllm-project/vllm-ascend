@@ -362,9 +362,7 @@ class Qwen4ExpPreparedInputAdapter:
             graph_cu_q = self._graph_query_offsets.get(key)
             if graph_cu_q is None:
                 if fixed_width:
-                    graph_cu_q = torch.arange(
-                        0, rows + 1, fixed_width, dtype=torch.int64, device=graph_offsets.device
-                    )
+                    graph_cu_q = torch.arange(0, rows + 1, fixed_width, dtype=torch.int64, device=graph_offsets.device)
                 else:
                     graph_cu_q = torch.empty(requests + 1, dtype=torch.int64, device=graph_offsets.device)
                 self._graph_query_offsets[key] = graph_cu_q
