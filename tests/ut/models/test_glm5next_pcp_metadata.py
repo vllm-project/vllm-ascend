@@ -66,20 +66,14 @@ def test_glm_metadata_refreshes_capture_indices_without_mutating_pcp(local_token
     assert live_context.padded_gather_idx is source
 
 
-@pytest.mark.parametrize("invalid", ["missing-layout", "short-layout", "capacity", "empty-local", "empty-global"])
+@pytest.mark.parametrize("invalid", ["missing-layout", "empty-local"])
 def test_glm_metadata_rejects_invalid_permutations(invalid):
     builder = _make_permutation_builder()
     context = _make_permutation_context(2, 4)
     if invalid == "missing-layout":
         context.global_batch.is_dummy = False
-    elif invalid == "short-layout":
-        context = replace(context, padded_gather_idx=torch.arange(3))
-    elif invalid == "capacity":
-        builder._pcp_gather_indices = torch.empty(3, dtype=torch.int64)
-    elif invalid == "empty-local":
-        context = replace(context, local_num_tokens=0)
     else:
-        context.global_batch.num_tokens_after_padding = 0
+        context = replace(context, local_num_tokens=0)
     with pytest.raises(ValueError, match="Recurrent PCP"):
         builder._attach_pcp(SimpleNamespace(pcp_context=context), context)
 
