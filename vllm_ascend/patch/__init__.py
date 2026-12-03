@@ -1526,30 +1526,39 @@
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
-#      `vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight`
-#      `vllm.model_executor.model_loader.dummy_loader.DummyModelLoader.{load_weights,_process_online_quant_layer}`
-#      (when paired with vLLM builds prior to vllm#61134)
+#   Targets (vLLM v0.34.0 and the verified main pin):
+#       `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
+#       `vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight`
+#   1. NPU dtype/operator compatibility
 #    Why:
-#       1) Pinned vLLM (v0.34.0 / main prior to vllm#67693) copies an FP16
-#          staging tensor into FP8/E8M0/FP4 parameters via `param.copy_()`, which
-#          fails on Ascend NPU with `aclnnInplaceCopy` error 561103/161002.
-#       2) Even with vllm#67693, `aclnnInplaceMaskedFillScalar` rejects
-#          `DT_UINT8`, and `aclnnInplaceFillScalar` rejects `float8_*` /
-#          `float8_e8m0fnu` / `float4_e2m1fn_x2` when filling `dummy_weight_value`.
-#       3) Pre-initialized and DP-shared Engram host tables should not be
-#          redundantly/concurrently overwritten by every rank during dummy load.
+#       FP16-to-FP8 copy_, uint8 masked_fill_, and sub-16-bit floating-point
+#       scalar fill_ are unsupported on NPU. This affects dummy loading only.
 #    How:
-#       Rebind `initialize_single_dummy_weight` on both `weight_utils` and
-#       `dummy_loader` to skip tensors marked with `_ascend_skip_dummy_init`,
-#       fill sub-16-bit scalar dummy values via `uint8` views on NPU, fill E8M0
-#       scales and packed 8-bit/FP4 tensors in place, and fill 8-bit float
-#       tensors with finite random codes via `int8` views.
+#       Use byte views for scalar/range fills and int8 views for finite FP8
+#       random codes on NPU. Delegate E8M0, packed INT8/UINT8/FP4, other
+#       dtypes, and non-NPU tensors to upstream. No loader method overrides.
 #    Related PR:
-#       https://github.com/vllm-project/vllm/pull/61134
 #       https://github.com/vllm-project/vllm/pull/67693
-#    Future Plan:
-#       Shrink or remove once all supported vLLM pins include #67693 and
-#       torch_npu/upstream support NPU-safe FP8 dummy fills and shared-table
-#       skip semantics natively.
+#       This removes the default FP8 staging copy, but does not cover NPU
+#       operator support. Separate NPU follow-up tracking is pending.
+#    Removal criteria:
+#       All supported vLLM/torch_npu versions initialize default/ranged FP8
+#       and sub-16-bit scalar dummy values on NPU without this wrapper,
+#       verified for finite values and seed determinism on hardware.
+#   2. Preserve pre-initialized/shared parameters (device-independent)
+#    Why:
+#       dummy_weight_value still writes the entire tensor. Engram owners
+#       already initialize and synchronize shared tables; followers must
+#       not overwrite them. Private pre-initialized tables also need no refill.
+#    How:
+#       Honor _ascend_skip_dummy_init before scalar/dtype initialization.
+#       This does not change real-checkpoint loading or inference hot paths.
+#    Related issue:
+#       A separate generic model-loader opt-out issue has not yet been filed;
+#       #67693 covers FP8 initialization, not skip semantics.
+#    Removal criteria:
+#       Once every supported vLLM version has a generic skip-init contract
+#       for regular and online-quantized loading, migrate parameter producers
+#       to it and remove this guard. Verify preserved bytes and owner/follower
+#       initialization, including when dummy_weight_value is also set.
 #
