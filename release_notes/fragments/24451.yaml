@@ -1,0 +1,5 @@
+pr: 24451
+entries:
+  - category: bugfix
+    text: Migrated 310P operator paths use native implementations when Triton is unavailable, skip unsupported graph fusions, and report unsupported fused LayerNorm or KDA state-copy configurations explicitly.
+    hardware: [310P]
