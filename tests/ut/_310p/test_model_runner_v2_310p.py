@@ -1496,8 +1496,8 @@ def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeyp
         runner.speculator.attn_groups = [[draft_group]]
 
     def init_draft_graph(cudagraph_mode):
-        assert target_group.kernel_block_table.shape == (1, 5, 12)
-        assert draft_group.kernel_block_table.shape == (1, 5, 12)
+        assert target_group.kernel_block_table.shape == (1, 4, 12)
+        assert draft_group.kernel_block_table.shape == (1, 4, 12)
 
     runner.speculator.set_attn.side_effect = set_draft_attn
     runner.speculator.init_cudagraph_manager.side_effect = init_draft_graph

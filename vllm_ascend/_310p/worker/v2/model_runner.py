@@ -886,7 +886,7 @@ class NPUModelRunner310V2(NPUModelRunner):
 
         _initialize_310p_kernel_block_table_buffers(
             (group for groups in metadata_groups for group in groups),
-            self.max_num_reqs + 1,
+            self.max_num_reqs,
             [table.shape[1] for table in self.block_tables.input_block_tables],
         )
         if self.speculator is not None:
