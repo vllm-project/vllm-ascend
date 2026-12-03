@@ -87,6 +87,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.mhc import mhc_post, mhc_pre_sinkhorn_with_pre
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
@@ -1099,25 +1100,20 @@ class DeepseekV41DecoderLayer(nn.Module):
         return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
 
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
-        return torch.ops._C_ascend.npu_hc_pre_v3(
+        return mhc_pre_sinkhorn_with_pre(
             x,
             hc_fn,
             hc_scale,
             hc_base,
             pre_mix,
-            hc_mult=self.hc_mult,
-            hc_sinkhorn_iters=self.hc_sinkhorn_iters,
-            norm_eps=self.norm_eps,
+            self.hc_mult,
+            self.hc_sinkhorn_iters,
             hc_eps=self.hc_eps,
+            norm_eps=self.norm_eps,
         )
 
     def hc_post(self, x, residual, post, comb):
-        return torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.unsqueeze(0),
-            comb.unsqueeze(0),
-        ).squeeze(0)
+        return mhc_post(residual, comb, x, post)
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""

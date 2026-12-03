@@ -81,6 +81,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ops.mhc import mhc_post, mhc_pre_sinkhorn
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -463,8 +464,8 @@ class Glm5NextDecoderLayer(nn.Module):
             return hidden_states, residual, None, None
 
         # mHC start. `post`/`comb` carry the previous layer's deferred
-        # hc_post inputs (its ffn-pre outputs); apply the existing HcPost and
-        # HcPre kernels before attention. Layer 0 has no incoming state.
+        # hc_post inputs (its ffn-pre outputs); apply the CANN MhcPost and
+        # MhcPreSinkhornV2 operators before attention. Layer 0 has no incoming state.
         x = hidden_states
         if post is None:
             if self.layer_idx == 0:
@@ -542,17 +543,17 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
-        layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
+        layer_input, post_mix, res_mix = mhc_pre_sinkhorn(
             x,
             hc_fn,
             hc_scale,
             hc_base,
             self.n,
             self.mhc_sinkhorn_iterations,
-            self.rms_norm_eps,
-            self.hc_eps,
+            hc_eps=self.hc_eps,
+            norm_eps=self.rms_norm_eps,
         )
-        # HcPre uses 2 * sigmoid for post mixing; retain the model's scale.
+        # CANN MhcPreSinkhornV2 uses 2 * sigmoid for post mixing; retain the model's scale.
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
         if norm_weight is not None:
@@ -566,9 +567,7 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
-        return torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(0), residual.unsqueeze(0), post.squeeze(-1).unsqueeze(0), comb.unsqueeze(0)
-        ).squeeze(0)
+        return mhc_post(residual, comb, x, post.squeeze(-1))
 
     def hc_post_pre(
         self,
@@ -696,12 +695,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if post is None:
             return hidden_states
         assert residual is not None and comb is not None
-        completed = torch.ops._C_ascend.npu_hc_post(
-            hidden_states.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.squeeze(-1).unsqueeze(0),
-            comb.unsqueeze(0),
-        ).squeeze(0)
+        completed = mhc_post(residual, comb, hidden_states, post.squeeze(-1))
         return hc_contract(completed, self.config.hc_mult)
 
     def make_empty_intermediate_tensors(
