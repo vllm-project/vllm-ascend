@@ -473,16 +473,21 @@ class TestKVPoolScheduler(unittest.TestCase):
         pool = cache.block_pool
         held_blocks = pool.get_new_blocks(3)
 
-        # While other requests can free blocks, keep the remote hit eligible.
+        # Use the vLLM positional signature through has_scheduled_reqs.
         assert scheduler.get_num_new_matched_tokens(request, 0) == (48, False)
         assert (
             cache.allocate_slots(
                 request,
-                num_new_tokens=block_size,
-                num_lookahead_tokens=5,
-                num_external_computed_tokens=48,
-                full_sequence_must_fit=True,
-                has_scheduled_reqs=True,
+                block_size,
+                0,
+                None,
+                5,
+                48,
+                False,
+                0,
+                True,
+                0,
+                True,
             )
             is None
         )
@@ -493,11 +498,16 @@ class TestKVPoolScheduler(unittest.TestCase):
         assert (
             cache.allocate_slots(
                 request,
-                num_new_tokens=block_size,
-                num_lookahead_tokens=5,
-                num_external_computed_tokens=48,
-                full_sequence_must_fit=True,
-                has_scheduled_reqs=False,
+                block_size,
+                0,
+                None,
+                5,
+                48,
+                False,
+                0,
+                True,
+                0,
+                False,
             )
             is None
         )

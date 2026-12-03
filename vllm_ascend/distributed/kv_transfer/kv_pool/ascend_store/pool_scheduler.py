@@ -1,6 +1,7 @@
 import math
 from abc import ABC, abstractmethod
 from functools import wraps
+from inspect import Parameter, signature
 from typing import Any
 from weakref import WeakSet
 
@@ -922,14 +923,50 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # Core has no connector callback for rejected slot allocations. Scope
         # this adapter to the synchronous MemCache engine that owns the pool.
         allocate_slots = kv_cache_manager.allocate_slots
+        positional_parameters = [
+            parameter.name
+            for parameter in signature(allocate_slots).parameters.values()
+            if parameter.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        external_tokens_arg_index = next(
+            (
+                index - 2
+                for index, name in enumerate(positional_parameters)
+                if name == "num_external_computed_tokens"
+            ),
+            None,
+        )
+        scheduled_reqs_arg_index = next(
+            (index - 2 for index, name in enumerate(positional_parameters) if name == "has_scheduled_reqs"),
+            None,
+        )
 
         @wraps(allocate_slots)
         def allocate_slots_with_fallback(
             request: Request, num_new_tokens: int, *args: Any, **kwargs: Any
         ) -> KVCacheBlocks | None:
             blocks = allocate_slots(request, num_new_tokens, *args, **kwargs)
-            external_tokens = kwargs.get("num_external_computed_tokens", 0)
-            if blocks is not None or external_tokens <= 0 or kwargs.get("has_scheduled_reqs") is not False:
+            external_tokens = kwargs.get("num_external_computed_tokens")
+            if (
+                external_tokens is None
+                and external_tokens_arg_index is not None
+                and len(args) > external_tokens_arg_index
+            ):
+                external_tokens = args[external_tokens_arg_index]
+            if external_tokens is None:
+                external_tokens = 0
+
+            has_scheduled_reqs = kwargs.get("has_scheduled_reqs")
+            if (
+                has_scheduled_reqs is None
+                and scheduled_reqs_arg_index is not None
+                and len(args) > scheduled_reqs_arg_index
+            ):
+                has_scheduled_reqs = args[scheduled_reqs_arg_index]
+            if has_scheduled_reqs is None:
+                has_scheduled_reqs = False
+
+            if blocks is not None or external_tokens <= 0 or has_scheduled_reqs is not False:
                 return blocks
 
             spec = self.load_specs.get(request.request_id)
