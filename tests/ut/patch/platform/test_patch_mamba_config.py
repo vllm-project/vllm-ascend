@@ -25,11 +25,13 @@ from vllm.model_executor.models.config import (
 from vllm.platforms.interface import Platform
 
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
+from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3ForConditionalGeneration
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 
 
 def _model_config(**text_config):
@@ -103,7 +105,8 @@ def _config(
 
 
 def _run(config):
-    with patch.object(MambaModelConfig, "verify_and_update_config") as upstream:
+    native_verify = None if vllm_version_is("0.34.0") else MambaModelConfig.verify_and_update_config
+    with patch.object(MambaModelConfig, "verify_and_update_config", wraps=native_verify) as upstream:
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
     upstream.assert_called_once_with(config)
 
@@ -197,8 +200,9 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
         get_supported_kernel_block_sizes=lambda: [128],
     )
 
+    native_verify = None if vllm_version_is("0.34.0") else MambaModelConfig.verify_and_update_config
     with (
-        patch.object(MambaModelConfig, "verify_and_update_config"),
+        patch.object(MambaModelConfig, "verify_and_update_config", wraps=native_verify),
         patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
         patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
     ):
@@ -244,20 +248,35 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, mamba_cache
     config.cache_config.cache_dtype = cache_dtype
     config.cache_config.mamba_block_size = 131072
     config.cache_config.mamba_page_size_padded = 66502656
+    config.attention_config = SimpleNamespace(resolve_indexer_kv_dtype=lambda _default: "fp8")
     config.model_config = SimpleNamespace(
         architecture="KimiK3ForConditionalGeneration",
         use_mla=True,
         dtype=torch.bfloat16,
         hf_config=SimpleNamespace(model_type="kimi_k31"),
-        hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+        hf_text_config=SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            dsa_config=SimpleNamespace(index_head_dim=128),
+            linear_attn_config={"full_attn_layers": [4, 5], "kda_layers": [1, 2, 3]},
+        ),
         get_num_kv_heads=lambda _parallel: 1,
         get_head_size=lambda: 576,
     )
     local_heads = 96 // tp_size
-    model_cls = SimpleNamespace(
-        get_mamba_state_shape_from_config=lambda _config: ((3, local_heads * 384), (local_heads, 128, 128)),
-        get_mamba_state_dtype_from_config=lambda _config: (torch.bfloat16, torch.float32),
-    )
+
+    class KimiGeometry(AscendKimiK3ForConditionalGeneration):
+        # Keep the real model's inherited cache-layout hook. A namespace with
+        # only state getters hides #66037's new whole-row packed selection.
+        @classmethod
+        def get_mamba_state_shape_from_config(cls, _config):
+            return ((3, local_heads * 384), (local_heads, 128, 128))
+
+        @classmethod
+        def get_mamba_state_dtype_from_config(cls, _config):
+            return (torch.bfloat16, torch.float32)
+
+    model_cls = KimiGeometry
     backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128])
     if cache_dtype in ("int8", "fp8"):
         expected_block_size, token_bytes = 12288 // tp_size, 656
@@ -322,7 +341,10 @@ def test_kv_store_aligns_mamba_cache_for_prefix_caching():
 
     _run(config)
 
-    assert config.cache_config.mamba_cache_mode == "align"
+    if vllm_version_is("0.34.0"):
+        assert config.cache_config.mamba_cache_mode == "align"
+    else:
+        assert config.cache_config.enable_prefix_caching
     assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
@@ -335,8 +357,12 @@ def test_disabled_hybrid_manager_does_not_force_align_mode():
 
     _run(config)
 
-    assert config.cache_config.mamba_cache_mode == "none"
-    assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+    if vllm_version_is("0.34.0"):
+        assert config.cache_config.mamba_cache_mode == "none"
+        assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+    else:
+        assert config.cache_config.enable_prefix_caching
+        assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
 def test_extract_hidden_states_does_not_force_align_mode():
@@ -348,8 +374,12 @@ def test_extract_hidden_states_does_not_force_align_mode():
 
     _run(config)
 
-    assert config.cache_config.mamba_cache_mode == "none"
-    assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+    if vllm_version_is("0.34.0"):
+        assert config.cache_config.mamba_cache_mode == "none"
+        assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+    else:
+        assert config.cache_config.enable_prefix_caching
+        assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
 def test_kv_store_rejects_non_align_explicit_mode():
@@ -360,6 +390,7 @@ def test_kv_store_rejects_non_align_explicit_mode():
 
     with (
         patch.object(MambaModelConfig, "verify_and_update_config"),
+        patch("vllm_ascend.patch.platform.patch_mamba_config.vllm_version_is", return_value=True),
         pytest.raises(AssertionError, match="only support 'align'"),
     ):
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
