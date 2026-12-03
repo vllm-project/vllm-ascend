@@ -1,0 +1,9 @@
+pr: 23164
+entries:
+  - category: documentation
+    text: >-
+      Added Kimi-K3.1-Pro Recipes presets for Atlas 800I A3 and Ascend 950DT
+      disaggregated deployment. The 950DT EP64 preset combines four PP4/PCP8
+      Prefill hosts with eight DP64/TP1/EP64 Decode hosts and local TP8; its
+      runbook covers rank endpoints, memory requirements, and the Decode
+      context limit.
