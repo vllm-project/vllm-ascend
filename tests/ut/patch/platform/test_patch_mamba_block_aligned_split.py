@@ -221,6 +221,49 @@ def test_sparse_index_kpool_pd_consumer_still_preserves_verifier_window():
 
 
 @pytest.mark.parametrize(
+    ("prompt_len", "has_internal_checkpoint", "checkpoint_alignment", "expected_tokens"),
+    [
+        (1000, True, 64, 1000),
+        (1500, True, 64, 1500),
+        (1280, True, 64, 1280),
+        (1000, False, 64, 640),
+        (1500, False, 64, 1280),
+        (1000, True, None, 640),
+        (1000, True, 192, 640),
+    ],
+)
+def test_sparse_index_kpool_uses_internal_prefill_checkpoint(
+    prompt_len, has_internal_checkpoint, checkpoint_alignment, expected_tokens
+):
+    scheduler = _scheduler(is_kv_consumer=None, uses_sparse_index_kpool=True)
+    scheduler.block_size = scheduler.cache_config.block_size = scheduler.hash_block_size = 640
+    scheduler.use_eagle = scheduler.use_eagle_block_drop = False
+    scheduler.mamba_has_prefill_checkpoint_blocks = has_internal_checkpoint
+    scheduler.mamba_prefill_checkpoint_alignment = checkpoint_alignment
+    request = _request(num_computed_tokens=0, num_prompt_tokens=prompt_len, num_tokens=prompt_len)
+
+    assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=prompt_len) == expected_tokens
+
+
+def test_sparse_index_kpool_chunked_prefill_with_internal_checkpoint():
+    scheduler = _scheduler(is_kv_consumer=None, uses_sparse_index_kpool=True)
+    scheduler.block_size = scheduler.cache_config.block_size = scheduler.hash_block_size = 640
+    scheduler.use_eagle = scheduler.use_eagle_block_drop = False
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_prefill_checkpoint_alignment = 64
+
+    # Non-final chunk stays block-aligned; final chunk skips the extra split via internal checkpoint.
+    first_chunk = _request(num_computed_tokens=0, num_prompt_tokens=3000, num_tokens=3000)
+    assert _mamba_block_aligned_split(scheduler, first_chunk, num_new_tokens=2048) == 1920
+
+    final_chunk = _request(num_computed_tokens=1920, num_prompt_tokens=3000, num_tokens=3000)
+    assert _mamba_block_aligned_split(scheduler, final_chunk, num_new_tokens=1080) == 1080
+
+    scheduler.mamba_has_prefill_checkpoint_blocks = False
+    assert _mamba_block_aligned_split(scheduler, final_chunk, num_new_tokens=1080) == 640
+
+
+@pytest.mark.parametrize(
     ("has_internal_checkpoint", "checkpoint_alignment", "expected_tokens"),
     [(False, 1, 32), (True, 1, 33), (True, 64, 32)],
 )
