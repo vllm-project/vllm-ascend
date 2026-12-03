@@ -19,6 +19,8 @@ from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.patch.platform import patch_eplb
+from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 
 
 class _FakeNpuPlatform:
@@ -30,6 +32,10 @@ class _FakeNpuPlatform:
 
 @contextmanager
 def _npu_parallel_config_platform():
+    if not vllm_version_is("0.34.0"):
+        with patch.object(parallel_module, "current_platform", NPUPlatform()):
+            yield
+        return
     proxy = parallel_module.current_platform
     assert isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
     original_platform = proxy._platform
@@ -83,6 +89,16 @@ def test_parallel_and_vllm_config_keep_upstream_validation():
 
 
 def test_eplb_policy_config_supports_stair_and_default():
+    if not vllm_version_is("0.34.0"):
+        for name, expected in ((None, "stair"), ("stair", "stair"), ("default", "default")):
+            config = EPLBConfig(policy=name, communicator="hixl")
+            assert config.policy == name
+            NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
+            assert config.policy == expected
+        with pytest.raises(ValueError, match="Unknown Ascend EPLB policy"):
+            NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=EPLBConfig(policy="other")))
+        return
+
     assert EPLBConfig().policy == "stair"
     assert EPLBConfig(policy="stair", use_async=True).policy == "stair"
     assert EPLBConfig(policy="default").policy == "default"
@@ -101,6 +117,12 @@ def test_eplb_communicator_config_supports_hixl():
     assert EPLBConfig(communicator="hixl").communicator == "hixl"
     assert EPLBConfig(communicator="torch_gloo").communicator == "torch_gloo"
 
+    if not vllm_version_is("0.34.0"):
+        for name in ("torch_nccl", "torch_xccl", "symm_mem"):
+            config = EPLBConfig(communicator=name)
+            with pytest.raises(ValueError, match="requires the torch_gloo or hixl communicator"):
+                NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
+        return
     patch_eplb._patch_eplb_communicator_config()
     assert EPLBConfig(communicator="hixl").communicator == "hixl"
 
@@ -238,7 +260,17 @@ def test_group_hixl_binding_consensus_degrades_when_probe_fails(monkeypatch):
 def test_parallel_config_platform_patch_is_idempotent():
     proxy = parallel_module.current_platform
 
-    patch_eplb._patch_parallel_config()
+    if vllm_version_is("0.34.0"):
+        patch_eplb._patch_parallel_config()
+    else:
+        assert NPUPlatform.supports_eplb()
+        config = SimpleNamespace(eplb_config=EPLBConfig(policy=None))
+        with patch.object(patch_eplb, "_probe_local_hixl_binding", return_value=("official", None)) as probe:
+            NPUPlatform.check_and_update_eplb_config(config)
+            NPUPlatform.check_and_update_eplb_config(config)
+        probe.assert_called_once_with()
+        assert config.eplb_config.communicator == "hixl"
+        assert not isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
 
     assert parallel_module.current_platform is proxy
 
@@ -844,6 +876,7 @@ def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatc
     consumed_event.record.side_effect = lambda _stream=None: call_order.append("ack")
     pending_result = SimpleNamespace(
         layer_idx=layer_idx,
+        new_physical_to_logical_map=torch.tensor([1, 0]),
         transfer_metadata=object(),
         consumed_event=consumed_event,
     )
@@ -854,6 +887,8 @@ def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatc
         model=SimpleNamespace(num_moe_layers=4),
         model_name="model",
         _last_committed_mean_ratios=np.full(4, np.nan),
+        _placement_export_map=torch.zeros((4, 2), dtype=torch.int64),
+        _on_placement_layer_committed=lambda: call_order.append("mark_committed"),
     )
     refresh = MagicMock(side_effect=lambda *_args: call_order.append("refresh"))
     monkeypatch.setattr(patch_eplb, "refresh_model_routing_tables", refresh)
@@ -874,8 +909,9 @@ def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatc
     assert result == "moved"
     refresh.assert_called_once_with(model_state, layer_idx)
     assert model_state._last_committed_mean_ratios[layer_idx] == 1.2
+    assert model_state._placement_export_map[layer_idx].tolist() == [1, 0]
     log_info.assert_not_called()
-    assert call_order == ["move", "refresh", "ack"]
+    assert call_order == ["move", "refresh", "mark_committed", "ack"]
     assert hasattr(model_state.communicator, patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR) == (not is_last_layer)
 
 
@@ -973,3 +1009,90 @@ def test_async_workspace_refresh_failure_keeps_target_and_defers_ack(monkeypatch
 
     assert getattr(communicator, patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR) is target
     consumed_event.record.assert_not_called()
+
+
+def test_static_weight_loading_patches_filter_mapping_and_loader():
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.model_loader import base_loader, default_loader
+    from vllm.model_executor.model_loader import utils as loader_utils
+
+    from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
+
+    patch_eplb._patch_initial_expert_layout()
+    patch_eplb._patch_static_weight_loading()
+
+    routed = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(routed)
+    routed.moe_config = SimpleNamespace(ep_size=2, num_experts=6, num_logical_experts=4, is_act_and_mul=True)
+    routed.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0)
+    routed.ckpt_gate_proj_name = "gate_proj"
+    routed.ckpt_down_proj_name = "down_proj"
+    routed.ckpt_up_proj_name = "up_proj"
+    routed.lora_base_layer_prefix = ""
+    routed.shared_expert_online_loader = None
+    wrapper = torch.nn.Module()
+    wrapper.experts = routed
+    wrapper.num_logical_experts = 4
+    wrapper.num_physical_experts = 6
+
+    assert default_loader.compute_eplb_local_expert_ids(5, 3, 2, 1) == {0, 2, 3, 4}
+    routed._static_logical_to_local_slot = {0: 0, 1: 1, 3: 2}
+    gate_entries = [eid for _, _, eid, shard in routed.get_expert_mapping() if shard == "w1"]
+    assert gate_entries == [0, 1, 2, 3]
+    make_entries = [
+        eid
+        for _, _, eid, shard in RoutedExperts.make_expert_params_mapping(
+            wrapper, "gate_proj", "down_proj", "up_proj", num_experts=4, num_redundant_experts=2
+        )
+        if shard == "w1"
+    ]
+    assert make_entries == [0, 1, 2, 3]
+
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+            enable_eplb=True,
+            enable_elastic_ep=False,
+            data_parallel_size=1,
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=1,
+            eplb_config=SimpleNamespace(num_redundant_experts=2),
+        )
+    )
+    dummy_self = SimpleNamespace(local_expert_ids=None)
+    moe_model_cfg = SimpleNamespace(is_moe=True, get_num_experts=lambda: 4)
+    with (
+        patch("vllm.config.get_current_vllm_config", return_value=vllm_cfg),
+        patch("vllm.distributed.get_tensor_model_parallel_rank", return_value=1),
+        patch("vllm.model_executor.models.interfaces.get_mixture_of_experts_model", return_value=wrapper),
+    ):
+        default_loader.DefaultModelLoader._init_ep_weight_filter(dummy_self, wrapper, moe_model_cfg)
+    assert dummy_self.local_expert_ids == {0, 1, 3}
+
+    controller = MagicMock()
+    saved_utils_init = loader_utils.initialize_model
+    saved_base_init = base_loader.initialize_model
+    built = torch.nn.Linear(2, 2)
+    inner_built = torch.nn.Linear(1, 1)
+    inner_cfg = SimpleNamespace(quant_config=None, model_config=SimpleNamespace(is_moe=True))
+
+    def _fake_init(vllm_config, *, prefix="", model_class=None, model_config=None):
+        if not prefix:
+            assert loader_utils.initialize_model(inner_cfg, prefix="language_model") is inner_built
+            return built
+        return inner_built
+
+    ctrl_token = ACTIVE_STATIC_CONTROLLER.set(controller)
+    try:
+        loader_utils.initialize_model = _fake_init
+        patch_eplb._patch_static_weight_loading()
+        assert base_loader.initialize_model is loader_utils.initialize_model
+        vllm_init_cfg = SimpleNamespace(quant_config=None, model_config=moe_model_cfg)
+        assert loader_utils.initialize_model(vllm_init_cfg) is built
+        controller.bind_model_for_static_load.assert_called_once_with(built, vllm_init_cfg, moe_model_cfg)
+        assert ACTIVE_STATIC_CONTROLLER.get() is controller
+    finally:
+        loader_utils.initialize_model = saved_utils_init
+        base_loader.initialize_model = saved_base_init
+        ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)

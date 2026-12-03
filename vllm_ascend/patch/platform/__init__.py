@@ -19,18 +19,21 @@ import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
-import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_pp_mtp  # noqa
-import vllm_ascend.patch.platform.patch_use_v2_model_runner  # noqa
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse import supports_hybrid_hisparse_core
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
 if (
     get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.FP8_OPTIMIZED
     and supports_hybrid_hisparse_core()
 ):
     import vllm_ascend.patch.platform.patch_flash_hisparse  # noqa
+    import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
@@ -39,13 +42,11 @@ else:
 import vllm_ascend.patch.platform.patch_structured_output  # noqa
 import vllm_ascend.patch.platform.patch_torch_accelerator  # noqa
 import vllm_ascend.patch.platform.patch_torch_utils  # noqa
-import vllm_ascend.patch.platform.patch_mamba_manager  # noqa
 
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
 
-import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa
 import vllm_ascend.patch.platform.patch_replayssm_config  # noqa
 
@@ -120,3 +121,7 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
+
+import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
+
+import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
