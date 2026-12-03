@@ -201,59 +201,9 @@ jobs:
               - '!**/*.md'
               - '!vllm_ascend/patch/__init__.py'
 
-      # This trial belongs to the pinned main snapshot of PR #22176.
-      # Edit the job checkout before building or installing Ascend so its
-      # runtime and build-system requirements select the same Torch ABI.
-      - name: Set up the PR-specific PyTorch 2.14 dependencies
-        id: torch-214
-        if: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && inputs.vllm == '78b9195c8e253012fe5940279aaf81e28a338654' }}
-        run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          pins = {
-              "torch": "2.14.0+cpu",
-              "torch-npu": "2.14.0",
-              "torchvision": "0.29.0",
-              "torchaudio": "2.11.1",
-          }
-          for filename in ("requirements.txt", "pyproject.toml"):
-              path = Path(filename)
-              text = path.read_text()
-              for package, version in pins.items():
-                  if filename == "pyproject.toml" and package == "torchaudio":
-                      continue
-                  text, count = re.subn(
-                      rf'^([ \t]*"?){package}(?:==[0-9.]+(?:\.post[0-9]+)?)?("?,?)$',
-                      rf"\g<1>{package}=={version}\g<2>",
-                      text,
-                      flags=re.MULTILINE,
-                  )
-                  if count != 1:
-                      raise ValueError(f"Expected one {package} requirement in {filename}, found {count}")
-              path.write_text(text)
-
-          cmake = Path("CMakeLists.txt")
-          original = cmake.read_text()
-          version_check = (
-              '# check torch version is 2.10.0\n'
-              'if(NOT ${TORCH_VERSION} VERSION_EQUAL "2.10.0")\n'
-              '  message(FATAL_ERROR "Expected PyTorch version 2.10.0, but found ${TORCH_VERSION}")\n'
-              'endif()'
-          )
-          if original.count(version_check) != 1:
-              raise ValueError("Expected one PyTorch 2.10 version check in CMakeLists.txt")
-          standard = "set(CMAKE_CXX_STANDARD 17)"
-          if original.count(standard) != 1:
-              raise ValueError("Expected one host extension C++ standard in CMakeLists.txt")
-          updated = original.replace(version_check, version_check.replace("2.10.0", "2.14.0"))
-          cmake.write_text(updated.replace(standard, "set(CMAKE_CXX_STANDARD 20)"))
-          PY
-
       - name: Get csrc hash
         id: get_csrc_hash
-        if: ${{ matrix.group.npu_type != 'cpu' && steps.torch-214.outcome != 'success' }}
+        if: ${{ matrix.group.npu_type != 'cpu' }}
         run: |
           # Fail closed so a git error cannot be converted into sha256(empty)
           # and then appear to be a legitimate cache miss.
@@ -273,7 +223,7 @@ jobs:
 
       - name: Get architecture
         id: get_arch
-        if: ${{ matrix.group.npu_type != 'cpu' && steps.torch-214.outcome != 'success' }}
+        if: ${{ matrix.group.npu_type != 'cpu' }}
         run: |
           ARCH=$(uname -m)
           case "$ARCH" in
@@ -284,7 +234,7 @@ jobs:
 
       - name: Restore vllm-ascend csrc cache
         id: cache-csrc
-        if: ${{ matrix.group.npu_type != 'cpu' && steps.torch-214.outcome != 'success' }}
+        if: ${{ matrix.group.npu_type != 'cpu' }}
         uses: runs-on/cache/restore@v5
         with:
           path: |
@@ -300,13 +250,13 @@ jobs:
 
       # Stage manifests where both the job container and runner can read them.
       - name: Check layout and stage actions
-        if: ${{ startsWith(inputs.request_id, 'daily-') || (matrix.group.npu_type != 'cpu' && steps.torch-214.outcome != 'success' && steps.cache-csrc.outputs.cache-hit != 'true') }}
+        if: ${{ startsWith(inputs.request_id, 'daily-') || (matrix.group.npu_type != 'cpu' && steps.cache-csrc.outputs.cache-hit != 'true') }}
         shell: bash
         run: bash .github/workflows/scripts/stage_ci_actions.sh
 
       - name: Restore incremental cache
         id: fallback-l1
-        if: ${{ matrix.group.npu_type != 'cpu' && steps.torch-214.outcome != 'success' && steps.cache-csrc.outputs.cache-hit != 'true' }}
+        if: ${{ matrix.group.npu_type != 'cpu' && steps.cache-csrc.outputs.cache-hit != 'true' }}
         uses: ./../../_temp/ci-workflow/.github/actions/csrc-l1-restore
         with:
           cache-dir: csrc/build_cache
@@ -349,25 +299,14 @@ jobs:
           fi
 
       - name: Select C++20 for Triton Ascend runtime extensions
-        if: ${{ matrix.group.npu_type != 'cpu' && steps.torch-214.outcome == 'success' }}
+        if: ${{ matrix.group.npu_type != 'cpu' && matrix.group.npu_type != '310p' }}
         run: |
           set -euo pipefail
-          # Triton Ascend #1411: the installed wheel still compiles npu_utils with C++17.
-          python3 - <<'PY'
-          from importlib.metadata import distribution
-
-          wheel = distribution("triton-ascend")
-          launcher = wheel.locate_file("triton/backends/ascend/utils.py")
-          original = launcher.read_text(encoding="utf-8")
-          flags = 'cc_cmd += ["-std=c++17", "-shared", "-fPIC", "-o", so_path]'
-          if wheel.version != "3.6.0.post2" or original.count(flags) != 1:
-              raise SystemExit("Unexpected Triton Ascend host compiler flags for the Torch 2.14 trial")
-          launcher.write_text(original.replace(flags, flags.replace("c++17", "c++20")), encoding="utf-8")
-          PY
+          python3 tools/patch_triton_ascend_cxx20.py
           printf 'TRITON_CACHE_DIR=%s\n' "$(mktemp -d "$RUNNER_TEMP/triton-torch214.XXXXXX")" >> "$GITHUB_ENV"
 
-      - name: Build the pinned XLite wheel for the PR Torch runtime
-        if: ${{ matrix.group.npu_type != 'cpu' && steps.torch-214.outcome == 'success' && contains(matrix.group.tests, '/test_xlite.py') }}
+      - name: Build the pinned XLite wheel for Torch 2.14
+        if: ${{ matrix.group.npu_type != 'cpu' && contains(matrix.group.tests, '/test_xlite.py') }}
         run: |
           set -eo pipefail
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -491,8 +430,7 @@ jobs:
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install -e .
 
-      - name: Record the PR-specific Torch runtime
-        if: ${{ steps.torch-214.outcome == 'success' }}
+      - name: Verify the selected Torch runtime
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: ${{ matrix.group.npu_type == 'cpu' && '0' || '1' }}
           NPU_TYPE: ${{ matrix.group.npu_type }}

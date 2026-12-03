@@ -1,0 +1,4 @@
+pr: 22176
+entries:
+  - category: dependency
+    text: Upgraded vLLM Ascend to PyTorch 2.14 and TorchNPU 2.14. Rebuild native extensions when upgrading from PyTorch 2.10.
