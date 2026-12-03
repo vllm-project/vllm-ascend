@@ -946,15 +946,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             return self.kv_cache_spec.num_speculative_blocks
         return self.num_speculative_blocks
 
-    def _get_mamba_block_table(
-        self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
-    ) -> torch.Tensor:
-        if vllm_version_is("0.34.0"):
-            return mamba_get_block_table_tensor(block_table, seq_lens, self.kv_cache_spec, cache_mode)
-        return mamba_get_block_table_tensor(
-            block_table, seq_lens, self.kv_cache_spec, cache_mode == "align", self.num_speculative_blocks
-        )
-
     def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
