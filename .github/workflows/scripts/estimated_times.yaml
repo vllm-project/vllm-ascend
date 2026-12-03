@@ -252,3 +252,5 @@ estimated_times:
   tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool.py: 1500
   tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool_mooncake.py: 1500
   tests/e2e/pull_request/four_card_a5/pool/test_pool_ssd_hit.py: 1800
+  # GLM-5.3-Flash TP8: one inference leg plus four pool legs (backend x layerwise).
+  tests/e2e/pull_request/four_card_a5/pool/test_glm5_3_flash_pool.py: 1800
