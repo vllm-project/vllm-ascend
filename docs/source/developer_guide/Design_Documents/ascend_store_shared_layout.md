@@ -34,13 +34,16 @@ A full-object key is an existing Ascend `PoolKey` containing:
 - model identity and prefix block hash;
 - logical Store shard, rather than physical local rank identity;
 - a versioned schema fingerprint and `kv` or `state` role;
-- canonical allocator group index zero, since owner identity is in the schema.
+- the original KV cache group index from `kv_cache_config.kv_cache_groups`.
 
 The schema includes ordered target owners, component/spec semantics, Store TP,
 block/hash granularity and explicit `cache_prefix` identifying weights/epoch.
 It excludes local addresses, request ID, P/D role and layerwise/bulk mode.
-Changes in local draft allocator group numbering therefore do not rename
-target objects. Peers must still agree on target grouping and schema.
+P and D must agree on KV cache group indices, grouping and schema. Group
+indices are preserved for full objects, partial objects and request-state
+snapshots, and are included in the handoff compatibility check. Upgrade both
+peers together; objects previously written with a forced zero group index
+are not reused by nonzero groups.
 
 This is a new versioned namespace. It does **not** reinterpret legacy
 rank-local pool objects with an incompatible payload order.

@@ -108,7 +108,7 @@ def mla(tp, rank, source, *, group_id=0):
 @pytest.mark.parametrize("valid", [1, 3, 4])
 def test_replicated_mla_components_and_tail(writer_tp, reader_tp, layerwise, valid):
     backend = MemoryBackend()
-    writer, expected = mla(writer_tp, 0, True)
+    writer, expected = mla(writer_tp, 0, True, group_id=9)
     plans = writer.objects(0, 1, "prefix") if valid == 4 else writer.partial_objects(0, 1, "prefix", valid)
     copy_modes(MemcacheStoreLayoutIO(backend), plans, True, layerwise)
     for rank in range(reader_tp):
@@ -152,15 +152,22 @@ def test_full_and_partial_namespaces_cannot_alias():
         layout.partial_objects(0, 1, "same", 4)
 
 
-def test_target_keys_do_not_depend_on_draft_group_number():
-    target, caches = mla(8, 0, True)
+@pytest.mark.parametrize("group_id", [0, 1, 4])
+def test_target_keys_preserve_cache_group_across_tp(group_id):
+    target, caches = mla(8, 0, True, group_id=group_id)
     spec = next(iter(target.specs.values()))
     draft = SimpleNamespace(layer_names=["draft.layers.0.attn"], kv_cache_spec=replace(spec, is_draft=True))
     assert target_group_specs(draft) == {}
     target_group = SimpleNamespace(layer_names=list(caches), kv_cache_spec=spec)
     assert target_group_specs(target_group) == target.specs
-    with_draft_group, _ = mla(4, 1, False, group_id=1)
-    assert target.key(0, "hash") == with_draft_group.key(0, "hash")
+    receiver, _ = mla(4, 1, False, group_id=group_id)
+    other_group, _ = mla(4, 1, False, group_id=group_id + 1)
+    assert f"@group:{group_id}@" in target.key(0, "hash")
+    assert target.key(0, "hash") == receiver.key(0, "hash")
+    assert target.key(0, "hash") != other_group.key(0, "hash")
+    tail = target.partial_objects(0, 1, "hash", 3)[0]
+    assert tail.key == receiver.partial_objects(0, 2, "hash", 3)[0].key
+    assert tail.key != other_group.partial_objects(0, 2, "hash", 3)[0].key
 
 
 def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():

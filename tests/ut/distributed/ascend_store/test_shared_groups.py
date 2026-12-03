@@ -51,9 +51,10 @@ def test_registered_layouts_are_authoritative():
     schema = manifest.pop("handoff_schema")
     assert len(schema) == 64 and manifest == description()
     transfer.layouts = {1: transfer.layouts[3], 0: transfer.layouts[0]}
-    assert transfer.describe_groups()["handoff_schema"] == schema
+    moved_schema = transfer.describe_groups()["handoff_schema"]
+    assert moved_schema != schema
     transfer.draft_layouts[1] = transfer.layouts.pop(1)
-    assert transfer.describe_groups()["handoff_schema"] != schema
+    assert transfer.describe_groups()["handoff_schema"] != moved_schema
 
 
 @pytest.mark.parametrize("bad_reply", [False, True])
