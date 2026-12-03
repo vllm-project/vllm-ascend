@@ -87,3 +87,49 @@ def test_attn_res_fwd_precision(tokens, valid, with_add, with_output_norm, optim
     assert_precision(output, expected_output)
     if write_idx >= 0:
         torch.testing.assert_close(bank[:, write_idx].cpu(), expected_raw, rtol=0, atol=0)
+
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Expert add is enabled on Ascend A3")
+@pytest.mark.parametrize(
+    "tokens,valid,mix,optimize_prefill,return_materialized",
+    [(1, 0, True, False, False), (3, 4, True, False, True), (16, 4, False, True, True), (625, 4, True, True, True)],
+)
+@torch.inference_mode()
+def test_attn_res_fwd_with_expert_add(tokens, valid, mix, optimize_prefill, return_materialized):
+    hidden = 7168
+    torch.manual_seed(42 + tokens)
+    prefix = torch.randn(tokens, hidden, device="npu", dtype=torch.bfloat16)
+    shared = torch.randn_like(prefix)
+    routed = torch.randn_like(prefix)
+    # 1 + 1/256 rounds back to 1 in BF16. Removing that rounding would
+    # leave a nonzero raw prefix at this position.
+    prefix[0, 0] = -1
+    shared[0, 0] = 1
+    routed[0, 0] = 1 / 256
+    bank = torch.randn(tokens, 8, hidden, device="npu", dtype=torch.bfloat16)
+    reference_bank = bank.clone()
+    projection = (torch.randn(1, hidden, device="npu") / hidden**0.5).bfloat16()
+    norm = torch.randn_like(prefix[0])
+    output_norm = torch.randn_like(norm)
+    kwargs = dict(
+        output_norm_weight=output_norm,
+        block_write_idx=valid,
+        return_materialized=return_materialized,
+        mix=mix,
+        optimize_prefill=optimize_prefill,
+    )
+    ops = torch.ops._C_ascend
+    expected, expected_raw, expected_materialized = ops.attn_res_fwd(
+        prefix, shared + routed, reference_bank, projection, norm, 1e-5, valid, **kwargs
+    )
+    output, raw, materialized = ops.attn_res_fwd_with_expert_add(
+        prefix, shared, routed, bank, projection, norm, 1e-5, valid, **kwargs
+    )
+    torch_npu.npu.synchronize()
+
+    assert raw[0, 0].item() == 0
+    torch.testing.assert_close(raw, expected_raw, rtol=0, atol=0)
+    torch.testing.assert_close(bank, reference_bank, rtol=0, atol=0)
+    assert_precision(output, expected.cpu())
+    assert_precision(materialized, expected_materialized.cpu())

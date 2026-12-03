@@ -13,7 +13,7 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_impl(
     at::Tensor blocks, const at::Tensor& proj, const at::Tensor& norm,
     double eps, int64_t valid, const c10::optional<at::Tensor>& output_norm,
     double output_eps, int64_t write_idx, bool save_materialized, bool mix,
-    bool optimize_prefill)
+    bool optimize_prefill, const c10::optional<at::Tensor>& expert_addend = c10::nullopt)
 {
     constexpr const char* op_name = "attn_res_fwd";
     TORCH_CHECK(AttnResFwd::IsValidNormEpsilon(eps),
@@ -38,12 +38,16 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_impl(
     TORCH_CHECK(prefix.is_contiguous() && proj.is_contiguous() && norm.is_contiguous() &&
                 blocks.stride(2) == 1 && blocks.stride(1) == prefix.size(1),
                 op_name, ": prefix/weights/individual bank rows must be contiguous");
-    if (addend.has_value()) {
-        TORCH_CHECK(addend->sizes() == prefix.sizes() && addend->dtype() == prefix.dtype() &&
-                    addend->device() == prefix.device() && addend->is_contiguous(),
-                    op_name, ": invalid addend");
-        TORCH_CHECK(write_idx < 0 || !blocks.is_alias_of(*addend),
-                    op_name, ": writable bank must not alias read-only inputs");
+    TORCH_CHECK(!expert_addend.has_value() || addend.has_value(), op_name, ": expert add requires both addends");
+    for (const auto* operand : {&addend, &expert_addend}) {
+        if (operand->has_value()) {
+            const auto& input = operand->value();
+            TORCH_CHECK(input.sizes() == prefix.sizes() && input.dtype() == prefix.dtype() &&
+                        input.device() == prefix.device() && input.is_contiguous(),
+                        op_name, ": invalid addend");
+            TORCH_CHECK(write_idx < 0 || !blocks.is_alias_of(input),
+                        op_name, ": writable bank must not alias read-only inputs");
+        }
     }
     if (output_norm.has_value()) {
         TORCH_CHECK(output_norm->sizes() == norm.sizes() && output_norm->dtype() == prefix.dtype() &&
@@ -61,10 +65,17 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_impl(
     const auto bank_token_stride = blocks.stride(0);
     const double fused_output_eps = output_norm.has_value() ? output_eps : 0.0;
     const bool fuse_add = addend.has_value();
-    EXEC_NPU_CMD(aclnnAttnResFwd, prefix, blocks, proj, norm,
-        add_input, output_norm_input, eps, valid, bank_token_stride, write_idx,
-        fused_output_eps, save_materialized, mix, fuse_add, optimize_prefill,
-        output, raw_prefix, materialized);
+    if (expert_addend.has_value()) {
+        EXEC_NPU_CMD(aclnnAttnResFwdWithExpertAdd, prefix, blocks, proj, norm,
+            add_input, output_norm_input, *expert_addend, eps, valid, bank_token_stride, write_idx,
+            fused_output_eps, save_materialized, mix, fuse_add, optimize_prefill,
+            output, raw_prefix, materialized);
+    } else {
+        EXEC_NPU_CMD(aclnnAttnResFwd, prefix, blocks, proj, norm,
+            add_input, output_norm_input, eps, valid, bank_token_stride, write_idx,
+            fused_output_eps, save_materialized, mix, fuse_add, optimize_prefill,
+            output, raw_prefix, materialized);
+    }
     return {output, raw_prefix, materialized};
 }
 

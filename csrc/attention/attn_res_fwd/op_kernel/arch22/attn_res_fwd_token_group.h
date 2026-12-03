@@ -38,6 +38,9 @@ class AttnResFwdTokenGroup {
     if (tiling_->fusedAdd != 0) {
       addend_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.addend));
     }
+    if (params.expertAddend != nullptr) {
+      expertAddend_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.expertAddend));
+    }
     if (tiling_->outputNormEps > 0.0f) {
       outputNorm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.outputNorm));
     }
@@ -232,23 +235,44 @@ class AttnResFwdTokenGroup {
 
   __aicore__ inline void PreparePrefix(uint32_t token, uint32_t start, uint32_t count) {
     const uint64_t offset = static_cast<uint64_t>(token) * hidden_ + start;
-    auto in = ReadRow(prefix_, offset, count);
-    if (tiling_->fusedAdd != 0) {
-      // The dequeued prefix owns one physical buffer. Prefetch addend into
-      // the other while casting prefix, and avoid the redundant BF16 copy.
-      EnqueueRow(addend_, offset, count);
+    if (tiling_->fusedAdd == FUSED_EXPERT_ADD) {
+      auto in = ReadRow(addend_, offset, count);
       CastToFloat(row_, in, count);
       inQue_.FreeTensor(in);
-      in = inQue_.template DeQue<D_IN>();
+      in = ReadRow(expertAddend_, offset, count);
       CastToFloat(acc_, in, count);
+      inQue_.FreeTensor(in);
+      Add(row_, row_, acc_, count);
+      PipeBarrier<PIPE_V>();
+      // Keep the rounding that the standalone MoE Add performed.
+      CastToBf16(rowBf16_, row_, count);
+      CastToFloat(acc_, rowBf16_, count);
+      in = ReadRow(prefix_, offset, count);
+      CastToFloat(row_, in, count);
       inQue_.FreeTensor(in);
       Add(row_, row_, acc_, count);
       PipeBarrier<PIPE_V>();
       CastToBf16(rowBf16_, row_, count);
       WritePrefixRow(prefixOut_, offset, count);
     } else {
-      CopyBf16(rowBf16_, in, count);
-      inQue_.FreeTensor(in);
+      auto in = ReadRow(prefix_, offset, count);
+      if (tiling_->fusedAdd != 0) {
+        // The dequeued prefix owns one physical buffer. Prefetch addend into
+        // the other while casting prefix, and avoid the redundant BF16 copy.
+        EnqueueRow(addend_, offset, count);
+        CastToFloat(row_, in, count);
+        inQue_.FreeTensor(in);
+        in = inQue_.template DeQue<D_IN>();
+        CastToFloat(acc_, in, count);
+        inQue_.FreeTensor(in);
+        Add(row_, row_, acc_, count);
+        PipeBarrier<PIPE_V>();
+        CastToBf16(rowBf16_, row_, count);
+        WritePrefixRow(prefixOut_, offset, count);
+      } else {
+        CopyBf16(rowBf16_, in, count);
+        inQue_.FreeTensor(in);
+      }
     }
     if (tiling_->blockWriteIdx >= 0) {
       const uint64_t bankOffset = static_cast<uint64_t>(token) * tiling_->blockTokenStride +
@@ -504,6 +528,7 @@ class AttnResFwdTokenGroup {
   GlobalTensor<D_IN> proj_;
   GlobalTensor<D_IN> norm_;
   GlobalTensor<D_IN> addend_;
+  GlobalTensor<D_IN> expertAddend_;
   GlobalTensor<D_IN> prefixOut_;
   GlobalTensor<D_IN> output_;
   GlobalTensor<D_IN> materialized_;

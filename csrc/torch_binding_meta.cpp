@@ -142,6 +142,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_meta(
     return {output, raw_prefix, materialized};
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_with_expert_add_meta(
+    const at::Tensor& prefix, const at::Tensor& shared, const at::Tensor& routed,
+    at::Tensor blocks, const at::Tensor& proj, const at::Tensor& norm,
+    double eps, int64_t valid, const c10::optional<at::Tensor>& output_norm,
+    double output_eps, int64_t write_idx, bool save_materialized, bool mix,
+    bool optimize_prefill)
+{
+    (void)routed;
+    return attn_res_fwd_meta(prefix, shared, blocks, proj, norm, eps, valid, output_norm,
+        output_eps, write_idx, save_materialized, mix, optimize_prefill);
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> grouped_matmul_swiglu_quant(
     const at::Tensor &x, const at::Tensor &weight, const at::Tensor &weight_scale, const at::Tensor &x_scale,
     const at::Tensor &group_list, const c10::optional<at::Tensor> &bias, const c10::optional<at::Tensor> &offset,
@@ -1828,6 +1840,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
+    ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",

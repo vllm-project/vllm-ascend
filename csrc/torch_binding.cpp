@@ -2944,6 +2944,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
         "bool return_materialized=False, bool mix=True, bool optimize_prefill=False) -> (Tensor(c), Tensor(b), Tensor(c))");
     ops.impl("attn_res_fwd", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd);
+    ops.def(
+        "attn_res_fwd_with_expert_add(Tensor prefix_sum, Tensor shared, Tensor routed, Tensor(a!) block_residual, "
+        "Tensor proj_weight, Tensor norm_weight, float norm_eps, int num_valid_blocks, "
+        "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
+        "bool return_materialized=False, bool mix=True, bool optimize_prefill=False) -> (Tensor(b), Tensor, Tensor(b))");
+    ops.impl("attn_res_fwd_with_expert_add", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd_with_expert_add);
 
     ops.def(
         "dequant_situ_quant(Tensor x, "

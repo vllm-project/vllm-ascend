@@ -4,7 +4,8 @@ namespace ops {
 class AttnResFwd : public OpDef {
 public:
     explicit AttnResFwd(const char *name) : OpDef(name) {
-        for (const char *input : {"prefix_sum", "block_residual", "proj_weight", "norm_weight", "addend", "output_norm"}) {
+        for (const char *input : {"prefix_sum", "block_residual", "proj_weight", "norm_weight", "addend", "output_norm",
+                                  "expert_addend"}) {
             this->Input(input).ParamType(REQUIRED).DataType({ge::DT_BF16})
                 .Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         }
@@ -22,6 +23,7 @@ public:
         this->Attr("mix").AttrType(OPTIONAL).Bool(true);
         this->Attr("fuse_add").AttrType(OPTIONAL).Bool(false);
         this->Attr("optimize_prefill").AttrType(OPTIONAL).Bool(false);
+        this->Attr("fuse_expert_add").AttrType(OPTIONAL).Bool(false);
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true).DynamicFormatFlag(true).DynamicRankSupportFlag(true)
             .DynamicShapeSupportFlag(true).NeedCheckSupportFlag(false)

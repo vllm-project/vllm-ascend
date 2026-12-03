@@ -298,7 +298,7 @@ ge::graphStatus AttnResFwdTiling::CheckContext()
     OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetOutputShape(HIDDEN_STATES_INDEX));
     OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetOutputDesc(HIDDEN_STATES_INDEX));
     if (fusedChain_) {
-        for (const size_t index : {size_t{4}, size_t{5}}) {
+        for (const size_t index : {size_t{4}, size_t{5}, size_t{6}}) {
             OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetInputShape(index));
             OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetInputDesc(index));
         }
@@ -331,6 +331,7 @@ ge::graphStatus AttnResFwdTiling::AnalyzeDtype()
     if (fusedChain_) {
         OP_CHECK_IF(context_->GetInputDesc(4)->GetDataType() != ge::DT_BF16 ||
                         context_->GetInputDesc(5)->GetDataType() != ge::DT_BF16 ||
+                        context_->GetInputDesc(6)->GetDataType() != ge::DT_BF16 ||
                         context_->GetOutputDesc(1)->GetDataType() != ge::DT_BF16 ||
                         context_->GetOutputDesc(2)->GetDataType() != ge::DT_BF16,
                     OP_LOGE(context_->GetNodeName(), "Fused optional inputs and outputs must be BF16"),
@@ -397,6 +398,18 @@ ge::graphStatus AttnResFwdTiling::AnalyzeShapes()
         tilingData_.saveMaterialized = *saveMaterialized ? 1U : 0U;
         tilingData_.mix = *mix ? 1U : 0U;
         tilingData_.fusedAdd = *fusedAdd ? 1U : 0U;
+        const auto *fuseExpertAdd = attrs->GetAttrPointer<bool>(10);
+        if (fuseExpertAdd != nullptr && *fuseExpertAdd) {
+            OP_CHECK_IF(!*fusedAdd || !compileInfo_.supportsCooperative || compileInfo_.regBase,
+                        OP_LOGE(context_->GetNodeName(), "Expert add requires an arch22 fused prefix"),
+                        return ge::GRAPH_FAILED);
+            const auto &expertShape = context_->GetInputShape(6)->GetOriginShape();
+            OP_CHECK_IF(expertShape.GetDimNum() != 2 || expertShape.GetDim(0) != prefixShape.GetDim(0) ||
+                            expertShape.GetDim(1) != prefixShape.GetDim(1),
+                        OP_LOGE(context_->GetNodeName(), "expert_addend shape must match prefix_sum"),
+                        return ge::GRAPH_FAILED);
+            tilingData_.fusedAdd = AttnResFwd::FUSED_EXPERT_ADD;
+        }
         optimizePrefill_ = *optimizePrefill;
     }
 

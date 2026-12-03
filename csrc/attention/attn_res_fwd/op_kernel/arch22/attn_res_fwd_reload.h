@@ -41,6 +41,7 @@ struct AttnResFwdInitParams {
     GM_ADDR prefixOut{nullptr};
     GM_ADDR outputNorm{nullptr};
     GM_ADDR materialized{nullptr};
+    GM_ADDR expertAddend{nullptr};
 };
 
 template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false>
@@ -89,6 +90,9 @@ public:
         if (fuseAdd_) {
             addendGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.addend));
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
+        }
+        if (params.expertAddend != nullptr) {
+            expertAddendGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.expertAddend));
         }
         if (tiling_->fusedChain != 0) {
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
@@ -397,24 +401,49 @@ private:
             return;
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
-        CopyInRowEnqueue(prefixSumGm_, offset);
-        if (fuseAdd_) {
-            CopyInRowEnqueue(addendGm_, offset);
-        }
-        LocalTensor<D_IN> row = CopyInRowDeQue();
-        CopyB16Row(fusedPrefix_, row);
-        FreeInRow(row);
-        if (fuseAdd_) {
-            row = CopyInRowDeQue();
-            // Preserve the BF16 rounding boundary after the FP32 addition.
-            Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
+        if (tiling_->fusedAdd == FUSED_EXPERT_ADD) {
+            LocalTensor<D_IN> row = CopyInRowSync(addendGm_, offset);
+            Cast(vRow_, row, RoundMode::CAST_NONE, hiddenSize_);
+            PipeBarrier<PIPE_V>();
+            FreeInRow(row);
+            row = CopyInRowSync(expertAddendGm_, offset);
             Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
             PipeBarrier<PIPE_V>();
+            FreeInRow(row);
+            Add(vRow_, vRow_, outFp32_, hiddenSize_);
+            PipeBarrier<PIPE_V>();
+            // Keep the rounding that the standalone MoE Add performed.
+            Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
+            PipeBarrier<PIPE_V>();
+            Cast(outFp32_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
+            row = CopyInRowSync(prefixSumGm_, offset);
+            Cast(vRow_, row, RoundMode::CAST_NONE, hiddenSize_);
+            PipeBarrier<PIPE_V>();
+            FreeInRow(row);
             Add(vRow_, vRow_, outFp32_, hiddenSize_);
             PipeBarrier<PIPE_V>();
             Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
             PipeBarrier<PIPE_V>();
+        } else {
+            CopyInRowEnqueue(prefixSumGm_, offset);
+            if (fuseAdd_) {
+                CopyInRowEnqueue(addendGm_, offset);
+            }
+            LocalTensor<D_IN> row = CopyInRowDeQue();
+            CopyB16Row(fusedPrefix_, row);
             FreeInRow(row);
+            if (fuseAdd_) {
+                row = CopyInRowDeQue();
+                // Preserve the BF16 rounding boundary after the FP32 addition.
+                Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
+                Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
+                PipeBarrier<PIPE_V>();
+                Add(vRow_, vRow_, outFp32_, hiddenSize_);
+                PipeBarrier<PIPE_V>();
+                Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
+                PipeBarrier<PIPE_V>();
+                FreeInRow(row);
+            }
         }
         if (!fuseAdd_ && tiling_->blockWriteIdx < 0) {
             return;
@@ -514,6 +543,7 @@ private:
     GlobalTensor<float> invRmsGm_;
     GlobalTensor<float> probsGm_;
     GlobalTensor<D_IN> addendGm_;
+    GlobalTensor<D_IN> expertAddendGm_;
     GlobalTensor<D_IN> prefixOutGm_;
     GlobalTensor<D_IN> outputNormGm_;
     GlobalTensor<D_IN> materializedGm_;

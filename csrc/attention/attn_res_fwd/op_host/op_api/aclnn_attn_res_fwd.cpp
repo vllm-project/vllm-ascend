@@ -33,42 +33,42 @@ OP_TYPE_REGISTER(AttnResFwd);
 aclnnStatus AttnResFwd(
     const aclTensor *prefix, const aclTensor *blocks, const aclTensor *proj,
     const aclTensor *norm, const aclTensor *addend, const aclTensor *outputNorm,
+    const aclTensor *expertAddend,
     double eps, int64_t validBlocks, int64_t blockTokenStride, int64_t blockWriteIdx,
     double outputNormEps, bool saveMaterialized, bool mix, bool fuseAdd, bool optimizePrefill,
     aclTensor *output, aclTensor *prefixOut, aclTensor *materialized, aclOpExecutor *executor)
 {
-    L0_DFX(AttnResFwd, prefix, blocks, proj, norm, addend, outputNorm, eps, validBlocks,
+    const aclTensor *expertInput = expertAddend ? expertAddend : prefix;
+    L0_DFX(AttnResFwd, prefix, blocks, proj, norm, addend, outputNorm, expertInput, eps, validBlocks,
            blockTokenStride, blockWriteIdx, outputNormEps, saveMaterialized, mix,
            fuseAdd, optimizePrefill, output, prefixOut, materialized);
     return ADD_TO_LAUNCHER_LIST_AICORE(AttnResFwd,
-        OP_INPUT(prefix, blocks, proj, norm, addend, outputNorm),
+        OP_INPUT(prefix, blocks, proj, norm, addend, outputNorm, expertInput),
         OP_OUTPUT(output, prefixOut, materialized),
         OP_ATTR(static_cast<float>(eps), false, validBlocks, blockTokenStride,
                 blockWriteIdx, static_cast<float>(outputNormEps), saveMaterialized,
-                mix, fuseAdd, optimizePrefill));
+                mix, fuseAdd, optimizePrefill, expertAddend != nullptr));
 }
 } // namespace l0op
 
-extern "C" aclnnStatus aclnnAttnResFwdGetWorkspaceSize(
+namespace {
+aclnnStatus GetWorkspaceSize(
     const aclTensor *prefix, const aclTensor *blocks, const aclTensor *proj,
     const aclTensor *norm, const aclTensor *addend, const aclTensor *outputNorm,
+    const aclTensor *expertAddend,
     double eps, int64_t validBlocks, int64_t blockTokenStride, int64_t blockWriteIdx,
     double outputNormEps, bool saveMaterialized, bool mix, bool fuseAdd, bool optimizePrefill,
     aclTensor *output, aclTensor *prefixOut, aclTensor *materialized,
     uint64_t *workspaceSize, aclOpExecutor **executor)
 {
-    L2_DFX_PHASE_1(aclnnAttnResFwd,
-        DFX_IN(prefix, blocks, proj, norm, addend, outputNorm, eps, validBlocks,
-               blockTokenStride, blockWriteIdx, outputNormEps, saveMaterialized,
-               mix, fuseAdd, optimizePrefill),
-        DFX_OUT(output, prefixOut, materialized));
     if (!prefix || !blocks || !proj || !norm || !addend || !outputNorm ||
         !output || !prefixOut || !materialized || !workspaceSize || !executor ||
+        (expertAddend != nullptr && !fuseAdd) ||
         !AttnResFwd::IsValidNormEpsilon(eps) || !AttnResFwd::IsValidNormEpsilon(outputNormEps, true)) {
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclTensor *tensors[] = {prefix, blocks, proj, norm, addend, outputNorm,
-                                   output, prefixOut, materialized};
+                                 output, prefixOut, materialized, expertAddend ? expertAddend : prefix};
     for (const auto *tensor : tensors) {
         if (tensor->GetDataType() != DataType::DT_BF16) {
             return ACLNN_ERR_PARAM_INVALID;
@@ -91,7 +91,7 @@ extern "C" aclnnStatus aclnnAttnResFwdGetWorkspaceSize(
     };
     const auto &outputNormShape = outputNorm->GetViewShape();
     if (!samePrefixShape(output) || !samePrefixShape(prefixOut) || !samePrefixShape(materialized) ||
-        (fuseAdd && !samePrefixShape(addend)) ||
+        (fuseAdd && !samePrefixShape(addend)) || (expertAddend && !samePrefixShape(expertAddend)) ||
         (outputNormEps > 0 && (outputNormShape.GetDimNum() != 1 ||
                               outputNormShape.GetDim(0) != prefixShape.GetDim(1)))) {
         return ACLNN_ERR_PARAM_INVALID;
@@ -102,7 +102,8 @@ extern "C" aclnnStatus aclnnAttnResFwdGetWorkspaceSize(
         bankStrides[2] != 1 || bankStrides[1] != prefixShape.GetDim(1) || bankStrides[0] != blockTokenStride ||
         !HasContiguousView(prefix) || !HasContiguousView(proj) || !HasContiguousView(norm) ||
         !HasContiguousView(output) || !HasContiguousView(prefixOut) || !HasContiguousView(materialized) ||
-        (fuseAdd && !HasContiguousView(addend)) || (outputNormEps > 0 && !HasContiguousView(outputNorm))) {
+        (fuseAdd && !HasContiguousView(addend)) || (expertAddend && !HasContiguousView(expertAddend)) ||
+        (outputNormEps > 0 && !HasContiguousView(outputNorm))) {
         return ACLNN_ERR_PARAM_INVALID;
     }
     // Match the existing AttnRes ACLNN entry: external tensors carry their
@@ -119,7 +120,7 @@ extern "C" aclnnStatus aclnnAttnResFwdGetWorkspaceSize(
     }
     // The torch adapter validates contiguous rows. Pass the original bank to
     // the kernel; packing its valid prefix would add a launch after every RS.
-    auto ret = l0op::AttnResFwd(prefix, blocks, proj, norm, addend, outputNorm, eps,
+    auto ret = l0op::AttnResFwd(prefix, blocks, proj, norm, addend, outputNorm, expertAddend, eps,
         validBlocks, blockTokenStride, blockWriteIdx, outputNormEps, saveMaterialized,
         mix, fuseAdd, optimizePrefill, output, prefixOut, materialized, exec.get());
     if (ret != ACLNN_SUCCESS) return ret;
@@ -127,6 +128,53 @@ extern "C" aclnnStatus aclnnAttnResFwdGetWorkspaceSize(
     exec.ReleaseTo(executor);
     return ACLNN_SUCCESS;
 }
+} // namespace
+
+extern "C" aclnnStatus aclnnAttnResFwdGetWorkspaceSize(
+    const aclTensor *prefix, const aclTensor *blocks, const aclTensor *proj,
+    const aclTensor *norm, const aclTensor *addend, const aclTensor *outputNorm,
+    double eps, int64_t validBlocks, int64_t blockTokenStride, int64_t blockWriteIdx,
+    double outputNormEps, bool saveMaterialized, bool mix, bool fuseAdd, bool optimizePrefill,
+    aclTensor *output, aclTensor *prefixOut, aclTensor *materialized,
+    uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    L2_DFX_PHASE_1(aclnnAttnResFwd,
+        DFX_IN(prefix, blocks, proj, norm, addend, outputNorm, eps, validBlocks,
+               blockTokenStride, blockWriteIdx, outputNormEps, saveMaterialized,
+               mix, fuseAdd, optimizePrefill),
+        DFX_OUT(output, prefixOut, materialized));
+    return GetWorkspaceSize(prefix, blocks, proj, norm, addend, outputNorm, nullptr, eps,
+        validBlocks, blockTokenStride, blockWriteIdx, outputNormEps, saveMaterialized,
+        mix, fuseAdd, optimizePrefill, output, prefixOut, materialized, workspaceSize, executor);
+}
+
+extern "C" aclnnStatus aclnnAttnResFwdWithExpertAddGetWorkspaceSize(
+    const aclTensor *prefix, const aclTensor *blocks, const aclTensor *proj,
+    const aclTensor *norm, const aclTensor *addend, const aclTensor *outputNorm,
+    const aclTensor *expertAddend,
+    double eps, int64_t validBlocks, int64_t blockTokenStride, int64_t blockWriteIdx,
+    double outputNormEps, bool saveMaterialized, bool mix, bool fuseAdd, bool optimizePrefill,
+    aclTensor *output, aclTensor *prefixOut, aclTensor *materialized,
+    uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    L2_DFX_PHASE_1(aclnnAttnResFwdWithExpertAdd,
+        DFX_IN(prefix, blocks, proj, norm, addend, outputNorm, expertAddend, eps, validBlocks,
+               blockTokenStride, blockWriteIdx, outputNormEps, saveMaterialized,
+               mix, fuseAdd, optimizePrefill),
+        DFX_OUT(output, prefixOut, materialized));
+    if (expertAddend == nullptr) return ACLNN_ERR_PARAM_INVALID;
+    return GetWorkspaceSize(prefix, blocks, proj, norm, addend, outputNorm, expertAddend, eps,
+        validBlocks, blockTokenStride, blockWriteIdx, outputNormEps, saveMaterialized,
+        mix, fuseAdd, optimizePrefill, output, prefixOut, materialized, workspaceSize, executor);
+}
+
+extern "C" aclnnStatus aclnnAttnResFwdWithExpertAdd(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnAttnResFwdWithExpertAdd);
+    return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+}
+
 extern "C" aclnnStatus aclnnAttnResFwd(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
