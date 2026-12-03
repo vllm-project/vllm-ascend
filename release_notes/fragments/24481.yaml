@@ -1,0 +1,6 @@
+pr: 24481
+entries:
+  - category: performance
+    text: DeepSeek V4.1 on Ascend 950 can use one BF16 GEMM for the C2 score and KV projections in the supported 256-row path with enable_deepgemm_c2_projection.
+    model: DeepSeek V4.1
+    hardware: [A5]
