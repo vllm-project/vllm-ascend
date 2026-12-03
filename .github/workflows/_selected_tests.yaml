@@ -374,37 +374,37 @@ jobs:
           set -u
 
           build_dir=$(mktemp -d "$RUNNER_TEMP/xlite-torch214.XXXXXX")
-          git clone --depth 1 --branch 0.2.0rc5 https://gitcode.com/openeuler/GVirt.git "$build_dir/source"
-          test "$(git -C "$build_dir/source" rev-parse HEAD)" = 4cbf60df29fa6bdcdbca171f5ece2443b6ddefdd
-          uv pip install build 'cmake>=3.22.0' 'pybind11>=3.0.0' 'setuptools>=64.0.0,<82.0.0' 'setuptools-scm>=8.0.0'
+          git clone --depth 1 --branch 0.2.0rc7 https://gitcode.com/openeuler/GVirt.git "$build_dir/source"
+          test "$(git -C "$build_dir/source" rev-parse HEAD)" = 35dcafa8318483ff9488d359d4abdb95817a7f89
+          uv pip install build 'cmake>=3.26.0' 'setuptools>=64.0.0,<82.0.0' 'setuptools-scm>=10.0.0'
 
           python3 - "$build_dir/source/xlite" <<'PY'
           import sys
           from pathlib import Path
 
-          root = Path(sys.argv[1])
-          edits = (
-              ('pyproject.toml', 'torch>=2.5.1,<=2.10.0', 'torch==2.14.0+cpu', 1),
-              ('CMakeLists.txt', '-std=c++17', '-std=c++20', 2),
-              ('setup.py', 'str(build_temp), "-j"]', 'str(build_temp), "-j", "8"]', 1),
-              ('csrc/ascend.h', 'ACL_ERROR_NONE', 'ACL_SUCCESS', 2),
-              ('csrc/base.cpp', 'ACL_ERROR_NONE', 'ACL_SUCCESS', 3),
-          )
-          for name, old, new, expected in edits:
-              path = root / name
-              source = path.read_text(encoding='utf-8')
-              if source.count(old) != expected:
-                  raise SystemExit(f'Unexpected XLite build input in {name}')
-              path.write_text(source.replace(old, new), encoding='utf-8')
+          path = Path(sys.argv[1]) / 'CMakeLists.txt'
+          source = path.read_text(encoding='utf-8')
+          if source.count('-std=c++17') != 2:
+              raise SystemExit('Unexpected XLite C++ standard flags')
+          path.write_text(source.replace('-std=c++17', '-std=c++20'), encoding='utf-8')
           PY
 
-          SETUPTOOLS_SCM_PRETEND_VERSION=0.2.0rc5 python3 -m build --wheel --no-isolation \
+          MAX_JOBS=8 SETUPTOOLS_SCM_PRETEND_VERSION=0.2.0rc7 python3 -m build --wheel --no-isolation \
             --outdir "$build_dir/dist" "$build_dir/source/xlite"
-          wheels=("$build_dir"/dist/xlite-0.2.0rc5-*.whl)
+          wheels=("$build_dir"/dist/xlite-0.2.0rc7-*.whl)
           test "${#wheels[@]}" -eq 1
           test -f "${wheels[0]}"
           uv pip install --no-deps --reinstall "${wheels[0]}"
-          python3 -c 'import torch; import torch_npu; from xlite._C import Model; print(torch.__version__, Model)'
+          python3 - <<'PY'
+          from importlib.metadata import version
+
+          import torch
+          import torch_npu
+          from xlite._C import Model
+
+          assert version("xlite") == "0.2.0rc7", version("xlite")
+          print(version("xlite"), torch.__version__, torch_npu.__version__, Model)
+          PY
 
       - name: Install FLA NPU for selected tests
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' || matrix.group.npu_type == 'a5' }}
