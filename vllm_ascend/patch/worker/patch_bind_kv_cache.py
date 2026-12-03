@@ -3,10 +3,12 @@ from collections.abc import Sequence
 import torch
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 from vllm.v1.worker.utils import defaultdict, extract_layer_index
 
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+from vllm_ascend.core.kv_cache_compat import (
+    KVCacheGroupSpec,
+)
 from vllm_ascend.models.step5.sparse_attention import AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer
 
 
@@ -70,12 +72,14 @@ def bind_kv_cache_to_layers(
     matching the Ascend bind_kv_cache patch above.
     """
     unpacking_layers = (DeepseekV41CacheLayer, AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer)
+    has_hisparse = any(getattr(layer, "hisparse_cache", None) is not None for layer in forward_context.values())
     for layer_name, kv_cache in kv_caches.items():
         layer = forward_context[layer_name]
         if isinstance(layer, unpacking_layers):
             layer.bind_kv_cache(kv_cache)
         elif (
-            isinstance(layer, MambaBase)
+            has_hisparse
+            and isinstance(layer, MambaBase)
             and isinstance(kv_cache, torch.Tensor)
             and kv_cache.dtype == torch.int8
             and kv_cache.ndim == 4

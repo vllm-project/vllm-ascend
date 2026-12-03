@@ -45,7 +45,9 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
 )
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
+    _using_kv_store,
 )
+from vllm_ascend.utils import vllm_version_is
 
 _EXPECTED_PARAMETERS = (
     "self",
@@ -104,6 +106,11 @@ def _mamba_block_aligned_split(
     local_pooled_hisparse = getattr(
         kv_transfer_config, "kv_connector", None
     ) == "HiSparseConnector" and supports_pooled_hisparse(self.vllm_config)
+    legacy_scheduler = vllm_version_is("0.34.0")
+    if not legacy_scheduler and not local_pooled_hisparse:
+        return _original_mamba_block_aligned_split(
+            self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
+        )
     # Extra verifier or asynchronous output rows need an unsplit window.
     # Ordinary prefills must still stop at reusable checkpoints.
     num_computed_tokens = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
@@ -129,8 +136,11 @@ def _mamba_block_aligned_split(
             block_size = self.block_size
             last_cache_position = request.num_tokens - request.num_tokens % block_size
             # Pooled HiSparse mirrors local prefill pages across the final checkpoint.
-            if self.use_eagle and not local_pooled_hisparse and not _skips_eagle_block_drop(kv_transfer_config):
+            if not local_pooled_hisparse and self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
                 last_cache_position = max(last_cache_position - block_size, 0)
+            if not legacy_scheduler and (offset := num_computed_tokens % block_size):
+                # Native Core must publish the first checkpoint after a short chunk.
+                num_new_tokens = min(num_new_tokens, block_size - offset)
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
@@ -138,9 +148,19 @@ def _mamba_block_aligned_split(
                     num_new_tokens = chunked_tokens
             elif num_computed_tokens < last_cache_position < scheduled_end:
                 num_new_tokens = last_cache_position - num_computed_tokens
+
+            # AscendStore looks up complete, verified prompt pages for a
+            # sparse-index hybrid. The speculative scheduler can stop one
+            # page earlier, then skip over the pool's replay boundary. End
+            # an ordinary prefill chunk there to materialize the actual
+            # recurrent checkpoint before its scratch slot is relocated.
+            if getattr(kv_transfer_config, "kv_role", None) == "kv_both" and _using_kv_store(self.vllm_config):
+                replay_boundary = max(request.num_prompt_tokens - 1, 0) // block_size * block_size
+                if num_computed_tokens < replay_boundary < num_computed_tokens + num_new_tokens:
+                    num_new_tokens = replay_boundary - num_computed_tokens
         return num_new_tokens
 
-    if not _skips_eagle_block_drop(kv_transfer_config):
+    if not legacy_scheduler or not _skips_eagle_block_drop(kv_transfer_config):
         return _original_mamba_block_aligned_split(
             self,
             request,

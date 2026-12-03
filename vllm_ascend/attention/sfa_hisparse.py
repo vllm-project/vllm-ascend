@@ -28,6 +28,8 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops, supports_pooled_hisparse
+from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
+from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.hisparse.flash_compat import install_flash_layer_view_bounds
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
@@ -63,12 +65,11 @@ def finish_hisparse_kv_update(cache, metadata) -> None:
     # Core finish_kv_update uses local query metadata; PCP mirror submission
     # must use gathered writes, which can include prefill from another rank.
     # Core exposes no backend hook to override this submission policy.
-    has_prefill = getattr(metadata, "hisparse_write_has_prefill", None)
-    if has_prefill is None:
+    if getattr(metadata, "hisparse_num_write_tokens", None) is None:
         cache.finish_kv_update()
     elif (
         not cache.dummy_batch
-        and has_prefill
+        and metadata.pcp_has_global_prefill
         and cache.submit_layer_mirror is not None
         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
     ):
@@ -544,7 +545,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         binding/graph geometry; Prefill retains current device writes. Neither
         path introduces a Host read or a new stream/event policy.
         """
-        from vllm_ascend.hisparse.c8 import c8_storage_view, compact_c8_indices, map_c8_physical_indices
+        from vllm_ascend.hisparse.c8 import compact_c8_indices, map_c8_physical_indices
 
         query_ends, key_length = self._c8_length_workspace() if lengths is None else lengths
         scale = self.scale
@@ -735,8 +736,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         if (
             not self.enable_sparse_sfa_c8
-            or self.c8_cache_dtype != torch.float8_e4m3fn
             or self.qk_rope_head_dim != 0
+            or self.c8_cache_dtype != torch.float8_e4m3fn
             or metadata.hisparse_for_capture
             or not cache.all_context_pages_resident
             or cache.dummy_batch
@@ -780,17 +781,46 @@ class AscendHiSparseImpl(AscendSFAImpl):
             block_table=table,
         )
 
-    def _try_c8_resident_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
+    def _can_use_paged_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths) -> bool:
+        num_prefill_tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
+        if self.qk_rope_head_dim:
+            valid_rows = query_rope is not None and min(
+                query.shape[0], query_rope.shape[0], logical_topk.shape[0]
+            ) >= num_prefill_tokens
+        else:
+            # The NoPE fast path is qualified only without padded prefill rows.
+            valid_rows = query.shape[0] == logical_topk.shape[0] == num_prefill_tokens
+        return (
+            not metadata.hisparse_for_capture
+            and num_prefill_tokens > 0
+            and metadata.num_reqs == metadata.num_decodes + metadata.num_prefills
+            and valid_rows
+            and query_ends.shape == key_lengths.shape == (metadata.num_reqs,)
+        )
+
+    def _run_paged_prefill(
+        self, query, query_rope, logical_topk, metadata, query_ends, key_lengths, kv_cache, block_table
+    ):
         num_decodes = metadata.num_decodes
         num_decode_tokens = metadata.num_decode_tokens
         num_prefill_tokens = metadata.num_actual_tokens - num_decode_tokens
-        if (
-            not self.enable_sparse_sfa_c8
-            or metadata.hisparse_for_capture
-            or (query_rope is None and self.qk_rope_head_dim)
-            or num_prefill_tokens <= 0
-            or metadata.num_reqs != num_decodes + metadata.num_prefills
-            or not (query.shape[0] == logical_topk.shape[0] == num_prefill_tokens)
+        if num_decodes:
+            query_ends = query_ends[num_decodes:] - num_decode_tokens
+            key_lengths = key_lengths[num_decodes:]
+        return super()._execute_sparse_flash_attention_process(
+            query[:num_prefill_tokens],
+            query_rope[:num_prefill_tokens] if query_rope is not None else None,
+            kv_cache,
+            logical_topk[:num_prefill_tokens].unsqueeze(1),
+            metadata,
+            query_ends,
+            key_lengths,
+            block_table=block_table,
+        )
+
+    def _try_c8_resident_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
+        if not self.enable_sparse_sfa_c8 or not self._can_use_paged_prefill(
+            query, query_rope, logical_topk, metadata, query_ends, key_lengths
         ):
             return None
         cache = self.hisparse_cache
@@ -804,36 +834,40 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or cache.block_table is None
             or state_indices is None
             or state_indices.numel() < metadata.num_reqs
-            or query_ends.shape != (metadata.num_reqs,)
-            or key_lengths.shape != (metadata.num_reqs,)
-        ):
-            return None
-        if (
-            get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
             or torch.npu.is_current_stream_capturing()
         ):
             return None
 
-        paged = self._resident_c8_paged_view()
-        if paged is None:
+        # Read the exact layer's live Resident table after the connector updates
+        # it. Reinterpret the HMA-strided C8 slab as sub-pages of size
+        # gcd(stride_rows, block_size) so PA_BSND reads it directly with 0 copy.
+        try:
+            flat_view, block, stride_rows, _ = c8_storage_view(view.cache)
+        except ValueError:
             return None
-        storage, page_stride = paged
-        table = cache.block_table.index_select(0, state_indices[num_decodes : metadata.num_reqs].to(torch.long))
-        table.clamp_min_(0).mul_(page_stride)
-        if num_decodes:
-            query_ends = query_ends[num_decodes:] - num_decode_tokens
-            key_lengths = key_lengths[num_decodes:]
-        output = super()._execute_sparse_flash_attention_process(
-            query,
-            query_rope,
-            (storage.unsqueeze(2),),
-            logical_topk.unsqueeze(1),
-            metadata,
-            query_ends,
-            key_lengths,
-            block_table=table,
+        pa_block_size = math.gcd(stride_rows, block)
+        if pa_block_size % PA_BLOCK_ALIGNMENT or (not self.qk_rope_head_dim and pa_block_size != block):
+            return None
+        sub_pages = block // pa_block_size
+        page_stride = stride_rows // pa_block_size
+        storage = flat_view.view(-1, pa_block_size, 1, self.sfa_qsfa_packed_kv_head_dim)
+
+        num_decodes = metadata.num_decodes
+        prefill_states = state_indices[num_decodes : metadata.num_reqs].clamp_min(0).to(torch.long)
+        table = cache.block_table.index_select(0, prefill_states).clamp_min_(0).mul_(page_stride)
+        if sub_pages > 1:
+            offsets = torch.arange(sub_pages, device=table.device, dtype=table.dtype)
+            table = (table.unsqueeze(-1) + offsets).flatten(1)
+        output = self._run_paged_prefill(
+            query, query_rope, logical_topk, metadata, query_ends, key_lengths, (storage,), table
         )
-        logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
+        logger.info_once(
+            "[hisparse] Resident paged Prefill active: mixed=%s, pa_block_size=%d",
+            bool(num_decodes),
+            pa_block_size,
+            scope="process",
+        )
         return output
 
     def _execute_sparse_flash_attention_process(
@@ -900,27 +934,37 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
             query_rope = q_pe[num_decode:] if q_pe is not None else None
-            prefill_output = self._try_c8_resident_prefill(
-                query, query_rope, logical[num_decode:], metadata, actual_seq_lengths_query, actual_seq_lengths_key
-            )
+            selected = logical[num_decode:]
+            prefill_args = (query, query_rope, selected, metadata, actual_seq_lengths_query, actual_seq_lengths_key)
+            prefill_output = self._try_c8_resident_prefill(*prefill_args)
             if prefill_output is None:
                 host = cache.runtime.host_cache
                 host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
                 staged, staged_table, req_ids = self.index_group.stage_prefill_rows(
                     self.index_group_index, host, metadata
                 )
-                selected = logical[num_decode:]
-                nonnegative = selected.clamp_min(0)
-                block_ids = nonnegative.to(torch.int64) // metadata.block_size
-                if metadata.num_actual_tokens < logical.shape[0]:
-                    # Padded rows have had their logical TopK masked. Use a valid
-                    # row even when rebasing request IDs made the padding negative.
-                    req_ids = req_ids.clamp_min(0)
-                request_tables = staged_table[req_ids.to(torch.int64)]
-                physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
-                physical = physical + nonnegative % metadata.block_size
-                physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
-                prefill_output = self._attention_physical(query, query_rope, staged, physical)
+                if (
+                    self.qk_rope_head_dim
+                    and staged.shape[1] % PA_BLOCK_ALIGNMENT == 0
+                    and self._can_use_paged_prefill(*prefill_args)
+                ):
+                    if self.enable_sparse_sfa_c8:
+                        staged_kv: tuple[torch.Tensor, ...] = (staged.unsqueeze(2),)
+                    else:
+                        latent, rope = staged.unsqueeze(2).split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
+                        staged_kv = (latent.contiguous(), rope.contiguous())
+                    prefill_output = self._run_paged_prefill(*prefill_args, staged_kv, staged_table)
+                else:
+                    nonnegative = selected.clamp_min(0)
+                    block_ids = nonnegative.to(torch.int64) // metadata.block_size
+                    if metadata.num_actual_tokens < logical.shape[0]:
+                        # Padded rows have masked TopK and may have negative request IDs.
+                        req_ids = req_ids.clamp_min(0)
+                    request_tables = staged_table[req_ids.to(torch.int64)]
+                    physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+                    physical = physical + nonnegative % metadata.block_size
+                    physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+                    prefill_output = self._attention_physical(query, query_rope, staged, physical)
             outputs.append(prefill_output)
         if not outputs:
             return torch.zeros_like(ql_nope)

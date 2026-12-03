@@ -12,20 +12,49 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
-    HiSparseHotSpec,
-    HiSparseResidentSpec,
     KVCacheGroupRole,
-    KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
-    UniformTypeKVCacheSpecs,
-    iter_layer_specs,
 )
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse import require_hybrid_hisparse_core
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+
+    _DERIVED_PAGE_SPECS: tuple[type[KVCacheSpec], ...] = (HiSparseHotSpec, HiSparseResidentSpec)
+else:
+    from vllm.v1.kv_cache_interface import HiSparsePageSpec, KVCacheGroup
+
+    _DERIVED_PAGE_SPECS = (HiSparsePageSpec,)
+
+
+def get_hisparse_layer_specs(layer_configs) -> dict[str, KVCacheSpec]:
+    if vllm_version_is("0.34.0"):
+        return layer_configs
+    return {name: layer_config.spec for name, layer_config in layer_configs.items()}
+
+
+def _make_recurrent_groups(layer_configs, layer_names):
+    if vllm_version_is("0.34.0"):
+        return kv_cache_planning.create_kv_cache_group_specs(layer_configs, layer_names)
+    # Native Core stores recurrent policy separately from tensor geometry.
+    return [
+        KVCacheGroup.from_layers(bucket)
+        for names in layer_names
+        for bucket in kv_cache_planning._bucket_layers({name: layer_configs[name] for name in names})
+    ]
+
+
+def _has_draft_cache(layer_config) -> bool:
+    if vllm_version_is("0.34.0"):
+        return layer_config.is_draft or (isinstance(layer_config, MambaSpec) and layer_config.num_speculative_blocks)
+    return layer_config.is_draft or bool(getattr(layer_config.manager_config.params, "num_speculative_blocks", 0))
 
 
 def _is_native_indexer(spec: KVCacheSpec) -> bool:
@@ -47,52 +76,47 @@ def has_hybrid_sfa_hisparse_specs(specs: Collection[KVCacheSpec]) -> bool:
 
 def has_hybrid_sfa_hisparse_groups(groups: list[KVCacheGroupSpec]) -> bool:
     """Recognize recurrent state with a native HiSparse indexer in the device pool."""
-    return any(isinstance(group.kv_cache_spec, MambaSpec) for group in groups) and any(
+    has_recurrent = any(
+        isinstance(spec, MambaSpec) for group in groups for spec in get_group_layer_layouts(group).values()
+    )
+    return has_recurrent and any(
         group.role is KVCacheGroupRole.HISPARSE_INDEXER
-        and all(_is_native_indexer(spec) for spec in iter_layer_specs(group.kv_cache_spec))
+        and all(_is_native_indexer(spec) for spec in get_group_layer_layouts(group).values())
         for group in groups
     )
 
 
-def get_hybrid_sfa_hisparse_groups(
-    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
-) -> list[KVCacheGroupSpec] | None:
+def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layer_configs) -> list[KVCacheGroupSpec] | None:
     """Give native indexers one manager block per kernel page beside recurrent groups."""
     attention_config = getattr(vllm_config, "attention_config", None)
     if getattr(attention_config, "hisparse_config", None) is None:
         return None
 
-    specs = kv_cache_spec.values()
-    if not has_hybrid_sfa_hisparse_specs(specs):
+    specs = get_hisparse_layer_specs(layer_configs)
+    if not has_hybrid_sfa_hisparse_specs(specs.values()):
         return None
 
     require_hybrid_hisparse_core()
-    if vllm_config.speculative_config is not None or any(
-        spec.is_draft or (isinstance(spec, MambaSpec) and spec.num_speculative_blocks) for spec in specs
-    ):
+    if vllm_config.speculative_config is not None or any(_has_draft_cache(config) for config in layer_configs.values()):
         raise ValueError("Ascend hybrid SFA HiSparse does not support speculative decoding or draft caches.")
 
-    sparse_specs: dict[str, KVCacheSpec] = {}
-    recurrent_specs: dict[str, KVCacheSpec] = {}
+    sparse_layers = {}
     names_by_spec: dict[MambaSpec, list[str]] = defaultdict(list)
-    for name, spec in kv_cache_spec.items():
+    for name, spec in specs.items():
         if isinstance(spec, MambaSpec):
-            recurrent_specs[name] = spec
             names_by_spec[spec].append(name)
         elif _is_native_indexer(spec) or _is_sparse_mla(spec):
-            sparse_specs[name] = spec
-        elif not isinstance(spec, (HiSparseResidentSpec, HiSparseHotSpec)):
+            sparse_layers[name] = layer_configs[name]
+        elif not isinstance(spec, _DERIVED_PAGE_SPECS):
             raise ValueError(f"Unsupported cache spec in Ascend hybrid SFA HiSparse: {name} ({type(spec).__name__}).")
 
     # Core uses regular groups to enlarge indexer manager blocks. Lay out
     # attention separately so the Ascend indexer keeps its native slot mapping.
-    sparse_groups = get_hisparse_kv_cache_groups(vllm_config, sparse_specs)
+    sparse_groups = get_hisparse_kv_cache_groups(vllm_config, sparse_layers)
     assert sparse_groups is not None
     device_groups = [group for group in sparse_groups if not group.host_resident]
     logical_row_bytes = max(
-        group.kv_cache_spec.page_size_bytes
-        * (1 if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs) else len(group.layer_names))
-        for group in device_groups
+        sum(spec.page_size_bytes for spec in get_group_layer_layouts(group).values()) for group in device_groups
     )
 
     def make_groups(row_bytes: int) -> list[KVCacheGroupSpec]:
@@ -101,7 +125,7 @@ def get_hybrid_sfa_hisparse_groups(
             layers_per_group = max(1, row_bytes // spec.page_size_bytes)
             group_count = cdiv(len(names), layers_per_group)
             recurrent_layers.extend(names[index::group_count] for index in range(group_count))
-        return sparse_groups + kv_cache_planning.create_kv_cache_group_specs(recurrent_specs, recurrent_layers)
+        return sparse_groups + _make_recurrent_groups(layer_configs, recurrent_layers)
 
     # Once the backend layout is known, the aligned stride may fit more
     # state layers per block.
@@ -170,10 +194,9 @@ def group_interleaved_mamba_layers(
     return [sorted_mamba_names[offset::max_run_length] for offset in range(max_run_length)]
 
 
-def regroup_pooled_hisparse_kda(
-    kv_cache_spec: dict[str, KVCacheSpec], groups: list[KVCacheGroupSpec]
-) -> list[KVCacheGroupSpec]:
+def regroup_pooled_hisparse_kda(layer_configs, groups: list[KVCacheGroupSpec]) -> list[KVCacheGroupSpec]:
     """Split pooled HiSparse KDA groups to bound the physical cache pitch."""
+    kv_cache_spec = get_hisparse_layer_specs(layer_configs)
     mamba_specs = {name: spec for name, spec in kv_cache_spec.items() if isinstance(spec, MambaSpec)}
     if not mamba_specs:
         return groups
@@ -186,7 +209,7 @@ def regroup_pooled_hisparse_kda(
         for names in native_groups
         for start in range(0, len(names), max_layers_per_group)
     ]
-    kda_groups = kv_cache_planning.create_kv_cache_group_specs(mamba_specs, split_groups)
+    kda_groups = _make_recurrent_groups(layer_configs, split_groups)
     # Other groups retain their block tables and logical page sizes. Core
     # materializes the finished group list with the new aligned slab stride.
     other_groups = [group for group in groups if all(name not in mamba_specs for name in group.layer_names)]

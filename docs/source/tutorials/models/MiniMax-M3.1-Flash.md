@@ -188,7 +188,7 @@ For text-only deployment, `--limit-mm-per-prompt` can be omitted. For multimodal
 
 ### 5.1 Single-Node Online Deployment
 
-Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W8A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#speculating-using-dspark), which generates draft tokens and verifies them with the target model.
+Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W8A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#dspark), which generates draft tokens and verifies them with the target model.
 
 The examples enable graph execution for the target model on both platforms. A3 also enables DSpark draft graphs; 950DT products keep the draft eager. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration) for the platform-specific settings.
 
@@ -515,6 +515,10 @@ Both platforms use a 1P1D topology: one Prefill service on one host and one dist
 
 The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; 950DT Decode keeps the draft eager on both Decode nodes. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
+The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`).
+
+Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3 hardware.
+
 Start Prefill, D1, and D2 within a few seconds of each other, and start the proxy only after every engine prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy.
@@ -538,7 +542,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | max-num-scheduled-tokens | 32768 | vLLM default |
 | long-prefill-token-threshold | 32768 | vLLM default |
 | gpu-memory-utilization | 0.86 | 0.92 |
-| Execution mode | Eager | FULL_DECODE_ONLY |
+| Execution mode | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
 | HCCL_BUFFSIZE (MB) | 2048 | 1024 |
 
 **950DT products deployment configuration**
@@ -3431,7 +3435,7 @@ The examples explicitly enable FlashComm1 and seven-token DSpark. On 950DT produ
 
 #### 9.2.2 Workload-Specific Tuning
 
-Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#speculating-using-dspark).
+Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#dspark).
 
 #### 9.2.3 Tool-Assisted Tuning with msmodeling
 

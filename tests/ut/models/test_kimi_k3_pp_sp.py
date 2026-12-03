@@ -9,6 +9,7 @@ import logging
 import threading
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -723,8 +724,10 @@ def test_host_positions_after_rejection_or_chunk(
 
     class BaseStateRunner(SimpleNamespace):
         def postprocess_sampled(self, *args):
-            events.append("reject")
             self.req_states.num_computed_tokens.gpu[0] = 11
+            # Mirror the upstream post_update -> postprocess_state order.
+            self.model_state.postprocess_state(args[0], args[2], self.req_states.num_computed_tokens.gpu)
+            events.append("reject")
 
         def postprocess_num_computed_tokens(self, input_batch):
             events.append("advance")
@@ -734,11 +737,15 @@ def test_host_positions_after_rejection_or_chunk(
             events.append("copy")
             self.num_computed_tokens_cpu.copy_(self.req_states.num_computed_tokens.gpu)
 
-    namespace = {"BaseStateRunner": BaseStateRunner, "MambaHybridModelState": type("MambaHybridModelState", (), {})}
+    namespace = {
+        "BaseStateRunner": BaseStateRunner,
+        "MambaHybridModelState": type("MambaHybridModelState", (), {}),
+        "contextmanager": contextmanager,
+    }
     load_definitions("vllm_ascend/utils.py", {"is_deepseek_v41"}, namespace)
     load_definitions(
         "vllm_ascend/worker/v2/model_runner.py",
-        {"NPUModelRunner"},
+        {"NPUModelRunner", "early_num_computed_tokens_copy"},
         namespace,
         bases={"NPUModelRunner": "BaseStateRunner"},
         methods={
@@ -750,12 +757,14 @@ def test_host_positions_after_rejection_or_chunk(
             }
         },
     )
-    runner = namespace["NPUModelRunner"]()
+    runner_cls = namespace["NPUModelRunner"]
+    assert isinstance(runner_cls, type) and issubclass(runner_cls, BaseStateRunner)
+    runner = runner_cls()
     runner.speculative_config = None
     runner.speculator = object() if owns_speculator else None
     runner.use_pp = use_pp
     runner.is_last_pp_rank = not use_pp
-    runner.model_state = object()
+    runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
     runner.num_speculative_steps = num_speculative_steps
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
@@ -779,9 +788,14 @@ def test_host_positions_after_rejection_or_chunk(
     runner._update_seq_lens_cpu(scheduler, ["r"])
     needs_sync = owns_speculator or runner.sync_spec_pp_cpu_counts
     copies_count = runner.sync_spec_pp_cpu_counts if prefill_chunk else needs_sync
-    expected_events = ["advance" if prefill_chunk else "reject"]
-    if copies_count:
-        expected_events.append("copy")
+    if prefill_chunk:
+        expected_events = ["advance"]
+        if copies_count:
+            expected_events.append("copy")
+    else:
+        # The early D2H copy precedes the parent's post_update bookkeeping.
+        expected_events = ["copy"] if copies_count else []
+        expected_events.append("reject")
     if needs_sync:
         expected_events.append("wait")
     assert events == expected_events

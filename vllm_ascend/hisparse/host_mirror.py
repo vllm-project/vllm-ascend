@@ -228,12 +228,13 @@ class HostMirrorConnector:
             and input_batch is not None
             and attn_metadata is not None
             and not input_batch.has_prefill
-            and 0 < input_batch.num_tokens == input_batch.num_tokens_after_padding
+            and input_batch.num_tokens > 0
         )
         if (
             self._eligible_forward
             and self._defer_resident_decode_row_mirror
             and input_batch is not None
+            and input_batch.num_tokens == input_batch.num_tokens_after_padding
             and attn_metadata is not None
             and bool((input_batch.num_scheduled_tokens == HISPARSE_GROUPED_QUERY_LEN).all())
             and getattr(scheduler_output.kv_connector_metadata, "all_context_pages_resident", False)

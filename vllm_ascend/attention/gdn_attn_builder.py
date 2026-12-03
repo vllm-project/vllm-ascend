@@ -42,6 +42,7 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba.gdn_prepare import GroupedSpecGDN, prepare_gdn
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
@@ -405,6 +406,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
 
+    def _get_mamba_block_table(
+        self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
+    ) -> torch.Tensor:
+        if vllm_version_is("0.34.0"):
+            return mamba_get_block_table_tensor(block_table, seq_lens, self.kv_cache_spec, cache_mode)
+        return mamba_get_block_table_tensor(
+            block_table, seq_lens, self.kv_cache_spec, cache_mode == "align", self.num_speculative_blocks
+        )
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec) -> int | None:
         # Only adaptive verification advertises variable-length graph replay.
@@ -433,7 +443,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
             type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
-            and vllm_config.use_v2_model_runner
             # Checkpoint offsets are masked against each group's actual state pages.
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
@@ -444,7 +453,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._spec_state_view: torch.Tensor | None = None
         if self.supports_update_block_table:
             self.mamba_aligned_state_indices: torch.Tensor | None = None
-            # Lazy load for MRV2; MRV1 keeps its existing graph input path.
+            # Lazy load for MRV2 graph-state updates.
             from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 
             self.graph_state_updater = GDNGraphStateUpdater()
@@ -889,6 +898,19 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         padding = None if host_lengths is None else tuple(length == 0 for length in host_lengths[:graph_reqs].tolist())
         return (graph_reqs, actual_reqs, queries, drafts, padding, common.num_actual_tokens)
 
+    @staticmethod
+    def _attach_request_metadata(
+        metadata: GDNAttentionMetadata,
+        common: CommonAttentionMetadata,
+        spec_sequence_indices: torch.Tensor | None = None,
+        non_spec_sequence_indices: torch.Tensor | None = None,
+    ) -> None:
+        # Reused cache groups need the request lengths and any mixed-batch row map.
+        metadata.gdn_num_reqs = common.num_reqs
+        metadata.gdn_seq_lens = common.seq_lens
+        metadata.spec_sequence_indices = spec_sequence_indices
+        metadata.non_spec_sequence_indices = non_spec_sequence_indices
+
     def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
@@ -929,11 +951,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             block_table = (
                 aligned[:num_reqs]
                 if aligned is not None
-                else mamba_get_block_table_tensor(
+                else self._get_mamba_block_table(
                     common_attn_metadata.block_table_tensor[:num_reqs],
                     metadata.gdn_seq_lens,
-                    self.kv_cache_spec,
-                    self.vllm_config.cache_config.mamba_cache_mode,
+                    get_mamba_cache_mode(self.vllm_config.cache_config),
                 )
             )
             metadata.spec_state_indices_tensor = block_table[:, : self.num_spec + 1]
@@ -988,13 +1009,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         else:
             num_reqs = num_decode_draft_tokens_cpu.numel()
             spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
-            # Zero-draft adaptive rows still need the previous accepted state.
+            # Zero-draft decode rows still need the previous accepted state.
             torch.ge(num_decode_draft_tokens_cpu, 0, out=spec_sequence_masks_cpu)
             adaptive = bool(
                 self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
             )
-            if not adaptive and not torch.any(num_decode_draft_tokens_cpu > 0).item():
-                # Static graphs retain the native no-draft decode route.
+            if not adaptive and not runtime_batch and not torch.any(num_decode_draft_tokens_cpu > 0).item():
+                # Static graph capture uses one-token dummy rows without
+                # runtime request metadata; retain its native decode route.
                 spec_sequence_masks_cpu.zero_()
             num_spec_decodes = int(spec_sequence_masks_cpu.sum())
             if num_spec_decodes == 0:
@@ -1017,24 +1039,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 m, num_accepted_tokens, spec_sequence_masks_cpu, num_spec_decodes, graph_request_count, batch
             )
             if fused is not None:
-                # This path returns before the request-level fields below are
-                # attached, but ``update_block_table`` still needs them when a
-                # later cache group reuses this metadata.
-                fused.gdn_num_reqs = m.num_reqs
-                fused.gdn_seq_lens = m.seq_lens
                 # Pure speculative rows already form a prefix. Only a mixed
                 # batch needs row indices to rebind the next group's table.
                 if spec_sequence_masks_cpu is not None and (num_prefills or num_decodes):
                     spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
                         spec_sequence_masks_cpu, num_spec_decodes
                     )
-                fused.spec_sequence_indices = spec_sequence_indices
-                fused.non_spec_sequence_indices = non_spec_sequence_indices
+                self._attach_request_metadata(fused, m, spec_sequence_indices, non_spec_sequence_indices)
                 return fused
 
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
-        mamba_cache_mode = self.vllm_config.cache_config.mamba_cache_mode
+        mamba_cache_mode = get_mamba_cache_mode(self.vllm_config.cache_config)
         mamba_block_table = m.block_table_tensor
         # Restrict recurrent state lookup to real request rows.
         if mamba_cache_mode != "none" and mamba_block_table.shape[0] != m.seq_lens.shape[0]:
@@ -1042,16 +1058,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         aligned_indices = getattr(self, "mamba_aligned_state_indices", None)
         if aligned_indices is not None:
             block_table_tensor = aligned_indices[: m.num_reqs]
-        elif self.vllm_config.use_v2_model_runner and m.num_reqs == 0 and mamba_cache_mode == "align":
+        elif m.num_reqs == 0 and mamba_cache_mode == "align":
             # Match the helper's (0, state_slots) shape without device work.
-            block_table_tensor = mamba_block_table[:0, : 1 + self.kv_cache_spec.num_speculative_blocks]
-        else:
-            block_table_tensor = mamba_get_block_table_tensor(
-                mamba_block_table,
-                m.seq_lens,
-                self.kv_cache_spec,
-                mamba_cache_mode,
+            speculative_blocks = (
+                self.kv_cache_spec.num_speculative_blocks if vllm_version_is("0.34.0") else self.num_speculative_blocks
             )
+            block_table_tensor = mamba_block_table[:0, : 1 + speculative_blocks]
+        else:
+            block_table_tensor = self._get_mamba_block_table(mamba_block_table, m.seq_lens, mamba_cache_mode)
 
         non_spec_conv1d_cache_indices: torch.Tensor | None = None
         if spec_sequence_masks is not None:
@@ -1287,10 +1301,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.
-        attn_metadata.gdn_num_reqs = m.num_reqs
-        attn_metadata.gdn_seq_lens = m.seq_lens
-        attn_metadata.spec_sequence_indices = spec_sequence_indices
-        attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
+        self._attach_request_metadata(attn_metadata, m, spec_sequence_indices, non_spec_sequence_indices)
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs
@@ -1355,13 +1366,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             # Pass the full current table instead of rebuilding prefix views
             # for every cache group, and reuse only the captured output view.
             source = blk_table
-            if self.vllm_config.cache_config.mamba_cache_mode == "align":
+            if get_mamba_cache_mode(self.vllm_config.cache_config) == "align":
                 source = self.mamba_aligned_state_indices
                 if source is None:
                     # vLLM #58737 asserts block_table rows match seq_lens rows.
-                    source = mamba_get_block_table_tensor(
-                        blk_table[: m.gdn_seq_lens.shape[0]], m.gdn_seq_lens, self.kv_cache_spec, "align"
-                    )
+                    source = self._get_mamba_block_table(blk_table[: m.gdn_seq_lens.shape[0]], m.gdn_seq_lens, "align")
             graph_rows = m.spec_query_start_loc.size(0) - 1
             view = self._spec_state_view
             if (
@@ -1402,16 +1411,22 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # seq_lens has the same number of rows. Ascend's unpadded() keeps the
         # padded block-table rows, so on vLLM main pass only the real request
         # rows (same rule as build()).
-        if self.vllm_config.cache_config.mamba_cache_mode != "none" and block_table.shape[0] != m.gdn_seq_lens.shape[0]:
+        mamba_cache_mode = get_mamba_cache_mode(self.vllm_config.cache_config)
+        if mamba_cache_mode != "none" and block_table.shape[0] != m.gdn_seq_lens.shape[0]:
             block_table = block_table[: m.gdn_seq_lens.shape[0]]
-        if self.vllm_config.cache_config.mamba_cache_mode == "align":
+        if mamba_cache_mode == "align":
             aligned = self.mamba_aligned_state_indices
             if aligned is not None:
                 block_table = aligned[: m.gdn_num_reqs]
             elif m.gdn_num_reqs == 0:
-                block_table = block_table[:, : 1 + self.kv_cache_spec.num_speculative_blocks]
+                speculative_blocks = (
+                    self.kv_cache_spec.num_speculative_blocks
+                    if vllm_version_is("0.34.0")
+                    else self.num_speculative_blocks
+                )
+                block_table = block_table[:, : 1 + speculative_blocks]
             else:
-                block_table = mamba_get_block_table_tensor(block_table, m.gdn_seq_lens, self.kv_cache_spec, "align")
+                block_table = self._get_mamba_block_table(block_table, m.gdn_seq_lens, "align")
         spec_indices = non_spec_indices = prefill_indices = conv_cache_indices = None
         if m.spec_sequence_masks is None:
             non_spec_indices = block_table[:, 0]
@@ -1666,8 +1681,12 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         # Request validation and phase classification have already run in build.
         if (
             self._spec_conv_indices is None
-            or self.vllm_config.cache_config.mamba_cache_mode != "align"
+            or get_mamba_cache_mode(self.vllm_config.cache_config) != "align"
             or (num_spec_decodes > 0 and self.kv_cache_spec.num_speculative_blocks < self.num_spec)
+            if vllm_version_is("0.34.0")
+            else self._spec_conv_indices is None
+            or get_mamba_cache_mode(self.vllm_config.cache_config) != "align"
+            or (num_spec_decodes > 0 and self.num_speculative_blocks < self.num_spec)
         ):
             return None
 
@@ -1858,6 +1877,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             common, accepted, None, common.num_reqs, common.num_reqs, batch, grouped_spec
         )
         if metadata is not None:
+            self._attach_request_metadata(metadata, common)
             metadata.pcp_context = getattr(common, "pcp_context", None)
         return metadata
 

@@ -29,13 +29,9 @@
 # What's Patched and how it works:
 # --------------------------------
 # * platform/patch_flash_hisparse.py and the Flash HiSparse layer/worker adapters:
-#   Targets: Core cache budget, layer binding, row mirror and terminal spill.
-#   Why: The verified pin lacks compact layout bounds and resident-copy hooks.
-#   How: Use the compact budget and bound Flash attention views while keeping
-#        the arena backing. Defer only current rows of eligible Q6 steps.
-#        Keep terminal spill refs through all-rank ACK and Host publication.
-#   Related PR: https://github.com/vllm-project/vllm/pull/69247
-#   Future plan: Remove the adapters after the verified Core pin has all four changes.
+#   Use the compact pool budget and bind layer views into the original arena.
+#   Retain terminal spill pages through all-rank ACK and Host publication.
+#   Core tracking: https://github.com/vllm-project/vllm/pull/69247
 # --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
@@ -401,20 +397,19 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.single_type_kv_cache_manager.MambaManager`
 #    Why:
-#       1. Upstream hybrid prefix cache lookup does not support DCP.
+#       1. Keep the vLLM v0.34.0 compatibility lookup for replicated Mamba state.
 #       2. Upstream MambaManager#get_num_blocks_to_allocate give the
 #          wrong number of blocks when an external cache hit occurred
 #    How:
-#       1. Replace MambaManager with AscendMambaManager for prefix cache hit lookup
-#          on hybrid Mamba paths (logical mamba block_size when caching is enabled).
+#       1. Force the Mamba lookup DCP size to one on v0.34.0. On main, the
+#          native cache coordinator passes the Mamba manager's DCP size.
 #       2. Override the get_num_blocks_to_allocate method to fix the number of blocks
 #          when hitting the external cache and loading synchronously
 #    Related PR (if no, explain why):
 #       1. https://github.com/vllm-project/vllm/pull/40996
 #       2. https://github.com/vllm-project/vllm/pull/46892
 #    Future Plan:
-#       1. Remove this patch once the supported upstream revision includes
-#          hybrid prefix cache lookup for DCP.
+#       1. Remove the prefix lookup override when v0.34.0 support is dropped.
 #       2. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
 # ** 17. File: platform/patch_pp_mtp.py**
@@ -447,21 +442,17 @@
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper) plus MiniMax DSpark's Ascend config
-#       normalization and weight-header-derived quantization metadata.
+#       glm5_next_text wrapper).
 #    How：
-#       Route MiniMax DSpark drafts through `draft_hf_override`; otherwise call
-#       upstream `hf_config_override` first and apply the legacy normalizations
-#       on top.
+#       Call upstream `hf_config_override` first, then apply the remaining
+#       legacy checkpoint normalizations.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
-#       DSpark recognition and default checkpoint selection. No upstream PR
-#       covers the remaining legacy compatibility or Ascend weight-header
-#       quantization metadata.
+#       DSpark recognition and default checkpoint selection. The remaining
+#       changes provide legacy checkpoint compatibility.
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
-#       configs, upstream handles glm5_next_text MTP remapping, and Ascend can
-#       derive MiniMax metadata through a loader extension point.
+#       configs and upstream handles glm5_next_text MTP remapping.
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
@@ -486,7 +477,7 @@
 #   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
 #      `vllm.v1.structured_output.StructuredOutputManager.grammar_init`
 #    Why:
-#       V1 structured outputs use one engine-level backend, while `backend=auto`
+#       vLLM v0.34.0 uses one engine-level backend, while `backend=auto`
 #       resolves the backend per request. After one request initializes
 #       `xgrammar`, a later request that resolves to `guidance` can still reach
 #       the initialized `xgrammar` backend and crash during grammar compilation.
@@ -497,11 +488,10 @@
 #       backend grammar compilation.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/issues/43920
-#       https://github.com/vllm-project/vllm/pull/44401
+#       https://github.com/vllm-project/vllm/pull/67335
 #    Future Plan:
-#       Remove this patch once upstream vLLM either enforces backend consistency
-#       before grammar compilation or safely handles mixed-backend grammar
-#       failures without killing the engine.
+#       Main uses native per-request backend routing. Remove the backend locks
+#       when v0.34.0 support is dropped.
 #
 #   2. `xgrammar.GrammarCompiler.compile_json_schema`
 #    Why:
@@ -554,35 +544,6 @@
 #       Pending upstream vLLM support; requested in review of vllm-ascend #20311.
 #    Future Plan:
 #       Remove this patch after the NPU branch is available upstream.
-#
-# ** 23. File: platform/patch_use_v2_model_runner.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.config.vllm.VllmConfig.use_v2_model_runner`
-#    Why:
-#       Ascend always uses the V2 runner; Model Runner V1 has been removed, so
-#       nothing selects a runner at runtime any more.
-#    How:
-#       Call apply_v2_model_runner_config_patch() to install a
-#       use_v2_model_runner property that always selects V2. An explicit
-#       VLLM_USE_V2_MODEL_RUNNER=0 raises instead of being ignored.
-#       worker/patch_use_v2_model_runner.py reuses this platform
-#       patch so EngineCore and worker processes share the same behavior.
-#    Related PR (if no, explain why):
-#       1. https://github.com/vllm-project/vllm-ascend/pull/11389
-#       2. https://github.com/vllm-project/vllm-ascend/pull/11692
-#    Future Plan:
-#       Remove this patch once upstream exposes a platform-specific default
-#       runner-selection hook.
-#
-#   2. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
-#    Why:
-#       vLLM 0.28.0 rejected PCP+DP before Ascend MRV2 could validate it.
-#    How:
-#       Removed with the v0.31.0 boundary: the release-only validator override
-#       is no longer applied.
-#    Related PR: https://github.com/vllm-project/vllm/pull/54523
-#    Future Plan:
-#       Re-add only if a supported pin rejects PCP+DP.
 #
 # * Worker Patch:
 # ========#
@@ -1086,6 +1047,8 @@
 #    How：
 #       override triton ops in vLLM with ascend implementation
 #       re-write apply_penalties kernel with minimum change to support large input shape.
+#       Bind compute_topk_scores in the sampler, prompt-logprob, and rejection
+#       sampler modules while preserving the upstream score interface.
 #    Test:
 #       UT added at vllm-ascend\tests\e2e\nightly\single_node\ops\singlecard_ops\triton\test_penality.py
 #    Related PR (if no, explain why):
@@ -1338,23 +1301,6 @@
 #    Future Plan:
 #       Remove the wrapper once the paired vLLM includes the upstream guard.
 #
-# ** 28. File: worker/patch_use_v2_model_runner.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.config.vllm.VllmConfig.use_v2_model_runner`
-#    Why:
-#       EngineCore subprocesses only load global/platform patches, while workers
-#       also import this compatibility module. The actual monkey-patch is defined
-#       in `platform/patch_use_v2_model_runner.py` (V2-only selection plus the
-#       Ascend unsupported-feature check).
-#    How：
-#       Reuse the platform patch so EngineCore and worker processes share the
-#       same `use_v2_model_runner` behavior.
-#    Related PR (if no, explain why):
-#       See platform/patch_use_v2_model_runner.py.
-#    Future Plan:
-#       Remove this module together with the platform patch once vllm-ascend
-#       fully supports the v2 model runner.
-#
 # ** 29. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
@@ -1553,6 +1499,23 @@
 #      for the num_blocks flush; follow https://github.com/vllm-project/vllm/pull/65880.
 #    Future Plan:
 #      Remove when upstream adds dirty tracking to UvaBackedTensor flushes.
+#
+
+# ** 37. File: worker/patch_external_weight_filter.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.model_loader.default_loader.DefaultModelLoader.get_all_weights`
+#    Why:
+#      External PLE tables must be skipped before safetensors materializes them,
+#      including when a file contains both PLE and ordinary model weights.
+#    How:
+#      When upstream per-tensor filtering is absent, intercept only models that
+#      request it. Support lazy single-threaded safetensors and reject unsupported
+#      loading modes; ordinary models and native upstream filtering are unchanged.
+#    Related PR:
+#      https://github.com/vllm-project/vllm/pull/64395
+#    Future Plan:
+#      Remove this patch when every supported vLLM version has native filtering.
+
 #
 
 # ** File: platform/patch_kimi_k31_config.py **

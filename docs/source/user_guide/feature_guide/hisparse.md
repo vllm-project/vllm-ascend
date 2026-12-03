@@ -27,7 +27,7 @@ and native C8 (E4M3FN values with FP32 scales), with independent Main and
 Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
 serving path or change the existing non-HiSparse BF16 path.
 
-On a single Ascend 950 node with colocated Prefill and Decode, you can
+On a single A3 or Ascend 950 node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
 to offload historical KV to local DDR and reuse full KV blocks from MemCache
 across requests.
@@ -38,8 +38,8 @@ across requests.
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. Requires a vLLM build with the platform HiSparse backend interface. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Supports PCP (prefill and decode request sharding). DCP and external P/D transport are outside the current support scope. |
-| Host storage | Use private Host pools per tensor-parallel rank. Core mirrors Host KV eagerly by default. |
+| Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
+| Host storage | Use eager Host mirroring for the RoPE setup shown below. With PCP > 1, each worker has a private Host pool. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
 
@@ -89,22 +89,29 @@ For a `MultiConnector` configuration, put `transfer_backend` in the
 `HiSparseConnector` child's extra configuration. This setting selects
 the private Host allocator. Omitting it uses native ACL Host-memory registration.
 
+For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnector` with `MooncakeConnectorV2` on Decode.
+On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
+`kv_connector_extra_config`. By default, Decode pulls KV. Set `use_layerwise` to `true`
+on both endpoints to push each layer from Prefill as it becomes ready, and use the
+[D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+
 #### GLM-5.3-Flash on 950DT
 
 Start from the [950DT single-node deployment](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-5-1-950dt).
 Keep Model Runner V2, FP8 main KV, the hybrid KV cache manager, and one rank
-for each of DP, PP, PCP and DCP. The hybrid layout requires the verified
+for each of DP, PP, PCP and DCP. Use single-instance serving with the local
+HiSparse connector. The hybrid layout requires the verified
 vLLM main pin with Mamba cache fitting. Replace the recipe's indexer attention
-option and add the local HiSparse connector:
+option and add the connector:
 
 ```bash
 --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":false}}' \
 --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
 ```
 
-The host pool stores target DSA pages. The KeyPool index and KDA state stay
-on device. With MTP5, the resident verifier can defer host copies while
-preserving the original copy path for batches that require cold rows.
+The example reserves 8 GiB of Host memory per tensor-parallel rank for target DSA pages.
+The KeyPool index and KDA state stay on device. Eligible resident MTP5 verification
+steps defer current-row Host copies. Batches requiring cold rows retain the ordinary copy path.
 
 ### Combining HiSparse with AscendStore
 
@@ -141,17 +148,19 @@ See [KV Cache Pool](kv_cache_pool_ascend_store.md) for MemCache setup and
 [AscendStore settings](#ascendstore-settings) for the required options.
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
-Mooncake support is deferred pending a fix for
+The Mooncake storage backend for AscendStore is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
 
-AscendStore keys for HiSparse use the `hisparse-ascendstore-v1` namespace.
-This version identifies the external pool key format. The keys include the
-target and draft checkpoint identities, resolved revisions, dummy-weight mode,
-filename patterns for `sharded_state` and `runai_streamer_sharded`, effective
-model configurations (including RoPE settings), and page layout. If the Hub revision
-resolver is unavailable, pin the checkpoint commit when sharing a persistent
-pool. Use a versioned directory when replacing local weights in a persistent
-pool. Files overwritten in place keep the same model path.
+If the Hub revision resolver is unavailable, pin the checkpoint commit when sharing
+a persistent pool. Use a versioned directory when replacing local weights.
+
+#### Request-sharded decode with AscendStore
+
+Use the AscendStore configuration above and set `--prefill-context-parallel-size`
+greater than 1.
+Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
+The `FULL` graph mode is unsupported.
+Reuse existing external cache entries with PCP=1, and warm the cache after enabling PCP or changing TP or PCP size.
 
 ### Verifying the Feature
 
@@ -174,21 +183,24 @@ A request served from the local prefix cache may leave both counters unchanged.
 | Parameter | Description |
 | --- | --- |
 | `hisparse_config` | Enables Core HiSparse for the supported sparse Attention backend. |
-| `eager_host_mirror` | Defaults to `true` for eager Host mirroring. Set it to `false` for lazy Host mirroring. The GLM-5.3-Flash 950DT recipe defers copies on eligible resident MTP5 steps. |
-| `host_pool_gib` | Host pool size in GiB per tensor-parallel rank. Size it for the planned context lengths and concurrency; the example reserves 4 GiB per rank. |
+| `eager_host_mirror` | Defaults to `true`. The GLM-5.3-Flash 950DT example sets `false` and defers copies on eligible resident MTP5 steps. |
+| `host_pool_gib` | Host pool size in GiB per worker. Size it for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select main and Indexer KV formats independently from model-weight quantization. |
+| `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
 
 ### AscendStore settings
+
+For whole-block caching in a single Prefill/Decode instance, use the following settings.
 
 | Parameter | Description |
 | --- | --- |
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
 | `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `backend=memcache` and `load_async=true`. |
-| `use_layerwise` / `discard_partial_chunks` | In the AscendStore child's `kv_connector_extra_config`, keep `use_layerwise=false` and `discard_partial_chunks=true` for whole-block transfers. |
+| `use_layerwise` / `discard_partial_chunks` | For whole-block caching, set `use_layerwise=false` and `discard_partial_chunks=true` on `AscendStoreConnector`. |
 | `protocol` | Set to `host_tcp` in the MemCache local configuration. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
-| `prefill_context_parallel_size` | Keep at `1`. |
+| `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
 
 To fall back to local computation after an external load fails, set
 `kv_load_failure_policy=recompute` in `--kv-transfer-config`.
