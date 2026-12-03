@@ -700,7 +700,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if retry is not None:
                 retry_start, retry_ids = retry
                 retry_end = retry_start + len(retry_ids)
-                if max(retry_start, retry_end - self.num_hash_lookahead_tokens) <= token_ids_start <= retry_end:
+                lookahead = req_meta.pool_hash_lookahead or self.num_hash_lookahead_tokens
+                if max(retry_start, retry_end - lookahead) <= token_ids_start <= retry_end:
                     token_ids = retry_ids[: token_ids_start - retry_start] + token_ids
                     token_ids_start = retry_start
         token_ids_end = token_ids_start + len(token_ids)
@@ -720,7 +721,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if retry is not None:
                 retry_start, retry_ids = retry
                 retry_end = retry_start + len(retry_ids)
-                if max(retry_start, retry_end - self.num_hash_lookahead_tokens) <= token_ids_start <= retry_end:
+                lookahead = req_meta.pool_hash_lookahead or self.num_hash_lookahead_tokens
+                if max(retry_start, retry_end - lookahead) <= token_ids_start <= retry_end:
                     token_ids = retry_ids[: token_ids_start - retry_start] + token_ids
                     token_ids_start = retry_start
             self._retry_token_ids[req_meta.req_id] = (token_ids_start, token_ids)
@@ -904,8 +906,9 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         for block_idx in sorted(stored_blocks):
             start = block_idx * group_block_size
             end = start + group_block_size
-            tokens = self.get_event_token_ids(req_meta, start, end + self.num_hash_lookahead_tokens)
-            if self.num_hash_lookahead_tokens and not tokens:
+            lookahead = req_meta.pool_hash_lookahead or self.num_hash_lookahead_tokens
+            tokens = self.get_event_token_ids(req_meta, start, end + lookahead)
+            if lookahead and not tokens:
                 continue
             stored_event = BlockStored(
                 block_hashes=[all_hashes[block_idx]],
@@ -916,7 +919,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 medium="cpu",
                 lora_name=None,
                 group_idx=group_id,
-                lookahead_token_ids=[tokens[group_block_size:]] if self.num_hash_lookahead_tokens and tokens else None,
+                lookahead_token_ids=[tokens[group_block_size:]] if lookahead and tokens else None,
             )
             stored_events.append(stored_event)
             logger.debug("Built kv cache event '%s'", stored_event)
