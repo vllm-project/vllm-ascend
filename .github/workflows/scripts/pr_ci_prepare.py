@@ -127,6 +127,11 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         ".github/workflows/scripts/codeql_gate.py",
         ".github/workflows/scripts/selection_mode.py",
         ".github/workflows/scripts/resolve_vllm_refs.py",
+        # Routing metadata — controls which tests run and on which runner.
+        # estimated_times.yaml and e2e_runners.yaml are intentionally omitted:
+        # they only affect load-balanced partitioning and runner assignment,
+        # not which tests are recommended, so routing-only PRs keep the
+        # recommendation.
         ".github/workflows/configs/test_config.yaml",
         ".github/workflows/scripts/resolve_csrc_cache_targets.py",
         ".github/workflows/_ensure_csrc_cache.yaml",

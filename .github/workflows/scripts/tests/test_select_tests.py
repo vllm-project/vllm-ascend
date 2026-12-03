@@ -66,3 +66,57 @@ class TestWriteOutput:
         assert json.loads(written["ut_test_groups"])
         assert written["has_tests"] == "true"
         assert written["has_ut"] == "true"
+
+
+class TestManifestCompletenessGuard:
+    @staticmethod
+    def _write_manifest(root, entries):
+        manifest = root / ".github" / "workflows" / "configs" / "e2e_runners.yaml"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["e2e_runners:"] + [f"  {e}: a2-1" for e in entries]
+        manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return manifest
+
+    @staticmethod
+    def _write_test(root, rel):
+        test_file = root / rel
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text("def test_placeholder():\n    pass\n", encoding="utf-8")
+
+    def test_base_manifest_skips_pr_tree_cwd(self, tmp_path, monkeypatch):
+        # /e2e command lane: base script + base manifest, CWD is the PR tree
+        # checked out as data. The base tree has no tests, so the guard must
+        # not fail on the PR tree's unregistered files.
+        base = tmp_path / "base"
+        manifest = self._write_manifest(base, ["tests/e2e/pull_request/ops/test_a.py"])
+        pr_tree = tmp_path / "pr-tree"
+        self._write_test(pr_tree, "tests/e2e/pull_request/ops/test_new.py")
+        monkeypatch.chdir(pr_tree)
+        monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
+        select_tests._load_e2e_runners(manifest)
+        select_tests._check_manifest_completeness(manifest)
+
+    def test_unregistered_file_in_manifest_tree_fails(self, tmp_path, monkeypatch, capsys):
+        manifest = self._write_manifest(tmp_path, ["tests/e2e/pull_request/ops/test_a.py"])
+        self._write_test(tmp_path, "tests/e2e/pull_request/ops/test_a.py")
+        self._write_test(tmp_path, "tests/e2e/pull_request/ops/test_b.py")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
+        select_tests._load_e2e_runners(manifest)
+        with pytest.raises(SystemExit) as exc:
+            select_tests._check_manifest_completeness(manifest)
+        assert exc.value.code == 1
+        assert "tests/e2e/pull_request/ops/test_b.py" in capsys.readouterr().err
+
+    def test_fully_registered_tree_passes(self, tmp_path, monkeypatch):
+        entries = [
+            "tests/e2e/pull_request/ops/test_a.py",
+            "tests/e2e/pull_request/ops/test_b.py",
+        ]
+        manifest = self._write_manifest(tmp_path, entries)
+        for rel in entries:
+            self._write_test(tmp_path, rel)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
+        select_tests._load_e2e_runners(manifest)
+        select_tests._check_manifest_completeness(manifest)
