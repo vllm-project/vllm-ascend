@@ -710,6 +710,8 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Experimental fused W8A8 implementation; CANN remains the default.
+    megamoe_backend: Literal["cann", "deepinfer"] = "cann"
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.

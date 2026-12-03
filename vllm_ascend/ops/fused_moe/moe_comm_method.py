@@ -507,6 +507,12 @@ class FusedMC2CommImpl(MoECommMethod):
         # TokenDispatcherWithMC2 carries global_bs (used below for the mc2_mask
         # branch); assert the subtype so mypy resolves it off the base class.
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
+        if get_ascend_config().megamoe_backend == "deepinfer":
+            from vllm_ascend.ops.fused_moe.deepinfer_megamoe import run_megamoe
+
+            if is_decode_only_node:
+                raise ValueError("DeepInfer fused W8A8 is experimental and supports prefill nodes only")
+            return run_megamoe(self.token_dispatcher, fused_experts_input, weights)
         num_tokens = fused_experts_input.hidden_states.shape[0]
         num_max_tokens = self.token_dispatcher.max_num_tokens_per_rank
         if num_tokens > num_max_tokens:

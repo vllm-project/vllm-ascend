@@ -1,0 +1,261 @@
+{
+  "scope": "Historical experiment on a private-derived GLM runtime; NOT an upstream main validation",
+  "date": "2026-12-03",
+  "hardware": "4 hosts x 8 Ascend950DT_9582, 32 AIC/64 AIV per device",
+  "cann": "9.3.0.P257",
+  "model": "GLM-5.3 W8A8C8 MXFP8",
+  "prefill": {
+    "hosts": 2,
+    "tp": 1,
+    "pcp": 16,
+    "ep": 16,
+    "mtp": 1,
+    "eager": true
+  },
+  "decode": {
+    "hosts": 2,
+    "tp": 1,
+    "dp": 16,
+    "ep": 16,
+    "mtp": 5,
+    "unchanged_between_variants": true
+  },
+  "gsm8k": {
+    "samples": 50,
+    "max_output_tokens": 2048,
+    "temperature": 0,
+    "baseline_correct": 50,
+    "candidate_correct": 50,
+    "extracted_answers_equal": 50,
+    "full_generations_equal": 41,
+    "truncated": 0,
+    "dataset_sha256": "4718cc77e7d7b11c3fc2a049d7a0dbda483fc4bd37e5432488c9f9d0f2cf181a"
+  },
+  "performance": {
+    "input_tokens": 16384,
+    "output_tokens": 10,
+    "warmup_requests_per_variant": 2,
+    "rounds": 1,
+    "rows": [
+      {
+        "concurrency": 1,
+        "requests": 6,
+        "ttft_s": {
+          "baseline": 0.6287476530026955,
+          "candidate": 0.5652937971559974,
+          "change_percent": -10.092102219970611
+        },
+        "e2e_s": {
+          "baseline": 0.7198796853190288,
+          "candidate": 0.6576169911616793,
+          "change_percent": -8.649041697816017
+        },
+        "tpot_s": {
+          "baseline": 0.010125781368481478,
+          "candidate": 0.01025813266729798,
+          "change_percent": 1.3070724519933963
+        },
+        "output_tokens_per_second": {
+          "baseline": 13.867922759752839,
+          "candidate": 15.176572392882331,
+          "change_percent": 9.436522367484091
+        },
+        "output_equal_requests": 6
+      },
+      {
+        "concurrency": 8,
+        "requests": 24,
+        "ttft_s": {
+          "baseline": 2.90863428049488,
+          "candidate": 2.662056481577262,
+          "change_percent": -8.477442508711164
+        },
+        "e2e_s": {
+          "baseline": 2.9997202256539217,
+          "candidate": 2.755431252211565,
+          "change_percent": -8.143725249880696
+        },
+        "tpot_s": {
+          "baseline": 0.010120660573226848,
+          "candidate": 0.010374974514922575,
+          "change_percent": 2.512819591721982
+        },
+        "output_tokens_per_second": {
+          "baseline": 22.880973639491916,
+          "candidate": 24.85920656637037,
+          "change_percent": 8.645755019201108
+        },
+        "output_equal_requests": 24
+      },
+      {
+        "concurrency": 32,
+        "requests": 96,
+        "ttft_s": {
+          "baseline": 11.43097095261328,
+          "candidate": 10.453732077260307,
+          "change_percent": -8.549045215879602
+        },
+        "e2e_s": {
+          "baseline": 11.520970479175352,
+          "candidate": 10.545780310711658,
+          "change_percent": -8.464479361581489
+        },
+        "tpot_s": {
+          "baseline": 0.009999947395785799,
+          "candidate": 0.010227581494594537,
+          "change_percent": 2.276352962663264
+        },
+        "output_tokens_per_second": {
+          "baseline": 23.31947557154181,
+          "candidate": 25.47562772394583,
+          "change_percent": 9.246143403993656
+        },
+        "output_equal_requests": 96
+      }
+    ]
+  },
+  "profiling": {
+    "rank_count": 1,
+    "rank": 0,
+    "role": "prefill",
+    "baseline_bytes": 98117368,
+    "candidate_bytes": 100337827,
+    "baseline_calls": 76,
+    "candidate_calls": 76,
+    "baseline_kernel_us": 212709.083,
+    "candidate_kernel_us": 177773.926,
+    "candidate_kernel": "deep_gemm::mega_moe_impl"
+  },
+  "operator_gates": [
+    {
+      "shape": {
+        "tokens": 1024,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 16,
+        "shared": true,
+        "capacity": 16384,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "median_ms": {
+        "cann": 2.178623676300049,
+        "deepinfer_fused": 1.1704870462417603
+      },
+      "rank_seed_cases": 48,
+      "max_abs": 0.0,
+      "all_counts_equal": true
+    },
+    {
+      "shape": {
+        "tokens": 17,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 8,
+        "shared": true,
+        "capacity": 17,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "median_ms": {
+        "cann": 0.4544418454170227,
+        "deepinfer_fused": 0.42433175444602966
+      },
+      "rank_seed_cases": 24,
+      "max_abs": 0.0,
+      "all_counts_equal": true
+    },
+    {
+      "shape": {
+        "tokens": 1024,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 8,
+        "shared": true
+      },
+      "low_latency": "auto",
+      "median_ms": {
+        "cann": 1.5149669647216797,
+        "deepinfer_fused": 1.2420988082885742
+      },
+      "rank_seed_cases": 24,
+      "max_abs": 0.0,
+      "all_counts_equal": true
+    },
+    {
+      "shape": {
+        "tokens": 16,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 8,
+        "shared": true
+      },
+      "low_latency": "auto",
+      "median_ms": {
+        "cann": 0.45167526602745056,
+        "deepinfer_fused": 0.41612714529037476
+      },
+      "rank_seed_cases": 24,
+      "max_abs": 0.0,
+      "all_counts_equal": true
+    },
+    {
+      "shape": {
+        "tokens": 16,
+        "h": 1024,
+        "i": 1024,
+        "experts": 16,
+        "topk": 2,
+        "ep": 8,
+        "shared": true
+      },
+      "low_latency": "auto",
+      "median_ms": {
+        "cann": 0.13191695511341095,
+        "deepinfer_fused": 0.1643991470336914
+      },
+      "rank_seed_cases": 24,
+      "max_abs": 0.0,
+      "all_counts_equal": true
+    },
+    {
+      "shape": {
+        "tokens": 1,
+        "h": 1024,
+        "i": 1024,
+        "experts": 16,
+        "topk": 2,
+        "ep": 8,
+        "shared": true,
+        "capacity": 16,
+        "pattern": "zero"
+      },
+      "low_latency": "auto",
+      "median_ms": {
+        "cann": 0.12679409980773926,
+        "deepinfer_fused": 0.16412700712680817
+      },
+      "rank_seed_cases": 24,
+      "max_abs": 0.0,
+      "all_counts_equal": true
+    }
+  ],
+  "adapter_sha256": "2ee9d214c7cb13017f7ba1502996ee2453eee6463312a5c37690e7b278cea074",
+  "deepgemm_base": "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7",
+  "deepgemm_patch_sha256": "0f217a3e24f3e57dcadf151192ac0271c5503baa8f564cb94ee69357051fbf5d",
+  "limitations": [
+    "Upstream port has not been rerun on NPUs",
+    "Single A/B round, no confidence interval",
+    "Shared expert cache reduced KV budget from 22.25 to 19.86 GiB/device",
+    "Dynamic EPLB and runtime weight reload unsupported",
+    "No device AOT implementation"
+  ]
+}
