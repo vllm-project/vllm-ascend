@@ -245,6 +245,7 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
         num_kv_heads=1,
         head_size=576,
         dtype=torch.bfloat16,
+        cache_role=SparseCacheRole.SPARSE,
     )
     _mock_parent_cache_spec(monkeypatch, source)
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
