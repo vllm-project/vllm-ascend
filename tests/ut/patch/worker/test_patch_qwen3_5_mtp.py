@@ -102,7 +102,7 @@ def test_qwen3_5_attention_inline_rope_gather_uses_positions_and_raw_weights():
         gate = torch.zeros(num_tokens, num_heads * head_dim, dtype=torch.bfloat16)
         return q, k, v, gate
 
-    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", side_effect=fake_fused_op):
+    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", side_effect=fake_fused_op, create=True):
         patch_qwen3_5.AscendQwen3NextAttention.forward(attention, positions, torch.empty(num_tokens, 1))
 
     assert recorded["cos_sin"] is cache
@@ -148,7 +148,7 @@ def test_qwen3_5_attention_inline_rope_gather_falls_back_on_fp16():
         gate = torch.zeros(num_tokens, num_heads * head_dim, dtype=torch.float16)
         return q, k, v, gate
 
-    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", side_effect=fake_fused_op):
+    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", side_effect=fake_fused_op, create=True):
         patch_qwen3_5.AscendQwen3NextAttention.forward(attention, positions, torch.empty(num_tokens, 1))
 
     assert "positions" not in recorded
