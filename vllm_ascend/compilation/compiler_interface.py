@@ -18,7 +18,8 @@
 import copy
 import functools
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
@@ -62,12 +63,23 @@ FUSION_CACHE_SOURCE_FILES = (
 )
 
 
+@contextmanager
+def _without_aot_autograd_cache() -> Iterator[None]:
+    # Ascend graphs cannot be stored as Inductor OutputCode in the AOTAutograd cache.
+    with torch._functorch.config.patch(
+        enable_autograd_cache=False,
+        enable_remote_autograd_cache=False,
+    ):
+        yield
+
+
 def compile_fx(graph: GraphModule, example_inputs: list, inner_compile: Callable, decompositions: dict) -> Callable:
     recursive_compile_fx = functools.partial(compile_fx, inner_compile=inner_compile, decompositions=decompositions)
 
     if not graph_returns_tuple(graph):
         return make_graph_return_tuple(graph, example_inputs, recursive_compile_fx)
-    return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
+    with _without_aot_autograd_cache():
+        return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
 
 
 def fusion_pass_compile(
@@ -180,6 +192,7 @@ def _configure_backend(
             )
 
 
+@_without_aot_autograd_cache()
 def npugraph_ex_compile(
     graph: fx.GraphModule,
     example_inputs: list[Any],

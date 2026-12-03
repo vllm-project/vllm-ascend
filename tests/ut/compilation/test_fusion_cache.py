@@ -53,17 +53,56 @@ def test_cache_preserves_mutation_aliases_and_dynamic_shapes(isolated_cache):
 
 
 def test_serialization_failure_falls_back_to_uncached_graph(isolated_cache):
+    cache_modes = []
+
+    def inner(graph, inputs):
+        cache_modes.append(torch._functorch.config.enable_autograd_cache)
+        return graph
+
     def model(x):
         return x.cos() + 1
 
     def backend(graph, inputs):
-        return compile_cached_fusion(graph, inputs, lambda graph, inputs: graph)
+        return compile_cached_fusion(graph, inputs, inner)
 
-    with patch("vllm_ascend.compilation.fusion_cache.GraphPickler.dumps", side_effect=TypeError("unsupported")):
+    with (
+        torch._functorch.config.patch(enable_autograd_cache=True, enable_remote_autograd_cache=True),
+        patch("vllm_ascend.compilation.fusion_cache.GraphPickler.dumps", side_effect=TypeError("unsupported")),
+    ):
         compiled = torch.compile(model, backend=backend, fullgraph=True)
         x = torch.randn(3, 4)
         with torch.no_grad():
             torch.testing.assert_close(compiled(x), model(x))
+        assert torch._functorch.config.enable_autograd_cache
+        assert torch._functorch.config.enable_remote_autograd_cache
+    assert cache_modes == [True, False]
+
+
+def test_triton_bypass_disables_aot_cache(isolated_cache):
+    def triton_kernel_wrapper_probe(x):
+        return x.sin()
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    graph.output((graph.call_function(triton_kernel_wrapper_probe, (x,)),))
+    module = torch.fx.GraphModule({}, graph)
+    cache_modes = []
+
+    def inner(graph, inputs):
+        cache_modes.append(
+            (torch._functorch.config.enable_autograd_cache, torch._functorch.config.enable_remote_autograd_cache)
+        )
+        return graph
+
+    value = torch.randn(2, 3)
+    with torch._functorch.config.patch(enable_autograd_cache=True, enable_remote_autograd_cache=True):
+        with torch.no_grad():
+            compiled = compile_cached_fusion(module, [value], inner)
+            torch.testing.assert_close(compiled(value), module(value))
+        assert torch._functorch.config.enable_autograd_cache
+        assert torch._functorch.config.enable_remote_autograd_cache
+    assert cache_modes == [(False, False)]
+    assert not list(isolated_cache.rglob("*"))
 
 
 def test_corrupted_cache_recompiles(isolated_cache):

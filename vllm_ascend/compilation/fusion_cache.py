@@ -37,6 +37,12 @@ class AscendFusionOutputCode(RegionalOutputCode):
             self._graph_module = None
 
 
+def _compile_uncached_fusion(graph: torch.fx.GraphModule, example_inputs: list, inner_compile: Callable) -> Callable:
+    # Match the uncached Ascend backend: a plain GraphModule is not OutputCode.
+    with torch._functorch.config.patch(enable_autograd_cache=False, enable_remote_autograd_cache=False):
+        return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
+
+
 def compile_cached_fusion(graph: torch.fx.GraphModule, example_inputs: list, inner_compile: Callable) -> Callable:
     if not graph_returns_tuple(graph):
         return make_graph_return_tuple(
@@ -50,7 +56,7 @@ def compile_cached_fusion(graph: torch.fx.GraphModule, example_inputs: list, inn
         if isinstance(module, torch.fx.GraphModule)
         for node in module.graph.nodes
     ):
-        return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
+        return _compile_uncached_fusion(graph, example_inputs, inner_compile)
 
     def compile_serializable(graph, inputs):
         return AscendFusionOutputCode(inner_compile(graph, inputs))
@@ -71,4 +77,4 @@ def compile_cached_fusion(graph: torch.fx.GraphModule, example_inputs: list, inn
             return result
     except FusionCacheSerializationError as error:
         logger.warning("Ascend fusion graph cannot be cached; using uncached compilation: %s", error)
-        return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
+        return _compile_uncached_fusion(graph, example_inputs, inner_compile)
