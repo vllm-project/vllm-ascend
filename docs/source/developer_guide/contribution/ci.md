@@ -68,39 +68,30 @@ Test files that the pull request adds or changes are always selected, even befor
 
 ## Which runner a test runs on
 
-The rules live in the `runner_mapping` section of `configs/test_config.yaml`. This is the only copy of them in the documentation. `select_tests.py` applies them in this order:
+Each test file declares the runner it needs in the per-file manifest [`e2e_runners.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/e2e_runners.yaml). The manifest maps the test file path to a logical partition such as `a2-1`, `a3-2`, `a3-2-ops`, `a3-4`, `a5-4`, `310p-1`, `310p-2` or `310p-4`. `select_tests.py` rejects a PR E2E test file that has no manifest entry, and `coverage.py` flags entries for files that no longer exist.
 
-1. The most specific pattern wins. Patterns are sorted longest first.
-2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
-3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `unit-test` job on a CPU runner.
+The `partition` section of [`test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/test_config.yaml) maps each partition to the exact runner label and says how many balanced groups it is split into.
 
-| Test path | Partition | Hardware |
-| --- | --- | --- |
-| `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
-| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops` | Generic A3, two cards |
-| `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
-| `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
-| A pinned A5 test | `a5-4` | A5, four cards |
+| Partition | Hardware |
+| --- | --- |
+| `a2-1` | A2, one card |
+| `a3-2` | A3, two cards |
+| `a3-2-ops` | Generic A3, two cards (operator tests) |
+| `a3-4` | A3, four cards |
+| `a5-4` | A5, four cards |
+| `310p-1` / `310p-2` / `310p-4` | 310P, one / two / four cards |
 
-4. A file whose name contains `_310p` uses the `310p` entry of the directory it is in, when that entry exists:
-
-| Test path | Partition | Hardware |
-| --- | --- | --- |
-| `tests/e2e/pull_request/one_card/_310p/` | `310p-1` | 310P, one card |
-| `tests/e2e/pull_request/two_card/_310p/` | `310p-2` | 310P, two cards |
-| `tests/e2e/pull_request/four_card/_310p/` | `310p-4` | 310P, four cards |
-
-The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
+Unit tests do not go through this mapping: every file under `tests/ut/` is collected into one group that runs in the `unit-test` job on a CPU runner.
 
 `a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
 
-`tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
+`tests/e2e/pull_request/eight_card/` holds no test files and has no manifest entries. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
 To see where a test is routed without opening a pull request:
 
 ```bash
 python3 .github/workflows/scripts/select_tests.py \
-  --explicit-e2e-tests tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py
+  --explicit-e2e-tests tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py
 ```
 
 ## Reading the results
@@ -114,7 +105,7 @@ python3 .github/workflows/scripts/select_tests.py \
 
 **`pre-commit` failed.** Run `bash format.sh ci` locally and fix what it reports. mypy only runs in CI, so open the job log when the local run passes and CI still fails. See [Code style](./code_style.md).
 
-**`select-tests` failed.** Open the job and find the failing step: the checkout, the configuration check, or the selection itself. The configuration check fails, for example, when a PR E2E test file has no entry in `estimated_times.yaml`, when a CPU unit test has one, or when a routing pattern is invalid. Register the test as described in [Add a test to the PR suite](./testing.md#add-a-test-to-the-pr-suite).
+**`select-tests` failed.** Open the job and find the failing step: the checkout, the configuration check, or the selection itself. The configuration check fails, for example, when a PR E2E test file has no entry in `estimated_times.yaml`, when a CPU unit test has one, or when a test file has no entry in the `e2e_runners.yaml` manifest. Register the test as described in [Add a test to the PR suite](./testing.md#add-a-test-to-the-pr-suite).
 
 **An E2E test failed.**
 

@@ -536,7 +536,7 @@ run_packed_ops_and_regular() {
 if [ "${npu_type}" = "cpu" ]; then
   run_pytest_batch "cpu-ut (${#targets[@]} targets)" "cpu-ut" "${targets[@]}"
 elif [ "${mode}" = "with-device" ]; then
-  aclgraph_capture_replay="tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py"
+  aclgraph_capture_replay="tests/e2e/pull_request/compilation/test_aclgraph_capture_replay.py"
   run_aclgraph_capture_replay=0
   device_targets=()
   for target in "${targets[@]}"; do

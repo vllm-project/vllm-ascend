@@ -173,7 +173,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_as
 In a 950PR&950DT Products image with a visible NPU, run the infrastructure smoke test:
 
 ```bash
-pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
+pytest -q tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py
 ```
 
 These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests and the model coverage described above.

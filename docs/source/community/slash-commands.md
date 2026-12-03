@@ -6,22 +6,25 @@ vLLM Ascend supports slash commands in pull request and issue comments to trigge
 
 ### /ci e2e
 
-Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path. Requires one of the `ready-precise` or `main2main` labels on the PR.
+Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the per-file runner manifest (`.github/workflows/scripts/e2e_runners.yaml`). Requires one of the `ready-precise` or `main2main` labels on the PR.
 
 **Examples:**
 
 ```text
-# Run a single test on the default runner (a2 single card)
-/ci e2e tests/e2e/pull_request/one_card/test_attention.py
+# Run a single test
+/ci e2e tests/e2e/pull_request/attention/test_mla_precision.py
 
 # Run multiple tests across different runners
-/ci e2e tests/e2e/pull_request/one_card/test_attention.py tests/e2e/pull_request/two_card/test_parallel.py
+/ci e2e tests/e2e/pull_request/attention/test_mla_precision.py tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
 
 # Run tests on Atlas 300I Duo
-/ci e2e tests/e2e/pull_request/one_card/_310p/test_310p_ops.py
+/ci e2e tests/e2e/pull_request/_310p/test_dense_model_310p.py
 ```
 
-**Routing:** each path is routed by the rules in [Which runner a test runs on](../developer_guide/contribution/ci.md#which-runner-a-test-runs-on). In short, a `_310p` directory runs on Atlas 300I Duo, `two_card` and `four_card` run on A3, and `one_card` runs on A2.
+**Routing rules**: the test tree mirrors the `vllm_ascend/` source layout; each
+test file's runner (chip type + card count) is declared in
+`.github/workflows/scripts/e2e_runners.yaml` (e.g. `a2-1`, `a3-2`, `a3-4`,
+`a5-4`, `310p-1`, `310p-2`, `310p-4`).
 
 > Only test paths under `tests/e2e/pull_request/` are supported. Tests in `tests/e2e/nightly/`, `tests/e2e/models/`, or `tests/e2e/doctests/` are not accepted by `/ci e2e`. Use `/ci nightly` for nightly tests.
 
