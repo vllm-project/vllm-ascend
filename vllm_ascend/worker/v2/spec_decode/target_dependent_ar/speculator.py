@@ -60,20 +60,27 @@ from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSampl
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import AutoRegressiveSpeculator
-
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
-    _AscendAutoRegressiveMixinBase = AutoRegressiveSpeculator
-else:
-    _AscendAutoRegressiveMixinBase = object
 
 logger = logging.getLogger(__name__)
 
 
-class AscendAutoRegressiveGraphMixin(_AscendAutoRegressiveMixinBase):
+class AscendAutoRegressiveGraphMixin:
     """Shared Ascend ACLGraph, DCP, and attention-metadata mixin for AR speculators."""
 
+    # Attributes injected by the hosting speculator; annotated for standalone mypy analysis.
+    vllm_config: VllmConfig
+    draft_model_config: Any
+    speculative_config: Any
+    max_num_reqs: int
+    max_num_tokens: int
+    max_model_len: int
+    num_speculative_steps: int
+    prefill_cudagraph_manager: Any
+    decode_cudagraph_manager: Any
+    attn_groups: list[list[AttentionGroup]]
+    draft_attn_layer_names: set[str]
+    target_input_buffers: InputBuffers
     model_state: "AscendModelState"
     update_stream: Any
     _decode_seq_len_step_offset: int = 0
