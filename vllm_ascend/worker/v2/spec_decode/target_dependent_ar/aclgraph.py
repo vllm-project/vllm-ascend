@@ -161,7 +161,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     # descriptor.
                     max_query_len=desc.max_query_len or desc.uniform_token_count,
                     pcp_manager=pcp_manager,
-                    slot_mappings_buffer=slot_mappings_buffer,
+                    **({"slot_mappings_buffer": slot_mappings_buffer} if slot_mappings_buffer is not None else {}),
                 )
                 if self.is_draft_model_prefill:
                     return lambda cg_mode: forward_fn(

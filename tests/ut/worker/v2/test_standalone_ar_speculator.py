@@ -124,7 +124,7 @@ def test_build_draft_attn_metadatas_and_fia_params_include_correction_offset():
     speculator.use_dcp = False
     speculator.attn_architecture = "GQA"
     speculator.num_speculative_steps = 3
-    speculator.max_model_len = 64
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=64))
     speculator.draft_attn_layer_names = {"draft.attn.0"}
     speculator.input_batch = SimpleNamespace(num_reqs=1, seq_lens_np=np.array([10], dtype=np.int32))
     params = speculator.build_fia_params(2, prefill_md, is_draft_model_prefill=False)
