@@ -118,7 +118,7 @@ def prepare_glm_packed_weights(model, weights):
 
 def index_expert_mapping(mapping):
     """Index logical checkpoint IDs, preserving physical-replica entry order."""
-    indexed = {}
+    indexed: dict[str, list[tuple[str, str, int, str]]] = {}
     for entry in mapping:
         match = _EXPERT_NAME.match(entry[1])
         if match is None or match[1] != "experts":
