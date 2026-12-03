@@ -251,10 +251,20 @@ jobs:
           done
 
           branch="${{ inputs.vllm_ascend_branch }}"
-          if [ -n "$branch" ]; then
-            ARTIFACT_NAME="${branch}-${config_stem}-ascend-logs"
+          # tests-only jobs have no config file; fall back to the case name or
+          # the test node id so concurrent jobs do not upload the same artifact.
+          if [ -n "$config_stem" ]; then
+            artifact_label="$config_stem"
+          elif [ -n "${{ inputs.name }}" ]; then
+            artifact_label="${{ inputs.name }}"
           else
-            ARTIFACT_NAME="${config_stem}-ascend-logs"
+            artifact_label=$(basename "${{ inputs.tests }}")
+            artifact_label="${artifact_label//::/-}"
+          fi
+          if [ -n "$branch" ]; then
+            ARTIFACT_NAME="${branch}-${artifact_label}-ascend-logs"
+          else
+            ARTIFACT_NAME="${artifact_label}-ascend-logs"
           fi
 
           job_name="${{ inputs.name }}"

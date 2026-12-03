@@ -72,7 +72,6 @@ MTP_CONFIG = {"method": "qwen3_5_mtp", "num_speculative_tokens": 3}
 COMPILATION_CONFIG = {"cudagraph_mode": "FULL_DECODE_ONLY"}
 
 SERVER_ENV = {
-    "VLLM_SERVER_DEV_MODE": "1",
     "VLLM_KV_CACHE_LAYOUT": "HND",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
@@ -84,7 +83,6 @@ SERVER_ENV = {
     "HCCL_OP_EXPANSION_MODE": "AIV",
     "OMP_PROC_BIND": "false",
     "OMP_NUM_THREADS": "10",
-    "LD_LIBRARY_PATH": f"/usr/local/lib:{os.environ.get('LD_LIBRARY_PATH', '')}",
 }
 
 
@@ -220,16 +218,6 @@ class _PDRunner:
         with ThreadPoolExecutor(max_workers=min(len(prompts), 16)) as executor:
             return list(executor.map(lambda prompt: self._request(prompt, max_tokens), prompts))
 
-    def reset_prefix_cache(self, *, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
-        """Reset only the prefill node's local cache, never the pool."""
-        response = requests.post(
-            f"{self._prefill}/reset_prefix_cache",
-            params={"reset_running_requests": reset_running_requests},
-            timeout=60,
-        )
-        response.raise_for_status()
-        return bool(response.json().get("success"))
-
     @staticmethod
     def _scrape(base_url: str) -> dict[str, float]:
         text = requests.get(f"{base_url}/metrics", timeout=60).text
@@ -361,7 +349,8 @@ def test_qwen38_w8a8_pd_mooncake_pool_ab() -> None:
         perf_prompt_tokens=PERF_PROMPT_TOKENS,
         token_identity=False,
         trim_perf_waves=True,
-        perf_reset_local=True,
+        # A has no local prefix cache, so its hits can only come from the pool;
+        # both prefill nodes align their Mamba cache automatically.
         perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
     )
