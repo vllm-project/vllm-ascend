@@ -1,10 +1,13 @@
 # KVPP (Experimental)
 
-**Image version:** The `v0.23.0` image does not include KVPP. The base KVPP implementation is
-available in the `v0.30.0rc1` release line; for Ascend 950/A5, use the matching
-`v0.30.0rc1-a5` image. This page follows `main`, so some newer combinations described below may
-require a newer main/nightly image. Check the matching release's support matrix before enabling
-them.
+**Image availability.** KVPP was added after vLLM Ascend `v0.23.0` and is available in the stable
+[`v0.30.0` release](https://docs.vllm.ai/projects/ascend/en/v0.30.0/user_guide/feature_guide/kvpp.html).
+For 950DT Products (A5) on Ubuntu, the `v0.30.0` image is
+`quay.io/ascend/vllm-ascend:v0.30.0-a5`.
+The [vLLM Ascend `v0.34.0rc1` release candidate](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)
+pairs with upstream vLLM `v0.34.0`.
+This page follows `main`. Check the KVPP guide for your image's release to confirm which models and
+feature combinations it supports.
 
 ## Overview
 
