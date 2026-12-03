@@ -343,3 +343,62 @@ def test_async_load_initializes_buffer_map_on_new_worker(
         assert 3 in worker._load_event_buffers
         assert worker._poll_load_events() == 3
         assert 3 not in worker._load_event_buffers
+
+
+def test_batch_copy_plan_is_cached_across_transfers_and_invalidated_on_reregister(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolved/merged batch specs are cached across transfers and reset on register_kv_caches."""
+    gpu_raw = torch.arange(4 * 8, dtype=torch.uint8).view(4, 8)
+    cpu_raw = torch.zeros_like(gpu_raw)
+    worker = PreemptOffloadWorker(SimpleNamespace(speculative_config=None), None, None)
+    worker.gpu_kv_caches = {"attn": _FakeNpuTensorView(gpu_raw)}  # type: ignore[dict-item]
+    worker.cpu_kv_caches = {"attn": cpu_raw}
+    worker.block_size_scale = {"attn": 1}
+    worker.store_stream = MagicMock()
+    worker.load_stream = MagicMock()
+
+    resolve_calls = 0
+    real_resolve = worker_mod._resolve_batch_copy_spec
+
+    def _counting_resolve(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(*args, **kwargs)
+
+    recorded: list[tuple[list[int], list[int], list[int], int]] = []
+    monkeypatch.setattr(worker_mod, "_resolve_batch_copy_spec", _counting_resolve)
+    monkeypatch.setattr(worker_mod, "_get_swap_blocks_batch_op", lambda: _make_memmove_batch_op(recorded))
+
+    with (
+        patch.object(worker_mod.torch.npu, "synchronize"),
+        patch.object(worker_mod.torch.npu, "stream", side_effect=lambda s: nullcontext()),
+        patch.object(worker_mod.torch.npu, "Event"),
+    ):
+        worker._submit_transfer([0, 1], [0, 1], event_idx=1, is_store=True, sync=True)
+        worker._submit_transfer([2, 3], [2, 3], event_idx=2, is_store=True, sync=True)
+
+    assert resolve_calls == 1
+    assert worker._cached_batch_plan is not None
+
+    # Re-registering caches must invalidate the cached plan.
+    config = SimpleNamespace(
+        num_blocks=4,
+        kv_cache_tensors=[SimpleNamespace(size=gpu_raw.numel(), layers=["attn"])],
+        kv_cache_groups=[],
+    )
+    worker.kv_cache_config = config
+    zeros = torch.zeros
+
+    def _unpinned_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return zeros(*args, **kwargs)
+
+    with (
+        patch.object(worker_mod.torch, "zeros", side_effect=_unpinned_zeros),
+        patch.object(worker_mod.torch.npu, "Stream"),
+        patch.object(worker_mod, "get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"attn": gpu_raw})
+
+    assert worker._cached_batch_plan is None
