@@ -659,6 +659,14 @@ class AscendMRotaryEmbedding(MRotaryEmbedding):
     # Empirical safety threshold for large Triton grids on Ascend NPU
     _ASCEND_TRITON_GRID_LIMIT = 65535
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Use the same input to _compute_inv_freq as the upstream cache builder.
+        # For YaRN it takes the scaling factor and reads self.base separately.
+        frequency_param = self.base if self.scaling_factor is None else self.scaling_factor
+        self.inv_freq: torch.Tensor
+        self.register_buffer("inv_freq", self._compute_inv_freq(frequency_param), persistent=False)
+
     def forward_triton(
         self,
         positions: torch.Tensor,
