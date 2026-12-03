@@ -86,10 +86,6 @@ def touches_github_logic(path: str) -> bool:
     return path not in _GITHUB_CONFIG_FILES
 
 
-# Back-compat alias for any external caller that still references the old name.
-touches_github = touches_github_logic
-
-
 def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
     """Return the current PR and whether its verified diff touches protected .github logic."""
     changed_files = pr["changed_files"]
@@ -104,7 +100,7 @@ def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
             previous = change.get("previous_filename")
             if change["status"] == "renamed" and not previous:
                 raise ValueError("A renamed file is missing its previous path.")
-            if touches_github(filename) or (previous and touches_github(previous)):
+            if touches_github_logic(filename) or (previous and touches_github_logic(previous)):
                 protected_paths = True
             seen.add(filename)
 
