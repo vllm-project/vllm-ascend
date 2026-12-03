@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
@@ -68,6 +68,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     block_hash_to_str,
     get_block_hashes,
+    get_block_write_sharding,
     get_group_block_size,
     infer_dcp_mismatch_info,
     is_kv_save_role,
@@ -722,11 +723,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if group_id in self.sharded_mamba_group_ids:
             return True
 
-        # Deduplicate PCP replicas only when DCP does not shard their KV.
-        if self.dcp_size == 1 and self.pcp_rank != 0:
-            return False
-
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
+
+    def _layerwise_save_mask(
+        self, keys: Iterable[str], save_owners: dict[str, int], group_id: int = 0
+    ) -> list[bool] | None:
+        # KVPP layers and Mamba state are owner-specific, not PCP replicas.
+        if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+            return None
+        shard_rank, shard_size = get_block_write_sharding(self.pcp_rank, self.pcp_size, dcp_size=self.dcp_size)
+        if shard_size == 1:
+            return None
+        # Shared prefixes can have different candidate offsets across requests.
+        # Keep the first writer within this preparation; no ownership survives the step.
+        return [save_owners.setdefault(key, index % shard_size) == shard_rank for index, key in enumerate(keys)]
 
     def _groups_for_layerwise_transfer(self, local_layer: int) -> list[tuple[int, int]]:
         if self.use_block_key_layerwise:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -96,6 +97,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         hash_strings: dict[BlockHash | str, str] = {}
         # A request can allocate a public key before the key is published.
         public_allocated: set[str] = set()
+        save_owners: dict[str, int] = {}
         for request in requests:
             if worker._save_disabled.is_set():
                 break
@@ -105,7 +107,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.load_spec is None or not request.load_spec.layerwise_previous_step
             ):
                 worker._snapshot_keys.pop(request.req_id, None)
-            if self._alloc_gvas_for_save_for_request([request], hash_strings, public_allocated) is False:
+            if self._alloc_gvas_for_save_for_request([request], hash_strings, public_allocated, save_owners) is False:
                 logger.error("Memcache save preparation failed for %s", request.req_id)
                 worker._save_disabled.set()
         if worker._save_disabled.is_set():
@@ -119,7 +121,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.save_keys = []
 
     def _alloc_gvas_for_save_for_request(
-        self, requests: list[ReqMeta], hash_strings: dict[BlockHash | str, str], public_allocated: set[str]
+        self,
+        requests: list[ReqMeta],
+        hash_strings: dict[BlockHash | str, str],
+        public_allocated: set[str],
+        save_owners: dict[str, int],
     ) -> bool | None:
         """Allocate per-group GVA on the worker side right before batch_copy.
 
@@ -231,6 +237,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                     all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
                     all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
                     continue
+                save_mask = worker._layerwise_save_mask(
+                    chain(candidate_keys, (partial_key,) if partial_key is not None else ()), save_owners, group_id
+                )
+                if save_mask is not None:
+                    if partial_key is not None and not save_mask[-1]:
+                        partial_key = None
+                    candidate_blocks = [block for index, block in enumerate(candidate_blocks) if save_mask[index]]
+                    candidate_keys = [key for index, key in enumerate(candidate_keys) if save_mask[index]]
                 # Skip blocks already committed in the pool. The exists check
                 # is medium-agnostic on purpose: a committed block (DRAM or
                 # SSD) does not need re-saving, and the load path rewarms

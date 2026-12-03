@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     block_hash_to_str,
     get_block_hashes,
+    get_block_write_sharding,
 )
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
@@ -1020,8 +1021,9 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
                 shard_rank, shard_size = 0, 1
             else:
-                shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
-                shard_size = self.pcp_size * tp_replicas
+                shard_rank, shard_size = get_block_write_sharding(
+                    self.pcp_rank, self.pcp_size, self.tp_rank, tp_replicas, self.dcp_size
+                )
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,
