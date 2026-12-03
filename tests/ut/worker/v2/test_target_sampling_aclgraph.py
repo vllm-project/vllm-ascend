@@ -771,3 +771,61 @@ def test_capture_failure_single_rank_fallback_vs_tp_propagation(monkeypatch: pyt
                 graph_pool=(1, 2),
             )
     assert not runner.is_captured and runner._buffers is None and runner._graphs == {}
+
+
+def test_masked_token_ids_bypasses_target_sampling_aclgraph_on_vllm_main(monkeypatch: pytest.MonkeyPatch):
+    from vllm_ascend.utils import vllm_version_is
+
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.is_last_pp_rank, runner._is_diffusion_gemma = True, False
+    runner.model_config = SimpleNamespace(enforce_eager=False, get_hidden_size=lambda: 4)  # type: ignore[assignment]
+    runner.ascend_config = SimpleNamespace(
+        ascend_compilation_config=SimpleNamespace(enable_target_sampling_aclgraph=True)
+    )  # type: ignore[assignment]
+    runner.cudagraph_manager = SimpleNamespace(needs_capture=lambda: True)  # type: ignore[assignment]
+    runner.speculator = runner.rejection_sampler = runner.pcp_manager = runner.lora_config = None
+    runner.batch_sharder = runner.pp_handler = runner.output_copy_stream = None
+    runner.sampler = runner.req_states = runner.model_state = None  # type: ignore[assignment]
+    runner._target_sampling_graph_runner = None
+    monkeypatch.setattr(runner, "masked_token_ids", torch.tensor([0, 2], dtype=torch.int64), raising=False)
+
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: False)
+    events: list[str] = []
+
+    class _StubGraphRunner:
+        def can_replay(self, **kwargs: Any) -> bool:
+            events.append("can_replay")
+            return True
+
+        def replay(self, **kwargs: Any):
+            events.append("replay")
+            return "graph_out"
+
+    def _eager_sample(self: Any, hidden_states: Any, input_batch: Any, grammar_output: Any) -> str:
+        events.append("eager")
+        return "eager_out"
+
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.TargetSamplingAclGraphRunner",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not construct runner when masked")),
+    )
+    monkeypatch.setattr("vllm.v1.worker.gpu.model_runner.GPUModelRunner.sample", _eager_sample)
+
+    hidden = torch.zeros(1, 4)
+    batch = SimpleNamespace(num_draft_tokens=0)
+
+    if not vllm_version_is("0.34.0"):
+        assert runner._capture_target_sampling_graphs() == 0
+        assert runner._target_sampling_graph_runner is None
+
+        runner._target_sampling_graph_runner = _StubGraphRunner()  # type: ignore[assignment]
+        assert runner.sample(hidden, batch, None) == "eager_out"
+        assert events == ["eager"]
+
+        monkeypatch.setattr(runner, "masked_token_ids", None, raising=False)
+        assert runner.sample(hidden, batch, None) == "graph_out"
+        assert events == ["eager", "can_replay", "replay"]
+    else:
+        runner._target_sampling_graph_runner = _StubGraphRunner()  # type: ignore[assignment]
+        assert runner.sample(hidden, batch, None) == "graph_out"
+        assert events == ["can_replay", "replay"]
