@@ -204,7 +204,10 @@ class UvaBufferWrapper:
         self._modified_indices: set[int] = set()
         self._dirty_prefix_end = 0
         self._dma_done_event: Any | None = None
+        self._owned_dma_event: Any | None = None
+        self._h2d_stream: Any | None = None
         self._dma_done_pending = False
+        self._dma_deferred = False
         self._consumer_done_event: Any | None = None
         self._pending_dma_src: torch.Tensor | None = None
         self._in_pool = False
@@ -225,10 +228,15 @@ class UvaBufferWrapper:
     def _wait_for_pending_dma(self) -> None:
         """Retire any in-flight async H2D copy reading the host mirror before CPU overwrite."""
         if getattr(self, "_dma_done_pending", False):
+            if getattr(self, "_dma_deferred", False):
+                stager = get_active_h2d_stager()
+                if stager is not None:
+                    stager.flush_batched_uva()
             dma_event = getattr(self, "_dma_done_event", None)
             if dma_event is not None:
                 dma_event.synchronize()
             self._dma_done_pending = False
+            self._dma_deferred = False
             self._pending_dma_src = None
 
     def _mark_cpu_modified(self, key: int):
@@ -359,6 +367,9 @@ def _next_buf_with_h2d_fences(self, n: int):
             # memory before growth drops the old UvaBufferWrapper reference.
             next_buf._wait_for_pending_dma()
             if getattr(next_buf, "_dma_done_event", None) is not None and not next_buf._use_real_uva:
+                h2d_stream = getattr(next_buf, "_h2d_stream", None)
+                if h2d_stream is not None:
+                    next_buf._uva.record_stream(h2d_stream)
                 next_buf._uva.record_stream(torch.npu.current_stream())
 
     buf = _ORIG_UVA_POOL_NEXT_BUF(self, n)
@@ -373,10 +384,41 @@ vllm.v1.worker.gpu.buffer_utils.UvaBufferPool._next_buf = _next_buf_with_h2d_fen
 def _copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:
     buf = self._next_buf(n)
     if isinstance(buf, UvaBufferWrapper):
-        return cast(UvaBufferWrapper, buf).copy_chunks_to_uva(chunks, n)
-    # NonUvaBuffer keeps its own CPU mirror and copy on uva().
-    np.concatenate(chunks, out=buf.np[:n], casting="unsafe")
-    return buf.uva(n)
+        out = cast(UvaBufferWrapper, buf).copy_chunks_to_uva(chunks, n)
+    else:
+        # NonUvaBuffer keeps its own CPU mirror and copy on uva().
+        np.concatenate(chunks, out=buf.np[:n], casting="unsafe")
+        out = buf.uva(n)
+    stager = get_active_h2d_stager()
+    if stager is not None:
+        stager.flush_batched_uva(end_defer=True)
+    return out
 
 
 vllm.v1.worker.gpu.buffer_utils.UvaBufferPool.copy_chunks_to_uva = _copy_chunks_to_uva  # type: ignore
+
+_ORIG_STAGED_WRITE_APPLY = vllm.v1.worker.gpu.buffer_utils.StagedWriteTensor.apply_write
+
+
+def _staged_write_apply_with_h2d_batch(self) -> None:
+    stager = get_active_h2d_stager()
+    if stager is None or not self._staged_write_indices:
+        return _ORIG_STAGED_WRITE_APPLY(self)
+    with stager.batch_uva_flushes():
+        return _ORIG_STAGED_WRITE_APPLY(self)
+
+
+vllm.v1.worker.gpu.buffer_utils.StagedWriteTensor.apply_write = _staged_write_apply_with_h2d_batch  # type: ignore
+
+_ORIG_FUSED_STAGED_APPLY = vllm.v1.worker.gpu.buffer_utils.FusedStagedWriter.apply
+
+
+def _fused_staged_apply_with_h2d_batch(self, tensors, output_ptrs, output_strides) -> None:
+    stager = get_active_h2d_stager()
+    if stager is None:
+        return _ORIG_FUSED_STAGED_APPLY(self, tensors, output_ptrs, output_strides)
+    with stager.batch_uva_flushes():
+        return _ORIG_FUSED_STAGED_APPLY(self, tensors, output_ptrs, output_strides)
+
+
+vllm.v1.worker.gpu.buffer_utils.FusedStagedWriter.apply = _fused_staged_apply_with_h2d_batch  # type: ignore

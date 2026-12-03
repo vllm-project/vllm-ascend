@@ -117,7 +117,6 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
-from vllm_ascend.patch.worker.patch_uva import get_active_h2d_stager
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
@@ -888,11 +887,16 @@ class NPUModelRunner(GPUModelRunner):
         )
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         prefill_zos = getattr(self, "_prefill_zos", None)
+        is_non_zos_special = dummy_run or is_profile or self.use_pp
+        skip_decode_zos = (
+            prefill_zos is not None
+            and not is_non_zos_special
+            and not self._should_activate_prefill_zos_step(scheduler_output)
+        )
         use_prefill_zos = (
             prefill_zos is not None
-            and not self.use_pp
-            and not dummy_run
-            and not is_profile
+            and not is_non_zos_special
+            and not skip_decode_zos
             and not torch.npu.is_current_stream_capturing()
         )
         prefill_zos_context = prefill_zos.step_scope() if use_prefill_zos and prefill_zos is not None else nullcontext()
@@ -924,7 +928,10 @@ class NPUModelRunner(GPUModelRunner):
                     if not expects_follow_up:
                         prefill_zos.retire_active_step()
                 elif prefill_zos is not None:
-                    prefill_zos.mark_external_compute_step(capturing=torch.npu.is_current_stream_capturing())
+                    if skip_decode_zos:
+                        prefill_zos.mark_external_compute_step(record_event=False)
+                    else:
+                        prefill_zos.mark_external_compute_step(capturing=torch.npu.is_current_stream_capturing())
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -1069,24 +1076,86 @@ class NPUModelRunner(GPUModelRunner):
                 pending.discard(new_req_data.req_id)
         super().add_requests(scheduler_output)
 
+    def _should_activate_prefill_zos_step(self, scheduler_output: SchedulerOutput) -> bool:
+        """Return True when this step should activate prefill ZOS async H2D offload.
+
+        Empty steps and pure FULL-graph-eligible decode steps stay on the
+        compute stream so tiny decode UVA flushes incur zero cross-stream
+        event/synchronization host tax.
+        """
+        if getattr(scheduler_output, "total_num_scheduled_tokens", 0) <= 0:
+            return False
+        cg_mode = getattr(getattr(self, "compilation_config", None), "cudagraph_mode", None)
+        if cg_mode is None or not cg_mode.has_full_cudagraphs():
+            return True
+        if getattr(scheduler_output, "scheduled_new_reqs", None):
+            return True
+        num_scheduled = getattr(scheduler_output, "num_scheduled_tokens", None)
+        if not num_scheduled:
+            return False
+        decode_query_len = getattr(self, "decode_query_len", 1)
+        if max(num_scheduled.values()) > decode_query_len:
+            return True
+        req_states = getattr(self, "req_states", None)
+        prefill_len = getattr(req_states, "prefill_len", None) if req_states is not None else None
+        prefill_len_np = getattr(prefill_len, "np", None)
+        req_id_to_index = getattr(req_states, "req_id_to_index", None) if req_states is not None else None
+        if prefill_len_np is None or req_id_to_index is None:
+            return True
+        draft_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+        pcp_enabled = self.pcp_manager is not None
+        cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        cached_ids = getattr(cached_reqs, "req_ids", None) if cached_reqs is not None else None
+        cached_computed = getattr(cached_reqs, "num_computed_tokens", None) if cached_reqs is not None else None
+        if cached_ids is not None and cached_computed is not None:
+            checked_count = 0
+            for req_id, computed in zip(cached_ids, cached_computed):
+                sched_toks = num_scheduled.get(req_id)
+                if sched_toks is None:
+                    continue
+                checked_count += 1
+                req_idx = req_id_to_index.get(req_id)
+                if req_idx is None:
+                    return True
+                computed_int = int(computed)
+                if computed_int < int(prefill_len_np[req_idx]):
+                    num_new = int(sched_toks) - len(draft_tokens.get(req_id, ()))
+                    if computed_int == 0 or num_new != 1 or pcp_enabled:
+                        return True
+            if checked_count == len(num_scheduled):
+                return False
+        num_computed_np = getattr(req_states, "num_computed_tokens_np", None)
+        if num_computed_np is None:
+            return True
+        for req_id, sched_toks in num_scheduled.items():
+            req_idx = req_id_to_index.get(req_id)
+            if req_idx is None:
+                return True
+            computed_int = int(num_computed_np[req_idx])
+            if computed_int < int(prefill_len_np[req_idx]):
+                num_new = int(sched_toks) - len(draft_tokens.get(req_id, ()))
+                if computed_int == 0 or num_new != 1 or pcp_enabled:
+                    return True
+        return False
+
     def _can_use_prefill_zos_h2d(
         self,
         batch_desc: BatchExecutionDescriptor,
-        adaptive_verification_manager: Any,
+        adaptive_verification_active: bool,
     ) -> bool:
         """Return True when step metadata can be packed onto the async H2D copy stream.
 
         PP > 1 retains ``idx_mapping`` across pipeline stages in ``PPHandler``,
-        while FULL ACLGraph capture/replay and adaptive verification stay on
-        the persistent compute-stream path.
+        while FULL ACLGraph capture/replay and active adaptive verification
+        stay on the persistent compute-stream path.
         """
         prefill_zos = getattr(self, "_prefill_zos", None)
         return (
             prefill_zos is not None
             and not self.use_pp
-            and get_active_h2d_stager() is prefill_zos
+            and prefill_zos.is_active()
             and batch_desc.cg_mode != CUDAGraphMode.FULL
-            and adaptive_verification_manager is None
+            and not adaptive_verification_active
         )
 
     def _stage_prefill_zos_step_metadata(
@@ -1176,7 +1245,6 @@ class NPUModelRunner(GPUModelRunner):
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
         adaptive_verification_manager = self.adaptive_verification
-        use_prefill_zos_h2d = self._can_use_prefill_zos_h2d(batch_desc, adaptive_verification_manager)
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -1222,6 +1290,7 @@ class NPUModelRunner(GPUModelRunner):
         adaptive_verification_active = (
             adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
         )
+        use_prefill_zos_h2d = self._can_use_prefill_zos_h2d(batch_desc, adaptive_verification_active)
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
         if adaptive_verification_active:
@@ -1310,7 +1379,11 @@ class NPUModelRunner(GPUModelRunner):
                     total_num_draft_tokens,
                 )
 
-        if self.use_fia and adaptive_verification_manager:
+        if (
+            self.use_fia
+            and adaptive_verification_manager
+            and (adaptive_verification_active or batch_desc.cg_mode == CUDAGraphMode.FULL)
+        ):
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc_for_fia(
                     num_tokens_after_padding,

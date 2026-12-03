@@ -21,11 +21,6 @@ from vllm_ascend.compilation.acl_graph import (
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.patch.worker.patch_uva import (
-    _int64_storage,
-    reset_active_h2d_stager,
-    set_active_h2d_stager,
-)
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
@@ -295,6 +290,7 @@ class _H2DStagingSlot:
     dma_done_pending: bool = False
     consumer_done_pending: bool = False
     needs_compute_stream_wait: bool = True
+    used_on_h2d: bool = False
 
     @property
     def capacity(self) -> int:
@@ -329,6 +325,11 @@ class AsyncH2DBatchStager:
             raise ValueError(
                 f"initial_capacity_bytes must be an int >= {self.ALIGNMENT}, got {initial_capacity_bytes!r}"
             )
+        # Lazy import breaks the worker.v2.utils <-> patch.worker import cycle
+        # when callers import worker.v2.utils before patch.worker initializes.
+        from vllm_ascend.patch.worker import patch_uva
+
+        self._patch_uva = patch_uva
         self.device = device
         self.max_concurrency = max(2, max_concurrency)
         self._initial_capacity_bytes = initial_capacity_bytes
@@ -337,15 +338,41 @@ class AsyncH2DBatchStager:
         self._slots: list[_H2DStagingSlot] = [
             self._alloc_slot(initial_capacity_bytes) for _ in range(self.max_concurrency)
         ]
+        # Pre-allocate a reusable consumer-event ring so active steps never
+        # pay per-step aclrtCreateEvent allocation overhead on the hot path.
+        self._consumer_event_ring: list[Any] = [torch.npu.Event() for _ in range(self.max_concurrency + 2)]
+        self._consumer_event_recorded: list[bool] = [False] * len(self._consumer_event_ring)
+        self._next_consumer_event = 0
         self._next_slot = 0
         self._step_active = False
         self._step_slots: list[int] = []
         self._step_uva_buffers: list[Any] = []
         self._step_uva_buffer_ids: set[int] = set()
+        self._step_waited_events: set[int] = set()
+        self._uva_batch_defer_stack: list[bool] = []
+        self._batch_pending_uva_buffers: list[Any] = []
         self._tracked_uva_buffers: weakref.WeakSet[Any] = weakref.WeakSet()
         self._last_step_consumer_event: Any | None = None
         self._external_consumer_event: Any | None = None
         self._external_epoch = 0
+
+    def is_active(self) -> bool:
+        """Return True when this stager is bound to the current step context."""
+        return self._patch_uva.get_active_h2d_stager() is self
+
+    def _record_consumer_event(self, stream: Any) -> Any:
+        idx = self._next_consumer_event
+        self._next_consumer_event = (idx + 1) % len(self._consumer_event_ring)
+        event = self._consumer_event_ring[idx]
+        event.record(stream)
+        self._consumer_event_recorded[idx] = True
+        return event
+
+    def _wait_h2d_on_event(self, event: Any) -> None:
+        event_id = id(event)
+        if event_id not in self._step_waited_events:
+            self.h2d_stream.wait_event(event)
+            self._step_waited_events.add(event_id)
 
     def _alloc_slot(self, capacity: int) -> _H2DStagingSlot:
         host_slab = torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=self._pin_memory)
@@ -365,6 +392,9 @@ class AsyncH2DBatchStager:
         if slot.consumer_done_pending:
             slot.consumer_done_event.synchronize()
             slot.consumer_done_pending = False
+        if slot.used_on_h2d:
+            slot.device_slab.record_stream(self.h2d_stream)
+            slot.used_on_h2d = False
         new_capacity = max(self.ALIGNMENT, 1 << (required_bytes - 1).bit_length())
         new_host_slab = torch.empty(new_capacity, dtype=torch.uint8, device="cpu", pin_memory=self._pin_memory)
         new_device_slab = torch.empty(new_capacity, dtype=torch.uint8, device=self.device)
@@ -395,11 +425,50 @@ class AsyncH2DBatchStager:
         if self._step_active or self._step_slots or self._step_uva_buffers:
             self.retire_active_step()
         self._step_active = True
-        token = set_active_h2d_stager(self)
+        token = self._patch_uva.set_active_h2d_stager(self)
         try:
             yield
         finally:
-            reset_active_h2d_stager(token)
+            self._patch_uva.reset_active_h2d_stager(token)
+
+    @contextmanager
+    def batch_uva_flushes(self) -> Iterator[None]:
+        """Coalesce DMA event recording and compute_stream waits across UVA flushes."""
+        self._uva_batch_defer_stack.append(True)
+        try:
+            yield
+        finally:
+            try:
+                self.flush_batched_uva()
+            finally:
+                self._uva_batch_defer_stack.pop()
+
+    def flush_batched_uva(
+        self,
+        *,
+        compute_stream: Any | None = None,
+        end_defer: bool = False,
+    ) -> None:
+        """Record one DMA event and one compute_stream wait for deferred UVA flushes."""
+        if end_defer and self._uva_batch_defer_stack:
+            self._uva_batch_defer_stack[-1] = False
+        pending = self._batch_pending_uva_buffers
+        if not pending:
+            return
+        last_buf = pending[-1]
+        dma_event = getattr(last_buf, "_owned_dma_event", None)
+        if dma_event is None:
+            dma_event = torch.npu.Event()
+            last_buf._owned_dma_event = dma_event
+        dma_event.record(self.h2d_stream)
+        for buf in pending:
+            buf._dma_done_event = dma_event
+            buf._dma_done_pending = True
+            buf._dma_deferred = False
+        pending.clear()
+        if compute_stream is None:
+            compute_stream = torch.npu.current_stream()
+        compute_stream.wait_event(dma_event)
 
     def on_pool_slot_rotate_away(self, buf: Any) -> None:
         """Update a rotating-out pool slot's fence if later steps could have read it."""
@@ -410,15 +479,17 @@ class AsyncH2DBatchStager:
         elif self._external_epoch > getattr(buf, "_last_external_epoch", 0):
             buf._needs_compute_stream_wait = True
 
-    def mark_external_compute_step(self, *, capturing: bool = False) -> None:
+    def mark_external_compute_step(self, *, capturing: bool = False, record_event: bool = True) -> None:
         """Fence subsequent async H2D writes after a non-ZOS/dummy/capture compute step."""
-        self._external_epoch += 1
-        if capturing:
-            self._external_consumer_event = None
-            self._last_step_consumer_event = None
+        self._step_waited_events.clear()
+        if capturing or not record_event:
+            if capturing or self._tracked_uva_buffers:
+                self._external_epoch += 1
+                self._external_consumer_event = None
+                self._last_step_consumer_event = None
             return
-        ext_event = torch.npu.Event()
-        ext_event.record(torch.npu.current_stream())
+        self._external_epoch += 1
+        ext_event = self._record_consumer_event(torch.npu.current_stream())
         self._external_consumer_event = ext_event
         self._last_step_consumer_event = ext_event
 
@@ -473,12 +544,12 @@ class AsyncH2DBatchStager:
             self.h2d_stream.wait_stream(compute_stream)
             slot.needs_compute_stream_wait = False
         elif slot.consumer_done_pending:
-            self.h2d_stream.wait_event(slot.consumer_done_event)
+            self._wait_h2d_on_event(slot.consumer_done_event)
 
         with torch.npu.stream(self.h2d_stream):
-            slot.device_slab.record_stream(self.h2d_stream)
             slot.device_slab[:total_bytes].copy_(slot.host_slab[:total_bytes], non_blocking=True)
             slot.dma_done_event.record(self.h2d_stream)
+        slot.used_on_h2d = True
         slot.dma_done_pending = True
 
         compute_stream.wait_event(slot.dma_done_event)
@@ -499,10 +570,6 @@ class AsyncH2DBatchStager:
         if getattr(buf, "_pending_dma_src", None) is not None and getattr(buf, "_dma_done_pending", False):
             buf._wait_for_pending_dma()
         compute_stream = torch.npu.current_stream()
-        dma_event = getattr(buf, "_dma_done_event", None)
-        if dma_event is None:
-            dma_event = torch.npu.Event()
-            buf._dma_done_event = dma_event
 
         buf_id = id(buf)
         in_pool = getattr(buf, "_in_pool", False)
@@ -515,39 +582,65 @@ class AsyncH2DBatchStager:
         else:
             if buf_ext_epoch < self._external_epoch:
                 if self._external_consumer_event is not None:
-                    self.h2d_stream.wait_event(self._external_consumer_event)
+                    self._wait_h2d_on_event(self._external_consumer_event)
                 else:
                     self.h2d_stream.wait_stream(compute_stream)
                 buf._last_external_epoch = self._external_epoch
             consumer_event = getattr(buf, "_consumer_done_event", None)
             if consumer_event is not None and consumer_event is not self._external_consumer_event:
-                self.h2d_stream.wait_event(consumer_event)
+                self._wait_h2d_on_event(consumer_event)
+
+        int64_storage = self._patch_uva._int64_storage
+        defer = bool(self._uva_batch_defer_stack) and self._uva_batch_defer_stack[-1]
+        is_sparse = bool(dirty_rows) and (dirty_rows[-1] - dirty_rows[0] != len(dirty_rows) - 1)
+        will_defer = defer and not is_sparse and buf_id not in self._step_uva_buffer_ids
+
+        dma_event: Any | None = None
+        if not will_defer and not self._batch_pending_uva_buffers:
+            dma_event = getattr(buf, "_owned_dma_event", None)
+            if dma_event is None:
+                dma_event = torch.npu.Event()
+                buf._owned_dma_event = dma_event
 
         sparse_copied: torch.Tensor | None = None
         sparse_src: torch.Tensor | None = None
         with torch.npu.stream(self.h2d_stream):
-            buf._uva.record_stream(self.h2d_stream)
+            if not in_pool:
+                buf._uva.record_stream(self.h2d_stream)
             if prefix_end:
-                _int64_storage(buf._uva[:prefix_end]).copy_(_int64_storage(buf._cpu[:prefix_end]), non_blocking=True)
+                int64_storage(buf._uva[:prefix_end]).copy_(int64_storage(buf._cpu[:prefix_end]), non_blocking=True)
             if dirty_rows:
                 n_dirty = len(dirty_rows)
                 start_row = dirty_rows[0]
-                if dirty_rows[-1] - start_row == n_dirty - 1:
-                    _int64_storage(buf._uva[start_row : start_row + n_dirty]).copy_(
-                        _int64_storage(buf._cpu[start_row : start_row + n_dirty]), non_blocking=True
+                if not is_sparse:
+                    int64_storage(buf._uva[start_row : start_row + n_dirty]).copy_(
+                        int64_storage(buf._cpu[start_row : start_row + n_dirty]), non_blocking=True
                     )
                 else:
                     sparse_src = buf._cpu[dirty_rows].pin_memory()
-                    sparse_copied = _int64_storage(sparse_src).to(device=buf._uva.device, non_blocking=True)
+                    sparse_copied = int64_storage(sparse_src).to(device=buf._uva.device, non_blocking=True)
                     sparse_copied.record_stream(compute_stream)
-            dma_event.record(self.h2d_stream)
+            if dma_event is not None:
+                dma_event.record(self.h2d_stream)
+        buf._h2d_stream = self.h2d_stream
         buf._pending_dma_src = sparse_src
         buf._dma_done_pending = True
 
-        compute_stream.wait_event(dma_event)
+        if will_defer:
+            buf._dma_deferred = True
+            self._batch_pending_uva_buffers.append(buf)
+        elif dma_event is not None:
+            buf._dma_deferred = False
+            buf._dma_done_event = dma_event
+            compute_stream.wait_event(dma_event)
+        else:
+            buf._dma_deferred = True
+            self._batch_pending_uva_buffers.append(buf)
+            self.flush_batched_uva(compute_stream=compute_stream)
+
         if sparse_copied is not None:
             # Keep h2d_stream DMA-only by scattering indexed rows on compute_stream.
-            _int64_storage(buf._uva)[dirty_rows] = sparse_copied
+            int64_storage(buf._uva)[dirty_rows] = sparse_copied
 
         self._tracked_uva_buffers.add(buf)
         if buf_id not in self._step_uva_buffer_ids:
@@ -556,18 +649,31 @@ class AsyncH2DBatchStager:
 
     def retire_active_step(self) -> None:
         """Record compute-stream consumer fences for all buffers used by the active step."""
+        if self._batch_pending_uva_buffers:
+            self.flush_batched_uva()
         if not self._step_active and not self._step_slots and not self._step_uva_buffers:
+            return
+        self._step_waited_events.clear()
+        if not self._step_slots and not self._step_uva_buffers:
+            # Idle / FULL-decode step performed no async H2D staging or UVA
+            # offload; retire at zero event cost and advance untracked epoch
+            # so previously tracked pool slots fall back to a safe fence.
+            self._step_active = False
+            if self._tracked_uva_buffers:
+                self._external_epoch += 1
+                self._external_consumer_event = None
+                self._last_step_consumer_event = None
             return
         compute_stream = torch.npu.current_stream()
         for slot_idx in self._step_slots:
             slot = self._slots[slot_idx]
             slot.consumer_done_event.record(compute_stream)
             slot.consumer_done_pending = True
-        step_consumer_event = torch.npu.Event()
-        step_consumer_event.record(compute_stream)
-        self._last_step_consumer_event = step_consumer_event
-        for buf in self._step_uva_buffers:
-            buf._consumer_done_event = step_consumer_event
+        if self._step_uva_buffers or self._tracked_uva_buffers:
+            step_consumer_event = self._record_consumer_event(compute_stream)
+            self._last_step_consumer_event = step_consumer_event
+            for buf in self._step_uva_buffers:
+                buf._consumer_done_event = step_consumer_event
         self._step_active = False
         self._step_slots.clear()
         self._step_uva_buffers.clear()
@@ -575,6 +681,8 @@ class AsyncH2DBatchStager:
 
     def close(self) -> None:
         """Retire pending DMAs and consumer fences before releasing staged buffers."""
+        if self._batch_pending_uva_buffers:
+            self.flush_batched_uva()
         for slot in self._slots:
             if slot.dma_done_pending:
                 slot.dma_done_event.synchronize()
@@ -582,15 +690,31 @@ class AsyncH2DBatchStager:
             if slot.consumer_done_pending:
                 slot.consumer_done_event.synchronize()
                 slot.consumer_done_pending = False
+            if slot.used_on_h2d:
+                slot.device_slab.record_stream(self.h2d_stream)
+                slot.used_on_h2d = False
+        for idx, event in enumerate(self._consumer_event_ring):
+            if self._consumer_event_recorded[idx]:
+                event.synchronize()
+                self._consumer_event_recorded[idx] = False
         for buf in list(self._tracked_uva_buffers):
             wait_dma = getattr(buf, "_wait_for_pending_dma", None)
             if wait_dma is not None:
                 wait_dma()
+            if not getattr(buf, "_use_real_uva", False):
+                uva = getattr(buf, "_uva", None)
+                if uva is not None:
+                    uva.record_stream(self.h2d_stream)
         self._step_active = False
         self._step_slots.clear()
         self._step_uva_buffers.clear()
         self._step_uva_buffer_ids.clear()
+        self._step_waited_events.clear()
+        self._uva_batch_defer_stack.clear()
+        self._batch_pending_uva_buffers.clear()
         self._tracked_uva_buffers.clear()
         self._last_step_consumer_event = None
         self._external_consumer_event = None
         self._slots.clear()
+        self._consumer_event_ring.clear()
+        self._consumer_event_recorded.clear()
