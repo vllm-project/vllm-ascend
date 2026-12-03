@@ -1338,7 +1338,7 @@ def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
         attention_config=SimpleNamespace(hisparse_config=None),
     )
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_compat import get_group_layout
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
     from vllm_ascend.utils import vllm_version_is
 
     builder = AscendKVCacheConfigBuilder()
@@ -1348,7 +1348,12 @@ def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
 
     assert len(groups) == 6
     assert [
-        (len(g.layer_names), get_group_layout(g).block_size, get_group_layout(g).page_size_bytes) for g in groups
+        (
+            len(g.layer_names),
+            get_group_layout(g).block_size,
+            sum(spec.page_size_bytes for spec in get_group_layer_layouts(g).values()),
+        )
+        for g in groups
     ] == [
         (26, 256, 26 * main_page),
         (13, 8, 13 * main_page),
