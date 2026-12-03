@@ -456,6 +456,7 @@ def test_platform_hybrid_alignment_uses_mxfp_customized_page_size(monkeypatch, m
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         kv_transfer_config=None,
+        speculative_config=None,
         use_flashinfer_replayssm=False,
     )
     monkeypatch.setattr(
