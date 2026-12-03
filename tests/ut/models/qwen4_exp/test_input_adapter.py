@@ -500,14 +500,14 @@ def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch
     )
     main = SimpleNamespace(
         num_actual_tokens=4,
-        max_query_len=0,
+        max_query_len=2,
         block_table=torch.zeros((2, 8), dtype=torch.int32),
         qsa_request_plan=None,
         qsa_graph_query_offsets=oversized_offsets,
     )
     mtp_main = SimpleNamespace(
         num_actual_tokens=4,
-        max_query_len=0,
+        max_query_len=2,
         block_table=main.block_table,
         qsa_request_plan=None,
         qsa_graph_query_offsets=oversized_offsets,
@@ -528,11 +528,11 @@ def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch
     assert mtp_main.qsa_gbsa_metadata.data_ptr() == gbsa_ptr
     assert calls == {"li": 1, "gbsa": 1}
 
-    oversized_offsets[:3].copy_(torch.tensor([0, 3, 4], dtype=torch.int32))
+    seq_lens.add_(1)
     adapter.prepare_attention_metadata(metadata, full_graph=True)
     assert main.qsa_request_cu_q.data_ptr() == cu_q_ptr
     assert main.qsa_gbsa_metadata.data_ptr() == gbsa_ptr
-    torch.testing.assert_close(main.qsa_request_cu_q, torch.tensor([0, 3, 4], dtype=torch.int64))
+    torch.testing.assert_close(main.qsa_request_cu_q, torch.tensor([0, 2, 4], dtype=torch.int64))
 
     # Draft replay has one physical query per request, even when the last KV length is zero.
     raw.token_to_req = torch.tensor([0, -1], dtype=torch.int32)
@@ -545,6 +545,18 @@ def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch
     compressed.num_actual_tokens = 2
     compressed.token_to_req = raw.token_to_req
     adapter.prepare_attention_metadata(metadata, full_graph=True)
-    assert main.qsa_request_cu_q.data_ptr() == cu_q_ptr
+    assert main.qsa_request_cu_q.data_ptr() != cu_q_ptr
     torch.testing.assert_close(main.qsa_request_cu_q, torch.tensor([0, 1, 2], dtype=torch.int64))
-    torch.testing.assert_close(seq_lens, torch.tensor([8, 0], dtype=torch.int32))
+    torch.testing.assert_close(seq_lens, torch.tensor([9, 0], dtype=torch.int32))
+
+
+def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
+    adapter_class, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    main = SimpleNamespace(num_actual_tokens=0, qsa_gbsa_metadata=torch.ones(1))
+    raw = SimpleNamespace(token_to_req=torch.empty(0, dtype=torch.int32))
+
+    adapter_class(_Model(layer))._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
+
+    assert calls["gbsa"] == 0
+    assert main.qsa_gbsa_metadata is None

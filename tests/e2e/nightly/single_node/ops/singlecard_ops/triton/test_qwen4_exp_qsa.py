@@ -315,16 +315,8 @@ def test_qsa_request_page_table_graph_replay(query_width):
     with torch.npu.graph(graph):
         dispatch(captured)
 
-    cases = [(uniform, [153, 201, 279]), (uniform, [259, 131, 0])]
-    if query_width == 3:
-        cases.extend([([2, 4, 3], [199, 267, 130]), ([4, 5, 0], [145, 249, 0]), ([2, 3, 4], [145, 249, 0])])
-    for step, (counts, lengths) in enumerate(cases, 1):
-        pages.copy_(torch.arange(9, dtype=torch.int32).roll(step).reshape(3, 3))
-        query.copy_(torch.randn_like(query))
-        replay = prepare(counts, lengths)
-        assert replay.qsa_request_cu_q.data_ptr() == captured.qsa_request_cu_q.data_ptr()
-        assert replay.qsa_gbsa_metadata.data_ptr() == captured.qsa_gbsa_metadata.data_ptr()
-        expected = qsa_gbsa_attention(
+    def reference():
+        return qsa_gbsa_attention(
             query,
             key,
             value,
@@ -335,8 +327,21 @@ def test_qsa_request_page_table_graph_replay(query_width):
             raw.seq_lens,
             torch.empty_like(query),
         )
+
+    for step, lengths in enumerate(([153, 201, 279], [259, 131, 0]), 1):
+        pages.copy_(torch.arange(9, dtype=torch.int32).roll(step).reshape(3, 3))
+        query.copy_(torch.randn_like(query))
+        replay = prepare(uniform, lengths)
+        assert replay.qsa_request_cu_q.data_ptr() == captured.qsa_request_cu_q.data_ptr()
+        assert replay.qsa_gbsa_metadata.data_ptr() == captured.qsa_gbsa_metadata.data_ptr()
+        expected = reference()
         graph.replay()
-        live_rows = sum(c for c, length in zip(counts, lengths) if length)
+        live_rows = query_width * sum(bool(length) for length in lengths)
         torch.testing.assert_close(output[:live_rows], expected[:live_rows], rtol=0, atol=0)
         if all(lengths):
-            torch.testing.assert_close(dispatch(prepare(counts, lengths, eager=True)), expected, rtol=0, atol=0)
+            torch.testing.assert_close(dispatch(prepare(uniform, lengths, eager=True)), expected, rtol=0, atol=0)
+
+    if query_width == 3:
+        # Eager dispatch uses the actual request boundaries, including uneven draft widths.
+        meta = prepare([2, 4, 3], [199, 267, 130], eager=True)
+        torch.testing.assert_close(dispatch(meta), reference(), rtol=0, atol=0)

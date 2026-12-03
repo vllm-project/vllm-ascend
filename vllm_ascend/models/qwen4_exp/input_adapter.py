@@ -143,7 +143,7 @@ class Qwen4ExpPreparedInputAdapter:
     def __init__(self, model: torch.nn.Module) -> None:
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
-        self._graph_query_offsets: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_model(model)
 
@@ -279,17 +279,6 @@ class Qwen4ExpPreparedInputAdapter:
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
-        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
-        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
-        common = dict(
-            cu_seqlens_q=query_start_loc.clamp_max(rows),
-            seqused_k=compressed_lengths,
-            cmp_residual_k=residual_lengths,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=GBSA_COMPRESS_RATIO,
-        )
         head_dim = int(layer.indexer.index_head_dim)
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
@@ -308,6 +297,17 @@ class Qwen4ExpPreparedInputAdapter:
         if prepared is not None:
             metadata.qsa_lightning_v2_metadata = prepared
             return
+        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
+        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
+        common = dict(
+            cu_seqlens_q=query_start_loc.clamp_max(rows),
+            seqused_k=compressed_lengths,
+            cmp_residual_k=residual_lengths,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=GBSA_COMPRESS_RATIO,
+        )
         import cann_ops_transformer  # noqa: F401
 
         generated = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
@@ -335,22 +335,17 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
+        if rows == 0:
+            # Sharded PCP can leave a rank without local query rows.
+            main.qsa_gbsa_metadata = None
+            return
         requests = int(raw.seq_lens.shape[0])
-        token_to_req = raw.token_to_req[:rows].to(torch.int64)
         positions = raw.logical_positions[:rows]
-        # Match both Python indexing and the Triton preparation kernel: a
-        # negative request index addresses from the end, so graph-padding -1
-        # rows use the final request rather than request zero.
-        visible = torch.minimum(
-            positions.add(1).clamp_min(0),
-            raw.seq_lens[token_to_req],
-        ).to(torch.int32)
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
-        counts = counts.clamp_max(max_groups)
         num_kv_heads = int(layer.num_kv_heads)
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
+        fixed_width = 0
         if graph_offsets is not None:
             graph_offsets = graph_offsets[: requests + 1]
         if (
@@ -359,12 +354,19 @@ class Qwen4ExpPreparedInputAdapter:
             and main.block_table.shape[0] == requests
             and graph_offsets.shape == (requests + 1,)
         ):
-            # Capture and replay use the same int64 buffer. The runner supplies
-            # padded request boundaries on device, including synthetic requests.
-            key = (graph_offsets.device, requests)
+            # A uniform decode graph pads every request slot to its capture width.
+            # Keep its boundaries immutable and separate from explicit offsets.
+            width = int(main.max_query_len)
+            fixed_width = width if width > 0 and rows == requests * width else 0
+            key = (graph_offsets.device, requests, fixed_width)
             graph_cu_q = self._graph_query_offsets.get(key)
             if graph_cu_q is None:
-                graph_cu_q = torch.empty(requests + 1, dtype=torch.int64, device=graph_offsets.device)
+                if fixed_width:
+                    graph_cu_q = torch.arange(
+                        0, rows + 1, fixed_width, dtype=torch.int64, device=graph_offsets.device
+                    )
+                else:
+                    graph_cu_q = torch.empty(requests + 1, dtype=torch.int64, device=graph_offsets.device)
                 self._graph_query_offsets[key] = graph_cu_q
             main.qsa_request_cu_q = graph_cu_q
         elif full_graph or graph_offsets is not None:
@@ -391,12 +393,18 @@ class Qwen4ExpPreparedInputAdapter:
         if prepared is not None:
             main.qsa_gbsa_metadata = prepared
             return
-        if graph_cu_q is not None and graph_offsets is not None:
-            if main.max_query_len == 1 and rows == requests:
-                # Include padded query rows while preserving the captured buffer address.
-                torch.arange(requests + 1, out=graph_cu_q)
-            else:
-                graph_cu_q.copy_(graph_offsets)
+        if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
+            graph_cu_q.copy_(graph_offsets)
+        token_to_req = raw.token_to_req[:rows].to(torch.int64)
+        # Match both Python indexing and the Triton preparation kernel: a
+        # negative request index addresses from the end, so graph-padding -1
+        # rows use the final request rather than request zero.
+        visible = torch.minimum(
+            positions.add(1).clamp_min(0),
+            raw.seq_lens[token_to_req],
+        ).to(torch.int32)
+        counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
+        counts = counts.clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         # Metadata generation consumes the GBSA geometry and counts.  Selected
         # indices are produced later by LI and passed to the attention operator.
