@@ -90,7 +90,13 @@ def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_pa
     from vllm_ascend.device.triton_gate import validate_model_triton_compatibility
 
     class NativeModel(torch.nn.Module):
-        def forward(self, *args, **kwargs):
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+
+        def embed_input_ids(self, input_ids):
+            raise AssertionError("Model execution is not part of config inspection")
+
+        def forward(self, input_ids, positions):
             raise AssertionError("Model execution is not part of config inspection")
 
         def compute_logits(self, *args, **kwargs):
@@ -98,6 +104,7 @@ def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_pa
 
     # Real vLLM metadata, with a CPU-only model standing in for the native module.
     info = cold_registry._ModelInfo.from_model_cls(NativeModel)
+    assert info.is_text_generation_model
     native_entry = cold_registry.ModelRegistry.models["Qwen2ForCausalLM"]
     entries = []
 
