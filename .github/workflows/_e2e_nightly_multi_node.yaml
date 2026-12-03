@@ -177,12 +177,12 @@ defaults:
 # only cancel in-progress runs of the same workflow
 # and ignore the lint / 8 cards test type
 concurrency:
-  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
+  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path || inputs.tests }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   e2e:
-    name: ${{ inputs.config_file_path }}
+    name: ${{ inputs.config_file_path || inputs.name || inputs.tests }}
     # Stream logs enforces the test-run budget (120 min for scheduled runs,
     # 240 min or 1440 min with AOP for PR runs). The job timeout is the overall
     # budget and must also cover checkout, LWS creation, NPU queue wait and log
