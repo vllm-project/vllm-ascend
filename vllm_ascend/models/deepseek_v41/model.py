@@ -131,7 +131,7 @@ from .cache_config import (
     make_mla_cache_spec,
     make_swa_cache_spec,
     uses_a5_packed_cache,
-    uses_a3_int8_packed_cache,
+    uses_int8_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
@@ -1078,7 +1078,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             # Producer DCP uses the nested DSA impl for projections; v41_attn executes attention.
             register_inner_attention=vllm_config.parallel_config.decode_context_parallel_size == 1,
             swa_packed_int8=(
-                uses_a3_int8_packed_cache(vllm_config.cache_config.cache_dtype)
+                uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
                 and role.compress_ratio in (1, 2)
             ),
         )
@@ -1090,7 +1090,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         backend = DeviceOperator.get_dsv41_packed_cache_ops(vllm_config.cache_config.cache_dtype)
         if (
             backend is not None
-            and getattr(backend, "uses_a3_int8_packed_cache", False)
+            and getattr(backend, "uses_int8_packed_cache", False)
             and role.compress_ratio not in (1, 2)
         ):
             backend = None

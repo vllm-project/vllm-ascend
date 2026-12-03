@@ -54,9 +54,9 @@ SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
     KVCacheLayout.LBHNC,
 )
 
-# A3 INT8 CSA stores one packed 608-byte record per cache token:
+# INT8 CSA stores one packed 608-byte record per cache token:
 #   rope(64 bf16) | nope(448 int8) | scale(7 bf16) | padding(18 bytes)
-A3_INT8_KV_RECORD_BYTES = 608
+INT8_KV_RECORD_BYTES = 608
 
 
 def uses_a5_packed_cache() -> bool:
@@ -106,8 +106,8 @@ def prepare_pool_model_identity(config: VllmConfig) -> None:
         spec._ascend_cp_pool_spec_hash = hash_config(spec)
 
 
-def uses_a3_int8_packed_cache(cache_dtype: str | None = None) -> bool:
-    """Select the A3 INT8 CSA packed-cache ABI for --kv-cache-dtype int8."""
+def uses_int8_packed_cache(cache_dtype: str | None = None) -> bool:
+    """Select the INT8 CSA packed-cache ABI for --kv-cache-dtype int8."""
     profile = get_current_hardware_profile()
     return (
         str(cache_dtype).lower() == "int8"
@@ -138,13 +138,13 @@ def make_swa_cache_spec(
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     elif packed_int8:
-        if not uses_a3_int8_packed_cache(cache_dtype):
-            raise ValueError("A3 INT8 packed SWA cache requires --kv-cache-dtype int8")
+        if not uses_int8_packed_cache(cache_dtype):
+            raise ValueError("INT8 packed SWA cache requires --kv-cache-dtype int8")
         if head_size != MLA_HEAD_DIM:
-            raise ValueError(f"A3 INT8 CSA requires head size {MLA_HEAD_DIM}, got {head_size}")
-        head_size = A3_INT8_KV_RECORD_BYTES
+            raise ValueError(f"INT8 CSA requires head size {MLA_HEAD_DIM}, got {head_size}")
+        head_size = INT8_KV_RECORD_BYTES
         dtype = torch.int8
-        cache_dtype = "a3_int8_packed"
+        cache_dtype = "int8_bf16_rope_scale"
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -169,10 +169,10 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=F
         if use_flashmla:
             head_size = FLASHMLA_LONG_BYTES
             scale_dtype = torch.uint8
-    elif uses_a3_int8_packed_cache(cache_dtype) and compress_ratio in (1, 2):
+    elif uses_int8_packed_cache(cache_dtype) and compress_ratio in (1, 2):
         if head_size != MLA_HEAD_DIM:
-            raise ValueError(f"A3 INT8 CSA requires head size {MLA_HEAD_DIM}, got {head_size}")
-        head_size = A3_INT8_KV_RECORD_BYTES
+            raise ValueError(f"INT8 CSA requires head size {MLA_HEAD_DIM}, got {head_size}")
+        head_size = INT8_KV_RECORD_BYTES
         dtype = torch.int8
         scale_dtype = torch.bfloat16
     else:
