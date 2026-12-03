@@ -10,7 +10,7 @@ for the TileLang integration roadmap.
 - [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`.
 - [ ] Markdown operator document: `vllm_ascend/ops/tilelang/docs/<operator>.md`, covering functionality, algorithm, parameters, constraints, origin and test entry points.
 - [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend the operator's existing test file for additional cases.
-- [ ] CPU unit tests, when applicable: `tests/ut/ops/` for host-side wrapper or dispatch logic and `tests/ut/model_executor/warmup/` for warmup logic. Name each test file after the operator or component it exercises.
+- [ ] CPU unit tests, when applicable: `tests/ut/ops/tilelang/test_<operator>.py` for host-side wrapper or dispatch logic and `tests/ut/model_executor/warmup/` for warmup logic. Name warmup test files after the component they exercise.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
 ## Overall objectives
