@@ -148,7 +148,7 @@ def test_tp_aware_norm_preserves_residual_interface(norm_config):
     expected = rms_reference(added, norm.weight, norm.variance_epsilon)
     with (
         patch("vllm_ascend.ops.layernorm.enable_custom_op", return_value=False),
-        patch("torch_npu.npu_add_rms_norm", return_value=(expected, None, added)) as add_norm,
+        patch("torch_npu.npu_add_rms_norm", create=True, return_value=(expected, None, added)) as add_norm,
         patch("torch_npu.npu_rms_norm") as rms_norm,
     ):
         output, output_residual = norm(x, residual)
