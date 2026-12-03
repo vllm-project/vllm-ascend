@@ -429,6 +429,12 @@ that includes that change to get the optimization with the same serving flags.
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
+    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
+    the EP group. The `64`-step load window and `128`-step rearrangement interval
+    suit short benchmarks. For production, use `window_size: 1000` and
+    `step_interval: 3000` as described in the
+    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
     model computation.
@@ -694,8 +700,6 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    <a id="deepseek-v41-950dt-prefill"></a>
-
     ##### Start the 950DT Prefill Node
 
     On Prefill, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
@@ -740,6 +744,13 @@ that includes that change to get the optimization with the same serving flags.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size": 64,
+            "step_interval": 128,
+            "policy": "stair",
+            "num_redundant_experts": 16
+        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -1094,6 +1105,12 @@ that includes that change to get the optimization with the same serving flags.
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service IP,
     network interface, and local checkpoint path.
 
+    The `--eplb-config` settings below use `window_size: 64` and
+    `step_interval: 128` for short benchmark runs. These smaller values provide
+    faster load feedback and more frequent expert rearrangements. For production
+    deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
+    behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     ```shell
     #!/usr/bin/env bash
 
@@ -1128,6 +1145,13 @@ that includes that change to get the optimization with the same serving flags.
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size":64,
+            "step_interval":128,
+            "policy":"stair",
+            "num_redundant_experts":16
+        }' \
         --seed 1024 \
         --served-model-name dsv41 \
         --max-model-len 1048576 \
@@ -1310,6 +1334,25 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
       containers must include `fastokens>=0.3.5`.
+    - `--enable-eplb` enables expert parallel load balancing on Prefill.
+      `--eplb-config` configures the following parameters:
+
+        - `window_size: 64`: Number of recent steps used to record expert load.
+        - `step_interval: 128`: Number of steps between expert rearrangement
+          attempts. When this exceeds `window_size`, only metrics from the last
+          `window_size` steps are used.
+        - `policy: "stair"`: Selects Ascend's STAIR expert load-balancing policy.
+        - `num_redundant_experts: 16`: Total number of redundant physical experts
+          across the EP group, not per rank. Redundant experts consume additional
+          device memory, and `(num_experts + num_redundant_experts)` must be
+          divisible by the expert-parallel size.
+
+        As in Section 5.2.1.2, `window_size: 64` and `step_interval: 128` are
+        intended for short benchmark runs, providing faster load feedback and
+        more opportunities for expert rearrangement. For production deployments,
+        use `window_size: 1000` and `step_interval: 3000` for more stable behavior.
+        See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     - `--data-parallel-size`, `--prefill-context-parallel-size`, and
       `--tensor-parallel-size` define DP4/PCP4/TP1 on Prefill and DP16/PCP1/TP1
       on Decode. The launcher assigns four logical devices to each Prefill
@@ -1737,7 +1780,7 @@ Select the tab for the target hardware.
     Prefill and Decode.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
-    PD deployment. On Prefill, keep
+    PD deployment. Prefill uses the same EPLB settings. Keep
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `384`, enable local prefix
@@ -1936,8 +1979,6 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    <a id="deepseek-v41-950dt-memcache-prefill"></a>
-
     ##### 5.3.1.3 Start the Prefill Node with Pooling
 
     On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
@@ -1987,6 +2028,13 @@ Select the tab for the target hardware.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size": 64,
+            "step_interval": 128,
+            "policy": "stair",
+            "num_redundant_experts": 16
+        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -2116,7 +2164,7 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     `MultiConnector`.
 
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
-    Prefill DP4/PCP4/TP1, Decode DP16/TP1 with a 432-token budget and
+    Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.5`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
@@ -2246,6 +2294,12 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
     `MEMCACHE_CONFIG_DIR` for the local environment.
 
+    The `--eplb-config` settings below use `window_size: 64` and
+    `step_interval: 128` for short benchmark runs. These smaller values provide
+    faster load feedback and more frequent expert rearrangements. For production
+    deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
+    behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     ```shell
     #!/usr/bin/env bash
 
@@ -2285,6 +2339,13 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size": 64,
+            "step_interval": 128,
+            "policy": "stair",
+            "num_redundant_experts": 16
+        }' \
         --seed 1024 \
         --served-model-name dsv41 \
         --max-model-len 1048576 \
@@ -3105,7 +3166,7 @@ optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,
 output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment.
 For A3 W4A8 PD deployment, the defaults are DP4/PCP4/TP1 for Prefill and
-DP16/TP1 for Decode. [DP16/PCP1/TP1](#923-a3-prefill-dp16) is an optional
+DP16/TP1 for Decode. [DP16/PCP1/TP1](#922-a3-prefill-dp16) is an optional
 peak-performance Prefill configuration that improved performance in the
 128K-token input benchmark.
 
@@ -3158,45 +3219,7 @@ Use these Decode scheduling limits with the configuration above:
 See [Fine-Grained Tensor Parallelism](../../user_guide/feature_guide/Fine_grained_TP.md)
 for parameter details.
 
-#### 9.2.2 Prefill EPLB
-
-Expert parallel load balancing (EPLB) is an optional Prefill configuration for
-short peak-performance benchmarks on A3 and 950DT. Start with the Prefill script
-for your hardware and deployment mode.
-
-- Standard 1P1D on [A3](#deepseek-v41-a3-prefill) or [950DT](#deepseek-v41-950dt-prefill).
-- Memcache 1P1D on [A3](#deepseek-v41-a3-memcache-prefill) or [950DT](#deepseek-v41-950dt-memcache-prefill).
-
-For both A3 and 950DT, add the following options in the `vllm serve` command
-immediately after the existing `--enable-expert-parallel` flag.
-
-```shell
---enable-eplb \
---eplb-config '{
-    "window_size": 100,
-    "step_interval": 200,
-    "policy": "stair",
-    "num_redundant_experts": 16,
-    "communicator": "torch_gloo"
-}' \
-```
-
-- `window_size` sets the number of steps used to measure expert load.
-- `step_interval` sets how often EPLB attempts expert rearrangement using
-  that load data.
-- `communicator: "torch_gloo"` explicitly selects PyTorch Gloo.
-- `policy: "stair"` selects Ascend's STAIR expert load-balancing policy.
-- `num_redundant_experts: 16` adds 16 physical experts across the entire EP
-  group. Redundant experts use additional device memory, and
-  `(num_experts + num_redundant_experts)` must be divisible by the EP size.
-
-The short window and interval provide faster load feedback and more
-frequent rearrangement during benchmarks. When using EPLB in production, start
-with `window_size: 1000` and `step_interval: 3000` for more stable behavior.
-See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md)
-for further tuning guidance.
-
-#### 9.2.3 A3 Prefill DP16
+#### 9.2.2 A3 Prefill DP16
 
 The A3 W4A8 Prefill node supports DP16/PCP1/TP1 for peak-performance
 benchmarks. DP16 can deliver larger gains on long-sequence workloads.
