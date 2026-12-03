@@ -70,6 +70,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAtt
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -1549,7 +1550,7 @@ def create_kv_cache_runtime_views(
         view_order = None
         if uses_contiguous and not is_hidden_state_cache:
             if is_dense_backend:
-                if backend is not AscendAttentionBackend:
+                if backend is not AscendAttentionBackend and not issubclass(backend, AscendFlashAttentionBackend):
                     raise NotImplementedError(f"{backend.__name__} does not implement contiguous runtime views.")
                 if runtime_layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order:
                     raise ValueError("Contiguous GQA runtime views do not support HND layout.")
