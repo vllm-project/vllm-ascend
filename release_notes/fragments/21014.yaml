@@ -1,67 +1,17 @@
 pr: 21014
 entries:
   - category: feature
-    text: Enabled Mistral Large 4 Model Runner V2 graph execution and DSpark speculative decoding on Ascend.
-    model: mistral-large-4
-    hardware: [Ascend 950]
-  - category: feature
     text: >-
-      Mistral Large 4 now supports expert-parallelism load balancing (EPLB) on Ascend, which
-      the adapter previously refused at startup.
-    model: mistral-large-4
-    hardware: [Ascend 950]
-  - category: bugfix
-    text: >-
-      Corrected Mistral Large 4 sparse indexer rotary embeddings and aligned DSpark draft attention with its cache writer.
-    model: mistral-large-4
-    hardware: [Ascend 950]
-  - category: bugfix
-    text: >-
-      Fixed Mistral Large 4 DSpark draft RoPE and BF16 weight loading, and enforced its
-      sliding attention window in eager and graph decode without decode context parallelism.
-      Fixed a draft graph replay crash when data-parallel synchronization reduces a dummy batch.
+      Added Mistral Large 4 support on Ascend 950, including native FP8 and ModelSlim
+      MXFP8/MXFP4, Model Runner V2, DSpARK, prefill/decode disaggregation, and EPLB
+      with zero redundant experts.
     model: mistral-large-4
     hardware: [Ascend 950]
   - category: performance
-    text: >-
-      Block-wise FP8 checkpoints now requantize to MXFP8 one row band at a time, so loading a
-      MoE layer no longer holds a dense model-dtype copy of each expert. For a Mistral Large 4
-      expert that staging buffer drops from 151 MB to 13 MB.
-    hardware: [Ascend 950]
-  - category: performance
-    text: >-
-      Mistral Large 4 on Ascend 950 can opt in to fused MLA query preparation,
-      fused key RoPE, and shared expert SwiGLU with MXFP8 activation quantization
-      for small decode batches.
-    model: mistral-large-4
-    hardware: [Ascend 950]
-  - category: performance
-    text: >-
-      Enabled FlashMLA metadata preparation fusion and the strided KV writer for eligible
-      Mistral Large 4 DSpARK workloads, plus FP8 indexer query preparation fusion.
-    model: mistral-large-4
-  - category: performance
-    text: >-
-      Added opt-in FlashComm1 with attention output reduce-scatter and sequence-parallel
-      residual, normalization, router, and MoE execution. Shared expert data parallelism
-      remains independently configurable.
+    text: Added FlashComm1 sequence parallelism and optimized MLA, indexer, and DSpARK execution.
     model: mistral-large-4
   - category: bugfix
     text: >-
-      Fixed BF16 attention discrepancies when rotary embeddings and SSMax are enabled.
-      Windowed DSpARK drafts now fail early when effective draft DCP exceeds 1.
-      Set draft_decode_context_parallel_size=1 for windowed drafts.
-    model: mistral-large-4
-  - category: bugfix
-    text: >-
-      Fixed P/D KV-cache mismatches on Ascend 950 when TP4/PCP2 or TP2/PCP4 prefill
-      feeds TP8 decode. Eligible MLA layers with 16 or 32 local query heads now
-      select FlashMLA automatically when compatible CANN operators are installed.
-    model: mistral-large-4
-    hardware: [Ascend 950]
-  - category: performance
-    text: >-
-      Mistral Large 4 speculative decoding with a FlashMLA DSpARK draft on Ascend
-      now skips per-step CPU token-count readback and waiting when PP, PCP, and DCP
-      are all 1 and sparse KV offload and adaptive verification are disabled.
+      Windowed Mistral Large 4 DSpARK drafts require draft decode context parallelism
+      to be set to 1.
     model: mistral-large-4
