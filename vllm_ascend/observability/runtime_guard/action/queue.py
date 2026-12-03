@@ -23,7 +23,7 @@ from collections.abc import Callable
 from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.observability.runtime_config._defaults import ACTION_QUEUE_MAX_SIZE
+from vllm_ascend.observability.runtime_config._internal import ACTION_QUEUE_MAX_SIZE
 
 logger = init_logger_ascend(__name__)
 
