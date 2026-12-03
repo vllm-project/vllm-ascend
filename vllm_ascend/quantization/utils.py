@@ -57,7 +57,7 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
     ``scale_alg=0`` derives a shared exponent directly from the block's
     maximum absolute value. ``scale_alg=1`` first maps that maximum to the
     destination FP8 range, then rounds the E8M0 scale exponent up to avoid
-    quantization overflow. MiniMax M3 checkpoints require the latter.
+    quantization overflow. MiniMax M3 and Ergo MXFP8 use the latter.
     """
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
         return DynamicMXQuantScaleAlg.MAX_EXPONENT
@@ -80,10 +80,9 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
         architectures = (architectures,)
     hf_text_config = getattr(model_config, "hf_text_config", None)
     model_type = getattr(hf_text_config, "model_type", None)
-    if (
-        any(isinstance(architecture, str) and architecture.startswith("MiniMaxM3") for architecture in architectures)
-        or model_type == "minimax_m3"
-    ):
+    if any(
+        isinstance(architecture, str) and architecture.startswith("MiniMaxM3") for architecture in architectures
+    ) or model_type in ("minimax_m3", "ergo"):
         return DynamicMXQuantScaleAlg.CEIL
     return DynamicMXQuantScaleAlg.MAX_EXPONENT
 

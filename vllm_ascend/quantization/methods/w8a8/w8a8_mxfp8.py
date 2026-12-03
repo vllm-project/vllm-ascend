@@ -372,11 +372,12 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     fused_activations = frozenset({"silu", "swiglustep"})
     supports_eplb = True
 
-    def __init__(self):
+    def __init__(self, *, is_act_and_mul: bool = True):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
+        self.w13_slices = 2 if is_act_and_mul else 1
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
@@ -389,13 +390,12 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             and activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
         )
 
-    @staticmethod
     def get_weight(
-        num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
+        self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
     ) -> dict[str, Any]:
         param_dict = {}
         param_dict["w13_weight"] = torch.empty(
-            num_experts, 2 * intermediate_size_per_partition, hidden_sizes, dtype=torch.float8_e4m3fn
+            num_experts, self.w13_slices * intermediate_size_per_partition, hidden_sizes, dtype=torch.float8_e4m3fn
         )
         param_dict["w2_weight"] = torch.empty(
             num_experts, hidden_sizes, intermediate_size_per_partition, dtype=torch.float8_e4m3fn
@@ -407,7 +407,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     ) -> dict[str, Any]:
         param_dict = {}
         param_dict["w13_weight_scale"] = torch.empty(
-            num_experts, 2 * intermediate_size_per_partition, hidden_sizes // self.group_size, dtype=torch.uint8
+            num_experts,
+            self.w13_slices * intermediate_size_per_partition,
+            hidden_sizes // self.group_size,
+            dtype=torch.uint8,
         )
 
         param_dict["w2_weight_scale"] = torch.empty(
@@ -774,7 +777,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
-        hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
+        if mlp_compute_input.dynamic_scale is None and self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.CEIL:
+            hidden_states, pertoken_scale = self.apply_act_quant(mlp_compute_input, hidden_states)
+        else:
+            hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
         assert layer is not None
         hidden_states = torch_npu.npu_grouped_matmul(
@@ -810,7 +816,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             if input_dtype in [torch.bfloat16, torch.float16]
             else (torch.bfloat16 if use_bf16 else torch.float16)
         )
-        return torch_npu.npu_grouped_matmul(
+        output = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=self._get_weights(layer, "w2_weight"),
             scale=self._get_weights(layer, "w2_weight_scale"),
@@ -826,6 +832,18 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             x_dtype=None,
             weight_dtype=None,
         )[0]
+        norm_scale = getattr(layer, "expert_output_norm_scale", None)
+        if norm_scale is not None:
+            # Dispatch places each local expert's rows in a contiguous segment.
+            # Map rows to local slots on device, including when an expert got no tokens.
+            group_ends = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 0)
+            rows = torch.arange(output.size(0), device=output.device, dtype=group_ends.dtype)
+            expert_ids = torch.searchsorted(group_ends, rows, right=True, out_int32=True)
+            valid = expert_ids < norm_scale.size(0)
+            scale = norm_scale.index_select(0, expert_ids.clamp_max(norm_scale.size(0) - 1))
+            normalized = F.rms_norm(output.float(), (output.size(-1),), eps=layer.expert_output_norm_eps)
+            output = normalized.mul_(scale).to(output.dtype).masked_fill_(~valid.unsqueeze(-1), 0)
+        return output
 
 
 @register_scheme("W8A8_MXFP8", "ds_linear")

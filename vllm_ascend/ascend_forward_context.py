@@ -84,10 +84,17 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
+def _needs_staged_moe(vllm_config: VllmConfig) -> bool:
+    # Ergo normalizes each routed row after GEMM2 and before token combine.
+    text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    return getattr(text_config, "model_type", None) == "ergo"
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
-        is_mega_moe_supported()
+        not _needs_staged_moe(vllm_config)
+        and is_mega_moe_supported()
         and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
         and get_ascend_config().enable_fused_mc2 == 1
         and is_moe_model(vllm_config)
@@ -331,7 +338,11 @@ def _select_capacity_and_expert_density_moe_comm_method(
     # dispatch_ffn_combine path.
     if use_cann_megamoe(vllm_config):
         return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+    if (
+        not _needs_staged_moe(vllm_config)
+        and get_ascend_config().enable_fused_mc2 == 1
+        and get_ep_group().world_size <= 32
+    ):
         return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
@@ -356,7 +367,11 @@ def _select_fused_or_capacity_moe_comm_method(
 ) -> MoECommType:
     if use_cann_megamoe(vllm_config):
         return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+    if (
+        not _needs_staged_moe(vllm_config)
+        and get_ascend_config().enable_fused_mc2 == 1
+        and get_ep_group().world_size <= 32
+    ):
         return MoECommType.FUSED_MC2
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
@@ -372,7 +387,7 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if get_ascend_config().enable_fused_mc2 == 1:
+    if not _needs_staged_moe(vllm_config) and get_ascend_config().enable_fused_mc2 == 1:
         if is_mega_moe_supported():
             if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
                 # The A5 mega moe (FUSED_MC2) operator only supports a subset of
