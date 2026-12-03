@@ -31,6 +31,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     GROUP_BLOCK: tl.constexpr,
     KV_HEADS: tl.constexpr,
     TABLE_BLOCK: tl.constexpr,
+    SORT_COMPLETE_GROUPS: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -58,9 +59,20 @@ def _prepare_qsa_gbsa_rows_kernel(
     ).to(tl.int32)
     valid = (columns < GROUPS) & (group >= 0) & (group < visible // 4)
     count = tl.sum(valid.to(tl.int32), 0)
-    if tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
+    if SORT_COMPLETE_GROUPS:
+        # Restore the locality contract from PR #23760. GBSA consumes the
+        # same selected set in either order, but monotonically increasing
+        # logical groups make its KV reads substantially more cache-friendly.
+        key_bits = tl.where(valid, group + 0x00800000, 0x7F000000)
+        keys = key_bits.to(tl.float32, bitcast=True)
+        ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1, descending=False)
+        ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - 0x00800000
+        packed = tl.where(columns < count, ordered, -1)
+        for head in tl.static_range(KV_HEADS):
+            tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
+    elif tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
         # LI-v2 packing normally already has a valid prefix. Preserve its
-        # selected-group order directly, without sorting or a prefix scan.
+        # selected-group order when sorting is explicitly disabled.
         packed = group
         for head in tl.static_range(KV_HEADS):
             tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
@@ -95,6 +107,8 @@ def prepare_qsa_gbsa_inputs(
     token_to_req: torch.Tensor,
     block_table: torch.Tensor,
     num_kv_heads: int,
+    *,
+    sort_complete_groups: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -117,6 +131,9 @@ def prepare_qsa_gbsa_inputs(
         cu_query.zero_()
         return sparse_idx, sparse_count, visible, cu_query, row_table
     group_block = triton.next_power_of_2(groups)
+    # The native sorter operates on the padded tile; masked stores let partial
+    # logical widths share it. Tiny widths retain the compacting fallback.
+    sort_complete_groups = sort_complete_groups and group_block >= 32
     _prepare_qsa_gbsa_rows_kernel[(rows,)](
         compact_indices,
         logical_positions,
@@ -142,6 +159,7 @@ def prepare_qsa_gbsa_inputs(
         GROUP_BLOCK=group_block,
         KV_HEADS=num_kv_heads,
         TABLE_BLOCK=triton.next_power_of_2(columns),
+        SORT_COMPLETE_GROUPS=sort_complete_groups,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table
