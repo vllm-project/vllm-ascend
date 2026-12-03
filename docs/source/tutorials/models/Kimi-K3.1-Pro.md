@@ -148,7 +148,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     On A3, the Prefill instance uses **DP1 / PP4 / PCP16 / TP1 / DCP16**, with layer partition `24,24,24,21`, and the Decode instance uses **DP4 / DCP16 / TP16**. Only P0 exposes the Prefill API; each of the four Decode nodes exposes its own API.
 
-    Both roles use Model Runner V2, ReplaysSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, MegaMoE, and shared-expert DP. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.80`, with shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
+    Both roles use Model Runner V2, ReplaysSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, and MegaMoE. Shared-expert DP is disabled on Prefill because it uses TP1. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.80`, with shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
 
     Leave `HCCL_OP_EXPANSION_MODE` unset on Prefill and set it to `AIV` on Decode. Use `HCCL_BUFFSIZE=2048` on Prefill and `HCCL_BUFFSIZE=1024` on Decode. The main attention cache and indexer K cache use INT8, with a block size and interleave size of `768` on both roles. The Prefill topology in the connector configuration on both roles is TP1 / PCP16 / PP4 / DCP16.
 
@@ -253,7 +253,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --skip-mm-profiling \
             --enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
+            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -760,7 +760,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | `--kv-cache-dtype` | `int8` | `int8` |
     | `--attention_config.indexer_kv_dtype` (indexer K cache) | `int8` | `int8` |
     | `enable_fused_mc2` | `2` | Not explicitly set |
-    | `enable_shared_expert_dp` | `true` | Not explicitly set |
+    | `enable_shared_expert_dp` | `false` | Not explicitly set |
     | `multistream_overlap_shared_expert` | `false` | `true` |
     | `enable_mlapo` | Not explicitly set | `true` |
     | `scheduler_config.recompute_scheduler_enable` | Not explicitly set | `true` |
@@ -962,7 +962,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --skip-mm-profiling \
             --enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
+            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -2149,7 +2149,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     | Pool backend / layerwise | `memcache / true` | `memcache / true` |
     | Pool role | `kv_producer` | `kv_consumer` |
 
-    The pooled reference has different sequence limits and shared-expert DP settings from the basic A3 templates. Keep the pooled template's settings together rather than replacing only the connector in [Section 5.1](#51-pd-deployment).
+    The pooled reference has different sequence limits from the basic A3 templates. Keep the pooled template's settings together rather than replacing only the connector in [Section 5.1](#51-pd-deployment).
 
 === "950DT Products"
 
