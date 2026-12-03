@@ -1,0 +1,7 @@
+pr: 24533
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missed AscendStore prefix hits for hybrid Mamba models using MTP
+      or EAGLE. A cold worker can recover a stored checkpoint when the draft
+      model's required lookahead tokens match.
