@@ -206,7 +206,7 @@ jobs:
       # runtime and build-system requirements select the same Torch ABI.
       - name: Set up the PR-specific PyTorch 2.14 dependencies
         id: torch-214
-        if: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && inputs.vllm == 'c98998bb4eaf8f9f6f5f056b9c5a2effe5a3eef2' }}
+        if: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && inputs.vllm == '78b9195c8e253012fe5940279aaf81e28a338654' }}
         run: |
           python3 - <<'PY'
           import re
