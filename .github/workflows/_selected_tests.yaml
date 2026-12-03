@@ -298,53 +298,6 @@ jobs:
             uv pip install -e . --no-build-isolation
           fi
 
-      - name: Select C++20 for Triton Ascend runtime extensions
-        if: ${{ matrix.group.npu_type != 'cpu' && matrix.group.npu_type != '310p' }}
-        run: |
-          set -euo pipefail
-          python3 -P tools/patch_triton_ascend_cxx20.py
-          printf 'TRITON_CACHE_DIR=%s\n' "$(mktemp -d "$RUNNER_TEMP/triton-torch214.XXXXXX")" >> "$GITHUB_ENV"
-
-      - name: Build the pinned XLite wheel for Torch 2.14
-        if: ${{ matrix.group.npu_type != 'cpu' && contains(matrix.group.tests, '/test_xlite.py') }}
-        run: |
-          set -eo pipefail
-          source /usr/local/Ascend/ascend-toolkit/set_env.sh
-          set -u
-
-          build_dir=$(mktemp -d "$RUNNER_TEMP/xlite-torch214.XXXXXX")
-          git clone --depth 1 --branch 0.2.0rc7 https://gitcode.com/openeuler/GVirt.git "$build_dir/source"
-          test "$(git -C "$build_dir/source" rev-parse HEAD)" = 35dcafa8318483ff9488d359d4abdb95817a7f89
-          uv pip install build 'cmake>=3.26.0' 'setuptools>=64.0.0,<82.0.0' 'setuptools-scm>=10.0.0'
-
-          python3 - "$build_dir/source/xlite" <<'PY'
-          import sys
-          from pathlib import Path
-
-          path = Path(sys.argv[1]) / 'CMakeLists.txt'
-          source = path.read_text(encoding='utf-8')
-          if source.count('-std=c++17') != 2:
-              raise SystemExit('Unexpected XLite C++ standard flags')
-          path.write_text(source.replace('-std=c++17', '-std=c++20'), encoding='utf-8')
-          PY
-
-          MAX_JOBS=8 SETUPTOOLS_SCM_PRETEND_VERSION=0.2.0rc7 python3 -m build --wheel --no-isolation \
-            --outdir "$build_dir/dist" "$build_dir/source/xlite"
-          wheels=("$build_dir"/dist/xlite-0.2.0rc7-*.whl)
-          test "${#wheels[@]}" -eq 1
-          test -f "${wheels[0]}"
-          uv pip install --no-deps --reinstall "${wheels[0]}"
-          python3 - <<'PY'
-          from importlib.metadata import version
-
-          import torch
-          import torch_npu
-          from xlite._C import Model
-
-          assert version("xlite") == "0.2.0rc7", version("xlite")
-          print(version("xlite"), torch.__version__, torch_npu.__version__, Model)
-          PY
-
       - name: Install FLA NPU for selected tests
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' || matrix.group.npu_type == 'a5' }}
         env:
