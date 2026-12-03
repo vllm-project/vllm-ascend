@@ -574,7 +574,7 @@ def test_shared_table_skips_per_step_dp_gather(monkeypatch):
 
     monkeypatch.setattr(embedding_mod, "gather_engram_hashes", gather)
     table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
-    setattr(table, "embed_gathered", lambda ids, count: ids[:count])  # noqa: B010 - instance stub
+    setattr(table, "embed_gathered", lambda ids, count: ids[:count])  # noqa: B010 - instance-level stub
     table._shared_group = object()
     ids = torch.tensor([[7, 8]])
     assert table.forward(ids).tolist() == [[7, 8]]
@@ -729,3 +729,183 @@ def test_embed_gathered_walks_strided_hashes_without_a_copy(monkeypatch, quantiz
     rows = shard[torch.where(owned, columns - table.vocab_start_idx, 0)]
     expected = torch.where(owned.unsqueeze(-1), rows, torch.zeros(1, dtype=reference.dtype))
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+# --- weight loader: install an update's rows, stream the bound shard at startup ---
+#
+# The class needs CANN for its real constructor, so these tests build an instance and
+# attach only the attributes the loader touches.
+
+LOADER_VOCAB_START = 2
+LOADER_PART_ROWS = 3
+LOADER_WIDTH = 4
+# One block of the group quantization. The loader copies the scale parameter as
+# bytes, so a zero-width scale tensor would satisfy the assertion without ever
+# exercising the copy.
+LOADER_SCALE_WIDTH = 2
+
+
+def _loader_embedding():
+    host = torch.zeros(LOADER_PART_ROWS, LOADER_WIDTH)
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+    table.weight = torch.nn.Parameter(host, requires_grad=False)
+    table.weight.engram_vocab_start = LOADER_VOCAB_START
+    table.weight_scale_inv = None
+    table._codes_uva = SimpleNamespace(tensor=host)
+    table._scales_uva = None
+    table._shared_pool_client = None
+    table._remote_reader = None
+    table._shared_group = None
+    table._checkpoint_path = "/checkpoint"
+    table._checkpoint_key = "layers.0.engram.embed.weight"
+    table.streamed = None
+
+    def load_checkpoint(*args, **kwargs):
+        table.streamed = args
+
+    setattr(table, "load_checkpoint", load_checkpoint)  # noqa: B010 - instance-level stub
+    return table
+
+
+def _loader_payload(rows: int = 6, width: int = LOADER_WIDTH, dtype: torch.dtype = torch.float32):
+    return torch.arange(rows * width, dtype=torch.float32).reshape(rows, width).to(dtype)
+
+
+def _loader_slice(payload):
+    return payload[LOADER_VOCAB_START : LOADER_VOCAB_START + LOADER_PART_ROWS]
+
+
+@pytest.fixture(autouse=True)
+def closed_update_window(monkeypatch):
+    """Every test starts with no weight update owning the model."""
+    monkeypatch.setattr(embedding_mod, "weight_update_active", lambda: False)
+
+
+def _update_active(monkeypatch) -> None:
+    monkeypatch.setattr(embedding_mod, "weight_update_active", lambda: True)
+
+
+def test_weight_loader_installs_the_transferred_rows(monkeypatch):
+    table = _loader_embedding()
+    payload = _loader_payload()
+
+    _update_active(monkeypatch)
+    table._weight_loader(table.weight, payload)
+
+    torch.testing.assert_close(table.weight.data, _loader_slice(payload))
+    assert table.streamed is None, "an update must not re-read the bound shard"
+
+
+def test_weight_loader_streams_the_bound_shard_at_startup():
+    table = _loader_embedding()
+    host_before = table.weight.data.clone()
+
+    table._weight_loader(table.weight, _loader_payload())
+
+    assert table.streamed == ("/checkpoint", "layers.0.engram.embed.weight")
+    torch.testing.assert_close(table.weight.data, host_before)
+
+
+def test_weight_loader_rejects_a_shard_that_does_not_fit(monkeypatch):
+    table = _loader_embedding()
+    _update_active(monkeypatch)
+
+    # Right row range, wrong width: the assertion must catch it instead of copying a
+    # partial row set into the table.
+    with pytest.raises(AssertionError, match="does not fit"):
+        table._weight_loader(table.weight, _loader_payload(width=LOADER_WIDTH + 1))
+
+
+def test_weight_loader_handles_the_scale_parameter(monkeypatch):
+    table = _loader_embedding()
+    scales_host = torch.zeros(LOADER_PART_ROWS, LOADER_SCALE_WIDTH)
+    table.weight_scale_inv = torch.nn.Parameter(scales_host, requires_grad=False)
+    table.weight_scale_inv.engram_vocab_start = LOADER_VOCAB_START
+    table._scales_uva = SimpleNamespace(tensor=scales_host)
+    payload = _loader_payload(width=LOADER_SCALE_WIDTH)
+
+    _update_active(monkeypatch)
+    table._weight_loader(table.weight_scale_inv, payload)
+
+    torch.testing.assert_close(table.weight_scale_inv.data, _loader_slice(payload))
+
+
+def test_weight_loader_copies_ue8m0_scales_as_bytes(monkeypatch):
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0 is None:
+        pytest.skip("this torch build has no float8_e8m0fnu")
+    table = _loader_embedding()
+    scales_host = torch.zeros(LOADER_PART_ROWS, LOADER_SCALE_WIDTH, dtype=torch.uint8)
+    table.weight_scale_inv = torch.nn.Parameter(scales_host, requires_grad=False)
+    table.weight_scale_inv.engram_vocab_start = LOADER_VOCAB_START
+    table._scales_uva = SimpleNamespace(tensor=scales_host)
+    # Hand the loader the checkpoint's own dtype: converting to uint8 here would
+    # take the same branch the loader is supposed to take.
+    payload = torch.arange(6 * LOADER_SCALE_WIDTH, dtype=torch.float32).reshape(6, LOADER_SCALE_WIDTH).to(e8m0)
+    assert payload.dtype == e8m0
+
+    _update_active(monkeypatch)
+    table._weight_loader(table.weight_scale_inv, payload)
+
+    torch.testing.assert_close(table.weight_scale_inv.data, _loader_slice(payload.view(torch.uint8)))
+
+
+def test_weight_loader_rejects_a_payload_the_storage_cannot_take(monkeypatch):
+    """An FP8/E8M0 checkpoint row set cannot be copied into INT8/FP32 storage.
+
+    The startup path decodes the E8M0 group scales and requantizes; the loader has
+    one tensor at a time and cannot, so it has to refuse instead of writing codes
+    that mean something else.
+    """
+    table = _loader_embedding()
+    codes_host = torch.zeros(LOADER_PART_ROWS, LOADER_WIDTH, dtype=torch.int8)
+    table.weight = torch.nn.Parameter(codes_host, requires_grad=False)
+    table.weight.engram_vocab_start = LOADER_VOCAB_START
+    table._codes_uva = SimpleNamespace(tensor=codes_host)
+    payload = torch.zeros(6, LOADER_WIDTH, dtype=torch.float8_e4m3fn)
+
+    _update_active(monkeypatch)
+    with pytest.raises(ValueError, match="needs the payload quantized"):
+        table._weight_loader(table.weight, payload)
+    assert torch.equal(table.weight.data, torch.zeros_like(codes_host))
+
+
+def test_weight_loader_keeps_remote_and_shared_pool_paths_as_no_ops(monkeypatch):
+    payload = _loader_payload()
+
+    for attribute in ("_remote_reader", "_shared_pool_client"):
+        table = _loader_embedding()
+        host_before = table.weight.data.clone()
+        setattr(table, attribute, object())
+
+        _update_active(monkeypatch)
+        table._weight_loader(table.weight, payload)
+
+        assert table.streamed is None, f"{attribute} must not fall through to streaming"
+        torch.testing.assert_close(table.weight.data, host_before)
+
+
+def test_weight_loader_writes_the_shared_table_on_every_rank(monkeypatch):
+    """Every rank installs its rows, and the loader runs no collective.
+
+    vLLM's layerwise reload runs a weight loader twice: once under ``CopyCounter``
+    to decide whether the layer is complete, then again on the materialised tensors.
+    A rank that copies nothing never reaches the layer total, so it does not
+    materialise while its peers replay, and a collective inside the loader is then
+    entered at different points - a deadlock. The replicas hold the same rows for
+    the same head shard, so writing on every rank is idempotent.
+    """
+    table = _loader_embedding()
+    table._shared_group = SimpleNamespace(rank_in_group=1, world_size=2, cpu_group=object())
+    payload = _loader_payload()
+
+    def _no_collective(*args, **kwargs):
+        raise AssertionError("the Engram weight loader must not run a collective")
+
+    monkeypatch.setattr(embedding_mod.dist, "all_gather_object", _no_collective)
+
+    _update_active(monkeypatch)
+    table._weight_loader(table.weight, payload)
+
+    torch.testing.assert_close(table.weight.data, _loader_slice(payload))
