@@ -1524,3 +1524,9 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+
+# worker/patch_async_output.py retains completed native async outputs until a
+# successful forward or coordinated device recovery can release them safely.
+# platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
+# to evict UCE-hit prefixes before the distributed recovery vote. Remove this
+# selection when upstream exposes a post-worker, pre-vote recovery callback.

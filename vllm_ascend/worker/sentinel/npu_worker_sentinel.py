@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import threading
+import time
+import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu
@@ -42,12 +46,32 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     reload_experts_from_disk,
     validate_expert_checkpoint_layout,
 )
+from vllm_ascend.worker.sentinel.graph_recovery import recover_acl_graphs
+from vllm_ascend.worker.sentinel.uce_fault import (
+    HbmUceNonKvFault,
+    HbmUceUnrecoverableFault,
+    classify_uce_after_stop,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 
 
 _sentinel: "WorkerSentinel | None" = None
+_RETRY_CLASSIFICATION_POLL_SEC = 0.05
+_RETRY_CLASSIFICATION_NON_KV = b"non_kv"
+
+
+@dataclass(frozen=True)
+class _RetryContext:
+    round_id: str
+    dp_size: int
+    dp_rank: int
+    local_size: int
+    local_rank: int
+    timeout: float
+    prefix: str
+    store: Any
 
 
 def _num_local_experts(model_state: EplbModelState) -> int:
@@ -55,47 +79,68 @@ def _num_local_experts(model_state: EplbModelState) -> int:
     return model_state.physical_to_logical_map.shape[1] // get_ep_group().world_size
 
 
-def fault_barrier_wrapper(method: Callable):
-    """Wrap a worker method so a device fault is handled where it happens.
+def fault_barrier_wrapper(func: Callable):
+    """Barrier between device faults and the async step loop.
 
-    If the wrapped method raises (for example, an EP all-reduce times out
-    because a peer died), mark the worker as faulted, stop and restart its
-    device, then re-raise the error. While the flag is set, wrapped calls fail
-    immediately instead of touching the broken device; ``retry`` clears it once
-    the process groups have been rebuilt. Only the first handler quarantines the
-    device; concurrent handlers wait for that quarantine and re-raise their own
-    error.
+    On the first fault, quarantine the worker and propagate the original
+    exception to EngineCore. Do not reset the device here: recovery starts
+    only when EngineCore dispatches the FT command selected by Motor.
+    While quarantined, wrapped methods raise without touching the device.
     """
 
     def wrapped(self, *args, **kwargs):
-        sentinel = _sentinel
+        sentinel = getattr(self, "worker_sentinel", _sentinel)
         if sentinel is None:
-            return method(self, *args, **kwargs)
+            return func(self, *args, **kwargs)
         if sentinel.worker_faulted:
-            raise RuntimeError(f"[FT] worker is faulted and will not use the device until retry: {sentinel.fault_info}")
+            # Pending async outputs can own tensors allocated on other streams.
+            # Dropping them on a faulted device may record an allocator event.
+            sentinel._fault_keepalive.append((self, args, kwargs))
+            raise RuntimeError("worker quarantined after device fault") from None
+        # Retire completed outputs on the worker thread only after a later
+        # forward succeeds. Never let the output thread destroy pinned buffers
+        # while the worker is discovering a device fault. Outputs completed
+        # during this forward stay owned until the next successful forward.
+        completed = getattr(sentinel, "_completed_async_outputs", None)
+        retire_count = (
+            len(completed) if completed is not None and getattr(func, "__name__", None) == "execute_model" else 0
+        )
         try:
-            return method(self, *args, **kwargs)
+            result = func(self, *args, **kwargs)
+            if retire_count and not sentinel.worker_faulted:
+                del completed[:retire_count]
+            return result
+        except SystemExit:
+            raise
         except Exception as exc:
-            rank = getattr(self, "rank", None)
-            rank_desc = f"rank {rank}" if isinstance(rank, int) else "worker"
-            # The lock is held through the quarantine; concurrent handlers
-            # block here and propagate only after the reset completes.
+            # Keep traceback locals alive until device restart. Converting this
+            # exception to a string in WorkerProc otherwise destroys tensors
+            # while the allocator cannot safely record stream events.
             with sentinel._fault_lock:
+                sentinel._fault_keepalive.append(exc)
                 if sentinel.worker_faulted:
-                    exc.__traceback__ = None
-                    raise exc
+                    raise RuntimeError("worker quarantined after device fault") from None
                 sentinel.worker_faulted = True
-                sentinel.fault_info = f"{type(exc).__name__}: {exc}"
-                logger.warning("[FT] Marking %s faulted after: %s", rank_desc, exc)
-                try:
-                    sentinel.reset_device()
-                except Exception:
-                    logger.exception("[FT] device reset failed on %s.", rank_desc)
-                # Drop the frames that pin device tensors of the broken stream.
-                exc.__traceback__ = None
-                raise RuntimeError(f"[FT] worker faulted: {sentinel.fault_info}")
+            logger.warning(
+                "[FT] Quarantining %s after fault; awaiting FT command: %s",
+                getattr(self, "rank", "worker"),
+                exc,
+                exc_info=True,
+            )
+            raise
 
     return wrapped
+
+
+def retain_completed_async_output(output: object) -> None:
+    """Transfer completed output ownership to the worker/recovery thread.
+
+    Native get_output may succeed just as another thread observes UCE. Keep
+    its pinned NumPy backing storage alive across that race without polling
+    device events or retaining every output for the lifetime of the worker.
+    """
+    if _sentinel is not None:
+        _sentinel._completed_async_outputs.append(output)
 
 
 class WorkerSentinel(GPUWorkerSentinel):
@@ -116,29 +161,263 @@ class WorkerSentinel(GPUWorkerSentinel):
         # Set when a device-touching method fails; cleared by retry. While set,
         # wrapped methods fail fast instead of using the device.
         self.worker_faulted = False
-        self.fault_info: str | None = None
         self._fault_lock = threading.Lock()
+        self._unrecoverable_uce = None
+        self._non_kv_repair_attempted = False
+        self._hbm_recovery_pending = False
+        self.retry_cache_plan = None
+        self._fault_keepalive: list[object] = []
+        self._completed_async_outputs: list[object] = []
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
         return {"mask": get_ep_all2all_manager().query_active_mask().tolist()}
 
-    def reset_device(self) -> None:
-        """Stop and restart the NPU, then rebuild the process groups."""
+    def _stop_device(self) -> None:
+        """Stop this worker device before querying and classifying UCE memory."""
         NPUPlatform.set_device(self.device)
         torch_npu.npu.stop_device(self.device.index)
+
+    def _classify_uce(self) -> None:
+        """Classify current UCE ranges, mark recoverable KV tensors safe, and retain unrecoverable faults."""
+        if self._unrecoverable_uce is not None:
+            raise self._unrecoverable_uce
+        registry = getattr(self.worker.model_runner, "kv_cache_region_registry", None)
+        if registry is not None:
+            registry.hit_blocks.clear()
+            registry.refresh_pointers()
+        try:
+            fault = classify_uce_after_stop(registry, self.device.index)
+        except HbmUceUnrecoverableFault as fault:
+            self._unrecoverable_uce = fault
+            raise
+        if isinstance(fault, HbmUceUnrecoverableFault):
+            self._unrecoverable_uce = fault
+            raise fault
+
+    def _restart_device(self) -> None:
+        """Restart the device, reinitialize its process groups, and wait for completion."""
         torch_npu.npu.restart_device(self.device.index)
         torch_npu.distributed.reinit_process_group(None, False)
         torch.npu.synchronize()
 
+    def reset_device(self) -> None:
+        # Keep the supplied scale-down path unchanged.
+        self._stop_device()
+        self._restart_device()
+
+    @staticmethod
+    def _wait_for_retry_decision(store, decision_key, ready_keys, deadline, timeout_reason) -> bytes:
+        """Use one immutable decision even when readiness races a timeout."""
+        while True:
+            if store.check([decision_key]):
+                return store.get(decision_key)
+            if store.check(ready_keys):
+                return store.compare_set(decision_key, "", "approved")
+            if time.monotonic() >= deadline:
+                return store.compare_set(decision_key, "", f"rejected: {timeout_reason}")
+            time.sleep(_RETRY_CLASSIFICATION_POLL_SEC)
+
+    def _build_retry_context(self, ft_request: FaultToleranceRequest) -> _RetryContext:
+        """Validate retry membership and connect to the store for this recovery round."""
+        params = ft_request.params
+        round_id = params["recovery_round"]
+        if not round_id or round_id != ft_request.request_id:
+            raise ValueError("HBM retry requires the current recovery request_id")
+        parallel = self.worker.parallel_config
+        dp_size = int(params["dp_group_size"])
+        dp_rank = int(params["dp_group_rank"])
+        local_size = parallel.world_size
+        local_rank = self.worker.rank % local_size
+        if dp_size < 1 or not 0 <= dp_rank < dp_size:
+            raise ValueError("Invalid HBM retry DP membership")
+        timeout = float(parallel.fault_tolerance_config.engine_recovery_timeout_sec)
+        if timeout <= 0:
+            raise ValueError("HBM retry classification timeout must be positive")
+        store = torch.distributed.TCPStore(
+            params["dp_master_ip"],
+            params["recovery_store_port"],
+            is_master=False,
+            wait_for_workers=False,
+            timeout=timedelta(seconds=timeout),
+        )
+        prefix = f"ascend_hbm_retry_classification/{round_id}"
+        return _RetryContext(
+            round_id=round_id,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
+            local_size=local_size,
+            local_rank=local_rank,
+            timeout=timeout,
+            prefix=prefix,
+            store=store,
+        )
+
+    def _mooncake_decode_worker(self):
+        # A fault in a dummy batch can leave the global connector disabled.
+        # The runner still owns the registered connector on every TP rank.
+        runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
+        # MRv2 may wrap the runner connector for Mamba copies or C8 scales.
+        while hasattr(runner_connector, "_connector"):
+            runner_connector = runner_connector._connector
+        connector = getattr(runner_connector, "kv_connector", None)
+        if connector is None:
+            from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+
+            connector = get_kv_transfer_group() if has_kv_transfer_group() else None
+        worker = getattr(connector, "connector_worker", None)
+        if hasattr(worker, "prepare_hbm_retry") and worker.kv_recv_thread is not None:
+            return worker
+        return None
+
+    def _classify_and_report_local_blocks(self, context: _RetryContext, abort: bool) -> None:
+        """Classify UCE, mark recoverable KV tensors safe, and publish worker-local affected blocks to the store."""
+        decision_key = f"{context.prefix}/decision"
+        registry = getattr(self.worker.model_runner, "kv_cache_region_registry", None)
+        try:
+            if getattr(self, "_hbm_recovery_pending", False):
+                raise RuntimeError("Previous HBM recovery failed; engine restart required")
+            if getattr(self, "_non_kv_repair_attempted", False):
+                raise RuntimeError("Non-KV UCE repair already attempted; engine restart required")
+            connector_worker = self._mooncake_decode_worker()
+            if connector_worker is not None:
+                connector_worker.prepare_hbm_retry()
+            self._stop_device()
+            self._classify_uce()
+            if registry is None or not registry.regions:
+                raise RuntimeError("HBM retry requires registered KV cache regions")
+            report = json.dumps((registry.num_blocks, sorted(registry.hit_blocks), abort))
+        except HbmUceNonKvFault as exc:
+            report = _RETRY_CLASSIFICATION_NON_KV
+            logger.error("[FT] Non-KV UCE requires device repair and engine restart: %s", exc)
+        except Exception as exc:
+            reason = f"DP{context.dp_rank}/worker{context.local_rank}: {type(exc).__name__}: {exc}"
+            context.store.compare_set(decision_key, "", f"rejected: {reason}")
+            logger.error("[FT] HBM retry classification rejected: %s", reason)
+            return
+        context.store.set(f"{context.prefix}/ready/{context.dp_rank}/{context.local_rank}", report)
+
+    def _wait_for_classification(self, context: _RetryContext, deadline: float) -> None:
+        decision_key = f"{context.prefix}/decision"
+        ready_keys = [
+            f"{context.prefix}/ready/{dp}/{rank}" for dp in range(context.dp_size) for rank in range(context.local_size)
+        ]
+        decision = self._wait_for_retry_decision(
+            context.store,
+            decision_key,
+            ready_keys,
+            deadline,
+            f"HBM retry classification timed out after {context.timeout}s: request_id={context.round_id}",
+        )
+        if decision != b"approved":
+            raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
+        reports = context.store.multi_get(ready_keys)
+        if _RETRY_CLASSIFICATION_NON_KV in reports:
+            # Every worker has stopped and classified before any rank enters
+            # the collective device repair. Never repeat it on another retry.
+            self._non_kv_repair_attempted = True
+            logger.warning(
+                "[FT] Non-KV UCE: repairing device before failing retry; request_id=%s rank=%s",
+                context.round_id,
+                self.worker.rank,
+            )
+            self._restart_device()
+            raise HbmUceUnrecoverableFault(
+                region="non_kv_cache",
+                address=None,
+                reason="device repair completed; engine restart required",
+            )
+
+        # Every worker validates the same immutable reports before entering device collectives.
+        local_blocks = set()
+        hbm_detected = False
+        all_aborted = True
+        for dp in range(context.dp_size):
+            first = dp * context.local_size
+            block_count = None
+            for report in reports[first : first + context.local_size]:
+                count, blocks, abort = json.loads(report)
+                all_aborted &= abort
+                if block_count is not None and count != block_count:
+                    raise ValueError("KV allocations disagree on DP-local block count")
+                if any(type(block) is not int or not 0 <= block < count for block in blocks):
+                    raise RuntimeError("Invalid DP-local KV block ID")
+                block_count = count
+                hbm_detected |= bool(blocks)
+                if dp == context.dp_rank:
+                    local_blocks.update(blocks)
+        if hbm_detected and not all_aborted:
+            raise RuntimeError("HBM prefix recovery requires retry with abort=True on every worker")
+        self.retry_cache_plan = {
+            "request_id": context.round_id,
+            "blocks": sorted(local_blocks),
+            "hbm_detected": hbm_detected,
+        }
+
+    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
+        context = self._build_retry_context(ft_request)
+        self.worker_faulted = True
+        self.retry_cache_plan = None
+        self._classify_and_report_local_blocks(context, bool(ft_request.params.get("abort", False)))
+        self._wait_for_classification(context, time.monotonic() + context.timeout)
+
     def retry(self, ft_request: FaultToleranceRequest):
-        # Reset first so hung device collectives are aborted, then run the
-        # upstream retry and clear the fault flag once the groups are rebuilt.
-        self.reset_device()
+        """Restore worker state and recapture graphs for HBM retry."""
+        logger.info(
+            "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
+            ft_request.request_id,
+            ft_request.instruction,
+            self.worker.rank,
+        )
+        if ft_request.instruction == "retry":
+            self._prepare_retry(ft_request)
+            self._hbm_recovery_pending = self.retry_cache_plan["hbm_detected"]
+            self._restart_device()
+            logger.info("[FT] Retry device restarted: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
+        else:
+            # scale_down must not resume a worker with partially rebuilt graphs.
+            if getattr(self, "_hbm_recovery_pending", False):
+                raise RuntimeError("Previous HBM recovery failed; engine restart required")
+            self.reset_device()
         super().retry(ft_request)
+        logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
+        if ft_request.instruction == "retry":
+            self.worker.model_runner.kv_cache_region_registry.refresh_pointers()
+            self._restore_kv_connector_after_retry()
+            # The flag is agreed across DP/TP, unlike the local damaged blocks.
+            # Every participant must recapture in the same collective order.
+            if self._hbm_recovery_pending:
+                recover_acl_graphs(self.worker, ft_request.request_id)
+                self._hbm_recovery_pending = False
+        self._release_fault_state()
         self.worker_faulted = False
-        self.fault_info = None
+        logger.info("[FT] Worker recovery complete: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
+
+    def _restore_kv_connector_after_retry(self) -> None:
+        worker = self._mooncake_decode_worker()
+        if worker is not None:
+            worker.finish_hbm_retry()
+        # An interrupted dummy run can disable any V2 connector.
+        runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
+        if hasattr(runner_connector, "set_disabled"):
+            runner_connector.set_disabled(False)
+
+    def _release_fault_state(self) -> None:
+        """Only called after device recovery and worker state cleanup succeed."""
+        for obj in self._fault_keepalive:
+            if isinstance(obj, BaseException):
+                traceback.clear_frames(obj.__traceback__)
+        self._fault_keepalive.clear()
+        if completed := getattr(self, "_completed_async_outputs", None):
+            completed.clear()
+
+    def _clean_worker_state(self):
+        """Reset device metadata and delegate remaining worker cleanup to the existing FT implementation."""
+        metadata = getattr(self.worker.model_runner.model_state, "device_metadata", None)
+        if metadata is not None:
+            metadata.reset_after_recovery()
+        super()._clean_worker_state()
 
     def init_num_local_experts(self) -> None:
         """Record how many per-expert weight tensors this rank hosts after model load."""

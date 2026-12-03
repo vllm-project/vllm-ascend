@@ -1,0 +1,13 @@
+pr: 22274
+entries:
+  - category: feature
+    text: >-
+      Extend Ascend fault-tolerance retry to recover supported KV-cache HBM UCE
+      faults by evicting affected prefix-cache pages and recapturing the original
+      V2 target-model graph plan, including PIECEWISE and mixed graph modes. Draft and encoder graph recovery is not supported.
+      Enable fault tolerance to use recovery; unsupported faults fail recovery
+      and require engine restart. HBM retry requires abort=true and evicts affected
+      pages from the local prefix cache before recovery succeeds. Healthy pages remain reusable even when layers
+      share a KV buffer. Non-HBM retry does not perform this eviction.
+      A failed HBM graph recovery requires an engine restart.
+      Retry restores the Mooncake Hybrid decode transport.

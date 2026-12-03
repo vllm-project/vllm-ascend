@@ -132,6 +132,7 @@ from vllm_ascend.utils import (
     speculator_uses_target_hidden_states,
     vllm_version_is,
 )
+from vllm_ascend.worker.sentinel.kv_cache_region_registry import KvCacheRegionRegistry
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
 if TYPE_CHECKING:
@@ -1353,6 +1354,11 @@ class NPUWorker(GPUWorker):
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
 
+        if self.parallel_config.enable_fault_tolerance:
+            registry = KvCacheRegionRegistry()
+            registry.register(self.model_runner.kv_caches, rank=self.rank, device_id=self.device.index)
+            self.model_runner.kv_cache_region_registry = registry
+
         # MRV2's scheduler emits new_block_ids_to_zero whenever this flag is
         # set, so its worker-side consumer must use the same condition.
         should_init_kv_zeroer = kv_cache_config.needs_kv_cache_zeroing
@@ -1429,6 +1435,7 @@ class NPUWorker(GPUWorker):
     # Lockstep wave sync for idle DP ranks (never burns manual_dump);
     # lives in the runtime_guard hook, see runtime_guard_idle_step.
     @runtime_guard_idle_step
+    @fault_barrier_wrapper
     def execute_dummy_batch(self) -> None:
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
