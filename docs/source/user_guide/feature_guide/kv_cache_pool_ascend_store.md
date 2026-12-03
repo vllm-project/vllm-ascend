@@ -544,6 +544,66 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 </details>
 
+### TENT + MemFabric Transport
+
+The Mooncake backend can move KV cache over the MemFabric transport that TENT provides instead of Ascend Direct. No code change is required: the classic `TransferEngine` used by the backend delegates to TENT when `MC_USE_TENT=1` is set, and Mooncake Store detects that mode and leaves transport configuration to TENT.
+
+!!! note
+    Install the `mooncake-transfer-engine-memfabric` wheel instead of `mooncake-transfer-engine-npu`. Both ship the same `mooncake` package, so the MemFabric build replaces the NPU build rather than coexisting with it.
+
+```shell
+pip3 install --force-reinstall --no-deps mooncake-transfer-engine-memfabric==0.3.14
+python3 -c "import memfabric_hybrid" || pip3 install memfabric_hybrid
+```
+
+`mooncake.json` is unchanged, including `"protocol": "ascend"`. Point the engine at a TENT configuration that keeps only MemFabric enabled:
+
+```shell
+cat > /tmp/memfabric_tent.json <<'EOF'
+{
+  "transports": {
+    "memfabric": {"enable": true},
+    "ascend_direct": {"enable": false},
+    "tcp": {"enable": false}
+  }
+}
+EOF
+```
+
+!!! warning
+    Transports that must stay off have to be disabled explicitly. `tcp` defaults to on, so omitting it keeps TCP in the candidate set and the KV transfer may run over TCP instead of MemFabric.
+
+Add these to every instance that shares the pool:
+
+```shell
+export MC_USE_TENT=1
+export MC_TENT_CONF=/tmp/memfabric_tent.json
+export MF_PROTOCOL=device_sdma
+export MF_STORE_PROTOCOL=device_sdma
+SP=$(python3 -c "import site; print(site.getsitepackages()[0])")
+export LD_LIBRARY_PATH=$SP/memfabric_hybrid/lib:$LD_LIBRARY_PATH
+```
+
+`device_sdma` covers same-node pools. Use `device_rdma` (or `device_urma`) when the instances run on different nodes and HCCN networking is configured.
+
+Both instance logs report the transport when the KV cache is registered:
+
+```text
+MemFabricTransport installed; native initialization is deferred until the first memory registration
+MemFabricTransport initialized: url=<node-ip>:<port>, dataOpType=device_sdma
+```
+
+Pool sharing then shows up on the master and in the second instance:
+
+```text
+Clients: 2
+Keys: 2
+External prefix cache hit rate: 77.8%
+```
+
+!!! note
+    Saving requires more than one instance attached to the pool. A single `kv_both` instance does not publish its KV and the master keeps `Keys: 0`, so verify with two instances on separate dies, as in the colocated deployment.
+
 ### Verification
 
 === "PD Disaggregation Scenario"
