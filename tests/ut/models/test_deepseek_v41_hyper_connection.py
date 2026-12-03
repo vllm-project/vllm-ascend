@@ -15,6 +15,7 @@ import torch
 from tests.deepseek_v41_utils import hc_mixes_reference, hc_post_reference
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
+from vllm_ascend.ops import mhc as mhc_ops
 
 
 def _layer() -> DeepseekV41DecoderLayer:
@@ -34,32 +35,34 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     hc_scale = torch.randn(3, dtype=torch.float32)
     hc_base = torch.randn(24, dtype=torch.float32)
     pre_mix = torch.randn(2, 4, dtype=torch.float32)
+    empty = torch.empty(0, dtype=torch.float32)
     expected = (
         torch.randn(2, 8, dtype=torch.bfloat16),
         torch.randn(2, 4),
         torch.randn(2, 4, 4),
         torch.randn(2, 4),
     )
+    raw_return = (expected[0], expected[1], expected[2].flatten(-2), expected[3], empty, empty, empty, empty)
 
-    with patch.object(
-        torch.ops._C_ascend,
-        "npu_hc_pre_v3",
-        create=True,
-        return_value=expected,
-    ) as op:
+    op = MagicMock(return_value=raw_return)
+    with patch.object(mhc_ops, "_get_mhc_pre_sinkhorn_op", return_value=op):
         actual = layer.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
 
-    assert actual is expected
+    assert actual[0] is expected[0]
+    assert actual[1] is expected[1]
+    torch.testing.assert_close(actual[2], expected[2])
+    assert actual[3] is expected[3]
     op.assert_called_once_with(
         x,
         hc_fn,
         hc_scale,
         hc_base,
+        4,
+        3,
+        1e-6,
+        1e-6,
+        False,
         pre_mix,
-        hc_mult=4,
-        hc_sinkhorn_iters=3,
-        norm_eps=1e-6,
-        hc_eps=1e-6,
     )
 
 
@@ -186,31 +189,27 @@ def test_v41_hc_post_matches_reference_equation():
     torch.testing.assert_close(actual, expected)
 
 
-def test_v41_hc_post_dispatches_fused_operator_with_batch_dimension():
+def test_v41_hc_post_dispatches_cann_operator():
     layer = _layer()
     x = torch.randn(3, 5, dtype=torch.bfloat16)
     residual = torch.randn(3, 4, 5, dtype=torch.bfloat16)
     post = torch.randn(3, 4, dtype=torch.float32)
     comb = torch.randn(3, 4, 4, dtype=torch.float32)
-    expected = torch.randn_like(residual).unsqueeze(0)
+    expected = torch.randn_like(residual)
 
-    with patch.object(
-        torch.ops._C_ascend,
-        "npu_hc_post",
-        create=True,
-        return_value=expected,
-    ) as op:
+    op = MagicMock(return_value=expected)
+    with patch.object(mhc_ops, "_get_mhc_post_op", return_value=op):
         actual = layer.hc_post(x, residual, post, comb)
 
-    torch.testing.assert_close(actual, expected.squeeze(0))
+    assert actual is expected
     op.assert_called_once()
     for actual_arg, expected_arg in zip(
         op.call_args.args,
         (
-            x.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.unsqueeze(0),
-            comb.unsqueeze(0),
+            residual,
+            comb,
+            x,
+            post,
         ),
     ):
         torch.testing.assert_close(actual_arg, expected_arg)
