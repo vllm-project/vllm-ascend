@@ -58,6 +58,21 @@ def get_indexer_staging_reserve_bytes(specs: Iterable[KVCacheSpec]) -> int:
     return 0
 
 
+def _contiguous_page_ranges(local_ids: Sequence[int], remote_ids: Sequence[int]):
+    """Return the lowest page IDs and page count for each run of matching full pages."""
+    local = np.asarray(local_ids, dtype=np.uint64)
+    remote = np.asarray(remote_ids, dtype=np.uint64)
+    local_steps, remote_steps = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
+    joins = (local_steps == remote_steps) & (np.abs(local_steps) == 1)
+    # Adjacent legal steps in opposite directions would revisit a page.
+    turns = joins[1:] & joins[:-1] & (local_steps[1:] != local_steps[:-1])
+    joins[1:] &= ~turns
+    starts = np.concatenate(([0], np.flatnonzero(~joins) + 1))
+    stops = np.concatenate((starts[1:], [local.size]))
+    low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
+    return local[low], remote[low], (stops - starts).astype(np.uint64)
+
+
 class _HiSparsePullThread(MooncakePullRecvingThread):
     _indexer_staging: torch.Tensor | None = None
     _indexer_staging_stream: Any
@@ -308,7 +323,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                     continue
                 remote_base, remote_stride, _, _ = components[0]
                 self._append_block_transfer_addresses(
-                    self._prepare_host_block_transfer_ranges(local_blocks, remote_blocks),
+                    _contiguous_page_ranges(local_blocks, remote_blocks),
                     local_base,
                     remote_base,
                     local_stride,
@@ -329,20 +344,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             local_chunks.append(as_uint64_transfer_array(local_dsts))
             remote_chunks.append(as_uint64_transfer_array(remote_srcs))
             length_chunks.append(as_uint64_transfer_array(lengths))
-
-    @staticmethod
-    def _prepare_host_block_transfer_ranges(local_blocks, remote_blocks):
-        local = np.asarray(local_blocks, dtype=np.int64)
-        remote = np.asarray(remote_blocks, dtype=np.int64)
-        local_steps, remote_steps = np.diff(local), np.diff(remote)
-        joins = (local_steps == remote_steps) & (np.abs(local_steps) == 1)
-        # Adjacent legal steps in opposite directions would revisit a page.
-        turns = joins[1:] & joins[:-1] & (local_steps[1:] != local_steps[:-1])
-        joins[1:] &= ~turns
-        starts = np.concatenate(([0], np.flatnonzero(~joins) + 1))
-        stops = np.concatenate((starts[1:], [local.size]))
-        low_ends = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
-        return local[low_ends].astype(np.uint64), remote[low_ends].astype(np.uint64), (stops - starts).astype(np.uint64)
 
     @staticmethod
     def _append_host_page_reads(
@@ -720,18 +721,12 @@ def _full_push_ranges(
     """Vectorize whole-page descriptors, including descending physical allocations."""
     src_base, src_stride = source
     dst_base, dst_stride = destination
-    local = np.fromiter(local_ids, dtype=np.uint64)
-    remote = np.fromiter(remote_ids, dtype=np.uint64)
     if src_stride == dst_stride == page_bytes:
-        p_step, d_step = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
-        join = (p_step == d_step) & (np.abs(p_step) == 1)
-        join[1:] &= (p_step[1:] == p_step[:-1]) | ~join[:-1]
-        starts = np.concatenate(([0], np.flatnonzero(~join) + 1))
-        stops = np.concatenate((starts[1:], [len(local)]))
-        low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
-        local, remote = local[low], remote[low]
-        sizes = (stops - starts) * page_bytes
+        local, remote, counts = _contiguous_page_ranges(local_ids, remote_ids)
+        sizes = counts * page_bytes
     else:
+        local = np.fromiter(local_ids, dtype=np.uint64)
+        remote = np.fromiter(remote_ids, dtype=np.uint64)
         sizes = np.full(len(local), page_bytes, dtype=np.int64)
     sources = np.uint64(src_base) + local * np.uint64(src_stride)
     destinations = np.uint64(dst_base) + remote * np.uint64(dst_stride)
