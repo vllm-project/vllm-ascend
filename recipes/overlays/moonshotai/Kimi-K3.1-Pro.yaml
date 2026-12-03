@@ -1,9 +1,31 @@
 # Source: https://github.com/vllm-project/vllm-ascend/pull/24364
 meta:
   hardware:
+    ascend_910c: supported
     ascend_950dt: supported
 
 variants:
+  ascend_w4a8:
+    model_id: Eco-Tech/Kimi-K3.1-Pro-w4a8
+    hub: modelscope
+    precision: int4
+    label: W4A8 (Ascend)
+    # About 1466.6 GB of ModelScope safetensors plus 20% headroom.
+    vram_minimum_gb: 1760
+    supported_hardware: [ascend_910c]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    description: ModelSlim W4A8 checkpoint for Atlas 800I A3. Requires --quantization ascend.
+    extra_args: ['--quantization', ascend]
+    install:
+      docker:
+        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
+        note: Pull this v0.34.0 nightly image on each Atlas 800I A3 host.
+      pip: false
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
+        docker_serve_command: vllm serve
+
   ascend_mxfp:
     model_id: Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp
     hub: modelscope
@@ -27,26 +49,222 @@ variants:
 
 strategy_hardware:
   single_node_tp:
+    ascend_910c: unsupported
     ascend_950dt: unsupported
   single_node_tep:
+    ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tp:
+    ascend_910c: unsupported
     ascend_950dt: unsupported
   pd_cluster:
+    ascend_910c: supported
     ascend_950dt: supported
 
 strategy_min_gpus:
+  ascend_910c: 64
   ascend_950dt: 32
 
 features:
   spec_decoding:
     hardware_overrides:
+      ascend_910c:
+        args:
+          - '--use-replayssm'
+          - '--speculative-config'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
       ascend_950dt:
         args:
           - '--speculative-config'
           - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
 
 presets:
+  ascend_a3_w4a8_4p4d:
+    label: A3 W4A8 PP4/PCP16 + DP4
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants: [ascend_w4a8]
+    default: true
+    description: >-
+      Eight hosts with 16 NPUs per host. One Prefill instance uses DP1 /
+      PP4 / PCP16 / DCP16 / TP1 with layer partition 24,24,24,21. One
+      Decode instance uses DP4 / TP16 / DCP16 / PP1. Both roles use INT8
+      attention and indexer caches and a 1,048,576-token context.
+    source:
+      label: Kimi K3.1 Pro A3 1M PD configuration
+      href: https://github.com/vllm-project/vllm-ascend/pull/24341
+      key: kimi-k31-pro-a3-pp4-pcp16-1m
+    select:
+      frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: 'off'
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+    args:
+      - '--host'
+      - '0.0.0.0'
+      - '--served-model-name'
+      - kimi-k3.1-pro
+      - '--trust-remote-code'
+      - '--enable-expert-parallel'
+      - '--seed'
+      - '1024'
+      - '--max-model-len'
+      - '1048576'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--enable-prefix-caching'
+      - '--kv-cache-dtype'
+      - int8
+      - '--attention_config.indexer_kv_dtype'
+      - int8
+      - '--tokenizer-mode'
+      - kimi_k3
+      - '--mm-processor-cache-gb'
+      - '1'
+      - '--mm-encoder-tp-mode'
+      - data
+      - '--skip-mm-profiling'
+      - '--limit-mm-per-prompt'
+      - '{"vision_chunk":2}'
+      - '--block-size'
+      - '768'
+      - '--cp-kv-cache-interleave-size'
+      - '768'
+    env:
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
+      VLLM_SSM_CONV_STATE_LAYOUT: SD
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_CONNECT_TIMEOUT: '1200'
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_ENGINE_READY_TIMEOUT_S: '1800'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+      PYTHONHASHSEED: '0'
+      FLA_STABLE_DEBUG_DESC: '0'
+    json_args:
+      '--kv-transfer-config':
+        MooncakeConnectorV2:
+          kv_connector_extra_config:
+            prefill: { pp_size: 4, pcp_size: 16, dcp_size: 16, dp_size: 1, tp_size: 1, pp_layer_partition: '24,24,24,21' }
+            decode: { pp_size: 1, pcp_size: 1, dcp_size: 16, dp_size: 4, tp_size: 16 }
+    roles:
+      prefill:
+        nodes: 4
+        parallelism: tp
+        tp: 1
+        pp: 4
+        args:
+          - '--kv-transfer-config'
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33100}]}}'
+          # The renderer supports structured Ascend PCP only for external DEP.
+          - '--tensor-parallel-size'
+          - '1'
+          - '--prefill-context-parallel-size'
+          - '16'
+          - '--decode-context-parallel-size'
+          - '16'
+          - '--master-port'
+          - '29501'
+          - '--data-parallel-size'
+          - '1'
+          - '--data-parallel-size-local'
+          - '1'
+          - '--data-parallel-address'
+          - $PREFILL_NODE_1
+          - '--data-parallel-rpc-port'
+          - '16341'
+          - '--max-num-seqs'
+          - '12'
+          - '--gpu-memory-utilization'
+          - '0.90'
+          - '--num-gpu-blocks-override'
+          - '246'
+          - '--enforce-eager'
+          - '--additional-config'
+          - '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}'
+        env:
+          HCCL_IF_IP: $PREFILL_NODE_1
+          VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_BUFFSIZE: '2048'
+          HCCL_IF_BASE_PORT: '45000'
+          HCCL_HOST_SOCKET_PORT_RANGE: '45000-45511'
+          HCCL_NPU_SOCKET_PORT_RANGE: auto
+          VLLM_PP_LAYER_PARTITION: '24,24,24,21'
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+        json_args:
+          '--speculative-config':
+            draft_tensor_parallel_size: 1
+            enforce_eager: true
+      decode:
+        nodes: 4
+        parallelism: dep
+        tp: 16
+        pp: 1
+        pcp: 1
+        args:
+          - '--kv-transfer-config'
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33500}]}}'
+          - '--tensor-parallel-size'
+          - '16'
+          - '--data-parallel-size'
+          - '4'
+          - '--data-parallel-rpc-port'
+          - '16331'
+          - '--decode-context-parallel-size'
+          - '16'
+          - '--prefill-context-parallel-size'
+          - '1'
+          - '--pipeline-parallel-size'
+          - '1'
+          - '--max-num-seqs'
+          - '2'
+          - '--gpu-memory-utilization'
+          - '0.80'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - '--additional-config'
+          - '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}'
+        env:
+          HCCL_IF_IP: $DECODE_NODE_1
+          VLLM_HOST_IP: $DECODE_NODE_1
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: AIV
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:False
+        json_args:
+          '--speculative-config':
+            draft_tensor_parallel_size: 16
+            enforce_eager: false
+    runbook: |
+      Use this non-pooled preset with four Atlas 800I A3 Prefill hosts and four
+      Decode hosts, each with 16 NPUs. The Prefill commands and Mooncake
+      metadata specify PCP16. The builder's topology summary omits PCP for
+      this preset.
+
+      Set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1`
+      through `DECODE_NODE_4` to the data-network IP addresses. Set
+      `IFACE_NAME` to the data-network interface on each host. For openEuler,
+      use `quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3-openeuler`.
+
+      Use the [A3 target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
+      and [DSpark preview checkpoint](https://modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark-preview)
+      on every worker. The variant uses ModelScope for both checkpoints.
+      Mount any local checkpoint directories at the same container path on
+      every host.
+
+      Start P0 before the other Prefill ranks. The four hosts form one PP4
+      instance and share P0's master address and port 29501. P0 serves the
+      Prefill API. P1-P3 are headless. Start D0 before the other Decode ranks.
+      Each Decode host serves its own API endpoint and all four share D0's
+      address and DP RPC port 16331.
+
+      Start Ascend Router after P0 and all four Decode endpoints are ready.
+      Send requests with model `kimi-k3.1-pro`. The router registers P0 and
+      D0-D3. The context limit counts input and output tokens together.
+
   ascend_a5_mxfp_4p4d:
     label: 950DT MXFP PP4/PCP8 + DP4
     hardware: ascend_950dt
