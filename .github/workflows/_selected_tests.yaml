@@ -525,6 +525,7 @@ jobs:
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           ENABLE_COVERAGE: ${{ inputs.enable-coverage}}
+          MAIN2MAIN_DIAGNOSTIC_FLAG: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && '--continue-on-error' || '' }}
         run: |
           . /usr/local/Ascend/ascend-toolkit/set_env.sh
           if [ "${{ inputs.enable-coverage }}" = "true" ]; then
@@ -535,6 +536,7 @@ jobs:
             TIMING_FLAG="--timing"
           fi
           .github/workflows/scripts/run_selected_tests.sh \
+            ${MAIN2MAIN_DIAGNOSTIC_FLAG} \
             "${{ matrix.group.npu_type }}" \
             "${{ matrix.group.num_npus }}" \
             "with-device" \
@@ -549,11 +551,13 @@ jobs:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           TORCH_DEVICE_BACKEND_AUTOLOAD: 0
           ENABLE_COVERAGE: ${{ inputs.enable-coverage}}
+          MAIN2MAIN_DIAGNOSTIC_FLAG: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && '--continue-on-error' || '' }}
         run: |
           if [ "${{ inputs.enable-coverage }}" = "true" ]; then
             export ENABLE_COVERAGE=true
           fi
           .github/workflows/scripts/run_selected_tests.sh \
+            ${MAIN2MAIN_DIAGNOSTIC_FLAG} \
             "${{ matrix.group.npu_type }}" \
             "${{ matrix.group.num_npus }}" \
             "without-device" \
