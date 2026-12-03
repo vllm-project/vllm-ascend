@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tensor-only Plan, Compact and Commit dispatch on the caller's stream."""
 
+from functools import partial
+
 from .verify import layout
 
 
@@ -71,3 +73,27 @@ def commit(
     )
     compiled_plan(*plan_cfg)(*plan_args)
     compiled_commit(*commit_cfg, conv_dim_stride=conv_dim_stride)(state_table, conv_table, plan_args[1], plan)
+
+
+def bind_commit(*, plan, state_table, conv_table, checkpoint, replay, conv, window, history):
+    """Bind immutable cache metadata once; dynamic request tensors stay on device."""
+    return partial(
+        commit,
+        plan=plan.view(-1),
+        state_table=state_table.view(-1),
+        conv_table=conv_table.view(-1),
+        capacity=plan.shape[1],
+        pages=checkpoint.shape[0],
+        hv=checkpoint.shape[1],
+        num_layers=state_table.shape[-1],
+        spec_query_len=window,
+        channels=conv.shape[1],
+        history_len=history,
+        conv_dim_stride=conv.stride(1),
+        state_layout=(
+            str(checkpoint.dtype).removeprefix("torch."),
+            str(conv.dtype).removeprefix("torch."),
+            tuple(checkpoint.stride()[1:]),
+            tuple(replay.stride()[1:]),
+        ),
+    )

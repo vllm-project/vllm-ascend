@@ -1,4 +1,4 @@
 pr: 24372
 entries:
   - category: feature
-    text: Add optional TileLang GDN Verify, Commit and Compact kernels for A5 and an A3 Qwen3.5-397B FP32 implementation, with tensor-only interfaces and numerical regression tests.
+    text: Add optional TileLang GDN Verify, Commit and Compact kernels for A5 and an A3 FP32 implementation, with tensor-only interfaces and numerical regression tests.

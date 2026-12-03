@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen A3 MTP3 verify, with four-token DMA and vectorized gate preprocessing."""
+"""A3 four-token GDN verify, with four-token DMA and vectorized gate preprocessing."""
 
 from hashlib import sha256
 
 import tilelang
 from tilelang import language as T
+
+from vllm_ascend.ops.tilelang_recoverssm.constraints import validate_geometry
 
 
 def build_window(
@@ -21,8 +23,7 @@ def build_window(
     heads=16,
     key_heads=4,
 ):
-    if heads not in (8, 16) or heads != 4 * key_heads:
-        raise ValueError("Qwen3.5 A3 requires TP4/TP8 head geometry")
+    validate_geometry("a3", key_heads, heads, 128, 128, 4, "float32")
     gate_pitch = (heads + 15) // 16 * 16
     tile = 128
     # Simultaneously live arrays get independent 32-byte-aligned UB offsets.
@@ -57,6 +58,7 @@ def build_window(
     assert size <= 196352, size
     cpp = _BODY
     values = {
+        "@JOBS@": str(rows * heads),
         "@BUFFERS@": "\n".join(definitions),
         "@INDEX@": str(index_stride),
         "@STATE@": str(state_stride),
@@ -91,7 +93,7 @@ def build_window(
         out: T.Tensor((tokens, heads, 128), "bfloat16"),
     ):
         T.func_attr({"a3_recovery_source_hash": source_hash})
-        with T.Kernel(rows * heads // 2, is_npu=True) as (core, sub):  # noqa: SIM117 - TileLang parses nested scopes
+        with T.Kernel((rows * heads + 1) // 2, is_npu=True) as (core, sub):  # noqa: SIM117 - TileLang parses nested scopes
             with T.Scope("V"):
                 # Retain physical stride parameters in the TileLang parser's closure.
                 T.evaluate(
@@ -118,6 +120,7 @@ const int job = (GetBlockIdx()/2)*2 + GetSubBlockIdx();
 const int row = job / @HV@;
 const int head = job % @HV@;
 
+if (job < @JOBS@) {
 const int slot=slots.GetValue(row*@INDEX@), begin=starts.GetValue(row), count=starts.GetValue(row+1)-begin;
 @BUFFERS@
 #define DEEP_G2U(buf,src,n,width,stride,Tp) do { \
@@ -206,6 +209,7 @@ if (count>0 && count<=4 && slot>0) {
     DEEP_U2G(out[(begin*@HV@+head)*128],outputs,count,tile,@VPITCH@,bfloat16_t);
 }
 PipeBarrier<PIPE_ALL>();
+}
 #undef DEEP_G2U
 #undef DEEP_U2G
 #undef DEEP_SYNC

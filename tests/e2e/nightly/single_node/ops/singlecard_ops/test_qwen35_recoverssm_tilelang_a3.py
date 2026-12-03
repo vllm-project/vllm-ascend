@@ -71,8 +71,8 @@ def cpu_reference(q, k, v, h, log_a, aa, bb, bias, starts, slots):
             continue
         state = h[slot].clone()
         for j, t in enumerate(range(begin, end)):
-            query = q[0, t].float().repeat_interleave(4, 0) / 128**0.5
-            key = k[0, t].float().repeat_interleave(4, 0)
+            query = q[0, t].float().repeat_interleave(v.shape[2] // q.shape[2], 0) / 128**0.5
+            key = k[0, t].float().repeat_interleave(v.shape[2] // q.shape[2], 0)
             decay = torch.exp(-log_a.float().exp() * torch.nn.functional.softplus(aa[t].float() + bias.float()))
             beta = bb[t].float().sigmoid().bfloat16().float()
             state = state * decay[:, None, None]
@@ -189,9 +189,8 @@ def test_verify_commit_compact_pooled_pages_and_graph(rows):
     torch.testing.assert_close(tr_fn(), out, atol=0.004, rtol=0.02)
 
 
-@pytest.mark.parametrize("hv", [8, 16])
-def test_ragged_strided_metadata_and_three_state_transitions(hv):
-    hk = hv // 4
+@pytest.mark.parametrize("hk,hv", [(2, 8), (4, 16), (8, 24), (1, 3), (1, 1), (8, 32)])
+def test_ragged_strided_metadata_and_three_state_transitions(hk, hv):
     rows = 5
     pages = 7
     tokens = 10
@@ -206,8 +205,8 @@ def test_ragged_strided_metadata_and_three_state_transitions(hv):
     conv = torch.randn(pages, 6, hv * 128 + 2 * hk * 128, device="npu", dtype=torch.bfloat16).transpose(1, 2)
     layer = NS(
         kv_cache=(conv if is_conv_state_dim_first() else conv.transpose(1, 2), h, replay),
-        num_k_heads=16,
-        tp_size=64 // hv,
+        num_k_heads=hk,
+        tp_size=1,
     )
     ctx = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=rows)
     for iteration in range(3):

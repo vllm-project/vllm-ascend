@@ -27,7 +27,7 @@ def build(
     rec = 257
     parts = dim // tile
     jobs = layers * batch * heads * parts
-    if tile not in (64, 128) or jobs % 2 or (packed and tile != 128):
+    if tile not in (64, 128) or (packed and tile != 128):
         raise ValueError("incompatible vector partition")
     state_elements = heads * dim * dim if wide else pages * (heads * dim * dim + state_pad)
     replay_elements = heads * steps * rec if wide else pages * (heads * steps * rec + replay_pad)
@@ -35,7 +35,7 @@ def build(
         raise ValueError("page span exceeds signed 32-bit element indexing")
     # TileLang's AscendC intrinsic rebinds the two typed GlobalTensors to the
     # layer selected by this AIV. No assumptions about adjacent allocations.
-    lanes = min(48, jobs) if tile == 128 else jobs
+    lanes = min(48, (jobs + 1) // 2 * 2) if tile == 128 else (jobs + 1) // 2 * 2
     wave_offset = f" + wave*{lanes}" if lanes != jobs else ""
     bind = (
         "const int indirect_layer = ((AscendC::GetBlockIdx()/2*2 + "

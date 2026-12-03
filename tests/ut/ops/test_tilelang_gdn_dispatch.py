@@ -123,3 +123,39 @@ def test_tensor_commit_api_needs_no_model_context(monkeypatch, align):
     assert plan.call_args.args[-1] is storage
     assert kernel.call_args.args[-1] is storage
     assert factory.compiled_plan.call_args.args[-1] is align
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_bind_commit_reuses_plan_and_pooled_descriptors(monkeypatch, dtype):
+    from vllm_ascend.ops.tilelang_recoverssm import commit as module
+
+    run = Mock()
+    monkeypatch.setattr(module, "commit", run)
+    plan = torch.empty(6, 8, dtype=torch.int32)
+    state_table = torch.empty(2, 2, 3, dtype=torch.int64)
+    conv_table = torch.empty(4, 3, dtype=torch.int64)
+    checkpoint = torch.empty(4, 6 * 16384 + 64, dtype=dtype)[:, : 6 * 16384].view(4, 6, 128, 128)
+    replay = torch.empty(4, 6 * 1028 + 32)[:, : 6 * 1028].view(4, 6, 4, 257)
+    conv = torch.empty(4, 6, 1280, dtype=torch.bfloat16).transpose(1, 2)
+    bound = module.bind_commit(
+        plan=plan,
+        state_table=state_table,
+        conv_table=conv_table,
+        checkpoint=checkpoint,
+        replay=replay,
+        conv=conv,
+        window=4,
+        history=3,
+    )
+    counts = torch.tensor([2, 4], dtype=torch.int32)
+    indices = torch.tensor([1, 2], dtype=torch.int32)
+    offsets = torch.tensor([0, 4, 8], dtype=torch.int32)
+    bound(counts, indices, offsets)
+    bound(counts, indices, offsets)
+    first, second = run.call_args_list
+    for name, storage in (("plan", plan), ("state_table", state_table), ("conv_table", conv_table)):
+        assert first.kwargs[name] is second.kwargs[name]
+        assert first.kwargs[name].data_ptr() == storage.data_ptr()
+    assert first.kwargs["state_layout"][0] == str(dtype).removeprefix("torch.")
+    assert first.kwargs["conv_dim_stride"] == 1
+    assert first.kwargs["num_layers"] == 3

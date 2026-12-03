@@ -7,6 +7,8 @@ from functools import lru_cache
 
 import torch
 
+from .constraints import validate_geometry
+
 SIMT_VALUE_TILE = 8
 A5_VECTOR_CORE_LIMIT = 64
 
@@ -51,8 +53,9 @@ def prepare(
     _, tokens, hk, _ = q.shape
     hv = v.shape[2]
     pages = checkpoint_state.shape[0]
-    if not (hk and hv and hv % hk == 0 and hv // hk <= 16 and 1 <= spec_query_len <= 32):
-        raise ValueError("invalid GQA ratio or speculative window")
+    validate_geometry(
+        "a5", hk, hv, q.shape[-1], v.shape[-1], spec_query_len, str(checkpoint_state.dtype).removeprefix("torch.")
+    )
     if checkpoint_state.shape != (pages, hv, 128, 128) or replay_cache.shape != (
         pages,
         hv,
