@@ -22,7 +22,9 @@ def test_context_post_projection_packed_bytes(rows):
     from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps, write_attention_cache
     from vllm_ascend.ops.triton.dspark_context_kv import try_store_context_kv
 
-    gen = torch.Generator().manual_seed(1181)
+    # Includes a BF16 midpoint in row 129, layer 2, NoPE dim 362 at M256.
+    gen = torch.Generator().manual_seed(1198)
+    eps = 1e-20
 
     def normal(*shape):
         return torch.randn(shape, generator=gen).bfloat16().npu()
@@ -54,12 +56,12 @@ def test_context_post_projection_packed_bytes(rows):
         attn = SimpleNamespace(
             packed_cache_ops=MixedQuantPackedCacheOps,
             nope_head_dim=448,
-            kv_norm=SimpleNamespace(weight=gain, variance_epsilon=1e-6),
+            kv_norm=SimpleNamespace(weight=gain, variance_epsilon=eps),
             rotary_emb=SimpleNamespace(layername=idx),
             dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=pages(actual, idx))),
         )
         layers.append(SimpleNamespace(self_attn=attn))
-        y, _ = torch_npu.npu_rms_norm(projected[:, idx], gain, epsilon=1e-6)
+        y, _ = torch_npu.npu_rms_norm(projected[:, idx], gain, epsilon=eps)
         tail = torch_npu.npu_rotary_mul(
             y[:, 448:].contiguous().view(rows, 1, 1, 64),
             cosines[idx].bfloat16(),
@@ -71,5 +73,7 @@ def test_context_post_projection_packed_bytes(rows):
     assert try_store_context_kv(projected, layers, (cosines, sines), slots)
     # Includes leading/trailing bytes, holes between layers and every untouched slot.
     assert torch.equal(actual, reference)
+    if rows == 256:
+        assert pages(actual, 2)[2, 0, 0, 362].item() == 217
     layers[1].self_attn.dsa_attn.swa_cache_layer.kv_cache = pages(actual, 0)
     assert not try_store_context_kv(projected, layers, (cosines, sines), slots)

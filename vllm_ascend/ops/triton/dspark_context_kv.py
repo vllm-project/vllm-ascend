@@ -3,12 +3,14 @@
 """Write the three DSpark context projections to their independent A5 SWA pages."""
 
 import torch
+import torch_npu
 from vllm.triton_utils import tl, triton
 
 
 @triton.jit(do_not_specialize=["ROWS", "CAPACITY0", "CAPACITY1", "CAPACITY2", "PITCH0", "PITCH1", "PITCH2"])
 def _context_kv_kernel(
     KV,
+    RSTD,
     G0,
     G1,
     G2,
@@ -34,7 +36,6 @@ def _context_kv_kernel(
     PITCH0,
     PITCH1,
     PITCH2,
-    EPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     layer = tl.program_id(0) % 3
@@ -51,7 +52,7 @@ def _context_kv_kernel(
     dim = tl.arange(0, 512)
     x = tl.load(KV + (row[:, None] * 3 + layer) * 512 + dim[None, :], row[:, None] < ROWS, 0).to(tl.float32)
     gamma = tl.load(g + dim).to(tl.float32)
-    inv = tl.rsqrt(tl.sum(x * x, 1) / 512 + EPS)
+    inv = tl.load(RSTD + row * 3 + layer, row < ROWS, 0)
     x = (x * inv[:, None] * gamma[None, :]).to(tl.bfloat16).to(tl.float32)
     neighbor = tl.gather(x, tl.broadcast_to((dim ^ 1)[None, :], (BLOCK, 512)), 1)
     trig = row[:, None] * 64 + (dim[None, :] % 64)
@@ -76,8 +77,12 @@ def _context_kv_kernel(
 def store_context_kv(projected, gains, cosines, sines, slots, caches, eps):
     rows = projected.shape[0]
     grid = (3 * triton.cdiv(rows, 4),)
+    # Reuse the original RMS reduction and BF16 midpoint behavior. Rstd is
+    # independent of gamma; each layer still applies its own weight below.
+    _, rstd = torch_npu.npu_rms_norm(projected, gains[0], epsilon=eps)
     _context_kv_kernel[grid](
         projected,
+        rstd,
         *gains,
         *cosines,
         *sines,
@@ -87,7 +92,6 @@ def store_context_kv(projected, gains, cosines, sines, slots, caches, eps):
         rows,
         *(cache.shape[0] * cache.shape[1] for cache in caches),
         *(cache.stride(0) for cache in caches),
-        eps,
         4,
         enable_fp_fusion=False,
     )
