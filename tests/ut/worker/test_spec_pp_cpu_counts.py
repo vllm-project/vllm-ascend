@@ -380,3 +380,19 @@ def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
     assert runner.input_buffers.seq_lens_cpu.tolist() == [24]
 
     backend.full_cls_name.assert_not_called()
+
+
+def test_skips_cpu_length_sync_when_no_cached_reqs(runner_cls):
+    runner = runner_cls.__new__(runner_cls)
+    runner.sync_spec_pp_cpu_counts = False
+    runner.speculator = object()
+    runner._can_skip_spec_cpu_length_sync = lambda: False
+    runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: pytest.fail("unexpected CPU wait"))
+    runner.req_states = SimpleNamespace(req_id_to_index={"new_req": 0}, num_computed_tokens_cpu=torch.tensor([0]))
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(1, dtype=torch.int32))
+    scheduler = SimpleNamespace(
+        num_scheduled_tokens={"new_req": 128},
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+    )
+    runner._update_seq_lens_cpu(scheduler, ["new_req"])
+    assert runner.input_buffers.seq_lens_cpu.tolist() == [128]
