@@ -9,11 +9,17 @@ that share a single machine. ``RemotePDServer`` splits the visible devices in
 server order, so the prefiller takes dies 0-7 (cards 0-3) and the decoder takes
 dies 8-15 (cards 4-7).
 
+KV transfer uses ``MooncakeConnectorV2`` in pull mode, matching the official
+DeepSeek-V4 PD deployments. DeepSeek-V4 uses the unified KV cache layout (one
+2 MiB-aligned backing with per-layer views at arbitrary offsets), which the
+V1 connector's group-base registration cannot handle; V2 recovers the aligned
+backing from each storage boundary instead.
+
 The pool A/B legs of the source case do not carry over: PD disaggregation
 replaces the local KV pool with the P -> D Mooncake transfer, so the oracles
 here are the transfer itself (non-empty ``remote_block_ids``), the greedy
-output prefixes shared with the DSA-PCP cases on this checkpoint, and MTP draft
-activity on the decoder.
+output prefixes shared with the DSA-PCP cases on this checkpoint, and MTP
+draft activity on the decoder.
 """
 
 import json
@@ -39,6 +45,10 @@ NUM_SPECULATIVE_TOKENS = 1
 # years old.") needs ~35 tokens; 48 keeps headroom for MTP drafting.
 MAX_TOKENS = 48
 
+# kv_port is a per-role base port; the connector adds rank offsets.
+PREFILL_KV_PORT = 26010
+DECODE_KV_PORT = 27010
+
 # Same expectations as the DSA-PCP cases on this checkpoint; they held across
 # the MTP-3 and DSpark-5 variants, so they are the cross-variant greedy oracle.
 EXPECTED_OUTPUT_PREFIXES = {
@@ -49,7 +59,7 @@ EXPECTED_OUTPUT_PREFIXES = {
 }
 
 
-def _server_args(port: int, kv_role: str) -> list[str]:
+def _server_args(port: int, kv_role: str, kv_port: int) -> list[str]:
     """Build one ``vllm serve`` command for the given PD role.
 
     The shared settings mirror the source case: ascend W4A8 quantization, the
@@ -58,13 +68,9 @@ def _server_args(port: int, kv_role: str) -> list[str]:
     also builds the draft KV that the decoder consumes.
     """
     kv_transfer_config = {
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_role": kv_role,
-        "kv_port": str(get_open_port()),
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": TENSOR_PARALLEL_SIZE},
-            "decode": {"dp_size": 1, "tp_size": TENSOR_PARALLEL_SIZE},
-        },
+        "kv_port": str(kv_port),
     }
     args = [
         MODEL,
@@ -153,11 +159,11 @@ def test_deepseek_v4_w4a8_1p1d_tp8_mtp() -> None:
     """Verify P -> D KV transfer, greedy prefixes, and decoder MTP drafts."""
     prefill_port, decode_port, proxy_port = get_open_port(), get_open_port(), get_open_port()
     servers = [
-        _server_args(prefill_port, "kv_producer"),
-        _server_args(decode_port, "kv_consumer"),
+        _server_args(prefill_port, "kv_producer", PREFILL_KV_PORT),
+        _server_args(decode_port, "kv_consumer", DECODE_KV_PORT),
     ]
     with (
-        RemotePDServer(servers),
+        RemotePDServer(servers, env_dict={"VLLM_SERVER_DEV_MODE": "1"}),
         DisaggPDProxy(
             port=proxy_port,
             prefiller_ports=[prefill_port],
@@ -167,18 +173,19 @@ def test_deepseek_v4_w4a8_1p1d_tp8_mtp() -> None:
         prefill_url = f"http://127.0.0.1:{prefill_port}/v1/completions"
         decode_url = f"http://127.0.0.1:{decode_port}/v1/completions"
 
-        # 1. Remote prefill only: the prefiller must return transferable
-        #    remote blocks instead of answering the prompt itself.
+        # 1. Remote prefill only: the prefiller must cap at one token and
+        #    return transferable remote blocks instead of answering the prompt.
         prompt = PROMPTS_SHORT[0]
         prefill = _completion(
             prefill_url,
             prompt,
             max_tokens=1,
-            kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": False},
+            min_tokens=1,
+            kv_transfer_params={"do_remote_decode": True},
         )
         transfer = prefill["kv_transfer_params"]
         assert transfer["do_remote_prefill"], "Prefiller did not flag remote prefill"
-        assert transfer.get("remote_block_ids"), "Prefiller returned no remote blocks to transfer"
+        assert transfer["remote_block_ids"], "Prefiller returned no remote blocks to transfer"
 
         # 2. The decoder consumes the transferred KV without a local prefill.
         decoded = _completion(decode_url, prompt, kv_transfer_params=transfer)
