@@ -1,10 +1,10 @@
 # Kimi K3.1 Pro
 
+## 1 Introduction {: #1-introduction}
+
 This guide covers feature configuration, environment preparation, multi-node Prefill/Decode (PD) separation, functional verification, and accuracy and performance evaluation for Kimi K3.1 Pro. Deployment scenarios include basic PD separation, 1M long-context PD separation, pooled PD separation, and a high-throughput PD configuration for 950DT Products.
 
 This guide covers the validated Atlas 800I A3 and 950DT Products platforms. A2 and 950PR Products are not currently supported.
-
-## 1 Introduction {: #1-introduction}
 
 !!! note
 
