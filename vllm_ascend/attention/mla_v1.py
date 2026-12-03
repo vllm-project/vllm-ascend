@@ -29,7 +29,6 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec, SlidingWindowMLASpec
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -1234,11 +1233,11 @@ class AscendMLAImpl(MLAAttentionImpl):
 
     def _enable_flashmla_strided_kv_writer(self) -> bool:
         return (
-            envs.VLLM_ASCEND_MISTRAL_FLASHMLA_STRIDED_KV_WRITER
-            and self.use_flashmla
+            self.use_flashmla
             # DSpARK can keep the target model config while building its draft.
             and (self.is_draft_model or backends.model_tag == "dspark_head")
             and getattr(self.speculative_config, "method", None) == "dspark"
+            and self.vllm_config.model_config.architecture in ("MistralLarge4ForCausalLM", "MistralLarge4DSparkModel")
             and self.dtype == torch.bfloat16
             and not (self.use_pcp or self.use_dcp)
             and self.kv_a_layernorm is not None

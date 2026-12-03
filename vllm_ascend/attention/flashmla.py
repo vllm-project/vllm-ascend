@@ -18,7 +18,6 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
-from vllm_ascend import envs
 from vllm_ascend.attention.utils import MLA_FLASH_SUPPORTED_Q_HEADS, get_flashmla_ops, get_quant_flashmla_ops
 from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla
 
@@ -561,7 +560,6 @@ class FlashMLAMetadataBuilder:
             raise ValueError("QuantFlashMLA requires a positive per-request decode query capacity")
         self.buffers: dict[tuple, FlashMLADecode] = {}
         self.attn_mask = attn_mask
-        self.fuse_draft_metadata = HAS_TRITON and envs.VLLM_ASCEND_MISTRAL_FLASHMLA_METADATA_FUSION
 
     def _metadata_bounds(self, *, current: bool = False) -> dict[str, int]:
         max_cache_len = self.quant_max_cache_len
@@ -691,7 +689,7 @@ class FlashMLAMetadataBuilder:
 
         def refresh():
             fused = False
-            if self.fuse_draft_metadata and flash.draft_window is not None and not has_prefill:
+            if HAS_TRITON and flash.draft_window is not None and not has_prefill:
                 from vllm_ascend.ops.triton.flashmla_draft_metadata import try_prepare_flashmla_draft
 
                 assert self.window_size is not None

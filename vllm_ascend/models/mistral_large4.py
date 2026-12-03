@@ -87,7 +87,6 @@ from vllm.models.mistral.mistral_large4.amd.model import (
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -478,8 +477,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         # values once the model is compiled.
         self.log_positions: torch.Tensor | None = None
         self._enable_indexer_query_fusion = (
-            envs.VLLM_ASCEND_MISTRAL_INDEXER_Q_FUSION
-            and HAS_TRITON
+            HAS_TRITON
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
             and self.qk_rope_head_dim == 64

@@ -1872,17 +1872,15 @@ class TestAscendMLAImpl(TestBase):
         config.cache_config.block_size = 128
         mock_config.return_value = config
 
-        for tag, enabled, expected in (
-            ("backbone", True, False),
-            ("dspark_head", False, False),
-            ("dspark_head", True, True),
+        for tag, architecture, expected in (
+            ("backbone", "MistralLarge4ForCausalLM", False),
+            ("dspark_head", "MistralLarge4ForCausalLM", True),
+            ("dspark_head", "MistralLarge4DSparkModel", True),
+            ("dspark_head", "GlmMoeDsaForCausalLM", False),
         ):
-            with self.subTest(tag=tag, enabled=enabled):
-                with (
-                    patch.object(backends, "model_tag", tag),
-                    patch("vllm_ascend.attention.mla_v1.envs.VLLM_ASCEND_MISTRAL_FLASHMLA_STRIDED_KV_WRITER", enabled),
-                ):
-                    impl = self._rebuild_impl(use_mla_rope=False)
+            with self.subTest(tag=tag, architecture=architecture), patch.object(backends, "model_tag", tag):
+                config.model_config.architecture = architecture
+                impl = self._rebuild_impl(use_mla_rope=False)
                 self.assertFalse(impl.is_draft_model)
                 impl.W_UV = torch.empty(1)
                 impl._prepare_strided_kv_workspace()

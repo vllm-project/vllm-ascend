@@ -143,7 +143,7 @@ def runtime(monkeypatch):
     def load(name, relative):
         return install(name, **runpy.run_path(str(ROOT / relative)))
 
-    install("vllm_ascend", envs=SimpleNamespace(VLLM_ASCEND_MISTRAL_FLASHMLA_METADATA_FUSION=False))
+    install("vllm_ascend")
     install("vllm.triton_utils", HAS_TRITON=False)
     utils = install("vllm_ascend.attention.utils", get_flashmla_ops=lambda: None, get_quant_flashmla_ops=lambda: None)
     tree = ast.parse((ROOT / "vllm_ascend/attention/utils.py").read_text(encoding="utf-8"))
