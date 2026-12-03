@@ -1545,10 +1545,11 @@ class TestAscendSFAImpl(TestBase):
         self.impl.q_proj = MagicMock()
         self.impl.q_proj._chunk_size = 0
         self.impl.kv_a_proj_with_mqa = None
-        for prepare in ("_process_weights_for_fused_prolog_v3", "_process_weights_for_fused_mlapo"):
-            patcher = patch.object(self.impl, prepare)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        # Path resolution tests: mock weight processing so only the routing
+        # decision is exercised, not tensor operations.
+        patcher = patch.object(self.impl, "_try_enable_type", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_resolve_path_w8a8dynamic_c8_goes_prolog_v3(self):
         """W8A8Dynamic + C8 + PD consumer → PROLOG_V3."""

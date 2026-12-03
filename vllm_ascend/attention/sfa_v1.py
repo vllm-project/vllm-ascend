@@ -1189,7 +1189,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return PreprocessType.NATIVE
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
-        """Select a fused preprocess candidate for validation by _try_enable_type."""
+        """Select a fused preprocess type compatible with the layer and cache."""
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
 
@@ -1205,20 +1205,20 @@ class AscendSFAImpl(MLAAttentionImpl):
             or qt is AscendW8A8MXFP8DynamicLinearMethod
             or (qt is None and self.is_kv_consumer)
         ):
-            return PreprocessType.PROLOG_V3
+            pp_type = PreprocessType.PROLOG_V3
+        elif qt is AscendW8A8LinearMethod and self.enable_mlapo:
+            pp_type = PreprocessType.MLAPO
+        else:
+            return None
 
-        if qt is AscendW8A8LinearMethod and self.enable_mlapo:
-            return PreprocessType.MLAPO
-
-        return None
+        reasons = self._get_fused_type_unsupported_reasons(pp_type)
+        for msg in reasons:
+            logger.warning_once(msg)
+        return None if reasons else pp_type
 
     def _try_enable_type(self, pp_type: PreprocessType, act_dtype: torch.dtype) -> bool:
-        reasons = self._get_fused_type_unsupported_reasons(pp_type)
         if self.qk_rope_head_dim == 0 and act_dtype != torch.bfloat16:
-            reasons.append("NoPE PROLOG_V3 requires bfloat16 activations.")
-        if reasons:
-            for msg in reasons:
-                logger.warning_once(msg)
+            logger.warning_once("NoPE PROLOG_V3 requires bfloat16 activations.")
             return False
         if pp_type is PreprocessType.PROLOG_V3:
             self._nope_native_indexer_query = (
