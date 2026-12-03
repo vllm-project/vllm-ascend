@@ -1,0 +1,11 @@
+pr: 24378
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silent downgrade to FULL_DECODE_ONLY or NONE, compilation failures,
+      and trailing-token truncation on TP-unaligned batches when running Kimi K3
+      or K3.1 models with cudagraph_mode set to FULL_AND_PIECEWISE or PIECEWISE.
+      Users can now enable piecewise ACLGraph capture on Kimi K3 and K3.1
+      without changing model arguments; when using EP with MC2 dispatch, keep
+      max(cudagraph_capture_sizes) within mc2_tokens_capacity and size
+      HCCL_BUFFSIZE accordingly.
