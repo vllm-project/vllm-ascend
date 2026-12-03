@@ -4,7 +4,7 @@
 import inspect
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -83,6 +83,29 @@ def is_prefix_cacheable(kv_cache_spec: KVCacheSpec) -> bool:
         return all(is_prefix_cacheable(spec) for spec in kv_cache_spec.kv_cache_specs.values())
     return bool(getattr(kv_cache_spec, "prefix_cacheable", True)) and bool(
         getattr(kv_cache_spec, "participates_in_prefix_caching", True)
+    )
+
+
+def get_lossless_decoder_replay_bounds(
+    kv_cache_spec: KVCacheSpec | Mapping[str, KVCacheSpec],
+) -> tuple[int, int]:
+    """Return ``(window, warmup_tokens)`` for lossless decoder SWA replay."""
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        specs = tuple(kv_cache_spec.kv_cache_specs.values())
+    elif isinstance(kv_cache_spec, Mapping):
+        specs = tuple(kv_cache_spec.values())
+    else:
+        specs = None
+    if specs is not None:
+        if not specs:
+            return 0, 0
+        bounds = {get_lossless_decoder_replay_bounds(spec) for spec in specs}
+        if len(bounds) != 1:
+            raise ValueError("All layers in a uniform KV cache group must share lossless replay bounds.")
+        return next(iter(bounds))
+    return (
+        int(getattr(kv_cache_spec, "lossless_decoder_replay_window", 0) or 0),
+        int(getattr(kv_cache_spec, "lossless_decoder_warmup_tokens", 0) or 0),
     )
 
 
@@ -273,6 +296,10 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # AttentionGroup replaces block_size with the kernel size for builders.
     # Keep the manager page size for DCP table expansion and address mapping.
     block_table_block_size: int | None = None
+    # Non-zero on DeepSeek-V4.1 decoder/draft SWA layers when opt-in lossless
+    # decoder replay is active under --no-swa-bounded-replay.
+    lossless_decoder_replay_window: int = 0
+    lossless_decoder_warmup_tokens: int = 0
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
         return replace(
@@ -341,6 +368,12 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         non_causal_multi_token_decode_set = set(spec.non_causal_multi_token_decode for spec in specs)
         assert len(non_causal_multi_token_decode_set) == 1, (
             "Causal target layers and non-causal multi-token draft layers must use separate KV cache groups."
+        )
+        assert len({spec.lossless_decoder_replay_window for spec in specs}) == 1, (
+            "All attention layers in the same KV cache group must share lossless_decoder_replay_window."
+        )
+        assert len({spec.lossless_decoder_warmup_tokens for spec in specs}) == 1, (
+            "All attention layers in the same KV cache group must share lossless_decoder_warmup_tokens."
         )
         first_spec = specs[0]
         assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."

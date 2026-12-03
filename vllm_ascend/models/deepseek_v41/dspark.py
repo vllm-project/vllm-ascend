@@ -100,6 +100,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     """DeepSeek V4.1 DSpark draft attention layer."""
 
     swa_cache_cls = DeepseekV41DSparkSWACache
+    is_draft_attention = True
 
     def __init__(self, *args, **kwargs):
         vllm_config = kwargs["vllm_config"]

@@ -125,6 +125,13 @@ class EngramModelState(AscendModelState):
                 and (params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None)
             ) or bool(getattr(aux_output_config, "enable_return_routed_experts", False))
             self.decoder_replay_state.has_mm_req[req_index] = bool(getattr(new_req_data, "mm_features", None))
+            prompt_ids = getattr(new_req_data, "prompt_token_ids", None)
+            if prompt_ids is None:
+                prompt_ids = getattr(new_req_data, "prefill_token_ids", None)
+            self.decoder_replay_state.prefill_ends[req_index] = len(prompt_ids) if prompt_ids is not None else 0
+            self.decoder_replay_state.prefill_prefix_hits[req_index] = int(
+                getattr(new_req_data, "num_computed_tokens", 0) or 0
+            )
 
     def finish_execution(self, *, failed: bool) -> None:
         # Engram owns its lookup buffers and events. Keep their retirement

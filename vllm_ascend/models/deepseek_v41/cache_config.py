@@ -27,7 +27,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    get_lossless_decoder_replay_bounds,
+)
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
@@ -103,7 +106,16 @@ def prepare_pool_model_identity(config: VllmConfig) -> None:
 
 
 def make_swa_cache_spec(
-    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
+    *,
+    block_size,
+    window_size,
+    head_size,
+    dtype,
+    cache_dtype,
+    bounded_replay=False,
+    use_flashmla=False,
+    lossless_decoder_replay_window=0,
+    lossless_decoder_warmup_tokens=0,
 ) -> KVCacheLayerConfig:
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
@@ -123,6 +135,8 @@ def make_swa_cache_spec(
         cache_dtype_str=cache_dtype,
         model_version="deepseek_v41",
         alignment=None,
+        lossless_decoder_replay_window=lossless_decoder_replay_window,
+        lossless_decoder_warmup_tokens=lossless_decoder_warmup_tokens,
     )
     return SlidingWindowManager.layer_config(spec, sliding_window=window_size, bounded_replay=bounded_replay)
 
@@ -286,8 +300,16 @@ def _int8_long_kv_groups(layer_configs: Mapping[str, KVCacheLayerConfig]) -> lis
     draft = sorted((n for n in swa if ".mtp." in f".{n}"), key=_draft_layer_number)
     # Preserve the long-KV source as the representative spec for the scheduler.
     groups = [list(chain.from_iterable(_long_index_pairs(layer_configs)))]
-    for names in (rings, target, draft):
-        groups.extend(names[i : i + INT8_LONG_KV_SLOTS] for i in range(0, len(names), INT8_LONG_KV_SLOTS))
+    groups.extend(rings[i : i + INT8_LONG_KV_SLOTS] for i in range(0, len(rings), INT8_LONG_KV_SLOTS))
+    # Keep layers with distinct lossless replay bounds in separate groups so
+    # encoder SWA and decoder SWA never mix when the cut layer is odd.
+    for names in (target, draft):
+        by_bounds: dict[tuple[int, int], list[str]] = {}
+        for name in names:
+            key = get_lossless_decoder_replay_bounds(layer_configs[name].spec)
+            by_bounds.setdefault(key, []).append(name)
+        for bucket in by_bounds.values():
+            groups.extend(bucket[i : i + INT8_LONG_KV_SLOTS] for i in range(0, len(bucket), INT8_LONG_KV_SLOTS))
     return [KVCacheGroup.from_layers({name: layer_configs[name] for name in names}) for names in groups if names]
 
 
@@ -369,10 +391,18 @@ def group_layer_configs(layer_configs: Mapping[str, KVCacheLayerConfig]) -> list
         for layer_tuple in layer_tuples
     ]
     # Stage-local SWA counts need not be divisible by the number of KV sources.
+    # Keep layers with distinct lossless replay bounds in separate groups so
+    # encoder SWA and decoder SWA never mix when the cut layer is not a
+    # multiple of the KV-source count.
     for names in zip_longest(*swa_columns):
-        column = {name: padded[name] for name in names if name is not None}
-        if column:
-            grouped_configs.append(column)
+        by_bounds: dict[tuple[int, int], dict[str, KVCacheLayerConfig]] = {}
+        for name in names:
+            if name is None:
+                continue
+            lc = padded[name]
+            key = get_lossless_decoder_replay_bounds(lc.spec)
+            by_bounds.setdefault(key, {})[name] = lc
+        grouped_configs.extend(by_bounds.values())
 
     draft_names = [
         name
