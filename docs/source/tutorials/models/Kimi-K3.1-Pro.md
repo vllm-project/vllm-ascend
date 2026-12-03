@@ -37,7 +37,9 @@ The target checkpoint directory must contain the model configuration, tokenizer,
 
 For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
-**Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on 950DT Products. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the compatible DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
+**Target model paths:** Download the complete target checkpoint for your platform from the table above. A3 commands use `/root/.cache/Kimi-K3.1-Pro-w4a8` as an example; update the `vllm serve` path in each A3 template if you choose another directory. In the 950DT Products templates, `<YOUR_MODEL_PATH>` denotes the absolute local directory containing the downloaded W4A8_MXFP target checkpoint. Replace it in each template's `MODEL_PATH` assignment, for example `MODEL_PATH="/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp"`. The command `vllm serve "$MODEL_PATH"` reads that variable.
+
+**Draft model paths:** `<YOUR_DRAFT_MODEL_PATH>` denotes the absolute local directory of a compatible DSpark draft checkpoint. Set `DRAFT_MODEL_PATH` to that directory in the 950DT Products templates, or replace the placeholder in the A3 speculative configuration. Use the same target and draft paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
 ### 3.2 Verify Multi-node Communication {: #32-verify-multi-node-communication}
 
@@ -414,6 +416,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -530,6 +533,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1068,6 +1072,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1184,6 +1189,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1741,6 +1747,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         local_ip="<PREFILL_LOCAL_IP>"
         KV_PORT="<PREFILL_KV_PORT>"
         ENGINE_ID="<PREFILL_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -1880,6 +1887,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         local_ip="<DECODE_LOCAL_IP>"
         KV_PORT="<DECODE_KV_PORT>"
         ENGINE_ID="<DECODE_ENGINE_ID>"
+        # Absolute local directory of the target checkpoint; see Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
@@ -2198,10 +2206,6 @@ Use the configurations in [Chapter 5, Online Service Deployment](#5-online-servi
 Use the deployment settings above as a baseline. Adjust `max-model-len`, `max-num-seqs`, `max-num-batched-tokens`, and `gpu-memory-utilization` together for the target workload.
 
 Refer to the [performance tuning guide](../../developer_guide/performance_and_debug/optimization_and_tuning.md) and [feature matrix](../../user_guide/support_matrix/feature_matrix.md) for additional guidance.
-
-**Prefix cache retention.** Try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command
-for cold requests that share a long prefix and have different suffixes.
-Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ## 10 FAQ {: #10-faq}
 
