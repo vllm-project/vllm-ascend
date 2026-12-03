@@ -1,0 +1,4 @@
+pr: 24348
+entries:
+  - category: bugfix
+    text: EPLB rebalancing no longer treats idle DP replicas as empty on MoE models served through MC2-based paths; the expert load their experts execute for the busy ranks now reaches the load window, so rearrangement decisions reflect the whole group.
