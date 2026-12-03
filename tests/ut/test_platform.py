@@ -191,6 +191,8 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
     [("fp8", "MooncakeConnectorV2"), ("int8", "MooncakeConnectorV2"), ("fp8", "AscendStoreConnector")],
 )
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
+    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace(model_type="kimi_k31")
