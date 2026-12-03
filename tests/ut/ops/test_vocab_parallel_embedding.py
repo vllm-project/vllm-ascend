@@ -30,7 +30,10 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendParallelLMHead,
     AscendVocabParallelEmbedding,
     VocabParallelMode,
+    _ascend_fused_vocab_parallel_embedding,
+    _ascend_fused_vocab_parallel_embedding_fake,
     _resolve_vocab_parallel_plan,
+    _vpe_max_progs,
 )
 
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 128
@@ -883,3 +886,72 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
         processor = AscendLogitsProcessor(vocab_size=8)
         logits = processor._get_logits(torch.ones(1, 2), layer)
     assert logits.shape == (1, 8)
+
+
+def test_fused_vpe_fake_and_empty_inputs():
+    weight = torch.empty((16, 32), dtype=torch.bfloat16)
+    empty_in = torch.empty((0,), dtype=torch.int64)
+    out = _ascend_fused_vocab_parallel_embedding(empty_in, weight, 0, 16, 0, 16, 16)
+    assert out.shape == (0, 32)
+    assert out.dtype == torch.bfloat16
+
+    empty_h_weight = torch.empty((16, 0), dtype=torch.bfloat16)
+    out_h0 = _ascend_fused_vocab_parallel_embedding(torch.tensor([0, 1]), empty_h_weight, 0, 16, 0, 16, 16)
+    assert out_h0.shape == (2, 0)
+
+    empty_shard_weight = torch.empty((0, 32), dtype=torch.bfloat16)
+    out_v0 = _ascend_fused_vocab_parallel_embedding(torch.tensor([0, 1]), empty_shard_weight, 0, 0, 0, 0, 0)
+    assert out_v0.shape == (2, 32)
+    assert torch.equal(out_v0, torch.zeros((2, 32), dtype=torch.bfloat16))
+
+    fake_out = _ascend_fused_vocab_parallel_embedding_fake(
+        torch.empty((2, 3), dtype=torch.int32), weight, 0, 16, 0, 16, 16
+    )
+    assert fake_out.shape == (2, 3, 32)
+    assert fake_out.dtype == torch.bfloat16
+
+
+def test_fused_vpe_falls_back_to_pytorch_for_internal_npu_format(monkeypatch):
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    monkeypatch.setattr(f"{module}.is_internal_npu_format", lambda _w: True)
+    weight = torch.arange(12, dtype=torch.float32).view(4, 3)
+    input_ids = torch.tensor([-1, 10, 11, 20, 21, 99], dtype=torch.int64)
+    out = _ascend_fused_vocab_parallel_embedding(
+        input_ids,
+        weight,
+        org_vocab_start_index=10,
+        org_vocab_end_index=12,
+        num_org_vocab_padding=0,
+        added_vocab_start_index=20,
+        added_vocab_end_index=22,
+    )
+    expected = torch.stack(
+        [
+            torch.zeros(3),
+            weight[0],
+            weight[1],
+            weight[2],
+            weight[3],
+            torch.zeros(3),
+        ]
+    )
+    assert torch.equal(out, expected)
+
+
+def test_vpe_max_progs_initializes_triton_properties_on_assertion(monkeypatch):
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    calls = {"init": 0, "get": 0}
+
+    def fake_get():
+        calls["get"] += 1
+        if calls["get"] == 1:
+            raise AssertionError("not initialized")
+        return 40
+
+    def fake_init():
+        calls["init"] += 1
+
+    monkeypatch.setattr(f"{module}.get_vectorcore_num", fake_get)
+    monkeypatch.setattr(f"{module}.init_device_properties_triton", fake_init)
+    assert _vpe_max_progs() == 40
+    assert calls == {"init": 1, "get": 2}
