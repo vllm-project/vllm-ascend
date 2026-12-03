@@ -484,25 +484,25 @@ class TestLoggerModule(TestBase):
         with self.assertRaises(ValueError):
             file_log_section({"ascend_log": {"file": "off"}})
 
-    def test_clearing_stays_off_unless_enable_clear(self):
+    def test_clearing_stays_off_unless_enable_prune(self):
         from vllm_ascend.logger import resolve_file_log_settings
 
         kept = resolve_file_log_settings({})
         self.assertTrue(kept.enabled)
-        self.assertFalse(kept.enable_clear)
+        self.assertFalse(kept.enable_prune)
         self.assertEqual(kept.max_files, 0)
         self.assertEqual(kept.max_total_bytes, 0)
 
         still_kept = resolve_file_log_settings({"max_files": 2, "max_total_bytes": 100})
-        self.assertFalse(still_kept.enable_clear)
+        self.assertFalse(still_kept.enable_prune)
         self.assertEqual(still_kept.max_files, 0)
         self.assertEqual(still_kept.max_total_bytes, 0)
 
-        cleared = resolve_file_log_settings({"enable_clear": True})
-        self.assertTrue(cleared.enable_clear)
+        cleared = resolve_file_log_settings({"enable_prune": True})
+        self.assertTrue(cleared.enable_prune)
         self.assertEqual(cleared.max_files, 4)
         self.assertEqual(cleared.max_total_bytes, 256 * 1024 * 1024)
-        custom = resolve_file_log_settings({"enable_clear": True, "max_files": 2, "max_total_bytes": 100})
+        custom = resolve_file_log_settings({"enable_prune": True, "max_files": 2, "max_total_bytes": 100})
         self.assertEqual(custom.max_files, 2)
         self.assertEqual(custom.max_total_bytes, 100)
 

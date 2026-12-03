@@ -27,21 +27,21 @@ _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 _LOG_DIR = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
 _LOG_MAX_BYTES = 20 * 1024 * 1024
-# Used only when ``ascend_log.file.enable_clear`` is true. 0 means unlimited.
+# Used only when ``ascend_log.file.enable_prune`` is true. 0 means unlimited.
 # Per-process series (the unsuffixed file plus ``_NNN``). Other ranks share the
 # directory, so this count must not be global.
 _DEFAULT_MAX_FILES = 4
 # Directory budget for every ``vllm_ascend_*.log``.
 _DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024
-_FILE_LOG_KEYS = frozenset({"enabled", "level", "enable_clear", "max_files", "max_total_bytes"})
+_FILE_LOG_KEYS = frozenset({"enabled", "level", "enable_prune", "max_files", "max_total_bytes"})
 _DISABLED_STRINGS = {"0", "false", "no", "off"}
 
 
 class FileLogSettings:
     """Resolved file-log options. ``level is None`` inherits the console handler.
 
-    ``enable_clear`` defaults to false, so rotated segments stay on disk unless
-    ``additional_config.ascend_log.file.enable_clear`` is set. While it is false,
+    ``enable_prune`` defaults to false, so rotated segments stay on disk unless
+    ``additional_config.ascend_log.file.enable_prune`` is set. While it is false,
     ``max_files`` and ``max_total_bytes`` are not applied.
     """
 
@@ -49,13 +49,13 @@ class FileLogSettings:
         self,
         enabled: bool,
         level: int | None,
-        enable_clear: bool,
+        enable_prune: bool,
         max_files: int,
         max_total_bytes: int,
     ) -> None:
         self.enabled = enabled
         self.level = level
-        self.enable_clear = enable_clear
+        self.enable_prune = enable_prune
         self.max_files = max_files
         self.max_total_bytes = max_total_bytes
 
@@ -84,8 +84,7 @@ def file_log_section(additional_config: dict | None) -> dict:
     """File-log options from ``--additional-config``.
 
     Only ``additional_config.ascend_log.file`` is read. The file sink is created
-    in ``NPUPlatform.check_and_update_config`` and is not part of
-    ``runtime_config``.
+    in ``NPUPlatform.check_and_update_config``.
     """
     if not isinstance(additional_config, dict):
         return {}
@@ -98,7 +97,7 @@ def file_log_section(additional_config: dict | None) -> dict:
     if file_cfg is None:
         return {}
     if not isinstance(file_cfg, dict):
-        raise ValueError('ascend_log.file must be a JSON object, e.g. \'{"ascend_log":{"file":{"enabled":false}}}\'')
+        raise ValueError('ascend_log.file must be a JSON object, e.g. \'{"ascend_log":{"file":{"enabled":true}}}\'')
     return file_cfg
 
 
@@ -106,14 +105,14 @@ def resolve_file_log_settings(file_cfg: dict | None) -> FileLogSettings:
     """Resolve ``additional_config.ascend_log.file``.
 
     The sink stays on unless ``enabled`` is false. Rotated segments are kept
-    unless ``enable_clear`` is true; the count and byte limits apply only then.
+    unless ``enable_prune`` is true; the count and byte limits apply only then.
     """
     cfg = dict(file_cfg or {})
     unknown = sorted(set(cfg) - _FILE_LOG_KEYS)
     if unknown:
         raise ValueError(f"ascend_log.file has unknown key(s) {unknown}; allowed={sorted(_FILE_LOG_KEYS)}")
     enabled = _as_bool(cfg.get("enabled", True), default=True, field="ascend_log.file.enabled")
-    enable_clear = _as_bool(cfg.get("enable_clear", False), default=False, field="ascend_log.file.enable_clear")
+    enable_prune = _as_bool(cfg.get("enable_prune", False), default=False, field="ascend_log.file.enable_prune")
 
     level_name = cfg.get("level")
     level: int | None = None
@@ -124,10 +123,10 @@ def resolve_file_log_settings(file_cfg: dict | None) -> FileLogSettings:
 
     max_files = _configured_limit(cfg, "max_files", _DEFAULT_MAX_FILES)
     max_total = _configured_limit(cfg, "max_total_bytes", _DEFAULT_MAX_TOTAL_BYTES)
-    if not enable_clear:
+    if not enable_prune:
         max_files = 0
         max_total = 0
-    return FileLogSettings(enabled, level, enable_clear, max_files, max_total)
+    return FileLogSettings(enabled, level, enable_prune, max_files, max_total)
 
 
 def _configured_limit(cfg: dict, key: str, default: int) -> int:
@@ -626,7 +625,7 @@ def configure_ascend_file_logging(log_dir: str | None, file_cfg: dict | None = N
     ``ascend_log.file``. ``enabled: false`` skips the sink before any directory
     is created. An explicit ``file.level`` is kept when ``apply_ascend_log_level``
     lowers other handlers to DEBUG; an omitted level still inherits the console
-    handler. Segments are deleted only when ``enable_clear`` is true.
+    handler. Segments are deleted only when ``enable_prune`` is true.
     """
     global _file_logging_configured
     settings = resolve_file_log_settings(file_cfg)
