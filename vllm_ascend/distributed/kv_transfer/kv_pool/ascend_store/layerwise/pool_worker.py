@@ -565,6 +565,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             invalid_block_ids=self._invalid_block_ids,
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
+            load_session_lock=self._load_session_lock,
         )
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
