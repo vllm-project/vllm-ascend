@@ -630,8 +630,6 @@ jobs:
       has_ut: ${{ steps.scope-rec.outputs.has_ut || steps.scope-all.outputs.has_ut || steps.noop.outputs.has_ut }}
       ut_test_groups: ${{ steps.scope-rec.outputs.ut_test_groups || steps.scope-all.outputs.ut_test_groups || steps.noop.outputs.ut_test_groups }}
       focus_cpu: ${{ steps.focus-cpu.outputs.groups }}
-      focus_main: ${{ steps.focus-npu.outputs.main }}
-      focus_release: ${{ steps.focus-npu.outputs.release }}
       matched_modules: ${{ steps.scope-rec.outputs.matched_modules || steps.scope-all.outputs.matched_modules || steps.noop.outputs.matched_modules }}
       csrc_cache_target_ids: ${{ steps.cache-targets.outputs.target_ids }}
       base_sha: ${{ steps.source-snapshot.outputs.base_sha }}
@@ -799,46 +797,6 @@ jobs:
               print(f"groups={json.dumps(selected, separators=(',', ':'))}", file=output)
           PY
 
-      - name: Select the affected #22176 NPU files
-        id: focus-npu
-        if: ${{ steps.decide.outputs.mode == 'all' && github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && github.event.label.name == 'ci-run' }}
-        env:
-          ALL_TEST_GROUPS: ${{ steps.scope-all.outputs.test_groups }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-
-          pool_probe = "tests/e2e/pull_request/four_card/model_runner_v2/test_spec_decode_data_parallel.py"
-          incomplete = {
-              pool_probe,
-              "tests/e2e/pull_request/four_card/test_deepseek_v4.py",
-              "tests/e2e/pull_request/four_card/test_kimi_k3.py",
-              "tests/e2e/pull_request/four_card/test_pipeline_parallel.py",
-              "tests/e2e/pull_request/four_card/test_qwen3_next.py",
-          }
-          plan = {"main": incomplete | {"tests/e2e/pull_request/one_card/test_xlite.py"}, "release": incomplete}
-          groups = json.loads(os.environ["ALL_TEST_GROUPS"])
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              for lane, files in plan.items():
-                  remaining = set(files)
-                  selected = []
-                  for group in groups:
-                      tests = [path for path in group["tests"].split() if path in remaining]
-                      remaining.difference_update(tests)
-                      if pool_probe in tests:
-                          # The DP timeout blocked other paths in both original shards.
-                          selected.append({**group, "partition": f"{group['partition']}-dp", "tests": pool_probe})
-                          tests.remove(pool_probe)
-                      if tests:
-                          selected.append({**group, "tests": " ".join(tests)})
-                  if remaining:
-                      raise SystemExit(f"{lane} missing affected NPU files: {sorted(remaining)}")
-                  for group in selected:
-                      print(f"Targeted {lane} {group['partition_name']} part {group['partition']}: {group['tests']}")
-                  print(f"{lane}={json.dumps(selected, separators=(',', ':'))}", file=output)
-          PY
-
       - name: Set no-tests output when no tests selected
         id: noop
         if: steps.decide.outputs.mode == 'none'
@@ -900,7 +858,6 @@ jobs:
         !cancelled() &&
         needs.select-tests.result == 'success' &&
         (
-          needs.select-tests.outputs.focus_main != '' ||
           contains(github.event.pull_request.labels.*.name, 'main2main') ||
           contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
           contains(github.event.pull_request.labels.*.name, 'ready-a5')
@@ -937,7 +894,6 @@ jobs:
           (github.repository == 'vllm-project/vllm-ascend' && github.event.pull_request.number == 22176 && needs.cpu-ut.result == 'failure')
         ) &&
         (
-          needs.select-tests.outputs.focus_main != '' ||
           contains(github.event.pull_request.labels.*.name, 'main2main') ||
           contains(github.event.pull_request.labels.*.name, 'ready-precise')
         ) &&
@@ -951,14 +907,14 @@ jobs:
         # _selected_tests.yaml). The pre-commit job emits the primary ref alone
         # by default (main commit on main/dev, release tag on releases/v*) and
         # appends the release tag under the main2main label.
-        vllm_version: ${{ fromJSON(needs.select-tests.outputs.focus_release != '' && '["78b9195c8e253012fe5940279aaf81e28a338654","v0.34.0"]' || needs.pre-commit.outputs.vllm_versions) }}
+        vllm_version: ${{ fromJSON(needs.pre-commit.outputs.vllm_versions) }}
     uses: ./.github/workflows/_selected_tests.yaml
     with:
       vllm: ${{ matrix.vllm_version }}
       ref: ${{ github.event.pull_request.head.sha }}
       base_ref: ${{ github.base_ref }}
       base_sha: ${{ needs.select-tests.outputs.base_sha }}
-      test_groups: ${{ needs.select-tests.outputs.focus_main != '' && (matrix.vllm_version == 'v0.34.0' && needs.select-tests.outputs.focus_release || needs.select-tests.outputs.focus_main) || needs.select-tests.outputs.test_groups }}
+      test_groups: ${{ needs.select-tests.outputs.test_groups }}
 
   run-selected-tests-upstream:
     needs:
