@@ -5,6 +5,7 @@ import builtins
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -56,7 +57,7 @@ def test_shared_builder_defers_fused_gdn_import(supported):
             return SimpleNamespace(prepare_gdn=lambda *a, **kw: calls.append((a, kw)))
         return original_import(name, *args, **kwargs)
 
-    scope = {
+    scope: dict[str, Any] = {
         "supports_triton": lambda: supported,
         "__builtins__": {**vars(builtins), "__import__": import_kernel},
     }
