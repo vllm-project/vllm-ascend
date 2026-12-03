@@ -1,0 +1,9 @@
+pr: 23440
+entries:
+  - category: bugfix
+    text: >-
+      Qwen3.5 MoE checkpoints quantized with ModelSlim (--quantization ascend) that also quantize
+      the MoE shared-expert gate now load on Ascend instead of failing at startup with a missing
+      shared_expert_gate weight_scale / weight_offset error. Checkpoints that keep that tensor
+      unquantized are unaffected, and no other quantization method changes behaviour.
+    hardware: [A3]
