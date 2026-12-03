@@ -112,8 +112,8 @@ def dsa_v41_write_kv(
     wait_for_kv_layer_from_connector(layer_name)
     hidden_states = hidden_states[: metadata.swa.num_actual_tokens]
     attn.v41_impl._update_caches(attn, hidden_states, metadata)
-    # The following cut-layer forward writes retained rows again. Its normal
-    # save hook records the final-write event without advancing twice here.
+    # The following cut-layer forward records the save event after completing
+    # its cache writes in the replay context.
 
 
 def dsa_v41_write_kv_fake(
@@ -237,6 +237,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_block_table: torch.Tensor | None = None
     replay_cache_blocks: torch.Tensor | None = None
     replay_cache_offsets: torch.Tensor | None = None
+    replay_c1_cache_prepopulated: bool = False
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
@@ -484,8 +485,11 @@ class AscendDSAV41Impl:
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer
     ):
         """Prepare long KV and Indexer K after the local query RoPE has been consumed."""
+        # C1 writes are row-local. The cut layer already wrote all rows to the
+        # same long-KV and index-K slots before entering the compact context.
+        reuse_c1_cache = self.role.compress_ratio == 1 and local_metadata.swa.replay_c1_cache_prepopulated
         # Empty PCP source ranks must still enter the cache collectives.
-        if self.role.is_kv_source:
+        if self.role.is_kv_source and not reuse_c1_cache:
             self._compress_and_write_caches(
                 attn,
                 hidden_states,
