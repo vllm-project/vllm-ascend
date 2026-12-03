@@ -1,0 +1,8 @@
+pr: 24479
+entries:
+  - category: feature
+    text: >-
+      The standalone non-layerwise P/D example proxy now supports opt-in
+      --default-max-tokens and --max-output-tokens options. Operators can set
+      default output budgets and reject excessive requests before backend
+      assignment; both options remain disabled by default.
