@@ -1125,7 +1125,7 @@ Key PD settings:
 
 ### 5.3 Long-Context and 1M PD Separation Deployment
 
-This deployment uses the same layout as [Section 5.2](#52-basic-eight-node-pd-separation-deployment), with one four-node Prefill instance and one four-node Decode instance in the example. Choose the number of instances for each role to match your workload. Compared with the basic 256k configuration, set `--max-model-len 1048576` on both roles and enable DCP on Decode (`8` on 950DT products or `16` on A3). All other service parameters remain the same.
+This deployment uses the same layout as [Section 5.2](#52-basic-eight-node-pd-separation-deployment), with one four-node Prefill instance and one four-node Decode instance in the example. Choose the number of instances for each role to match your workload. Compared with the basic 256k configuration, set `--max-model-len 1048576` on both roles. In the `vllm serve` command in `run_dp_template.sh` on each Decode node, set `--decode-context-parallel-size 8` on 950DT products or `--decode-context-parallel-size 16` on A3. All other service parameters remain the same.
 
 When the total input and output length is greater than **65536 tokens**, we recommend enabling DCP on Decode. The 1M limit of `1048576` tokens includes both input and output; reserve space for the generated response.
 
@@ -1647,7 +1647,7 @@ python3 memcache_standalone.py
 
 Wait until every node prints `Successfully initialized MemCache.` before starting the vLLM engines.
 
-#### 5.4.5 Create the pooled vLLM engine templates
+#### 5.4.5 Create the pooled vLLM engine templates {: #545-create-the-pooled-vllm-engine-templates}
 
 The pooled templates use the A3 and 950DT products service settings from [Section 5.2](#52-basic-eight-node-pd-separation-deployment), with `MultiConnector` combining `MooncakeConnectorV2` for PD transfer and `AscendStoreConnector` for the MemCache-backed pool. Keep `MMC_LOCAL_CONFIG_PATH` set to the local MemCache configuration file. Prefill and Decode must use equal TP: `8` on 950DT products or `16` on A3, passed as the seventh template argument (`$7`).
 

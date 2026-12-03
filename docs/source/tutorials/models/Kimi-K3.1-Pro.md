@@ -32,6 +32,7 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 |---|---|---|---|
 | Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
 | Kimi K3.1 Pro target model (950DT Products)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for 950DT Products with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
+| Kimi K3.1 Pro DSpark draft (A3)<br>`Kimi-K3.1-Pro-DSpark-preview` | Atlas 800I A3 | [Hugging Face](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) | Preview draft checkpoint for the A3 DSpark examples. Download it in addition to the target model. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. DSpark is a speculative decoding method: a draft model proposes candidate tokens, which the target model then verifies. For DSpark in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
 
@@ -655,7 +656,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
     Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
 
-    This A3 deployment uses DP=1, PP=4, TP=1, PCP=16, and DCP=16 on Prefill, with 16 NPU devices per node.
+    On A3, Prefill uses TP1, PCP16, and DCP16, with 16 NPU devices per node.
 
     ```bash
     bash run_dp_template.sh
@@ -833,7 +834,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    To use DSpark, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft model compatible with the A3 target model. The templates include the role-specific options from [Section 5.1](#51-pd-deployment). Use the same draft checkpoint on both roles and the same directory path on every node. Complete Prefill and Decode templates and launch and verification instructions are provided below.
+    To use DSpark, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the A3 draft checkpoint listed in [Section 3.1](#31-model-weights). The templates include the role-specific options from [Section 5.1](#51-pd-deployment). Use the same draft checkpoint on both roles and the same directory path on every node. Complete Prefill and Decode templates and launch and verification instructions are provided below.
 
     === "Prefill"
 
@@ -1306,7 +1307,7 @@ The pooling flow differs by platform: A3 uses a separate MetaService, eight stan
 
 The supplied A3 reference uses **DP1 / PP4 / PCP16 / TP1 / DCP16** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark, and layerwise pool transfer (`use_layerwise=true`). The pooled example uses a separate MetaService host and one 1 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
 
-These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the K3 templates are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
+These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the [pooled PD engine templates in the Kimi K3 guide](Kimi-K3.md#545-create-the-pooled-vllm-engine-templates) are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
 
 #### 5.3.1 Prepare the MF Components {: #531-prepare-the-mf-components}
 
@@ -2007,7 +2008,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
 
-    This A3 deployment uses DP=1, PP=4, TP=1, PCP=16, and DCP=16 on Prefill, with 16 NPU devices per node.
+    On A3, Prefill uses TP1, PCP16, and DCP16, with 16 NPU devices per node.
 
     ```bash
     bash run_dp_template.sh
