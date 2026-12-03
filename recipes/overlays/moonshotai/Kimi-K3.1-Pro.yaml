@@ -88,7 +88,7 @@ presets:
       - ascend_mxfp
     description: >-
       Twelve hosts with eight NPUs per host: four PP4/PCP8 Prefill hosts and eight DP64/TP1/EP64
-      Decode hosts. Decode uses seven local TP8 groups, 33 GiB KV per rank, and a 143360-token context
+      Decode hosts. Decode uses seven local TP8 groups, 33 GiB KV per rank, and a 1048576-token context
       limit. Plan six concurrent requests per Decode rank.
     source:
       label: 950DT eight-host DP64/TP1/EP64 Decode configuration
@@ -246,7 +246,7 @@ presets:
           - '--max-num-seqs'
           - '8'
           - '--max-model-len'
-          - '143360'
+          - '1048576'
           - '--max-num-batched-tokens'
           - '128'
           - '--kv-cache-memory-bytes'
@@ -260,7 +260,7 @@ presets:
           - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1}'
           - '--kv-transfer-config'
           - >-
-            {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30300},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":35433480192}}]}}
+            {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30300},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer"}]}}
           - '--additional-config'
           - >-
             {"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"gproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":8,"mlp_tensor_parallel_size":8,"embedding_tensor_parallel_size":8,"lmhead_tensor_parallel_size":8,"shared_expert_tensor_parallel_size":8},"enable_mlapo":true,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true,"enable_force_eplb":true,"scheduler_config":{"recompute_scheduler_enable":true}}
@@ -310,11 +310,10 @@ presets:
 
       MooncakeConnectorV2 transfers the actual Prefill KV. Decode composes
       it with PreemptOffloadConnector so fine-grained TP requests can retain
-      KV on preemption. The CPU KV budget is also 33 GiB per rank (264 GiB
-      per Decode host); reserve that much host memory in addition to the
-      model/runtime footprint. The A5 Docker commands allow 512 GiB of
-      shared memory. The runtime must include fine-grained TP, EP weight
-      filtering, and multi-port external-DP support.
+      KV on preemption. CPU cache sizing follows the connector's defaults;
+      no per-rank CPU byte budget is set. The A5 Docker commands allow
+      512 GiB of shared memory. The runtime must include fine-grained TP,
+      EP weight filtering, and multi-port external-DP support.
 
       The source Decode-only benchmark used DecodeBenchConnector and
       synthetic acceptance length 2.7. This PD preset uses real KV transfer
@@ -325,8 +324,9 @@ presets:
       For the source workload, use 131072 input tokens and 1024 output
       tokens, with six concurrent requests per rank (384 across 64 ranks).
       The server limit is eight sequences per rank and 128 batched tokens.
-      Decode limits requests to 143360 tokens including input and output,
-      even though the unchanged Prefill configuration allows 1048576.
+      Both Prefill and Decode allow 1048576 tokens (1M), including input
+      and output together. The source 128K workload does not establish
+      1M accuracy or performance results for this combined PD preset.
 
   ascend_a3_w4a8_4p4d:
     label: A3 W4A8 PP4/PCP16 + DP4
