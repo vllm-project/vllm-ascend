@@ -650,9 +650,28 @@ def test_v2_mamba_state_copy_runs_after_all_connector_loads():
     assert call_order == ["first-load", "second-load", "copy:model.layers.7.linear_attn"]
 
 
+def test_v2_mamba_state_copy_runs_after_full_graph_child_preload():
+    child = SimpleNamespace(_layerwise_loads_preloaded=True)
+    mamba_state = MagicMock()
+    mamba_state._layerwise_mamba_copy = SimpleNamespace(
+        pending_layers={"model.layers.1.linear_attn", "model.layers.0.linear_attn"}
+    )
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [child]
+    connector._mamba_state = mamba_state
+
+    connector._copy_mamba_layers_after_full_graph_preload()
+
+    assert [call.args[0] for call in mamba_state.do_mamba_copy_for_layer.call_args_list] == [
+        "model.layers.0.linear_attn",
+        "model.layers.1.linear_attn",
+    ]
+
+
 def test_mamba_state_copy_rejects_non_model_state():
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector.requires_mamba_state_copy_after_layer_load = True
+    connector._connectors = [SimpleNamespace(has_pending_layerwise_load=lambda: True)]
 
     with pytest.raises(TypeError, match="expects a mamba hybrid model state"):
         connector.prepare_mamba_state_copy(object())

@@ -120,6 +120,20 @@ class TestDSparkPrefixRegistration(unittest.TestCase):
                         prefix_cache.return_value.register.assert_called_once_with(draft_caches, {"draft": 0}, [16], 4)
 
 
+class TestLayerwiseFullGraphPreload(unittest.TestCase):
+    def test_wait_for_all_layer_loads_advances_save_capable_worker(self):
+        worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+        worker.num_layers = 3
+        worker.current_layer = 0
+        worker.kv_recv_thread = MagicMock()
+        worker.wait_for_layer_load = MagicMock()
+
+        worker.wait_for_all_layer_loads()
+
+        self.assertEqual(worker.wait_for_layer_load.call_count, 3)
+        self.assertEqual(worker.current_layer, 0)
+
+
 def start_patch(test: unittest.TestCase, *args, **kwargs):
     patcher = patch(*args, **kwargs)
     mocked = patcher.start()

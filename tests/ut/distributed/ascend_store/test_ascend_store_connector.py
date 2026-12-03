@@ -843,6 +843,48 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
     def test_requires_piecewise_for_cudagraph(self):
         cases = [
             ({"use_layerwise": True}, True),
+            ({"use_layerwise": True, "backend": "memcache"}, True),
+            ({"use_layerwise": True, "backend": "MemCache"}, True),
+            (
+                {
+                    "use_layerwise": True,
+                    "backend": "MEMCACHE",
+                    "enable_layerwise_full_graph": True,
+                },
+                False,
+            ),
+            (
+                {
+                    "use_layerwise": True,
+                    "backend": "MemCache",
+                    "enable_layerwise_full_graph": True,
+                },
+                False,
+            ),
+            (
+                {
+                    "use_layerwise": True,
+                    "backend": "memcache",
+                    "enable_layerwise_full_graph": True,
+                },
+                False,
+            ),
+            (
+                {
+                    "use_layerwise": True,
+                    "backend": "memcache",
+                    "enable_layerwise_full_graph": False,
+                },
+                True,
+            ),
+            (
+                {
+                    "use_layerwise": True,
+                    "backend": "mooncake",
+                    "enable_layerwise_full_graph": True,
+                },
+                True,
+            ),
             ({"use_layerwise": False}, False),
             ({}, False),
         ]
@@ -852,6 +894,53 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
                     self.connector_mod.AscendStoreConnector.requires_piecewise_for_cudagraph(config),
                     expected,
                 )
+
+    def test_full_graph_preloads_layerwise_loads_before_bulk_copy(self):
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        metadata = types.SimpleNamespace(
+            requests=[
+                types.SimpleNamespace(
+                    req_id="request",
+                    load_spec=types.SimpleNamespace(
+                        can_load=True,
+                        vllm_cached_tokens=0,
+                        kvpool_cached_tokens=1,
+                    ),
+                )
+            ]
+        )
+        worker = MagicMock()
+        mamba_state = MagicMock()
+        mamba_state._layerwise_mamba_copy = types.SimpleNamespace(
+            pending_layers={"layers.0.self_attn", "layers.1.self_attn"}
+        )
+        connector.__dict__.update(
+            use_layerwise=True,
+            backend_name="memcache",
+            connector_worker=worker,
+            _connector_metadata=metadata,
+            _layerwise_loads_preloaded=False,
+            _loaded_layer=0,
+            _mamba_state=mamba_state,
+            requires_mamba_state_copy_after_layer_load=True,
+        )
+
+        connector.start_load_kv(None, attn_metadata={})
+
+        worker.start_load_kv.assert_called_once_with(metadata)
+        worker.wait_for_all_layer_loads.assert_called_once_with()
+        self.assertEqual(
+            [call.args[0] for call in mamba_state.do_mamba_copy_for_layer.call_args_list],
+            ["layers.0.self_attn", "layers.1.self_attn"],
+        )
+        self.assertTrue(connector._layerwise_loads_preloaded)
+        # The copied Mamba state callback must now take the safe bulk path.
+        self.assertFalse(connector.prepare_mamba_state_copy(MagicMock()))
+
+        connector.finish_forward()
+
+        worker.load_dflash_draft_kv.assert_not_called()
+        self.assertFalse(connector._layerwise_loads_preloaded)
 
     def test_layerwise_worker_paths(self):
         from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -919,9 +1008,26 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
     def test_mamba_state_copy_rejects_non_model_state(self):
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector.requires_mamba_state_copy_after_layer_load = True
+        connector.use_layerwise = True
 
         with self.assertRaisesRegex(TypeError, "expects a mamba hybrid model state"):
             connector.prepare_mamba_state_copy(object())
+
+    def test_memcache_step_without_load_uses_bulk_mamba_copy(self):
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        connector.requires_mamba_state_copy_after_layer_load = True
+        connector.use_layerwise = True
+        connector.backend_name = "memcache"
+        connector._connector_metadata = types.SimpleNamespace(
+            requests=[
+                types.SimpleNamespace(
+                    load_spec=types.SimpleNamespace(can_load=False),
+                )
+            ]
+        )
+
+        self.assertFalse(connector.has_pending_layerwise_load())
+        self.assertFalse(connector.prepare_mamba_state_copy(MagicMock()))
 
     def _make_shared_layer_connector(self, mamba_state=True):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (

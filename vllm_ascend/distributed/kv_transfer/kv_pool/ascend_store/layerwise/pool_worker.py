@@ -1751,6 +1751,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 raise RuntimeError("Layerwise load aborted before KVPP broadcast")
         self.kv_recv_thread.raise_if_failed()
 
+    def wait_for_all_layer_loads(self) -> None:
+        """Drain all target and draft layer reads before FULL graph replay."""
+        if self.kv_recv_thread is None:
+            return
+        while self.current_layer < self.num_layers:
+            layer_id = self.current_layer
+            self.wait_for_layer_load()
+            # Save-capable roles normally advance the cursor from their layer
+            # save hook. FULL replay has no such Python hook, so advance here.
+            if self.current_layer == layer_id:
+                self.current_layer += 1
+        self.current_layer = 0
+
     def load_dflash_draft_kv(self) -> None:
         # Finish draft reads before post_forward releases the step's pool leases.
         first_draft_layer = self._dflash_draft_start_layer
