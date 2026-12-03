@@ -828,8 +828,8 @@ class TestBatchJobAwareRequestQueue(TestBase):
 
 
 @pytest.mark.parametrize("scheduler_cls", [BatchJobAwareScheduler, BatchJobAwareAsyncScheduler])
-@pytest.mark.parametrize("free_blocks", [1, 2])
-def test_admits_first_request_when_free_blocks_do_not_exceed_margin(scheduler_cls, free_blocks):
+@pytest.mark.parametrize("free_blocks", [1, 2, 3])
+def test_admits_first_request_without_idle_reserve(scheduler_cls, free_blocks):
     config = make_dyntra_test_config()
     config.additional_config = {
         "scheduler_config": {"batch_job_sched_config": {"enabled": True, "reserve_margin_blocks": 2}}
@@ -839,6 +839,7 @@ def test_admits_first_request_when_free_blocks_do_not_exceed_margin(scheduler_cl
     request = create_request(request_id=1, num_tokens=8, max_tokens=1, block_size=scheduler.block_size)
     assert not scheduler.running
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_blocks
+    assert scheduler.waiting._admission_budget() == free_blocks * scheduler.block_size
 
     scheduler.add_request(request)
     output = scheduler.schedule()

@@ -514,11 +514,8 @@ class BatchJobAwareRequestQueue(RequestQueue):
     def _admission_budget(self) -> int:
         """Calculate admission budget in tokens."""
         free_blocks = self._free_blocks()
-        reserve_blocks = self._block_reserver.predict()
-        # If the margin would prevent all admission, an idle scheduler has no
-        # running requests to reserve blocks for.
-        if free_blocks <= reserve_blocks and not self._scheduler.running:
-            reserve_blocks = 0
+        # An idle scheduler has no running requests to reserve blocks for.
+        reserve_blocks = self._block_reserver.predict() if self._scheduler.running else 0
         block_size = self._scheduler.block_size
         return max(0, (free_blocks - reserve_blocks) * block_size)
 
