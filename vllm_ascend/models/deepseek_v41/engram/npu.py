@@ -397,6 +397,9 @@ class SharedUvaBuffer:
             if failures:
                 raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
         except Exception as initialization_error:
+            ptrs_name = f"{buffer_name}_ptrs"
+            if self.ptrs is not None and getattr(module, ptrs_name, None) is self.ptrs:
+                delattr(module, ptrs_name)
             self._rollback_initialization(initialization_error)
             raise
         if group.rank_in_group == 0:

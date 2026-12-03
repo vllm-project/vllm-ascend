@@ -43,7 +43,7 @@ def shared_buffer_factory(monkeypatch):
     monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
 
-    def construct(buffer_name="shared", checkpoint_layer_id=None):
+    def construct(buffer_name="shared", checkpoint_layer_id=None, module=None):
         try:
             owner = npu.SharedUvaBuffer(
                 (8, 32),
@@ -51,7 +51,7 @@ def shared_buffer_factory(monkeypatch):
                 "cpu",
                 group,
                 buffer_name,
-                torch.nn.Module(),
+                module if module is not None else torch.nn.Module(),
                 checkpoint_layer_id=checkpoint_layer_id,
             )
         except npu.HostUvaBufferCleanupError as exc:
@@ -225,11 +225,13 @@ def test_collective_failure_releases_shared_uva(shared_buffer_factory, monkeypat
     construct, lib, names, real_shm = shared_buffer_factory
     failure = RuntimeError(f"{collective} failed")
     monkeypatch.setattr(npu.dist, collective, Mock(side_effect=failure))
+    module = torch.nn.Module()
 
     with pytest.raises(RuntimeError) as caught:
-        construct()
+        construct(module=module)
 
     assert caught.value is failure
+    assert "shared_ptrs" not in dict(module.named_buffers())
     if collective == "broadcast_object_list":
         lib.aclrtHostRegisterV2.assert_not_called()
         lib.aclrtHostUnregister.assert_not_called()
