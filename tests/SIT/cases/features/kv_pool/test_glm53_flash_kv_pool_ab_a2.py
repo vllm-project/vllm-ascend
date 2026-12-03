@@ -161,6 +161,8 @@ import os
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
@@ -319,6 +321,70 @@ def _probe_ubsio_disk() -> str:
     return "/dev/loop0"
 
 
+# ``libbio_sdk.so`` ships inside the memcache_hybrid wheel and is dlopened only
+# when ``InitUbsIo`` runs, so an unresolvable dependency does not surface at
+# import time: it aborts local-service startup and the engine then reports only
+# the generic "MemCache (hybm) store initialization failed". That is how the
+# a2b3-loop-8 runner failed on 2026-12-02: the installed libbio_sdk links the
+# unrenamed system ``libboundscheck.so``, while the image carries neither that
+# library nor the wheel-vendored ``libboundscheck-<hash>.so`` that
+# memcache_hybrid 1.3.0 ships under ``memcache_hybrid.libs/``. Resolving the
+# dependency up front turns that into one readable line, so a runner gap reads
+# as a runner gap instead of an engine mystery.
+def _probe_ubsio_libs() -> bool:
+    """Log whether the UBS IO libraries resolve here; True when they can load."""
+    spec = find_spec("memcache_hybrid")
+    if spec is None or not spec.origin:
+        print(
+            "[kv_pool_a2] UBS IO library probe: memcache_hybrid is not importable, so the tier-3 leg cannot start",
+            flush=True,
+        )
+        return False
+    sdk = Path(spec.origin).parent / "lib" / "libbio_sdk.so"
+    if not sdk.exists():
+        print(
+            f"[kv_pool_a2] UBS IO library probe: {sdk} is missing from this wheel, so the tier-3 leg cannot start",
+            flush=True,
+        )
+        return False
+    try:
+        wheel_version = package_version("memcache_hybrid")
+    except PackageNotFoundError:
+        wheel_version = "unknown"
+    try:
+        scanned = subprocess.run(["ldd", str(sdk)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"[kv_pool_a2] UBS IO library probe: cannot run ldd ({exc}), so the dependency "
+            f"check for {sdk.name} is skipped",
+            flush=True,
+        )
+        return True
+    unresolved: list[str] = []
+    boundscheck = ""
+    for line in scanned.stdout.splitlines():
+        if "not found" in line:
+            unresolved.append(line.split("=>")[0].strip())
+        elif "libboundscheck" in line and "=>" in line:
+            boundscheck = line.split("=>")[1].split("(")[0].strip()
+    if unresolved:
+        print(
+            f"[kv_pool_a2] UBS IO library probe: {sdk.name} (memcache_hybrid {wheel_version}) has "
+            f"UNRESOLVED deps {unresolved}; InitUbsIo will fail and the tier-3 leg will abort "
+            "engine startup. Install the missing library (openEuler packages it as "
+            "'libboundscheck') or use a wheel that vendors it under memcache_hybrid.libs/",
+            flush=True,
+        )
+        return False
+    print(
+        f"[kv_pool_a2] UBS IO library probe: {sdk.name} (memcache_hybrid {wheel_version}) resolves, "
+        f"boundscheck={boundscheck or '<not an explicit dependency>'}",
+        flush=True,
+    )
+    return True
+
+
+UBSIO_LIBS_OK = _probe_ubsio_libs()
 MEMCACHE_UBSIO_DISK = os.environ.get("KV_POOL_MEMCACHE_UBSIO_DISK", "") or _probe_ubsio_disk()
 MEMCACHE_UBSIO_DEVICES = int(os.environ.get("KV_POOL_MEMCACHE_UBSIO_DEVICES", TP_SIZE))
 MEMCACHE_UBSIO_MEM_GB = int(os.environ.get("KV_POOL_GLM53_UBSIO_MEM_GB", "10"))
