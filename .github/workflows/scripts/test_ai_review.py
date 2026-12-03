@@ -311,6 +311,8 @@ def test_request_rechecks_live_pr_after_queue(pr, phase, agent, change, notice):
         (["tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_rmsnorm_mrope.py"], {"ci", "triton"}),
         (["vllm_ascend/ops/tilelang/docs/example.md"], {"doc-quality", "tilelang"}),
         (["vllm_ascend/ops/tilelang/ascend_jit_warmup.py"], {"tilelang"}),
+        (["vllm_ascend/model_executor/warmup/kernel_warmup.py"], {"tilelang"}),
+        (["tests/ut/ops/tilelang/test_rms_norm.py"], {"ci", "triton", "tilelang"}),
         (["tests/ut/model_executor/warmup/test_ascend_tilelang_jit_warmup.py"], {"ci", "tilelang"}),
         (["tests/e2e/pull_request/one_card/test_tilelang_integration.py"], {"ci", "tilelang"}),
         (["tests/e2e/nightly/single_node/ops/tilelang/test_example.py"], {"ci", "tilelang"}),

@@ -70,7 +70,8 @@ domains:
     description: TileLang operator contracts, 950PR&950DT Products kernel design, numerics and specialization
     paths:
       - "vllm_ascend/ops/tilelang/**"
-      - "tests/ut/ops/*tilelang*.py"
+      - "vllm_ascend/model_executor/warmup/kernel_warmup.py"
+      - "tests/ut/ops/tilelang/**"
       - "tests/ut/model_executor/warmup/*tilelang*.py"
       - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
       - "tests/e2e/nightly/single_node/ops/tilelang/**"
