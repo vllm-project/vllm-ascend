@@ -66,6 +66,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
 from vllm_ascend.ops.triton.msa import msa_m3_index_postprocess
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTINEL
 from vllm_ascend.utils import AscendDeviceType
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 @pytest.mark.parametrize(
@@ -323,6 +324,32 @@ def test_minimax_m3_sparse_custom_op_registered() -> None:
 def test_sparse_backend_get_name() -> None:
     assert AscendMiniMaxM3SparseBackend.get_name() == "ASCEND_MINIMAX_M3_SPARSE"
     assert AscendMiniMaxM3SparseBackend.is_sparse() is True
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_sparse_backend_keeps_non_c8_cache_layout(dtype) -> None:
+    backend = AscendMiniMaxM3SparseBackend
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=dtype)
+    assert backend.customize_spec(spec) is spec
+    assert not backend.requires_dense_kv_cache_blocks(spec)
+    caches = [torch.empty((2, 128, 1, 128), dtype=dtype) for _ in range(2)]
+    key, value = backend.wrap_kv_cache_views(caches)
+    assert key is caches[0] and value is caches[1]
+
+
+@pytest.mark.parametrize("num_heads", [1, 2])
+def test_sparse_c8_scale_views_share_page_storage(num_heads) -> None:
+    page_bytes = 128 * num_heads * (128 * 2 + 4)
+    raw = torch.zeros(3 * page_bytes + 32, dtype=torch.int8)[32:]
+    components = create_cache_component_views(raw, [(3, 128, num_heads, 128)] * 2, [torch.int8] * 2, page_bytes)
+    key, value, scale = AscendMiniMaxM3SparseBackend.wrap_kv_cache_views(components)
+    assert scale.shape == (3, num_heads, 128, 1)
+    assert scale.dtype == torch.float32
+    assert scale.stride()[1:] == (128, 1, 1)
+    assert scale.data_ptr() == value.data_ptr() + value[0].nbytes
+    scale[1].fill_(3.25)
+    assert torch.count_nonzero(key) == torch.count_nonzero(value) == 0
+    assert torch.count_nonzero(scale[0]) == torch.count_nonzero(scale[2]) == 0
 
 
 @patch("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config")
