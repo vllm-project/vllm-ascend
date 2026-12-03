@@ -131,7 +131,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_gpt_oss_distributed.py: 160
   tests/e2e/pull_request/two_card/test_hixl_eplb_registration.py: 310
   tests/e2e/pull_request/two_card/test_group_coordinator_destroy_npu.py: 60
-  tests/e2e/pull_request/two_card/rlhf/consistency/test_moe_routing_replay.py: 430
+  tests/e2e/pull_request/two_card/rlhf/consistency/test_moe_routing_replay.py: 900
   tests/e2e/pull_request/two_card/test_pipeline_parallel.py: 250
   tests/e2e/pull_request/two_card/test_prefix_caching.py: 360
   tests/e2e/pull_request/two_card/test_qwen3_30b_a3b.py: 220
