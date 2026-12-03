@@ -147,7 +147,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     Leave `HCCL_OP_EXPANSION_MODE` unset on Prefill and set it to `AIV` on Decode. Both roles use `HCCL_BUFFSIZE=1024`. The main attention cache and indexer K cache use INT8, with a block size of `768`; Decode also uses an interleave size of `768`. The Prefill topology in the connector configuration on both roles is TP4 / PCP4 / PP4.
 
-    DSpark is optional. Draft TP is 4 on Prefill and 16 on Decode and must match the target TP on each role; both roles use three speculative tokens. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
+    DSpark is optional. Draft TP is 4 on Prefill and 16 on Decode and must match the target TP on each role; both roles use seven speculative tokens. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
 
     MooncakeConnectorV2 exchanges actual layer metadata through its handshake and does not read `pp_layer_partition` from `kv_connector_extra_config`. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node for model layer partitioning; leave the environment variable unset on Decode. This applies to the basic, 1M, and pooled templates.
 
@@ -264,10 +264,10 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
         **Optional: Enable DSpark**
 
-        Add the following option to the `vllm serve` command above, retaining a trailing backslash if it is inserted before the last line. Enable it on both roles, using the same draft checkpoint and three speculative tokens.
+        Add the following option to the `vllm serve` command above, retaining a trailing backslash if it is inserted before the last line. Enable it on both roles, using the same draft checkpoint and seven speculative tokens.
 
         ```bash
-        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":4,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}'
+        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":7,"draft_tensor_parallel_size":4,"draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16","enforce_eager":true}'
         ```
 
     === "Decode"
@@ -369,10 +369,10 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
         **Optional: Enable DSpark**
 
-        Add the following option to the `vllm serve` command above, retaining a trailing backslash if it is inserted before the last line. Enable it on both roles, using the same draft checkpoint and three speculative tokens.
+        Add the following option to the `vllm serve` command above, retaining a trailing backslash if it is inserted before the last line. Enable it on both roles, using the same draft checkpoint and seven speculative tokens.
 
         ```bash
-        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}'
+        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":7,"draft_tensor_parallel_size":16,"draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16","enforce_eager":false}'
         ```
 
 === "950DT Products"
@@ -707,7 +707,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | Draft TP (optional DSpark) | `4` | `16` |
     | Draft `enforce_eager` (optional DSpark) | `true` | `false` |
     | Draft KV dtype (optional DSpark) | `bfloat16` | `bfloat16` |
-    | `num_speculative_tokens` (optional DSpark) | `3` | `3` |
+    | `num_speculative_tokens` (optional DSpark) | `7` | `7` |
 
     For 1M context, change only `--max-model-len` to `1048576` on both roles and keep all other settings unchanged. See [Section 5.2](#52-long-context).
 
@@ -1414,7 +1414,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     Fill in the A3 pooled templates' KV ports, lookup identifiers, HCCL ports, and profiling directory for your environment. Reference values are `33100/33500` for `<PREFILL_KV_PORT>` / `<DECODE_KV_PORT>`, `33101/33501` for `<PREFILL_LOOKUP_RPC_PORT>` / `<DECODE_LOOKUP_RPC_PORT>`, and Prefill HCCL base port `45000` with range `45000-45511`. Avoid service-port conflicts on the same host and use a writable `<PROFILER_OUTPUT_DIR>`.
 
-    The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 4 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the local directory of a draft checkpoint compatible with the A3 target model.
+    The reference uses the same compatible DSpark draft checkpoint on both roles, with seven speculative tokens and BF16 draft caches. Draft TP is 4 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the local directory of a draft checkpoint compatible with the A3 target model.
 
 
 
@@ -1495,7 +1495,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":4,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":7,"draft_tensor_parallel_size":4,"draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
@@ -1599,7 +1599,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --gpu-memory-utilization 0.80 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":7,"draft_tensor_parallel_size":16,"draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
