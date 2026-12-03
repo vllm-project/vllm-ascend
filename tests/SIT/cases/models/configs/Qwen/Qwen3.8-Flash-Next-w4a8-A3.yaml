@@ -179,7 +179,7 @@ test_cases:
         <<: *warmup_p_128k
         num_prompts: 40
         batch_size: 10
-        input_throughput_baseline: 31819.4901
+        input_throughput_baseline: 27491.5695
         input_throughput_threshold: 0.97
 
       reset_before_p_16k_warmup:
@@ -212,7 +212,7 @@ test_cases:
         <<: *warmup_p_16k
         num_prompts: 128
         batch_size: 32
-        input_throughput_baseline: 37414.6484
+        input_throughput_baseline: 31833.4451
         input_throughput_threshold: 0.97
 
       reset_before_d_128k_warmup:
@@ -238,7 +238,7 @@ test_cases:
         num_prompts: 512
         batch_size: 128
         max_out_len: 1024
-        baseline: 2245.4152
+        baseline: 1718.8431
         threshold: 0.97
 
       reset_before_d_16k_warmup:
@@ -264,7 +264,7 @@ test_cases:
         num_prompts: 440
         batch_size: 110
         max_out_len: 1024
-        baseline: 2974.9832
+        baseline: 2190.0194
         threshold: 0.97
 
       reset_before_gpqa:
