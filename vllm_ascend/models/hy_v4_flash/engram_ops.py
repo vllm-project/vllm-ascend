@@ -15,6 +15,10 @@ from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 
 _RESIDUAL_BLOCK = 1024
+_ENGRAM_REUSE_PLAN_ROWS = 128
+_ENGRAM_REUSE_SETUP_READ_COST = 4096
+_ENGRAM_REUSE_HEAD_TILE = 32
+_ENGRAM_REUSE_COLUMN_TILE = 512
 
 
 @triton.jit
@@ -252,15 +256,359 @@ def _flash_engram_mapped_rows_kernel(
     tl.store(output + row * WIDTH + cols, tl.where(index >= 0, value, 0.0), cols < WIDTH)
 
 
+@triton.jit
+def _read_batched_bf16_rows(
+    hashes,
+    weight_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    count,
+    HASH_STRIDE: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    COLS: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # The mapped UVA buffer is one allocation. Its first chunk is the base
+    # of the whole table. Keep large table offsets in 64-bit arithmetic.
+    weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.bfloat16))
+    cols = tl.arange(0, COLS)
+    tiles = tl.cdiv(count, ROWS)
+    span = tl.cdiv(tiles, CORES)
+    first_tile = tl.program_id(0) * span
+    for tile in range(first_tile, tl.minimum(first_tile + span, tiles)):
+        for lane in tl.static_range(ROWS):
+            row = tile * ROWS + lane
+            hash_at = (row // HEADS) * HASH_STRIDE + HEAD_START + row % HEADS
+            index = tl.load(hashes + hash_at, row < count, other=-1).to(tl.int64)
+            local = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1)
+            valid_col = cols < WIDTH
+            value = tl.load(weight + local * WIDTH + cols, (index >= 0) & valid_col, other=0)
+            tl.store(output + row * WIDTH + cols, value.to(tl.float32), (row < count) & valid_col)
+
+
+@triton.jit
+def _flash_engram_batched_bf16_kernel(
+    hashes,
+    weight_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    count,
+    HASH_STRIDE: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    COLS: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    _read_batched_bf16_rows(
+        hashes,
+        weight_ptrs,
+        output,
+        vocab_start,
+        vocab_end,
+        count,
+        HASH_STRIDE,
+        HEAD_START,
+        HEADS,
+        WIDTH,
+        COLS,
+        CORES,
+        ROWS,
+    )
+
+
+@triton.jit
+def _plan_mapped_row_reuse(
+    hashes,
+    keys,
+    ordered,
+    order,
+    representatives,
+    saved_reads,
+    tokens,
+    HASH_STRIDE: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
+    PLAN_ROWS: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+):
+    block = tl.program_id(0)
+    rows = block * PLAN_ROWS + tl.arange(0, PLAN_ROWS)
+    valid_rows = rows < tokens
+    key = tl.load(keys + rows, valid_rows, other=0)
+    lower = tl.zeros((PLAN_ROWS,), dtype=tl.int32)
+    upper = tl.full((PLAN_ROWS,), tokens, dtype=tl.int32)
+    for _ in range(SEARCH_STEPS):
+        middle = (lower + upper) // 2
+        looking = valid_rows & (lower < upper)
+        before_key = tl.load(ordered + middle, looking, other=0) < key
+        lower = tl.where(looking & before_key, middle + 1, lower)
+        upper = tl.where(looking & ~before_key, middle, upper)
+    proposed_rows = tl.load(order + lower, valid_rows, other=0).to(tl.int32)
+    matches = valid_rows & (proposed_rows != rows)
+    positive = tl.zeros((PLAN_ROWS,), dtype=tl.int32)
+    for first_head in range(0, HEADS, HEAD_TILE):
+        heads = first_head + tl.arange(0, HEAD_TILE)
+        active = valid_rows[:, None] & (heads[None, :] < HEADS)
+        offsets = HEAD_START + heads[None, :]
+        current = tl.load(hashes + rows[:, None] * HASH_STRIDE + offsets, active, other=-1)
+        other = tl.load(hashes + proposed_rows[:, None] * HASH_STRIDE + offsets, active, other=-1)
+        mismatched = tl.sum((current != other).to(tl.int32), axis=1)
+        matches &= mismatched == 0
+        positive += tl.sum((current >= 0).to(tl.int32), axis=1)
+    tl.store(representatives + rows, tl.where(matches, proposed_rows, rows), valid_rows)
+    tl.store(saved_reads + block, tl.sum(tl.where(matches, positive, 0), axis=0))
+
+
+@triton.jit
+def _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK: tl.constexpr):
+    offsets = tl.arange(0, PLAN_BLOCK)
+    return tl.sum(tl.load(saved_reads + offsets, offsets < plans, other=0), 0) >= min_saved_reads
+
+
+@triton.jit
+def _read_adaptive_mapped_rows(
+    hashes,
+    representatives,
+    saved_reads,
+    weight_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    tokens,
+    plans,
+    min_saved_reads,
+    HASH_STRIDE: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
+    REUSE_COLS: tl.constexpr,
+    DIRECT_COLS: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS_PER_TILE: tl.constexpr,
+    PLAN_BLOCK: tl.constexpr,
+):
+    if _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK):
+        weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.bfloat16))
+        columns = tl.arange(0, REUSE_COLS)
+        span = tl.cdiv(tokens, CORES)
+        start = tl.program_id(0) * span
+        for token in range(start, tl.minimum(start + span, tokens)):
+            representative = tl.load(representatives + token)
+            if representative == token:
+                for first_head in range(0, HEADS, HEAD_TILE):
+                    for head_offset in tl.static_range(HEAD_TILE):
+                        head = first_head + head_offset
+                        if head < HEADS:
+                            hash_id = tl.load(hashes + token * HASH_STRIDE + HEAD_START + head)
+                            local = tl.minimum(
+                                tl.maximum(hash_id.to(tl.int64) - vocab_start, 0), vocab_end - vocab_start - 1
+                            )
+                            for first_column in range(0, WIDTH, REUSE_COLS):
+                                column = first_column + columns
+                                values = tl.load(
+                                    weight + local * WIDTH + column,
+                                    (hash_id >= 0) & (column < WIDTH),
+                                    other=0,
+                                )
+                                offset = (token * HEADS + head) * WIDTH + column
+                                tl.store(output + offset, values, column < WIDTH)
+    else:
+        _read_batched_bf16_rows(
+            hashes,
+            weight_ptrs,
+            output,
+            vocab_start,
+            vocab_end,
+            tokens * HEADS,
+            HASH_STRIDE,
+            HEAD_START,
+            HEADS,
+            WIDTH,
+            DIRECT_COLS,
+            CORES,
+            ROWS_PER_TILE,
+        )
+
+
+@triton.jit
+def _expand_mapped_reused_rows(
+    output,
+    representatives,
+    saved_reads,
+    tokens,
+    plans,
+    min_saved_reads,
+    ROW_WIDTH: tl.constexpr,
+    BLOCK_WIDTH: tl.constexpr,
+    CORES: tl.constexpr,
+    PLAN_BLOCK: tl.constexpr,
+):
+    if _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK):
+        span = tl.cdiv(tokens, CORES)
+        begin = tl.program_id(0) * span
+        cols = tl.arange(0, BLOCK_WIDTH)
+        for token in range(begin, tl.minimum(begin + span, tokens)):
+            representative = tl.load(representatives + token)
+            # A representative always maps to itself. Only duplicate rows are written here.
+            if representative != token:
+                for block in range(tl.cdiv(ROW_WIDTH, BLOCK_WIDTH)):
+                    offset = block * BLOCK_WIDTH + cols
+                    value = tl.load(output + representative * ROW_WIDTH + offset, offset < ROW_WIDTH, other=0)
+                    tl.store(output + token * ROW_WIDTH + offset, value, offset < ROW_WIDTH)
+
+
+def _plan_adaptive_mapped_rows(hashes, head_start, head_end):
+    tokens = hashes.size(0)
+    local_heads = head_end - head_start
+    key = hashes[:, head_end - 1].contiguous()
+    ordered, order = torch.sort(key)
+    representatives = torch.empty(tokens, dtype=torch.int32, device=hashes.device)
+    plans = triton.cdiv(tokens, _ENGRAM_REUSE_PLAN_ROWS)
+    saved_reads = torch.empty(plans, dtype=torch.int32, device=hashes.device)
+    # Sort one hash to find candidates; validate every local head before sharing
+    # rows. Padded heads do not read the host table, so exclude them from savings.
+    _plan_mapped_row_reuse[(plans,)](
+        hashes,
+        key,
+        ordered,
+        order,
+        representatives,
+        saved_reads,
+        tokens,
+        hashes.stride(0),
+        head_start,
+        local_heads,
+        triton.next_power_of_2(min(local_heads, _ENGRAM_REUSE_HEAD_TILE)),
+        _ENGRAM_REUSE_PLAN_ROWS,
+        tokens.bit_length(),
+    )
+    return representatives, saved_reads
+
+
+def _minimum_saved_mapped_reads(tokens, local_heads):
+    # Charge fixed planning overhead and an allowance for copying reused rows in device memory.
+    return _ENGRAM_REUSE_SETUP_READ_COST + triton.cdiv(3 * tokens * local_heads, 4)
+
+
+def _gather_adaptive_mapped_rows(
+    hashes,
+    weight_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    head_start,
+    head_end,
+    cores,
+    rows_per_tile,
+    vector_cores,
+):
+    tokens, local_heads, width = output.shape
+    representatives, saved_reads = _plan_adaptive_mapped_rows(hashes, head_start, head_end)
+    plans = saved_reads.numel()
+    plan_block = triton.next_power_of_2(plans)
+    min_saved_reads = _minimum_saved_mapped_reads(tokens, local_heads)
+    _read_adaptive_mapped_rows[(cores,)](
+        hashes,
+        representatives,
+        saved_reads,
+        weight_ptrs,
+        output,
+        vocab_start,
+        vocab_end,
+        tokens,
+        plans,
+        min_saved_reads,
+        hashes.stride(0),
+        head_start,
+        local_heads,
+        width,
+        min(local_heads, _ENGRAM_REUSE_HEAD_TILE),
+        triton.next_power_of_2(min(width, _ENGRAM_REUSE_COLUMN_TILE)),
+        triton.next_power_of_2(width),
+        cores,
+        rows_per_tile,
+        plan_block,
+    )
+    expand_cores = min(tokens, vector_cores)
+    _expand_mapped_reused_rows[(expand_cores,)](
+        output,
+        representatives,
+        saved_reads,
+        tokens,
+        plans,
+        min_saved_reads,
+        local_heads * width,
+        min(triton.next_power_of_2(local_heads * width), 4096),
+        expand_cores,
+        plan_block,
+    )
+    return output
+
+
 def gather_mapped_rows(hashes, weight, scale, head_start, head_end, vocab_start, vocab_end):
-    from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS
-    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+    from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
     tokens, local_heads = hashes.size(0), head_end - head_start
     width = weight.tensor.size(1)
     output = torch.empty((tokens, local_heads, width), dtype=torch.float32, device=hashes.device)
     if output.numel():
         init_device_properties_triton()
+        # Mapped gather kernels address adjacent hash columns with unit stride.
+        if hashes.stride(-1) != 1:
+            hashes = hashes.contiguous()
+        if (
+            scale is None
+            and isinstance(weight, (HostUvaBuffer, SharedUvaBuffer))
+            and weight.tensor.dtype == torch.bfloat16
+        ):
+            count = tokens * local_heads
+            rows_per_tile = 4
+            vector_cores = get_vectorcore_num()
+            cores = min(32, vector_cores, triton.cdiv(count, rows_per_tile))
+            from vllm_ascend.device.device_config import is_950
+
+            # Even ideal reuse leaves one token's host reads. Skip planning
+            # when that upper bound cannot cover the estimated cost.
+            max_saved_reads = (tokens - 1) * local_heads
+            if max_saved_reads >= _minimum_saved_mapped_reads(tokens, local_heads) and is_950():
+                return _gather_adaptive_mapped_rows(
+                    hashes,
+                    weight.ptrs,
+                    output,
+                    vocab_start,
+                    vocab_end,
+                    head_start,
+                    head_end,
+                    cores,
+                    rows_per_tile,
+                    vector_cores,
+                )
+            _flash_engram_batched_bf16_kernel[(cores,)](
+                hashes,
+                weight.ptrs,
+                output,
+                vocab_start,
+                vocab_end,
+                count,
+                hashes.stride(0),
+                head_start,
+                local_heads,
+                width,
+                triton.next_power_of_2(width),
+                cores,
+                rows_per_tile,
+            )
+            return output
         _flash_engram_mapped_rows_kernel[(tokens * local_heads,)](
             hashes,
             weight.ptrs,
