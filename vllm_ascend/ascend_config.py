@@ -958,6 +958,25 @@ class AscendConfig:
                     f"MegaMoE capacity ({megamoe_max_tokens}). Lower max_num_batched_tokens "
                     "or disable enable_deep_gemm_megamoe."
                 )
+            # 下面这些前置条件不满足时本后端根本不会被选中，开关只会静默失效，因此启动期
+            # 直接报错；判定与运行时 select_moe_comm_method() 一致。
+            # Without these the backend is never selected and the switch would silently do
+            # nothing, so fail at startup; this mirrors select_moe_comm_method().
+            if self.enable_fused_mc2 != 1:
+                raise ValueError(
+                    "enable_deep_gemm_megamoe requires a fused MC2 mode: set "
+                    "additional_config.enable_fused_mc2 to 2 (or 3)."
+                )
+            parallel_config = vc.parallel_config
+            if not parallel_config.enable_expert_parallel:
+                raise ValueError("enable_deep_gemm_megamoe requires enable_expert_parallel=True.")
+            if getattr(parallel_config, "enable_eplb", False):
+                raise ValueError(
+                    "enable_deep_gemm_megamoe does not support EPLB: it assumes linear expert "
+                    "placement and never builds the expert weight lists EPLB needs."
+                )
+            if getattr(vc, "lora_config", None) is not None:
+                raise ValueError("enable_deep_gemm_megamoe does not support LoRA.")
         # 开启 DeepGEMM 后端时不要因为 CANN 算子不支持该形状就把 fusion 关掉。
         # Do not downgrade fusion just because the CANN operator cannot serve the shape
         # when the DeepGEMM backend is selected.

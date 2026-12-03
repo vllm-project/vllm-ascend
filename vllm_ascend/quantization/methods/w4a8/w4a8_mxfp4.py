@@ -326,21 +326,27 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if get_ascend_config().enable_deep_gemm_megamoe:
             from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
 
-            # 本适配层把 w13 落盘为 [E, 2 * intermediate, hidden / 2]、w2 为
-            # [E, hidden, intermediate / 2]，朝向与几何由这里显式告知后端，后端不再反推模型形状。
-            # This adapter stores w13 as [E, 2 * intermediate, hidden / 2] and w2 as
-            # [E, hidden, intermediate / 2]; the geometry and orientation are declared
-            # here so the backend never has to infer a model shape.
-            w13 = getattr(layer, "w13_weight", None)
-            if w13 is not None and w13.dim() == 3 and int(w13.shape[1]) % 2 == 0:
-                layer.mega_moe_expert_layout = deep_gemm_megamoe.ExpertLayout(
-                    hidden=2 * int(w13.shape[-1]),
-                    intermediate=int(w13.shape[1]) // 2,
-                )
-            if deep_gemm_megamoe.is_supported_layer(layer):
-                deep_gemm_megamoe.build_and_release(layer)
-                layer._mxfp4_transformed = True
-                return
+            # 只有本后端保证被选中时才释放原始权重；否则运行时可能走 MC2/ALLGATHER/
+            # ALLTOALL 并读到已释放的张量，那种配置下保持原有加载流程。
+            # Only release the original weights when this backend is guaranteed to serve
+            # every forward; otherwise the runtime may pick MC2 / ALLGATHER / ALLTOALL
+            # and read released tensors, so keep the stock loading path instead.
+            if deep_gemm_megamoe.will_serve(get_current_vllm_config()):
+                # 本适配层把 w13 落盘为 [E, 2 * intermediate, hidden / 2]、w2 为
+                # [E, hidden, intermediate / 2]，朝向与几何由这里显式告知后端。
+                # This adapter stores w13 as [E, 2 * intermediate, hidden / 2] and w2 as
+                # [E, hidden, intermediate / 2]; the geometry and orientation are
+                # declared here so the backend never has to infer a model shape.
+                w13 = getattr(layer, "w13_weight", None)
+                if w13 is not None and w13.dim() == 3 and int(w13.shape[1]) % 2 == 0:
+                    layer.mega_moe_expert_layout = deep_gemm_megamoe.ExpertLayout(
+                        hidden=2 * int(w13.shape[-1]),
+                        intermediate=int(w13.shape[1]) // 2,
+                    )
+                if deep_gemm_megamoe.is_supported_layer(layer):
+                    deep_gemm_megamoe.build_and_release(layer)
+                    layer._mxfp4_transformed = True
+                    return
         if getattr(layer, "_mxfp4_transformed", False):
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.

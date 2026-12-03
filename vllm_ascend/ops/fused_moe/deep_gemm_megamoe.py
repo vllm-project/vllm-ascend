@@ -119,6 +119,73 @@ def is_available() -> bool:
     return True
 
 
+def _serving_preconditions_ok(
+    *,
+    enabled: bool,
+    fused_mc2: int,
+    enable_expert_parallel: bool,
+    enable_eplb: bool,
+    has_lora: bool,
+    fused_or_capacity_policy: bool,
+    ep_world_size: int,
+) -> bool:
+    """本后端是否**保证**被选中（纯判定，便于单测）。
+
+    一旦 ``build_and_release`` 释放了原始权重，只有每次 forward 都走本后端才安全；
+    任何一个条件不满足，运行时会走 MC2 / ALLGATHER / ALLTOALL，读到的就是空张量。
+
+    Whether the backend is **guaranteed** to serve every forward. ``build_and_release``
+    disposes the original tensors, so any other outcome would run the stock path over
+    empty tensors. The conditions mirror ``select_moe_comm_method`` and
+    ``_select_fused_or_capacity_moe_comm_method``.
+    """
+    return (
+        enabled
+        # 用户必须请求融合 MC2（enable_fused_mc2=2/3 归一化后为 1）。
+        # The user must ask for a fused MC2 mode (2/3 normalise to 1).
+        and fused_mc2 == 1
+        and enable_expert_parallel
+        # EP == 1 与 LoRA 会强制 ALLGATHER / ALLTOALL。
+        # EP == 1 and LoRA force ALLGATHER / ALLTOALL.
+        and ep_world_size > 1
+        and not has_lora
+        # 选择器只在 FUSED_OR_CAPACITY 策略下返回 FUSED_MC2。
+        # The selector only returns FUSED_MC2 under the FUSED_OR_CAPACITY policy.
+        and fused_or_capacity_policy
+        # 选择器要求 ep_world_size <= 32。
+        # The selector requires ep_world_size <= 32.
+        and ep_world_size <= 32
+        # EPLB 会重排专家并改用权重列表，本后端不支持。
+        # EPLB re-plans expert placement and switches to weight lists.
+        and not enable_eplb
+    )
+
+
+def will_serve(vllm_config) -> bool:
+    """就地采样运行时配置后判定本后端是否会被选中。
+
+    Sample the live configuration and decide whether this backend will be selected.
+    """
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.ascend_forward_context import MoECommPolicy
+    from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+    from vllm_ascend.distributed.parallel_state import get_ep_group
+
+    ascend_config = get_ascend_config()
+    parallel_config = vllm_config.parallel_config
+    return _serving_preconditions_ok(
+        enabled=bool(ascend_config.enable_deep_gemm_megamoe),
+        fused_mc2=int(ascend_config.enable_fused_mc2),
+        enable_expert_parallel=bool(parallel_config.enable_expert_parallel),
+        enable_eplb=bool(getattr(parallel_config, "enable_eplb", False)),
+        has_lora=getattr(vllm_config, "lora_config", None) is not None,
+        fused_or_capacity_policy=(
+            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.FUSED_OR_CAPACITY
+        ),
+        ep_world_size=int(get_ep_group().world_size),
+    )
+
+
 def _linear_placement(layer) -> bool:
     """判断全局专家 id 到 rank 的映射是否与内核假设一致。
 

@@ -126,3 +126,41 @@ def test_missing_weights_are_not_cached():
     del layer.w13_weight
     assert backend.is_supported_layer(layer) is False
     assert not hasattr(layer, backend._SUPPORTED_ATTR)
+
+
+_OK = dict(
+    enabled=True,
+    fused_mc2=1,
+    enable_expert_parallel=True,
+    enable_eplb=False,
+    has_lora=False,
+    fused_or_capacity_policy=True,
+    ep_world_size=8,
+)
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, True),
+        ({"enabled": False}, False),
+        # 未请求融合 MC2（enable_fused_mc2=0）
+        ({"fused_mc2": 0}, False),
+        # 未开 EP / EP 只有 1：运行时会选 ALLGATHER
+        ({"enable_expert_parallel": False}, False),
+        ({"ep_world_size": 1}, False),
+        # LoRA 会选 ALLTOALL
+        ({"has_lora": True}, False),
+        # 硬件策略不是 FUSED_OR_CAPACITY 时永不选 FUSED_MC2
+        ({"fused_or_capacity_policy": False}, False),
+        # 选择器要求 ep_world_size <= 32
+        ({"ep_world_size": 32}, True),
+        ({"ep_world_size": 33}, False),
+        # EPLB 会重排专家并改用权重列表
+        ({"enable_eplb": True}, False),
+    ],
+)
+def test_serving_preconditions(overrides, expected):
+    """只有全部条件满足才会释放原始权重。/ The weights are only released when all hold."""
+    kwargs = {**_OK, **overrides}
+    assert backend._serving_preconditions_ok(**kwargs) is expected
