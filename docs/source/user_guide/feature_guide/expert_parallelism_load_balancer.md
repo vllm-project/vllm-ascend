@@ -209,20 +209,9 @@ Additional rules:
   request is classified entirely as prefill; otherwise it is decode. On
   disaggregated decode nodes, requests that recompute a prompt tail segment
   are not counted as prefill, so such batches are classified as decode.
-- A batch that does not match `load_collection_phase` still advances the
-  shared EPLB window, which keeps load-window slots, scheduling, and
-  communication aligned across data-parallel ranks. On the AllGather path a
-  non-matching source rank contributes zero load through its source mask, so
-  a step that mixes phases across data-parallel ranks is collected with every
-  source keeping its own phase decision. On the other MoE communication paths
-  (below) the window slot of a mixed-phase step is dropped when rearranging.
-- On MoE communication paths other than AllGather, the rank that holds an
-  expert counts its load and cannot tell which data-parallel rank sent a
-  token. Such a step is collected only when every active data-parallel rank in
-  the EP group matches `load_collection_phase`; a step that mixes phases
-  across ranks is skipped. Idle data-parallel ranks still execute tokens sent
-  by the other ranks, so their load is collected together with the active
-  ranks' load.
+- A batch that does not match `load_collection_phase` contributes zero load
+  but still advances the shared EPLB window. This keeps load-window slots,
+  scheduling, and communication aligned across data-parallel ranks.
 - If no rank has recorded fresh load since the last rearrangement (for
   example, `prefill` is selected but traffic is pure decode), the next
   rearrangement is skipped instead of running on an empty window.

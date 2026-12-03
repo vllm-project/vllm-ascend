@@ -411,3 +411,15 @@ from storage again.
 Steps 2 and 3 are most effective right before a (re)start, because weight
 loading fills the page cache again and compaction recovers the blocks only for a
 short while.
+
+### 27. Why is prefix cache reuse low when requests share a long prefix?
+
+For hybrid GDN and KDA models with prefix caching enabled, reuse requires a
+recurrent-state checkpoint within the shared prefix. With the default retention
+interval of `0`, a cold request may leave its replay checkpoint in its unique
+suffix. A later request with a different suffix may then recompute the shared prefix.
+
+For this workload, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval)
+to the serving command (Prefill in a PD deployment). Denser retention can
+increase cache use. Compare against the default using fresh prefixes in each
+run. Record prefix-cache hits, time to first token (TTFT), and cache usage.

@@ -21,15 +21,17 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+)
+
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
-
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
@@ -45,17 +47,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
     worker_rank_to_dcp_rank,
     zmq_ctx,
-)
-from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import (
-    MEMFABRIC_ROLE_DECODE,
-    MEMFABRIC_ROLE_PREFILL,
-    global_memfabric_te,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     batch_transfer_sync_read,
@@ -887,10 +885,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
             spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
         )
+        full_attention = isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
         is_dcp_transfer = (
-            (local_dcp_size > 1 or remote_dcp_size > 1)
-            and isinstance(spec, FullAttentionSpec)
-            and not is_replicated_sfa_indexer
+            (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
         )
         if is_circular_kv_cache_spec(spec):
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
@@ -927,7 +924,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             remote_kernel_block_ids = self._expand_block_ids(
                 remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
             )
-        elif isinstance(spec, FullAttentionSpec):
+        elif full_attention:
             if is_dcp_transfer:
                 local_kernel_block_size = local_block_size // local_block_size_scale
                 remote_kernel_block_size = remote_block_size // remote_block_size_scale
@@ -1642,16 +1639,5 @@ __all__ = [
 ]
 
 
-class _MemFabricPullWorker(MooncakePullConnectorWorker):
-    def _get_transfer_engine(self, device_name: str | None):
-        extra = self.kv_transfer_config.kv_connector_extra_config or {}
-        protocol = extra.get("memfabric_transfer_protocol", "device_urma")
-        global_memfabric_te.configure(
-            role=MEMFABRIC_ROLE_DECODE if self.kv_transfer_config.is_kv_consumer else MEMFABRIC_ROLE_PREFILL,
-            device_id=torch.npu.current_device(),
-            transfer_protocol=protocol,
-        )
-        return global_memfabric_te.get_transfer_engine(self.side_channel_host)
-
-    def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
-        global_memfabric_te.register_buffer(ptrs, lengths)
+class _MemFabricPullWorker(_MemFabricTransport, MooncakePullConnectorWorker):
+    pass
