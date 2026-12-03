@@ -639,6 +639,7 @@ def test_static_w8a8_with_quant_bias_keeps_legacy_path():
     impl = _make_impl()
     static_w8a8 = object.__new__(AscendW8A8LinearMethod)
     impl.fused_qkv_a_proj = SimpleNamespace(
+        input_size=7168,
         quant_method=SimpleNamespace(quant_method=static_w8a8),
         quant_bias=torch.ones(16, dtype=torch.int32),
     )
@@ -648,6 +649,7 @@ def test_static_w8a8_with_quant_bias_keeps_legacy_path():
     )
     nope, rope = _component_major_cache()
 
+    assert impl._supports_prolog_v3_input_size()
     assert not impl.supports_prolog_v3_quantization()
     assert not impl._cache_requires_prolog_v3_writer((nope, rope))
 
