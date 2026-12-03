@@ -537,7 +537,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 input_ids,
             )
             route_probe_slot_check(self, self.layer_name)
-        )
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:
             num_shared_experts = 0
