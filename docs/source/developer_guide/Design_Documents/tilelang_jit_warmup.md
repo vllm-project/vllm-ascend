@@ -141,7 +141,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_as
 pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
 ```
 
-- For production operators, add single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py` guarded with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` (and no top-level `tilelang` import, since non-950 nightly jobs share `singlecard_ops/`), and verify cold compilation plus second-process persistent-cache reuse when changing compiler integration or dependencies.
+- For production operators, follow the [TileLang testing guidance](../contribution/contributing_tilelang_operators.md#testing) and place single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/`. Verify cold compilation and second-process persistent-cache reuse when changing compiler integration or dependencies.
 
 ## Configuration and troubleshooting
 
