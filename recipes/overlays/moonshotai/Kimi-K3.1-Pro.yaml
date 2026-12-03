@@ -427,14 +427,14 @@ presets:
           - '--data-parallel-rpc-port'
           - '16341'
           - '--max-num-seqs'
-          - '12'
+          - '32'
           - '--gpu-memory-utilization'
           - '0.90'
           - '--num-gpu-blocks-override'
           - '246'
           - '--enforce-eager'
           - '--additional-config'
-          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}'
+          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}'
         env:
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
@@ -470,7 +470,7 @@ presets:
           - '--pipeline-parallel-size'
           - '1'
           - '--max-num-seqs'
-          - '2'
+          - '32'
           - '--gpu-memory-utilization'
           - '0.80'
           - '--compilation-config'
