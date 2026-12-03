@@ -1396,7 +1396,12 @@ def test_v18e_wave_head_uses_merged_bus_when_hot_reload_off():
 
 
 def test_v18f_merged_bus_idle_one_bcast_zero_obj():
-    """Wave-head submit + drain: neither lane due → one due broadcast, no broadcast_object."""
+    """Wave-head + drain: neither lane due → one due broadcast, no broadcast_object.
+
+    P10: with nothing due the src rank runs this wave inline on the main
+    thread (collective contract unchanged: exactly one due-bits broadcast,
+    zero object lanes, zero deferred jobs).
+    """
     import time
 
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor

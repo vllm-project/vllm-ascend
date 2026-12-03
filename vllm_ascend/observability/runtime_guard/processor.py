@@ -176,6 +176,9 @@ class RuntimeGuardProcessor(
         self._bus_worker = DueBitsBusWorker()
         self._bus_worker.start()
         self._merged_bus_inflight = False
+        # P10: wave-head result when the src rank runs the merged bus inline
+        # (nothing due); drained like a worker slot at end-of-wave.
+        self._bus_inline_result = None
         self._pending_merged_bus_dump_jobs: list[dict[str, Any]] = []
         self._pending_merged_bus_can_dump = False
         self._pending_merged_bus_is_first = False
