@@ -420,6 +420,9 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
         "ub_size": 196608,
         "ub_detected": True,
         "property_queries": 0,
+        "device_family": "A2",
+        "hardware_valid": True,
+        "hardware_checks": 0,
         "ub_getter_calls": 0,
     }
 
@@ -484,9 +487,9 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
 
     fake_utils.get_vectorcore_num = get_vectorcore_num
 
-    def get_ub_size_bytes(*, require_detected=False):
+    def get_ub_size_bytes(*, require_known_capacity=False):
         state["ub_getter_calls"] += 1
-        if require_detected and not state["ub_detected"]:
+        if require_known_capacity and not state["ub_detected"]:
             return None
         return state["ub_size"]
 
@@ -512,6 +515,18 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
         )
         assert utils_spec is not None and utils_spec.loader is not None
         fake_utils = importlib.util.module_from_spec(utils_spec)
+    fake_common_utils: Any = types.ModuleType("vllm_ascend.utils")
+    fake_common_utils.AscendDeviceType = types.SimpleNamespace(A2="A2", A3="A3", _310P="310P", A5="A5")
+
+    def check_hardware():
+        state["hardware_checks"] += 1
+        if isinstance(state["hardware_valid"], type) and issubclass(state["hardware_valid"], Exception):
+            raise state["hardware_valid"]("runtime identity API unavailable")
+        if not state["hardware_valid"]:
+            raise RuntimeError("runtime/build device mismatch")
+
+    fake_common_utils.check_ascend_device_type = check_hardware
+    fake_common_utils.get_ascend_device_type = lambda: state["device_family"]
     fake_triton_pkg.triton_utils = fake_utils
     fake_ops.triton = fake_triton_pkg
     fake_ascend.ops = fake_ops
@@ -532,6 +547,7 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
             "vllm.triton_utils",
             "vllm_ascend",
             "vllm_ascend.ops",
+            "vllm_ascend.utils",
             "vllm_ascend.ops.triton",
             "vllm_ascend.ops.triton.triton_utils",
             dispatch_name,
@@ -545,6 +561,7 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
             "vllm.triton_utils": fake_vllm_triton,
             "vllm_ascend": fake_ascend,
             "vllm_ascend.ops": fake_ops,
+            "vllm_ascend.utils": fake_common_utils,
             "vllm_ascend.ops.triton": fake_triton_pkg,
             "vllm_ascend.ops.triton.triton_utils": fake_utils,
             dispatch_name: dispatch,
@@ -906,7 +923,7 @@ class DevicePropertyTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "not initialized"):
                 getter()
         self.assertIsNone(utils.get_vectorcore_num(allow_uninitialized=True))
-        self.assertIsNone(utils.get_ub_size_bytes(require_detected=True))
+        self.assertIsNone(utils.get_ub_size_bytes(require_known_capacity=True))
         x = _FakeTensor((128, 128), "bfloat16")
         w = _FakeTensor((128,), x.dtype)
         layer.layer_norm_fwd_npu(x, w, None, 1e-6)
@@ -934,11 +951,12 @@ class DevicePropertyTests(unittest.TestCase):
                     device_properties={"num_aicore": 20, "num_vectorcore": 40, **extra},
                 )
                 try:
+                    state["device_family"] = "310P"
                     utils = sys.modules["vllm_ascend.ops.triton.triton_utils"]
                     utils.init_device_properties_triton()
                     self.assertEqual(utils.get_vectorcore_num(), 40)
                     self.assertEqual(utils.get_ub_size_bytes(), detected or 192 * 1024)
-                    self.assertEqual(utils.get_ub_size_bytes(require_detected=True), detected)
+                    self.assertEqual(utils.get_ub_size_bytes(require_known_capacity=True), detected)
                     # Same numerical 192KiB must not erase detected/default provenance.
                     adaptive = detected is not None and detected >= 192 * 1024
                     for rows, width, adaptive_bm in ((128, 128, 16), (639, 128, 32), (60, 192, 16)):
@@ -954,6 +972,42 @@ class DevicePropertyTests(unittest.TestCase):
                 finally:
                     _unload_layernorm_fakes(saved)
 
+    def test_default_capacity_requires_validated_supported_hardware(self):
+        for family, valid, available, qualified in (
+            ("A2", True, True, True),
+            ("A3", True, True, True),
+            ("310P", True, True, False),
+            ("A5", True, True, False),
+            ("unknown", True, True, False),
+            ("A2", False, True, False),
+            ("A2", AttributeError, True, False),
+            ("A2", True, False, False),
+        ):
+            with self.subTest(family=family, valid=valid, available=available):
+                layer, state, launches, saved = _load_layernorm_with_fakes(
+                    real_utils=True, device_properties={"num_aicore": 20, "num_vectorcore": 40, "max_shared_mem": 1}
+                )
+                try:
+                    state.update(device_family=family, hardware_valid=valid)
+                    if not available:
+                        del sys.modules["vllm_ascend.utils"].check_ascend_device_type
+                    utils = sys.modules["vllm_ascend.ops.triton.triton_utils"]
+                    utils.init_device_properties_triton()
+                    self.assertEqual(utils.get_ub_size_bytes(), 192 * 1024)
+                    self.assertEqual(
+                        utils.get_ub_size_bytes(require_known_capacity=True), 192 * 1024 if qualified else None
+                    )
+                    self.assertEqual(utils._UB_SIZE_SOURCE, "device_default" if qualified else "compatibility_default")
+                    for rows, width, bm in ((128, 128, 16), (639, 128, 32), (60, 192, 16)):
+                        x = _FakeTensor((rows, width), "bfloat16")
+                        layer.layer_norm_fwd_npu(x, _FakeTensor((width,), x.dtype), None, 1e-6, z=x, is_rms_norm=True)
+                        self.assertEqual(launches[-1][3]["BLOCK_M"], bm if qualified else 64)
+                    utils.init_device_properties_triton()
+                    self.assertEqual(state["property_queries"], 1)
+                    self.assertEqual(state["hardware_checks"], int(available))
+                finally:
+                    _unload_layernorm_fakes(saved)
+
     def test_existing_property_keys_and_cached_reads_are_reused(self):
         layer, state, _, saved = _load_layernorm_with_fakes(real_utils=True)
         self.addCleanup(_unload_layernorm_fakes, saved)
@@ -962,7 +1016,7 @@ class DevicePropertyTests(unittest.TestCase):
         for key in utils._UB_SIZE_PROPERTY_KEYS:
             with self.subTest(key=key):
                 utils._NUM_AICORE = utils._NUM_VECTORCORE = utils._UB_SIZE_BYTES = -1
-                utils._UB_SIZE_DETECTED = False
+                utils._UB_SIZE_SOURCE = None
                 state_before = state["property_queries"]
                 with patch.object(
                     utils.triton.runtime.driver.active.utils,
@@ -972,7 +1026,7 @@ class DevicePropertyTests(unittest.TestCase):
                     utils.init_device_properties_triton()
                     for _ in range(2):
                         self.assertEqual(utils.get_vectorcore_num(allow_uninitialized=True), 40)
-                        self.assertEqual(utils.get_ub_size_bytes(require_detected=True), 196608)
+                        self.assertEqual(utils.get_ub_size_bytes(require_known_capacity=True), 196608)
                         self.assertEqual(utils.get_ub_size_bytes(), 196608)
                     query.assert_called_once_with(0)
                 self.assertEqual(state["property_queries"], state_before)

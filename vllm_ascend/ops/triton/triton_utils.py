@@ -7,7 +7,7 @@ _NUM_AICORE = -1
 _NUM_VECTORCORE = -1
 _UB_SIZE_BYTES = -1
 # Same process/initialization lifetime as the cached properties above.
-_UB_SIZE_DETECTED = False
+_UB_SIZE_SOURCE: str | None = None
 _extension_module = None
 
 # Compatibility default for existing callers when UB capacity is unavailable.
@@ -69,7 +69,7 @@ else:
 
 
 def init_device_properties_triton():
-    global _NUM_AICORE, _NUM_VECTORCORE, _UB_SIZE_BYTES, _UB_SIZE_DETECTED
+    global _NUM_AICORE, _NUM_VECTORCORE, _UB_SIZE_BYTES, _UB_SIZE_SOURCE
     if _NUM_AICORE == -1 and HAS_TRITON:
         device_properties: dict[str, Any] = triton.runtime.driver.active.utils.get_device_properties(
             torch.npu.current_device()
@@ -82,16 +82,29 @@ def init_device_properties_triton():
         # Reject values below _MIN_UB_SIZE_BYTES: some driver versions return
         # sentinels (e.g., 1) when UB info is unavailable, which would produce
         # absurdly small tiles and kernel compilation failures.
-        _UB_SIZE_DETECTED = False
+        _UB_SIZE_SOURCE = None
         for key in _UB_SIZE_PROPERTY_KEYS:
             value = device_properties.get(key)
             if isinstance(value, (int, float)) and value >= _MIN_UB_SIZE_BYTES:
                 _UB_SIZE_BYTES = int(value)
-                _UB_SIZE_DETECTED = True
+                _UB_SIZE_SOURCE = "detected"
                 break
-        # Fall back to safe default if not found or invalid.
+        # Preserve the existing compatibility default for all no-argument callers.
         if _UB_SIZE_BYTES <= 0:
             _UB_SIZE_BYTES = DEFAULT_UB_SIZE_BYTES
+            _UB_SIZE_SOURCE = "compatibility_default"
+            try:
+                # These compatibility helpers exist in v0.23.0rc1 and current
+                # main. Validate runtime identity before trusting the build's
+                # family; a missing build field can otherwise default to A2.
+                from vllm_ascend.utils import AscendDeviceType, check_ascend_device_type, get_ascend_device_type
+
+                check_ascend_device_type()
+                if get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3):
+                    _UB_SIZE_SOURCE = "device_default"
+            except (ImportError, RuntimeError, AssertionError, KeyError, AttributeError):
+                # Unknown/mismatched identity retains the legacy value only.
+                pass
 
 
 def get_aicore_num():
@@ -109,18 +122,19 @@ def get_vectorcore_num(*, allow_uninitialized: bool = False):
     return _NUM_VECTORCORE
 
 
-def get_ub_size_bytes(*, require_detected: bool = False):
+def get_ub_size_bytes(*, require_known_capacity: bool = False):
     """Return the Unified Buffer (UB) size in bytes for the current NPU.
 
     Used by Triton kernels to dynamically size tiles so they fit within UB.
     The value is auto-detected from device properties during
     ``init_device_properties_triton()``, with a compatibility fallback of 192 KiB.
-    With ``require_detected=True``, return None
-    before initialization or when the compatibility default was used. Neither
-    read mode initializes properties or queries the device.
+    With ``require_known_capacity=True``, accept a detected value or the
+    existing 192 KiB default for a runtime-validated A2/A3 device. Return None
+    before initialization or for an unqualified compatibility default. Source
+    qualification is cached during initialization; reads never query a device.
     """
     global _UB_SIZE_BYTES
-    if require_detected and not _UB_SIZE_DETECTED:
+    if require_known_capacity and _UB_SIZE_SOURCE not in ("detected", "device_default"):
         return None
     assert _UB_SIZE_BYTES > 0, "Device properties not initialized. Please call init_device_properties_triton() first."
     return _UB_SIZE_BYTES
