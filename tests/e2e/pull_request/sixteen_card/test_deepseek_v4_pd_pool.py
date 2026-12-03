@@ -244,6 +244,15 @@ def _pd_deployment(use_pool: bool, case_name: str):
         if use_pool:
             pool = stack.enter_context(SingleNodeMooncakeManager(_pool_config(), case_name))
             pool_envs.update(pool.server_envs)
+            # The A3 mooncake-pool env pair the colocated pool-watch cases
+            # of PR #22849 (P1/P5) set on their runners: force the RoCE path
+            # (fabric-mem off) for the AscendStore mooncake backend.
+            pool_envs.update(
+                {
+                    "ASCEND_ENABLE_USE_FABRIC_MEM": "0",
+                    "HCCL_INTRA_ROCE_ENABLE": "1",
+                }
+            )
         # A3-family engine settings from the official DeepSeek-V4-Flash PD
         # recipe: HCCL op expansion, task queue, V2 model runner, OMP pinning,
         # and the long PD timeouts. The ASCEND_GLOBAL_RESOURCE_CONFIG /
