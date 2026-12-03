@@ -338,7 +338,8 @@ print_test_info
 setup_vllm_cache_root
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
-# across the visible NPUs and run one pytest process per card.
+# across the visible NPUs and run one pytest process per card. Coverage runs
+# keep one pytest per file so each file gets its own covdata directory.
 ops_test_prefix="tests/e2e/pull_request/two_card/ops/"
 
 run_ops_device_worker() {
@@ -503,7 +504,11 @@ run_packed_ops_and_regular() {
     esac
   done
   if [ "${#ops_targets[@]}" -gt 0 ]; then
-    if [ "${mode}" = "with-device" ] && [ "${num_npus}" -ge 2 ]; then
+    if [ "${enable_coverage}" = "true" ]; then
+      for target in "${ops_targets[@]}"; do
+        run_pytest_target "${target}"
+      done
+    elif [ "${mode}" = "with-device" ] && [ "${num_npus}" -ge 2 ]; then
       run_ops_across_devices "${ops_targets[@]}"
     else
       run_pytest_batch "ops (${#ops_targets[@]} targets)" "tests/e2e/pull_request/two_card/ops" "${ops_targets[@]}"
