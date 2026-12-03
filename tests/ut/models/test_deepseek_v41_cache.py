@@ -2031,17 +2031,21 @@ def test_platform_builder_uses_upstream_main128_placement(runtime, swa_block_siz
             assert cache[1].data_ptr() - cache[0].data_ptr() == cache[0][0].numel() * cache[0].element_size()
 
 
-def test_packed_512_main_pages_with_upstream_grouping(runtime, monkeypatch):
+@pytest.mark.parametrize("device_family", ["A3", "A5"])
+def test_packed_512_main_pages_with_upstream_grouping(runtime, monkeypatch, device_family):
     """Verify page boundary addresses and draft cache isolation with upstream grouping."""
     from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
     from vllm_ascend.models.deepseek_v41 import cache_config
     from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
     from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, create_kv_cache_runtime_views
     from vllm_ascend.worker.v2.block_table import AscendBlockTables
 
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    profile = get_hardware_profile(AscendDeviceType[device_family])
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: profile)
     runtime.cache_config.block_size = 512
     runtime.model_config.supports_kv_cache_grouping = False
     swa = make_swa_cache_spec(block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto")
@@ -2078,7 +2082,7 @@ def test_packed_512_main_pages_with_upstream_grouping(runtime, monkeypatch):
         runtime.cache_config.get_resolved_kv_cache_layout(),
     )
 
-    positions = torch.tensor([127, 128, 129, 511, 512, 513])
+    positions = torch.tensor([127, 128, 129, 255, 256, 383, 384, 511, 512, 513])
     tables = AscendBlockTables.__new__(AscendBlockTables)
     tables.num_kv_cache_groups = 1
     tables.redirect_writes_to_null_block = False
@@ -2091,7 +2095,7 @@ def test_packed_512_main_pages_with_upstream_grouping(runtime, monkeypatch):
     slots = manager_table[0, positions // 512] * 512 + positions % 512
     expanded = torch.tensor([[12, 13, 14, 15, 28, 29, 30, 31]], dtype=torch.int32)
     page_ids = slots // 128
-    assert page_ids.tolist() == [12, 13, 13, 15, 28, 28]
+    assert page_ids.tolist() == [12, 13, 13, 13, 14, 14, 15, 15, 28, 28]
     main_gid = next(i for i, group in enumerate(groups) if main.keys() & set(group.layer_names))
     main_groups = [[] for _ in groups]
     main_groups[main_gid] = attn_groups[main_gid]

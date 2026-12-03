@@ -1616,7 +1616,7 @@ def refresh_block_size(vllm_config):
         return
 
     if model_config.hf_config.model_type in ("deepseek_v41", "deepseek_v41_text") and cache_config.block_size == 512:
-        # Each V4.1 manager block binds four 128-token pages on A5 MRV2.
+        # Each V4.1 manager block binds four 128-token pages on A3 and A5.
         # Platform validation checks the supported runtime before allocation.
         return
 

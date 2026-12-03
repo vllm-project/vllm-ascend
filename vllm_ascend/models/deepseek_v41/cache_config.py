@@ -72,10 +72,12 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
 
 
 def _check_main_block_size(block_size):
-    if block_size == PACKED_MAIN_BLOCK_SIZE and uses_a5_packed_cache():
+    if block_size == PACKED_MAIN_BLOCK_SIZE and get_current_hardware_profile().supports(
+        HardwareCapability.DSV41_SPLIT_CACHE_BLOCKS
+    ):
         return
     if block_size > MAX_MAIN_BLOCK_SIZE:
-        raise ValueError("DeepSeek V4.1 supports block sizes up to 128, or 512 on A5.")
+        raise ValueError("DeepSeek V4.1 supports block sizes up to 128, or 512 on A3 and A5.")
 
 
 def is_split_main_spec(spec):
