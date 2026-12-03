@@ -109,7 +109,7 @@ separate images.
     server.
 
     ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export IMAGE=quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
     export MODEL_ROOT="/data/weights"
 
     docker pull "$IMAGE"
@@ -359,8 +359,8 @@ and [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137).
 For this A3 example, follow [Source Code Installation](#42-source-code-installation)
 and select a vLLM Ascend revision that includes
 [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137), together with
-the upstream vLLM commit recorded at that revision. The `v0.32.0rc1-a3` image
-from Section 4.1 does not support this configuration: its V4.1 attention
+the upstream vLLM commit recorded at that revision. The older `v0.32.0rc1-a3`
+image does not support this configuration: its V4.1 attention
 backend only declares `UNIFORM_BATCH` graph support, so adaptive verification
 fails the variable-length decode graph check at startup.
 
