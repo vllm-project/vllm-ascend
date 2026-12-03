@@ -3,6 +3,7 @@
 """CPU tests for GDN model registration and shared warmup/runtime launches."""
 
 import ast
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -136,10 +137,16 @@ def test_model_initializer_registers_only_in_active_window():
 
 
 @pytest.mark.parametrize("tp", [2, 8])
-def test_compile_metadata_matches_runtime_launches(tp):
+@pytest.mark.parametrize("plain_kernel", [False, True])
+def test_compile_metadata_matches_runtime_launches(tp, plain_kernel, monkeypatch):
+    if plain_kernel:
+        source_kernel = ops.fused_gdn_prepare_kernel
+        monkeypatch.setattr(ops, "fused_gdn_prepare_kernel", getattr(source_kernel, "fn", source_kernel))
     owner = ops.GdnPrepareKernel()
     kernel = Mock()
-    kernel.arg_names = list(ops.fused_gdn_prepare_kernel.arg_names)
+    # CPU-only environments can leave @triton.jit as a plain Python function.
+    source_kernel = ops.fused_gdn_prepare_kernel
+    kernel.arg_names = list(inspect.signature(getattr(source_kernel, "fn", source_kernel)).parameters)
     kernel.__getitem__ = Mock(return_value=Mock())
     owner.kernel = kernel
     keys = owner.get_warmup_keys(descriptor(tp=tp, maximum=32768))
