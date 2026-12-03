@@ -1535,7 +1535,6 @@ def create_kv_cache_runtime_views(
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
             if (packed_layout := getattr(group.backend, "get_packed_cache_layout", None)) and spec.dtype == torch.int8:
-                kernel_block_size = group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
                 kernel_pages = spec.block_size // kernel_block_size
                 shapes, dtypes = packed_layout(spec, kernel_block_size)
                 caches[name] = tuple(

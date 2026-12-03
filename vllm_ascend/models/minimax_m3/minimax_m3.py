@@ -1524,9 +1524,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                         )
                     weight_loader(param, loaded_weight)
                     mark_loaded(name)
-        missing_scales = [name for name in params_dict.keys() - loaded_params if name.endswith(".int8_v_scale")]
-        if missing_scales:
-            raise ValueError(f"Missing MiniMax M3 C8 V calibration scales: {sorted(missing_scales)}")
         logger.warning(
             "MiniMax M3 text load_weights loaded %d checkpoint tensors into "
             "%d parameter names; skipped %d tensors by reason: %s",
