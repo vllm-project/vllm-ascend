@@ -543,7 +543,7 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: backing)
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD" if use_bnsd else "HND")
 
-    if split_padded_page:
+    if split_padded_page and layout.is_block_outermost:
         with pytest.raises(ValueError, match="requires adjacent physical kernel slots"):
             attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
         return
@@ -557,10 +557,12 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
     key, value = caches["dense.1"]
     conv_state, ssm_state = caches["gdn"]
     head_token_shape = (2, 128) if use_bnsd else (128, 2)
-    assert key.shape == (num_blocks, *head_token_shape, 4)
-    assert value.shape == (num_blocks, *head_token_shape, 8)
-    assert key.stride() == (block_stride // 2, head_token_shape[1] * 4, 4, 1)
-    assert value.stride() == (block_stride // 2, head_token_shape[1] * 8, 8, 1)
+    kernel_blocks_per_page = dense_spec.block_size // 128
+    kernel_stride = block_stride // kernel_blocks_per_page
+    assert key.shape == (num_blocks * kernel_blocks_per_page, *head_token_shape, 4)
+    assert value.shape == (num_blocks * kernel_blocks_per_page, *head_token_shape, 8)
+    assert key.stride() == (kernel_stride // 2, head_token_shape[1] * 4, 4, 1)
+    assert value.stride() == (kernel_stride // 2, head_token_shape[1] * 8, 8, 1)
     assert key.data_ptr() - backing.data_ptr() == layer_stride
     assert value.data_ptr() - key.data_ptr() == 128 * 2 * 4 * key.element_size()
     assert conv_state.shape == (num_blocks, 4)
@@ -572,7 +574,7 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
     outer, inner = (1, 3) if use_bnsd else (3, 1)
     key[1, outer, inner].fill_(1)
     expected = torch.zeros_like(backing)
-    key_offset = layer_stride + block_stride + (outer * head_token_shape[1] + inner) * 4 * key.element_size()
+    key_offset = layer_stride + kernel_stride + (outer * head_token_shape[1] + inner) * 4 * key.element_size()
     expected[key_offset : key_offset + 4 * key.element_size()].view(key.dtype).fill_(1)
     torch.testing.assert_close(backing, expected)
 
@@ -607,6 +609,43 @@ def test_unified_dense_runtime_views_split_adjacent_kernel_pages(layout, stride_
     assert key.stride(0) == value.stride(0) == kernel_page // key.element_size()
     assert key[1].data_ptr() == backing.data_ptr() + offset + kernel_page
     assert value[2].data_ptr() == key[2].data_ptr() + 4 * 2 * 4 * key.element_size()
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
+def test_unified_dense_runtime_views_split_padded_manager_pages(layout):
+    num_blocks, kernel_size, offset = 3, 4, 16
+    spec = FullAttentionSpec(block_size=8, num_kv_heads=2, head_size=4, dtype=torch.float16)
+    spec = replace(spec, page_size_padded=spec.page_size_bytes + 32)
+    name = "dense"
+    page_bytes = spec.page_size_bytes
+    pool_size = offset + num_blocks * page_bytes
+    descriptor = replace(_make_kv_cache_tensor(pool_size, [name], page_bytes), offset=offset)
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[descriptor],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    group = AttentionGroup(backend=AscendAttentionBackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0)
+    backing = torch.full((pool_size,), -7, dtype=torch.int8)
+    key, value = attn_utils.create_kv_cache_runtime_views(config, backing, [group], [kernel_size], {}, layout)[name]
+    expected_head_tokens = (kernel_size, 2) if layout is KVCacheLayout.LBNHC else (2, kernel_size)
+    assert key.shape == value.shape == (num_blocks * 2, *expected_head_tokens, 4)
+    legacy_key, legacy_value = attn_utils._reshape_combined_attention_kv_cache(
+        backing[offset:], (2, *key.shape), spec.dtype, page_bytes, 2
+    )
+    for actual, legacy in ((key, legacy_key), (value, legacy_value)):
+        assert actual.stride() == legacy.stride()
+        assert actual.storage_offset() == legacy.storage_offset()
+    key[3].fill_(2)
+    value[3].fill_(-2)
+    slot_stride = page_bytes // 2
+    slot_start = offset + 3 * slot_stride
+    expected = torch.full_like(backing, -7)
+    for i, value_to_write in enumerate((2, -2)):
+        payload = torch.full(key[3].shape, value_to_write, dtype=spec.dtype).view(torch.int8).flatten()
+        start = slot_start + i * payload.numel()
+        expected[start : start + payload.numel()] = payload
+    torch.testing.assert_close(backing, expected)
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LHBNC, KVCacheLayout.BHLNC])
