@@ -9,7 +9,6 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
-
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -890,6 +889,30 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
         + 7 * next(owner.spec.real_page_size_bytes for owner in layout.owners if owner.role == PLE)
     )
 
+    planned = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=7,
+                prefix_cache_retention_interval=None,
+            )
+        ),
+        groups,
+        10**9,
+    )
+    assert planned is not None
+    owners_by_group = {}
+    for owner in layout.owners:
+        owners_by_group.setdefault(owner.group_id, []).append(owner)
+    expected_offload_bytes = 0
+    for owners in owners_by_group.values():
+        if not all(owner.spec.prefix_cacheable for owner in owners):
+            continue
+        expected_offload_bytes += sum(
+            owner.spec.real_page_size_bytes if owner.role in (PLE, HIDDEN) else owner.spec.page_size_bytes
+            for owner in owners
+        )
+    assert planned.offload_bytes_per_block == expected_offload_bytes
+
 
 @pytest.mark.parametrize("override", [None, 7])
 def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
@@ -1049,8 +1072,9 @@ def _assert_qsa_compressed_page_boundary(cache, metadata, manager_table, manager
 
 
 def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import qsa
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+    from vllm_ascend.models.qwen4_exp import qsa
 
     groups, runtime_config = _qsa_page_test_config(256)
     config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9)
@@ -1092,9 +1116,9 @@ def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manage
 )
 def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manager_block_size, kernel_block_size):
     from vllm.v1.worker.utils import AttentionGroup
+    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     groups, runtime_config = _qsa_page_test_config(manager_block_size)
     config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9)
@@ -1238,9 +1262,9 @@ def test_large_page_gate_accepts_config_without_kv_transfer_field() -> None:
 
 def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compressed_cache_cls):
     from vllm.v1.worker.utils import AttentionGroup
+    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}
     owners = _prepare_qsa_composite_groups(specs)
