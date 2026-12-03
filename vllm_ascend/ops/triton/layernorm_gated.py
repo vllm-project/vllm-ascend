@@ -220,6 +220,7 @@ def _gdn_rms_norm_packed_z_impl(
     assert z_head_offset >= 0
     assert qkvz.shape == (num_tokens, (z_head_offset + num_heads) * head_size)
     assert weight.shape == (head_size,)
+    assert x.stride(0) == num_heads * x.stride(1)
     assert x.stride(-1) == qkvz.stride(-1) == weight.stride(-1) == 1
     out = x.new_empty((num_tokens, num_heads * head_size))
     if num_tokens == 0:
