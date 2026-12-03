@@ -443,7 +443,7 @@ class NPUModelRunner(GPUModelRunner):
                         continue
                     if pool_config.suffix_experts > router.top_k:
                         raise ValueError("expert_pool_config.suffix_experts exceeds the GLM router Top-K")
-                    fused_pool_routers += self.center_expert_pool.reserve_glm_scratch(router)
+                fused_pool_routers += self.center_expert_pool.reserve_triton_scratch(router)
                 router.center_expert_pool = self.center_expert_pool
                 attached_routers += 1
             if glm_pool and attached_routers == 0:

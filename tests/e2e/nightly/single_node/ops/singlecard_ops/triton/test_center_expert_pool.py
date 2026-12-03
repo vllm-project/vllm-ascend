@@ -12,19 +12,21 @@ import torch
 from vllm_ascend.ops.triton.deepseek_expert_pool import CONTRIBUTOR, RESTRICTED, route_experts
 
 
-@pytest.mark.parametrize("rows", [4, 32, 128])
-@pytest.mark.parametrize("suffix_experts", [0, 1, 6])
-def test_center_pool_uses_peer_candidates_in_graph(rows, suffix_experts):
+@pytest.mark.parametrize(
+    "rows,suffix_experts,experts,top_k",
+    [(rows, suffix, 384, 6) for rows in (4, 32, 128) for suffix in (0, 1, 6)] + [(16, 2, 112, 8)],
+)
+def test_center_pool_uses_peer_candidates_in_graph(rows, suffix_experts, experts, top_k):
     generator = torch.Generator().manual_seed(42)
-    logits = torch.randn((rows * 8, 384), generator=generator)
-    bias = torch.randn(384, generator=generator) * 0.1
-    roles = torch.full((rows * 8,), 2, dtype=torch.int32)
-    roles[::8] = 1
+    logits = torch.randn((rows * 8, experts), generator=generator)
+    bias = torch.randn(experts, generator=generator) * 0.1
+    roles = torch.full((rows * 8,), RESTRICTED, dtype=torch.int32)
+    roles[::8] = CONTRIBUTOR
     raw_scores = torch.log(torch.exp(logits) + 1).sqrt()
     order = torch.argsort(raw_scores + bias, dim=-1, descending=True, stable=True)
-    votes = torch.zeros((rows * 8, 384), dtype=torch.int32)
+    votes = torch.zeros((rows * 8, experts), dtype=torch.int32)
     for row in range(rows * 8):
-        count = 6 if roles[row] == 1 else suffix_experts
+        count = top_k if roles[row] == CONTRIBUTOR else suffix_experts
         votes[row, order[row, :count]] = 1
     allowed = votes.sum(dim=0) > 0
     # Check rank 3 so local offsets and candidates from both peers matter.
@@ -33,14 +35,22 @@ def test_center_pool_uses_peer_candidates_in_graph(rows, suffix_experts):
     local_logits, local_roles = logits[start:end].npu(), roles[start:end].npu()
     local_bias = bias.npu()
     raw = torch.empty_like(local_logits)
-    scratch = torch.empty(384, dtype=torch.int32, device="npu")
+    scratch = torch.empty(experts, dtype=torch.int32, device="npu")
 
     def reduce_votes(local):
         return local + peer_votes
 
     def run():
         return route_experts(
-            local_logits, local_roles, local_bias, raw, scratch, suffix_experts, 1.5, reduce_votes=reduce_votes
+            local_logits,
+            local_roles,
+            local_bias,
+            raw,
+            scratch,
+            suffix_experts,
+            1.5,
+            reduce_votes=reduce_votes,
+            top_k=top_k,
         )
 
     for _ in range(3):
@@ -52,8 +62,8 @@ def test_center_pool_uses_peer_candidates_in_graph(rows, suffix_experts):
         graph.replay()
         torch.npu.synchronize()
         scores = raw_scores[start:end] + bias
-        scores = scores.masked_fill((roles[start:end, None] == 2) & ~allowed[None, :], -float("inf"))
-        expected_ids = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :6]
+        scores = scores.masked_fill((roles[start:end, None] == RESTRICTED) & ~allowed[None, :], -float("inf"))
+        expected_ids = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :top_k]
         expected_weights = raw_scores[start:end].gather(1, expected_ids)
         expected_weights = expected_weights / expected_weights.sum(dim=-1, keepdim=True).clamp_min(1e-20) * 1.5
         assert torch.equal(ids.cpu(), expected_ids.to(torch.int32))

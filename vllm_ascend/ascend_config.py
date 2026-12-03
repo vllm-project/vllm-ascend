@@ -544,13 +544,11 @@ class ExpertPoolConfig:
                 raise ValueError("expert_pool_config requires sigmoid routing for GLM")
             if spec.prefill_context_kv_only:
                 raise ValueError("expert_pool_config for GLM requires speculative target verification")
-            top_k = model_config.get_num_experts_per_tok()
         elif (
             not is_deepseek_v41(model_config.hf_config) or spec.method != "dspark" or spec.enable_adaptive_verification
         ):
             raise ValueError("expert_pool_config requires DeepSeek-V4.1, MRV2 and fixed-width DSpark")
-        else:
-            top_k = 6
+        top_k = model_config.get_num_experts_per_tok()
         if top_k <= 0:
             raise ValueError("expert_pool_config requires a model with a positive routed Top-K")
         if self.suffix_experts > top_k:

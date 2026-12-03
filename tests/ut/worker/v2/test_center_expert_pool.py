@@ -297,7 +297,7 @@ def runtime_config(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_ascend.utils", SimpleNamespace(is_deepseek_v41=lambda hf: hf == "v41"))
     vc = SimpleNamespace(
         use_v2_model_runner=True,
-        model_config=SimpleNamespace(hf_config="v41"),
+        model_config=SimpleNamespace(hf_config="v41", get_num_experts_per_tok=lambda: 6),
         speculative_config=SimpleNamespace(
             method="dspark", enable_adaptive_verification=False, num_speculative_tokens=7
         ),
@@ -369,6 +369,14 @@ def test_runtime_allows_vllm_with_v2_only_runner(pool_config_class, runtime_conf
     pool_config_class(enabled=True).validate_runtime(vc, ac)
 
 
+def test_deepseek_runtime_limits_suffix_to_model_top_k(pool_config_class, runtime_config):
+    vc, ac = runtime_config
+    vc.model_config.get_num_experts_per_tok = lambda: 4
+    pool_config_class(enabled=True, suffix_experts=4).validate_runtime(vc, ac)
+    with pytest.raises(ValueError, match="suffix_experts"):
+        pool_config_class(enabled=True, suffix_experts=5).validate_runtime(vc, ac)
+
+
 @pytest.fixture
 def glm_runtime_config(runtime_config):
     vc, ac = runtime_config
@@ -421,10 +429,13 @@ def routing_runtime(monkeypatch):
 
         def _compute_native_routing(self, hidden_states, logits, indices_type, *, input_ids):
             self.native_calls += 1
-            return torch.full((logits.shape[0], 6), 0.5), torch.full((logits.shape[0], 6), 7, dtype=torch.int32)
+            shape = (logits.shape[0], self.top_k)
+            return torch.full(shape, 0.5), torch.full(shape, 7, dtype=torch.int32)
 
-    def pooled(logits, roles, bias, raw, votes, suffix, scaling, *, reduce_votes):
-        return torch.full((logits.shape[0], 6), 0.25), torch.full((logits.shape[0], 6), 100, dtype=torch.int32)
+    def pooled(logits, roles, bias, raw, votes, suffix, scaling, *, reduce_votes, top_k):
+        assert raw.shape == logits.shape and votes.numel() == logits.shape[1]
+        shape = (logits.shape[0], top_k)
+        return torch.full(shape, 0.25), torch.full(shape, 100, dtype=torch.int32)
 
     modules = {
         "vllm.distributed": SimpleNamespace(
@@ -441,38 +452,57 @@ def routing_runtime(monkeypatch):
     return Router(), context
 
 
-def test_capture_records_native_merge_for_future_role_zero_rows(pool_module, routing_runtime):
+@pytest.mark.parametrize("experts,top_k", [(384, 6), (112, 8)])
+def test_capture_records_native_merge_for_future_role_zero_rows(pool_module, routing_runtime, experts, top_k):
     router, _ = routing_runtime
+    router.num_logical_experts, router.top_k = experts, top_k
     pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 64, 8, 8)
+    assert pool.reserve_triton_scratch(router)
     pool.prepare(batch(list(range(0, 65, 8)), None), for_capture=True)
-    logits = torch.zeros((8, 384))
+    logits = torch.zeros((8, experts))
     weights, ids = pool.select(router, logits, logits, None)
     assert router.native_calls == 1  # Native ops must be present in the captured graph.
-    assert ids.tolist() == [[100] * 6] * 8
+    assert ids.tolist() == [[100] * top_k] * 8
     pool.roles.zero_()  # Device contents may change without changing captured Python branches.
     weights, ids = pool.select(router, logits, logits, None)
-    assert ids.tolist() == [[7] * 6] * 8
-    assert weights.tolist() == [[0.5] * 6] * 8
+    assert ids.tolist() == [[7] * top_k] * 8
+    assert weights.tolist() == [[0.5] * top_k] * 8
 
 
 @pytest.mark.parametrize("flag", ["is_draft_model", "in_profile_run", "use_mega_moe"])
 def test_unsupported_forward_uses_native_fallback(pool_module, routing_runtime, flag):
     router, context = routing_runtime
     pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 64, 8, 8)
+    assert pool.reserve_triton_scratch(router)
     pool.prepare(batch(list(range(0, 65, 8)), [7] * 8))
     setattr(context, flag, True)
     logits = torch.zeros((8, 384))
     assert pool.select(router, logits, logits, None) is None
 
 
-def test_scratch_is_bounded_across_batch_sizes(pool_module):
+def test_scratch_is_bounded_across_batch_sizes(pool_module, routing_runtime):
+    router, _ = routing_runtime
+    router.num_logical_experts = 112
     pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 128, 8, 8)
-    raw_address, votes_address = pool.raw_scores.data_ptr(), pool.votes.data_ptr()
+    assert pool.reserve_triton_scratch(router)
+    scratch = pool.triton_scratch[112]
     for count in (1, 4, 16, 8):
         pool.prepare(batch(list(range(0, count * 8 + 1, 8)), [7] * count))
-        assert pool.raw_scores.shape == (16, 384)
-        assert pool.raw_scores.data_ptr() == raw_address
-        assert pool.votes.data_ptr() == votes_address
+        assert pool.reserve_triton_scratch(router)
+        assert pool.triton_scratch[112] is scratch
+        assert scratch[0].shape == (16, 112)
+        assert scratch[1].shape == scratch[2].shape == (112,)
+
+
+def test_deepseek_does_not_use_another_routers_scratch(pool_module, routing_runtime):
+    router, _ = routing_runtime
+    pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 64, 8, 8)
+    assert pool.reserve_triton_scratch(router)
+    router.num_logical_experts = 112
+    assert pool.reserve_triton_scratch(router)
+    pool.prepare(batch(list(range(0, 65, 8)), [7] * 8))
+    logits = torch.zeros((8, 384))
+    assert pool.select(router, logits, logits, None) is None
 
 
 @pytest.mark.parametrize("use_triton", [False, True])
@@ -489,6 +519,8 @@ def test_glm_sp_shards_mask_local_padding_and_join_vote_reduce(
     import sys
 
     router, context = routing_runtime
+    router.num_logical_experts = 16
+    router.scoring_func = "sigmoid"
     context.use_mega_moe = True
     context.moe_comm_method = SimpleNamespace(prepare_finalize=SimpleNamespace(replace_allreduce=True, num_tokens=4))
     ballots = []
@@ -498,16 +530,18 @@ def test_glm_sp_shards_mask_local_padding_and_join_vote_reduce(
         return votes
 
     def route(logits, weights, ids, suffix, *, contributors, restricted, hidden_states, reduce_votes):
+        observed["path"] = "reference"
         observed["contributors"] = contributors.squeeze(-1).tolist()
         observed["restricted"] = restricted.squeeze(-1).tolist()
         reduce_votes(torch.zeros(logits.shape[-1], dtype=torch.int32))
         return weights, ids
 
     def fused(logits, roles, bias, raw, votes, suffix, scaling, **options):
+        observed["path"] = "triton"
         assert options["scoring_func"] == "sigmoid"
         assert options["top_k"] == router.top_k and options["renormalize"]
-        assert raw.data_ptr() == pool.glm_scratch[16][0].data_ptr()
-        assert votes.data_ptr() == pool.glm_scratch[16][1].data_ptr()
+        assert raw.data_ptr() == pool.triton_scratch[16][0].data_ptr()
+        assert votes.data_ptr() == pool.triton_scratch[16][1].data_ptr()
         observed["contributors"] = (roles == pool_module.CONTRIBUTOR).tolist()
         observed["restricted"] = (roles == pool_module.RESTRICTED).tolist()
         options["reduce_votes"](votes)
@@ -523,14 +557,18 @@ def test_glm_sp_shards_mask_local_padding_and_join_vote_reduce(
     monkeypatch.setitem(sys.modules, "vllm.config.compilation", SimpleNamespace(CUDAGraphMode=object()))
     monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(get_forward_context=lambda: None))
     pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 16, 4, 2, glm=True)
-    if use_triton:
-        router.global_num_experts = 16
-        assert pool.reserve_glm_scratch(router)
-        monkeypatch.setitem(
-            sys.modules, "vllm_ascend.ops.triton.deepseek_expert_pool", SimpleNamespace(route_experts=fused)
-        )
+    if not use_triton:
+        router.num_expert_group = 2
+    assert pool.reserve_triton_scratch(router) == use_triton
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.deepseek_expert_pool", SimpleNamespace(route_experts=fused)
+    )
     pool.prepare(batch(bounds, [3] * (len(bounds) - 1)))
     logits = torch.zeros((6, 16))
     assert pool.select(router, logits, logits, None) is not None
-    assert observed == {"contributors": contributors, "restricted": restricted}
+    assert observed == {
+        "path": "triton" if use_triton else "reference",
+        "contributors": contributors,
+        "restricted": restricted,
+    }
     assert len(ballots) == 1

@@ -4,25 +4,26 @@
 
 `CenterExpertPool` extends the existing DeepSeek expert-pool operator to TP8
 resident-expert inference. It targets compatible non-hash DeepSeek-V4.1
-sqrt-softplus, Top-6 routers with ModelRunner V2, EP and MC2
-dispatch-FFN-combine. Expert weights stay on the device. Single-device expert
-offload continues to use its existing configuration and routing path.
+sqrt-softplus routers with ModelRunner V2, EP and MC2 dispatch-FFN-combine.
+Each router supplies its logical expert count and Top-K. Expert weights stay
+on the device. Single-device expert offload uses its existing configuration
+and routing path.
 
 The same operator has a sigmoid specialization for single-group GLM routers.
-For GLM, the router supplies the logical expert count, Top-K, and the native
-IDs and weights. Protected positions vote for their native experts. The output
+For GLM, the router also supplies the native IDs and weights. Protected
+positions vote for their native experts. The output
 preserves protected and unrestricted positions and falls back to native routing
 when a restricted row has too few eligible experts. Pooled rows rank biased
 sigmoid scores and use the corresponding unbiased scores for weights, with the
 router's normalization and scaling options.
 
-Each request's protected positions include the anchor and contribute their
-native Top-6. Every later verification position contributes its Top-E. The
-384-entry INT32 vote vector is summed across all eight TP ranks **between**
-score construction and final selection. Suffix positions choose six experts
-from this global pool; protected positions rank all experts. Selection uses
-biased scores; weights normalize the unbiased sqrt-softplus scores. Equal
-scores prefer lower expert IDs. The number of token/expert pairs is unchanged.
+On DeepSeek, each request's protected positions include the anchor and
+contribute their Top-K. Every later verification position contributes its
+Top-E. An INT32 vote vector with one entry per logical expert is summed across
+all eight TP ranks **between** score construction and final selection. Suffix
+positions choose Top-K experts from this global pool. Protected positions
+rank all experts. Selection uses biased scores, and weights normalize the
+unbiased sqrt-softplus scores. Equal scores prefer lower expert IDs.
 
 The public `route_experts` wrapper accepts an optional keyword-only
 `reduce_votes` callable. It receives local votes after their clear/build and
@@ -48,7 +49,7 @@ reference implementation to retain their own group-eligibility rules.
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | Opt in to lossy global expert pooling. |
 | `protected_positions` | int | `1` | P, including the anchor; from 1 through the verification width. |
-| `suffix_experts` | int | `1` | E, from 0 through 6; applied uniformly to all eligible target layers. |
+| `suffix_experts` | int | `1` | E, from 0 through the model's Top-K; applied uniformly to all eligible target layers. |
 
 P1E1 has no per-layer E0 exceptions. Unknown fields, including
 `zero_suffix_layers`, are rejected. This configuration changes model outputs;

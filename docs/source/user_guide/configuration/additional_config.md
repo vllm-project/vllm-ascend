@@ -486,8 +486,8 @@ layers. Suffix positions retain the checkpoint's full Top-K. Pooling can change
 generated outputs and accuracy.
 
 DeepSeek-V4.1 requires TP8/DP1, fixed-width DSpark, and eager or
-`FULL_DECODE_ONLY` execution. Its eight TP ranks share the same pool, and each
-suffix position selects six experts. See the
+`FULL_DECODE_ONLY` execution. Its eight TP ranks share the same pool. Each
+suffix position selects the router's configured Top-K. See the
 [expert pooling operator contract](../../../../vllm_ascend/ops/triton/docs/center_expert_pool.md)
 for buffer lifetime and graph handling.
 

@@ -12,8 +12,6 @@ if TYPE_CHECKING:
     from vllm_ascend.ascend_config import ExpertPoolConfig
     from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 
-EXPERTS = 384
-TOP_K = 6
 UNRESTRICTED = 0
 CONTRIBUTOR = 1
 RESTRICTED = 2
@@ -61,34 +59,45 @@ class CenterExpertPool:
         self.active = False
         self.has_native_rows = False
         self.local_capacity = (capacity + tp_size - 1) // tp_size
-        self.glm_scratch: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self.triton_scratch: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         # Leave room for TP rounding and one ignored-write row for GLM adaptive verification.
         role_capacity = capacity + tp_size - 1 + int(glm)
         self.roles = torch.zeros(role_capacity, dtype=torch.int32, device=device)
         if glm:
             self.verification_positions = torch.arange(verify_width, dtype=torch.int32, device=device)
-        else:
-            self.bias_zeros = torch.zeros(EXPERTS, dtype=torch.float32, device=device)
-            self.raw_scores = torch.empty((self.local_capacity, EXPERTS), dtype=torch.float32, device=device)
-            self.votes = torch.empty(EXPERTS, dtype=torch.int32, device=device)
 
-    @staticmethod
-    def _glm_uses_single_group(router: "AscendGroupedTopKRouter") -> bool:
-        return router.num_expert_group in (None, 1) and router.topk_group in (None, 1)
+    def _triton_expert_count(self, router: "AscendGroupedTopKRouter") -> int | None:
+        experts = getattr(router, "num_logical_experts", None)
+        if experts is None:
+            experts = router.global_num_experts
+        if (
+            router.num_expert_group in (None, 1)
+            and router.topk_group in (None, 1)
+            and 0 < router.top_k <= experts
+            and self.config.suffix_experts <= router.top_k
+        ):
+            return experts
+        return None
 
-    def reserve_glm_scratch(self, router: "AscendGroupedTopKRouter") -> bool:
+    def reserve_triton_scratch(self, router: "AscendGroupedTopKRouter") -> bool:
         """Reserve graph-stable buffers before graph capture, one set per expert width."""
-        if not self._glm_uses_single_group(router):
+        experts = self._triton_expert_count(router)
+        if experts is None:
             return False
-        experts = getattr(router, "num_logical_experts", router.global_num_experts)
-        if experts not in self.glm_scratch:
+        if experts not in self.triton_scratch:
             device = self.roles.device
-            self.glm_scratch[experts] = (
+            self.triton_scratch[experts] = (
                 torch.empty((self.local_capacity, experts), device=device, dtype=torch.float32),
                 torch.empty(experts, device=device, dtype=torch.int32),
                 torch.zeros(experts, device=device, dtype=torch.float32),
             )
         return True
+
+    def _get_triton_scratch(self, router: "AscendGroupedTopKRouter", logits: torch.Tensor):
+        experts = self._triton_expert_count(router)
+        if experts is None or logits.ndim != 2 or logits.dtype != torch.float32 or logits.shape[1] != experts:
+            return None
+        return self.triton_scratch.get(experts)
 
     def clear_glm_roles(self) -> None:
         self.active = False
@@ -222,11 +231,9 @@ class CenterExpertPool:
             local_rows = torch.arange(rows, device=roles.device)
             roles = roles.masked_fill(local_rows >= valid_rows, UNRESTRICTED)
         native_shape = (rows, router.top_k)
-        scratch = self.glm_scratch.get(logits.shape[-1])
+        scratch = self._get_triton_scratch(router, logits)
         if (
             scratch is not None
-            and self._glm_uses_single_group(router)
-            and logits.dtype == torch.float32
             and native_weights.shape == native_ids.shape == native_shape
             and native_weights.dtype in (torch.float32, torch.float16, torch.bfloat16)
             and native_ids.dtype in (torch.int32, torch.int64)
@@ -276,31 +283,27 @@ class CenterExpertPool:
             or router.bias_vl is not None
             or router.custom_routing_function is not None
             or router.scoring_func != "sqrtsoftplus"
-            or router.top_k != TOP_K
-            or router.num_logical_experts != EXPERTS
             or not router.renormalize
-            or router.num_expert_group not in (None, 1)
-            or router.topk_group not in (None, 1)
-            or logits.ndim != 2
-            or logits.shape[1] != EXPERTS
-            or logits.dtype != torch.float32
-            or logits.shape[0] * self.tp_size != self.num_rows
         ):
+            return None
+        scratch = self._get_triton_scratch(router, logits)
+        if scratch is None or logits.shape[0] * self.tp_size != self.num_rows:
             return None
         rows = logits.shape[0]
         roles = self.roles.narrow(0, rows * get_tensor_model_parallel_rank(), rows)
-        raw, votes = self.raw_scores[:rows], self.votes
+        raw, votes, zero_bias = scratch
         bias = router.e_score_correction_bias
-        bias = self.bias_zeros if bias is None else bias.to(dtype=logits.dtype).contiguous()
+        bias = zero_bias if bias is None else bias.to(dtype=logits.dtype).contiguous()
         weights, ids = route_experts(
             logits,
             roles,
             bias,
-            raw,
+            raw[:rows],
             votes,
             self.config.suffix_experts,
             router.routed_scaling_factor,
             reduce_votes=tensor_model_parallel_all_reduce,
+            top_k=router.top_k,
         )
         if self.has_native_rows:
             native_weights, native_ids = router._compute_native_routing(
