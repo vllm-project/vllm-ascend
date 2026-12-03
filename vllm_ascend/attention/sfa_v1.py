@@ -25,7 +25,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
@@ -558,7 +557,6 @@ class AscendSFAMetadata:
     pcp_prolog_global_slots: torch.Tensor | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
     pcp_has_global_prefill: bool = False
-    attn_mask: torch.Tensor = None
     # chunked prefill by default if no attn_states passed
     attn_state: AscendAttentionState = AscendAttentionState.ChunkedPrefill
     # The PD send fallback distinguishes an unset event from an absent field.
@@ -661,7 +659,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                 got {self.decode_threshold}"
             )
         self.reorder_batch_threshold = self.decode_threshold
-        self.attn_mask_builder = AttentionMaskBuilder(self.device)
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -795,7 +792,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             pcp_has_global_prefill=bool(
                 pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch)
             ),
-            attn_mask=self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config),
             attn_state=common_attn_metadata.attn_state,
             block_table=block_table,
             sin=None if sin is None else sin[:num_input_tokens],
@@ -1193,7 +1189,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return PreprocessType.NATIVE
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
-        """Return the enabled fused preprocess type, or None if it cannot run."""
+        """Select a fused preprocess candidate for validation by _try_enable_type."""
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
 
@@ -1204,15 +1200,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         # layers keep the NATIVE chain outside KV consumers because the
         # unquantized weight preparation transposes fused_qkv_a_proj.weight
         # in place, which the NATIVE fallback still consumes.
-        prolog_v3_eligible = qt is not None or self.is_kv_consumer
-        if prolog_v3_eligible and (
-            qt is AscendW8A8DynamicLinearMethod or qt is AscendW8A8MXFP8DynamicLinearMethod or qt is None
+        if (
+            qt is AscendW8A8DynamicLinearMethod
+            or qt is AscendW8A8MXFP8DynamicLinearMethod
+            or (qt is None and self.is_kv_consumer)
         ):
-            if not self._get_fused_type_unsupported_reasons(PreprocessType.PROLOG_V3):
-                return PreprocessType.PROLOG_V3
+            return PreprocessType.PROLOG_V3
 
-        eligible = qt is AscendW8A8LinearMethod and self.enable_mlapo
-        if eligible and not self._get_fused_type_unsupported_reasons(PreprocessType.MLAPO):
+        if qt is AscendW8A8LinearMethod and self.enable_mlapo:
             return PreprocessType.MLAPO
 
         return None
@@ -1411,20 +1406,15 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.ctkv_scale = torch.tensor([1], dtype=act_dtype, device=device)
         self.q_nope_scale = torch.tensor([1], dtype=act_dtype, device=device)
 
-        # On KV consumers (decode-only) MLAPO uses the transformed weights built above;
-        # the original fused_qkv_a_proj/q_proj weights and quant params are no longer
-        # referenced, so drop them to save memory.
+        # The native fallback and RL layerwise reload can still need the source weights.
         if (
-            self.vllm_config.kv_transfer_config is not None
-            and self.vllm_config.kv_transfer_config.is_kv_consumer
+            self.is_kv_consumer
+            and not self.rl_weight_update_enabled
             and self.vllm_config.scheduler_config.max_num_batched_tokens <= MLAPO_MAX_SUPPORTED_TOKENS
+            and not get_ascend_config().mlapo_keep_prefill_weights
         ):
-            self.fused_qkv_a_proj.weight = None
-            self.fused_qkv_a_proj.deq_scale = None
-            self.fused_qkv_a_proj.quant_bias = None
-            self.q_proj.weight = None
-            self.q_proj.deq_scale = None
-            self.q_proj.quant_bias = None
+            dispose_layer(self.fused_qkv_a_proj)
+            dispose_layer(self.q_proj)
             torch.npu.empty_cache()
 
     def forward_mha(

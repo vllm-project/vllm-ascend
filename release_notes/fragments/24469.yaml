@@ -2,3 +2,5 @@ pr: 24469
 entries:
   - category: bugfix
     text: Quantized Lightning Indexer reports unsupported C8 cache dtypes and invalid head dimensions during initialization.
+  - category: bugfix
+    text: Sparse attention with MLAPO retains the source projection weights on KV consumers during live weight updates or when `mlapo_keep_prefill_weights` is enabled.
