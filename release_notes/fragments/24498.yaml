@@ -1,0 +1,9 @@
+pr: 24498
+entries:
+  - category: feature
+    text: >-
+      Adds opt-in DeepSeek-V4 VQ2A8 inference for supported source-v3 checkpoints
+      on Ascend 950 with --quantization vq2a8. Requires BF16 activations,
+      resident expert weights, and compatible GS32 native operators.
+    model: deepseek-v4
+    hardware: [A5]
