@@ -2319,8 +2319,6 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
 
     This text-only W4A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64 GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every node.
 
-    The original 1M validation used W8A8 weights with vLLM 0.32.0, torch_npu 2.10.0.post7, and CANN 9.2.0, with the M3.1 operators and selected-parameter prefetch options shown below available in the image. The templates below now reference W4A8 weights; the W4A8 checkpoint has not been revalidated for this 1M profile.
-
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
     | Prefill host | 1 / 8 / 2 | 0 | 31050 | 8192 |
@@ -2329,7 +2327,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
 
     The scripts configure one sequence per Decode replica. Both roles use eager execution, Model Runner V2, BF16 KV caches, and chunked prefill. Speculative decoding, prefix caching, asynchronous scheduling, and static kernels are disabled. The batched-token budget limits each iteration; it does not limit the total input length.
 
-    The recorded W8A8 run reserved about 45.1 GiB of KV cache per worker. Recheck capacity and operator workspace with W4A8 weights before sending a 1M request. The Decode template retains CPU prefetching of router and attention-projection weights using `gate.weight`, `qkv_proj.weight`, and `o_proj.weight`. Other weights remain on NPU. Decode uses `weight_nz_mode=0` so the selected projection weights use ordinary layouts for prefetching. Allow for these CPU-to-NPU transfers when evaluating latency; tune performance separately.
+    The Decode template prefetches router and attention-projection weights from CPU using `gate.weight`, `qkv_proj.weight`, and `o_proj.weight`. Other weights remain on NPU. Decode uses `weight_nz_mode=0` so the selected projection weights use ordinary layouts for prefetching. Allow for these CPU-to-NPU transfers when evaluating latency; tune performance separately.
 
 === "950DT products"
 
@@ -2350,11 +2348,9 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
     | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
     | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
 
-    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. The draft graph settings in [Section 5.3](#53-pd-disaggregation-1p1d) were validated separately on shorter contexts.
+    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
 
-    Prefill uses `gpu-memory-utilization=0.85` and `HCCL_BUFFSIZE=512`; both Decode hosts use `0.92` and `1024`, respectively. KV memory is allocated from that budget, without an explicit `--kv-cache-memory-bytes` or CPU weight offload. The recorded run reported at least 1,306,880 KV tokens on Prefill and 1,957,760 on each Decode replica, enough for one `1050624`-token context per replica. Recheck capacity and operator workspace on a different build before sending a 1M request.
-
-    The recorded runtime used vLLM `5df63a720` (0.32.0), vLLM Ascend `b04f258fa`, torch_npu `2.10.0.post7`, CANN `9.2.1`, and Mooncake `0.3.13`, with the native DSpark checkpoint included in the W8A8-MXFP8 weights. Use a compatible image and the same checkpoint on all three hosts.
+    Prefill uses `gpu-memory-utilization=0.85` and `HCCL_BUFFSIZE=512`; both Decode hosts use `0.92` and `1024`, respectively. KV memory is allocated from that budget, without an explicit `--kv-cache-memory-bytes` or CPU weight offload.
 
 #### 5.5.1 Preparation
 
@@ -2376,7 +2372,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
 === "950DT products"
 
-    Use the W8A8-MXFP8 weights and the 950DT container from Section 4. For this profile, keep the host's `/etc/hixlep` mount and omit the `/etc/hccl_rootinfo.json` bind mount. The recorded direct-transfer run used the installed communication SDK's resource discovery, with no rootinfo file mounted and no `ascend_local_comm_res_path` set in the connector. Keep each host's own fabric configuration; do not copy another host's identity files. Verify NPU-buffer transfer among all three hosts as well as the cross-host Decode HCCL group before loading the model. TCP reachability alone does not verify the NPU data path.
+    Use the W8A8-MXFP8 weights and the 950DT container from Section 4. For this profile, keep the host's `/etc/hixlep` mount and omit the `/etc/hccl_rootinfo.json` bind mount. The scripts use the installed communication SDK's resource discovery and leave `ascend_local_comm_res_path` unset in the connector. Keep each host's own fabric configuration; do not copy another host's identity files. Verify NPU-buffer transfer among all three hosts as well as the cross-host Decode HCCL group before loading the model. TCP reachability alone does not verify the NPU data path.
 
     ```bash
     mkdir -p /workspace/m31-1m
@@ -3152,7 +3148,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
 === "950DT products"
 
-    First check a short request through the proxy as in Section 6.1. Then generate the same exact-token retrieval input with the W8A8-MXFP8 tokenizer. The streaming request below uses the recorded workload: 1,048,576 input tokens and 1024 generated tokens at concurrency one, with `ignore_eos=true`.
+    First check a short request through the proxy as in Section 6.1. Then generate the same exact-token retrieval input with the W8A8-MXFP8 tokenizer. The streaming request below sends 1,048,576 input tokens and requests 1024 generated tokens at concurrency one, with `ignore_eos=true`.
 
     ```bash
     cd /workspace/m31-1m
@@ -3233,8 +3229,6 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     ```
 
     Compare `/metrics` snapshots around each request: Prefill `vllm:prompt_tokens_total` and the receiving Decode rank's `vllm:external_prefix_cache_hits_total` must each increase by `1048576`; local `vllm:prefix_cache_hits_total` must have zero increment on all three hosts. The external-prefix hit measures this request's live P→D KV transfer, not reuse from an earlier request. Check that `vllm:num_preemptions_total` does not increase. Repeat validation through the other Decode host when reproducing the deployment.
-
-    The recorded run completed three serial streaming curl requests with these token counts, all three retrieval values present, zero local prefix-cache hits, and no preemption. This validates the serving configuration with an eager DSpark draft; 1M draft graph execution and concurrent 1M requests were not tested. The responses contained a thinking block before the correct JSON and trailing newlines after it: `ignore_eos=true` forces 1024 generated tokens, so this is not a strict JSON-format or natural-stopping check.
 
 ## 6 Functional Verification {: #6-functional-verification }
 
