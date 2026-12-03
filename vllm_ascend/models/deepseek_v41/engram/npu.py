@@ -326,10 +326,14 @@ class SharedUvaBuffer:
                     self.shm.unlink()
                     self.shm.close()
                 payload = [f"ERROR: {type(exc).__name__}: {exc}"]
-        dist.broadcast_object_list(payload, src=leader, group=cpu_group)
-        name = payload[0]
-        if name is None or name.startswith("ERROR:"):
-            raise RuntimeError(f"Engram shared backing creation failed: {name}")
+        try:
+            dist.broadcast_object_list(payload, src=leader, group=cpu_group)
+            name = payload[0]
+            if name is None or name.startswith("ERROR:"):
+                raise RuntimeError(f"Engram shared backing creation failed: {name}")
+        except Exception as initialization_error:
+            self._rollback_initialization(initialization_error)
+            raise
 
         error = None
         try:
@@ -380,28 +384,34 @@ class SharedUvaBuffer:
         except Exception as exc:  # noqa: BLE001 - aggregated below
             error = f"{type(exc).__name__}: {exc}"
 
-        errors: list[str | None] = [None] * group.world_size
-        dist.all_gather_object(errors, error, group=cpu_group)
-        failures = "; ".join(
-            f"rank {dist.get_global_rank(cpu_group, index)}: {failure}"
-            for index, failure in enumerate(errors)
-            if failure is not None
-        )
-        # Fence every mapping (or every failure) before the leader unlinks.
-        dist.barrier(group=cpu_group)
-        # Unlink while the leader still owns the SharedMemory handle: close()
-        # clears it. Existing mappings remain valid until each rank closes them.
+        try:
+            errors: list[str | None] = [None] * group.world_size
+            dist.all_gather_object(errors, error, group=cpu_group)
+            failures = "; ".join(
+                f"rank {dist.get_global_rank(cpu_group, index)}: {failure}"
+                for index, failure in enumerate(errors)
+                if failure is not None
+            )
+            # Fence every mapping (or every failure) before the leader unlinks.
+            dist.barrier(group=cpu_group)
+            if failures:
+                raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
+        except Exception as initialization_error:
+            self._rollback_initialization(initialization_error)
+            raise
         if group.rank_in_group == 0:
             self._unlink()
-        if failures:
-            initialization_error = RuntimeError(f"Engram shared-memory initialization failed: {failures}")
-            try:
-                self.close()
-            except Exception as cleanup_error:
-                # Construction has not returned an owner to the caller yet.
-                # Keep the mapping alive until unregister/close can be retried.
-                raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
-            raise initialization_error
+
+    def _rollback_initialization(self, initialization_error: Exception) -> None:
+        # Unlink before close() clears the leader's handle. When a collective
+        # fails, there is no working group to coordinate further cleanup.
+        if self.group.rank_in_group == 0:
+            self._unlink()
+        try:
+            self.close()
+        except Exception as cleanup_error:
+            # Construction never returned the owner. Preserve it for retry.
+            raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
 
     def _unlink(self) -> None:
         try:
