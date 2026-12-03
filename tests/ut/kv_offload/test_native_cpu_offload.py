@@ -159,23 +159,30 @@ def test_ascend_connector_replaces_worker_with_current_vllm_config(
 
 
 def test_adjacent_kv_pair_is_one_zero_copy_page() -> None:
-    # Build the actual packed K/V pair without relying on a full-page view.
-    packed = torch.empty(8 * 2 * 3, dtype=torch.bfloat16)
-    key = packed[0::2]
-    value = packed[1::2]
+    num_blocks, pairs_per_block = 2, 13
+    pair_bytes = 131072
+    raw = torch.empty(num_blocks * pairs_per_block * pair_bytes, dtype=torch.int8)
+    key = raw.as_strided((num_blocks * pairs_per_block, 65536), (pair_bytes, 1))
+    value = raw.as_strided((num_blocks * pairs_per_block, 65536), (pair_bytes, 1), 65536)
 
     views = _canonicalize_split_cache(
         (key, value),
-        num_blocks=4,
-        unpadded_page_size_bytes=24,
+        num_blocks=num_blocks,
+        unpadded_page_size_bytes=pairs_per_block * pair_bytes,
     )
 
     assert len(views) == 1
     view, copied = views[0]
-    assert view.shape == (4, 24)
-    assert view.stride() == (24, 1)
-    assert copied == 24
+    assert view.shape == (num_blocks, pairs_per_block * pair_bytes)
+    assert view.stride() == (pairs_per_block * pair_bytes, 1)
+    assert copied == pairs_per_block * pair_bytes
     assert view.data_ptr() == key.data_ptr()
+    for block in range(num_blocks):
+        for pair in range(pairs_per_block):
+            kernel_page = block * pairs_per_block + pair
+            expected = torch.cat((key[kernel_page], value[kernel_page]))
+            actual = view[block, pair * pair_bytes : (pair + 1) * pair_bytes]
+            assert torch.equal(actual, expected)
 
 
 def test_padded_state_page_accepts_nonzero_storage_offset() -> None:
