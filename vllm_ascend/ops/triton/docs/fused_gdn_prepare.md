@@ -59,6 +59,8 @@ a host-side prefill/decode flag. Apply the following rows in order:
 Using the maximum of QKV and core widths ensures the complete core allocation
 is initialized even when it is wider than QKV. The generic 1024-column fallback
 also covers widths above the full-row tile limit.
+All row tiles use the same two-dimensional indexing and row/column masks,
+including `BLOCK_ROWS=1`.
 
 Allocations and writes are enclosed in a functional custom op to avoid AOT
 cloning fresh mutation arguments. Its fake implementation preserves shape,
@@ -88,7 +90,7 @@ options can also select variants.
 | `num_tokens` | Runtime integer; `do_not_specialize` suppresses value/divisibility classes | Integer type changes; crossing a tiling threshold changes the explicit tile constants |
 | `QKVZ_ROW_STRIDE`, `BA_ROW_STRIDE` | Element strides, constexpr for address simplification; unit column stride required | Padded or broadcast row layout changes |
 | `QKV_WIDTH`, `BA_WIDTH`, `CORE_WIDTH` | Positive TP-local sizes, constexpr for masks and addresses | Model dimensions or TP degree changes |
-| `BLOCK_ROWS`, `BLOCK_COLS`, `BLOCK_CORE`, `BLOCK_HEADS` | Finite power-of-two tiles chosen by the wrapper; required by `tl.arange` and branch folding | A different tile family or width bucket is selected |
+| `BLOCK_ROWS`, `BLOCK_COLS`, `BLOCK_CORE`, `BLOCK_HEADS` | Finite power-of-two tiles chosen by the wrapper; required by `tl.arange` and compile-time address calculation | A different tile family or width bucket is selected |
 | Compiler / target | No autotune or user-dependent compile options in this operator | Backend, device target, compiler options or source version changes |
 
 The model caller uses a model-specific packed GDN interface, not a general

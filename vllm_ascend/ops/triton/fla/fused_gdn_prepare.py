@@ -42,57 +42,38 @@ def fused_gdn_prepare_kernel(
     BLOCK_HEADS: tl.constexpr,
 ):
     MAX_INT32: tl.constexpr = 2**31 - 1
-    # Keep one-row tiles 1D: a size-one row axis slows narrow decode tiles
-    # on A3, while flattening multi-row tiles degrades NPU code generation.
-    if BLOCK_ROWS == 1:
-        row = tl.program_id(0).to(tl.int64)
-        block = tl.program_id(1)
-        offsets = block.to(tl.int64) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
-        qkv_mask = offsets < QKV_WIDTH
-        qkv = tl.load(mixed_qkvz_ptr + row * QKVZ_ROW_STRIDE + offsets, mask=qkv_mask)
-        tl.store(mixed_qkv_ptr + row * QKV_WIDTH + offsets, qkv, mask=qkv_mask)
-        core_offsets = block.to(tl.int64) * BLOCK_COLS + tl.arange(0, BLOCK_CORE)
-        core_mask = core_offsets < CORE_WIDTH
-        tl.store(core_attn_out_ptr + row * CORE_WIDTH + core_offsets, 0.0, mask=core_mask)
-        ba_offsets = tl.arange(0, BLOCK_HEADS)
-        ba_mask = (block == 0) & (ba_offsets < BA_WIDTH)
-        b_data = tl.load(mixed_ba_ptr + row * BA_ROW_STRIDE + ba_offsets, mask=ba_mask)
-        a_data = tl.load(mixed_ba_ptr + row * BA_ROW_STRIDE + BA_WIDTH + ba_offsets, mask=ba_mask)
-        tl.store(b_ptr + row * BA_WIDTH + ba_offsets, b_data, mask=ba_mask)
-        tl.store(a_ptr + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
-    else:
-        row_start = tl.program_id(0).to(tl.int64) * BLOCK_ROWS
-        local_rows = tl.arange(0, BLOCK_ROWS)
-        if BLOCK_ROWS * max(QKVZ_ROW_STRIDE, BA_ROW_STRIDE, QKV_WIDTH, CORE_WIDTH, 2 * BA_WIDTH) > MAX_INT32:
-            local_rows = local_rows.to(tl.int64)
-        block = tl.program_id(1)
-        cols = block * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
-        # Reuse the int64 row base so the tail mask cannot wrap at 2**31.
-        valid_rows = local_rows[:, None] < num_tokens - row_start
-        qkv_mask = valid_rows & (cols[None, :] < QKV_WIDTH)
-        qkv = tl.load(
-            mixed_qkvz_ptr + row_start * QKVZ_ROW_STRIDE + local_rows[:, None] * QKVZ_ROW_STRIDE + cols[None, :],
-            qkv_mask,
-        )
-        tl.store(mixed_qkv_ptr + row_start * QKV_WIDTH + local_rows[:, None] * QKV_WIDTH + cols[None, :], qkv, qkv_mask)
-        core_cols = block * BLOCK_COLS + tl.arange(0, BLOCK_CORE)
-        core_mask = valid_rows & (core_cols[None, :] < CORE_WIDTH)
-        tl.store(
-            core_attn_out_ptr + row_start * CORE_WIDTH + local_rows[:, None] * CORE_WIDTH + core_cols[None, :],
-            0.0,
-            core_mask,
-        )
-        heads = tl.arange(0, BLOCK_HEADS)
-        ba_mask = valid_rows & (heads[None, :] < BA_WIDTH) & (block == 0)
-        b_data = tl.load(
-            mixed_ba_ptr + row_start * BA_ROW_STRIDE + local_rows[:, None] * BA_ROW_STRIDE + heads[None, :], ba_mask
-        )
-        tl.store(b_ptr + row_start * BA_WIDTH + local_rows[:, None] * BA_WIDTH + heads[None, :], b_data, ba_mask)
-        a_data = tl.load(
-            mixed_ba_ptr + row_start * BA_ROW_STRIDE + local_rows[:, None] * BA_ROW_STRIDE + BA_WIDTH + heads[None, :],
-            ba_mask,
-        )
-        tl.store(a_ptr + row_start * BA_WIDTH + local_rows[:, None] * BA_WIDTH + heads[None, :], a_data, ba_mask)
+    row_start = tl.program_id(0).to(tl.int64) * BLOCK_ROWS
+    local_rows = tl.arange(0, BLOCK_ROWS)
+    if BLOCK_ROWS * max(QKVZ_ROW_STRIDE, BA_ROW_STRIDE, QKV_WIDTH, CORE_WIDTH, 2 * BA_WIDTH) > MAX_INT32:
+        local_rows = local_rows.to(tl.int64)
+    block = tl.program_id(1)
+    cols = block * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+    # Reuse the int64 row base so the tail mask cannot wrap at 2**31.
+    valid_rows = local_rows[:, None] < num_tokens - row_start
+    qkv_mask = valid_rows & (cols[None, :] < QKV_WIDTH)
+    qkv = tl.load(
+        mixed_qkvz_ptr + row_start * QKVZ_ROW_STRIDE + local_rows[:, None] * QKVZ_ROW_STRIDE + cols[None, :],
+        qkv_mask,
+    )
+    tl.store(mixed_qkv_ptr + row_start * QKV_WIDTH + local_rows[:, None] * QKV_WIDTH + cols[None, :], qkv, qkv_mask)
+    core_cols = block * BLOCK_COLS + tl.arange(0, BLOCK_CORE)
+    core_mask = valid_rows & (core_cols[None, :] < CORE_WIDTH)
+    tl.store(
+        core_attn_out_ptr + row_start * CORE_WIDTH + local_rows[:, None] * CORE_WIDTH + core_cols[None, :],
+        0.0,
+        core_mask,
+    )
+    heads = tl.arange(0, BLOCK_HEADS)
+    ba_mask = valid_rows & (heads[None, :] < BA_WIDTH) & (block == 0)
+    b_data = tl.load(
+        mixed_ba_ptr + row_start * BA_ROW_STRIDE + local_rows[:, None] * BA_ROW_STRIDE + heads[None, :], ba_mask
+    )
+    tl.store(b_ptr + row_start * BA_WIDTH + local_rows[:, None] * BA_WIDTH + heads[None, :], b_data, ba_mask)
+    a_data = tl.load(
+        mixed_ba_ptr + row_start * BA_ROW_STRIDE + local_rows[:, None] * BA_ROW_STRIDE + BA_WIDTH + heads[None, :],
+        ba_mask,
+    )
+    tl.store(a_ptr + row_start * BA_WIDTH + local_rows[:, None] * BA_WIDTH + heads[None, :], a_data, ba_mask)
 
 
 def _prepare_config(tokens, width, core_width, dtype):
