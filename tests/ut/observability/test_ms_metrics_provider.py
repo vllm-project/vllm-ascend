@@ -81,12 +81,11 @@ def test_get_metric_provider_returns_packaged_yaml(monkeypatch):
     assert provider.handler_module_prefixes == ("vllm_ascend.observability.ms_metrics.",)
     assert provider.config_paths == tuple(sorted(provider.config_paths))
     packaged_configs = {Path(path).name for path in provider.config_paths}
-    assert {
-        "base_metrics.yaml",
-        "eplb_metrics.yaml",
-        "runtime_guard_metrics.yaml",
-        "schedule_execute_metrics.yaml",
-    } <= packaged_configs
+    # Derive the expectation from the source tree instead of a hardcoded list:
+    # every packaged config exists in the config directory and vice versa, so
+    # provider branches never edit this shared assertion.
+    expected_configs = {path.name for path in (_PACKAGE_ROOT / "config").glob("*.yaml")}
+    assert packaged_configs == expected_configs
     assert all(Path(path).is_file() for path in provider.config_paths)
     config = _load_all_provider_configs(provider.config_paths)
     # Assert per-file and namespace invariants instead of exact totals: every
@@ -158,17 +157,16 @@ def test_provider_yaml_custom_handlers_resolve(monkeypatch):
     package = ModuleType("vllm_ascend")
     package.__path__ = [str(_REPOSITORY_ROOT / "vllm_ascend")]
     monkeypatch.setitem(sys.modules, "vllm_ascend", package)
-    for module_name in (
+    # Purge the package and every feature submodule (derived from the tree, so
+    # new handler files need no edit here) before importing the package fresh.
+    module_names = [
         "vllm_ascend.observability",
         "vllm_ascend.observability.ms_metrics",
         "vllm_ascend.observability.ms_metrics.provider",
-        "vllm_ascend.observability.ms_metrics.handlers",
-        "vllm_ascend.observability.ms_metrics.handlers.common",
-        "vllm_ascend.observability.ms_metrics.handlers.eplb",
-        "vllm_ascend.observability.ms_metrics.handlers.rl_lifecycle",
-        "vllm_ascend.observability.ms_metrics.handlers.runtime_guard",
-        "vllm_ascend.observability.ms_metrics.handlers.schedule_execute",
-    ):
+        _HANDLER_PACKAGE,
+    ]
+    module_names.extend(f"{_HANDLER_PACKAGE}.{path.stem}" for path in sorted((_PACKAGE_ROOT / "handlers").glob("*.py")))
+    for module_name in module_names:
         monkeypatch.delitem(sys.modules, module_name, raising=False)
 
     handler_module = __import__(_HANDLER_PACKAGE, fromlist=["__unused__"])
@@ -194,16 +192,22 @@ def test_provider_yaml_symbols_exist_in_current_vllm_ascend_source():
         assert source_path.is_file(), f"Missing symbol module: {item['symbol']}"
 
         syntax_tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        function_nodes = (ast.FunctionDef, ast.AsyncFunctionDef)
+        if "." not in attribute_path:
+            # Module-level function symbol (e.g. module:function).
+            assert any(isinstance(node, function_nodes) and node.name == attribute_path for node in syntax_tree.body), (
+                f"Missing symbol function: {item['symbol']}"
+            )
+            continue
         owner_name, method_name = attribute_path.split(".", 1)
         owner = next(
             (node for node in syntax_tree.body if isinstance(node, ast.ClassDef) and node.name == owner_name),
             None,
         )
         assert owner is not None, f"Missing symbol owner: {item['symbol']}"
-        assert any(
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == method_name
-            for node in owner.body
-        ), f"Missing symbol method: {item['symbol']}"
+        assert any(isinstance(node, function_nodes) and node.name == method_name for node in owner.body), (
+            f"Missing symbol method: {item['symbol']}"
+        )
 
 
 def test_record_metric_skips_specs_above_active_level_and_registers_on_raise(monkeypatch):
@@ -305,6 +309,218 @@ def test_symbol_hook_handlers_honor_level_and_labels(monkeypatch):
     assert lifecycle.sleep_handler(lambda worker, level: "slept", object(), 2) == "slept"
     assert metrics.record_metric.call_args.kwargs["labels"] == {"level": "2"}
     assert metrics.record_metric.call_args.args[0] == "lifecycle:sleep:duration_ms"
+
+
+def test_kv_transfer_finished_handler_counts_finished_recving(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_finished_results", "kv_transfer")
+    connector = type("MooncakeConnector", (), {})()
+    results = type("TransferResults", (), {"finished_recving": {"a", "b", "c"}, "failed_recving": set()})()
+
+    assert handlers.kv_transfer_finished_handler(lambda current: results, connector) is results
+    metrics.record_metric.assert_called_once_with(
+        "kv:xfer_finished_total",
+        value=3.0,
+        labels={"connector": "mooncake"},
+    )
+
+    metrics.reset_mock()
+    empty = type("TransferResults", (), {"finished_recving": set(), "failed_recving": set()})()
+    handlers.kv_transfer_finished_handler(lambda current: empty, connector)
+    metrics.record_metric.assert_not_called()
+
+
+def test_kv_transfer_outcome_handler_counts_each_request_once(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_outcome_once", "kv_transfer")
+    scheduler = type("MooncakePullConnectorScheduler", (), {})()
+    output = type("KVConnectorOutput", (), {"finished_recving": {"a", "b"}, "failed_recving": set()})()
+
+    assert handlers.kv_transfer_outcome_handler(lambda current, out: "ok", scheduler, output) == "ok"
+    metrics.record_metric.assert_called_once_with(
+        "kv:xfer_finished_total",
+        value=2.0,
+        labels={"connector": "mooncake"},
+    )
+
+
+def test_kv_transfer_outcome_handler_separates_failed_receives(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_outcome_failed", "kv_transfer")
+    scheduler = type("MooncakePushConnectorScheduler", (), {})()
+    output = type(
+        "KVConnectorOutput",
+        (),
+        {"finished_recving": {"a", "b"}, "failed_recving": {"b"}},
+    )()
+
+    handlers.kv_transfer_outcome_handler(lambda current, out: None, scheduler, output)
+    recorded = {call.args[0]: call.kwargs["value"] for call in metrics.record_metric.call_args_list}
+    assert recorded == {"kv:xfer_finished_total": 2.0, "kv:xfer_failed_total": 1.0}
+
+    metrics.reset_mock()
+    empty = type("KVConnectorOutput", (), {"finished_recving": set(), "failed_recving": set()})()
+    handlers.kv_transfer_outcome_handler(lambda current, out: None, scheduler, empty)
+    metrics.record_metric.assert_not_called()
+
+
+def test_kv_transfer_invalid_blocks_handler_counts_blocks(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_invalid_blocks", "kv_transfer")
+    connector = type("UCMConnectorV1", (), {})()
+
+    assert handlers.kv_transfer_invalid_blocks_handler(lambda current: {7, 8}, connector) == {7, 8}
+    metrics.record_metric.assert_called_once_with(
+        "kv:invalid_blocks_total",
+        value=2.0,
+        labels={"connector": "ucm"},
+    )
+
+    metrics.reset_mock()
+    handlers.kv_transfer_invalid_blocks_handler(lambda current: set(), connector)
+    metrics.record_metric.assert_not_called()
+
+
+def test_kv_transfer_remote_waiting_handler_reports_pending_before_drain(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_remote_waiting", "kv_transfer")
+    scheduler = type("MooncakePullConnectorScheduler", (), {"_reqs_need_recv": {"a", "b"}})()
+
+    def build_connector_meta(current):
+        # build_connector_meta drains the pending collection before returning.
+        current._reqs_need_recv.clear()
+        return "meta"
+
+    assert handlers.kv_transfer_remote_waiting_handler(build_connector_meta, scheduler) == "meta"
+    metrics.record_metric.assert_called_once_with(
+        "kv:remote_kv_waiting_requests",
+        value=2.0,
+        labels={"connector": "mooncake"},
+    )
+
+    metrics.reset_mock()
+    scheduler._reqs_need_recv = set()
+    handlers.kv_transfer_remote_waiting_handler(lambda current: "meta", scheduler)
+    metrics.record_metric.assert_called_once_with(
+        "kv:remote_kv_waiting_requests",
+        value=0.0,
+        labels={"connector": "mooncake"},
+    )
+
+
+def test_kv_transfer_remote_waiting_handler_keeps_inflight_across_steps(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_remote_waiting_inflight", "kv_transfer")
+    scheduler = type(
+        "MooncakePullConnectorScheduler",
+        (),
+        {
+            "_reqs_need_recv": {"req"},
+            "_reqs_recv_info": {"req": ("host", 1, "remote-req")},
+        },
+    )()
+
+    def build_connector_meta(current):
+        # Dispatch drains the pending queue while the READ is still in flight.
+        current._reqs_need_recv.clear()
+        return "meta"
+
+    assert handlers.kv_transfer_remote_waiting_handler(build_connector_meta, scheduler) == "meta"
+    metrics.record_metric.assert_called_once_with(
+        "kv:remote_kv_waiting_requests",
+        value=1.0,
+        labels={"connector": "mooncake"},
+    )
+
+    # Next step: nothing is queued, but the transfer has not completed yet, so
+    # the in-flight registration keeps the gauge above zero.
+    metrics.reset_mock()
+    handlers.kv_transfer_remote_waiting_handler(lambda current: "meta", scheduler)
+    metrics.record_metric.assert_called_once_with(
+        "kv:remote_kv_waiting_requests",
+        value=1.0,
+        labels={"connector": "mooncake"},
+    )
+
+    # Completion drops the in-flight registration and the gauge returns to zero.
+    metrics.reset_mock()
+    scheduler._reqs_recv_info.clear()
+    handlers.kv_transfer_remote_waiting_handler(lambda current: "meta", scheduler)
+    metrics.record_metric.assert_called_once_with(
+        "kv:remote_kv_waiting_requests",
+        value=0.0,
+        labels={"connector": "mooncake"},
+    )
+
+
+def test_kv_transfer_remote_waiting_handler_falls_back_to_async_loading(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_remote_waiting_fallback", "kv_transfer")
+    scheduler = type("BaseKVPoolScheduler", (), {"_async_loading_req_ids": {"req"}})()
+
+    assert handlers.kv_transfer_remote_waiting_handler(lambda current: "meta", scheduler) == "meta"
+    metrics.record_metric.assert_called_once_with(
+        "kv:remote_kv_waiting_requests",
+        value=1.0,
+        labels={"connector": "ascend_store"},
+    )
+
+
+def test_kv_transfer_remote_waiting_handler_skips_missing_collections(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_transfer_remote_waiting_missing", "kv_transfer")
+    scheduler = type("MooncakeConnectorScheduler", (), {})()
+
+    assert handlers.kv_transfer_remote_waiting_handler(lambda current: "meta", scheduler) == "meta"
+    metrics.record_metric.assert_not_called()
 
 
 def test_custom_handlers_are_not_factory_created_from_yaml_metrics():
@@ -684,3 +900,226 @@ def test_runtime_guard_handler_preserves_result_when_recording_fails(monkeypatch
         )
         == "armed"
     )
+
+
+def test_kv_pool_put_failure_handler_counts_failed_keys(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_pool_put_failure_keys", "kvpool")
+    backend = type("MooncakeBackend", (), {})()
+
+    result = handlers.kv_pool_put_failure_handler(
+        lambda store, keys, mats: [True, False, False],
+        backend,
+        ["a", "b", "c"],
+        [object()],
+    )
+
+    assert result == [True, False, False]
+    metrics.record_metric.assert_called_once_with(
+        "kvpool:put_failure_keys_total",
+        value=2.0,
+        labels={"backend": "mooncake"},
+    )
+
+
+def test_kv_pool_put_failure_handler_expands_batch_failure(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_pool_put_batch_failure", "kvpool")
+    backend = type("MemcacheBackend", (), {})()
+
+    handlers.kv_pool_put_failure_handler(lambda store, keys: False, backend, ["a", "b"])
+    metrics.record_metric.assert_called_once_with(
+        "kvpool:put_failure_keys_total",
+        value=2.0,
+        labels={"backend": "memcache"},
+    )
+
+    metrics.reset_mock()
+    handlers.kv_pool_put_failure_handler(lambda store, keys: True, backend, ["a", "b"])
+    metrics.record_metric.assert_not_called()
+
+
+def test_kv_pool_put_failure_handler_labels_yuanrong_backend(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_pool_yuanrong_backend", "kvpool")
+    backend = type("YuanrongBackend", (), {})()
+
+    handlers.kv_pool_put_failure_handler(lambda store, keys: False, backend, ["a", "b"])
+    metrics.record_metric.assert_called_once_with(
+        "kvpool:put_failure_keys_total",
+        value=2.0,
+        labels={"backend": "yuanrong"},
+    )
+
+
+def test_kv_pool_load_error_handler_counts_blocks(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_pool_load_errors", "kvpool")
+    worker = type("KVPoolWorker", (), {})()
+    layerwise_worker = type("LayerwiseKVPoolWorker", (), {})()
+
+    result = handlers.kv_pool_load_error_handler(lambda current_worker: {1, 2, 3}, worker)
+
+    assert result == {1, 2, 3}
+    metrics.record_metric.assert_called_once_with(
+        "kvpool:load_error_blocks_total",
+        value=3.0,
+        labels={"mode": "standard"},
+    )
+
+    metrics.reset_mock()
+    handlers.kv_pool_load_error_handler(lambda current_worker: {4}, layerwise_worker)
+    metrics.record_metric.assert_called_once_with(
+        "kvpool:load_error_blocks_total",
+        value=1.0,
+        labels={"mode": "layerwise"},
+    )
+
+    metrics.reset_mock()
+    handlers.kv_pool_load_error_handler(lambda current_worker: set(), worker)
+    metrics.record_metric.assert_not_called()
+
+
+def test_kv_pool_layerwise_handlers_record_one_sample_per_load_path(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_pool_layerwise_modes", "kvpool")
+    sys.modules[_COMMON_MODULE].set_metric_level("detail")
+    thread = object()
+
+    def original(obj, *args, **kwargs):
+        return obj, args, kwargs
+
+    assert handlers.kv_pool_layerwise_gva_load_handler(original, thread, "layer") == (thread, ("layer",), {})
+    assert handlers.kv_pool_layerwise_key_load_handler(original, thread) == (thread, (), {})
+
+    metrics.get_or_create_metric.assert_any_call(
+        metric_name="kvpool:layerwise_load_get_duration_ms",
+        metric_type="histogram",
+        label_names=["mode"],
+    )
+    recorded = [call.kwargs["labels"] for call in metrics.record_metric.call_args_list]
+    assert recorded == [{"mode": "gva"}, {"mode": "key"}]
+    assert all(call.args[0] == "kvpool:layerwise_load_get_duration_ms" for call in metrics.record_metric.call_args_list)
+    assert all(call.kwargs["value"] >= 0.0 for call in metrics.record_metric.call_args_list)
+
+
+def test_kv_pool_layerwise_handlers_stay_dark_at_basic_level(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_kv_pool_layerwise_basic", "kvpool")
+    sys.modules[_COMMON_MODULE].set_metric_level("basic")
+
+    assert handlers.kv_pool_layerwise_gva_load_handler(lambda thread: "loaded", object()) == "loaded"
+    assert handlers.kv_pool_layerwise_key_load_handler(lambda thread: "loaded", object()) == "loaded"
+
+    metrics.get_or_create_metric.assert_not_called()
+    metrics.record_metric.assert_not_called()
+
+
+def test_sp_padding_handler_records_ratio(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_sp_padding_ratio", "parallel")
+    sys.modules[_COMMON_MODULE].set_metric_level("detail")
+    monkeypatch.setattr(handlers, "_tp_size", lambda: 4)
+    hidden_states = type("HiddenStates", (), {"shape": (10, 8)})()
+
+    result = handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states)
+
+    assert result == "out"
+    metrics.record_metric.assert_called_once_with(
+        "parallel:sp_padding_ratio",
+        value=0.2,
+        labels={},
+    )
+
+    metrics.reset_mock()
+    monkeypatch.setattr(handlers, "_tp_size", lambda: 1)
+    handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states)
+    metrics.record_metric.assert_not_called()
+
+
+def test_sp_padding_handler_skips_computation_when_level_disabled(monkeypatch):
+    """The level gate runs before the token math and the TP size lookup."""
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_sp_padding_gate_first", "parallel")
+    sys.modules[_COMMON_MODULE].set_metric_level("basic")
+    tp_size = Mock()
+    monkeypatch.setattr(handlers, "_tp_size", tp_size)
+    hidden_states = type("HiddenStates", (), {"shape": (10, 8)})()
+
+    assert handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states) == "out"
+    tp_size.assert_not_called()
+    metrics.record_metric.assert_not_called()
+
+
+def test_moe_comm_selection_handler_labels_comm_type(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_moe_comm_selection", "parallel")
+    sys.modules[_COMMON_MODULE].set_metric_level("detail")
+    allgather = type("MoECommType", (), {"name": "ALLGATHER"})()
+
+    result = handlers.moe_comm_selection_handler(lambda *args, **kwargs: {"moe_comm_type": allgather})
+
+    assert result == {"moe_comm_type": allgather}
+    metrics.record_metric.assert_called_once_with(
+        "parallel:moe_comm_selection_total",
+        value=1.0,
+        labels={"comm": "ALLGATHER"},
+    )
+
+    metrics.reset_mock()
+    handlers.moe_comm_selection_handler(lambda *args, **kwargs: {"moe_comm_type": None})
+    metrics.record_metric.assert_not_called()

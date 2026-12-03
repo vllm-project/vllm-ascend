@@ -1320,6 +1320,10 @@ Refer to [Public Performance Tuning Documentation](../../developer_guide/perform
 3. Tune `--max-num-batched-tokens` separately for Prefill and Decode. Compare throughput, TTFT, and TPOT using the methods in [Section 8](#8-performance-evaluation).
 4. Compare MTP, ACLGraph, and the optimizations below one at a time, checking output correctness as well as performance.
 
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
+
 ### 9.3 Model-Specific Optimizations
 
 Use the settings in the selected deployment script as a starting point. Merge the Ascend options below into its existing `--additional-config` JSON object.
