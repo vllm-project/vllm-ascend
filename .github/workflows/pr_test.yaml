@@ -324,10 +324,11 @@ jobs:
               - '.github/workflows/scripts/csrc_cache_targets.json'
               - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
               - '.github/workflows/scripts/test_config.yaml'
-              # Packaging files — bumping these keeps the selection path.
-              - 'requirements.txt'
-              - 'requirements-dev.txt'
-              - 'pyproject.toml'
+              # NOTE: requirements*.txt / pyproject.toml were removed from
+              # this list. They are already covered by the src filter above
+              # (lines 270-272) and src=true is the gate that forces
+              # ready-precise — having them here added no behavior but kept
+              # them as noise in the ci_pipeline_config debug log.
             # Paths the recommender does not map onto CPU UT, plus csrc/.
             # tests/** covers helpers the suite imports, including
             # tests/deepseek_v41_utils.py and tests/e2e/common/**. Selectable

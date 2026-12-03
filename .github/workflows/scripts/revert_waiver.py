@@ -30,10 +30,19 @@ FILE_LIST_LIMIT = 3000
 # keep the skip_ci fast path on a revert PR. Names must be lowercase because
 # is_protected_github_path() casefolds before comparing.
 #
-# Keep in sync with ci_pipeline_config in pr_test.yaml: every file listed
-# here is also (or should be) in ci_pipeline_config. The converse is NOT
-# required — ci_pipeline_config has a wider scope (it also exempts these
-# files from MODE=all), but only pure data files are eligible for skip_ci.
+# Two-tier trust model with ci_pipeline filters in pr_test.yaml:
+#   - ci_pipeline_logic (pr_test.yaml): workflow-logic files → forces
+#     MODE=all, requires ready-precise.
+#   - ci_pipeline_config (pr_test.yaml): pure runtime-config files → does
+#     NOT force MODE=all. This list is wider than WAIVABLE_GITHUB_PATHS —
+#     it also covers workflow YAMLs that could contain logic (e.g.
+#     _ensure_csrc_cache.yaml) and top-level packaging files that already
+#     live in the src filter.
+#   - WAIVABLE_GITHUB_PATHS (this file): PURE DATA subset of ci_pipeline_config.
+#     Files here have zero executable content, so a revert PR that only
+#     touches them can keep skip_ci and bypass E2E entirely. Files under
+#     .github/ that appear in NO ci_pipeline filter (e.g. configs/*.yaml)
+#     are still eligible here — they never forced MODE=all to begin with.
 WAIVABLE_GITHUB_PATHS = frozenset(
     {
         # --- #24306: test matrix / routing config data ---
@@ -46,6 +55,9 @@ WAIVABLE_GITHUB_PATHS = frozenset(
         ".github/workflows/scripts/runner_label.json",
         ".github/workflows/scripts/csrc_cache_targets.json",
         ".github/workflows/scripts/resolve_csrc_cache_targets.py",
+        # --- upstream / main2main pure test list data ---
+        ".github/workflows/scripts/upstream_config.yaml",
+        ".github/workflows/scripts/main2main_tests.json",
     }
 )
 
