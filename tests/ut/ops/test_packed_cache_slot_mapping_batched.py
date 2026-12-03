@@ -799,3 +799,87 @@ def test_group_count_and_effective_ratio_guards(monkeypatch):
     req = SimpleNamespace(num_input_tokens=8, positions=pos)
     assert batches[0].can_run(slots, common, req, group_idx=0, effective_ratio=1)
     assert not batches[0].can_run(slots, common, req, group_idx=0, effective_ratio=2)
+
+
+def test_default_model_state_post_kv_init_hook_is_noop_and_allocates_nothing(monkeypatch):
+    """Non-V4.1 model states inherit the no-op post-KV hook and allocate no packed-slot buffers."""
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    builders = [
+        _make_builder("swa", "swa0", block_size=16, max_tokens=16, monkeypatch=monkeypatch),
+        _make_builder("swa", "swa1", block_size=16, max_tokens=16, monkeypatch=monkeypatch),
+    ]
+    attn_groups = [[_StubGroup(b.layer_names, b)] for b in builders]
+    orig_ptrs = [(b._slot_mapping_2d.data_ptr(), b._flat_slot_mapping.data_ptr()) for b in builders]
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("default post-KV hook must not allocate buffers or touch V4.1 setup")
+
+    monkeypatch.setattr(dsa_v41.AscendDSAV41MetadataBuilder, "init_packed_slot_batches", classmethod(_forbid))
+    monkeypatch.setattr(torch, "empty", _forbid)
+    monkeypatch.setattr(torch, "full", _forbid)
+
+    state = AscendModelState.__new__(AscendModelState)
+    state.initialize_post_kv_cache(attn_groups, device="cpu", draft_layer_names=set(), num_kv_cache_groups=2)
+
+    assert all(b._packed_slot_batch is None for b in builders)
+    assert [(b._slot_mapping_2d.data_ptr(), b._flat_slot_mapping.data_ptr()) for b in builders] == orig_ptrs
+
+
+def test_engram_model_state_post_kv_init_owns_pcp_and_batched_slot_setup(monkeypatch):
+    """EngramModelState skips packed-slot setup under PCP and binds single-launch ACLGraph-stable pools otherwise."""
+    from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
+
+    emul = _install_emulator(monkeypatch)
+    builders = [
+        _make_builder("swa", "swa0", block_size=16, max_tokens=16, monkeypatch=monkeypatch),
+        _make_builder("swa", "swa1", block_size=16, max_tokens=16, monkeypatch=monkeypatch),
+        _make_builder("swa", "draft_swa", block_size=16, max_tokens=16, monkeypatch=monkeypatch),
+    ]
+    attn_groups = [[_StubGroup(b.layer_names, b)] for b in builders]
+    orig_ptrs = [(b._slot_mapping_2d.data_ptr(), b._flat_slot_mapping.data_ptr()) for b in builders]
+
+    # PCP enabled: EngramModelState skips setup completely without allocating any pool.
+    pcp_state = EngramModelState.__new__(EngramModelState)
+    pcp_state.pcp_manager = object()
+    pcp_state.initialize_post_kv_cache(
+        attn_groups, device="cpu", draft_layer_names={"draft_swa"}, num_kv_cache_groups=len(attn_groups)
+    )
+    assert all(b._packed_slot_batch is None for b in builders)
+    assert [(b._slot_mapping_2d.data_ptr(), b._flat_slot_mapping.data_ptr()) for b in builders] == orig_ptrs
+
+    # Non-PCP: EngramModelState binds target SWA builders (excluding draft_swa),
+    # launches 2D once per step, and keeps bound ACLGraph buffer addresses stable.
+    state = EngramModelState.__new__(EngramModelState)
+    state.pcp_manager = None
+    state.initialize_post_kv_cache(
+        attn_groups, device="cpu", draft_layer_names={"draft_swa"}, num_kv_cache_groups=len(attn_groups)
+    )
+    assert builders[0]._packed_slot_batch is not None
+    assert builders[0]._packed_slot_batch is builders[1]._packed_slot_batch
+    assert builders[2]._packed_slot_batch is None
+    bound_ptrs = {
+        b.layer_names[0]: (b._slot_mapping_2d.data_ptr(), b._flat_slot_mapping.data_ptr()) for b in builders[:2]
+    }
+
+    target_groups = attn_groups[:2]
+    for step in range(2):
+        slots = torch.arange(16, dtype=torch.int64).reshape(2, 8) + step * 32
+        pos = torch.arange(8, dtype=torch.int64)
+        qsl = torch.tensor([0, 8], dtype=torch.int32)
+        emul.clear()
+        meta = _run_build_attn(
+            target_groups,
+            slots,
+            pos,
+            qsl,
+            num_reqs=1,
+            num_actual_reqs=1,
+            num_actual_tokens=8,
+            num_input_tokens=8,
+            seq_lens=torch.tensor([8], dtype=torch.int32),
+        )
+        assert len(emul.calls_2d) == 1 and not emul.calls_1d
+        for b in builders[:2]:
+            name = b.layer_names[0]
+            assert (meta[name].slot_mapping.data_ptr(), meta[name].flat_slot_mapping.data_ptr()) == bound_ptrs[name]

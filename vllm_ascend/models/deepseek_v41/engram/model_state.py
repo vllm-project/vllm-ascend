@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Collection, Sequence
 from typing import Any
 
 import numpy as np
@@ -133,6 +134,31 @@ class EngramModelState(AscendModelState):
             self.model.retire_engram_lookups(reset_events=failed)
         finally:
             super().finish_execution(failed=failed)
+
+    def initialize_post_kv_cache(
+        self,
+        attn_groups: Sequence[Sequence[AttentionGroup]],
+        *,
+        device: torch.device | str,
+        draft_layer_names: Collection[str] = (),
+        num_kv_cache_groups: int | None = None,
+    ) -> None:
+        super().initialize_post_kv_cache(
+            attn_groups,
+            device=device,
+            draft_layer_names=draft_layer_names,
+            num_kv_cache_groups=num_kv_cache_groups,
+        )
+        if self.pcp_manager is not None:
+            return
+        from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+
+        AscendDSAV41MetadataBuilder.init_packed_slot_batches(
+            attn_groups,
+            device,
+            draft_layer_names=draft_layer_names,
+            num_kv_cache_groups=num_kv_cache_groups,
+        )
 
     def prepare_attn(
         self,
