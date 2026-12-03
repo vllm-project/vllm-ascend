@@ -260,3 +260,18 @@ def test_worker_validation_failure_does_not_allocate_slab(
         )
 
     assert fake.alloc_calls == []
+
+
+def test_free_exact_pinned_ptr_survives_shutdown_cleared_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finalizer must not raise when module-level sys/logger are cleared at shutdown."""
+    monkeypatch.setattr(cpu_npu_mod, "sys", None)
+    monkeypatch.setattr(cpu_npu_mod, "logger", None)
+
+    cpu_npu_mod._free_exact_pinned_ptr(0x1000, lambda _addr: 1)
+
+    def _boom(_addr: int) -> int:
+        raise RuntimeError("driver already unloaded")
+
+    cpu_npu_mod._free_exact_pinned_ptr(0x2000, _boom)
