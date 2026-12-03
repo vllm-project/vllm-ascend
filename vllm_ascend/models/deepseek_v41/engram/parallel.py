@@ -8,8 +8,8 @@ metadata synchronization, so hash gathering must retain its fixed-slot path.
 
 import torch
 import torch.distributed as dist
-from vllm.config import get_current_vllm_config
-from vllm.distributed import get_dp_group, get_engram_dp_group, get_engram_dp_size
+from vllm.config import VllmConfig
+from vllm.distributed import get_dp_group, get_engram_dp_group, get_engram_dp_size, get_pcp_group
 from vllm.forward_context import get_forward_context
 
 # Upstream #56741 normalized the V4.1 model package name.
@@ -18,10 +18,36 @@ from vllm.models.deepseek_v41.common.engram import (
     engram_head_shard_rank as engram_head_shard_rank,
 )
 
-from vllm_ascend.utils import (
-    get_potential_max_tokens,
-    is_pd_decode_recompute_scheduler_enabled,
-)
+from vllm_ascend.models import DEFAULT_DP_TOKEN_POLICY, DPTokenPolicy
+from vllm_ascend.utils import get_potential_max_tokens, is_pd_decode_recompute_scheduler_enabled
+
+from .common import engram_enabled
+
+
+def engram_dp_token_policy(vllm_config: VllmConfig) -> DPTokenPolicy:
+    """Size private exchanges from the group topology and shared scheduling limits."""
+    engram = getattr(vllm_config, "engram_config", None)
+    if engram is None or engram.dp_shared_memory is not False:
+        return DEFAULT_DP_TOKEN_POLICY
+    group_size = get_engram_dp_size()
+    if group_size == 1 or not engram_enabled(vllm_config.model_config.hf_text_config):
+        return DEFAULT_DP_TOKEN_POLICY
+
+    scheduler = vllm_config.scheduler_config
+    decode_slot = None
+    if is_pd_decode_recompute_scheduler_enabled(vllm_config):
+        spec = vllm_config.speculative_config
+        query_len = 1 + spec.num_speculative_tokens if spec else 1
+        decode_tokens = min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * query_len)
+        decode_slot = max(get_potential_max_tokens(), decode_tokens)
+
+    # Equal-sized Engram groups partition the (DP, PCP) ranks contiguously.
+    # If any group spans DP, even idle peers must agree on oversized prefills.
+    spans_dp = vllm_config.parallel_config.prefill_context_parallel_size % group_size != 0
+    return DPTokenPolicy(
+        requires_sync=spans_dp and (decode_slot is None or decode_slot < scheduler.max_num_batched_tokens),
+        decode_slot=decode_slot,
+    )
 
 
 def resolve_dp_shared_memory(requested: bool) -> bool:
@@ -32,30 +58,26 @@ def resolve_dp_shared_memory(requested: bool) -> bool:
 def engram_gathered_num_tokens() -> int:
     """Per-rank token slot for the node-local Engram DP x PCP group."""
     context = get_forward_context()
-    if (
-        not getattr(context, "in_profile_run", False)
-        and not getattr(context, "engram_uniform_dp_warmup", False)
-        and is_pd_decode_recompute_scheduler_enabled()
-    ):
-        # Recompute decode can skip the DP metadata all-reduce. Its token
-        # vector then contains only local counts, including on idle ranks or
-        # ranks using different graph buckets. Size both Engram exchanges
-        # from the shared configuration, never from that local vector.
-        config = get_current_vllm_config()
-        scheduler = config.scheduler_config
-        query_len = 1 + config.speculative_config.num_speculative_tokens if config.speculative_config else 1
-        return max(
-            get_potential_max_tokens(),
-            min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * query_len),
-        )
+    # Busy and idle decode ranks need a common floor. Compile warmup and
+    # local prefill on the same worker can require a larger exchange.
+    slot_floor = context.additional_kwargs.get("engram_decode_slot") or 0
     dp_metadata = context.dp_metadata
+    dp = get_dp_group()
+    pcp = get_pcp_group()
     if dp_metadata is None:
-        raise RuntimeError("a DP-shared engram table needs DP token metadata")
+        # PCP-only peers share the padded forward length, including idle peers.
+        slot = context.additional_kwargs.get("max_tokens_across_pcp")
+        if dp.world_size == 1 and pcp.world_size > 1 and slot is not None:
+            return max(slot_floor, slot)
+        raise RuntimeError("a sharded Engram table needs DP token metadata or a common PCP batch length")
     group = get_engram_dp_group()
     assert group is not None
-    # Engram groups are contiguous slices of the full DP group.
-    start = get_dp_group().rank_in_group - group.rank_in_group
-    return int(dp_metadata.num_tokens_across_dp_cpu[start : start + group.world_size].max())
+    # EDP ranks are contiguous in (DP, PCP) order. The metadata has only
+    # one entry per DP replica, including when EDP spans multiple PCP peers.
+    first_peer = dp.rank_in_group * pcp.world_size + pcp.rank_in_group - group.rank_in_group
+    first_dp = first_peer // pcp.world_size
+    last_dp = (first_peer + group.world_size - 1) // pcp.world_size
+    return max(slot_floor, int(dp_metadata.num_tokens_across_dp_cpu[first_dp : last_dp + 1].max()))
 
 
 def gather_engram_hashes(hash_ids: torch.Tensor, *, dp_shared_memory: bool = False) -> torch.Tensor:

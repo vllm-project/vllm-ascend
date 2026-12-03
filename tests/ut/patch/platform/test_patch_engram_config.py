@@ -22,7 +22,7 @@ def test_engram_patch_is_noop_without_upstream_config(monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
     root = Path(__file__).resolve().parents[4]
     namespace = runpy.run_path(str(root / "vllm_ascend/patch/platform/patch_engram_config.py"))
-    assert "verify_model_config" not in namespace
+    assert "EngramConfig" not in namespace
 
 
 @pytest.fixture
@@ -58,6 +58,8 @@ def engram_config():
         (True, True, 4, 1),
         (False, True, 1, 2),
         (False, True, 2, 2),
+        (False, None, 1, 2),
+        (False, False, 1, 2),
     ],
 )
 def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
@@ -81,9 +83,23 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
     assert type(config.engram_config) is EngramConfig
     if original is not None:
         assert config.engram_config is original
-    # This CPU-offload, multi-DP fixture resolves shared memory to True by default.
+    assert config.parallel_config.data_parallel_size == dp
     expected_dp_shared_memory = True if shared is None else bool(shared)
     assert config.engram_config.dp_shared_memory == expected_dp_shared_memory
+
+
+def test_pcp_sharing_respects_elastic_ep(engram_config):
+    from vllm.config import VllmConfig
+
+    engram_config.parallel_config.data_parallel_size = 1
+    engram_config.parallel_config.prefill_context_parallel_size = 2
+    engram_config.parallel_config.enable_elastic_ep = True
+    engram_config.engram_config = None
+    VllmConfig._resolve_and_verify_engram_config(engram_config)
+    assert engram_config.engram_config.dp_shared_memory is False
+    engram_config.engram_config.dp_shared_memory = True
+    with pytest.raises(ValueError, match="elastic EP"):
+        VllmConfig._resolve_and_verify_engram_config(engram_config)
 
 
 @pytest.mark.parametrize(

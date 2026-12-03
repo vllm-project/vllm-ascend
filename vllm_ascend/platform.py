@@ -953,6 +953,7 @@ class NPUPlatform(Platform):
             select_moe_comm_method,
             use_cann_megamoe,
         )
+        from vllm_ascend.models import get_model_dp_token_policy
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
         from vllm.distributed import get_dp_group, get_tensor_model_parallel_world_size
@@ -1033,6 +1034,7 @@ class NPUPlatform(Platform):
             "padded_length": padded_length,
             "max_tokens_across_dp": max_tokens_across_dp,
             "max_tokens_across_pcp": max_tokens_across_pcp,
+            "engram_decode_slot": None if in_profile_run else get_model_dp_token_policy(vllm_config).decode_slot,
             "mc2_mask": mc2_mask,
             "is_draft_model": is_draft_model,
             "is_draft_model_prefill": is_draft_model_prefill,

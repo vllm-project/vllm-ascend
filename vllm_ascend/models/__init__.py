@@ -1,4 +1,27 @@
+from typing import TYPE_CHECKING, NamedTuple
+
 from vllm import ModelRegistry
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+class DPTokenPolicy(NamedTuple):
+    requires_sync: bool = False
+    decode_slot: int | None = None
+
+
+DEFAULT_DP_TOKEN_POLICY = DPTokenPolicy()
+
+
+def get_model_dp_token_policy(vllm_config: "VllmConfig") -> DPTokenPolicy:
+    """Return the model's rank-independent DP token requirements."""
+    model_config = getattr(vllm_config, "model_config", None)
+    if getattr(model_config, "architecture", None) == "DeepseekV41ForCausalLM":
+        from .deepseek_v41.engram.parallel import engram_dp_token_policy
+
+        return engram_dp_token_policy(vllm_config)
+    return DEFAULT_DP_TOKEN_POLICY
 
 
 def register_model():

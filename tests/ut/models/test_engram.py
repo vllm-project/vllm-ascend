@@ -637,13 +637,15 @@ def test_engram_gather_uses_the_local_edp_token_slice(monkeypatch, dp_rank, num_
     edp_group = SimpleNamespace(world_size=2, rank_in_group=dp_rank - 2, all_gather=lambda ids, dim=0: ids.repeat(2, 1))
     monkeypatch.setattr(parallel_mod, "get_engram_dp_group", lambda: edp_group)
     monkeypatch.setattr(parallel_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=dp_rank))
-    monkeypatch.setattr(parallel_mod, "is_pd_decode_recompute_scheduler_enabled", lambda: False)
+    monkeypatch.setattr(parallel_mod, "get_pcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     # This EDP starts at global DP rank 2, so its slice is (4, 2) and not the
     # 9 tokens another node is prefilling.
     monkeypatch.setattr(
         parallel_mod,
         "get_forward_context",
-        lambda: SimpleNamespace(dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([1, 9, 4, 2]))),
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([1, 9, 4, 2])), additional_kwargs={}
+        ),
     )
     ids = torch.full((num_tokens, 5), dp_rank + 10, dtype=torch.int32)
     gathered = embedding_mod.gather_engram_hashes(ids)
