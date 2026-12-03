@@ -91,46 +91,6 @@ def _mark_request_pages(table, lengths, used, row_stride, col_stride, cols, num_
 
 
 @triton.jit
-def _scale(byte):
-    exponent = byte.to(tl.uint32)
-    value = (exponent << 23).to(tl.float32, bitcast=True)
-    return tl.where(exponent == 255, float("nan"), tl.where(exponent == 0, 5.877471754111438e-39, value))
-
-
-@triton.jit
-def _restore_pages(pages, k, v, ks, vs, out_k, out_v, DIM: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr):
-    tile = tl.program_id(0)
-    dst_page = tile // (128 // ROWS)
-    src_page = tl.load(pages + dst_page).to(tl.int64)
-    row = tile % (128 // ROWS) * ROWS + tl.arange(0, ROWS)
-    col = tl.arange(0, WIDTH)
-    src_row = src_page * 128 + row
-    src = src_row[:, None] * DIM + col[None, :]
-    mask = col[None, :] < DIM
-    key = tl.load(k + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    value = tl.load(v + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    group = tl.arange(0, WIDTH // 32)
-    key_scale = _scale(
-        tl.load(ks + src_row[:, None] * (DIM // 32) + group[None, :], group[None, :] < DIM // 32, other=127)
-    )
-    key = (key.reshape(ROWS, WIDTH // 32, 32) * key_scale[:, :, None]).reshape(ROWS, WIDTH)
-    value_scale = _scale(tl.load(vs + src_page * 4 * DIM + col * 2, col < DIM, other=127))
-    dst = (dst_page.to(tl.int64) * 128 + row[:, None]) * DIM + col[None, :]
-    tl.store(out_k + dst, key, mask)
-    tl.store(out_v + dst, value * value_scale[None, :], mask)
-
-
-@triton.jit
-def _scatter_current(destinations, k, v, out_k, out_v, kr, vr, kc, vc, DIM: tl.constexpr, WIDTH: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    dest = tl.load(destinations + row)
-    col = tl.arange(0, WIDTH)
-    mask = (dest >= 0) & (col < DIM)
-    tl.store(out_k + dest * DIM + col, tl.load(k + row * kr + col * kc, mask, other=0), mask)
-    tl.store(out_v + dest * DIM + col, tl.load(v + row * vr + col * vc, mask, other=0), mask)
-
-
-@triton.jit
 def _restore_int8_pages(
     pages,
     k,
@@ -364,42 +324,12 @@ def prepare_union_pages(
 
 
 def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scale=None):
-    """Restore selected MXFP8 or INT8 pages to BF16 and overlay fresh BF16 rows."""
-    if cache[0].dtype == torch.int8:
-        if v_scale is None:
-            raise ValueError("INT8 Union page materialization requires per-channel v_scale")
-        return materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale)
-    k, v, ks, vs = cache
-    current_k, current_v = current_kv
-    n = pages.numel()
-    shape = (max(n, 1), 128, 1, k.shape[-1])
-    if n:
-        out_k = current_k.new_empty(shape)
-        out_v = current_v.new_empty(shape)
-        dim = k.shape[-1]
-        width = triton.next_power_of_2(dim)
-        _restore_pages[(n * 4,)](
-            pages, k.view(torch.uint8), v.view(torch.uint8), ks, vs, out_k, out_v, DIM=dim, WIDTH=width, ROWS=32
-        )
-        rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
-        if rows:
-            _scatter_current[(rows,)](
-                destinations,
-                current_k,
-                current_v,
-                out_k,
-                out_v,
-                current_k.stride(0),
-                current_v.stride(0),
-                current_k.stride(-1),
-                current_v.stride(-1),
-                DIM=dim,
-                WIDTH=width,
-            )
-    else:
-        out_k = current_k.new_zeros(shape)
-        out_v = current_v.new_zeros(shape)
-    return out_k, out_v
+    """Restore selected INT8 pages to BF16 and overlay fresh BF16 rows."""
+    if cache[0].dtype != torch.int8:
+        raise ValueError(f"Unsupported Union page cache dtype: {cache[0].dtype}")
+    if v_scale is None:
+        raise ValueError("INT8 Union page materialization requires per-channel v_scale")
+    return materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale)
 
 
 def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale):
