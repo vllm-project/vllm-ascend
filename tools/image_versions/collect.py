@@ -15,20 +15,20 @@ NOT_FOUND = 3
 PROBE_TIMEOUT_SECONDS = 30
 
 
-def select_commands(rules: dict, dockerfile: str) -> dict[str, list[str]]:
+def select_commands(rules: dict, dockerfile: str) -> dict[str, dict[str, list[str]]]:
     """Apply general first, followed by matching regexes in declaration order."""
-    commands: dict[str, list[str]] = {}
+    commands: dict[str, dict[str, list[str]]] = {}
     groups = [rules["general"]]
     groups.extend(
         entries for pattern, entries in rules.items() if pattern != "general" and re.search(pattern, dockerfile)
     )
     for entries in groups:
         for entry in entries:
-            commands[entry["key"]] = entry["argv"]
+            commands[entry["key"]] = entry["fields"]
     return commands
 
 
-def run_probe(command: list[str]) -> dict[str, str]:
+def run_probe(command: list[str]) -> str:
     try:
         result = subprocess.run(
             command,
@@ -40,21 +40,23 @@ def run_probe(command: list[str]) -> dict[str, str]:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return {"status": "unknown"}
+        return "unknown"
     if result.returncode == NOT_FOUND:
-        return {"status": "not found"}
+        return "not found"
     value = result.stdout.strip()
     if result.returncode or not value:
-        return {"status": "unknown"}
-    return {"status": "found", "value": value}
+        return "unknown"
+    return value
 
 
 def collect(dockerfile: str) -> None:
     rules = json.loads((CONTEXT_DIR / "commands.json").read_text(encoding="utf-8"))
     selected = select_commands(rules, dockerfile)
-    components = {key: run_probe(command) for key, command in selected.items()}
+    components = {
+        key: {field: run_probe(command) for field, command in fields.items()} for key, fields in selected.items()
+    }
     snapshot = {
-        "schema_version": 1,
+        "schema_version": 2,
         "build": {"dockerfile": dockerfile},
         "architecture": platform.machine(),
         "components": components,

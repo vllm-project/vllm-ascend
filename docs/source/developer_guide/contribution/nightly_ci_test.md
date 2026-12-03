@@ -133,10 +133,11 @@ docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
 
 The snapshot includes CANN, PyTorch, TorchNPU (FrameworkPTAdapter), vLLM,
 vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. A2,
-A3, and A5 images also report the `flash_attn_npu` version. Nightly images
-include the AISBench package version and source commit. Each architecture
-reports its own installed versions. Missing versions report `not found`.
-Other probe failures report `unknown`.
+A3, and A5 images also report the `flash_attn_npu` version. vLLM and vLLM
+Ascend include their source commit SHA alongside the installed version.
+Nightly images include the same fields for AISBench. Each architecture reports
+its own installed versions. Individual fields show their values directly,
+with `not found` for missing data and `unknown` for other probe failures.
 
 Probe definitions and maintenance instructions are in `tools/image_versions/`.
 
