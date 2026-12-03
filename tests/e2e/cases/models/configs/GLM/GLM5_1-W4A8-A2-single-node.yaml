@@ -1,0 +1,60 @@
+# ============================================================
+# GLM-5.1-W4A8 on a single Atlas A2 node (8 NPUs) - T4 real-machine vehicle
+#
+# Why this file exists: the T4 parity plan targets
+# GLM5_1-W8A8-A2-single-node.yaml (model Eco-Tech/GLM-5.1-w8a8), but this host
+# has no GLM-5.1-w8a8 weights. The only GLM-5.x checkpoint that fits 8x64 GB
+# (512 GB) is Eco-Tech/GLM-5.1-w4a8 (392 GB: W4A8_DYNAMIC experts +
+# W8A8_DYNAMIC attention). This case keeps the acceptance-critical shape:
+#   - the runner pin lives here; the dual-run planner flips it 1 -> 0
+#   - TP8 + expert parallel, --quantization ascend (ModelSlim),
+#     --no-enable-prefix-caching, seed 1024
+# Deliberate differences from the W8A8 target case, recorded in
+# .orchestration/t4/STATUS.md:
+#   - quant format W4A8 instead of W8A8 (weight availability, not a choice)
+#   - max_model_len 8192 / max_num_seqs 8 (first real-machine bring-up)
+#   - no --speculative-config (MTP is a separate follow-up probe)
+#   - --enforce-eager (no torch.compile, no FULL_DECODE_ONLY; follow-up probe)
+#   - VLLM_USE_MODELSCOPE false and an absolute --model path (no hub lookup)
+# Not registered in any workflow matrix.
+# ============================================================
+env_common: &env_common
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  OMP_PROC_BIND: false
+  OMP_NUM_THREADS: 1
+  HCCL_BUFFSIZE: 200
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  VLLM_USE_MODELSCOPE: false
+  VLLM_ENGINE_READY_TIMEOUT_S: 5400
+  VLLM_RPC_TIMEOUT: 900
+  SERVER_PORT: DEFAULT_PORT
+
+test_cases:
+  - name: "GLM-5.1-w4a8-A2-single-node"
+    model: "/workspace/shared_assets/models/Eco-Tech/GLM-5.1-w4a8"
+    envs:
+      <<: *env_common
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --tensor-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --max-num-seqs
+      - "8"
+      - --max-model-len
+      - "8192"
+      - --max-num-batched-tokens
+      - "4096"
+      - --trust-remote-code
+      - --gpu-memory-utilization
+      - "0.95"
+      - --quantization
+      - ascend
+      - --no-enable-prefix-caching
+      - --enforce-eager

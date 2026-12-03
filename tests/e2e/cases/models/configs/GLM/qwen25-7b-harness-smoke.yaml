@@ -1,0 +1,51 @@
+# ============================================================
+# T4 N3b-2 HARNESS SMOKE ONLY - not a GLM case, not registered anywhere.
+#
+# Purpose: prove the MRV1/MRV2 dual-run orchestration (log gate -> collect ->
+# compare -> manifest) works on this real 8x910B3 host. The GLM-5.1 w4a8
+# checkpoint cannot run on this host's CANN 9.2.1 (two independent gaps:
+# aclnnAddRmsNormBias missing from libopapi.so, and aclnnQuantMatmulWeightNz
+# hitting a fixed ~9.2 min AiCore timeout in profile_run, batch-size
+# independent). A small dense bf16 model avoids both.
+#
+# EVIDENCE SCOPE: this run ONLY demonstrates the harness end to end. It is
+# NOT GLM-5 data, NOT MRV1-vs-MRV2 accuracy for GLM, and NOT usable for any
+# performance/throughput conclusion.
+# ============================================================
+env_common: &env_common
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  OMP_PROC_BIND: false
+  OMP_NUM_THREADS: 1
+  HCCL_BUFFSIZE: 200
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  VLLM_USE_MODELSCOPE: false
+  VLLM_ENGINE_READY_TIMEOUT_S: 900
+  VLLM_RPC_TIMEOUT: 300
+  SERVER_PORT: DEFAULT_PORT
+
+test_cases:
+  - name: "qwen2.5-7b-harness-smoke"
+    model: "/workspace/shared_assets/models/Qwen/Qwen2.5-7B"
+    envs:
+      <<: *env_common
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --tensor-parallel-size
+      - "1"
+      - --seed
+      - "1024"
+      - --max-num-seqs
+      - "4"
+      - --max-model-len
+      - "2048"
+      - --max-num-batched-tokens
+      - "1024"
+      - --trust-remote-code
+      - --gpu-memory-utilization
+      - "0.9"
+      - --enforce-eager
+      - --no-enable-prefix-caching
