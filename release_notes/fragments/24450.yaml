@@ -1,0 +1,9 @@
+pr: 24450
+entries:
+  - category: feature
+    text: >-
+      Added an experimental fused W8A8 MegaMoE prefill backend for Ascend 950,
+      selected with additional_config.megamoe_backend="deepinfer" and requiring
+      a separately built, patched DeepGEMM-Ascend dependency. CANN remains the
+      default; deployment instructions describe the dependency build and JIT
+      requirements.
