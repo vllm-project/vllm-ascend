@@ -954,7 +954,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     for name in (
         "maybe_save_kv_layer_to_connector",
         "wait_for_kv_layer_from_connector",
-        "record_attention_compute_start",
     ):
         monkeypatch.setattr(projection_module, name, MagicMock())
     layer = SimpleNamespace(

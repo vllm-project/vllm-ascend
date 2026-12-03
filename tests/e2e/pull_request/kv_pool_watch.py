@@ -13,6 +13,7 @@ import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from statistics import fmean
 from typing import Any
 
 import regex as re
@@ -401,6 +402,7 @@ AB_WARMUP_ROUNDS = 2
 AB_WARMUP_REQUESTS = 2
 AB_CONCURRENCY = 16
 AB_DISCARD_WAVES = 3
+AB_TRIMMED_DISCARD_WAVES = 2
 AB_TIMED_WAVES = 5
 AB_WAVES = AB_DISCARD_WAVES + AB_TIMED_WAVES
 AB_TIMED_REQUESTS = AB_CONCURRENCY * AB_TIMED_WAVES
@@ -485,8 +487,9 @@ def _collect_perf(
     seed_concurrency: bool = False,
     probe_hits: dict[str, int] | None = None,
     pool_leg: bool = False,
+    trim_waves: bool = False,
 ) -> float:
-    """Return input throughput for the last 80 of 128 requests at concurrency 16."""
+    """Measure input throughput over the timed waves at concurrency 16."""
     prompt, _ = build_pool_prompts(prompt_tokens)
     if seed_concurrency:
         # Hybrid align only: seed the tail block at the target concurrency so
@@ -511,9 +514,11 @@ def _collect_perf(
             probe_hits["hits"] = int(_prefix_cache_hits(runner) - before_local)
 
     timed_hits: list[float] = []
+    timed_throughputs: list[float] = []
     elapsed = 0.0
+    discard_waves = AB_TRIMMED_DISCARD_WAVES if trim_waves else AB_DISCARD_WAVES
     for wave in range(1, AB_WAVES + 1):
-        timed = wave > AB_DISCARD_WAVES
+        timed = wave > discard_waves
         if reset_local_cache:
             # Reset before every wave: the previous wave fills the scheduler-
             # local cache with this prompt, so a single pre-loop reset would
@@ -524,25 +529,27 @@ def _collect_perf(
         wave_begin = time.perf_counter()
         runner.generate_greedy([prompt] * AB_CONCURRENCY, 1)
         wave_elapsed = time.perf_counter() - wave_begin
+        wave_throughput = AB_CONCURRENCY * prompt_tokens / wave_elapsed
         if timed:
             elapsed += wave_elapsed
+            timed_throughputs.append(wave_throughput)
         hit_text = ""
         if before_wave is not None:
             wave_hit = before_wave.delta_hits(snapshot_metrics(runner))
-            if timed:
+            # Keep the cache-hit checks on their original five waves.
+            if wave > AB_DISCARD_WAVES:
                 timed_hits.append(wave_hit)
             hit_text = f" external_hits={int(wave_hit)}"
         print(
             f"[kv_pool_perf] wave={wave}/{AB_WAVES} timed={int(timed)} "
             f"elapsed={wave_elapsed:.3f}s "
-            f"throughput={AB_CONCURRENCY * prompt_tokens / wave_elapsed:.1f} tok/s"
+            f"throughput={wave_throughput:.1f} tok/s"
             f"{hit_text}",
             flush=True,
         )
 
     if timed_hits:
-        # Only timed waves gate. The discarded first wave may legitimately have
-        # fewer hits while pool writes are still in flight.
+        # Early waves may have fewer hits while pool writes are still in flight.
         assert all(hits > 0 for hits in timed_hits), (
             f"PERF_NO_EXTERNAL_HIT: a timed wave got no external hit (per-wave={timed_hits})"
         )
@@ -551,6 +558,8 @@ def _collect_perf(
             f"(per-wave={timed_hits}); throughput is not pool-only"
         )
 
+    if trim_waves:
+        return fmean(sorted(timed_throughputs)[1:-1])
     return AB_TIMED_REQUESTS * prompt_tokens / elapsed
 
 
@@ -650,6 +659,7 @@ def run_pool_ab(
     gate: bool = True,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
+    trim_perf_waves: bool = False,
 ) -> PoolABReport:
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
@@ -685,6 +695,7 @@ def run_pool_ab(
                     seed_concurrency=perf_seed_concurrency,
                     probe_hits=probe if perf_assert_equal_hits else None,
                     pool_leg=use_pool,
+                    trim_waves=trim_perf_waves,
                 )
                 perf_probe[leg] = probe
                 if perf_assert_equal_hits:
