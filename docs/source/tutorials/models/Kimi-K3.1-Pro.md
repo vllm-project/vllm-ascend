@@ -2195,9 +2195,9 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 This high-throughput PD configuration uses one four-host Prefill instance and one eight-host Decode instance on 950DT Products, with eight NPUs per host and twelve model hosts in total. Prefill follows the 1M configuration in [Section 5.2](#52-long-context): **DP1 / PP4 / PCP8 / DCP8 / TP1**, with layer partition `24,24,24,21`. Decode uses **DP64 / TP1 / EP64 / DCP1 / PCP1 / PP1**, with eight local DP ranks per host. Its seven `finegrained_tp_config` components use local TP8 across each host's DP ranks; the standard `--tensor-parallel-size` remains `1`.
 
-Prefill retains `--max-model-len 1048576` from the 1M template. The high-throughput Decode profile uses `--max-model-len 143360`, so the total input and output length of requests through the Proxy must fit within that Decode limit.
+Both Prefill and Decode use `--max-model-len 1048576` for 1M context. This limit includes input and output tokens; reserve space for the generated response.
 
-Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Sections 3 and 4](#3-prerequisites). This Decode configuration receives KV through `MooncakeConnectorV2` and uses `PreemptOffloadConnector` with the recompute scheduler, following the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp). The example reserves 16 GiB of CPU offload memory per rank, or 128 GiB per host. Allow for that capacity in host memory and container shared memory; for example, use `--shm-size=256g` in the 950DT Docker command in [Section 4.1](#41-docker-image-installation). See the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for sizing.
+Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Sections 3 and 4](#3-prerequisites). This Decode configuration receives KV through `MooncakeConnectorV2` and uses `PreemptOffloadConnector` with the recompute scheduler, following the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp). See the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for host memory and container shared-memory sizing.
 
 #### 5.4.1 Create the Engine Templates {: #541-create-the-engine-templates}
 
@@ -2396,7 +2396,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --allowed-local-media-path / \
         --trust-remote-code \
         --max-num-seqs 8 \
-        --max-model-len 143360 \
+        --max-model-len 1048576 \
         --max-num-batched-tokens 128 \
         --kv-cache-memory-bytes 35433480192 \
         --gpu-memory-utilization 0.93 \
@@ -2462,10 +2462,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
                     },
                     {
                         "kv_connector": "PreemptOffloadConnector",
-                        "kv_role": "kv_consumer",
-                        "kv_connector_extra_config": {
-                            "cpu_bytes_to_use_per_rank": 17179869184
-                        }
+                        "kv_role": "kv_consumer"
                     }
                 ]
             }
