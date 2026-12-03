@@ -221,7 +221,6 @@ __aicore__ inline bool TryPivotReuse(__gm__ uint8_t *query, __gm__ uint8_t *key,
             base += count;
             rowStart = end;
         }
-        PipeBarrier<PIPE_ALL>();
         SyncAll();
         CrossCoreSetFlag<2, PIPE_MTE3>(PIVOT_READY_EVENT);
         pipe.Reset();
@@ -238,7 +237,6 @@ __aicore__ inline bool TryPivotReuse(__gm__ uint8_t *query, __gm__ uint8_t *key,
 
     if ASCEND_IS_AIV {
         // LD may finish on another core. Publish every complete top-k before expansion.
-        PipeBarrier<PIPE_ALL>();
         SyncAll();
         pipe.Reset();
         TBuf<TPosition::VECCALC> resultBuf;

@@ -30,8 +30,8 @@ struct PivotGeometry {
     uint32_t groupSize;
     uint32_t dense;
 
-    LI_PIVOT_INLINE PivotGeometry(uint32_t rowCount, uint32_t keyCount, uint32_t groupSize)
-        : rows(rowCount), groupSize(groupSize), dense(0)
+    LI_PIVOT_INLINE PivotGeometry(uint32_t rowCount, uint32_t keyCount, uint32_t groupWidth)
+        : rows(rowCount), groupSize(groupWidth), dense(0)
     {
         if (keyCount >= rows && keyCount - rows < 4095) {
             const uint32_t boundary = (4095 - (keyCount - rows) + groupSize - 1) / groupSize * groupSize;

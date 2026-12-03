@@ -191,7 +191,6 @@ __aicore__ inline void RunGroupedCoarse(__gm__ uint8_t *query, __gm__ uint8_t *k
             DataCopyPad(proxyLengths[row], meta, {1, sizeof(int32_t), 0, 0});
             SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
         }
-        PipeBarrier<PIPE_ALL>();
         SyncAll();
         CrossCoreSetFlag<2, PIPE_MTE3>(PIVOT_READY_EVENT);
         pipe.Reset();
@@ -210,7 +209,6 @@ __aicore__ inline void RunGroupedCoarse(__gm__ uint8_t *query, __gm__ uint8_t *k
     backend.Process();
 
     if ASCEND_IS_AIV {
-        PipeBarrier<PIPE_ALL>();
         SyncAll();
         pipe.Reset();
         TBuf<TPosition::VECCALC> idsBuf, scratchBuf, lengthBuf;

@@ -899,7 +899,6 @@ __aicore__ inline void PivotCoarseSelectKernel<LIT>::ProcessSplitCoarsePairs()
         if (count[vectorLane] != 0) {
             vectorService.StorePairedPartial();
         }
-        PipeBarrier<PIPE_ALL>();
         SyncAll();
         vectorService.FreeEventID();
         if (part == 0 && chunk[vectorLane] != 0) {

@@ -696,13 +696,13 @@ ge::graphStatus PivotCoarseSelectInfoParser::ValidateInputShapesMatch()
     // -----------------------check sparse_count-------------------
     OP_CHECK_IF((opParamInfo_.attenOut.shape->GetStorageShape().GetDim(outN2Dim + 1) != *opParamInfo_.sparseCount),
                OP_LOGE(opName_, "output sparse_indices shape last dim must be same as attr sparse_count,"
-                       "but now they are %u, %ld respectively.", *opParamInfo_.sparseCount,
+                       "but now they are %d, %ld respectively.", *opParamInfo_.sparseCount,
                        opParamInfo_.attenOut.shape->GetStorageShape().GetDim(outN2Dim + 1)),
                return ge::GRAPH_FAILED);
     OP_CHECK_IF((opParamInfo_.valuesOut.shape->GetStorageShape().GetDim(outN2Dim + 1) != *opParamInfo_.sparseCount &&
                 (*opParamInfo_.returnValue)),
                OP_LOGE(opName_, "output sparse_values shape last dim must be same as attr sparse_count,"
-                       "but now they are %u, %ld respectively.", *opParamInfo_.sparseCount,
+                       "but now they are %d, %ld respectively.", *opParamInfo_.sparseCount,
                        opParamInfo_.valuesOut.shape->GetStorageShape().GetDim(outN2Dim + 1)),
                return ge::GRAPH_FAILED);
 

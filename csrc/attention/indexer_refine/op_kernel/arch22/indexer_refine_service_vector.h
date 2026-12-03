@@ -299,7 +299,7 @@ __aicore__ __attribute__((noinline)) void IndexerRefineServiceVector<LIT>::Proce
     LocalTensor<float> reduceOutBuff = reduceOutBuf_.Get<float>();
     LocalTensor<float> brcBuf = brcBuf_.Get<float>();
 
-    int32_t cuS2LenChunk = cuBaseS2Idx + s2BaseSize_ >= info.actS2Size ? info.actS2Size - cuBaseS2Idx
+    const int32_t cuS2Len = cuBaseS2Idx + s2BaseSize_ >= info.actS2Size ? info.actS2Size - cuBaseS2Idx
                                                                        : s2BaseSize_;
     if (candsLoadedBIdx_ != static_cast<int32_t>(info.bIdx) ||
                candsLoadedS2Idx_ != cuBaseS2Idx) {
@@ -320,7 +320,7 @@ __aicore__ __attribute__((noinline)) void IndexerRefineServiceVector<LIT>::Proce
         LocalTensor<int32_t> candsFullUb = candsFullBuf_.Get<int32_t>();
         // Level2 DataCopy count 单位为元素;count 按 8(int32=32B)对齐(部分尾块,读入同行的
 
-        int32_t chunkAligned = static_cast<int32_t>(IndexerRefineCommon::Align<uint32_t>(cuS2LenChunk, 8));
+        int32_t chunkAligned = static_cast<int32_t>(IndexerRefineCommon::Align<uint32_t>(cuS2Len, 8));
         AscendC::DataCopy(candsFullUb,
                           candidatesGm_[info.bIdx * constInfo_.kSeqSize + cuBaseS2Idx], chunkAligned);
         AscendC::PipeBarrier<PIPE_MTE2>();
@@ -330,8 +330,6 @@ __aicore__ __attribute__((noinline)) void IndexerRefineServiceVector<LIT>::Proce
 
     uint32_t ldS1Offset = (blockId_ % 2 == 0) ? s1BaseSize_ / 2 - cuS1ProcNumPerAiv : 0;
     for (int innerS1Idx = 0; innerS1Idx < cuS1ProcNumPerAiv; innerS1Idx++) {
-        int32_t cuS2Len =
-            (cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq ? cuRealAcSeq - cuBaseS2Idx : s2BaseSize_);
         int32_t cuS1Idx = cuS1BeginIdxPerAiv + innerS1Idx;
         if (cuRealAcSeq > 0 && cuS2Len > 0) {
             int32_t cuS2LenVecAlign = CeilDiv(cuS2Len, s2BaseSize_) * s2BaseSize_;
@@ -429,13 +427,11 @@ __aicore__ __attribute__((noinline)) void IndexerRefineServiceVector<LIT>::Proce
                 Duplicate(sMask, static_cast<int32_t>(0), cuS2Len);
                 PipeBarrier<PIPE_V>();
             }
-            Adds(sTmp, sMask, static_cast<int32_t>(0), cuS2Len);
-            PipeBarrier<PIPE_V>();
 
             Adds(sScr, reduceOutInner.template ReinterpretCast<int32_t>(),
                  static_cast<int32_t>(-IndexerRefineServiceVec::NEG_INF), cuS2Len);
             PipeBarrier<PIPE_V>();
-            Mul(sScr, sScr, sTmp, cuS2Len);
+            Mul(sScr, sScr, sMask, cuS2Len);
             PipeBarrier<PIPE_V>();
             Adds(scoreI32, sScr, IndexerRefineServiceVec::NEG_INF, cuS2Len);
             PipeBarrier<PIPE_V>();
@@ -633,7 +629,6 @@ __aicore__ inline void IndexerRefineServiceVector<LIT>::MergeSplitRows()
         while (needFd == 1) {
             wsOffset = tmpCubeId * s1BaseSize_ * 2 * 2 * BASE_TOPK +
                        innerS1Idx * 2 * 2 * BASE_TOPK;
-            SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
             SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
             DataCopyPad(curValueIdxUb[valueOffset], vec1ResGm[wsOffset],
                         {1, static_cast<uint16_t>(2 * BASE_TOPK * sizeof(int32_t)), 0, 0}, {true, 0, 0, 0});
@@ -660,6 +655,8 @@ __aicore__ inline void IndexerRefineServiceVector<LIT>::MergeSplitRows()
                 PipeBarrier<PIPE_V>();
                 DataCopy(curValueIdxUb, tmpUb, 2 * BASE_TOPK);
                 PipeBarrier<PIPE_V>();
+                // 归并读完四路后，才允许下一批搬入覆盖旧槽位。
+                SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
                 acc_list_num = 1;
                 valueOffset = 2 * BASE_TOPK;
             }

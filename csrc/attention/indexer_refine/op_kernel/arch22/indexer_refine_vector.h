@@ -98,6 +98,8 @@ __aicore__ inline void DoScale(const LocalTensor<float> &reduceCacheBuf, LocalTe
     }
 
     if (outerGidx != 0) {
+        // 自动同步关闭，累加前需等待本轮乘法完成。
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(reduceCacheBuf, mmOutUb, reduceCacheBuf, groupInner * s2Inner);
     }
 }
@@ -115,6 +117,8 @@ __aicore__ inline uint64_t FindNearestPower2(uint64_t value)
 __aicore__ inline void DoReduce(const LocalTensor<float> &srcTensor, LocalTensor<float> &dstTensor, int32_t rNum,
                                 int32_t aNum)
 {
+    // 等待最后一轮 DoScale 的乘法或累加，后续各级只等待真实归约依赖。
+    AscendC::PipeBarrier<PIPE_V>();
     if (rNum == 1) {
         AscendC::Adds<float>(dstTensor, srcTensor, 0, aNum);
         return;
@@ -124,11 +128,13 @@ __aicore__ inline void DoReduce(const LocalTensor<float> &srcTensor, LocalTensor
     uint32_t dichotomizeAddDiffSize = rNum - dichotomizeAddPow;
     if (dichotomizeAddDiffSize != 0) {
         AscendC::Add(srcTensor, srcTensor, srcTensor[dichotomizeAddPow * aNum], dichotomizeAddDiffSize * aNum);
+        AscendC::PipeBarrier<PIPE_V>();
     }
     int32_t nowRows = dichotomizeAddPow;
     while (nowRows > CONST_TWO) {
         nowRows = nowRows / CONST_TWO;
         AscendC::Add(srcTensor, srcTensor, srcTensor[nowRows * aNum], nowRows * aNum);
+        AscendC::PipeBarrier<PIPE_V>();
     }
     AscendC::Add(dstTensor, srcTensor, srcTensor[aNum], aNum);
 }
@@ -214,9 +220,8 @@ __aicore__ inline void SortAll(LocalTensor<float> &src, LocalTensor<float> &tmp,
         AscendC::PipeBarrier<PIPE_V>();
     }
     if (i % CONST_TWO == 0) {
-        AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::DataCopy(src, tmp, logitsNum * VALUE_AND_INDEX_NUM);
-        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 }
 
@@ -246,9 +251,8 @@ __aicore__ inline void MergeSort(const LocalTensor<float> &mrgDst, int32_t mrgDs
         AscendC::MrgSort<float>(tmpTensor, srcList, params);
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::DataCopy(mrgDst, tmpTensor, mrgDstNum * VALUE_AND_INDEX_NUM);
-        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        AscendC::PipeBarrier<PIPE_V>();
     } else {
         int64_t unitElements = 1024;
         int64_t segNum = mrgDstNum / unitElements;

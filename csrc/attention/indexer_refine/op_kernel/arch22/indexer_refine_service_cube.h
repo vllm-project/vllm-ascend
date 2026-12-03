@@ -46,6 +46,7 @@ public:
     static constexpr uint32_t KEY_MTE1_MTE2_EVENT = EVENT_ID2;
     static constexpr uint32_t QUERY_MTE1_MTE2_EVENT = EVENT_ID5;
     static constexpr uint32_t M_MTE1_EVENT = EVENT_ID3;
+    static constexpr uint32_t QUERY_RELEASE_EVENT = EVENT_ID5;
 
     static constexpr uint32_t MTE2_MTE1_EVENT = EVENT_ID2;
     static constexpr uint32_t MTE1_M_EVENT = EVENT_ID2;
@@ -64,13 +65,15 @@ public:
     static constexpr uint64_t L0C_BUFFER_OFFSET = M_BASIC_BLOCK_L0 * S2_BASIC_BLOCK_L0;
 
 protected:
+    template <bool QUERY_RESIDENT>
+    __aicore__ inline void ComputeMm1Impl(const IndexerRefineCommon::RunInfo &runInfo);
     __aicore__ inline void Fixp(uint64_t s1gGmOffset, uint64_t s2GmOffset, uint64_t s1gL0RealSize,
                                 uint64_t s2L0RealSize, const IndexerRefineCommon::RunInfo &runInfo);
-    __aicore__ inline void ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize, const IndexerRefineCommon::RunInfo &runInfo);
+    __aicore__ inline void ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize, uint64_t querySlot, const IndexerRefineCommon::RunInfo &runInfo);
     __aicore__ inline void LoadKeyToL0b(uint64_t s2L0Offset, uint64_t s2L1RealSize, uint64_t s2L0RealSize,
                                         const IndexerRefineCommon::RunInfo &runInfo);
     __aicore__ inline void LoadQueryToL0a(uint64_t s1gL1Offset, uint64_t s1gL0Offset, uint64_t s1gL1RealSize,
-                                          uint64_t s1gL0RealSize, const IndexerRefineCommon::RunInfo &runInfo);
+                                          uint64_t s1gL0RealSize, uint64_t querySlot, const IndexerRefineCommon::RunInfo &runInfo);
     __aicore__ inline void QueryNd2Nz(uint64_t s1gL1RealSize, uint64_t s1gL1Offset, const IndexerRefineCommon::RunInfo &runInfo);
     __aicore__ inline void KeyNd2NzForPA(uint64_t s2L1RealSize, uint64_t s2GmOffset, const IndexerRefineCommon::RunInfo &runInfo);
 
@@ -138,6 +141,19 @@ IndexerRefineServiceCube<LIT>::InitMm1GlobalTensor(const GlobalTensor<Q_T> &quer
 template <typename LIT>
 __aicore__ inline void IndexerRefineServiceCube<LIT>::ComputeMm1(const IndexerRefineCommon::RunInfo &runInfo)
 {
+    if (runInfo.actMBaseSize <= M_BASIC_BLOCK_L0 &&
+        runInfo.actualSingleProcessSInnerSize > S2_BASIC_BLOCK_L0) {
+        ComputeMm1Impl<true>(runInfo);
+    } else {
+        ComputeMm1Impl<false>(runInfo);
+    }
+}
+
+template <typename LIT>
+template <bool QUERY_RESIDENT>
+__aicore__ inline void IndexerRefineServiceCube<LIT>::ComputeMm1Impl(const IndexerRefineCommon::RunInfo &runInfo)
+{
+    const uint64_t residentQuerySlot = l0BufIdx_ % L0_BUF_NUM;
     uint64_t s1gProcessSize = runInfo.actMBaseSize;
     uint64_t s2ProcessSize = runInfo.actualSingleProcessSInnerSize;
     for (uint64_t s2GmOffset = 0; s2GmOffset < s2ProcessSize; s2GmOffset += S2_BASIC_BLOCK) {
@@ -171,13 +187,16 @@ __aicore__ inline void IndexerRefineServiceCube<LIT>::ComputeMm1(const IndexerRe
                     WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0_BUF_NUM);
                     uint64_t s1gL0RealSize =
                         s1gL1Offset + M_BASIC_BLOCK_L0 > s1gL1RealSize ? s1gL1RealSize - s1gL1Offset : M_BASIC_BLOCK_L0;
-                    LoadQueryToL0a(s1gGmOffset, s1gL1Offset, s1gL1RealSize, s1gL0RealSize, runInfo);
+                    const uint64_t querySlot = QUERY_RESIDENT ? residentQuerySlot : l0BufIdx_ % L0_BUF_NUM;
+                    if (!QUERY_RESIDENT || (s2GmOffset == 0 && s2L1Offset == 0)) {
+                        LoadQueryToL0a(s1gGmOffset, s1gL1Offset, s1gL1RealSize, s1gL0RealSize, querySlot, runInfo);
+                    }
                     LoadKeyToL0b(s2L1Offset, s2L1RealSize, s2L0RealSize, runInfo);
 
                     SetFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
                     WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
 
-                    ComuteL0c(s1gL0RealSize, s2L0RealSize, runInfo);
+                    ComuteL0c(s1gL0RealSize, s2L0RealSize, querySlot, runInfo);
 
                     SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0_BUF_NUM);
 
@@ -193,6 +212,11 @@ __aicore__ inline void IndexerRefineServiceCube<LIT>::ComputeMm1(const IndexerRe
         SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
         keyL1BufIdx_++;
     }
+    if constexpr (QUERY_RESIDENT) {
+        // Query 的生命周期跨越全部 Key tile，单独等待最后一次 Mmad 读完。
+        SetFlag<HardEvent::M_MTE1>(QUERY_RELEASE_EVENT);
+        WaitFlag<HardEvent::M_MTE1>(QUERY_RELEASE_EVENT);
+    }
 }
 
 template <typename LIT>
@@ -200,15 +224,6 @@ __aicore__ inline void IndexerRefineServiceCube<LIT>::KeyNd2NzForPA(uint64_t s2L
                                                      const IndexerRefineCommon::RunInfo &runInfo)
 {
     uint64_t keyBufBase = (keyL1BufIdx_ % KEY_BUF_NUM) * KEY_BUFFER_OFFSET;
-    uint32_t blkSize = constInfo_.kCacheBlockSize;
-    uint32_t blkShift = 0;
-    bool blkPow2 = (blkSize != 0U) && ((blkSize & (blkSize - 1U)) == 0U);
-    if (blkPow2) {
-        while ((1U << blkShift) < blkSize) {
-            blkShift++;
-        }
-    }
-    uint32_t blkMask = blkSize - 1U;
     for (uint64_t half = 0; half < 2; half++) {
         uint64_t rowBegin = (half == 0) ? 0 : S2_BASIC_BLOCK_L0;
         uint64_t rowEnd = (half == 0) ? (s2L1RealSize < S2_BASIC_BLOCK_L0 ? s2L1RealSize : S2_BASIC_BLOCK_L0)
@@ -266,7 +281,7 @@ __aicore__ inline void IndexerRefineServiceCube<LIT>::QueryNd2Nz(uint64_t s1gL1R
 template <typename LIT>
 __aicore__ inline void IndexerRefineServiceCube<LIT>::LoadQueryToL0a(uint64_t s1gGmOffset,
                                                      uint64_t s1gL1Offset, uint64_t s1gL1RealSize,
-                                                     uint64_t s1gL0RealSize, const IndexerRefineCommon::RunInfo &runInfo)
+                                                     uint64_t s1gL0RealSize, uint64_t querySlot, const IndexerRefineCommon::RunInfo &runInfo)
 {
     LoadData3DParamsV2<Q_T> loadData3DParams;
 
@@ -294,7 +309,7 @@ __aicore__ inline void IndexerRefineServiceCube<LIT>::LoadQueryToL0a(uint64_t s1
     loadData3DParams.enTranspose = 0;
     loadData3DParams.fMatrixCtrl = 0;
 
-    LoadData<Q_T, LOAD3DV2_CONFIG>(queryL0_[(l0BufIdx_ % L0_BUF_NUM) * L0AB_BUFFER_OFFSET],
+    LoadData<Q_T, LOAD3DV2_CONFIG>(queryL0_[querySlot * L0AB_BUFFER_OFFSET],
                                    queryL1_[(queryL1Mte1BufIdx_ % QUERY_BUF_NUM) * QUERY_BUFFER_OFFSET],
                                    loadData3DParams);
 }
@@ -316,7 +331,7 @@ __aicore__ inline void IndexerRefineServiceCube<LIT>::LoadKeyToL0b(uint64_t s2L1
 }
 
 template <typename LIT>
-__aicore__ inline void IndexerRefineServiceCube<LIT>::ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize,
+__aicore__ inline void IndexerRefineServiceCube<LIT>::ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize, uint64_t querySlot,
                                                 const IndexerRefineCommon::RunInfo &runInfo)
 {
     MmadParams mmadParams;
@@ -326,7 +341,7 @@ __aicore__ inline void IndexerRefineServiceCube<LIT>::ComuteL0c(uint64_t s1gL0Re
     mmadParams.cmatrixInitVal = true;
     mmadParams.cmatrixSource = false;
     mmadParams.unitFlag = 0b11;
-    Mmad(cL0_[(l0BufIdx_ % L0_BUF_NUM) * L0C_BUFFER_OFFSET], queryL0_[(l0BufIdx_ % L0_BUF_NUM) * L0AB_BUFFER_OFFSET],
+    Mmad(cL0_[(l0BufIdx_ % L0_BUF_NUM) * L0C_BUFFER_OFFSET], queryL0_[querySlot * L0AB_BUFFER_OFFSET],
          keyL0_[(l0BufIdx_ % L0_BUF_NUM) * L0AB_BUFFER_OFFSET], mmadParams);
     if ((mmadParams.m / 16) * (mmadParams.n / 16) < 10) {
         PipeBarrier<PIPE_M>();
