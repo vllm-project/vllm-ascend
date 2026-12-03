@@ -73,6 +73,21 @@ def test_prepare_skips_attention_without_qk_norm(monkeypatch):
     assert fusion.prepare_qknorm_rope_fusion(SimpleNamespace(qk_norm=False)) is None
 
 
+@pytest.mark.parametrize("has_config, sequence_parallel", [(False, False), (True, True), (True, False)])
+def test_qwen3_mtp_requires_config_without_sequence_parallel(monkeypatch, has_config, sequence_parallel):
+    _enable_fusion(monkeypatch)
+    _, _, q_norm, k_norm, rope, q_size, kv_size = _inputs()
+    rope.use_mtp = True
+    layer = SimpleNamespace(q_norm=q_norm, k_norm=k_norm, rotary_emb=rope, q_size=q_size, kv_size=kv_size, head_dim=128)
+    config = object() if has_config else None
+    monkeypatch.setattr(fusion, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(fusion, "enable_sp", lambda _: sequence_parallel)
+
+    state = fusion.prepare_qknorm_rope_fusion(layer)
+
+    assert (state is not None) == (has_config and not sequence_parallel)
+
+
 def test_forward_uses_prepared_state_after_weights_change(monkeypatch):
     _enable_fusion(monkeypatch)
     kernel = Mock(return_value=(object(), object(), object()))
