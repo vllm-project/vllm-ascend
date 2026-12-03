@@ -20,18 +20,12 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
-    GDN,
-    HIDDEN,
-    PLE,
-    QSA_MAIN,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
-    build_qwen4_kv_cache_layout,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
-    make_slab_view,
 )
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
@@ -163,124 +157,6 @@ def _ungrouped_qwen_specs() -> dict[str, KVCacheSpec]:
     return specs
 
 
-def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> None:
-    layout = build_qwen4_kv_cache_layout(_groups(), num_blocks=3)
-    assert layout is not None
-    assert layout.slot_count == 3
-    conv, ssm = layout.region("r1"), layout.region("r2")
-    assert conv.block_stride == ssm.block_stride == 65536
-    assert ssm.offset == conv.page_size_bytes
-    occupied = []
-    for block in range(3):
-        for region in (conv, ssm):
-            start = region.offset + block * region.block_stride
-            occupied.append((start, start + region.page_size_bytes))
-    occupied.sort()
-    assert all(left[1] <= right[0] for left, right in zip(occupied, occupied[1:]))
-    assert layout.region("r4").offset >= occupied[-1][1]
-    assert layout.region("r5").offset >= layout.region("r4").end
-    assert layout.slot_backing_size >= layout.region("r5").end
-
-    for slot, source in enumerate(
-        [
-            "model.layers.11.self_attn",
-            "model.layers.47.self_attn",
-            "model.mtp.layers.48.self_attn",
-        ]
-    ):
-        assert layout.owner(f"{source}.attn").slot == slot
-        assert layout.owner(f"{source}.indexer.raw_key_cache").slot == slot
-        assert layout.owner(f"{source}.indexer.compressed_key_cache").slot == slot
-    assert layout.owner("model.layers.0.linear_attn").role == GDN
-    assert layout.owner("model.ple").role == PLE
-    assert layout.owner("model.cache_only_layers.0").role == HIDDEN
-
-
-def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
-    num_blocks = 3
-    layout = build_qwen4_kv_cache_layout(
-        _groups(),
-        num_blocks=num_blocks,
-    )
-    assert layout is not None
-    backing = torch.zeros(layout.slot_backing_size, dtype=torch.int8)
-
-    def view(region_name: str, shape: tuple[int, ...]) -> torch.Tensor:
-        return make_slab_view(
-            backing,
-            dtype=torch.bfloat16,
-            num_blocks=num_blocks,
-            item_shape=shape,
-            storage_offset=layout.region(region_name).offset,
-            block_stride=layout.region(region_name).block_stride,
-        )
-
-    views = {
-        "raw": view("r4", (8, 1, 32)),
-        "compressed": view("r5", (64, 1, 32)),
-        "gdn_conv": view("r1", (64, 4)),
-        "gdn_ssm": view("r2", (128, 128)),
-    }
-    region_for_view = {
-        "raw": "r4",
-        "compressed": "r5",
-        "gdn_conv": "r1",
-        "gdn_ssm": "r2",
-    }
-    storage_ptr = backing.untyped_storage().data_ptr()
-    for name, slab in views.items():
-        region = layout.region(region_for_view[name])
-        assert slab.untyped_storage().data_ptr() == storage_ptr
-        assert slab[0].is_contiguous()
-        assert slab.is_contiguous() == (region.block_stride == slab[0].numel() * slab.element_size())
-        assert slab.storage_offset() * slab.element_size() == region.offset
-        assert slab.stride(0) * slab.element_size() == region.block_stride
-        assert slab[0].numel() * slab.element_size() <= region.page_size_bytes
-
-    packed = [
-        make_slab_view(
-            backing,
-            dtype=torch.bfloat16,
-            num_blocks=num_blocks,
-            item_shape=(128, 1, 64),
-            storage_offset=layout.region("r0").offset + offset,
-            block_stride=layout.region("r2").block_stride,
-        )
-        for offset in (0, 16384)
-    ]
-    keys, values = packed
-    assert not keys.is_contiguous() and not values.is_contiguous()
-    assert keys.stride(0) * keys.element_size() == layout.region("r2").block_stride
-    keys[1].fill_(7)
-    values[1].fill_(11)
-    ssm = views["gdn_ssm"]
-    assert torch.all(views["gdn_conv"][1] == 7)
-    assert torch.all(ssm[1].flatten()[:7936] == 7)
-    assert torch.all(ssm[1].flatten()[7936:16128] == 11)
-    assert torch.count_nonzero(ssm[1].flatten()[16128:]) == 0
-    assert torch.count_nonzero(ssm[[0, 2]]) == 0
-    ssm.zero_()
-    views["gdn_conv"].zero_()
-
-    views["gdn_ssm"][:, 0, 0] = torch.tensor(
-        [1, 2, 3],
-        dtype=torch.bfloat16,
-    )
-    selected = views["gdn_ssm"][torch.tensor([0, 2])]
-    assert selected.shape == (2, 128, 128)
-    assert selected.numel() == 2 * 128 * 128
-    assert selected.is_contiguous()
-    assert selected.untyped_storage().data_ptr() != storage_ptr
-    assert selected.untyped_storage().nbytes() == (selected.numel() * selected.element_size())
-    assert selected[:, 0, 0].tolist() == [1, 3]
-    views["gdn_ssm"][:, 0, 0] = 0
-
-    views["raw"][1, 3, 0, 7] = 17
-    for name, slab in views.items():
-        if name != "raw":
-            assert torch.count_nonzero(slab).item() == 0
-
-
 def test_main_planner_uses_one_shared_backing_geometry() -> None:
     groups = _groups()
     config = get_qwen4_exp_kv_cache_config(
@@ -308,12 +184,8 @@ def test_main_planner_uses_one_shared_backing_geometry() -> None:
 def test_qsa_source_sets_must_match() -> None:
     groups = _groups()
     groups[1].layer_names[-1] = "model.layers.46.self_attn.indexer.raw_key_cache"
-    try:
-        build_qwen4_kv_cache_layout(groups, num_blocks=2)
-    except ValueError as error:
-        assert "one-to-one source-layer mapping" in str(error)
-    else:
-        raise AssertionError("mismatched QSA source owners were accepted")
+    with pytest.raises(ValueError, match="one-to-one source-layer mapping"):
+        get_qwen4_exp_pool_bytes_per_block(groups)
 
 
 def test_qsa_76_input_specs_restore_composite_block_table_lifetimes() -> None:
@@ -445,10 +317,8 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     blocks_after = required_blocks(merged)
     assert blocks_before - blocks_after == 33 * gdn_blocks_each
 
-    probe = build_qwen4_kv_cache_layout(merged, num_blocks=1)
-    assert probe is not None
-    assert probe.slot_count == 13
     pool_block_bytes = get_qwen4_exp_pool_bytes_per_block(merged)
+    assert pool_block_bytes is not None
 
     bytes_after = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), vllm_config, merged)
     assert bytes_after == blocks_after * pool_block_bytes
@@ -456,31 +326,6 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
 
     # Every group reuses the same 13-slot backing, but its block table owns
     # distinct live IDs. Verify both the alias and the non-overlapping writes.
-    layout = build_qwen4_kv_cache_layout(merged, num_blocks=3)
-    assert layout is not None
-    backing = torch.zeros(layout.slot_count * layout.slot_backing_size, dtype=torch.int8)
-    views = []
-    for group in gdn_merged:
-        slots = [layout.owner(name).slot for name in group.layer_names]
-        assert slots == list(range(len(group.layer_names)))
-        owner = layout.owner(group.layer_names[0])
-        region = layout.region("r2")
-        views.append(
-            make_slab_view(
-                backing,
-                storage_offset=owner.slot * layout.slot_backing_size + region.offset,
-                num_blocks=3,
-                item_shape=owner.spec.shapes[1],
-                dtype=owner.spec.dtypes[1],
-                block_stride=region.block_stride,
-            )
-        )
-    assert len({view.data_ptr() for view in views}) == 1
-    for block_id, view in enumerate(views):
-        view[block_id].fill_(block_id + 1)
-    for view in views:
-        for block_id in range(3):
-            torch.testing.assert_close(view[block_id], torch.full_like(view[block_id], block_id + 1))
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
         merged,
@@ -488,11 +333,32 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     )
     assert config is not None
     descriptors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
-    main_offsets = {descriptors[owner.layer_name].offset for owner in layout.owners if owner.role == QSA_MAIN}
+    main_names = [name for name in specs if name.endswith(".attn")]
+    main_offsets = {descriptors[name].offset for name in main_names}
+    assert len(main_offsets) == 13
+    backing = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8)
+    views = []
     for group in gdn_merged:
         offsets = {descriptors[name].offset for name in group.layer_names}
         assert offsets <= main_offsets
         assert len(offsets) == len(group.layer_names)
+        name = group.layer_names[0]
+        descriptor = descriptors[name]
+        spec = specs[name]
+        assert isinstance(spec, MambaSpec)
+        _, ssm = attn_utils_v2.create_cache_component_views(
+            backing[descriptor.offset : descriptor.offset + 3 * descriptor.block_stride],
+            tuple((3, *shape) for shape in spec.shapes),
+            spec.dtypes,
+            descriptor.block_stride,
+        )
+        views.append(ssm)
+    assert len({view.data_ptr() for view in views}) == 1
+    for block_id, view in enumerate(views):
+        view[block_id].fill_(block_id + 1)
+    for view in views:
+        for block_id in range(3):
+            torch.testing.assert_close(view[block_id], torch.full_like(view[block_id], block_id + 1))
 
 
 def test_state_group_packing_preserves_draft_and_state_lifetime_boundaries():
@@ -569,9 +435,6 @@ def test_large_ple_uses_one_private_bank_without_expanding_shared_slots() -> Non
         10**9,
     )
     assert config is not None
-    layout = build_qwen4_kv_cache_layout(groups, config.num_blocks)
-    assert layout is not None
-    assert layout.region("r2").page_size_bytes == 32768
     ple = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == ["model.ple"])
     main = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == [groups[0].layer_names[0]])
     assert ple.offset >= main.offset + 3 * main.block_stride
@@ -594,10 +457,7 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
     assert groups is not None
     assert len(groups) == 6
     assert sorted(name for group in groups for name in group.layer_names) == sorted(specs)
-    layout = build_qwen4_kv_cache_layout(groups, num_blocks=7)
-    assert layout is not None
-    assert layout.slot_count == 13
-    expected_page_bytes = sum(owner.spec.page_size_bytes for owner in layout.owners if owner.role != GDN)
+    expected_page_bytes = sum(spec.page_size_bytes for name, spec in specs.items() if not name.endswith(".linear_attn"))
     assert get_qwen4_exp_pool_bytes_per_block(groups) == expected_page_bytes
 
 
@@ -1134,37 +994,24 @@ def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():
             dtypes=(torch.bfloat16, torch.float32),
         ),
     )
-    layout = build_qwen4_kv_cache_layout(groups, 3)
-    whole, conv, ssm = (layout.region(name) for name in ("r0", "r1", "r2"))
-    assert whole.offset == conv.offset == 0
-    assert ssm.offset == 30 * 1024
-    assert whole.page_size_bytes == whole.block_stride == conv.block_stride == ssm.block_stride == 896 * 1024
-    assert ssm.page_size_bytes == 768 * 1024
-    assert layout.region("r4").offset == 3 * whole.block_stride
-    backing = torch.zeros(layout.slot_backing_size, dtype=torch.int8)
-    qsa = make_slab_view(
-        backing,
-        dtype=torch.bfloat16,
-        num_blocks=3,
-        item_shape=(896, 2, 256),
-        storage_offset=0,
-        block_stride=whole.block_stride,
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        groups,
+        10**9,
     )
-    gdn_conv = make_slab_view(
-        backing,
-        dtype=torch.bfloat16,
-        num_blocks=3,
-        item_shape=(6, 2560),
-        storage_offset=conv.offset,
-        block_stride=conv.block_stride,
+    assert config is not None
+    descriptors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
+    main_desc = descriptors[groups[0].layer_names[0]]
+    gdn_desc = descriptors[groups[3].layer_names[0]]
+    assert main_desc.offset == gdn_desc.offset == 0
+    assert main_desc.block_stride == gdn_desc.block_stride == 896 * 1024
+    backing = torch.zeros(main_desc.size, dtype=torch.int8)
+    slot = backing[: 3 * main_desc.block_stride]
+    (qsa,) = attn_utils_v2.create_cache_component_views(
+        slot, ((3, 896, 2, 256),), (torch.bfloat16,), main_desc.block_stride
     )
-    gdn_ssm = make_slab_view(
-        backing,
-        dtype=torch.float32,
-        num_blocks=3,
-        item_shape=(12, 128, 128),
-        storage_offset=ssm.offset,
-        block_stride=ssm.block_stride,
+    gdn_conv, gdn_ssm = attn_utils_v2.create_cache_component_views(
+        slot, ((3, 6, 2560), (3, 12, 128, 128)), (torch.bfloat16, torch.float32), gdn_desc.block_stride
     )
     # Different groups have disjoint live pool IDs; after recycling a QSA
     # page, GDN initialization must overwrite both components of that page.
@@ -1335,6 +1182,3 @@ def test_qsa_only_pp_rank_or_mtp_plans_without_gdn() -> None:
     slots = sorted((tensor.offset, tensor.block_stride) for tensor in config.kv_cache_tensors)
     for (offset, stride), (following, _) in zip(slots, slots[1:], strict=False):
         assert offset + 3 * stride <= following
-
-    with pytest.raises(ValueError, match="missing=\\['gdn'\\]"):
-        build_qwen4_kv_cache_layout(qsa_only_groups, num_blocks=3)

@@ -30,12 +30,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_kv_cache_specs,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
-    build_qwen4_kv_cache_layout,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
-    make_slab_view,
 )
 from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_SPEC_REUSE_RULES
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _groups():
@@ -123,7 +122,6 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
     native = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * cost)
     specs = get_layerwise_kv_cache_specs(native)
     original_windows = get_cache_views(native, specs)
-    native_layout = build_qwen4_kv_cache_layout(groups, native.num_blocks)
 
     probe_layout = plan_layerwise_cache_reuse(probe, runtime)
     layout = plan_layerwise_cache_reuse(native, runtime)
@@ -154,17 +152,12 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
     name = "model.layers.4.linear_attn"
     spec = specs[name]
     descriptor = next(tensor for tensor in worker_config.kv_cache_tensors if name in tensor.layers)
-    conv, ssm = [
-        make_slab_view(
-            raw[name],
-            dtype=dtype,
-            num_blocks=native.num_blocks,
-            item_shape=shape,
-            storage_offset=native_layout.region(region).offset - native_layout.region("r1").offset,
-            block_stride=descriptor.block_stride,
-        )
-        for shape, dtype, region in zip(spec.shapes, spec.dtypes, ("r1", "r2"), strict=True)
-    ]
+    conv, ssm = create_cache_component_views(
+        raw[name],
+        tuple((native.num_blocks, *shape) for shape in spec.shapes),
+        spec.dtypes,
+        descriptor.block_stride,
+    )
     conv.fill_(7)
     ssm.fill_(11)
     assert torch.all(conv == 7) and torch.all(ssm == 11)

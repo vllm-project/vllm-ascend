@@ -245,10 +245,13 @@ def test_mooncake_preserves_partial_get_errors():
 @pytest.mark.parametrize("backend_name", ["memcache", "mooncake"])
 def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
     """Restore actual shared-page views without touching another live owner."""
+    from types import SimpleNamespace
+
     import torch
     from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec, MLAAttentionSpec
 
-    from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout, make_slab_view
+    from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     main = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
     raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16)
@@ -263,37 +266,40 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
         KVCacheGroupSpec(["model.ple"], ple),
     ]
     blocks = 5
-    layout = build_qwen4_kv_cache_layout(groups, blocks)
-    private_offset = layout.slot_backing_size + 64
-    size = private_offset + blocks * 16 + 64
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(num_gpu_blocks_override=blocks, prefix_cache_retention_interval=None)
+        ),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    descriptors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
+    main_desc = descriptors["model.layers.0.self_attn.attn"]
+    raw_desc = descriptors["model.layers.0.self_attn.indexer.raw_key_cache"]
+    comp_desc = descriptors["model.layers.0.self_attn.indexer.compressed_key_cache"]
+    gdn_desc = descriptors["model.layers.1.linear_attn"]
+    ple_desc = descriptors["model.ple"]
+    assert main_desc.offset == gdn_desc.offset
+    assert main_desc.block_stride == gdn_desc.block_stride
+    size = config.kv_cache_tensors[0].size
     source, destination = (np.full(size, 90, dtype=np.uint8) for _ in range(2))
 
     def views(array):
         backing = torch.from_numpy(array)
 
-        def view(dtype, shape, offset, stride=None):
-            return make_slab_view(
-                backing,
-                dtype=dtype,
-                num_blocks=blocks,
-                item_shape=shape,
-                storage_offset=offset,
-                block_stride=stride,
-            )
+        def layer_views(descriptor, shapes, dtypes):
+            raw_slice = backing[descriptor.offset : descriptor.offset + blocks * descriptor.block_stride]
+            return create_cache_component_views(raw_slice, shapes, dtypes, descriptor.block_stride)
 
-        shared = layout.region("r0")
         return {
             0: [
-                view(torch.float16, (128, 1, 8), 0, shared.block_stride),
-                view(torch.float16, (128, 1, 8), 2048, shared.block_stride),
-                view(torch.float16, (32, 1, 4), layout.region("r5").offset),
+                *layer_views(main_desc, ((blocks, 128, 1, 8), (blocks, 128, 1, 8)), (torch.float16, torch.float16)),
+                *layer_views(comp_desc, ((blocks, 32, 1, 4),), (torch.float16,)),
             ],
-            1: [view(torch.float16, (8, 1, 4), layout.region("r4").offset)],
-            2: [
-                view(torch.float16, (2, 4), layout.region("r1").offset, shared.block_stride),
-                view(torch.float32, (4, 4), layout.region("r2").offset, shared.block_stride),
-            ],
-            3: [view(torch.float16, (2, 4), private_offset)],
+            1: layer_views(raw_desc, ((blocks, 8, 1, 4),), (torch.float16,)),
+            2: layer_views(gdn_desc, ((blocks, 2, 4), (blocks, 4, 4)), (torch.float16, torch.float32)),
+            3: layer_views(ple_desc, ((blocks, 2, 4),), (torch.float16,)),
         }
 
     source_views, target_views = views(source), views(destination)
