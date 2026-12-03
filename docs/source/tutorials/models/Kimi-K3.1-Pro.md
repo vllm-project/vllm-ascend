@@ -2182,11 +2182,9 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 #### 5.4.1 Create the Engine Templates {: #541-create-the-engine-templates}
 
-Choose unused HCCL base ports and Host socket port ranges for each role that do not conflict with the API, KV, master, or DP RPC ports. Both templates use `HCCL_NPU_SOCKET_PORT_RANGE=auto` to let the operating system assign NPU socket ports.
-
 === "Prefill"
 
-    Save the following script as `run_ep64_prefill.sh` on P0-P3. It uses the 950DT 1M Prefill settings from [Section 5.2.1](#521-create-the-engine-templates), with the connector's `decode` topology set to DP64 / TP1 / DCP1 for this deployment. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy. Set `<PREFILL_HCCL_BASE_PORT>` and `<PREFILL_HCCL_PORT_RANGE>` consistently on all four P hosts.
+    Save the following script as `run_ep64_prefill.sh` on P0-P3. It uses the 950DT 1M Prefill settings from [Section 5.2.1](#521-create-the-engine-templates), with the connector's `decode` topology set to DP64 / TP1 / DCP1 for this deployment. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
 
     ```bash
     #!/usr/bin/env bash
@@ -2220,9 +2218,6 @@ Choose unused HCCL base ports and Host socket port ranges for each role that do 
     export GLOO_SOCKET_IFNAME="$nic_name"
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
-    export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
-    export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
-    export HCCL_NPU_SOCKET_PORT_RANGE=auto
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
@@ -2311,7 +2306,7 @@ Choose unused HCCL base ports and Host socket port ranges for each role that do 
 
 === "Decode"
 
-    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode coordinator IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts. Set `<DECODE_HCCL_BASE_PORT>` and `<DECODE_HCCL_PORT_RANGE>` consistently on all eight D hosts.
+    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode coordinator IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
 
     ```bash
     #!/usr/bin/env bash
@@ -2337,9 +2332,6 @@ Choose unused HCCL base ports and Host socket port ranges for each role that do 
     export GLOO_SOCKET_IFNAME="$nic_name"
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
-    export HCCL_IF_BASE_PORT='<DECODE_HCCL_BASE_PORT>'
-    export HCCL_HOST_SOCKET_PORT_RANGE='<DECODE_HCCL_PORT_RANGE>'
-    export HCCL_NPU_SOCKET_PORT_RANGE=auto
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
