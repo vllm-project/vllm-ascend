@@ -90,6 +90,31 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Debug only: output directory for the routing diagnostic probe. When unset the
+    # probe is disabled and costs one os.getenv per worker. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_DIR": lambda: os.getenv("VLLM_ASCEND_ROUTE_PROBE_DIR", None),
+    # Debug only: tokens dumped per layer by the routing probe. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_TOKENS": lambda: int(os.getenv("VLLM_ASCEND_ROUTE_PROBE_TOKENS") or 64),
+    # Debug only: forward steps recorded per layer by the routing probe. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_STEPS": lambda: int(os.getenv("VLLM_ASCEND_ROUTE_PROBE_STEPS") or 2),
+    # Debug only: comma-separated model layer indices the routing probe records
+    # (default: every MoE layer). Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_LAYERS": lambda: os.getenv("VLLM_ASCEND_ROUTE_PROBE_LAYERS", ""),
+    # Debug only: when 1, the routing probe logs per-slot expert weight statistics once
+    # per layer on every rank. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_SLOT_CHECK": lambda: int(os.getenv("VLLM_ASCEND_ROUTE_PROBE_SLOT_CHECK") or 0),
+    # Debug/measurement only: path to a route-override JSON config. When set, every MoE
+    # layer rewrites a configured share of tokens' first top-k slot to a scripted hot
+    # expert (rotating every period_steps forward steps) to build synthetic hotspot
+    # workloads for load-balancer measurements. Hot-reloaded on mtime change (checked
+    # at most once per second). Not sensitive. Default: unset (disabled).
+    "VLLM_ASCEND_ROUTE_OVERRIDE": lambda: os.getenv("VLLM_ASCEND_ROUTE_OVERRIDE", None),
+    # LPLB relief solver: maximum replicas per expert group the relief split will
+    # cover (the NPU kernel hard cap is 8). Groups with more replicas stay on
+    # static binding. Integer clamped to [2, 8]; default 4. Not sensitive.
+    "VLLM_ASCEND_LPLB_RELIEF_MAX_DUP": lambda: int(
+        os.getenv("VLLM_ASCEND_LPLB_RELIEF_MAX_DUP") or 4
+    ),
 }
 
 # end-env-vars-definition
