@@ -2800,6 +2800,10 @@ For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use t
 
 Refer to the [Public Performance Tuning Documentation](../../developer_guide/performance_and_debug/optimization_and_tuning.md) for tuning methods and the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) for feature descriptions.
 
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
+
 #### 9.2.1 Tool-Assisted Tuning with msmodeling
 
 MindStudio-Modeling (msmodeling) tunes serving and benchmark parameters using measured results and its knowledge base.
