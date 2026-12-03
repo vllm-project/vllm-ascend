@@ -57,7 +57,8 @@ def test_worker_patch_selection_and_order(standard_patches, triton_supported):
         "MiniMaxM3SparseForCausalLM",
     ],
 )
-def test_model_level_gate_rejects_triton_only_architecture(monkeypatch, architecture):
+@pytest.mark.parametrize("argument_type", [str, list, tuple])
+def test_model_level_gate_rejects_triton_only_architecture(monkeypatch, architecture, argument_type):
     profile = SimpleNamespace(supports=lambda capability: False)
     hardware = SimpleNamespace(
         HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
@@ -76,6 +77,9 @@ def test_model_level_gate_rejects_triton_only_architecture(monkeypatch, architec
 
     with pytest.raises(ValueError, match="requires Triton-Ascend"):
         namespace["validate_model_triton_compatibility"](config)
+    values = architecture if argument_type is str else argument_type([architecture])
+    with pytest.raises(ValueError, match="requires Triton-Ascend"):
+        namespace["validate_architectures_triton_compatibility"](values)
 
 
 @pytest.mark.parametrize("architecture", ["LlamaForCausalLM", "DeepseekV4ForCausalLM"])
@@ -101,7 +105,8 @@ def test_model_level_gate_allows_native_or_supported_architecture(monkeypatch, a
 
 
 @pytest.mark.parametrize("triton_supported", [False, True])
-def test_cold_registry_gate_runs_before_lazy_model_import(triton_supported):
+@pytest.mark.parametrize("registry_as_class", [False, True])
+def test_cold_registry_gate_runs_before_lazy_model_import(triton_supported, registry_as_class):
     """A cold ModelConfig registry lookup must gate before loading the model class."""
     imported = []
 
@@ -132,9 +137,10 @@ def test_cold_registry_gate_runs_before_lazy_model_import(triton_supported):
     namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
     exec(compile(source.read_text(), str(source), "exec"), namespace)
     registry = FakeRegistry()
-    namespace["install_model_registry_gate"](registry)
+    target = FakeRegistry if registry_as_class else registry
+    namespace["install_model_registry_gate"](target)
     wrapped = FakeRegistry.inspect_model_cls
-    namespace["install_model_registry_gate"](registry)
+    namespace["install_model_registry_gate"](target)
     assert FakeRegistry.inspect_model_cls is wrapped
 
     if triton_supported:

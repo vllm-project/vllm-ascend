@@ -26,9 +26,11 @@ def copy_pcp_kv_cache(cache, slots):
         assert rope.ndim == 4 and rope.shape[2] == 1
         assert key.dtype == rope.dtype and key.shape[:3] == rope.shape[:3]
         parts = [key, rope]
-    slots = slots.reshape(-1).to(torch.int64)
+    slots = slots.reshape(-1).to(device=key.device, dtype=torch.int64)
     safe_slots = slots.clamp_min(0)
     blocks, offsets = safe_slots // key.shape[1], safe_slots % key.shape[1]
     rows = [part[blocks, offsets, 0] for part in parts]
-    packed = torch.cat(rows, dim=-1)
-    return packed.masked_fill(slots.lt(0).unsqueeze(-1), 0)
+    # Advanced indexing owns the gathered storage, so padding cannot modify
+    # the original cache. Avoid a concatenation copy for packed single caches.
+    packed = rows[0] if len(rows) == 1 else torch.cat(rows, dim=-1)
+    return packed.masked_fill_(slots.lt(0).unsqueeze(-1), 0)

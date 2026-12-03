@@ -59,6 +59,9 @@ def test_native_copy_preserves_rows_and_packed_bits_without_triton(monkeypatch, 
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert output.is_contiguous()
     assert all(torch.equal(part.contiguous().view(torch.uint8), saved) for part, saved in zip(cache, cache_before))
+    # The caller owns the packed buffer, including the single-cache path.
+    output.fill_(1)
+    assert all(torch.equal(part.contiguous().view(torch.uint8), saved) for part, saved in zip(cache, cache_before))
 
 
 def test_supported_copy_invokes_existing_triton_implementation(monkeypatch):
