@@ -28,8 +28,18 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import _apply_top_k_top_p_pytorch
 
-pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides")
+pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides", "cpu_top_k_top_p")
+
+
+@pytest.fixture
+def cpu_top_k_top_p(monkeypatch):
+    """Run CPU sampler assertions with the reference filtering implementation."""
+    monkeypatch.setattr(
+        "vllm_ascend._310p.worker.v2.sampler.apply_top_k_top_p",
+        _apply_top_k_top_p_pytorch,
+    )
 
 
 def _add_request(sampler, req_idx, prompt_len, sampling_params):
@@ -116,6 +126,8 @@ def test_kv_zeroing_uses_narrow_310p_gate(
         SimpleNamespace(
             num_speculative_tokens=num_spec_tokens,
             use_eagle_block_drop=lambda: uses_eagle_block_drop,
+            uses_target_hidden_states=uses_eagle_block_drop,
+            method="eagle",
         )
         if num_spec_tokens
         else None
@@ -177,6 +189,7 @@ def test_310p_hybrid_postprocess_filters_padding_indices() -> None:
     state.num_accepted_tokens_gpu = torch.zeros(4, dtype=torch.int32)
     state._num_accepted_tokens_cpu = np.zeros(4, dtype=np.int32)
     state._align_mode = False
+    state.prefix_caching = False
     state.recoverssm = None
     idx_mapping = torch.tensor([0, -1, 2], dtype=torch.int32)
 
@@ -192,6 +205,7 @@ def test_310p_hybrid_model_state_initializes_full_upstream_contract() -> None:
     state = object.__new__(Ascend310PMambaHybridModelState)
     state.max_num_reqs = 4
     state._align_mode = False
+    state.prefix_caching = False
     recover_state = object()
     config = object()
     model = object()
@@ -571,6 +585,7 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
 def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history):
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
+    runner.masked_token_ids = None
     runner.rejection_sampler = MagicMock() if has_rejection_sampler else None
     runner.speculator = None
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
@@ -624,6 +639,61 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
     if has_rejection_sampler and needs_cpu_history:
         assert runner.rejection_sampler is not None
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
+
+
+@pytest.mark.parametrize("is_release", [False, True], ids=["main", "v0.34.0"])
+@pytest.mark.parametrize("num_draft_tokens", [0, 1], ids=["normal", "mtp"])
+def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, num_draft_tokens: int) -> None:
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    if not is_release:
+        runner.masked_token_ids = torch.tensor([1])
+
+    num_rows = 1 + num_draft_tokens
+    scores = torch.tensor([[0.0, 10.0, 1.0]]).repeat(num_rows, 1)
+    expected = scores.clone()
+    if not is_release:
+        expected[:, 1] = -torch.inf
+    num_sampled = torch.tensor([num_rows], dtype=torch.int32)
+    num_rejected = torch.zeros(1, dtype=torch.int32)
+
+    def check_logits(logits, *_):
+        torch.testing.assert_close(logits, expected)
+
+    def sample_logits(logits, *_):
+        check_logits(logits)
+        return SimpleNamespace(
+            sampled_token_ids=logits.argmax(dim=-1), num_sampled=num_sampled, num_rejected=num_rejected
+        )
+
+    runner.sampler = Mock(side_effect=sample_logits)
+    runner.speculator = SimpleNamespace(draft_logits=None)
+    runner.rejection_sampler = Mock(
+        side_effect=sample_logits,
+        sampled_tokens_cpu=torch.empty((1, num_rows), dtype=torch.int32),
+        num_sampled_cpu=num_sampled,
+        num_rejected_cpu=num_rejected,
+    )
+    for name in ("_num_sampled_staging", "_num_rejected_staging"):
+        buffer = model_runner_module.CpuGpuBuffer(1, dtype=torch.int32, device="cpu", pin_memory=False)
+        setattr(runner, name, buffer)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_draft_tokens=num_draft_tokens,
+        logits_indices=torch.arange(num_rows),
+        seq_lens_np=np.array([2]),
+        prefill_len_np=np.array([2]),
+    )
+    with (
+        patch.object(model_runner_module, "vllm_version_is", return_value=is_release),
+        patch.object(model_runner_module, "apply_grammar_bitmask", side_effect=check_logits) as grammar_mask,
+    ):
+        output, _, _ = runner.sample(scores, batch, grammar_output=object())
+
+    grammar_mask.assert_called_once()
+    assert runner.sampler.call_count == 1 - num_draft_tokens
+    assert runner.rejection_sampler.call_count == num_draft_tokens
+    assert output.sampled_token_ids.tolist() == [1 if is_release else 2] * num_rows
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])
@@ -1295,9 +1365,8 @@ def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> No
 
 
 def test_align_draft_kernel_block_sizes_rebuilds_mismatched_draft_group() -> None:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
-
     from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
@@ -1396,7 +1465,8 @@ def test_align_draft_kernel_block_sizes_raises_on_unresolved_mismatch() -> None:
         runner._align_draft_kernel_block_sizes(kv_cache_config)
 
 
-def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeypatch) -> None:
+@pytest.mark.parametrize("is_release", [False, True])
+def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeypatch, is_release: bool) -> None:
     target_group = SimpleNamespace(
         kv_cache_spec=SimpleNamespace(block_size=128),
         kv_cache_group_id=0,
@@ -1416,14 +1486,15 @@ def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeyp
     runner.max_num_reqs = 4
     runner.speculator = MagicMock(spec=model_runner_module.DraftModelSpeculator)
     kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=128))],
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=128), uses_slot_mapping=True)],
         needs_kv_cache_zeroing=False,
     )
     mock_block_tables = SimpleNamespace(input_block_tables=[torch.zeros((4, 6), dtype=torch.int32)])
 
-    def set_draft_attn(model_state, config, block_tables, input_buffers, attn_groups):
+    def set_draft_attn(model_state, config, block_tables, input_buffers, attn_groups, **kwargs):
         assert block_tables is runner.block_tables
         assert attn_groups is target_groups
+        assert kwargs == ({} if is_release else {"kernel_block_sizes": [64]})
         runner.speculator.attn_groups = [[draft_group]]
 
     def init_draft_graph(cudagraph_mode):
@@ -1432,6 +1503,7 @@ def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeyp
 
     runner.speculator.set_attn.side_effect = set_draft_attn
     runner.speculator.init_cudagraph_manager.side_effect = init_draft_graph
+    monkeypatch.setattr(model_runner_module, "vllm_version_is", lambda version: version == "0.34.0" and is_release)
     monkeypatch.setattr(model_runner_module, "init_attn_backend", Mock(return_value=(target_groups, MagicMock(), [64])))
     monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock(return_value=mock_block_tables))
     monkeypatch.setattr(model_runner_module, "initialize_mamba_ssu_backend", Mock())

@@ -30,6 +30,7 @@ from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadataBuilder,
 )
 from vllm_ascend.attention.dsa_v1 import (
+    _WO_A_SMALL_M_LIMIT,
     QLI_METADATA_BUFFER_SIZE,
     SAS_METADATA_BUFFER_SIZE,
     AscendDSABackend,
@@ -42,13 +43,17 @@ from vllm_ascend.attention.dsa_v1 import (
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
+    get_dspark_num_query_per_req,
 )
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
 )
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla_metadata
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    get_sparse_flash_mla_plan_buffer_size,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import (
@@ -124,6 +129,37 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
             mm_prefix_ranges={0: [(0, 3)]},
             num_tokens=4,
         )
+
+
+@pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
+@pytest.mark.parametrize("logical", [False, True])
+def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=4,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=anchor_first)),
+    )
+    queries = get_dspark_num_query_per_req(spec)
+    block_size = 16
+    # Non-identity physical mapping distinguishes slots from logical positions.
+    table = torch.arange(1, 18, dtype=torch.int32).unsqueeze(0)
+    indices, lengths = build_dspark_swa_indices(
+        table,
+        4,
+        124,
+        block_size,
+        torch.tensor([0, queries]),
+        torch.tensor([248 + queries]),
+        queries,
+        use_logical_indices=logical,
+        num_query_per_req=queries,
+    )
+    positions = torch.arange(124, 248 + queries, dtype=torch.int32)
+    expected = positions if logical else positions + block_size
+    assert indices.shape == (queries, 1, width)
+    assert lengths.tolist() == [len(expected)] * queries
+    torch.testing.assert_close(indices[:, 0, : len(expected)], expected.expand(queries, -1))
+    assert torch.all(indices[:, 0, len(expected) :] == -1)
 
 
 @pytest.mark.parametrize("output_arg", ["buffer", "indices_output"])
@@ -214,12 +250,14 @@ def _make_builder(
     num_speculative_tokens: int | None = None,
 ) -> AscendDSAMetadataBuilder:
     vllm_config = _make_vllm_config(num_speculative_tokens)
-    builder = AscendDSAMetadataBuilder(
-        kv_cache_spec=_make_kv_cache_spec(compressor_ratio),
-        layer_names=["model.layers.0.self_attn.attn"],
-        vllm_config=vllm_config,
-        device=torch.device("cpu"),
-    )
+    properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
+    with patch.object(torch.npu, "get_device_properties", return_value=properties):
+        builder = AscendDSAMetadataBuilder(
+            kv_cache_spec=_make_kv_cache_spec(compressor_ratio),
+            layer_names=["model.layers.0.self_attn.attn"],
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+        )
 
     # These caches are supplied by model_runner through build() in production.
     builder.common_ratio_to_sas_metadata = {}
@@ -252,6 +290,23 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert len(builder.spec_sas_metadata) == 3
     assert all(buffer.numel() == expected_sas_size for buffer in builder.spec_sas_metadata)
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
+
+
+@pytest.mark.parametrize(
+    ("cube_cores", "vector_cores", "expected_capacity"),
+    [(32, 64, 1024), (96, 192, 3072)],
+)
+def test_sparse_flash_mla_metadata_capacity(cube_cores, vector_cores, expected_capacity):
+    device = cast(torch.device, SimpleNamespace(type="npu"))
+    properties = SimpleNamespace(cube_core_num=cube_cores, vector_core_num=vector_cores)
+    with patch(
+        "vllm_ascend.attention.utils.torch.npu.get_device_properties",
+        return_value=properties,
+    ) as get_device_properties:
+        capacity = get_sparse_flash_mla_plan_buffer_size(device)
+
+    get_device_properties.assert_called_once_with(device)
+    assert capacity == expected_capacity
 
 
 def _build_draft_req_metadata(
@@ -978,15 +1033,15 @@ def test_build_req_metadata_for_drafting_uses_decode_buffer_and_cpu_lengths(use_
     assert metadata.sin is sin
 
 
-def _make_req_metadata() -> AscendDSAReqMetadata:
+def _make_req_metadata(layer_name: str = "layer") -> AscendDSAReqMetadata:
     return AscendDSAReqMetadata(
         block_table=torch.zeros((2, 1), dtype=torch.int32),
         seq_lens=torch.ones(2, dtype=torch.int32),
         slot_mapping=None,
         storage_block_size=128,
         query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
-        sin=cast(Any, {"layer": torch.zeros(1)}),
-        cos=cast(Any, {"layer": torch.ones(1)}),
+        sin=cast(Any, {layer_name: torch.zeros(1)}),
+        cos=cast(Any, {layer_name: torch.ones(1)}),
     )
 
 
@@ -1058,6 +1113,9 @@ def _make_impl(
 
 def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
     impl = _make_impl()
+    layer_name = "model.layers.0.self_attn.attn"
+    swa_name = "model.layers.0.self_attn.swa_cache"
+    impl.swa_cache_layer = SimpleNamespace(prefix=swa_name)
     hidden_states = torch.arange(20, dtype=torch.float32).reshape(5, 4)
     unified_output = torch.arange(10, dtype=torch.float32).reshape(5, 1, 2)
     output = torch.empty((5, 2), dtype=torch.float32)
@@ -1066,7 +1124,7 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
         num_decodes=1,
         num_decode_tokens=2,
         num_prefills=1,
-        req_metadata=_make_req_metadata(),
+        req_metadata=_make_req_metadata(layer_name),
     )
     captured_o_proj_input: list[torch.Tensor] = []
 
@@ -1084,7 +1142,8 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
             return_value=SimpleNamespace(num_tokens=5, additional_kwargs={"num_tokens": 5}),
         ),
         patch("vllm_ascend.attention.dsa_v1.wait_for_kv_layer_from_connector"),
-        patch("vllm_ascend.attention.dsa_v1.maybe_save_kv_layer_to_connector"),
+        patch("vllm_ascend.attention.dsa_v1.get_swa_save_layer_name", return_value=swa_name) as save_name,
+        patch("vllm_ascend.attention.dsa_v1.maybe_save_kv_layer_to_connector") as save,
         patch.object(
             torch.ops.vllm,
             "maybe_all_gather_and_maybe_unpad",
@@ -1104,14 +1163,17 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
         patch.object(impl, "_forward_o_proj", side_effect=fake_o_proj),
     ):
         actual = impl.forward(
-            layer_name="layer",
+            layer_name=layer_name,
             hidden_states=hidden_states,
             kv_cache=(torch.empty(0),),
-            attn_metadata={"swa_cache": metadata},
+            attn_metadata={swa_name: metadata},
             output=output,
         )
 
     assert actual is output
+    save_name.assert_called_once_with(layer_name, swa_name)
+    save.assert_called_once()
+    assert save.call_args.args[0] == swa_name
     assert len(captured_o_proj_input) == 1
     assert torch.equal(captured_o_proj_input[0], unified_output)
     forward_attention.assert_called_once()
@@ -1560,14 +1622,17 @@ def test_a5_o_proj_without_otp_preserves_group_order(use_fp8):
     reduce_scatter.assert_not_called()
 
 
-def test_a5_bf16_o_proj_uses_transpose_batchmatmul():
+def test_grouped_bf16_o_proj_uses_transpose_batchmatmul():
+    """With several local groups the bf16 o_proj keeps the transpose kernel;
+    the single-group small-batch case is covered by the plain-matmul tests."""
     impl = _make_impl()
+    impl.n_local_groups = 2
     impl.support_fp8_attention = True
-    impl.wo_a = SimpleNamespace(weight=torch.randn(1, 2, 2), weight_scale=None)
+    impl.wo_a = SimpleNamespace(weight=torch.randn(2, 2, 2), weight_scale=None)
     impl.wo_b = lambda x: x
-    o_proj_input = torch.randn(4, 1, 2)
-    output = torch.empty(4, 2)
-    projected = torch.randn(4, 1, 2)
+    o_proj_input = torch.randn(4, 2, 2)
+    output = torch.empty(4, 4)
+    projected = torch.randn(4, 2, 2)
 
     with (
         patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
@@ -1579,6 +1644,85 @@ def test_a5_bf16_o_proj_uses_transpose_batchmatmul():
     batched.assert_called_once()
     quant.assert_not_called()
     torch.testing.assert_close(output, projected.reshape(4, -1))
+
+
+def test_single_group_small_batch_wo_a_uses_plain_matmul():
+    """TP >= o_groups with an unquantized bf16 wo_a and a decode-sized batch:
+    the o_proj low-rank projection runs the plain 2D matmul on the same 3D ND
+    weight instead of npu_transpose_batchmatmul."""
+    impl = _make_impl()
+    impl.n_local_groups = 1
+    impl.support_fp8_attention = False
+    weight = torch.randn(1, 4, 2)  # [1, group_hidden, o_lora_local], ND
+    impl.wo_a = SimpleNamespace(weight=weight, weight_scale=None)
+    impl.wo_b = lambda x: x
+    o_proj_input = torch.randn(5, 1, 4)
+    output = torch.empty(5, 2)
+
+    with (
+        patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
+        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul") as batched,
+    ):
+        impl._forward_o_proj(o_proj_input, output)
+
+    batched.assert_not_called()
+    expected = torch.matmul(o_proj_input.view(5, 4), weight.view(4, 2))
+    torch.testing.assert_close(output, expected)
+
+
+def test_single_group_wo_a_matmul_at_small_m_limit_boundary():
+    """num_tokens == _WO_A_SMALL_M_LIMIT still dispatches to the plain matmul;
+    one token above it falls back to npu_transpose_batchmatmul."""
+    impl = _make_impl()
+    impl.n_local_groups = 1
+    impl.support_fp8_attention = False
+    weight = torch.randn(1, 4, 2)
+    impl.wo_a = SimpleNamespace(weight=weight, weight_scale=None)
+    impl.wo_b = lambda x: x
+    projected = torch.randn(_WO_A_SMALL_M_LIMIT + 1, 1, 2)
+
+    with (
+        patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
+        patch(
+            "vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul",
+            return_value=projected,
+        ) as batched,
+    ):
+        o_proj_input = torch.randn(_WO_A_SMALL_M_LIMIT, 1, 4)
+        output = torch.empty(_WO_A_SMALL_M_LIMIT, 2)
+        impl._forward_o_proj(o_proj_input, output)
+        batched.assert_not_called()
+
+        o_proj_input = torch.randn(_WO_A_SMALL_M_LIMIT + 1, 1, 4)
+        output = torch.empty(_WO_A_SMALL_M_LIMIT + 1, 2)
+        impl._forward_o_proj(o_proj_input, output)
+        batched.assert_called_once()
+
+    expected = projected.reshape(_WO_A_SMALL_M_LIMIT + 1, -1)
+    torch.testing.assert_close(output, expected)
+
+
+def test_quantized_wo_a_single_group_keeps_transpose_batchmatmul():
+    """Quantized wo_a (weight_scale present) with a single local group and fp8
+    attention disabled must stay on the transpose path — never run the plain
+    matmul on the 3D quantized weight."""
+    impl = _make_impl()
+    impl.n_local_groups = 1
+    impl.support_fp8_attention = False
+    impl.wo_a = SimpleNamespace(weight=torch.randn(1, 4, 2), weight_scale=torch.zeros(1))
+    impl.wo_b = lambda x: x
+    o_proj_input = torch.randn(5, 1, 4)
+    output = torch.empty(5, 2)
+    projected = torch.randn(5, 1, 2)
+
+    with (
+        patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
+        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", return_value=projected) as batched,
+    ):
+        impl._forward_o_proj(o_proj_input, output)
+
+    batched.assert_called_once()
+    torch.testing.assert_close(output, projected.reshape(5, -1))
 
 
 def test_a5_bf16_keeps_multistream_overlap_enabled():
@@ -2678,9 +2822,12 @@ def test_o_proj_capacity_tracks_decode_graph_not_profile_budget(tp_size, decode_
 
 def test_forward_empty_rank_still_participates_in_otp_collectives():
     impl = AscendDSAImpl.__new__(AscendDSAImpl)
+    layer_name = "model.layers.0.self_attn.attn"
+    swa_name = "model.layers.0.self_attn.swa_cache"
+    impl.swa_cache_layer = SimpleNamespace(prefix=swa_name)
     impl.turboquant = None
     impl._get_o_proj_input_shape = lambda metadata: (4, 1, 2)
-    layer_metadata = SimpleNamespace(attention=SimpleNamespace(num_actual_tokens=0), swa=None)
+    layer_metadata = SimpleNamespace(attention=None, swa=SimpleNamespace(num_actual_tokens=0))
     impl._get_layer_metadata = lambda layer_name, metadata: layer_metadata
     impl._prepare_caches_and_query = lambda *args: (False, None)
     impl._forward_o_proj = MagicMock()
@@ -2690,14 +2837,17 @@ def test_forward_empty_rank_still_participates_in_otp_collectives():
         patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=True),
         patch("vllm_ascend.attention.dsa_v1.wait_for_kv_layer_from_connector"),
         patch("vllm_ascend.attention.dsa_v1.notify_kv_cache_written"),
-        patch("vllm_ascend.attention.dsa_v1.maybe_save_kv_layer_to_connector"),
+        patch("vllm_ascend.attention.dsa_v1.get_swa_save_layer_name", return_value=swa_name) as save_name,
+        patch("vllm_ascend.attention.dsa_v1.maybe_save_kv_layer_to_connector") as save,
         patch("vllm_ascend.attention.dsa_v1.attention_transfer_window", return_value=MagicMock()),
     ):
-        result = impl.forward("layer", torch.zeros((4, 2)), (), {"layer": object()}, output)
+        result = impl.forward(layer_name, torch.zeros((4, 2)), (), {swa_name: layer_metadata.swa}, output)
 
     assert result is output
     assert torch.count_nonzero(output) == 0
     impl._forward_o_proj.assert_called_once()
+    save_name.assert_called_once_with(layer_name, swa_name)
+    save.assert_called_once_with(swa_name, [])
 
 
 def test_reserve_oproj_buffers_initializes_missing_pool():
