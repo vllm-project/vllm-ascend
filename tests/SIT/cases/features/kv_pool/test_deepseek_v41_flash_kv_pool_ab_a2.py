@@ -1309,7 +1309,17 @@ def _emit_ab_record(
         "PYTORCH_NPU_ALLOC_CONF": PYTORCH_NPU_ALLOC_CONF,
     },
 )
-@wait_until_npu_memory_free()
+# The default 50s wait is too tight for the tier-2 -> tier-3 boundary on
+# this TP8 pool case: the tier-2 teardown (pool master exit plus 8 worker
+# HBM reclaim) measured 60-90s on the validated A2 runner and occasionally
+# longer on shared runners, and the conftest default timed out the
+# 2026-12-03 stability rerun right after a full tier-2 PASS (run
+# 47052718997: tier-2 PASS -> tier-3 TimeoutError at 50s, while the same
+# boundary took 38s in run 47039376249).  300s covers the measured
+# teardown envelope with margin and only waits as long as the memory
+# actually needs: the check polls per second and returns as soon as the
+# HBM is released.
+@wait_until_npu_memory_free(max_wait_seconds=300)
 def test_deepseek_v41_flash_kv_pool_ab_a2(backend: str, use_layerwise: bool, tier_ssd: bool) -> None:
     mode = "layerwise" if use_layerwise else "bulk"
     tier = "tier3-ssd" if tier_ssd else "tier2-dram"
