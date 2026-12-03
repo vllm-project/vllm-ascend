@@ -429,9 +429,9 @@ that includes that change to get the optimization with the same serving flags.
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
-    Prefill enables EPLB with 16 redundant experts across the EP group. The
-    `100`-step load window and `200`-step rearrangement interval suit short
-    benchmarks. For production, use `window_size: 1000` and
+    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
+    the EP group. The `64`-step load window and `128`-step rearrangement interval
+    suit short benchmarks. For production, use `window_size: 1000` and
     `step_interval: 3000` as described in the
     [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
@@ -746,8 +746,9 @@ that includes that change to get the optimization with the same serving flags.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 100,
-            "step_interval": 200,
+            "window_size": 64,
+            "step_interval": 128,
+            "policy": "stair",
             "num_redundant_experts": 16
         }' \
         --max-model-len 1048576 \
@@ -2027,8 +2028,9 @@ Select the tab for the target hardware.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 100,
-            "step_interval": 200,
+            "window_size": 64,
+            "step_interval": 128,
+            "policy": "stair",
             "num_redundant_experts": 16
         }' \
         --max-model-len 1048576 \
