@@ -2277,9 +2277,7 @@ def group_concurrent_contiguous(
         return [], []
 
     if src_indices.size != dst_indices.size:
-        raise ValueError(
-            f"src and dst must have equal length, got src={src_indices.size}, dst={dst_indices.size}"
-        )
+        raise ValueError(f"src and dst must have equal length, got src={src_indices.size}, dst={dst_indices.size}")
 
     brk = np.where((np.diff(src_indices) != 1) | (np.diff(dst_indices) != 1))[0] + 1
     src_groups = np.split(src_indices, brk)
