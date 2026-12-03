@@ -18,6 +18,7 @@ import logging
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 
 class _OldModelConfig:
@@ -47,16 +48,16 @@ class _Model:
 
 
 def _load_xmodel_config(monkeypatch, model_config):
-    xlite_c = ModuleType("xlite._C")
+    xlite_c: Any = ModuleType("xlite._C")
     xlite_c.Model = _Model
     xlite_c.ModelConfig = model_config
-    xlite = ModuleType("xlite")
+    xlite: Any = ModuleType("xlite")
     xlite.__path__ = []
     xlite._C = xlite_c
 
-    logger = ModuleType("vllm.logger")
+    logger: Any = ModuleType("vllm.logger")
     logger.logger = logging.getLogger(__name__)
-    vllm = ModuleType("vllm")
+    vllm: Any = ModuleType("vllm")
     vllm.__path__ = []
     vllm.logger = logger
 
