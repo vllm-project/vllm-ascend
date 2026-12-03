@@ -1,4 +1,0 @@
-pr: 17640
-entries:
-  - category: performance
-    text: Ascend 310P uses faster native Gated DeltaNet prefill kernels for supported shapes and improves numerical stability during recurrent-state updates.
