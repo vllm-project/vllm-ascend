@@ -1,8 +1,11 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.helper import qknorm_rope_fusion as fusion
 
 
@@ -26,17 +29,29 @@ class Norm:
         self.variance_size_override = None
 
 
+class AscendNorm(Norm):
+    pass
+
+
+class CustomNorm(Norm):
+    pass
+
+
 def _inputs(head_dim=128):
     q_size = 2 * head_dim
     kv_size = head_dim
     qkv = torch.empty(3, q_size + 2 * kv_size, dtype=torch.bfloat16)
     positions = torch.arange(3)
-    return qkv, positions, Norm(head_dim), Norm(head_dim), Rotary(head_dim), q_size, kv_size
+    return qkv, positions, AscendNorm(head_dim), AscendNorm(head_dim), Rotary(head_dim), q_size, kv_size
 
 
 def _enable_fusion(monkeypatch):
     monkeypatch.setattr(fusion, "AscendRotaryEmbedding", Rotary)
     monkeypatch.setattr(fusion, "RMSNorm", Norm)
+    monkeypatch.setattr(fusion, "AscendRMSNorm", AscendNorm)
+    monkeypatch.setattr(fusion, "HAS_TRITON", True)
+    monkeypatch.setattr(fusion, "envs", SimpleNamespace(VLLM_BATCH_INVARIANT=False))
+    monkeypatch.setattr(fusion, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     enabled = SimpleNamespace(fuse_qknorm_rope=True)
     monkeypatch.setattr(fusion, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=enabled))
     return enabled
@@ -84,6 +99,70 @@ def test_qwen3_qk_fusion_falls_back_for_single_loaded_bias(monkeypatch):
         biased_norm.bias_loaded = True
         assert fusion.maybe_fused_qknorm_rope(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128) is None
         biased_norm.bias_loaded = False
+    kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["no_triton", "batch_invariant", "310p"])
+def test_qwen3_qk_fusion_requires_supported_environment(monkeypatch, reason):
+    _enable_fusion(monkeypatch)
+    kernel = Mock()
+    monkeypatch.setattr(fusion.DeviceOperator, "split_qkv_rmsnorm_rope", kernel)
+    if reason == "no_triton":
+        monkeypatch.setattr(fusion, "HAS_TRITON", False)
+    elif reason == "batch_invariant":
+        fusion.envs.VLLM_BATCH_INVARIANT = True
+    else:
+        monkeypatch.setattr(
+            fusion, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType._310P)
+        )
+
+    assert fusion.maybe_fused_qknorm_rope(*_inputs(), 128) is None
+    kernel.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["empty", "strided_qkv", "strided_positions", "strided_cache", "strided_weight", "strided_bias", "device"],
+)
+def test_qwen3_qk_fusion_requires_compatible_tensor_layout(monkeypatch, reason):
+    _enable_fusion(monkeypatch)
+    kernel = Mock()
+    monkeypatch.setattr(fusion.DeviceOperator, "split_qkv_rmsnorm_rope", kernel)
+    qkv, positions, q_norm, k_norm, rope, q_size, kv_size = _inputs()
+    if reason == "empty":
+        qkv, positions = qkv[:0], positions[:0]
+    elif reason == "strided_qkv":
+        qkv = qkv.T.contiguous().T
+    elif reason == "strided_positions":
+        positions = torch.arange(6)[::2]
+    elif reason == "strided_cache":
+        rope.cos_sin_cache = rope.cos_sin_cache.T.contiguous().T
+    elif reason == "strided_weight":
+        q_norm.weight = torch.ones(256, dtype=qkv.dtype)[::2]
+    elif reason == "strided_bias":
+        q_norm.bias = torch.ones(256, dtype=qkv.dtype)[::2]
+        k_norm.bias = torch.ones_like(k_norm.weight)
+        q_norm.bias_loaded = k_norm.bias_loaded = True
+    else:
+        positions = torch.empty_like(positions, device="meta")
+
+    assert fusion.maybe_fused_qknorm_rope(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128) is None
+    kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["odd_rope_dim", "custom_norm"])
+def test_qwen3_qk_fusion_rejects_incompatible_modules(monkeypatch, reason):
+    _enable_fusion(monkeypatch)
+    kernel = Mock()
+    monkeypatch.setattr(fusion.DeviceOperator, "split_qkv_rmsnorm_rope", kernel)
+    qkv, positions, q_norm, k_norm, rope, q_size, kv_size = _inputs()
+    if reason == "odd_rope_dim":
+        rope.rotary_dim = 127
+        rope.cos_sin_cache = torch.empty(16, 127, dtype=qkv.dtype)
+    else:
+        q_norm = CustomNorm(128)
+
+    assert fusion.maybe_fused_qknorm_rope(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128) is None
     kernel.assert_not_called()
 
 
