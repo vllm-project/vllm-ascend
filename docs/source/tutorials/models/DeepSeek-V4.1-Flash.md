@@ -1033,7 +1033,7 @@ vLLM Ascend revision.
     | `$8` | `args.pcp_size` | `--prefill-context-parallel-size` |
     | `$9` | `args.pp_size` | Unused; PP remains `1`. |
 
-<a id="deepseek-v41-a3-prefill"></a>
+    <a id="deepseek-v41-a3-prefill"></a>
 
     #### 5.2.1.2 Start the Prefill Node {: #5212-start-the-prefill-node }
 
@@ -1218,7 +1218,7 @@ vLLM Ascend revision.
         --vllm-start-port 7100
     ```
 
-<a id="deepseek-v41-a3-proxy"></a>
+    <a id="deepseek-v41-a3-proxy"></a>
 
     #### 5.2.1.4 Deploy the PD Proxy {: #5214-deploy-the-pd-proxy }
 
@@ -2009,7 +2009,7 @@ Select the tab for the target hardware.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-Check `GET /health` on every backend API endpoint (`7100-7107` on each
+    Check `GET /health` on every backend API endpoint (`7100-7107` on each
     node) before sending requests through the proxy. The proxy's
     `/healthcheck` reports configured instance counts, not backend readiness.
     Verify the proxy and model entry with:
