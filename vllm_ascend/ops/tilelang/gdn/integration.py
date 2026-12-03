@@ -6,7 +6,7 @@ import math
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.gdn_config import get_gdn_prefill_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 from .compiler import load_specification
@@ -30,7 +30,7 @@ def prepare_fused_prefill_workspace(device, vllm_config):
     Use the execution stream and the configured bundle; core/Norm share the pool.
     All GDN layers share this pool; no kernel or per-layer workspace is created.
     """
-    config = get_ascend_config().gdn_prefill_config
+    config = get_gdn_prefill_config(vllm_config)
     if config.backend != "tilelang_fused" or not can_use_fused_prefill_mode(vllm_config):
         return
     import torch
@@ -48,7 +48,7 @@ def prepare_fused_prefill_workspace(device, vllm_config):
 
 
 def try_fused_prefill(layer, q, k, v, g, beta, initial, meta, output, z):
-    config = get_ascend_config().gdn_prefill_config
+    config = get_gdn_prefill_config(layer.vllm_config)
     spec = load_specification(config.artifact_dir)
     scale = k.shape[-1] ** -0.5
     is_a3 = get_current_hardware_profile().supports(HardwareCapability.TILELANG_FUSED_GDN_PREFILL)

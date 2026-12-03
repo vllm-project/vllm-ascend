@@ -7,7 +7,17 @@ from unittest.mock import Mock
 import pytest
 
 from vllm_ascend.attention import gdn
+from vllm_ascend.attention.gdn_config import configure_gdn_prefill
 from vllm_ascend.ops.tilelang.gdn import integration
+
+
+def _fused_vllm_config():
+    config = SimpleNamespace(
+        additional_config={"gdn_prefill_config": {"backend": "tilelang_fused", "artifact_dir": "bundle"}},
+        kernel_config=SimpleNamespace(),
+    )
+    configure_gdn_prefill(config)
+    return config
 
 
 @pytest.mark.parametrize(
@@ -46,7 +56,7 @@ def test_fused_prefill_worker_mode(monkeypatch, role, eager, pcp, hardware_suppo
 def test_fused_prefill_checkpoint_routing(monkeypatch, capable, exports, boundary, enabled):
     model = SimpleNamespace(
         prefix="linear_attn",
-        vllm_config=object(),
+        vllm_config=_fused_vllm_config(),
         _ascend_internal_checkpoint_enabled=capable,
         _exports_checkpoints=exports,
     )
@@ -54,25 +64,21 @@ def test_fused_prefill_checkpoint_routing(monkeypatch, capable, exports, boundar
         num_prefills=1, num_decodes=0, num_spec_decodes=0, checkpoint=object() if boundary else None
     )
     context = SimpleNamespace(attn_metadata={model.prefix: prefill})
-    config = SimpleNamespace(gdn_prefill_config=SimpleNamespace(backend="tilelang_fused"))
-    monkeypatch.setattr(gdn, "get_ascend_config", lambda: config)
     monkeypatch.setattr(integration, "can_use_fused_prefill_mode", lambda vllm_config: True)
     monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
     assert gdn._can_run_fused_prefill(model, None) is enabled
 
 
 def test_fused_prefill_declines_graph_profile_and_decode(monkeypatch):
-    config = SimpleNamespace(gdn_prefill_config=SimpleNamespace(backend="auto"))
-    model = SimpleNamespace(prefix="target", vllm_config=object())
+    model = SimpleNamespace(prefix="target", vllm_config=SimpleNamespace(kernel_config=SimpleNamespace()))
     context = SimpleNamespace(attn_metadata=None)
     worker_mode = Mock(return_value=False)
     read_context = Mock(return_value=context)
-    monkeypatch.setattr(gdn, "get_ascend_config", lambda: config)
     monkeypatch.setattr(gdn, "get_forward_context", read_context)
     monkeypatch.setattr(integration, "can_use_fused_prefill_mode", worker_mode)
     assert not gdn._can_run_fused_prefill(model, None)
     worker_mode.assert_not_called()
-    config.gdn_prefill_config.backend = "tilelang_fused"
+    model.vllm_config = _fused_vllm_config()
     assert not gdn._can_run_fused_prefill(model, object())  # head-sharded PCP layer
     worker_mode.assert_not_called()
     assert not gdn._can_run_fused_prefill(model, None)

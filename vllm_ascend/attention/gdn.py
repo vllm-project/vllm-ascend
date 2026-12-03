@@ -39,8 +39,8 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
+from vllm_ascend.attention.gdn_config import get_gdn_prefill_config
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -67,7 +67,7 @@ _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 
 
 def _can_run_fused_prefill(layer, pcp_group) -> bool:
-    if pcp_group is not None or get_ascend_config().gdn_prefill_config.backend != "tilelang_fused":
+    if pcp_group is not None or get_gdn_prefill_config(layer.vllm_config).backend != "tilelang_fused":
         return False
     from vllm_ascend.ops.tilelang.gdn.integration import can_use_fused_prefill_mode
 

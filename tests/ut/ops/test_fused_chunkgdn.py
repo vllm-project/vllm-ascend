@@ -9,10 +9,20 @@ from types import SimpleNamespace
 
 import torch
 
+from vllm_ascend.attention.gdn_config import configure_gdn_prefill
 from vllm_ascend.ops.tilelang.gdn.compiler import apply_schedule, checked_path, digest
 from vllm_ascend.ops.tilelang.gdn.integration import is_supported
 from vllm_ascend.ops.tilelang.gdn.runtime import descriptors, physical_span
 from vllm_ascend.ops.tilelang.gdn.specification import Specification
+
+
+def _fused_vllm_config():
+    config = SimpleNamespace(
+        additional_config={"gdn_prefill_config": {"backend": "tilelang_fused", "artifact_dir": "bundle"}},
+        kernel_config=SimpleNamespace(),
+    )
+    configure_gdn_prefill(config)
+    return config
 
 
 class TensorMetadata:
@@ -135,17 +145,13 @@ class TestFusedChunkGDN(unittest.TestCase):
 
         for hv, activation in [(16, "silu"), (24, "sigmoid")]:
             spec = Specification(value_heads=hv, activation=activation)
-            config = SimpleNamespace(backend="tilelang_fused", artifact_dir="bundle", fuse_norm=True)
+            config = _fused_vllm_config()
             runtime = Mock(descriptor_rings={})
             npu = SimpleNamespace(
                 current_stream=lambda device: SimpleNamespace(stream_id=7),
                 memory_allocated=lambda device: 0,
             )
             with (
-                patch(
-                    "vllm_ascend.ops.tilelang.gdn.integration.get_ascend_config",
-                    return_value=SimpleNamespace(gdn_prefill_config=config),
-                ),
                 patch("vllm_ascend.ops.tilelang.gdn.integration.load_specification", return_value=spec),
                 patch("vllm_ascend.ops.tilelang.gdn.integration.get_runtime", return_value=runtime) as get,
                 patch("vllm_ascend.ops.tilelang.gdn.integration.can_use_fused_prefill_mode", return_value=True) as mode,
@@ -159,9 +165,8 @@ class TestFusedChunkGDN(unittest.TestCase):
                 mode.return_value = False
                 prepare_fused_prefill_workspace("npu:0", config)
                 get.assert_not_called()
-                config.backend = "auto"
                 mode.return_value = True
-                prepare_fused_prefill_workspace("npu:0", config)
+                prepare_fused_prefill_workspace("npu:0", SimpleNamespace(kernel_config=SimpleNamespace()))
                 get.assert_not_called()
 
     def test_core_norm_share_arena_and_external_output_is_lazy(self):
@@ -198,14 +203,14 @@ class TestG0Workspace(unittest.TestCase):
         z, weight = TensorMetadata((65, 16, 128)), TensorMetadata((128,))
         z.device = weight.device = xs[0].device
         norm = SimpleNamespace(eps=1e-6, norm_before_gate=True, group_size=None, activation="swish", weight=weight)
-        layer = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True), norm=norm)
+        layer = SimpleNamespace(
+            vllm_config=_fused_vllm_config(), model_config=SimpleNamespace(enforce_eager=True), norm=norm
+        )
         meta = SimpleNamespace(cu_seqlens_host=(0, 65))
-        config = SimpleNamespace(artifact_dir="bundle", fuse_norm=True)
         profile = Mock()
         runtime = Mock(return_value=("output", "state"))
         module = "vllm_ascend.ops.tilelang.gdn.integration."
         with (
-            patch(module + "get_ascend_config", return_value=SimpleNamespace(gdn_prefill_config=config)),
             patch(module + "load_specification", return_value=spec),
             patch(module + "get_current_hardware_profile", return_value=profile),
             patch(module + "get_runtime", return_value=runtime) as get,

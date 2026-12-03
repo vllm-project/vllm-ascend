@@ -40,6 +40,7 @@ from vllm_ascend.ascend_config import (
     is_draft_config_context,
     validate_expert_placement_path,
 )
+from vllm_ascend.attention.gdn_config import configure_gdn_prefill
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -870,6 +871,7 @@ class NPUPlatform(Platform):
         # 5.Initialize Ascend config and validate Ascend-specific options
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
+        configure_gdn_prefill(vllm_config)
         ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)

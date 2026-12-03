@@ -25,7 +25,6 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
-from vllm_ascend.ascend_config import GDNPrefillConfig
 from vllm_ascend.attention.gdn import (
     AscendGatedDeltaNetAttention,
     _pack_conv_weights,
@@ -72,6 +71,7 @@ class _GDNForwardWrapper(nn.Module):
         self.out_proj = _OutputProjection()
         self.conv1d = nn.Conv1d(1, 2, kernel_size=2)
         self.model_config = SimpleNamespace(dtype=self.conv1d.weight.dtype)
+        self.vllm_config = SimpleNamespace(kernel_config=SimpleNamespace())
         initialize_packed_conv_weight(self)
         _pack_conv_weights(self.conv1d)
         self.num_k_heads = 1
@@ -442,11 +442,9 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
         torch.zeros(1, 2, 1),
     )
 
-    config = SimpleNamespace(gdn_prefill_config=GDNPrefillConfig())
     with (
         override_forward_context(forward_context),
         patch.object(torch.accelerator, "is_available", return_value=False),
-        patch("vllm_ascend.attention.gdn.get_ascend_config", lambda: config),
         patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
         patch(
             "vllm_ascend.attention.gdn.get_current_hardware_profile",
