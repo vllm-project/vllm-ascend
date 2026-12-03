@@ -240,7 +240,7 @@ class TestNPUWorker(TestBase):
                     attention_config=SimpleNamespace(hisparse_config=object()), kv_transfer_config=transfer
                 )
                 worker.get_kv_cache_spec = MagicMock(return_value={"indexer": spec})
-                expected = budget - staging_reserve if role == "kv_consumer" and c8 and not push else budget
+                expected = budget - staging_reserve if role == "kv_consumer" and c8 else budget
                 self.assertEqual(worker._scale_kv_cache_memory_for_multi_group(budget), expected)
 
     def test_deepseek_v4_shared_tuple_layout_does_not_scale_budget(self):

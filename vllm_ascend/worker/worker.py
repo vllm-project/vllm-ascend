@@ -881,11 +881,7 @@ class NPUWorker(GPUWorker):
             transfer = self.vllm_config.kv_transfer_config
             if transfer is not None and transfer.has_connector("AscendStoreConnector"):
                 available_memory = max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
-            if (
-                transfer is not None
-                and uses_memfabric_pd(transfer, pull_only=True)
-                and transfer.has_connector("HiSparseConnector")
-            ):
+            if transfer is not None and uses_memfabric_pd(transfer) and transfer.has_connector("HiSparseConnector"):
                 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import get_indexer_staging_reserve_bytes
 
                 reserve = get_indexer_staging_reserve_bytes(self.get_kv_cache_spec().values())

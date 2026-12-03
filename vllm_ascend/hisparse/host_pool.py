@@ -307,14 +307,14 @@ def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
     )
 
 
-def uses_memfabric_pd(transfer: KVTransferConfig | None, *, pull_only: bool = False) -> bool:
+def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
     if transfer is None or transfer.kv_connector != "MultiConnector":
         return False
     for child in (transfer.kv_connector_extra_config or {}).get("connectors", []):
         if child.get("kv_connector") != "MooncakeConnectorV2" or child.get("kv_role") not in ("kv_consumer", "kv_both"):
             continue
         extra = child.get("kv_connector_extra_config") or {}
-        if extra.get("transfer_backend") == "memfabric" and not (pull_only and extra.get("use_layerwise", False)):
+        if extra.get("transfer_backend") == "memfabric":
             return True
     return False
 
