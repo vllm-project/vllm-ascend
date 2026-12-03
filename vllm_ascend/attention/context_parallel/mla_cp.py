@@ -18,7 +18,7 @@ from vllm_ascend.attention.mla_v1 import (
     DecodeMLAPreprocessResult,
     AscendMLADecodeMetadata,
     AscendFlashMLAMetadataBuilder,
-    AscendMLABackendBase,
+    AscendMLABackend,
     AscendMLAImpl,
     AscendMLAMetadata,
     AscendMLAMetadataBuilder,
@@ -383,7 +383,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Current-KV workspaces are consumed by MLA kernels, independently of
         # the scheduler's logical block size and DCP interleave size.
-        block_size = AscendMLABackendBase.get_supported_kernel_block_sizes()[0]
+        block_size = AscendMLABackend.get_supported_kernel_block_sizes()[0]
         cache_shape = (cdiv(max_tokens, block_size), block_size, self.num_kv_heads)
         return (
             torch.empty((*cache_shape, self.kv_lora_rank), dtype=self.dtype, device=device),

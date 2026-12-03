@@ -22,7 +22,7 @@ from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
-from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackendBase, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -76,9 +76,9 @@ def prepare_draft_fia_lengths(
 def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
-    if issubclass(backend, AscendMLABackendBase):
+    if issubclass(backend, AscendMLABackend):
         mla_groups = [
-            group for groups in attn_groups for group in groups if issubclass(group.backend, AscendMLABackendBase)
+            group for groups in attn_groups for group in groups if issubclass(group.backend, AscendMLABackend)
         ]
         use_a3 = all(getattr(group.get_metadata_builder(0), "use_a3_mla_sink", False) for group in mla_groups)
         use_flashmla = all(issubclass(group.backend, AscendFlashMLABackend) for group in mla_groups)

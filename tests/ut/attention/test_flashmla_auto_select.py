@@ -86,7 +86,7 @@ def test_dense_layer_selects_backend_before_impl(monkeypatch, quantized, draft, 
     backend = args["attn_backend"]
     assert backend is (mla_v1.AscendFlashMLABackend if flash else mla_v1.AscendMLABackend)
     assert backend.is_mla()
-    assert not issubclass(mla_v1.AscendFlashMLABackend, mla_v1.AscendMLABackend)
+    assert mla_v1.AscendFlashMLABackend.full_cls_name() != mla_v1.AscendMLABackend.full_cls_name()
     assert issubclass(backend.get_builder_cls(), mla_v1.AscendFlashMLAMetadataBuilder) is flash
     assert issubclass(backend.get_builder_cls(), AscendMlaDCPMetadataBuilder) is (dcp_size > 1)
     if dcp_size == 1:

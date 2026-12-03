@@ -9,7 +9,7 @@ import torch
 
 import vllm_ascend.ops  # noqa: F401
 from vllm_ascend.attention import mla_v1
-from vllm_ascend.attention.mla_v1 import AscendMLABackendBase, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 
 # These are input configurations, not production alignment constants.
 MANAGER_BLOCK_SIZES = (16, 32, 128, 6144)
@@ -37,7 +37,7 @@ def _impl(manager_block_size, capacity, quant=True):
 
 @pytest.mark.parametrize("manager_block_size", MANAGER_BLOCK_SIZES)
 def test_quant_staging_uses_backend_kernel_pages(manager_block_size):
-    kernel_page = min(AscendMLABackendBase.get_supported_kernel_block_sizes())
+    kernel_page = min(AscendMLABackend.get_supported_kernel_block_sizes())
     capacity = kernel_page + 1
     impl = _impl(manager_block_size, capacity)
     AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
@@ -60,10 +60,10 @@ def test_nonquant_staging_keeps_existing_prolog_limit(manager_block_size):
 
 
 def test_quant_staging_reads_backend_contract_not_a_literal(monkeypatch):
-    kernel_page = min(AscendMLABackendBase.get_supported_kernel_block_sizes())
+    kernel_page = min(AscendMLABackend.get_supported_kernel_block_sizes())
     alternative_page = kernel_page * 2
     getter = MagicMock(return_value=[alternative_page])
-    monkeypatch.setattr(AscendMLABackendBase, "get_supported_kernel_block_sizes", getter)
+    monkeypatch.setattr(AscendMLABackend, "get_supported_kernel_block_sizes", getter)
     impl = _impl(MANAGER_BLOCK_SIZES[0], alternative_page + 1)
     AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
     assert impl._flashmla_writer_buffers[0].shape[1] == alternative_page
@@ -71,7 +71,7 @@ def test_quant_staging_reads_backend_contract_not_a_literal(monkeypatch):
 
 
 def test_quant_staging_survives_manager_replanning_and_reload():
-    kernel_page = min(AscendMLABackendBase.get_supported_kernel_block_sizes())
+    kernel_page = min(AscendMLABackend.get_supported_kernel_block_sizes())
     impl = _impl(MANAGER_BLOCK_SIZES[0], kernel_page + 1)
     AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
     buffers = impl._flashmla_writer_buffers
@@ -103,7 +103,7 @@ def test_quant_staging_survives_manager_replanning_and_reload():
     ],
 )
 def test_quant_writer_scatter_independent_page_geometry(monkeypatch, edge, output_kv):
-    kernel_page = min(AscendMLABackendBase.get_supported_kernel_block_sizes())
+    kernel_page = min(AscendMLABackend.get_supported_kernel_block_sizes())
     capacity = kernel_page * 2 + 1
     tokens = {
         "empty": 0,
@@ -196,7 +196,7 @@ def test_quant_writer_scatter_independent_page_geometry(monkeypatch, edge, outpu
 
 
 def test_quant_writer_rejects_capacity_overflow_before_operator(monkeypatch):
-    capacity = min(AscendMLABackendBase.get_supported_kernel_block_sizes())
+    capacity = min(AscendMLABackend.get_supported_kernel_block_sizes())
     impl = _impl(MANAGER_BLOCK_SIZES[0], capacity)
     AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
     op = MagicMock()

@@ -45,7 +45,7 @@ class AscendKimiModelState(AscendMambaHybridModelState):
 
         from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-        from vllm_ascend.attention.mla_v1 import AscendMLABackendBase
+        from vllm_ascend.attention.mla_v1 import AscendMLABackend
         from vllm_ascend.attention.sfa_v1 import AscendSFABackend
         from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
         from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
@@ -58,7 +58,7 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         backends = set(draft_layers.values())
         if not backends or not (
             backends == {AscendFlashAttentionBackend}
-            or all(issubclass(backend, AscendMLABackendBase) for backend in backends)
+            or all(issubclass(backend, AscendMLABackend) for backend in backends)
         ):
             return False
         # The runner's attention groups also include the draft layers.

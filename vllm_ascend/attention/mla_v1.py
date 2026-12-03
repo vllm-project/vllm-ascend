@@ -1,4 +1,3 @@
-from abc import abstractmethod
 from copy import copy
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar, NamedTuple, TypeVar
@@ -122,15 +121,14 @@ def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
     return torch_npu.npu_quantize(rows.flatten(1).float(), scale, None, torch.float8_e4m3fn, -1, False).view_as(rows)
 
 
-class AscendMLABackendBase(AttentionBackend):
-    """Shared page geometry for the dense Ascend MLA backends."""
+class AscendMLABackend(AttentionBackend):
+    """Default dense MLA backend for the FIA path.
+
+    During automatic selection, the platform returns this class as the candidate.
+    AscendMLAAttention selects AscendFlashMLABackend for eligible layers.
+    """
 
     accept_output_buffer: bool = True
-
-    @staticmethod
-    @abstractmethod
-    def _cache_components(spec: AscendMLAAttentionSpec) -> tuple[tuple[int, ...], tuple[torch.dtype, ...]]:
-        raise NotImplementedError
 
     @classmethod
     def is_mla(cls) -> bool:
@@ -178,14 +176,6 @@ class AscendMLABackendBase(AttentionBackend):
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [128]
 
-
-class AscendMLABackend(AscendMLABackendBase):
-    """Default dense MLA backend for the FIA path.
-
-    During automatic selection, the platform returns this class as the candidate.
-    AscendMLAAttention selects AscendFlashMLABackend for eligible layers.
-    """
-
     @staticmethod
     def get_name() -> str:
         return "ASCEND_MLA"
@@ -221,7 +211,7 @@ class AscendMLABackend(AscendMLABackendBase):
         return AscendMLAImpl
 
 
-class AscendFlashMLABackend(AscendMLABackendBase):
+class AscendFlashMLABackend(AscendMLABackend):
     @staticmethod
     def get_name() -> str:
         return "ASCEND_FLASHMLA"
@@ -397,7 +387,7 @@ class AscendMLAAttention(MLAAttention):
                     dtype=dtype,
                 ):
                     attn_backend = AscendFlashMLABackend
-        if attn_backend is not None and issubclass(attn_backend, AscendMLABackendBase):
+        if attn_backend is not None and issubclass(attn_backend, AscendMLABackend):
             extra_impl_args.setdefault("layer_name", prefix)
             extra_impl_args.setdefault("layer_quant_config", quant_config)
         super().__init__(
@@ -1635,7 +1625,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         # Quantized staging follows the backend kernel geometry. Keep the
         # existing PROLOG limit for the unquantized writer.
         block_size = (
-            min(AscendMLABackendBase.get_supported_kernel_block_sizes())
+            min(AscendMLABackend.get_supported_kernel_block_sizes())
             if self.use_quant_flashmla
             else min(self.vllm_config.cache_config.block_size, PROLOG_V3_MAX_BLOCK_SIZE)
         )
