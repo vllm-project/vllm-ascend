@@ -292,6 +292,7 @@ class XModel(AttributeSetterMixin, Model):
 
 class XModelConfig(AttributeSetterMixin, ModelConfig):
     """:mod:`xlite._C.ModelConfig` subclass with safe attribute setting for better backwards compatibility."""
+
     index_kpool: int
 
 
