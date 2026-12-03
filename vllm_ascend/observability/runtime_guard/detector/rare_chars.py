@@ -649,6 +649,33 @@ class RareCharsDetector(ConfigBackedDetector):
                 self.warmup(None)
             except Exception:
                 return []
+        # P8: array conversion / row filtering / batch-position mapping touch
+        # only the call arguments, never detector state. Doing them OUTSIDE
+        # the feed lock keeps the lock window at the native critical section
+        # (measured ~0.5 ms per batch). With them inside, thread contention
+        # stretched the window to ~14 ms, which delayed the config-bus
+        # worker's Gloo due-broadcast and surfaced as +11% wall on the
+        # non-output rank's end-of-wave bus wait (TP2, Qwen3-8B).
+        tok = np.asarray(token_ids[:n], dtype=np.int64)
+        top1_a = np.asarray(top1_logprobs[:n], dtype=np.float64)
+        chosen_a = np.asarray(chosen_logprobs[:n], dtype=np.float64)
+        # Vector filter: one index pass + numpy gather (no per-row Python
+        # float()/append into five parallel lists).
+        keep_idx = [i for i in range(n) if req_ids[i] and int(tok[i]) >= 0]
+        if not keep_idx:
+            return []
+        keep_ids = [req_ids[i] for i in keep_idx]
+        keep_tok = tok[keep_idx]
+        keep_top1 = top1_a[keep_idx]
+        keep_chosen = chosen_a[keep_idx]
+        batch_req_ids = list(getattr(getattr(self._runner, "input_batch", None), "req_ids", None) or [])
+        if not batch_req_ids:
+            last = getattr(getattr(self._runner, "runtime_guard", None), "_last_input_batch", None)
+            batch_req_ids = list(getattr(last, "req_ids", None) or [])
+        batch_pos = {rid: i for i, rid in enumerate(batch_req_ids)}
+        # Map to batch positions (not expanded logit-row indices) for dump_kv.
+        req_idxs = [batch_pos.get(rid, -1) for rid in keep_ids]
+        log_leader = runner_tp_rank(self._runner) == 0
         with self._lock:
             if not self._session.can_feed() or not self._session.warmed:
                 return []
@@ -657,29 +684,13 @@ class RareCharsDetector(ConfigBackedDetector):
             except Exception as exc:
                 self._mark_warmup_failed(exc)
                 return []
-            # Vector filter: one index pass + numpy gather (no per-row Python
-            # float()/append into five parallel lists).
-            tok = np.asarray(token_ids[:n], dtype=np.int64)
-            top1_a = np.asarray(top1_logprobs[:n], dtype=np.float64)
-            chosen_a = np.asarray(chosen_logprobs[:n], dtype=np.float64)
-            keep_idx = [i for i in range(n) if req_ids[i] and int(tok[i]) >= 0]
-            if not keep_idx:
-                return []
-            keep_ids = [req_ids[i] for i in keep_idx]
-            batch_req_ids = list(getattr(getattr(self._runner, "input_batch", None), "req_ids", None) or [])
-            if not batch_req_ids:
-                last = getattr(getattr(self._runner, "runtime_guard", None), "_last_input_batch", None)
-                batch_req_ids = list(getattr(last, "req_ids", None) or [])
-            batch_pos = {rid: i for i, rid in enumerate(batch_req_ids)}
-            # Map to batch positions (not expanded logit-row indices) for dump_kv.
-            req_idxs = [batch_pos.get(rid, -1) for rid in keep_ids]
             return self._feed_native_locked(
                 req_ids=keep_ids,
                 req_idxs=req_idxs,
-                token_ids=tok[keep_idx],
-                top1=top1_a[keep_idx],
-                chosen=chosen_a[keep_idx],
-                log_leader=runner_tp_rank(self._runner) == 0,
+                token_ids=keep_tok,
+                top1=keep_top1,
+                chosen=keep_chosen,
+                log_leader=log_leader,
             )
 
     def _copy_recent(self, req_state: RareCharsReqState, batch: RareRowBatch, row: int) -> None:

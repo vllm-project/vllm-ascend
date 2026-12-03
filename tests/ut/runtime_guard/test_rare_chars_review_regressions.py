@@ -886,3 +886,110 @@ def test_mask_chunked_prefill_1d_input():
     ns = torch.tensor([2, 0, 1], dtype=torch.int32)
     out = RuntimeGuardProcessor._mask_chunked_prefill_tokens(ids, ns)
     assert out.tolist() == [5, -1, 7]
+
+
+def _p8_detector(tmp_path: Path, batch_req_ids: list[str] | None):
+    """P8 tests: detector with a fake native layer (no C extension needed)."""
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+    RequestGuardStore.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c.json",
+        report_dir=tmp_path / "r",
+        ensure_file=False,
+        hot_reload=False,
+    )
+    cfg._data.setdefault("detector", {})["rare_chars"] = {"enabled": True}
+    cfg._invalidate_hot_path_gates()
+    runner = SimpleNamespace(tp_rank=0, input_batch=None)
+    if batch_req_ids is not None:
+        runner.input_batch = SimpleNamespace(req_ids=batch_req_ids)
+    det = RareCharsDetector(runtime_config=cfg, runner=runner)
+    det._think_end_cfg = "none"
+    det._think_end_id = None
+    det._alert_monitor = False
+    det._session.mark_ready()
+    return det
+
+
+def test_feed_precomputed_filter_and_mapping_contract(tmp_path: Path, monkeypatch):
+    """P8: moving array work out of the feed lock keeps behavior identical.
+
+    Row filtering (empty req_id / negative token) and batch-position mapping
+    (missing req_id -> -1) must survive the lock-window refactor.
+    """
+    det = _p8_detector(tmp_path, batch_req_ids=["b0", "b1", "b2"])
+    captured: dict = {}
+
+    def _fake_native(**kw):
+        captured.update(kw)
+        return []
+
+    monkeypatch.setattr(det, "_ensure_engine_locked", lambda *a, **k: None)
+    monkeypatch.setattr(det, "_feed_native_locked", _fake_native)
+    alerts = det.feed_precomputed(
+        req_ids=["", "b1", "b2", "zzz"],
+        token_ids=[5, -1, 7, 9],
+        top1_logprobs=[0.1, 0.2, 0.3, 0.4],
+        chosen_logprobs=[0.5, 0.6, 0.7, 0.8],
+    )
+    assert alerts == []
+    assert captured["req_ids"] == ["b2", "zzz"]
+    assert list(captured["token_ids"]) == [7, 9]
+    assert list(captured["top1"]) == [pytest.approx(0.3), pytest.approx(0.4)]
+    assert list(captured["chosen"]) == [pytest.approx(0.7), pytest.approx(0.8)]
+    assert captured["req_idxs"] == [2, -1]
+    assert captured["log_leader"] is True
+    RequestGuardStore.reset_for_tests()
+
+
+def test_feed_precomputed_materializes_arrays_outside_feed_lock(tmp_path: Path, monkeypatch):
+    """P8: np.asarray must not run while the feed lock is held.
+
+    Under TP the ~14ms lock window (array work inside the lock) delayed the
+    config-bus worker's Gloo due-broadcast and cost +11% wall on the
+    non-output rank. The lock must only cover the native critical section.
+    """
+    det = _p8_detector(tmp_path, batch_req_ids=["b0", "b1"])
+    store = RequestGuardStore.get()
+    store.get_or_create("b1")
+
+    orig_asarray = np.asarray
+    in_lock = {"held": False}
+
+    class _TracingLock:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.acquire()
+            in_lock["held"] = True
+
+        def __exit__(self, *exc):
+            in_lock["held"] = False
+            self._inner.release()
+            return False
+
+        def acquire(self, blocking=True, timeout=-1):
+            return self._inner.acquire(blocking=blocking, timeout=timeout)
+
+        def release(self):
+            self._inner.release()
+
+    det._lock = _TracingLock(det._lock)  # type: ignore[assignment]
+
+    def _guarded_asarray(*a, **k):
+        assert not in_lock["held"], "np.asarray called under the feed lock (P8 regression)"
+        return orig_asarray(*a, **k)
+
+    monkeypatch.setattr(np, "asarray", _guarded_asarray)
+    monkeypatch.setattr(det, "_ensure_engine_locked", lambda *a, **k: None)
+    monkeypatch.setattr(det, "_feed_native_locked", lambda **kw: [])
+    det.feed_precomputed(
+        req_ids=["b0", "b1"],
+        token_ids=[3, 4],
+        top1_logprobs=[0.1, 0.2],
+        chosen_logprobs=[0.3, 0.4],
+    )
+    assert in_lock["held"] is False
+    RequestGuardStore.reset_for_tests()
