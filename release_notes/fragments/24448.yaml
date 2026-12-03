@@ -1,4 +1,0 @@
-pr: 24448
-entries:
-  - category: performance
-    text: Qwen2 and Qwen2.5 inference through the Transformers backend now uses Ascend's optimized normalization implementation.
