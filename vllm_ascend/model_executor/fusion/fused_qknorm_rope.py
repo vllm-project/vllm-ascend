@@ -8,11 +8,14 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.triton_utils import HAS_TRITON
 
+# Initialize the ops package before device_op imports its Triton submodules.
+from vllm_ascend.ops.layernorm import AscendRMSNorm
+from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding, AscendYaRNRotaryEmbedding
+
+# isort: split
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.layernorm import AscendRMSNorm
-from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding, AscendYaRNRotaryEmbedding
 from vllm_ascend.utils import enable_sp
 
 
