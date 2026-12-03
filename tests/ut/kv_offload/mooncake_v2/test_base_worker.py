@@ -824,3 +824,17 @@ def test_base_worker_abstract_contract() -> None:
         worker.get_block_ids_with_load_errors()
     with pytest.raises(NotImplementedError):
         worker.start_load_kv(MagicMock())
+
+
+def test_qfa_k_descale_transfer_uses_actual_head_and_token_axes():
+    from dataclasses import replace
+
+    from vllm_ascend.attention.qfa_int8_cache import qfa_int8_cache_spec, qfa_int8_paged_cache_views
+
+    spec = qfa_int8_cache_spec(replace(make_full_spec(block_size=384, num_kv_heads=2), head_size=128, head_size_v=128))
+    pitch = 2 * spec.page_size_bytes
+    raw = torch.empty(3 * pitch + 64, dtype=torch.int8)[64:]
+    caches = qfa_int8_paged_cache_views(raw, 3, 2, 128, 384, page_stride_bytes=pitch)
+    shapes = [MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, cache) for cache in caches]
+    assert shapes == [(2, 4, 384, 32), (2, 384), (2, 4, 384, 32)]
+    assert all(cache.stride(0) * cache.element_size() == pitch for cache in caches)

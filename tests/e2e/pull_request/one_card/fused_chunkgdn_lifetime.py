@@ -37,7 +37,7 @@ def check_lifetime(artifact_dir):
 
     expected = []
     for seed in range(16):
-        xs = inputs([1024], "token", seed=seed, hv=spec.value_heads)
+        xs = inputs([1024], "token", seed=seed, hv=spec.value_heads, hk=spec.key_heads)
         expected.append(tuple(t.cpu() for t in run(xs)))
     del xs
     torch.npu.synchronize()
@@ -49,7 +49,7 @@ def check_lifetime(artifact_dir):
         torch.npu.reset_peak_memory_stats()
         before = torch.npu.memory_allocated()
         for seed in range(16):
-            xs = inputs([1024], "token", seed=seed, hv=spec.value_heads)
+            xs = inputs([1024], "token", seed=seed, hv=spec.value_heads, hk=spec.key_heads)
             if cross_stream:
                 stream.wait_stream(parent)
             with torch.npu.stream(stream):
@@ -57,7 +57,9 @@ def check_lifetime(artifact_dir):
             del xs
             # Match the size of the interleaved QKV/Z parents and overwrite
             # a reusable allocation on the producer stream after enqueueing.
-            scratch = torch.empty((1024, (16 + 2 * spec.value_heads) * 128), dtype=torch.bfloat16, device="npu")
+            scratch = torch.empty(
+                (1024, 2 * (spec.key_heads + spec.value_heads) * 128), dtype=torch.bfloat16, device="npu"
+            )
             scratch.fill_(123)
             del scratch
         queued = torch.npu.memory_allocated()

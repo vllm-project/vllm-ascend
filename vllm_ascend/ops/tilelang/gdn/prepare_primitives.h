@@ -62,7 +62,7 @@ __aicore__ inline void tl_gdn_solve16_batch(AscendC::LocalTensor<float> leaf, As
 }
 
 // SPDX-License-Identifier: Apache-2.0
-// Three head columns share one 32-byte-padded token row. Padded columns are zero.
+// Each token row has eight independent FP32 columns in aligned UB storage.
 // Sequential FP32 addition follows the native recurrence's inclusive gate sum.
 __aicore__ inline void tl_gdn_prefix_row8(AscendC::LocalTensor<float> rows) {
   AscendC::PipeBarrier<PIPE_V>();
@@ -79,9 +79,8 @@ __aicore__ inline void tl_gdn_prefix_row8(AscendC::LocalTensor<float> rows) {
 
 namespace gdn_prefetch {
 using namespace AscendC;
-constexpr int kRatio = 3;
-constexpr int kKeyHeads = 8;
-constexpr int kKeyHeadsPerTask = kRatio == 2 ? 4 : 2;
+// GDN_PREPARE_HEAD_LAYOUT
+static_assert(kKeyHeads % kKeyHeadsPerTask == 0);
 constexpr int kTasksPerChunk = kKeyHeads / kKeyHeadsPerTask;
 constexpr int kSiblings = kKeyHeadsPerTask * kRatio;
 constexpr int kFirst = kRatio - 1;

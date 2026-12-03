@@ -1273,3 +1273,76 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
 class TestMooncakeHybridConnectorLoadedGroups(unittest.TestCase):
     def test_loaded_group_ids_hook_is_version_gated(self):
         self.assertIn("get_loaded_kv_cache_group_ids", MooncakeConnector.__dict__)
+
+
+def test_qfa_hybrid_pull_respects_group_and_peer_stride():
+    """Run the legacy hybrid receive path over CPU storage using RDMA byte addresses."""
+    from vllm_ascend.attention.qfa_int8_cache import qfa_int8_page_size_bytes, qfa_int8_paged_cache_views
+
+    blocks, block, heads, dim = 6, 128, 1, 32
+    packet = qfa_int8_page_size_bytes(heads, block, dim)
+    source_stride, dest_stride = 2 * packet, 3 * packet
+    src = torch.full((blocks * source_stride,), 5, dtype=torch.int8)
+    dst = torch.full((blocks * dest_stride,), 49, dtype=torch.int8)
+
+    def bindings(raw, pitch):
+        caches = list(qfa_int8_paged_cache_views(raw, blocks, heads, dim, block, page_stride_bytes=pitch))
+        caches.append(raw[packet:].as_strided((blocks, 64), (pitch, 1)))
+        return caches
+
+    source, destination = bindings(src, source_stride), bindings(dst, dest_stride)
+    for component, cache in enumerate(source):
+        for i in range(blocks):
+            cache[i].fill_(10 * component + i + 1)
+    local_keys = [("attn", 0), ("attn", 1), ("attn", 2), ("gdn", 0)]
+    permutation = [3, 1, 0, 2]
+    remote = [source[i] for i in permutation]
+    thread = object.__new__(KVCacheRecvingThread)
+    thread.tp_rank = 0
+    thread.qfa_components = local_keys
+    thread.local_engine_id, thread.local_handshake_port = "D", 2
+    thread.remote_metadata_lock = threading.Lock()
+    thread.hma_group_size, thread._prefill_pp_size = 2, 1
+    thread.kv_cache_specs = [None, None]
+    thread.addr_group_idx = [[0], [0], [0], [1]]
+    thread.kv_caches_base_addr = {
+        "D": {2: [v.data_ptr() for v in destination]},
+        "P": {1: [v.data_ptr() for v in remote]},
+    }
+    thread.remote_te_port = {"P": {1: 8000}}
+    thread.remote_qfa_components = {"P": {1: [local_keys[i] for i in permutation]}}
+    thread.remote_block_lens = {"P": {1: [v[0].nbytes for v in remote]}}
+    thread.remote_block_strides = {"P": {1: [source_stride] * 4}}
+    thread.block_stride_per_addr = [dest_stride] * 4
+    thread.block_len_per_addr = [v[0].nbytes for v in destination]
+    copied = []
+
+    def read(_session, local_ptrs, remote_ptrs, sizes):
+        for local, peer, nbytes in zip(local_ptrs, remote_ptrs, sizes, strict=True):
+            assert dst.data_ptr() <= local <= dst.data_ptr() + dst.nbytes - nbytes
+            assert src.data_ptr() <= peer <= src.data_ptr() + src.nbytes - nbytes
+            copied.append((local - dst.data_ptr(), nbytes))
+            ctypes.memmove(local, peer, nbytes)
+        return 0
+
+    thread.engine = types.SimpleNamespace(batch_transfer_sync_read=read)
+    thread._transfer_kv_cache_all_groups(
+        dict(
+            remote_request_id="r",
+            remote_engine_id="P",
+            remote_host="localhost",
+            remote_handshake_port=1,
+            remote_block_ids=[[4, 1, 2], [5]],
+            local_block_ids=[[2, 3, 4], [1]],
+        )
+    )
+    for layer in range(3):
+        for local, peer in zip((2, 3, 4), (4, 1, 2), strict=True):
+            assert torch.equal(destination[layer][local], source[layer][peer])
+    assert torch.equal(destination[3][1], source[3][5])
+    assert len(copied) == 10
+    touched = torch.zeros_like(dst, dtype=torch.bool)
+    for page in (2, 3, 4):
+        touched[page * dest_stride : page * dest_stride + packet] = True
+    touched[dest_stride + packet : dest_stride + packet + 64] = True
+    assert (dst[~touched] == 49).all()

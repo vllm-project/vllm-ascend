@@ -16,8 +16,12 @@ class Specification:
     head_dim: int = 128
 
     def __post_init__(self):
-        if self.key_heads != 8 or self.value_heads not in (16, 24, 32):
-            raise ValueError("Requires HK8 and HV16, HV24 or HV32")
+        if self.key_heads not in (2, 4, 8, 16) or self.value_heads not in (
+            2 * self.key_heads,
+            3 * self.key_heads,
+            4 * self.key_heads,
+        ):
+            raise ValueError("Requires 2, 4, 8 or 16 rank-local K heads and 2, 3 or 4 V heads per K head")
         if self.activation not in ("silu", "sigmoid"):
             raise ValueError("Unsupported output gate")
         if self.chunk != 64 or self.head_dim != 128:
@@ -36,7 +40,9 @@ class Specification:
 
     @property
     def key_heads_per_task(self) -> int:
-        return 4 if self.ratio == 2 else 2
+        # A pair of AIVs handles two K heads at a time. Ratio2 normally
+        # groups two such pairs; a two-head rank needs only the first window.
+        return min(4, self.key_heads) if self.ratio == 2 else 2
 
     @property
     def value_heads_per_task(self) -> int:
@@ -46,6 +52,11 @@ class Specification:
     def value_heads_per_window(self) -> int:
         """Per-AIV live sibling heads; ratio4 reuses two slots in two windows."""
         return 2 if self.ratio == 4 else self.ratio
+
+    @property
+    def value_head_window_stride(self) -> int:
+        """Distance between an AIV's first V head in consecutive windows."""
+        return 4 if self.ratio == 2 else 2
 
     @property
     def windows_per_task(self) -> int:

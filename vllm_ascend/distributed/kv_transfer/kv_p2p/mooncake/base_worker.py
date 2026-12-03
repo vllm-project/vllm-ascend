@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.attention.qfa_int8_cache import is_qfa_cache_spec
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     SlidingWindowMLASpec,
@@ -501,6 +502,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape
 
         heads = spec.num_kv_heads
+        if len(shape) == 2 and cache.dtype == torch.float32 and is_qfa_cache_spec(spec):
+            # The QFA K descale plane has one float per token and head.
+            if shape[0] != heads or not cache[0].is_contiguous():
+                raise ValueError("QFA K descale requires a dense [KV heads, kernel block size] page.")
+            return shape
         if len(shape) > 3:
             # Packed/blocked HND caches (for example C8-MXFP PA_NZ K/V and
             # E8M0 scale caches) keep the KV-head axis first while splitting

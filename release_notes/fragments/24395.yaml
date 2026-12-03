@@ -2,8 +2,8 @@ pr: 24395
 entries:
   - category: feature
     text: >-
-      Added an experimental opt-in A3 fused ChunkGDN prefill candidate for
-      Qwen3.8 Flash Next, Qwen3.6-35B-A3B and Qwen3.5-397B-A17B through
-      gdn_prefill_config. Each supported TP2 head layout requires a matching
-      offline bundle, eager execution and FP32 SSM state; hardware validation
-      remains pending.
+      Added opt-in A3 fused ChunkGDN for eager pure prefill on Qwen3.6-35B-A3B,
+      Qwen3.5-397B-A17B, Qwen3.8-27B and Qwen3.8 Flash Next. Select a verified
+      offline bundle for the rank-local TP1, TP2, TP4 or TP8 head layout with
+      gdn_prefill_config. The three GQA models can use --kv-cache-dtype int8_qfa
+      with paged or padded hybrid KV storage. A3 model qualification is pending.

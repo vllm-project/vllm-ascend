@@ -22,7 +22,8 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
     # Ratio2 windows advance K heads; ratio4 windows advance siblings of the
     # same K head. Both keep only two V heads per AIV live at a time.
     window_kh_stride = 2 if ratio == 2 else 0
-    window_sibling_stride = 2 if ratio == 4 else 0
+    window_head_stride = spec.value_head_window_stride
+    gate_width = (windows - 1) * window_head_stride + lanes
     siblings = kh_per_task * ratio
     first_release = ratio - 2
     qspan = tvm.tir.Var("qspan", "int32")
@@ -188,43 +189,30 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
                                 T.copy(qb, QP[kh + 2 * window + vid, c, half * 32, 0])
                                 T.copy(kb, KP[kh + 2 * window + vid, c, half * 32, 0])
                         T.set_cross_flag("MTE3", 0)
-                        # Each AIV scans only its own heads; the second window
-                        # occupies adjacent padded columns, not a second scan.
+                        # A narrow DMA still occupies a 32-byte UB row. Load
+                        # each AIV's bounded head span at the aligned row start.
+                        # Ratio2's second pair starts at column four; ratio4's
+                        # second pair directly follows the first.
                         if g_h == 1 and b_h == 1:
                             T.tile.fill(gate_raw, 0)
                             T.tile.fill(beta_raw, 0)
-                            for window in T.serial(windows):
-                                first_head = (
-                                    hb + (window * window_kh_stride + vid) * ratio + window * window_sibling_stride
+                            first_head = hb + vid * ratio
+                            if valid == 64 and g_t >= hv and b_t >= hv:
+                                T.copy(
+                                    g2[start : start + 64, first_head : first_head + gate_width],
+                                    gate_raw[:, :gate_width],
                                 )
-                                if valid == 64:
-                                    T.copy(
-                                        g2[start : start + 64, first_head : first_head + lanes],
-                                        gate_raw[:, window * lanes : (window + 1) * lanes],
-                                    )
-                                    T.copy(
-                                        b2[start : start + 64, first_head : first_head + lanes],
-                                        beta_raw[:, window * lanes : (window + 1) * lanes],
-                                    )
-                                else:
-                                    for row in T.serial(64):
-                                        if row < valid:
-                                            T.copy(
-                                                G[
-                                                    (start + row) * g_t + first_head : (start + row) * g_t
-                                                    + first_head
-                                                    + lanes
-                                                ],
-                                                gate_raw[row, window * lanes : (window + 1) * lanes],
-                                            )
-                                            T.copy(
-                                                B[
-                                                    (start + row) * b_t + first_head : (start + row) * b_t
-                                                    + first_head
-                                                    + lanes
-                                                ],
-                                                beta_raw[row, window * lanes : (window + 1) * lanes],
-                                            )
+                                T.copy(
+                                    b2[start : start + 64, first_head : first_head + gate_width],
+                                    beta_raw[:, :gate_width],
+                                )
+                            else:
+                                for row in T.serial(64):
+                                    if row < valid:
+                                        gi = (start + row) * g_t + first_head
+                                        bi = (start + row) * b_t + first_head
+                                        T.copy(G[gi : gi + gate_width], gate_raw[row, :gate_width])
+                                        T.copy(B[bi : bi + gate_width], beta_raw[row, :gate_width])
                             T.copy(beta_raw, beta_fp)
                             T.tile.abs_experiment(gate_raw, gate_raw, 512)
                         T.wait_cross_flag(1)
@@ -232,14 +220,12 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
                             T.copy(Gram[block, window * window_kh_stride + vid, 0, 0], gram_shared)
                             T.tile.fill(leaves, 0)
                             for lane in T.serial(lanes):
-                                local_head = (
-                                    (window * window_kh_stride + vid) * ratio + window * window_sibling_stride + lane
-                                )
+                                local_head = vid * ratio + window * window_head_stride + lane
                                 if local_head < siblings:
                                     h = hb + local_head
                                     if g_h == 1 and b_h == 1:
-                                        T.tile.gather(gs, gate_raw, gate_idx, (window * lanes + lane) * 4)
-                                        T.tile.gather(bs, beta_fp, beta_idx, (window * lanes + lane) * 4)
+                                        T.tile.gather(gs, gate_raw, gate_idx, (window * window_head_stride + lane) * 4)
+                                        T.tile.gather(bs, beta_fp, beta_idx, (window * window_head_stride + lane) * 4)
                                         T.copy(bs, bh)
                                         T.copy(bh, bs)
                                     else:
@@ -293,9 +279,7 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
                             T.tile.fill(leaf_product, 0)
                             T.tile.abs_experiment(leaves, leaves, lanes * 1024)
                             for lane in T.serial(lanes):
-                                local_head = (
-                                    (window * window_kh_stride + vid) * ratio + window * window_sibling_stride + lane
-                                )
+                                local_head = vid * ratio + window * window_head_stride + lane
                                 if local_head < siblings:
                                     h = hb + local_head
                                     T.tile.fill(gf, 0)
@@ -319,9 +303,7 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
                             T.copy(KP[kh + window * window_kh_stride + vid, c, 32, 0], kb)
                             T.copy(kb, kf)
                             for lane in T.serial(lanes):
-                                local_head = (
-                                    (window * window_kh_stride + vid) * ratio + window * window_sibling_stride + lane
-                                )
+                                local_head = vid * ratio + window * window_head_stride + lane
                                 if local_head < siblings:
                                     h = hb + local_head
                                     T.copy(gs_all[lane, 0:64], gs)
@@ -399,4 +381,5 @@ def prepare(spec: Specification, beta_dtype: str = "bfloat16"):
         .with_attr("gdn_solve16_pair", lanes * 4)
         .with_attr("gdn_prefix3", 1)
         .with_attr("gdn_prefetch_cube_schedule", ratio)
+        .with_attr("gdn_prefetch_key_heads", hk)
     )

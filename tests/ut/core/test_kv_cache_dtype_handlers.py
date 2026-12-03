@@ -33,3 +33,11 @@ def test_hif8_handler_reports_custom_quant_mode():
     assert handler.name == "hif8"
     assert handler.torch_dtype() is torch.uint8
     assert handler.quant_mode() == KVQuantMode.CUSTOM
+
+
+def test_qfa_registers_signed_packet_storage():
+    from vllm_ascend.core.kv_cache_dtype_handlers import Int8QfaAscendHandler
+
+    assert "int8_qfa" in KV_CACHE_DTYPES
+    assert STR_DTYPE_TO_TORCH_DTYPE["int8_qfa"] is torch.int8
+    assert Int8QfaAscendHandler().quant_mode() == KVQuantMode.CUSTOM

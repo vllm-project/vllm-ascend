@@ -12,22 +12,20 @@ from vllm_ascend.ops.tilelang.gdn.compiler import load_specification
 from vllm_ascend.ops.tilelang.gdn.runtime import get_runtime
 
 
-def inputs(lengths, layout="bnsd", seed=73, hv=24):
+def inputs(lengths, layout="bnsd", seed=73, hv=24, hk=8):
     torch.manual_seed(seed)
     nt, ns = sum(lengths), len(lengths)
     if layout == "bnsd":
-        parent = torch.randn(1, 16 + hv, nt, 128, device="npu", dtype=torch.bfloat16)
-        q, k, v = (x.transpose(1, 2) for x in [parent[:, :8], parent[:, 8:16], parent[:, 16:]])
+        parent = torch.randn(1, 2 * hk + hv, nt, 128, device="npu", dtype=torch.bfloat16)
+        q, k, v = (x.transpose(1, 2) for x in parent.split((hk, hk, hv), dim=1))
     else:
-        parent = torch.randn(nt, (16 + 2 * hv) * 128, device="npu", dtype=torch.bfloat16)
-        q = parent[:, :1024].view(1, nt, 8, 128)
-        k = parent[:, 1024:2048].view(1, nt, 8, 128)
-        v = parent[:, 2048 : (16 + hv) * 128].view(1, nt, hv, 128)
+        parent = torch.randn(1, nt, 2 * (hk + hv), 128, device="npu", dtype=torch.bfloat16)
+        q, k, v, _ = parent.split((hk, hk, hv, hv), dim=2)
     g = -torch.rand(1, nt, hv, device="npu") * 0.05
     beta = torch.rand(1, nt, hv, device="npu", dtype=torch.bfloat16)
     state = torch.randn(ns, hv, 128, 128, device="npu") * 0.1
-    zparent = torch.randn(nt, (16 + 2 * hv) * 128, device="npu", dtype=torch.bfloat16)
-    z = zparent[:, (16 + hv) * 128 :].view(nt, hv, 128)
+    zparent = torch.randn(nt, 2 * (hk + hv), 128, device="npu", dtype=torch.bfloat16)
+    z = zparent[:, 2 * hk + hv :]
     weight = torch.randn(128, device="npu", dtype=torch.bfloat16) * 0.1 + 1
     cu = [0]
     for n in lengths:
@@ -148,7 +146,7 @@ def main():
         cases.extend([([16384], "token"), ([65] * 127 + [8129], "token")])
     try:
         for lengths, layout in cases:
-            xs = inputs(lengths, layout, hv=spec.value_heads)
+            xs = inputs(lengths, layout, hv=spec.value_heads, hk=spec.key_heads)
             q, k, v, g, b, s, z, w, m = xs
             # Include large positive/negative gates in the same full-chain check.
             if z.numel():
@@ -177,7 +175,7 @@ def main():
             rows.append(row)
             print(json.dumps(row), flush=True)
         # Continued state and concurrent streams use independent storage and waits.
-        xs = inputs([65], "token", hv=spec.value_heads)
+        xs = inputs([65], "token", hv=spec.value_heads, hk=spec.key_heads)
         q, k, v, g, b, s, z, w, m = xs
         _, reference_state = baseline(xs)
         _, actual_state = core(q, k, v, g, b, s, 128**-0.5, m)

@@ -786,7 +786,7 @@ class NPUWorker(GPUWorker):
             with set_current_vllm_config(self.vllm_config):
                 from vllm_ascend.ops.tilelang.gdn.integration import prepare_fused_prefill_workspace
 
-                prepare_fused_prefill_workspace(self.device)
+                prepare_fused_prefill_workspace(self.device, self.vllm_config)
                 self.model_runner.profile_run(randomize_inputs=randomize_inputs)
             logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
@@ -818,7 +818,7 @@ class NPUWorker(GPUWorker):
         ):
             from vllm_ascend.ops.tilelang.gdn.integration import prepare_fused_prefill_workspace
 
-            prepare_fused_prefill_workspace(self.device)
+            prepare_fused_prefill_workspace(self.device, self.vllm_config)
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
             # Keep the pre-graph Torch peak for diagnostics.

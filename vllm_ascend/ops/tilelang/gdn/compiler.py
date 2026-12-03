@@ -19,6 +19,19 @@ import torch
 
 from .specification import Specification
 
+RUNTIME_SOURCES = (
+    "runtime.py",
+    "integration.py",
+    "compiler.py",
+    "specification.py",
+    "prepare.py",
+    "prepare_primitives.h",
+    "recurrent.py",
+    "native_bridge.cpp",
+)
+BUNDLE_ENTRIES = ("prepare", "ho_core", "ho_norm")
+BUNDLE_FORMAT = 3
+
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -51,7 +64,9 @@ def compile_one(func, name, output, readonly, auto_sync=True, cce_auto_sync=True
             raise RuntimeError("Expected one prefix marker, got " + repr(sites))
         code = code.replace(sites[0], "              tl_gdn_prefix_row8(gate_raw[0]);")
     if func.attrs.get("gdn_prefetch_cube_schedule", 0):
-        code = apply_schedule(code, int(func.attrs["gdn_prefetch_cube_schedule"]))
+        code = apply_schedule(
+            code, int(func.attrs["gdn_prefetch_cube_schedule"]), int(func.attrs.get("gdn_prefetch_key_heads", 8))
+        )
     match = re.search(r'extern "C" void call\((.*?)\)\s*\{', code, re.S)
     if not match:
         raise RuntimeError("unexpected TileLang call ABI")
@@ -145,9 +160,8 @@ def compile_one(func, name, output, readonly, auto_sync=True, cce_auto_sync=True
     return entry
 
 
-def apply_schedule(code, ratio=3):
-    if ratio not in (2, 3, 4):
-        raise ValueError("Unsupported head ratio")
+def apply_schedule(code, ratio=3, key_heads=8):
+    spec = Specification(key_heads=key_heads, value_heads=key_heads * ratio)
     first = code.index("if ASCEND_IS_AIC {")
     second = code.index("if ASCEND_IS_AIC {", first + 1)
     opening = code.index("{", second)
@@ -181,9 +195,15 @@ def apply_schedule(code, ratio=3):
     code = code[: opening + 1] + replacement + code[end - 1 :]
     p = code.index('extern "C" __global__')
     helper = Path(__file__).with_name("prepare_primitives.h").read_text()
-    if helper.count("constexpr int kRatio = 3;") != 1:
+    marker = "// GDN_PREPARE_HEAD_LAYOUT"
+    if helper.count(marker) != 1:
         raise RuntimeError("Missing schedule specialization marker")
-    helper = helper.replace("constexpr int kRatio = 3;", f"constexpr int kRatio = {ratio};")
+    helper = helper.replace(
+        marker,
+        f"constexpr int kRatio = {spec.ratio};\n"
+        f"constexpr int kKeyHeads = {spec.key_heads};\n"
+        f"constexpr int kKeyHeadsPerTask = {spec.key_heads_per_task};",
+    )
     code = code[:p] + helper + "\n" + code[p:]
     # Only the private scope is allowed to own Cube event instructions.
     start = code.index("if ASCEND_IS_AIC {", code.index('extern "C" __global__'))
@@ -216,15 +236,14 @@ def cann_fingerprint():
 
 
 @cache
-def load_specification(root):
-    return Specification(**json.loads((Path(root) / "manifest.json").read_text())["specialization"])
-
-
-@cache
-def load_artifacts(root):
-    manifest = json.loads((root / "manifest.json").read_text())
-    if manifest["format"] != 2:
-        raise ValueError("Unsupported ChunkGDN bundle format")
+def _verified_manifest(root):
+    checksum_file = root / "manifest.sha256"
+    if not checksum_file.is_file():
+        raise ValueError("Missing ChunkGDN manifest checksum; rebuild the offline bundle")
+    manifest_path = checked_path(root, "manifest.json", checksum_file.read_text().strip())
+    manifest = json.loads(manifest_path.read_bytes())
+    if manifest["format"] != BUNDLE_FORMAT:
+        raise ValueError("Unsupported ChunkGDN bundle format; rebuild the offline bundle")
     for package in ("torch", "torch-npu"):
         if importlib.metadata.version(package) != manifest["abi"][package]:
             raise RuntimeError(f"Rebuild ChunkGDN for the installed {package}")
@@ -236,15 +255,31 @@ def load_artifacts(root):
     if cann_fingerprint() != manifest["toolchain"]["cann_fingerprint"]:
         raise RuntimeError("CANN installation changed: rebuild the bundle")
     source = Path(__file__).resolve().parent
-    for name, checksum in manifest["runtime_sources"].items():
-        checked_path(source, name, checksum)
+    for name in RUNTIME_SOURCES:
+        checked_path(source, name, manifest["runtime_sources"][name])
     bridge = manifest["bridge"]
-    torch.ops.load_library(str(checked_path(root, bridge["path"], bridge["sha256"])))
-    names = ("prepare", "ho_core", "ho_norm")
-    entries = {name: manifest["entries"][name] for name in names}
+    checked_path(root, bridge["path"], bridge["sha256"])
+    if set(manifest["entries"]) != set(BUNDLE_ENTRIES):
+        raise ValueError("Incomplete or unexpected ChunkGDN kernel entries")
+    for entry in manifest["entries"].values():
+        checked_path(root, entry["path"], entry["sha256"])
+    return manifest
+
+
+@cache
+def load_specification(root):
+    return Specification(**_verified_manifest(Path(root).expanduser().resolve())["specialization"])
+
+
+@cache
+def load_artifacts(root):
+    root = Path(root).expanduser().resolve()
+    manifest = _verified_manifest(root)
+    entries = manifest["entries"]
+    torch.ops.load_library(str(root / manifest["bridge"]["path"]))
     handles = {}
     for name, entry in entries.items():
-        path = checked_path(root, entry["path"], entry["sha256"])
+        path = root / entry["path"]
         handles[name] = torch.ops.ascend_tilelang_gdn.load_kernel(
             str(path), "fused_chunkgdn_" + name, len(entry["inputs"]) + len(entry["outputs"]), len(entry["scalars"])
         )
@@ -254,13 +289,18 @@ def load_artifacts(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--value-heads", type=int, choices=(16, 24, 32), default=24)
+    parser.add_argument("--key-heads", type=int, default=8, help="Rank-local K head count")
+    parser.add_argument("--value-heads", type=int, default=24, help="Rank-local V head count")
     parser.add_argument("--activation", choices=("silu", "sigmoid"), default="sigmoid")
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--max-chunks", type=int, default=256)
     args = parser.parse_args()
     spec = Specification(
-        value_heads=args.value_heads, activation=args.activation, max_tokens=args.max_tokens, max_chunks=args.max_chunks
+        key_heads=args.key_heads,
+        value_heads=args.value_heads,
+        activation=args.activation,
+        max_tokens=args.max_tokens,
+        max_chunks=args.max_chunks,
     )
     if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "-1":
         raise RuntimeError("Set ASCEND_RT_VISIBLE_DEVICES=-1 for offline compilation")
@@ -273,8 +313,11 @@ def main():
 
     root = args.output.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    if (root / "manifest.json").exists():
-        raise ValueError("Use a new output directory; do not overwrite a serving bundle")
+    if any(root.iterdir()):
+        raise ValueError("Use an empty output directory for a new ChunkGDN build")
+    # A competing build or a retry must never bless a partial/stale binary.
+    build_marker = root / ".building"
+    build_marker.touch(exist_ok=False)
     entries = {}
     for name, post in (("prepare", None), ("ho_core", False), ("ho_norm", True)):
         if post is None:
@@ -312,7 +355,7 @@ def main():
     if torch.npu.is_initialized():
         raise RuntimeError("Offline build unexpectedly initialized an NPU")
     manifest = {
-        "format": 2,
+        "format": BUNDLE_FORMAT,
         "specialization": spec.to_dict(),
         "abi": {p: importlib.metadata.version(p) for p in ("torch", "torch-npu")},
         "toolchain": {
@@ -322,14 +365,14 @@ def main():
         },
         "entries": entries,
         "bridge": {"path": "gdn_bridge.so", "sha256": digest(root / "gdn_bridge.so")},
-        "runtime_sources": {
-            p.name: digest(p)
-            for p in source.glob("*.py")
-            if p.name in ("runtime.py", "integration.py", "compiler.py", "specification.py")
-        },
+        "runtime_sources": {name: digest(source / name) for name in RUNTIME_SOURCES},
         "validation": "Compiled offline; run numerical and model checks before deployment",
     }
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    pending = root / "manifest.json.tmp"
+    pending.write_text(json.dumps(manifest, indent=2) + "\n")
+    (root / "manifest.sha256").write_text(digest(pending) + "\n")
+    pending.replace(root / "manifest.json")
+    build_marker.unlink()
 
 
 if __name__ == "__main__":

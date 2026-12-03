@@ -162,3 +162,82 @@ class AscendC8KVCacheAttentionMethod(AscendAttentionScheme):
             "attention backend."
         )
         raise RuntimeError(err_msg)
+
+
+def _qfa_v_scale_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
+    """Weight loader for the QFA per-head V cache scale (``fa_v.scale``).
+
+    The checkpoint carries the FULL-width per-head FP32 scale
+    (``[Hkv_total]``); attention-module parameters bypass the linear
+    sharding, so slice it here following the same GQA TP rule vLLM uses
+    for KV heads: a plain ``tp_size``-way narrow when
+    ``Hkv_total >= tp_size``, replication groups otherwise.
+    """
+    if loaded_weight.dim() != 1:
+        loaded_weight = loaded_weight.flatten()
+    if loaded_weight.numel() != param.numel():
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+        per_rank = param.numel()
+        total_heads = loaded_weight.numel()
+        if total_heads >= tp_size and total_heads == tp_size * per_rank:
+            start = tp_rank * per_rank
+        elif total_heads > 0 and per_rank == 1 and tp_size % total_heads == 0:
+            start = tp_rank // (tp_size // total_heads)
+        else:
+            raise ValueError(
+                f"Cannot shard {total_heads} QFA V scales over TP{tp_size} with {per_rank} local KV heads."
+            )
+        loaded_weight = loaded_weight.narrow(0, start, per_rank)
+    if not bool(torch.all(torch.isfinite(loaded_weight) & (loaded_weight > 0))):
+        raise ValueError("QFA per-head V scales must be finite and positive.")
+    param.qfa_scale_loaded = True
+    param.data.copy_(loaded_weight.to(param.dtype).view_as(param.data))
+
+
+class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
+    """Static per-head V cache scale for the QFA INT8 KV cache.
+
+    Enabled with ``--kv-cache-dtype int8_qfa`` (no recipe gate, the mxfp8
+    precedent): the checkpoint's ``fa_v.scale`` keys (per-head FP32, full
+    width) map onto ``layer.v_cache_scale``. K stays dynamic (per-token
+    descale stored inside the packet cache); V uses this static scale, so
+    ``AscendQFA3Int8Impl._layer_v_scale`` reads real calibrated scales
+    instead of the ones placeholder.
+    """
+
+    def __init__(self, quant_description: dict, prefix: str):
+        self.quant_description = quant_description
+        self.prefix = prefix
+
+    def create_weights(self, layer: torch.nn.Module) -> None:
+        weight_param = torch.nn.Parameter(
+            torch.ones(layer.num_kv_heads, dtype=torch.float32),
+            requires_grad=False,
+        )
+        layer.register_parameter("v_cache_scale", weight_param)
+        # When loading weights, slice the full-width scale according to TP.
+        weight_param.weight_loader = _qfa_v_scale_weight_loader
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if not getattr(layer.v_cache_scale, "qfa_scale_loaded", False):
+            logger.warning_once("QFA INT8 is using uncalibrated unit V scales; no per-head fa_v.scale was loaded.")
+        layer.v_cache_scale.data = layer.v_cache_scale.data.to(torch.float32).flatten()
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache,
+        attn_metadata,
+        attn_type,
+        scale,
+        output,
+    ) -> torch.Tensor:
+        raise RuntimeError(
+            "[vllm-ascend/QFA_INT8] AscendQFAKVCacheAttentionMethod.apply "
+            "should not be called. QFA INT8 KV cache quantization is handled "
+            "by the attention backend (AscendQFA3Int8Impl)."
+        )

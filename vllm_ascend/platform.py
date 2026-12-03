@@ -55,6 +55,7 @@ from vllm_ascend.utils import (
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
     FP8_METHOD,
+    QFA_INT8_KV_CACHE_DTYPE,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
@@ -485,6 +486,16 @@ class NPUPlatform(Platform):
         key = (use_mla, use_sparse)
         backend_key = (*key, use_compress)
 
+        if getattr(attn_selector_config, "kv_cache_dtype", None) == QFA_INT8_KV_CACHE_DTYPE:
+            if backend_key != (False, False, False) or any(
+                getattr(attn_selector_config, flag, False)
+                for flag in ("use_pcp", "use_dcp", "use_mm_prefix", "use_rswa")
+            ):
+                raise ValueError("int8_qfa requires local dense causal GQA on A2/A3.")
+            if not get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_GQA):
+                raise ValueError("int8_qfa is supported only on A2/A3.")
+            return "vllm_ascend.attention.attention_a3_qfa.AscendQFAInt8Backend"
+
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
 
@@ -829,6 +840,7 @@ class NPUPlatform(Platform):
             return
 
         _normalize_sleep_backend(vllm_config.model_config)
+        _validate_qfa_int8_config(vllm_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
         # Restore the legacy field before any runner/model/cache component reads
@@ -2447,6 +2459,22 @@ def _get_dyntra_lb_scheduler_cls(*, async_scheduling: bool) -> str:
     if async_scheduling:
         return "vllm_ascend.core.dyntra_lb_scheduler.AsyncDyntraLBScheduler"
     return "vllm_ascend.core.dyntra_lb_scheduler.DyntraLBScheduler"
+
+
+def _validate_qfa_int8_config(vllm_config: VllmConfig) -> None:
+    if getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) != QFA_INT8_KV_CACHE_DTYPE:
+        return
+    if not get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_GQA):
+        raise ValueError("int8_qfa is supported only on A2/A3.")
+    parallel = vllm_config.parallel_config
+    if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+        raise ValueError("int8_qfa requires PCP=1 and DCP=1.")
+    model = vllm_config.model_config
+    if getattr(model, "architecture", None) in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration") or any(
+        getattr(cfg, "model_type", None) in ("qwen4_exp", "qwen4_exp_text")
+        for cfg in (getattr(model, "hf_config", None), getattr(model, "hf_text_config", None))
+    ):
+        raise ValueError("Qwen3.8-Flash-Next uses sparse QSA and cannot use the dense int8_qfa cache.")
 
 
 def _validate_engram_config(vllm_config: VllmConfig) -> None:

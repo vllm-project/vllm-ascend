@@ -11,6 +11,8 @@ No auto-allocated outputs/workspaces, logarithm of beta or runtime JIT adapter.
 import tilelang.language as T
 from tilelang import tvm
 
+from .specification import Specification
+
 CHUNK = 64
 DIM = 128
 L2_EPS = 1e-6
@@ -28,9 +30,7 @@ def recurrent(
     activation: str = "sigmoid",
 ):
     """H or persistent H/O. State/H are V-first; no H-axis transpose exists."""
-    assert key_heads == 8 and hv in (16, 24, 32)
-    assert activation in ("sigmoid", "silu")
-    ratio = hv // key_heads
+    ratio = Specification(key_heads=key_heads, value_heads=hv, activation=activation).ratio
     nc = tvm.tir.Var("nc", "int32")
     nseq = tvm.tir.Var("nseq", "int32")
     max_chunks = nc

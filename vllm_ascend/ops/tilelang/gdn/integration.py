@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Eager pure-prefill integration; unsupported inputs retain the FLA path."""
+"""Eager pure-prefill integration for precompiled A3 ChunkGDN."""
 
 import math
 
@@ -14,14 +14,24 @@ from .runtime import get_runtime
 from .specification import Specification, validate_boundaries
 
 
-def prepare_fused_prefill_workspace(device):
+def can_use_fused_prefill_mode(vllm_config) -> bool:
+    transfer = vllm_config.kv_transfer_config
+    return (
+        vllm_config.model_config.enforce_eager
+        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and (transfer is None or transfer.is_kv_producer)
+        and get_current_hardware_profile().supports(HardwareCapability.TILELANG_FUSED_GDN_PREFILL)
+    )
+
+
+def prepare_fused_prefill_workspace(device, vllm_config):
     """Account persistent buffers during the model's memory profiling forward.
 
     Use the execution stream and the configured bundle; core/Norm share the pool.
     All GDN layers share this pool; no kernel or per-layer workspace is created.
     """
     config = get_ascend_config().gdn_prefill_config
-    if config.backend != "tilelang_fused":
+    if config.backend != "tilelang_fused" or not can_use_fused_prefill_mode(vllm_config):
         return
     import torch
 
@@ -45,7 +55,7 @@ def try_fused_prefill(layer, q, k, v, g, beta, initial, meta, output, z):
     eager = layer.model_config.enforce_eager
     supported, reason = is_supported(q, k, v, g, beta, initial, scale, meta, is_a3=is_a3, eager=eager, spec=spec)
     if not supported:
-        logger.warning_once("Fused ChunkGDN falls back to FLA: %s", reason)
+        logger.warning_once("Fused ChunkGDN prefill fallback: %s", reason)
         return None
     norm = layer.norm
     fuse_norm = (

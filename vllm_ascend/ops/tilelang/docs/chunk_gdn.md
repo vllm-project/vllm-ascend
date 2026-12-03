@@ -5,16 +5,54 @@
 Opt-in `gdn_prefill_config.backend=tilelang_fused` uses an explicit `artifact_dir`.
 The default FLA path is unchanged. This implementation supports A3, eager pure
 prefill, Chunk64, head dimension 128, BF16 Q/K/V/beta and FP32 gate/state.
-The target input contracts at TP2 are HK8/HV16 with SiLU
-(Qwen3.6-35B-A3B), HK8/HV24 with sigmoid (Qwen3.8 Flash Next), and HK8/HV32
-with SiLU (Qwen3.5-397B-A17B). Model names do not control dispatch. Each
-requires its own matching offline bundle. Other TP layouts, including the
-397B TP4 HK4/HV16 layout, remain unsupported and retain FLA.
-Graph capture, mixed prefill/decode and other head counts are not qualified.
+Choose the offline bundle by the **rank-local GDN** K/V heads and output gate.
+The table gives the build dimensions for each model. The GQA KV heads used by
+the attention cache are a separate model parameter.
 
-These Prepare candidates are **offline-compiled only**. G1 numerical,
-lifetime and performance tests, followed by G2 full-model measurements, are
-required before deployment. Historical state rtol=0.02/atol=0.01 passed, but the
+| Model | TP1 K/V | TP2 K/V | TP4 K/V | TP8 K/V | Gate | GQA cache in this integration |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | 16/32 | 8/16 | 4/8 | 2/4 | SiLU | `int8_qfa` |
+| Qwen3.5-397B-A17B | 16/64 | 8/32 | 4/16 | 2/8 | SiLU | `int8_qfa` |
+| Qwen3.8-27B | 16/48 | 8/24 | 4/12 | 2/6 | SiLU (Swish) | `int8_qfa` |
+| Qwen3.8 Flash Next | 16/48 | 8/24 | 4/12 | 2/6 | sigmoid | Model's QSA cache path |
+
+The TP columns describe kernel geometry. Deployments must also meet the model's
+parallelism and memory requirements. TP16 has one local K head and uses the
+framework fallback. Eager pure-prefill batches on an A3 PD producer, or on a
+co-located worker, can dispatch the kernel. Decode-only workers, graph
+execution, PCP, mixed decode and speculative-decode batches use their existing
+implementations. Framework-scheduled prefill splits retain the final state.
+Layers responsible for intermediate checkpoint export use their usual
+checkpoint recurrence throughout the request, including on a prefix-cache hit.
+
+### INT8 GQA KV cache
+
+Use `--kv-cache-dtype int8_qfa` on both P and D with matching calibration.
+Q and K are quantized per token and head. The page stores the FP32 K descale
+beside the two INT8 payloads. V uses the per-head `fa_v.scale` from the
+checkpoint when available. GDN computes its recurrent state in FP32. A
+BF16 persistent SSM cache is widened on gather and rounded on writeback.
+For the three GQA models, the layout supports ordinary pages and hybrid cache
+pages with padding, a nonzero storage offset or a fragmented block table.
+KV writes address the K, descale and V views with their respective strides.
+P and D use one packet per scheduler block. When the runner expands its block
+table into smaller kernel pages the reader converts those IDs back to physical
+packet IDs. Run the same packet implementation on both ends of PD transfer.
+For hybrid PD deployment, use matching TP, SSM precision and scheduler block
+size on both workers. The CPU transfer tests cover the Mooncake hybrid
+connector and the Mooncake V2 component layout. QFA requires dense causal
+GQA with PCP and DCP both set to one. Flash Next uses its model-specific QSA
+backend and should keep its supported QSA cache dtype.
+See the [INT8 GQA implementation in PR #21570](https://github.com/vllm-project/vllm-ascend/pull/21570).
+
+### Numerical qualification
+
+All 16 model/TP configurations in the table have been built offline for A3
+with Torch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.3.0.P257.
+Each bundle loaded its three native kernel handles with NPU initialization
+disabled. A3 numerical, lifetime and full-model qualification is pending.
+CPU tests cover routing, layout and allocation. Historical
+HK8/HV16 state checks at rtol=0.02/atol=0.01 passed, but the
 stricter FP32 state criterion did not: close fractions 19.23–53.82%, maximum
 absolute error up to 0.009642 on HK8/HV16. These are state elements, not GPQA scores.
 A one-token decay probe isolated a BF16 state rounding difference in FLA; it does
@@ -28,11 +66,14 @@ block-triangular solve and U/W construction. H/O keeps FP32 state local across
 chunks and optionally fuses RMSNorm with sigmoid/SiLU output gating. It writes
 the framework destination directly and retains V-first state layout.
 
-For ratio2, one task handles four KH/eight VH in two windows. Each AIV scans its
+For ratio2, one task handles up to four KH/eight VH in two windows. With two
+local K heads the task uses one window and both sides skip the second
+publication. In the two-window schedule each AIV scans its
 own four gate columns once. Window0 completes both inverse and RHS publication
 before its UB is reused for window1. Ratio3 retains two KH/six VH and 2+1 sibling
-publication. Compact BF16 URaw/WRaw is partitioned by physical core (24 blocks),
-6 MiB/4.5 MiB total per device for ratio2/ratio3. It improves locality; logical GM
+publication. Compact BF16 URaw/WRaw is partitioned by physical core (24 blocks).
+The total is 3 MiB for the single-window ratio2 schedule, 6 MiB for the
+two-window ratio2 schedule and 4.5 MiB for ratio3. It improves locality; logical GM
 write/read bytes are **not eliminated**, and actual HBM savings need PMU evidence.
 For ratio4, each task owns two KH/eight VH. Each AIV normalizes one KH once
 and scans four sibling gate columns; two windows each keep two siblings live.
@@ -41,12 +82,8 @@ Cube consumes local heads 0,1,4,5 then 2,3,6,7, using the same six flags and
 requires only two Gram slots. The window loop is shared with ratio2; only
 compile-time K-head and sibling offsets differ. Ratio3 retains its existing path.
 
-Initial-state arithmetic and coefficient rounding are unchanged. H/O's input
-assertion accepts HV32; its arithmetic is unchanged. Existing HK8/HV16 and
-HK8/HV24 generated H/O sources are checked against their frozen baselines;
-HK8/HV32 is a new specialization and has no historical binary-equality claim.
-The optional 64-row Vector path was not selected: the first candidate retains
-32-row buffers and its established rounding order.
+Recurrent state addressing and the Prepare Cube schedule use the bundle's
+rank-local heads. The Vector path retains its 32-row buffers and rounding order.
 
 ## Compilation and minimal backend shim
 
@@ -71,27 +108,24 @@ All helper primitives and the Cube schedule are in `prepare_primitives.h`.
 | Generated source, target/platform and CCE synchronization flags | Content-addressed binary identity |
 | Torch/torch_npu versions, CANN path/install fingerprint, runtime source hashes | Checked at bundle load; mismatches require rebuilding |
 
-The complete manifest records specialization and ABI. No worker imports TileLang
-or starts a compiler. Rebuild into a new output directory; never overwrite an
-in-use bundle. H/O generated C++ is compared with the frozen baseline during G0.
+Bundle format 3 records specialization and ABI. At first use the loader verifies
+the manifest checksum, Torch and torch-npu versions, active CANN path and install
+fingerprint, installed GDN sources, bridge and all three kernels before loading
+native code. An invalid or incomplete bundle raises an error. Build into an empty
+directory, including when upgrading a format-2 bundle.
 
-For example, build each bundle offline in the prepared environment:
+For example, build the Qwen3.5-397B-A17B TP4 bundle offline. Substitute the
+local K/V counts and gate from the table for another model or TP layout.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=-1 python -m vllm_ascend.ops.tilelang.gdn.compiler \
-  --output /absolute/new-35b-bundle --value-heads 16 --activation silu \
-  --max-tokens 16384 --max-chunks 384
-ASCEND_RT_VISIBLE_DEVICES=-1 python -m vllm_ascend.ops.tilelang.gdn.compiler \
-  --output /absolute/new-next-bundle --value-heads 24 --activation sigmoid \
-  --max-tokens 8192 --max-chunks 256
-ASCEND_RT_VISIBLE_DEVICES=-1 python -m vllm_ascend.ops.tilelang.gdn.compiler \
-  --output /absolute/new-397b-bundle --value-heads 32 --activation silu \
+  --output /absolute/new-397b-tp4 --key-heads 4 --value-heads 16 --activation silu \
   --max-tokens 16384 --max-chunks 384
 ```
 
 After the relevant hardware gates pass, select the matching bundle through
 `--additional-config '{"gdn_prefill_config":{"backend":"tilelang_fused","artifact_dir":"/absolute/matching-bundle","fuse_norm":true}}'`
-with `--enforce-eager`. Unsupported device, graph or tensor contracts retain FLA.
+with `--enforce-eager`. Other execution modes use the configured framework fallback.
 SiLU and Swish names are equivalent for the fused output gate; sigmoid is distinct.
 
 ## Synchronization and ownership
