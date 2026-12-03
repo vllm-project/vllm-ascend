@@ -16,14 +16,16 @@ SPECULATOR_PATH = (
 def test_gqa_draft_block_table_matches_padded_batch():
     """Execute the production initializer without importing the NPU runtime."""
     tree = ast.parse(SPECULATOR_PATH.read_text(encoding="utf-8"))
-    speculator_class = next(
+    speculator_classes = [
         node
         for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "AscendTargetDependentARSpeculator"
-    )
+        if isinstance(node, ast.ClassDef)
+        and node.name in ("AscendTargetDependentARSpeculator", "AscendAutoRegressiveGraphMixin")
+    ]
     method = next(
         node
-        for node in speculator_class.body
+        for cls_node in speculator_classes
+        for node in cls_node.body
         if isinstance(node, ast.FunctionDef) and node.name == "_init_decode_draft_attn_metadatas"
     )
     namespace: dict[str, Any] = {

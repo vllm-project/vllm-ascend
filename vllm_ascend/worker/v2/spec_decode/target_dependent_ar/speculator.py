@@ -329,8 +329,9 @@ class AscendAutoRegressiveGraphMixin:
         if self.attn_architecture in ("GQA", "MLA"):
             assert self.input_batch is not None
             seq_lens_cpu_upper_bound = self.input_batch.seq_lens_cpu_upper_bound
-            if self._decode_seq_len_step_offset:
-                seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound + self._decode_seq_len_step_offset
+            step_offset = getattr(self, "_decode_seq_len_step_offset", 0)
+            if step_offset:
+                seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound + step_offset
             attn_metadata = self._build_uniform_attn_metadata(  # type: ignore[attr-defined]
                 batch_desc=BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.FULL,
