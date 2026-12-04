@@ -7,7 +7,12 @@ import pytest
 import torch
 
 from vllm_ascend.ascend_config import RejectionSamplerConfig
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as utils
+
+# vLLM main inserts the real draft vocab size before the row mapping; the
+# 0.34.0 kernels do not take it.
+_DRAFT_ROW_MAPPING_ARG = 15 if vllm_version_is("0.34.0") else 16
 
 
 @pytest.fixture
@@ -156,7 +161,7 @@ def test_raw_draft_tensor_flows_to_kernels(inputs, launches):
     utils.rejection_sample(**inputs, use_entropy_verify=False)
     call = launches["_compute_block_stats_kernel"].call_args
     assert call.args[12] is draft
-    assert call.args[15] is None
+    assert call.args[_DRAFT_ROW_MAPPING_ARG] is None
     assert call.kwargs["HAS_DRAFT_LOGITS"] is True
 
 
@@ -173,4 +178,4 @@ def test_unsharded_draft_logits_cache_values_flow_to_kernels(inputs, launches):
     utils.rejection_sample(**inputs, use_entropy_verify=False)
     call = launches["_compute_block_stats_kernel"].call_args
     assert call.args[12] is draft
-    assert call.args[15] is None
+    assert call.args[_DRAFT_ROW_MAPPING_ARG] is None

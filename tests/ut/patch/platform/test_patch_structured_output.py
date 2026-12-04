@@ -13,6 +13,11 @@ from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm_ascend.patch.platform import patch_structured_output
 from vllm_ascend.utils import vllm_version_is
 
+if vllm_version_is("0.34.0"):
+    # vLLM 0.34.0's auto backend selection eagerly imports the optional
+    # lm-format-enforcer backend while validating SamplingParams.
+    pytest.importorskip("lmformatenforcer")
+
 MODEL_CONFIG = SimpleNamespace(is_diffusion=False)
 
 
