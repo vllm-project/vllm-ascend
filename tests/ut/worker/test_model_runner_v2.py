@@ -1939,6 +1939,7 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
         num_tokens=4,
         req_ids=["r0", "r1"],
         num_scheduled_tokens=np.array([2, 2], dtype=np.int32),
+        num_draft_tokens_np=np.array([1, 2], dtype=np.int32) if draft else None,
         idx_mapping_np=np.array([0, 1], dtype=np.int32),
         has_prefill=True,
         decode_graph_eligible=False,
@@ -2635,7 +2636,7 @@ def test_cpu_length_sync_preserves_original_condition_except_v41(model_type, spe
     ):
         runner.postprocess_sampled("idx", "tok", 3, 2)
     assert runner.num_computed_tokens_event.record.call_count == int(expected)
-    runner._update_seq_lens_cpu(output, batch.req_ids)
+    runner._update_seq_lens_cpu(output, batch)
     assert runner.num_computed_tokens_event.synchronize.call_count == int(expected)
     if expected:
         torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu[:2], runner.num_computed_tokens_cpu[:2])
@@ -2656,7 +2657,7 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"
     before = runner.req_states.num_computed_tokens_cpu.clone()
-    runner._update_seq_lens_cpu(output, batch.req_ids)
+    runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.synchronize.assert_not_called()
     torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
     for i, req_id in enumerate(batch.req_ids):
@@ -3071,7 +3072,7 @@ def test_mla_dspark_fallback_copies_and_waits(target):
         patch("torch.npu.stream", return_value=nullcontext()),
     ):
         runner.postprocess_sampled(None, None, 2, 1)
-    runner._update_seq_lens_cpu(output, batch.req_ids)
+    runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.record.assert_called_once_with()
     runner.num_computed_tokens_event.synchronize.assert_called_once_with()
     assert runner.req_states.num_computed_tokens_cpu[0] == 98
@@ -3106,7 +3107,12 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
         before = runner.req_states.num_computed_tokens_cpu.clone()
         with patch.object(GPUModelRunner, "postprocess_sampled", reject):
             runner.postprocess_sampled(torch.tensor([1, 0]), None, 1, rejected)
-        runner._update_seq_lens_cpu(output, req_ids)
+        batch_req_state = SimpleNamespace(
+            req_ids=req_ids,
+            idx_mapping_np=np.array([runner.req_states.req_id_to_index[req_id] for req_id in req_ids], dtype=np.intp),
+            num_scheduled_tokens=np.array([output.num_scheduled_tokens[req_id] for req_id in req_ids], dtype=np.int32),
+        )
+        runner._update_seq_lens_cpu(output, batch_req_state)
         torch.testing.assert_close(runner.req_states.num_computed_tokens.gpu, expected_device)
         torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
         assert runner.input_buffers.seq_lens_cpu[:2].tolist() == [
