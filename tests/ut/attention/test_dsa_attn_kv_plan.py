@@ -38,10 +38,7 @@ def _stub_dsa_c_ascend_ops():
 
 
 def _config(use_bf16: bool):
-    # "auto" is the bfloat16 layout: it means the model dtype. The fp8 plan needs an
-    # explicit request, which is the whole point of resolving it in
-    # ``is_a5_bf16_kv_enabled`` rather than reading the literal alone.
-    return SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="bfloat16" if use_bf16 else "fp8"))
+    return SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="bfloat16" if use_bf16 else "auto"))
 
 
 def _cache_config(cache_dtype: str = "auto"):
@@ -209,21 +206,18 @@ def test_is_a5_bf16_kv_enabled_requires_vllm_config():
         is_a5_bf16_kv_enabled()
 
 
-def test_a5_bf16_kv_covers_an_unset_request():
-    # "auto" means the model dtype, bfloat16, so it has to select the bfloat16 layout:
-    # reading the literal alone is what put the fp8 plan on a bfloat16 page.
+def test_only_explicit_bfloat16_selects_bf16_kv_on_a5():
     with _on(AscendDeviceType.A5):
-        for dtype in ("auto", "bfloat16", "bf16"):
-            assert is_a5_bf16_kv_enabled(_cache_config(dtype))
+        assert is_a5_bf16_kv_enabled(_cache_config("bfloat16"))
+        assert not is_a5_bf16_kv_enabled(_cache_config())
+        assert not is_a5_bf16_kv_enabled(_cache_config("fp8"))
         # The A5 spec path rewrites cache_dtype once FP8 KV is chosen.
-        for dtype in ("fp8", "float8_e4m3fn", "int8"):
-            assert not is_a5_bf16_kv_enabled(_cache_config(dtype))
+        assert not is_a5_bf16_kv_enabled(_cache_config("float8_e4m3fn"))
 
 
 def test_a5_bf16_kv_is_disabled_on_non_a5():
     with _on(AscendDeviceType.A3):
-        for dtype in ("auto", "bfloat16", "fp8"):
-            assert not is_a5_bf16_kv_enabled(_cache_config(dtype))
+        assert not is_a5_bf16_kv_enabled(_cache_config("bfloat16"))
 
 
 def test_non_a5_pins_cache_dtype_to_the_model_dtype():
@@ -232,10 +226,22 @@ def test_non_a5_pins_cache_dtype_to_the_model_dtype():
             assert resolve_dsv4_cache_dtype(launch, "bfloat16") == "bfloat16"
 
 
-def test_a5_pins_the_bfloat16_layout_and_keeps_other_requests_apart():
-    # "auto" means the model dtype, bfloat16: the two select the same layout, and a
-    # request for the fp8 one has to stay distinguishable from it.
+def test_a5_collapses_non_bfloat16_requests_to_auto():
+    # "auto" resolves to the model dtype everywhere downstream, so it carries
+    # the FP8 mode without changing any value upstream would have computed.
     with _on(AscendDeviceType.A5):
-        for launch in ("auto", "bfloat16", "bf16"):
-            assert resolve_dsv4_cache_dtype(launch, "bfloat16") == "bfloat16"
+        assert resolve_dsv4_cache_dtype("bfloat16", "bfloat16") == "bfloat16"
+        assert resolve_dsv4_cache_dtype("auto", "bfloat16") == "auto"
         assert resolve_dsv4_cache_dtype("fp8", "bfloat16") == "auto"
+
+
+def test_a5_mode_survives_the_spec_path_rewrite():
+    with _on(AscendDeviceType.A5):
+        for launch in ("auto", "fp8"):
+            pinned = resolve_dsv4_cache_dtype(launch, "bfloat16")
+            assert not is_a5_bf16_kv_enabled(_cache_config(pinned))
+            # layer.get_kv_cache_spec pins FP8 once it has picked the mode.
+            assert not is_a5_bf16_kv_enabled(_cache_config("float8_e4m3fn"))
+
+        pinned = resolve_dsv4_cache_dtype("bfloat16", "bfloat16")
+        assert is_a5_bf16_kv_enabled(_cache_config(pinned))

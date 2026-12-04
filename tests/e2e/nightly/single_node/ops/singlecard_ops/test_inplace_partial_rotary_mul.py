@@ -3,8 +3,6 @@ import gc
 import pytest
 import torch
 
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.utils import enable_custom_op
 
 enable_custom_op()
@@ -45,36 +43,18 @@ def golden_inplace_partial_rotary_mul(
 
 
 @pytest.mark.parametrize(
-    "num_tokens,dtype,atol,rtol,negate_sin",
-    [
-        pytest.param(
-            num_tokens,
-            dtype,
-            atol,
-            rtol,
-            negate_sin,
-            id=f"{dtype}-{num_tokens}-{'negate-sin' if negate_sin else 'explicit-sin'}",
-            marks=(
-                pytest.mark.skipif(
-                    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-                    reason="The negate_sin attribute requires Ascend A2/A3",
-                )
-                if negate_sin
-                else ()
-            ),
-        )
-        for dtype, atol, rtol in (
-            (torch.float16, 2e-3, 2e-3),
-            (torch.bfloat16, 8e-3, 8e-3),
-            (torch.float32, 1e-5, 1e-5),
-        )
-        for num_tokens in (1, 1000)
-        for negate_sin in (False, True)
-    ]
-    # Retain one original small multi-token case without another dtype/mode cross.
-    + [pytest.param(128, torch.float16, 2e-3, 2e-3, False, id="torch.float16-128-explicit-sin")],
+    "num_tokens",
+    [1, 16, 128, 1000],
 )
-def test_inplace_partial_rotary_mul(num_tokens: int, dtype, atol, rtol, negate_sin: bool):
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float16, 2e-3, 2e-3),
+        (torch.bfloat16, 8e-3, 8e-3),
+        (torch.float32, 1e-5, 1e-5),
+    ],
+)
+def test_inplace_partial_rotary_mul(num_tokens: int, dtype, atol, rtol):
     torch.manual_seed(0)
 
     # x: (T, 1, H, D); cos/sin: (T, 1, 1, R) fp32, no repeat_interleave
@@ -83,45 +63,43 @@ def test_inplace_partial_rotary_mul(num_tokens: int, dtype, atol, rtol, negate_s
     cos = torch.cos(base)
     sin = torch.sin(base)
 
-    # The shared path covers both positive and explicitly negated sine inputs.
-    if not negate_sin:
-        out = x.clone().npu()
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            out,
-            cos.npu(),
-            sin.npu(),
-            rotary_mode="interleave",
-            partial_slice=[NOPE_DIM, HEAD_DIM],
-            negate_sin=False,
-        )
-        ref = golden_inplace_partial_rotary_mul(x, cos, sin, negate_sin=False)
-        torch.testing.assert_close(out.cpu(), ref.to(dtype), atol=atol, rtol=rtol)
+    # ---- 1. positive sin: negate_sin=False ----
+    out = x.clone().npu()
+    torch.ops._C_ascend.inplace_partial_rotary_mul(
+        out,
+        cos.npu(),
+        sin.npu(),
+        rotary_mode="interleave",
+        partial_slice=[NOPE_DIM, HEAD_DIM],
+        negate_sin=False,
+    )
+    ref = golden_inplace_partial_rotary_mul(x, cos, sin, negate_sin=False)
+    torch.testing.assert_close(out.cpu(), ref.to(dtype), atol=atol, rtol=rtol)
 
-    # Only the A2/A3 variant exercises the negate_sin attribute.
+    # ---- 2. negative sin: raw sin + negate_sin=True ----
     out_neg = x.clone().npu()
     torch.ops._C_ascend.inplace_partial_rotary_mul(
         out_neg,
         cos.npu(),
-        (sin if negate_sin else -sin).npu(),
+        sin.npu(),
         rotary_mode="interleave",
         partial_slice=[NOPE_DIM, HEAD_DIM],
-        negate_sin=negate_sin,
+        negate_sin=True,
     )
     ref_neg = golden_inplace_partial_rotary_mul(x, cos, sin, negate_sin=True)
     torch.testing.assert_close(out_neg.cpu(), ref_neg.to(dtype), atol=atol, rtol=rtol)
 
-    # Preserve the bitwise equivalence check for the legacy attribute.
-    if negate_sin:
-        out_neg2 = x.clone().npu()
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            out_neg2,
-            cos.npu(),
-            (-sin).npu(),
-            rotary_mode="interleave",
-            partial_slice=[NOPE_DIM, HEAD_DIM],
-            negate_sin=False,
-        )
-        assert torch.equal(out_neg.cpu(), out_neg2.cpu())
+    # ---- 3. cross check: negate_sin=True equals -sin input (legacy), bit-wise ----
+    out_neg2 = x.clone().npu()
+    torch.ops._C_ascend.inplace_partial_rotary_mul(
+        out_neg2,
+        cos.npu(),
+        (-sin).npu(),
+        rotary_mode="interleave",
+        partial_slice=[NOPE_DIM, HEAD_DIM],
+        negate_sin=False,
+    )
+    assert torch.equal(out_neg.cpu(), out_neg2.cpu())
 
     gc.collect()
     torch.npu.empty_cache()

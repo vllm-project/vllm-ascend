@@ -27,7 +27,6 @@ from typing import Any
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -163,9 +162,8 @@ def _apply_dynamic_int8_moe_lora(
             "MC2 and FusedMC2 are unsupported."
         )
     lora_context = mlp_compute_input.lora_context
-    vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is not None and vllm_config.parallel_config.enable_eplb:
-        raise NotImplementedError("Ascend quantized MoE LoRA does not support EPLB.")
+    if mlp_compute_input.dynamic_eplb:
+        raise NotImplementedError("Ascend quantized MoE LoRA does not support dynamic EPLB.")
 
     hidden_states = mlp_compute_input.hidden_states
     if mlp_compute_input.dynamic_scale is not None or hidden_states.dtype == torch.int8:
@@ -180,8 +178,7 @@ def _apply_dynamic_int8_moe_lora(
     if hidden_states.shape[0] == 0:
         # An EP rank may receive no routed tokens. Keep participating in the
         # surrounding AlltoAll collectives, but avoid empty-tensor NPU kernels.
-        # Shared activation still needs a milestone for this empty GMM2 stage.
-        return hidden_states, torch.npu.current_stream().record_event()
+        return hidden_states, None
 
     # Weights are carried by the routed-expert layer since the MoE MLP refactor;
     # fall back to the payload for direct callers/tests that still build it.
@@ -201,7 +198,7 @@ def _apply_dynamic_int8_moe_lora(
     w1_scale = weights.w1_scale if isinstance(weights.w1_scale, list) else [weights.w1_scale]
     w2_scale = weights.w2_scale if isinstance(weights.w2_scale, list) else [weights.w2_scale]
     if not all(len(values) == 1 for values in (w1, w2, w1_scale, w2_scale)):
-        raise NotImplementedError("Quantized MoE LoRA does not support per-expert tensor lists.")
+        raise NotImplementedError("Quantized MoE LoRA does not support per-expert tensor lists used by dynamic EPLB.")
 
     input_dtype = hidden_states.dtype
     quantized_input, input_scale = DeviceOperator.npu_dynamic_quant(

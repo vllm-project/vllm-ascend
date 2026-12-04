@@ -24,15 +24,6 @@ body:
     required: true
 - type: textarea
   attributes:
-    label: Test Design.
-    description: >
-      The test design of the RFC, which describes how the proposed change will
-      be verified. Please pay attention to the test case design for boundary
-      scenarios.
-  validations:
-    required: true
-- type: textarea
-  attributes:
     label: Feedback Period.
     description: >
       The feedback period of the RFC. Usually at least one week.

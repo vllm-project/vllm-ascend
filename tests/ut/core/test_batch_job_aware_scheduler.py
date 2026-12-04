@@ -16,17 +16,12 @@ from __future__ import annotations
 from collections import deque
 from unittest.mock import MagicMock, PropertyMock, patch
 
-import pytest
 from vllm.v1.request import Request
 
 from tests.ut.base import TestBase
-from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
-from tests.ut.kv_offload.utils import create_request
 from vllm_ascend.ascend_config import BatchJobSchedConfig
 from vllm_ascend.core.batch_job_aware_scheduler import (
-    BatchJobAwareAsyncScheduler,
     BatchJobAwareRequestQueue,
-    BatchJobAwareScheduler,
     JobDecodeEstimator,
     JobNameParser,
     RequestBucket,
@@ -635,59 +630,6 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.remove_requests(reqs)
         self.assertEqual(len(self.queue), 0)
 
-    def test_remove_peeked_request_selects_next_request(self):
-        r1 = self._make_request("r1#job_name[job1]#")
-        r2 = self._make_request("r2#job_name[job1]#")
-        self.queue.add_request(r1)
-        self.queue.add_request(r2)
-
-        self.assertIs(self.queue.peek_request(), r1)
-        self.queue.remove_request(r1)
-
-        self.assertIs(self.queue.peek_request(), r2)
-        self.assertIs(self.queue.pop_request(), r2)
-        self.assertEqual(len(self.queue), 0)
-
-    def test_pop_after_removing_peeked_request_returns_next_request(self):
-        r1 = self._make_request("r1#job_name[job1]#")
-        r2 = self._make_request("r2#job_name[job1]#")
-        self.queue.add_request(r1)
-        self.queue.add_request(r2)
-
-        self.assertIs(self.queue.peek_request(), r1)
-        self.queue.remove_request(r1)
-
-        self.assertIs(self.queue.pop_request(), r2)
-        self.assertEqual(len(self.queue), 0)
-
-    def test_remove_requests_after_peek_leaves_queue_empty(self):
-        r1 = self._make_request("r1#job_name[job1]#")
-        r2 = self._make_request("r2#job_name[job1]#")
-        self.queue.add_request(r1)
-        self.queue.add_request(r2)
-
-        self.assertIs(self.queue.peek_request(), r1)
-        self.queue.remove_requests([r2, r1])
-
-        self.assertEqual(len(self.queue), 0)
-        with self.assertRaises(IndexError):
-            self.queue.peek_request()
-        with self.assertRaises(IndexError):
-            self.queue.pop_request()
-
-    def test_remove_other_request_preserves_peeked_request(self):
-        r1 = self._make_request("r1#job_name[job1]#")
-        r2 = self._make_request("r2#job_name[job1]#")
-        self.queue.add_request(r1)
-        self.queue.add_request(r2)
-
-        self.assertIs(self.queue.peek_request(), r1)
-        self.queue.remove_request(r2)
-
-        self.assertIs(self.queue._peeked, r1)
-        self.assertIs(self.queue.pop_request(), r1)
-        self.assertEqual(len(self.queue), 0)
-
     def test_prepend_requests_adds_all(self):
         reqs = [self._make_request(f"r{i}#job_name[job1]#") for i in range(3)]
         mock_queue = MagicMock()
@@ -825,30 +767,3 @@ class TestBatchJobAwareRequestQueue(TestBase):
         with self.assertRaises(RuntimeError) as ctx:
             queue.add_request(self._make_request("r2#job_name[job2]#"))
         self.assertIn("Maximum number of jobs", str(ctx.exception))
-
-
-@pytest.mark.parametrize("scheduler_cls", [BatchJobAwareScheduler, BatchJobAwareAsyncScheduler])
-@pytest.mark.parametrize("free_blocks", [1, 2, 3])
-def test_admits_first_request_without_idle_reserve(scheduler_cls, free_blocks):
-    config = make_dyntra_test_config()
-    config.additional_config = {
-        "scheduler_config": {"batch_job_sched_config": {"enabled": True, "reserve_margin_blocks": 2}}
-    }
-    # vLLM reserves one null block.
-    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls, num_blocks=free_blocks + 1)
-    request = create_request(request_id=1, num_tokens=8, max_tokens=1, block_size=scheduler.block_size)
-    assert not scheduler.running
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_blocks
-    assert scheduler.waiting._admission_budget() == free_blocks * scheduler.block_size
-
-    scheduler.add_request(request)
-    output = scheduler.schedule()
-
-    assert output.num_scheduled_tokens == {request.request_id: 8}
-    assert request in scheduler.running
-    assert request not in list(scheduler.waiting)
-
-    # Once a request is running, keep the existing reserve for it.
-    second_request = create_request(request_id=2, num_tokens=8, max_tokens=1, block_size=scheduler.block_size)
-    scheduler.add_request(second_request)
-    assert not scheduler.waiting

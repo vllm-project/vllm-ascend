@@ -42,7 +42,8 @@ class WeightSwitchRepeatSpec:
 class WeightSwitchConfig:
     """Parallel domain used to reconstruct a switched full weight.
 
-    The caller supplies the parallel group used to switch the weights.
+    The caller chooses the domain.  DSA-CP currently supplies the TP group;
+    PCP can supply its PCP group without introducing a second switching API.
     """
 
     group: Any
@@ -167,7 +168,7 @@ class WeightSwitchMixin:
        that becomes sharded in each layout.
     5. Set ``supports_weight_switch = True`` only after validating every
        declared layout. Callers use this as the common opt-in gate; it carries
-       no attention-backend-specific meaning.
+       no SFA- or DSA-CP-specific meaning.
 
     ``attr_name`` must name a direct tensor attribute on the layer. The mixin
     owns only reusable local/full state and collective handles; subclasses retain
@@ -188,10 +189,6 @@ class WeightSwitchMixin:
     ) -> torch.Tensor:
         """Apply the concrete linear method."""
         raise NotImplementedError(f"{type(self).__name__} must implement apply().")
-
-    def apply_weight_shard(self, layer: torch.nn.Module, x: torch.Tensor, *, bias_rank: int) -> torch.Tensor:
-        """Compute one weight-shard contribution without ordinary bias or reduction."""
-        return self.apply(layer, x, bias=None)
 
     def _get_weight_switch_specs(
         self,
@@ -546,19 +543,11 @@ class WeightSwitchMixin:
 
     @staticmethod
     def wait_weight_all_gather(state: WeightSwitchState) -> None:
-        first_error: Exception | None = None
         try:
             for handle in state.handles:
-                try:
-                    handle.wait()
-                except Exception as exc:
-                    # Later collectives may still own their output buffers.
-                    if first_error is None:
-                        first_error = exc
+                handle.wait()
         finally:
             state.handles.clear()
-        if first_error is not None:
-            raise first_error
 
     def switch_weight(
         self,

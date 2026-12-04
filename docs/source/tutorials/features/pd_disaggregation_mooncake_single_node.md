@@ -1,6 +1,6 @@
 # Prefill-Decode Disaggregation (Qwen2.5-VL)
 
-## 1. Introduction
+## Getting Started
 
 vLLM-Ascend now supports prefill-decode (PD) disaggregation. This guide provides step-by-step instructions to verify this feature in resource-constrained environments.
 
@@ -8,15 +8,13 @@ Using the Qwen2.5-VL-7B-Instruct model as an example, use vLLM-Ascend {{vllm_asc
 
 For P/D transfer priority settings, see [QoS Configuration](pd_disaggregation_mooncake_multi_node.md#qos-configuration).
 
-For disjoint P/D device assignments and the interaction between
-`ASCEND_RT_VISIBLE_DEVICES` and `--device-ids`, see
-[NPU Device Selection](../../user_guide/configuration/device_selection.md#prefill-decode-disaggregation).
+## Verify Communication Environment
 
-## 2. Network Preparation and Verification
-
-Execute the following commands in sequence. The results must all be `success` and the status must be `UP`.
+### Verification Process
 
 1. Single Node Verification:
+
+    Execute the following commands in sequence. The results must all be `success` and the status must be `UP`:
 
     ```bash
     # Check the remote switch ports
@@ -45,7 +43,7 @@ Execute the following commands in sequence. The results must all be `success` an
     for i in {0..7}; do hccn_tool -i $i -ip -g;done
     ```
 
-4. (Optional) Cross-Node PING Test (skip for single-node deployment)
+4. Cross-Node PING Test
 
     ```bash
     # Execute on the target node (replace 'x.x.x.x' with actual npu ip address).
@@ -59,9 +57,9 @@ Execute the following commands in sequence. The results must all be `success` an
     for i in {0..7}; do hccn_tool -i $i -tls -g ; done | grep switch
     ```
 
-## 3. Container Environment Preparation
+## Run with Docker
 
-Start a Docker container. The command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`.
+Start a Docker container.
 
 ```bash
 # Update the vllm-ascend image
@@ -73,14 +71,29 @@ docker run --rm \
 --name $NAME \
 --net=host \
 --shm-size=1g \
--e ASCEND_VISIBLE_DEVICES=0-7 \
+--device /dev/davinci0 \
+--device /dev/davinci1 \
+--device /dev/davinci2 \
+--device /dev/davinci3 \
+--device /dev/davinci4 \
+--device /dev/davinci5 \
+--device /dev/davinci6 \
+--device /dev/davinci7 \
+--device /dev/davinci_manager \
+--device /dev/devmm_svm \
+--device /dev/hisi_hdc \
+-v /usr/local/dcmi:/usr/local/dcmi \
 -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+-v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+-v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
+-v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
+-v /etc/ascend_install.info:/etc/ascend_install.info \
 -v /etc/hccn.conf:/etc/hccn.conf \
 -v /mnt/sfs_turbo/.cache:/root/.cache \
 -it $IMAGE bash
 ```
 
-## 4. Mooncake Component Preparation
+## Install Mooncake
 
 Mooncake is the serving platform for Kimi, a leading LLM service provided by Moonshot AI. Installation and Compilation Guide: <https://github.com/kvcache-ai/Mooncake?tab=readme-ov-file#build-and-use-binaries>.
 First, we need to obtain the Mooncake project. Refer to the following command:
@@ -129,27 +142,19 @@ Set environment variables.
 export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LIBRARY_PATH
 ```
 
-## 5. Deployment Configuration Reference
-
-### 5.1 Timeouts and KV Leases
+## Prefiller/Decoder Deployment
 
 !!! note "Timeout for long sequences or high concurrency"
 
-    The fixed timeout below applies to `MooncakeConnectorV1`. For
-    `MooncakeConnectorV2`, configure `kv_lease_duration` instead; see
-    [MooncakeConnectorV2 KV Leases](pd_disaggregation_mooncake_multi_node.md#mooncakeconnectorv2-kv-leases).
-
-    For long sequences or high concurrency, the default KV-cache release timeout of 480 seconds may be insufficient. Increase it as needed by setting `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` in the prefiller startup script:
+    For long sequences or high concurrency, the default KV-cache release timeout of 480 seconds may be insufficient. Increase it as needed in the prefiller startup script. For versions that use `VLLM_MOONCAKE_CONNECTOR_TIMEOUT` for this timeout, add:
 
     ```shell
-    export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
+    export VLLM_MOONCAKE_CONNECTOR_TIMEOUT=1800
     ```
 
-    The value is in seconds: `1800` allows 30 minutes before timeout.
+    The value is in seconds: `1800` allows 30 minutes before timeout. In current versions, this setting is named `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`; use `export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800` instead. Check the variable name supported by your installed version.
 
     Increasing this timeout generally does not affect inference accuracy or performance during normal operation. If a decoder (D) node fails while requests still have KV caches on the prefiller (P) node that the decoder has not received, a longer timeout delays releasing those caches. They continue to occupy HBM, reducing the memory available for other requests on the P node until they are released.
-
-## 6. Start Prefiller and Decoder
 
 We can run the following scripts to launch a server on the prefiller/decoder NPU, respectively.
 
@@ -227,30 +232,16 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
 
 If you want to run "2P1D" (two Prefiller and one Decoder), please set ASCEND_RT_VISIBLE_DEVICES and port to different values for each P process.
 
-## 7. Example Proxy for Deployment
+## Example Proxy for Deployment
 
 Run a proxy server on the same node with the prefiller service instance. You can get the proxy program in the repository's examples: [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
-
-!!! warning "Proxy API compatibility"
-
-    The example proxy exposes generation routes for `POST /v1/completions` and
-    `POST /v1/chat/completions` only. It does **not** support the OpenAI Responses
-    API (`POST /v1/responses`) or the Anthropic Messages API (`POST /v1/messages`).
-    These unsupported routes return HTTP 404; the proxy does not forward them
-    to the backend or translate their request and response formats.
-
-    Backend vLLM support for these APIs does not make them available through the
-    proxy. Configure clients to use Completions or Chat Completions; changing
-    only the base URL of a Responses or Messages client is insufficient.
-    The `messages` field in a Chat Completions request is distinct from the
-    unsupported `/v1/messages` endpoint.
 
 ```shell
 python load_balance_proxy_server_example.py \
     --host 192.0.0.1 \
     --port 8080 \
     --prefiller-hosts 192.0.0.1 \
-    --prefiller-ports 13700 \
+    --prefiller-port 13700 \
     --decoder-hosts 192.0.0.1 \
     --decoder-ports 13701
 ```
@@ -258,44 +249,10 @@ python load_balance_proxy_server_example.py \
 |Parameter  | Meaning |
 | --- | --- |
 | --port | Proxy port |
-| --prefiller-ports | All prefiller ports |
+| --prefiller-port | All prefiller ports |
 | --decoder-ports | All decoder ports |
 
-## 8. Verify the Deployment
-
-### 8.1 Decode health probes without a prefill service
-
-With `MooncakeConnectorV2`, send a request directly to D with
-`do_virtual: true` and `do_remote_prefill: true` in `kv_transfer_params` to
-exercise D-side scheduling and inference without transferring KV cache from P.
-This works in both default pull mode and layerwise push mode
-(`kv_connector_extra_config.use_layerwise=true`). The flag defaults to false.
-
-For pull mode, retain the required remote metadata fields as placeholders, for example:
-
-```json
-{
-  "do_remote_prefill": true,
-  "do_virtual": true,
-  "remote_block_ids": [[0]],
-  "remote_host": "127.0.0.1",
-  "remote_port": 1,
-  "remote_engine_id": "health-probe",
-  "remote_request_id": "unique-probe-id",
-  "remote_num_prompt_tokens": 32
-}
-```
-
-Set `remote_num_prompt_tokens` to the actual prompt token count and use the
-appropriate number of KV cache groups. For layerwise push probes, only
-`do_remote_prefill` and `do_virtual` are needed in `kv_transfer_params`; D does
-not dispatch the request to P through the metaserver. Use a short nonempty prompt,
-disable prefix caching for this check, and request only a small number of output tokens.
-
-A successful probe confirms request completion on D. Generated text is not an
-accuracy result because historical KV cache was not transferred.
-
-### 8.2 Normal PD inference
+## Verification
 
 Check service health using the proxy server endpoint.
 
@@ -307,11 +264,129 @@ curl http://192.0.0.1:8080/v1/chat/completions \
         "messages": [
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": "https://example.com/qwen.png"}},
+                {"type": "image_url", "image_url": {"url": "https://modelscope.oss-cn-beijing.aliyuncs.com/resource/qwen.png"}},
                 {"type": "text", "text": "What is the text in the illustration?"}
             ]}
             ],
         "max_completion_tokens": 100,
         "temperature": 0
     }'
+```
+
+## MooncakeConnectorV2 (experimental)
+
+!!! note "Experimental feature"
+
+    MooncakeConnectorV2 is currently experimental. Its configuration and supported feature combinations may change as development continues.
+
+MooncakeConnectorV2 is a refactored version of MooncakeConnectorV1, with design improvements and support for more features. It uses asynchronous, decoder-initiated KV-cache transfers. Its capabilities and restrictions are summarized below; support for an individual feature does not imply that every model and feature combination has been validated.
+
+| Feature | Support and restrictions |
+| --- | --- |
+| Parallel deployment | TP, DP, PP, PCP, and DCP, including per-rank endpoint discovery and PP layer mapping. GQA CP is outside the validated scope below. |
+| Different P/D TP sizes | Cache-layout-aware transfer for MLA, GQA, and Mamba state. Supported TP ratios and head/state shapes depend on the cache type; arbitrary P/D TP combinations are not supported. |
+| KVPP | Supported for **pure MLA models only**. Do not enable KVPP and DCP together on the producer. A KVPP producer can transfer to a DCP decoder. |
+| Hybrid cache groups | Attention KV caches and Mamba convolution/recurrent states, including hybrid model cache-group mapping. |
+| GQA | **Experimental; only the `LBHNC` and `HND` KV-cache layouts are supported.** Validated with Qwen3 pure GQA models and Qwen3.5 GQA + Mamba hybrid models. **GQA CP (PCP/DCP) and GQA C8 (INT8 KV cache) are not included in this validation.** |
+| P/D block sizes and scales | Full-attention/MLA paths can map different logical block sizes/scales when the underlying kernel block size and physical transfer layout are compatible. SWA requires equal P/D logical block sizes. |
+| Prefix-cache reuse | Accounts for local prefix-cache hits when determining the KV blocks to receive, including hybrid cache groups. |
+| Model Runner V2 cache layouts | Includes compressed attention/indexer and hybrid state handling used by GLM-5.3-Flash. This does not imply support for every model-specific cache specification. |
+| Receive failure handling | Reports failed KV loads to the scheduler for the configured `kv_load_failure_policy`, and notifies the producer to release retained blocks. |
+| Completion and cleanup | Decoder completion notifications release producer blocks; timeout cleanup handles requests whose completion notification is missing. |
+| Transfer metrics | Transfer duration, transferred bytes, and failed-transfer metrics. |
+
+### Layout and port configuration
+
+GQA is supported only with the `LBHNC` or `HND` KV-cache layout. Set `VLLM_KV_CACHE_LAYOUT=LBHNC` or `VLLM_KV_CACHE_LAYOUT=HND` in **both** P and D startup scripts, using the same value on both sides. Select `MooncakeConnectorV2`, with `kv_producer` on P and `kv_consumer` on D. Use compatible vLLM/vLLM-Ascend versions and the same model weights on both sides.
+
+If `kv_port` is omitted from `--kv-transfer-config`, MooncakeConnectorV2 derives its endpoints from vLLM's default `kv_port` (currently `14579`). It does not derive the KV endpoints from the HTTP `--port`.
+
+- **Single-host PD or multiple instances on one host:** explicitly configure a different `kv_port` for each instance, and reserve non-overlapping port ranges. Different HTTP ports alone are insufficient.
+- **Multiple hosts with one instance per host:** `kv_port` can be omitted. Each host can use the same default port, provided the required ports are free and reachable.
+- Each instance reserves worker handshake ports starting at `kv_port`, followed by scheduler control ports. Reserve `DP * PP * PCP * TP + DP` consecutive ports per instance. For the TP=DP=PP=PCP=1 examples below, this is two ports per instance. Increase the spacing when scaling parallelism, and keep these ranges separate from API, proxy, and distributed communication ports.
+
+### Complete GQA startup example
+
+Complete the environment and Mooncake installation steps earlier in this guide first. Run the scripts from the vllm-ascend repository root in separate terminals. Replace the model path, host IPs, network interface, and NPU IDs with your deployment values. These examples use Qwen3-8B with one NPU per role; for Qwen3.5, replace the model path on both sides with the same GQA + Mamba model and choose enough NPUs and matching TP settings for that model.
+
+The examples keep CP, KVPP, and KV-cache quantization disabled. To try `HND`, replace `LBHNC` with `HND` in both startup scripts.
+
+This example deploys P and D on `192.168.0.1`, using NPU 0 and NPU 1. P reserves KV ports `30000`–`30001`; D reserves `30100`–`30101`. Their API ports are `8100` and `8200`.
+
+#### Prefiller
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+export ASCEND_RT_VISIBLE_DEVICES=0
+export VLLM_HOST_IP=192.168.0.1
+export HCCL_IF_IP=192.168.0.1
+export GLOO_SOCKET_IFNAME=eth0
+export TP_SOCKET_IFNAME=eth0
+export HCCL_SOCKET_IFNAME=eth0
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export VLLM_KV_CACHE_LAYOUT=LBHNC
+export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
+
+vllm serve /models/Qwen3-8B \
+    --host 0.0.0.0 \
+    --port 8100 \
+    --served-model-name qwen3 \
+    --tensor-parallel-size 1 \
+    --max-model-len 8192 \
+    --gpu-memory-utilization 0.9 \
+    --trust-remote-code \
+    --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":30000}'
+```
+
+#### Decoder
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+export ASCEND_RT_VISIBLE_DEVICES=1
+export VLLM_HOST_IP=192.168.0.1
+export HCCL_IF_IP=192.168.0.1
+export GLOO_SOCKET_IFNAME=eth0
+export TP_SOCKET_IFNAME=eth0
+export HCCL_SOCKET_IFNAME=eth0
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export VLLM_KV_CACHE_LAYOUT=LBHNC
+export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
+
+vllm serve /models/Qwen3-8B \
+    --host 0.0.0.0 \
+    --port 8200 \
+    --served-model-name qwen3 \
+    --tensor-parallel-size 1 \
+    --max-model-len 8192 \
+    --gpu-memory-utilization 0.9 \
+    --trust-remote-code \
+    --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100}'
+```
+
+#### Proxy and verification
+
+After both P and D are ready, start the proxy on `192.168.0.1`:
+
+```bash
+python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --prefiller-hosts 192.168.0.1 \
+    --prefiller-ports 8100 \
+    --decoder-hosts 192.168.0.1 \
+    --decoder-ports 8200
+```
+
+Send a request from another terminal:
+
+```bash
+curl http://192.168.0.1:8000/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"qwen3","messages":[{"role":"user","content":"Explain prefill and decode in one paragraph."}],"max_tokens":128,"temperature":0}'
 ```

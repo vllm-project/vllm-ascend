@@ -1,6 +1,0 @@
-pr: 23800
-entries:
-  - category: bugfix
-    text: Fixed DeepSeek V4.1 startup and first-request failures on Ascend 910B3 (A2) images that reported a missing aclnnVllmAscendQuantSparseLightningIndexerMetadata symbol. The quant_sparse_lightning_indexer_metadata operator is now built for A2.
-    model: deepseek-v4.1
-    hardware: [A2]

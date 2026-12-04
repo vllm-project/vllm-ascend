@@ -1,18 +1,12 @@
 # Context Parallel
 
-## Overview
+The context parallel features include Prefill Context Parallel (PCP), Decode Context Parallel (DCP), and DSA-CP.
 
-The context parallel features include Prefill Context Parallel (PCP) and Decode Context Parallel (DCP).
+Prefill Context Parallel is supported with ModelRunner V2 (`VLLM_USE_V2_MODEL_RUNNER=1`). It splits prefill tokens across additional ranks to reduce time to first token. See the [Context Parallel Guide](../../user_guide/feature_guide/context_parallel.md#prefill-context-parallel) for PCP configuration, supported feature combinations, and constraints.
 
-Prefill Context Parallel splits prefill tokens across additional ranks to reduce time to first token. See the [Context Parallel Guide](../../user_guide/feature_guide/context_parallel.md#prefill-context-parallel) for PCP configuration, supported feature combinations, and constraints.
+Decode Context Parallel shards the KV cache along the sequence dimension across ranks in a DCP group, which may reuse TP ranks, PCP ranks, or both. It eliminates redundant KV-cache storage without adding devices to the process world.
 
-Decode Context Parallel shards the KV cache along the sequence dimension across ranks in a DCP group, which may reuse TP ranks, PCP ranks, or both. It eliminates redundant KV cache storage without adding devices to the process world.
-
-This document describes PCP execution and DCP cache sharding. See the [PCP/DCP RFC](https://github.com/vllm-project/vllm-ascend/issues/12622) for the design rationale.
-
-!!! warning "GQA DCP Support Removed"
-
-    Decode Context Parallel (DCP) for GQA models has been removed. GQA draft models maintain native TP sharding under target DCP. DCP for MLA and SFA models remains fully supported. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
+This document describes PCP execution, DCP cache sharding, and the separate DSA-CP sparse-attention path. PCP uses ModelRunner V2 (MRV2); DCP is available in both MRV1 and MRV2. See the [MRV2 PCP/DCP RFC](https://github.com/vllm-project/vllm-ascend/issues/12622) for the design rationale.
 
 ## KV-cache layout
 
@@ -24,8 +18,8 @@ For a DCP size of `dcp_size`, a virtual block contains `block_size * dcp_size` t
 
 - `virtual_block_index = x // (block_size * dcp_size)`
 - `offset_in_virtual_block = x % (block_size * dcp_size)`
-- `interleave_index = offset_in_virtual_block // cp_kv_cache_interleave_size`
-- `target_rank = interleave_index % dcp_size`
+- `local_block_index = offset_in_virtual_block // cp_kv_cache_interleave_size`
+- `target_rank = local_block_index % dcp_size`
 
 The slot-mapping calculation uses this layout so each DCP rank stores only its local sequence shard. The current implementation requires `block_size % cp_kv_cache_interleave_size == 0`.
 
@@ -58,7 +52,7 @@ TP groups follow the table's rows: `[0, 1]` and `[2, 3]`. PCP groups follow its 
 
 The lists follow logical DCP rank order: the PCP coordinate varies first, then the TP coordinate.
 
-MLA and SFA implement both stacked layouts. GQA/MQA supports PCP only and must use `DCP=1`. DSA and DSA V4.1 PCP use replicated caches, with DCP stacking outside their documented PCP configuration. With PCP=1, DCP groups lie within TP: MLA requires `TP % DCP == 0`, sparse SFA requires `DCP == TP` when DCP is enabled. Deployment constraints are listed in the [Context Parallel user guide](../../user_guide/feature_guide/context_parallel.md).
+MLA and SFA implement both stacked layouts; GQA/MQA stacking requires `DCP=PCP`. DSA and DSA V4.1 PCP use replicated caches, with DCP stacking outside their documented PCP configuration. With PCP=1, DCP groups lie within TP: MLA requires `TP % DCP == 0`, sparse SFA requires `DCP == TP` when DCP is enabled, and GQA has additional KV-head constraints. Deployment constraints are listed in the [Context Parallel user guide](../../user_guide/feature_guide/context_parallel.md).
 
 ### Batch lifecycle
 
@@ -87,7 +81,7 @@ PCP rank 2:         [2]      [5]
 PCP rank 3:            [3][4]
 ```
 
-Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. With PCP-only decode request sharding, a cached one-token prompt tail uses decode request ownership instead of prefill splitting across attention backends; its original prefill lifecycle state is retained. Speculative draft tokens do not count toward this one-token check. Fresh prompts still use prefill splitting, and PCP+DCP replicates short prefills when splitting would leave an empty chunk.
+Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. Short requests can leave PCP-only ranks without queries; the PCP+DCP path replicates short prefills when splitting would leave an empty chunk.
 
 #### Decode: request ownership and cache shards
 
@@ -105,10 +99,10 @@ Attention metadata distinguishes global request order, local query order, and ga
 
 DCP is implemented as a specialization of the corresponding v1 attention backend rather than as a parallel copy of it:
 
-- `DCPMetadataBuilderMixin` owns DCP group/rank discovery.
+- `DCPMetadataBuilderMixin` owns DCP group/rank discovery and access to the per-rank context-length matrix.
 - `DCPImplMixin` owns DCP collectives and the common partial-output/LSE merge.
-- MLA and SFA DCP builders inherit their v1 metadata builders. They only add DCP metadata fields or temporarily expose the DCP-specific cache view.
-- MLA and SFA DCP implementations inherit their v1 implementations and override only the kernel stages whose communication or cache layout differs.
+- GQA, MLA, and SFA DCP builders inherit their v1 metadata builders. They only add DCP metadata fields or temporarily expose the DCP-specific cache view.
+- GQA, MLA, and SFA DCP implementations inherit their v1 implementations and override only the kernel stages whose communication or cache layout differs.
 
 The normal v1 builders remain the source of truth for request classification, padding, masks, graph metadata, and common KV-cache metadata. DCP-specific metadata is kept out of the normal v1 metadata schemas.
 
@@ -119,10 +113,11 @@ For PCP, `AscendPCPAttentionContext` supplies the global request view and restor
 During chunked or cached prefill, the local query must attend to KV-cache shards distributed across the DCP group.
 
 - MLA gathers the context KV cache, restores request-contiguous order, and computes attention for the current query chunk.
+- GQA gathers query heads across the DCP group, computes attention against each local KV shard, and combines partial outputs and LSE values.
 
 ![DCP prefill](../../assets/cp/dcp-prefill.png)
 
-PCP-only GQA and MLA gather current K/V or latent KV for cache insertion while computing local queries. With PCP+DCP, MLA gathers history KV in bounded chunks; senders derive a shared plan from the global batch so differing local fragment lengths produce matching collective sizes.
+PCP-only GQA and MLA gather current K/V or latent KV for cache insertion while computing local queries. With PCP+DCP, GQA maps merged history results back to local query fragments and combines them with attention over current-token causal prefixes. MLA gathers history KV in bounded chunks; senders derive a shared plan from the global batch so differing local fragment lengths produce matching collective sizes.
 
 ### Decode
 
@@ -149,8 +144,8 @@ With DCP=PCP, Q heads are already identical within the group. The shared merge p
 GLM-5.2 uses Sparse Flash Attention (SFA) with a LightningIndexer. For DCP, the indexer needs a full-sequence view to select the same sparse top-k blocks as non-DCP SFA, while the much larger SFA KV cache should remain sharded to retain DCP's memory benefit:
 
 - The LightningIndexer cache is replicated on every DCP rank, so index selection uses the complete sequence.
-- The SFA KV cache remains DCP-local. During decode, global indices from the replicated indexer view are remapped to local KV indices.
-- During prefill or a mixed batch, KV blocks referenced by the request block table are compacted and all-gathered after the current layer writes its KV cache.
+- The SFA KV cache remains DCP-local. Global indices from the replicated indexer view are remapped to local KV indices before SFA runs.
+- During prefill or a mixed batch, only KV blocks referenced by the sparse block table are compacted and all-gathered after the current layer writes its KV cache.
 - Decode-only batches retain the DCP SFA Q-gather and result-merge path.
 
 This mode is selected automatically for sparse SFA models when DCP is enabled (`decode_context_parallel_size>1`).
@@ -170,6 +165,17 @@ The replicated indexer increases indexer-cache memory in proportion to the DCP w
 
 With PCP+DCP, the compact block-table plan is derived from the global request view. SFA PCP supports both KV-input gathering and fused prologs. A fused prolog first writes local cache rows; those rows are packed, gathered, and written to receiving caches. Indexer updates are synchronized separately.
 
+### SFA DSA-CP `o_proj` Path
+
+DSA-CP requires ModelRunner V1; set `VLLM_USE_V2_MODEL_RUNNER=0` before enabling `enable_dsa_cp`.
+
+SFA DSA-CP adapts the output projection to the attention output layout while retaining TP-sharded weights:
+
+- **Decode-only batches** exchange attention outputs across TP ranks to reuse the standard TP projection.
+- **Prefill or mixed batches** temporarily gather the projection weights so each rank can project its local tokens. This also applies to a prefill node in P/D disaggregation.
+
+Weights remain persistently TP-sharded; full-weight views are temporary. This supports token-parallel prefill while preserving the decode projection strategy and limiting persistent weight memory.
+
 ### DSA and DSA V4.1 PCP
 
 DSA PCP gathers hidden states and restores global order for cache updates, compression, and indexing. Attention then evaluates local query rows. DSA V4.1 follows the same local-query/global-cache structure with its sliding-window and compressor state, using backend-specific metadata.
@@ -178,8 +184,8 @@ DSA PCP gathers hidden states and restores global order for cache updates, compr
 
 - **Weight sharding:** Embedding and LM-head weights can be partitioned across TP×PCP. Supported SFA/DSA O-projections also use PCP weight shards: prefill can gather weights temporarily, while sharded decode exchanges activations and returns projected results to their owners. See the [PCP weight-sharding configuration](../../user_guide/feature_guide/context_parallel.md#usage) for the embedding, LM-head, and O-projection options.
 - **Graph execution:** Local execution sizes and global batch metadata coexist. Input, slot, and restore buffers keep stable addresses across replay, and capture metadata must describe the runtime layouts. See [ACL Graph](ACL_Graph.md) for replay mechanisms and the CP user guide for supported modes.
-- **Speculative decoding:** The target uses its PCP topology; supported draft paths run with logical PCP=1 on each peer. Target outputs are restored for draft processing and sampling. MLA/SFA drafts retain their supported DCP topology; GQA drafts use DCP=1, with TP-local heads and a complete sequence cache on every DCP rank.
-- **KV transfer:** In the documented PCP P/D setup, the producer uses PCP and the consumer uses PCP=1. For standalone DCP and PCP+DCP, omit `--cp-kv-cache-interleave-size` and leave the legacy `--dcp-kv-cache-interleave-size` at its default to use the final KV cache block size automatically.
+- **Speculative decoding:** The target uses its PCP topology; supported draft paths run with logical PCP=1 on each peer. Target outputs are restored for draft processing and sampling. Draft DCP support remains model-specific.
+- **KV transfer:** In the documented PCP P/D setup, the producer uses PCP and the consumer uses PCP=1. For standalone DCP and PCP+DCP, KV transfer requires `cp_kv_cache_interleave_size` to be set explicitly to the cache block size.
 
 Configuration and connector compatibility are listed in the [Context Parallel user guide](../../user_guide/feature_guide/context_parallel.md).
 
@@ -188,13 +194,14 @@ Extensions need consistent topology checks, query/cache mappings, and output lay
 ## Related Files
 
 - Slot mapping: `vllm_ascend/worker/block_table.py`
-- Input and attention metadata: `vllm_ascend/worker/v2/model_runner.py`
+- Input and attention metadata: `vllm_ascend/worker/model_runner_v1.py`
 - Shared DCP backend capabilities: `vllm_ascend/attention/context_parallel/common_cp.py`
+- GQA DCP backend: `vllm_ascend/attention/context_parallel/attention_cp.py`
 - MLA DCP backend: `vllm_ascend/attention/context_parallel/mla_cp.py`
 - SFA DCP backend: `vllm_ascend/attention/context_parallel/sfa_cp.py`
-- DSA PCP backend: `vllm_ascend/attention/context_parallel/dsa_cp.py`
+- DSA-CP backend: `vllm_ascend/attention/context_parallel/dsa_cp.py`
 - Upstream PCP groups and virtual batches: `vllm/distributed/parallel_state.py`, `vllm/v1/worker/gpu/pcp_manager.py`
-- PCP batch and metadata: `vllm_ascend/worker/v2/pcp_manager.py`, `vllm_ascend/worker/v2/attn_utils.py`
-- PCP/DCP slot mapping: `vllm_ascend/worker/v2/block_table.py`
+- MRV2 PCP batch and metadata: `vllm_ascend/worker/v2/pcp_manager.py`, `vllm_ascend/worker/v2/attn_utils.py`
+- MRV2 slot mapping: `vllm_ascend/worker/v2/block_table.py`
 - Backend selection and configuration: `vllm_ascend/platform.py`
 - DSA V4.1 PCP backend: `vllm_ascend/attention/context_parallel/dsa_v41_cp.py`

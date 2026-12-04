@@ -28,9 +28,6 @@ if [ ! -f "$BISECT_ARGS_HELPER" ]; then
 fi
 # shellcheck source=../../nightly/scripts/bisect_args.sh
 source "$BISECT_ARGS_HELPER"
-DOWNLOAD_ARCHIVE_HELPER="${SCRIPT_DIR}/download_archive.sh"
-# shellcheck source=download_archive.sh
-source "$DOWNLOAD_ARCHIVE_HELPER"
 
 # The CANN install directory varies between release (cann-9.1.0) and daily
 # (e.g. cann-2026.08.03) images, so discover it dynamically instead of
@@ -135,89 +132,12 @@ check_npu_info() {
     cat "/usr/local/Ascend/ascend-toolkit/latest/$(uname -i)-linux/ascend_toolkit_install.info"
 }
 
-# Git endpoints are tried in order: in-cluster git-cdn, ghfast.top, direct
-# GitHub. Each proxy tier can be disabled by setting its variable to an empty
-# string, e.g. GIT_CDN_BASE_URL="" GHFAST_BASE_URL="" for a direct connection.
-GIT_CDN_DEFAULT_BASE_URL="http://git-cdn-service.git-cdn.svc.cluster.local:8000/"
-GHFAST_DEFAULT_BASE_URL="https://ghfast.top/https://github.com/"
-GIT_PROBE_REPO="vllm-project/vllm-ascend.git"
-GIT_PROBE_TIMEOUT_S="${GIT_PROBE_TIMEOUT_S:-15}"
-
-# Drop insteadOf rewrites this script owns (value == https://github.com/). Runs
-# may share a HOME on bare metal, and git would otherwise apply stale entries
-# from earlier runs while keeping unrelated rewrites intact.
-reset_github_rewrite() {
-    local key value
-    while read -r key value; do
-        if [ -n "$key" ] && [ "$value" = "https://github.com/" ]; then
-            git config --global --unset-all "$key" 2>/dev/null || true
-        fi
-    done < <(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null || true)
-}
-
-# base="" means direct GitHub: no rewrite at all.
-apply_git_rewrite() {
-    local base="${1%/}"
-    reset_github_rewrite
-    if [ -z "$base" ]; then
-        echo "====> git proxy: direct https://github.com (no rewrite)"
-        return 0
-    fi
-    git config --global url."${base}/".insteadOf "https://github.com/"
-    echo "====> git proxy: https://github.com/ -> ${base}/"
-}
-
-# A bare TCP connect is not enough: the proxy may accept the socket and then
-# return 5xx, serve a stale cache, or reject refs. ls-remote checks DNS + TCP +
-# HTTP + repo lookup and is cheap.
-git_endpoint_reachable() {
-    local base="${1%/}" url
-    if [ -z "$base" ]; then
-        url="https://github.com/${GIT_PROBE_REPO}"
-    else
-        url="${base}/${GIT_PROBE_REPO}"
-    fi
-    timeout "${GIT_PROBE_TIMEOUT_S}" \
-        git ls-remote --exit-code "$url" HEAD >/dev/null 2>&1
-}
-
-select_git_endpoint() {
-    local cdn="${GIT_CDN_BASE_URL-$GIT_CDN_DEFAULT_BASE_URL}"
-    local ghfast="${GHFAST_BASE_URL-$GHFAST_DEFAULT_BASE_URL}"
-    local candidates=() candidate
-
-    if [ -n "$cdn" ]; then
-        candidates+=("$cdn")
-    fi
-    if [ -n "$ghfast" ]; then
-        candidates+=("$ghfast")
-    fi
-    candidates+=("")
-
-    for candidate in "${candidates[@]}"; do
-        if git_endpoint_reachable "$candidate"; then
-            apply_git_rewrite "$candidate"
-            return 0
-        fi
-        echo "WARNING: git endpoint '${candidate:-direct GitHub}' is unreachable; trying next" >&2
-    done
-
-    # Keep the direct path so the real clone reports a normal error instead of
-    # hanging on a dead proxy.
-    echo "WARNING: no git endpoint passed the probe; using direct GitHub" >&2
-    apply_git_rewrite ""
-}
-
 check_and_config() {
     echo "====> Configure mirrors and git proxy"
-    select_git_endpoint
-    # Abort stalled transfers instead of hanging: <1 KB/s for 30 s.
-    git config --global http.lowSpeedLimit 1000
-    git config --global http.lowSpeedTime 30
+    git config --global url."https://ghfast.top/https://github.com/".insteadOf "https://github.com/"
     pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
     pip config set global.trusted-host mirrors.huaweicloud.com
-    export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi \
-        https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+    export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
     pip config set global.timeout 120
 }
 
@@ -246,38 +166,6 @@ install_extra_components() {
     echo "====> Extra components installation completed"
 }
 
-checkout_and_install_vllm() {
-    echo "====> Checkout and install vllm from ref: ${VLLM_REF}"
-    # The nightly image ships an editable vllm checkout at /vllm-workspace/vllm.
-    # Fetch the requested ref into it and refresh the editable install.
-    # Mirrors tools/bisect/version_compat.py (_switch_vllm).
-    cd "$WORKSPACE/vllm" || {
-        echo "ERROR: $WORKSPACE/vllm not found in image, cannot override vllm ref"
-        return 1
-    }
-    git remote add origin https://github.com/vllm-project/vllm.git 2>/dev/null || \
-        git remote set-url origin https://github.com/vllm-project/vllm.git
-    # Fetch the tag ref itself when the ref names a tag: a plain
-    # "git fetch origin <tag>" only fetches the commit object and leaves
-    # no local tag ref, so vllm's setuptools_scm falls back to a wrong
-    # 0.1.dev1+g<sha> version instead of the release version.
-    if ! git fetch --depth 1 origin "+refs/tags/${VLLM_REF}:refs/tags/${VLLM_REF}" 2>/dev/null; then
-        if ! git fetch --depth 1 origin "$VLLM_REF"; then
-            git fetch --depth 1 origin "refs/heads/$VLLM_REF" || \
-                { echo "ERROR: cannot fetch vllm ref '$VLLM_REF' (use a full commit SHA, tag, or branch name)"; return 1; }
-        fi
-    fi
-    git checkout -f FETCH_HEAD
-    VLLM_TARGET_DEVICE=empty pip install -e . --no-input --disable-pip-version-check
-    # setuptools_scm falls back to 0.1.dev1+g<sha> when the ref carries no tag
-    # information (bare SHA / branch); surface it instead of silently
-    # misrouting every vllm_version_is() check in vllm-ascend.
-    local installed_vllm_version
-    installed_vllm_version=$(pip show vllm 2>/dev/null | sed -n 's/^Version: //p')
-    if [[ "$installed_vllm_version" == 0.1.dev* ]]; then
-        echo "WARNING: vllm version fell back to '$installed_vllm_version': ref '$VLLM_REF' carries no tag info. Version-gated code paths in vllm-ascend may misbehave; prefer a release tag for reliable results."
-    fi
-}
 checkout_src() {
     echo "====> Checkout source code"
     mkdir -p "$WORKSPACE"
@@ -290,19 +178,10 @@ checkout_src() {
         echo "Cloning vllm-ascend from $VLLM_ASCEND_REMOTE_URL"
         git clone --depth 1 --recurse-submodules "$VLLM_ASCEND_REMOTE_URL" "$WORKSPACE/vllm-ascend"
         cd "$WORKSPACE/vllm-ascend"
-        # Under `set -euo pipefail` grep exits 1 when VLLM_ASCEND_REF is a
-        # branch name (e.g. main) that matches no refs/pull/*/head entry,
-        # which silently killed the whole script right after cloning. Add
-        # `|| true` so "no PR ref matched" falls through to the branch
-        # checkout in the else branch below, as intended.
-        PR_REF=$(git ls-remote origin 'refs/pull/*/head' | grep "^${VLLM_ASCEND_REF}" | awk '{print $2}' | head -1 || true)
+        PR_REF=$(git ls-remote origin 'refs/pull/*/head' | grep "^${VLLM_ASCEND_REF}" | awk '{print $2}' | head -1)
         if [ -n "$PR_REF" ]; then
             git fetch --depth 1 origin "$PR_REF"
             git checkout FETCH_HEAD
-        elif [[ "$VLLM_ASCEND_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            # A historical commit may be absent from the shallow clone.
-            git fetch --depth 1 origin "$VLLM_ASCEND_REF"
-            git checkout --detach "$VLLM_ASCEND_REF"
         else
             git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
             git checkout "$VLLM_ASCEND_REF"
@@ -313,7 +192,13 @@ checkout_src() {
 
 install_vllm_ascend() {
     echo "====> Install vllm-ascend"
-    pip install -r "$WORKSPACE/vllm-ascend/requirements-nightly.txt"
+    pip install uv
+    export UV_SYSTEM_PYTHON=1
+    export UV_INDEX_URL="https://mirrors.huaweicloud.com/repository/pypi/simple/"
+    export UV_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
+    export UV_INDEX_STRATEGY="unsafe-best-match"
+    export UV_NO_CACHE=1
+    uv pip install -r "$WORKSPACE/vllm-ascend/requirements-nightly.txt"
     # Keep the daily-built packages shipped by the image (torch/torch-npu/
     # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
     # installing the other runtime dependencies declared by requirements.txt.
@@ -321,8 +206,8 @@ install_vllm_ascend() {
     # this script runs with `set -euo pipefail`.
     grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
         "$WORKSPACE/vllm-ascend/requirements.txt" > /tmp/requirements-runtime.txt || true
-    pip install -r /tmp/requirements-runtime.txt
-    pip install -e "$WORKSPACE/vllm-ascend" --no-deps
+    uv pip install -r /tmp/requirements-runtime.txt
+    uv pip install -e "$WORKSPACE/vllm-ascend" --no-deps
 }
 
 install_aisbench() {
@@ -364,16 +249,6 @@ run_tests_with_log() {
     pytest -sv --show-capture=no "$MULTI_NODE_TEST_PATH" 2>&1 | tee "$log_file"
     ret=$?
     echo "pytest exit code: ret=${ret}"
-    # Save every AISBench experiment before AOP can rerun tests or pods are deleted.
-    # Each test pod has its own checkout; the destination belongs to this run.
-    local outputs_ret=0
-    if [ -d outputs ]; then
-        local outputs_dest="${LOG_PREFIX}/aisbench_outputs/node-${LWS_WORKER_INDEX:-0}"
-        if ! mkdir -p "$outputs_dest" || ! cp -a outputs/. "$outputs_dest/"; then
-            echo "::error::Failed to preserve AISBench outputs at $outputs_dest"
-            outputs_ret=1
-        fi
-    fi
     set -e
     if [ "${LWS_WORKER_INDEX:-}" = "0" ]; then
         if [ $ret -eq 0 ]; then
@@ -454,9 +329,6 @@ run_tests_with_log() {
         else
             echo "Worker: leader finished successfully, exiting"
         fi
-    fi
-    if [ "$outputs_ret" -ne 0 ]; then
-        print_failure "Failed to preserve AISBench outputs"
     fi
 }
 
@@ -685,42 +557,22 @@ backup_ascend_logs() {
 
 finish_run() {
     local rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo -e "${RED}${FAIL_TAG:-test_failed} ✗ ERROR: run.sh exited with code ${rc}${NC}"
-    fi
     backup_ascend_logs || true
     if [ "${AOP_MULTI_ENABLED:-}" = "true" ] && [ "${LWS_WORKER_INDEX:-}" = "0" ]; then
         echo "AOP_RUN_FINISHED:${LOG_PREFIX}:${rc}"
     fi
-    backup_requested_directory || true
-    return "$rc"
-}
-
-finish_without_aop() {
-    local rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo -e "${RED}${FAIL_TAG:-test_failed} ✗ ERROR: run.sh exited with code ${rc}${NC}"
-    fi
-    backup_ascend_logs || true
-    backup_requested_directory || true
     return "$rc"
 }
 
 main() {
     if [ "${AOP_MULTI_ENABLED:-}" = "true" ]; then
         trap finish_run EXIT
-        # Keep bisect reports and round logs scoped to this LWS instance so
-        # the workflow can upload them without mixing in older PVC runs.
-        export BISECT_WORK_DIR="${BISECT_WORK_DIR:-${LOG_PREFIX}/nightly_bisect_runs}"
     else
-        trap finish_without_aop EXIT
+        trap backup_ascend_logs EXIT
     fi
     check_npu_info
     clear_logs
     check_and_config
-    if [ -n "${VLLM_REF:-}" ]; then
-        checkout_and_install_vllm
-    fi
     if [[ "$IS_PR_TEST" == "true" ]]; then
         checkout_src
         install_vllm_ascend
@@ -728,6 +580,9 @@ main() {
     fi
     show_vllm_info
     show_triton_ascend_info
+    if [[ "$CONFIG_YAML_PATH" == *"DeepSeek-V3_2-Exp-bf16.yaml" ]]; then
+        install_extra_components
+    fi
     cd "$WORKSPACE/vllm-ascend"
     run_tests_with_log
 }

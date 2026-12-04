@@ -31,7 +31,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "_can_fuse_w8a8_mxfp_activation",
             "_prepare_w8a8_mxfp_down_input",
             "_prepare_gate_up_input",
-            "_supports_a8_int_fused_activation",
             "enqueue_gate_up_after_router",
             "_finish_linear_wrapped_mlp",
             "_finish_shared_mlp",
@@ -40,13 +39,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "validate_consistency",
         }
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
-        constant_names = {
-            "MXFP8_ACTIVATION_GROUP_SIZE",
-            "SWIGLU_MX_INPUT_ALIGNMENT",
-            "SWIGLU_MX_QUANT_MODE",
-            "DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT",
-            "DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH",
-        }
+        constant_names = {"MXFP8_ACTIVATION_GROUP_SIZE", "SWIGLU_MX_INPUT_ALIGNMENT", "SWIGLU_MX_QUANT_MODE"}
         constants = [
             n
             for n in tree.body
@@ -96,15 +89,13 @@ class TestSharedMXFPActivation(unittest.TestCase):
         down.weight_scale = object()
         self.executor.layer = SimpleNamespace(
             down_proj=down,
-            gate_up_proj=SimpleNamespace(output_size_per_partition=704, weight_scale=object()),
+            gate_up_proj=SimpleNamespace(weight_scale=object()),
             act_fn=self.activation_cls(),
             expert_gate=None,
         )
         self.executor.quant_type = self.quant.W8A8MXFP
         self.executor.lora_context = None
         self.executor.multistream_overlap = True
-        self.executor.situ_activation = None
-        self.executor._a8_int_fused_activation_supported = None
         self.executor.swiglu_limit = 0.0
         self.gate_up = SimpleNamespace(dtype="bf16", ndim=2, shape=(36, 4096))
         self.executor.part1 = Mock(return_value=self.gate_up)
@@ -240,80 +231,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.assertEqual(self.run_mlp(), expected)
         self.executor.apply_activation.assert_not_called()
         self.fused.assert_not_called()
-
-    def test_unaligned_int_path_falls_back_to_registered_linears(self):
-        for quant in (self.quant.W8A8, self.quant.W4A8):
-            self.executor.quant_type = quant
-            for width in (352, 176, 64, 0):
-                with self.subTest(quant=quant, width=width):
-                    self.executor.part1.reset_mock()
-                    self.executor.apply_activation.reset_mock()
-                    self.executor.layer.down_proj.reset_mock()
-                    self.executor._a8_int_fused_activation_supported = None
-                    self.executor.layer.gate_up_proj.output_size_per_partition = width
-                    self.gate_up.shape = (36, width)
-                    self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
-
-                    gate_up_input = self.executor._prepare_gate_up_input("input")
-                    prepared = SimpleNamespace(
-                        hidden_states="input", gate_up_input=gate_up_input, local_dp_metadata=None
-                    )
-                    submitted = self.executor.enqueue_gate_up_after_router(prepared, "router")
-                    self.assertEqual(self.executor._finish_shared_mlp(submitted, self.events), 7)
-
-                    self.executor.part1.assert_called_once_with("input")
-                    self.executor.apply_activation.assert_called_once_with(self.gate_up)
-                    self.executor.layer.down_proj.assert_called_once_with("original_activation")
-
-    def test_invalid_or_missing_int_width_fails_closed_without_caching(self):
-        self.executor.quant_type = self.quant.W8A8
-        for gate_up_proj in (
-            SimpleNamespace(weight_scale=SimpleNamespace(shape=(704,))),
-            SimpleNamespace(output_size_per_partition=None, weight_scale=object()),
-            SimpleNamespace(output_size_per_partition=0, weight_scale=object()),
-            SimpleNamespace(output_size_per_partition=True, weight_scale=object()),
-            SimpleNamespace(output_partition_sizes=[], weight_scale=object()),
-            SimpleNamespace(output_partition_sizes=[352, True], weight_scale=object()),
-        ):
-            with self.subTest(gate_up_proj=gate_up_proj):
-                self.namespace["logger"].info_once.reset_mock()
-                self.executor._a8_int_fused_activation_supported = None
-                self.executor.layer.gate_up_proj = gate_up_proj
-                self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
-                self.assertIsNone(self.executor._a8_int_fused_activation_supported)
-                self.namespace["logger"].info_once.assert_called_once()
-
-    def test_replicated_linear_output_partition_sizes_resolves_width(self):
-        self.executor.quant_type = self.quant.W8A8
-        for partition_sizes, expected_path in (
-            ([352, 352], self.paths.A8_INT_FUSED),
-            ([176, 176], self.paths.LINEAR_WRAPPER),
-        ):
-            with self.subTest(partition_sizes=partition_sizes):
-                self.executor._a8_int_fused_activation_supported = None
-                self.executor.layer.gate_up_proj = SimpleNamespace(
-                    output_partition_sizes=partition_sizes,
-                    weight_scale=object(),
-                )
-                self.assertIs(self.executor._select_mlp_path(), expected_path)
-
-    def test_cached_int_swiglu_support_reuses_resolved_decision(self):
-        self.executor.quant_type = self.quant.W8A8
-        for width, expected_supported, expected_path in (
-            (704, True, self.paths.A8_INT_FUSED),
-            (352, False, self.paths.LINEAR_WRAPPER),
-        ):
-            with self.subTest(width=width):
-                self.namespace["logger"].info_once.reset_mock()
-                self.executor._a8_int_fused_activation_supported = None
-                self.executor.layer.gate_up_proj = SimpleNamespace(
-                    output_size_per_partition=width,
-                    weight_scale=object(),
-                )
-                self.assertIs(self.executor._select_mlp_path(), expected_path)
-                self.assertIs(self.executor._a8_int_fused_activation_supported, expected_supported)
-                self.assertIs(self.executor._select_mlp_path(), expected_path)
-                self.assertEqual(self.namespace["logger"].info_once.call_count, int(not expected_supported))
 
     def test_generic_wrapper_does_not_try_mxfp_fusion(self):
         for quant in (self.quant.W8A8FP, self.quant.W4A4MXFP, self.quant.NONE):

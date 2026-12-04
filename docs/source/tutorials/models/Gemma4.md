@@ -6,7 +6,7 @@ Gemma4 is a Gemma-family multimodal model that includes dense and Mixture-of-Exp
 
 This document describes the main validation steps for Gemma4 on Atlas A2, Atlas A3, and 950PR&950DT Products, including supported features, prerequisites, installation, single-node online deployment, functional verification, offline inference, accuracy and performance evaluation, performance tuning, and FAQs.
 
-This document is written based on the latest vLLM Ascend main branch. Gemma4 is supported on Atlas A2, Atlas A3, and 950PR&950DT Products in this version.
+This document is written based on vLLM Ascend v0.30.0. The Gemma4 MXFP4 checkpoints are first supported in this version. Gemma4 is supported on Atlas A2, Atlas A3, and 950PR&950DT Products.
 
 ## 2 Supported Features
 
@@ -25,9 +25,9 @@ Download the Gemma4 model weight to a local or shared directory, such as `/root/
 | Weight version | Description | Recommended hardware | Download |
 | -------------- | ----------- | -------------------- | -------- |
 | `google/gemma-4-31B-it` | BF16 dense model. | Atlas A2, Atlas A3, or 950PR&950DT Products. Adjust the number of visible NPUs according to the available memory. | [ModelScope](https://www.modelscope.cn/models/google/gemma-4-31B-it) |
-| `Eco-Tech/gemma-4-31B-it-w4a4-mxfp4` | MXFP4 quantized dense model. | one 950DT Products node (96GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-31B-it-w4a4-mxfp4) |
+| `Eco-Tech/gemma-4-31B-it-w4a4-mxfp4` | MXFP4 quantized dense model. | 1 950DT Products (96GB × 8) node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-31B-it-w4a4-mxfp4) |
 | `google/gemma-4-26B-A4B-it` | BF16 MoE model with approximately 26 billion total and 4 billion active parameters. | Atlas A2, Atlas A3, or 950PR&950DT Products. Use tensor parallelism or expert parallelism according to the deployment plan. | [ModelScope](https://www.modelscope.cn/models/google/gemma-4-26B-A4B-it) |
-| `Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4` | MXFP4 quantized MoE model. | one 950DT Products node (96GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4) |
+| `Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4` | MXFP4 quantized MoE model. | 1 950DT Products (96GB × 8) node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4) |
 
 Both MXFP4 checkpoints contain a `quant_model_description.json` file and require `--quantization ascend` when served. For information about preparing quantized weights, refer to the [Quantization Guide](../../user_guide/feature_guide/quantization.md).
 
@@ -35,14 +35,32 @@ Both MXFP4 checkpoints contain a `quant_model_description.json` file and require
 
 ### 4.1 Docker Image Installation
 
-You can use the official all-in-one vLLM Ascend Docker image. For 950DT Products, pull the A5(950PR&950DT Products) image that matches the current vLLM Ascend version:
+Select the official all-in-one vLLM Ascend Docker image for your hardware. The MXFP4 checkpoints are supported on 950PR&950DT Products, while the A2 and A3 images can be used with the BF16 checkpoints.
 
-```shell
-export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
-docker pull ${IMAGE}
-```
+=== "950PR&950DT Products"
 
-For other supported hardware and operating systems, select the corresponding image by following [Using a prebuilt image](../../getting_started/installation.md#installation-prebuilt-image). Follow the hardware-specific `docker run` command in the installation guide and mount the directory containing the Gemma4 weights into the container. The prebuilt image includes the matching CANN user-space environment, PyTorch, TorchNPU, vLLM, and vLLM Ascend versions.
+    The Gemma4 MXFP4 checkpoints were validated with this image. You can use it or a later compatible v0.30.0 A5 image.
+
+    ```shell
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
+    docker pull ${IMAGE}
+    ```
+
+=== "A3 series"
+
+    ```shell
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    docker pull ${IMAGE}
+    ```
+
+=== "A2 series"
+
+    ```shell
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
+    docker pull ${IMAGE}
+    ```
+
+Follow the hardware-specific `docker run` command in [Using a prebuilt image](../../getting_started/installation.md#installation-prebuilt-image) and mount the directory containing the Gemma4 weights into the container. The prebuilt image includes the matching CANN user-space environment, PyTorch, TorchNPU, vLLM, and vLLM Ascend versions.
 
 After entering the container, verify the environment:
 

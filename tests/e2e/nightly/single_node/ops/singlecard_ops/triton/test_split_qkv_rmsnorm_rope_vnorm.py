@@ -4,16 +4,16 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware import AscendDeviceType
 
 MAX_POSITION_EMBEDDINGS = [262144]
-QKV_CASES = [
-    # Cover decode/prefill, both head sizes and Q/KV ratios 2, 4 and 8 in both bias modes.
-    (1, 4, 1, 512, 512),
-    (10240, 16, 8, 256, 256),
-    (10240, 8, 1, 512, 512),
+NUM_TOKENS = [1, 16, 1024, 10240]
+QKV_SHAPES = [
+    (16, 8, 256, 256),
+    (8, 4, 256, 256),
+    (4, 2, 256, 256),
+    (8, 1, 512, 512),
+    (4, 1, 512, 512),
 ]
 EPS = [1e-6]
 DTYPES = [torch.bfloat16]
@@ -76,16 +76,9 @@ def v_rms_norm(v, num_tokens, head_size, eps):
     return rms_norm(v.reshape(-1, head_size), ones, eps).reshape(num_tokens, -1)
 
 
-# PR #15332 enables this fusion on A2/A3; A5 keeps the unfused path.
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="Requires Ascend A2/A3; A5 keeps the unfused path",
-)
 @pytest.mark.parametrize("max_position_embeddings", MAX_POSITION_EMBEDDINGS)
-@pytest.mark.parametrize(
-    "num_tokens,num_q_heads,num_kv_heads,head_size,rope_dim",
-    QKV_CASES + [(1024, 4, 2, 256, 256)],
-)
+@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
+@pytest.mark.parametrize("num_q_heads, num_kv_heads, head_size, rope_dim", QKV_SHAPES)
 @pytest.mark.parametrize("eps", EPS)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("seed", SEEDS)
@@ -151,15 +144,9 @@ def test_split_qkv_rmsnorm_rope_vnorm(
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="Requires Ascend A2/A3; A5 keeps the unfused path",
-)
 @pytest.mark.parametrize("max_position_embeddings", MAX_POSITION_EMBEDDINGS)
-@pytest.mark.parametrize(
-    "num_tokens,num_q_heads,num_kv_heads,head_size,rope_dim",
-    QKV_CASES,
-)
+@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
+@pytest.mark.parametrize("num_q_heads, num_kv_heads, head_size, rope_dim", QKV_SHAPES)
 @pytest.mark.parametrize("eps", EPS)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("seed", SEEDS)

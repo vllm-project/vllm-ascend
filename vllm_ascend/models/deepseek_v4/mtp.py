@@ -24,19 +24,19 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader, maybe_remap_kv_scale_name
 from vllm.model_executor.models.interfaces import SupportsPP
-from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix
+from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
 from vllm_ascend.models.deepseek_v4.model import (
-    AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
     get_spec_layer_idx_from_weight_name,
 )
+from vllm_ascend.utils import enable_dsa_cp
 
 
 class SharedHead(nn.Module):
@@ -65,6 +65,7 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
 
         config = vllm_config.speculative_config.draft_model_config.hf_config
         self.config = config
+        self.use_v2_model_runner = vllm_config.use_v2_model_runner
         quant_config = vllm_config.quant_config
 
         self.e_proj = ReplicatedLinear(
@@ -162,7 +163,9 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         # hidden_states = self.hc_head(hidden_states, self.hc_head_fn,
         #                              self.hc_head_scale, self.hc_head_base)
 
-        return hidden_states.flatten(1)
+        if self.use_v2_model_runner:
+            return hidden_states.flatten(1)
+        return hidden_states
 
     def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
         shape, dtype = x.size(), x.dtype
@@ -236,22 +239,11 @@ class DeepSeekMultiTokenPredictor(nn.Module):
 
 @support_torch_compile
 class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
-    # Extend the target's checkpoint mapping with the MTP-specific renames.
-    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
-        orig_to_new_substr={
-            ".head.": ".shared_head.head.",
-            ".norm.": ".shared_head.norm.",
-            ".emb.tok_emb.": ".embed_tokens.",
-            ".gate.bias": ".gate.e_score_correction_bias",
-        }
-    )
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
         self.quant_config = vllm_config.quant_config
-        # Keep the parent prefix: the quant description uses "model.mtp.N" keys.
-        self.model = DeepSeekMultiTokenPredictor(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model.mtp"))
+        self.model = DeepSeekMultiTokenPredictor(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "mtp"))
         # Set MoE hyperparameters
         self.set_moe_parameters()
 
@@ -348,24 +340,45 @@ class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
             else:
                 name = name.replace("mtp.0.", "model.layers.0.mtp_block.")
 
-            # The remaining checkpoint renames (w1/w3/w2, attn/ffn, norm,
-            # .scale, head/norm/emb/gate.bias) live in this drafter's mapper.
-            mapped_name = self.hf_to_vllm_mapper._map_name(name)
-            if mapped_name is None:
-                continue
-            name = mapped_name
+            if ".w1." in name:
+                name = name.replace(".w1.", ".gate_proj.")
+            if ".w2." in name:
+                name = name.replace(".w2.", ".down_proj.")
+            if ".w3." in name:
+                name = name.replace(".w3.", ".up_proj.")
+
+            if name.endswith(".scale"):
+                name = name.replace(".scale", ".weight_scale")
+
+            if ".head." in name:
+                name = name.replace(".head.", ".shared_head.head.")
+
+            if ".norm." in name:
+                name = name.replace(".norm.", ".shared_head.norm.")
+
+            if ".emb.tok_emb." in name:
+                name = name.replace(".emb.tok_emb.", ".embed_tokens.")
+
+            if "attn" in name and "self_attn" not in name:
+                name = name.replace(".attn.", ".self_attn.")
+            if ".ffn." in name:
+                name = name.replace(".ffn.", ".mlp.")
+            if ".ffn_norm." in name:
+                name = name.replace(".ffn_norm.", ".post_attention_layernorm.")
+            if ".attn_norm." in name:
+                name = name.replace(".attn_norm.", ".input_layernorm.")
+
+            if ".gate.bias" in name:
+                name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
 
             if "sink" in name:
                 param = params_dict[name]
-                # Route the write through the parameter's loader: a live weight
-                # update runs inside vLLM's layerwise reload, which parks the
-                # layer on the meta device and only replays loads made through
-                # ``weight_loader``. A direct ``param.data.copy_`` lands on the
-                # meta tensor and is lost, leaving the sink at its dummy value.
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                # Handle attention sinks (distributed across ranks)
-                narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
-                weight_loader(param, narrow_weight)
+                if enable_dsa_cp():
+                    param.data.copy_(loaded_weight)
+                else:
+                    # Handle attention sinks (distributed across ranks)
+                    narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
+                    param.data.copy_(narrow_weight)
                 loaded_params.add(name)
                 continue
 

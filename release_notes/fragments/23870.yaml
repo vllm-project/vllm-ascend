@@ -1,6 +1,0 @@
-pr: 23870
-entries:
-  - category: bugfix
-    text: Fixed startup failures when serving DeepSeek-V4.1 models with `--load-format dummy` (including with Engram CPU offload and FP8/MXFP8/MXFP4 weights on Ascend).
-    model: deepseek-v4.1
-    hardware: [A2, A3, A5]

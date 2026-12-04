@@ -61,9 +61,9 @@ jobs:
   # Plan on CPU before allocating NPU runners; image tags come from mkdocs.yml.
   plan:
     name: Plan doctests
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-amd64-cpu-4-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: quay.io/ascend-ci/vllm-ascend:lint
     outputs:
       quickstart: ${{ steps.plan.outputs.quickstart }}
       installation: ${{ steps.plan.outputs.installation }}
@@ -197,18 +197,12 @@ jobs:
           echo "Image: ${{ matrix.image }}"
           npu-smi info
 
-      # Stage manifests where both the job container and runner can read them.
-      - name: Check layout and stage actions
-        if: ${{ matrix.method == 'source' }}
-        shell: bash
-        run: bash .github/workflows/scripts/stage_ci_actions.sh
-
       - name: Restore incremental cache for source installation
         id: doctest-l1
         if: ${{ matrix.method == 'source' }}
-        uses: ./../../_temp/ci-workflow/.github/actions/csrc-l1-restore
+        uses: $/.github/actions/csrc-l1-restore
         with:
-          cache-dir: csrc/build_cache
+          cache-dir: ${{ runner.temp }}/vllm-ascend-incremental-build-cache
           architecture: ${{ runner.arch }}
           soc-version: a2
       - name: Run Installation doctest

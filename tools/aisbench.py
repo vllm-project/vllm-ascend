@@ -18,10 +18,9 @@ import hashlib
 import json
 import logging
 import os
-import signal
 import subprocess
 import tempfile
-from contextlib import suppress
+import time
 from pathlib import Path
 
 import filelock
@@ -30,27 +29,10 @@ import pandas as pd
 import regex as re
 from modelscope import snapshot_download  # type: ignore
 
-from tools.profiling import safe_name
-from tools.profiling.capture import (
-    ProfileController,
-    ProfileSpec,
-    ServeManifest,
-    collect_raw_artifacts,
-    prepare_capture,
-    profile_root,
-)
-from tools.profiling.storage import ArtifactError
-
 BENCHMARK_HOME = os.getenv("BENCHMARK_HOME", os.path.abspath("./benchmark"))
 DATASET_CONF_DIR = os.path.join(BENCHMARK_HOME, "ais_bench", "benchmark", "configs", "datasets")
 REQUEST_CONF_DIR = os.path.join(BENCHMARK_HOME, "ais_bench", "benchmark", "configs", "models", "vllm_api")
 DATASET_DIR = os.path.join(BENCHMARK_HOME, "ais_bench", "datasets")
-AISBENCH_STOP_TIMEOUT_SECONDS = 8
-AISBENCH_ERROR_TAIL_CHARS = 4000
-
-
-class AisbenchCleanupError(RuntimeError):
-    """A failed cleanup must stop scheduling further benchmark cases."""
 
 
 class AisbenchRunner:
@@ -82,55 +64,13 @@ class AisbenchRunner:
             ]
         if self.num_prompts:
             aisbench_cmd.extend(["--num-prompts", str(self.num_prompts)])
-        output_root = Path("outputs/aisbench_runs").resolve()
-        output_root.mkdir(parents=True, exist_ok=True)
-        self.work_dir = Path(tempfile.mkdtemp(prefix=f"{safe_name(self.benchmark_artifact_name)}-", dir=output_root))
-        self.stdout_file = self.work_dir / f"output_{self.task_type}.txt"
-        aisbench_cmd.extend(["--work-dir", str(self.work_dir), "--debug"])
+        self.stdout_file = f"output_{self.task_type}.txt"
+        aisbench_cmd = " ".join(aisbench_cmd) + f" --debug > {self.stdout_file} 2>&1 &"
         print(f"running aisbench cmd: {aisbench_cmd}")
-        print(f"AISBench log: {self.stdout_file}", flush=True)
-        env = None
-        if self.profile_marker is not None:
-            env = os.environ.copy()
-            repo_root = str(Path(__file__).resolve().parents[1])
-            env["PYTHONPATH"] = os.pathsep.join(filter(None, (repo_root, env.get("PYTHONPATH", ""))))
-            env["ASCEND_PROFILE_REQUEST_MARKER"] = str(self.profile_marker)
-            env["ASCEND_PROFILE_ENABLED"] = str(bool(self.profile_targets)).lower()
-        self._process_cleaned_up = False
-        with self.stdout_file.open("wb") as output:
-            self.proc = subprocess.Popen(
-                aisbench_cmd,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=os.name == "posix",
-            )
+        self.proc: subprocess.Popen = subprocess.Popen(aisbench_cmd, shell=True)
 
     def __init__(self, model: str, port: int, aisbench_config: dict, host_ip: str = "localhost", verify=True):
         self.model = model
-        self.port = port
-        self.host_ip = host_ip
-        self.proc: subprocess.Popen | None = None
-        self.task_type = aisbench_config["case_type"]
-        self.exp_folder = None
-        self.result_line = None
-        if self.task_type == "curl_cmd":
-            cmds = aisbench_config.get("cmds", [])
-            print(f"[INFO] Running custom curl commands for task: {self.task_type}")
-            for cmd in cmds:
-                formatted_cmd = cmd.replace("${SERVER_PORT}", str(self.port)).replace("$SERVER_PORT", str(self.port))
-                print(f"Executing: {formatted_cmd}")
-                try:
-                    res = subprocess.run(formatted_cmd, shell=True, check=True, capture_output=True, text=True)
-                    if res.stdout:
-                        print(f"Response: {res.stdout.strip()}")
-                except subprocess.CalledProcessError as e:
-                    print(f"Failed to execute cmd: {formatted_cmd}\nError: {e.stderr}")
-                    raise e
-            self.result = "SUCCESS"
-            return
-        self.benchmark_name = str(aisbench_config.get("benchmark_name", "unknown"))
-        self.benchmark_artifact_name = str(aisbench_config.get("benchmark_artifact_name", self.benchmark_name))
         self.dataset_path = aisbench_config.get("dataset_path_local")
         if not self.dataset_path:
             self.dataset_path = maybe_download_from_modelscope(aisbench_config["dataset_path"], repo_type="dataset")
@@ -140,7 +80,9 @@ class AisbenchRunner:
         assert self.dataset_path is not None and self.model_path is not None, (
             f"Failed to download dataset or model: dataset={self.dataset_path}, model={self.model_path}"
         )
-        self._prepare_profiling()
+        self.port = port
+        self.host_ip = host_ip
+        self.task_type = aisbench_config["case_type"]
         self.request_conf = aisbench_config["request_conf"]
         self.dataset_conf = aisbench_config.get("dataset_conf")
         self.num_prompts = aisbench_config.get("num_prompts")
@@ -171,81 +113,23 @@ class AisbenchRunner:
 
             self.metrics_server = _MetricsServer(self.host_ip, self.port)
             self.metrics_baseline = capture_baseline(self.metrics_server, len(self.spec_decode_baseline))
-        controller = self._start_profiling()
-        try:
-            self._run_aisbench_task()
-            self._wait_for_task()
-        except BaseException:
-            self._stop_aisbench_task()
-            try:
-                self._finish_profiling(controller)
-            except Exception as exc:
-                logging.error("Profiling cleanup also failed: %s", exc)
-            raise
-        else:
-            self._finish_profiling(controller)
+        self._run_aisbench_task()
+        self._wait_for_task()
         if verify:
             self.baseline = aisbench_config.get("baseline", 1)
-            self.input_throughput_baseline = aisbench_config.get("input_throughput_baseline", 1)
             if self.task_type == "accuracy":
                 self.threshold = aisbench_config.get("threshold", 1)
-                self.verify_mode = aisbench_config.get("verify_mode", "ge")
-                if self.verify_mode == "range":
-                    self._accuracy_verify()
-                elif self.verify_mode == "ge":
+                self.verify_mode = aisbench_config.get("verify_mode", "range")
+                if self.verify_mode == "ge":
                     self._accuracy_verify_ge()
                 else:
-                    raise ValueError(f"Invalid verify_mode: {self.verify_mode}. Expected 'ge' or 'range'.")
+                    self._accuracy_verify()
             if self.task_type == "performance":
-                self.threshold = aisbench_config.get("threshold")
-                self.input_throughput_threshold = aisbench_config.get("input_throughput_threshold")
+                self.threshold = aisbench_config.get("threshold", 0.97)
                 self._performance_verify()
             if self.task_type == "spec_decode":
                 self.threshold = aisbench_config.get("threshold", 0.05)
                 self._spec_decode_verify()
-
-    def _prepare_profiling(self) -> None:
-        """Prepare capture and its time origin only for selected benchmarks."""
-        self.profile_spec = ProfileSpec.from_env()
-        self.profile_targets = ()
-        self.profile_marker: Path | None = None
-        if not self.profile_spec.includes_benchmark(self.benchmark_name, self.task_type):
-            return
-        self.profile_targets = ServeManifest.read(profile_root() / "serve_manifest.json").instances
-        if not self.profile_targets:
-            raise ArtifactError("Profiling is enabled but the serve manifest has no targets")
-        prepare_capture(profile_root(), self.benchmark_name, self.benchmark_artifact_name, self.profile_targets)
-        marker = profile_root() / "benchmarks" / safe_name(self.benchmark_artifact_name) / "first_request"
-        self.profile_marker = marker
-        if self.profile_spec.start_after_requests is not None:
-            progress = marker.parent / "completed_requests"
-            progress.mkdir()
-
-    def _start_profiling(self) -> ProfileController | None:
-        """Start the controller for a selected profiling case."""
-        if not self.profile_targets:
-            return None
-        target_names = ", ".join(target.name for target in self.profile_targets)
-        trigger = (
-            f"{self.profile_spec.start_after_requests} successful requests"
-            if self.profile_spec.start_after_requests is not None
-            else f"{self.profile_spec.start_after}s"
-        )
-        print(
-            f"Profiling benchmark {self.benchmark_artifact_name}: targets={target_names}, "
-            f"start-after={trigger}, duration={self.profile_spec.duration}s",
-            flush=True,
-        )
-        controller = ProfileController(self.profile_spec, self.profile_targets, self.profile_marker)
-        controller.start()
-        return controller
-
-    def _finish_profiling(self, controller: ProfileController | None) -> None:
-        """Stop profiling, save artifacts, and propagate capture/collection failures."""
-        if controller is None:
-            return
-        result = controller.finish()
-        collect_raw_artifacts(profile_root(), self.benchmark_artifact_name, self.profile_targets, result)
 
     def _init_dataset_conf(self):
         if self.task_type in ("accuracy", "spec_decode"):
@@ -261,11 +145,6 @@ class AisbenchRunner:
             with open(conf_path, encoding="utf-8") as f:
                 content = f.read()
             content = re.sub(r"path=.*", f'path="{self.dataset_path}",', content)
-            if self.profile_marker is not None:
-                content, replacements = re.subn(r"\btype\s*=\s*GenInferencer\b", "type=TimedGenInferencer", content)
-                if replacements == 0:
-                    raise ArtifactError("Unsupported AISBench inferencer type for profiling")
-                content = "from tools.profiling.aisbench_request_marker import TimedGenInferencer\n" + content
             conf_path_new = os.path.join(DATASET_CONF_DIR, f"{self.dataset_conf}_custom.py")
             with open(conf_path_new, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -327,65 +206,37 @@ class AisbenchRunner:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self._stop_aisbench_task()
-
-    def _stop_aisbench_task(self):
-        """Reap the CLI and stop its process group, including orphaned workers."""
-        if self.proc is None or self._process_cleaned_up:
-            return
+        self.proc.terminate()
         try:
-            if os.name == "posix":
-                with suppress(ProcessLookupError):
-                    os.killpg(self.proc.pid, signal.SIGTERM)
-            elif self.proc.poll() is None:
-                self.proc.terminate()
-            try:
-                self.proc.wait(timeout=AISBENCH_STOP_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-            finally:
-                # The CLI may already have exited while its workers are still alive.
-                if os.name == "posix":
-                    with suppress(ProcessLookupError):
-                        os.killpg(self.proc.pid, signal.SIGKILL)
-                self.proc.wait(timeout=AISBENCH_STOP_TIMEOUT_SECONDS)
-                self._process_cleaned_up = True
-        except Exception as exc:
-            raise AisbenchCleanupError(f"Failed to clean up AISBench pid={self.proc.pid}") from exc
+            self.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            # force kill if needed
+            self.proc.kill()
 
-    def _result_path(self, value):
-        path = Path(value.strip()).resolve()
-        if not path.is_relative_to(self.work_dir):
-            raise RuntimeError(f"AISBench result path is outside this run: {path}; expected {self.work_dir}")
-        return path
+    def _wait_for_exp_folder(self):
+        while True:
+            line = self._check_runtime_stdout()
+            if "Current exp folder: " in line:
+                self.exp_folder = re.search(r"Current exp folder: (.*)", line).group(1)
+                print(f"Current exp folder: {self.exp_folder}")
+                return
+            self._check_runtime_error(line)
 
     def _wait_for_task(self):
-        assert self.proc is not None
-        try:
-            returncode = self.proc.wait()
-        finally:
-            self._stop_aisbench_task()
-        output = self._check_runtime_stdout()
-        if returncode != 0:
-            raise RuntimeError(
-                f"AISBench exited with code {returncode}; log: {self.stdout_file}\n"
-                f"{output[-AISBENCH_ERROR_TAIL_CHARS:]}"
-            )
-        self._check_runtime_error(output)
-        folder = re.search(r"Current exp folder: (.*)", output)
-        if folder is None:
-            raise RuntimeError(f"AISBench exited without an experiment directory; log: {self.stdout_file}")
-        self.exp_folder = str(self._result_path(folder.group(1)))
+        self._wait_for_exp_folder()
         result_msg = self.RESULT_MSG[self.task_type]
-        results = [line for line in output.splitlines() if result_msg in line]
-        if not results:
-            raise RuntimeError(f"AISBench exited without a {self.task_type} result; log: {self.stdout_file}")
-        self.result_line = results[-1]
-        print(output, end="" if output.endswith("\n") else "\n", flush=True)
+        while True:
+            line = self._check_runtime_stdout()
+            if result_msg in line:
+                print(line)
+                self.result_line = line
+                return
+            self._check_runtime_error(line)
 
     def _check_runtime_stdout(self):
-        output = self.stdout_file.read_text(encoding="utf-8", errors="replace")
-        return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+        time.sleep(5)
+        cmd = f"tail -100 {self.stdout_file}"
+        return subprocess.check_output(cmd, shell=True).decode()
 
     @staticmethod
     def _check_runtime_error(line):
@@ -395,9 +246,7 @@ class AisbenchRunner:
             raise RuntimeError(error_msg) from None
 
     def _get_result_performance(self):
-        result_dir = self._result_path(
-            re.search(r"Performance Result files located in (.*)", self.result_line).group(1).removesuffix(".")
-        )
+        result_dir = re.search(r"Performance Result files located in (.*)", self.result_line).group(1)[:-1]
         dataset_type = self.dataset_conf.split("/")[0]
         result_csv_file = os.path.join(result_dir, f"{dataset_type}.csv")
         result_json_file = os.path.join(result_dir, f"{dataset_type}.json")
@@ -408,7 +257,7 @@ class AisbenchRunner:
         self.result = [self.result_csv, self.result_json]
 
     def _get_result_accuracy(self):
-        acc_file = self._result_path(re.search(r"write csv to (.*)", self.result_line).group(1))
+        acc_file = re.search(r"write csv to (.*)", self.result_line).group(1)
         df = pd.read_csv(acc_file)
         self.result = float(df.iloc[0, -1])
 
@@ -419,22 +268,17 @@ class AisbenchRunner:
 
     def _performance_verify(self):
         self._get_result_performance()
-        if self.threshold is not None:
-            output_throughput = self.result_json["Output Token Throughput"]["total"].replace("token/s", "")
-            assert float(output_throughput) >= self.threshold * self.baseline, (
-                "Performance verification failed. "
-                f"The current Output Token Throughput is {output_throughput} token/s, "
-                f"which is not greater than or equal to {self.threshold} * baseline {self.baseline}."
-            )
+        output_throughput = self.result_json["Output Token Throughput"]["total"].replace("token/s", "")
+        assert float(output_throughput) >= self.threshold * self.baseline, (
+            "Performance verification failed. "
+            f"The current Output Token Throughput is {output_throughput} token/s, "
+            f"which is not greater than or equal to {self.threshold} * baseline {self.baseline}."
+        )
         if self.input_throughput_threshold is not None:
-            input_throughput = self.result_json["Input Token Throughput"]["total"].replace("token/s", "")
-            assert float(input_throughput) >= float(self.input_throughput_threshold) * float(
-                self.input_throughput_baseline
-            ), (
-                "Input Token verification failed. "
-                f"The current Input Token Throughput is {input_throughput} token/s, "
-                f"which is not greater than or equal to "
-                f"{self.input_throughput_threshold} * baseline {self.input_throughput_baseline}."
+            input_throughput = str(self.result_json["Input Token Throughput"]["total"]).replace("token/s", "")
+            assert float(input_throughput) >= float(self.input_throughput_threshold), (
+                f"Input Token Throughput verification failed. The current value is {input_throughput} token/s, "
+                f"which is not greater than {self.input_throughput_threshold} token/s."
             )
         if self.tpot_threshold is not None:
             tpot = float(str(self.result_csv.loc["TPOT", "Average"]).replace("ms", ""))
@@ -455,24 +299,11 @@ class AisbenchRunner:
     def _accuracy_verify_ge(self):
         self._get_result_accuracy()
         acc_value = self.result
-        # threshold widens the lower bound only (baseline - threshold); the
-        # upper bound is never enforced - a result above baseline only logs a
-        # re-baselining hint, per the team review decision that accuracy
-        # exceeding the upper bound should not fail a case.
-        lower_bound = self.baseline - self.threshold if self.threshold is not None else self.baseline
-        assert acc_value >= lower_bound, (
+        assert acc_value >= self.baseline, (
             "Accuracy verification failed. "
             f"The accuracy of {self.dataset_path} is {acc_value}, "
-            f"which is not greater than or equal to the lower bound {lower_bound}."
+            f"which is not greater than or equal to baseline {self.baseline}."
         )
-        if self.threshold is not None and acc_value > self.baseline + self.threshold:
-            logging.warning(
-                "Accuracy of %s is %s, above baseline %s + threshold %s; consider re-baselining this case.",
-                self.dataset_path,
-                acc_value,
-                self.baseline,
-                self.threshold,
-            )
 
     def _spec_decode_verify(self):
         from tools.spec_decode_metrics import (
@@ -509,21 +340,19 @@ def run_aisbench_cases(model, port, aisbench_cases, server_args="", host_ip="loc
         if not aisbench_case:
             continue
         idx += 1
-        benchmark_name = aisbench_case.get("benchmark_name", "unknown")
+        case_name = aisbench_case.get("case_name", "unknown")
         case_type = aisbench_case.get("case_type", "unknown")
         logging.info("=" * 60)
-        logging.info("[%d/%d] Starting benchmark: %s (type=%s)", idx, total, benchmark_name, case_type)
+        logging.info("[%d/%d] Starting benchmark: %s (type=%s)", idx, total, case_name, case_type)
         logging.info("=" * 60)
         try:
             with AisbenchRunner(model=model, port=port, host_ip=host_ip, aisbench_config=aisbench_case) as aisbench:
                 aisbench_results.append(aisbench.result)
-            logging.info("[%d/%d] Finished benchmark: %s", idx, total, benchmark_name)
-        except AisbenchCleanupError:
-            raise
+            logging.info("[%d/%d] Finished benchmark: %s", idx, total, case_name)
         except Exception as e:
             aisbench_results.append("")
             aisbench_errors.append([aisbench_case, e])
-            logging.error("[%d/%d] Benchmark failed: %s, reason: %s", idx, total, benchmark_name, e)
+            logging.error("[%d/%d] Benchmark failed: %s, reason: %s", idx, total, case_name, e)
             print(e)
     for failed_case, error_info in aisbench_errors:
         error_msg = f"The following aisbench case failed: {failed_case}, reason is {error_info}"

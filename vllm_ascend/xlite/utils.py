@@ -18,6 +18,7 @@
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Literal, TypedDict, cast
 
@@ -27,71 +28,40 @@ import torch_npu
 from vllm.logger import logger
 from xlite._C import Model, ModelConfig
 
+from vllm_ascend.attention.attention_v1 import AscendMetadata
+from vllm_ascend.attention.mla_v1 import AscendMLAMetadata
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
+
 _MISSING = object()
 """Unique sentinel for missing attributes in this module."""
 _DUMMY_TENSOR = torch.empty(0)
-"""Current placeholder substituted for missing or masked tensors."""
-_DUMMY_ATTR = "_xlite_dummy"
-"""Attribute set on dummy placeholders so they remain identifiable after rebinding."""
-setattr(_DUMMY_TENSOR, _DUMMY_ATTR, True)
+"""Placeholder tensor for padding missing attributes in :meth:`get_layer_weights`."""
 
 
 def set_dummy_tensor(tensor: torch.Tensor) -> None:
-    """Rebind the module-level placeholder and tag the new tensor.
+    """Rebind the module-level :data:`_DUMMY_TENSOR` placeholder.
 
-    Consumers that resolve :data:`_DUMMY_TENSOR` through this module's globals see the new value. Tagging the object
-    keeps previously issued placeholders recognisable as dummy tensors after later rebinds.
+    :func:`get_layer_weights` reads :data:`_DUMMY_TENSOR` as a bare name, which resolves against this module's globals
+    at call time. Rebinding must therefore mutate *this* module's namespace: a ``from ... import _DUMMY_TENSOR``
+    followed by a plain reassignment in another module only rebinds that module's local copy and
+    leaves the placeholder here unchanged.
 
     Args:
-        tensor (torch.Tensor): The new placeholder tensor, typically allocated on the target device and in the model
-            dtype.
+        tensor (torch.Tensor): The new placeholder tensor, typically a zero-element tensor allocated on the target
+            device and in the model dtype.
     """
     global _DUMMY_TENSOR
     _DUMMY_TENSOR = tensor
-    setattr(tensor, _DUMMY_ATTR, True)
-
-
-def is_dummy_tensor(tensor: torch.Tensor) -> bool:
-    """Check whether ``tensor`` is a dummy placeholder.
-
-    A tensor is dummy when it is empty (``numel() == 0``) or was tagged by :func:`set_dummy_tensor`. The object marker
-    survives later rebinds of the module-level :data:`_DUMMY_TENSOR`.
-
-    Args:
-        tensor (torch.Tensor): The tensor to test.
-
-    Returns:
-        bool: True if ``tensor`` is a dummy placeholder.
-    """
-    return tensor.numel() == 0 or bool(getattr(tensor, _DUMMY_ATTR, False))
-
-
-def has_real_tensor(tensors: Sequence[torch.Tensor]) -> bool:
-    """Check whether any tensor in the sequence is a real (non-dummy) tensor."""
-    return any(not is_dummy_tensor(t) for t in tensors)
-
-
-def transform_weights(
-    tensors: Sequence[torch.Tensor], transform: Callable[[torch.Tensor], torch.Tensor]
-) -> list[torch.Tensor]:
-    """Apply ``transform`` to real weights while preserving dummy placeholders."""
-    return [tensor if is_dummy_tensor(tensor) else transform(tensor) for tensor in tensors]
 
 
 class _TensorRepr:
     """
     A simple class to provide a string representation of a tensor or an iterable of tensors.
-
-    Attributes:
-        value (Any): The tensor or iterable of tensors to represent, or any other object. If the value is not a tensor
-            or iterable of tensors, its standard representation is used.
-        max_it (int | None): The maximum number of items to show in the representation for iterables. If the iterable
-            has more items than `max_it`, an ellipsis ("...") is used as padding. If `max_it <= 0`, all items are shown.
     """
 
-    def __init__(self, value: Any, /, *, max_it: int | None = 3) -> None:
-        self.value: Any = value
-        self.max_it: int = max_it if isinstance(max_it, int) else 0
+    def __init__(self, value: Any, /, *, max_it: int = 3) -> None:
+        self.value = value
+        self.max_it = max(1, max_it)  # ensure max_it is at least 1
 
     def _prune_list_repr(self, repr_list: list[str], /) -> list[str]:
         """Prune a list of string representations to a maximum number of items, adding an ellipsis if pruned."""
@@ -99,7 +69,7 @@ class _TensorRepr:
         pruned_repr_list: list[str] = []
         last_item_is_ellipsis = False
         for i, s in enumerate(repr_list):
-            if i >= self.max_it and self.max_it > 0:
+            if i >= self.max_it:
                 if not last_item_is_ellipsis:
                     last_item_is_ellipsis = True
                     pruned_repr_list.append("...")
@@ -114,14 +84,12 @@ class _TensorRepr:
             repr_set.add(s)
         return pruned_repr_list
 
-    def _single_tensor_repr(self, tensor: torch.Tensor, /) -> str:
-        tensor_info: list[str] = [f"shape={tuple(tensor.shape)}"]
-        if not tensor.is_contiguous():
-            tensor_info.append(f"stride={tensor.stride()}")
-        tensor_info.append(f"dtype={str(tensor.dtype).strip().lstrip('torch.')}")
+    @staticmethod
+    def _single_tensor_repr(tensor: torch.Tensor, /) -> str:
+        tensor_format_str = ""
         if tensor.device.type == "npu" and (tensor_format := torch_npu.get_npu_format(tensor)) != torch_npu.Format.ND:
-            tensor_info.append(f"format={str(tensor_format)}")
-        return f"Tensor({', '.join(tensor_info)})"
+            tensor_format_str = f", format={str(tensor_format)}"
+        return f"Tensor(shape={tuple(tensor.shape)}, dtype={tensor.dtype}{tensor_format_str})"
 
     def _iterable_tensor_repr(self, iterable: torch.Tensor | Sequence[torch.Tensor], /) -> str:
         if isinstance(iterable, torch.Tensor):
@@ -294,6 +262,154 @@ class XModelConfig(AttributeSetterMixin, ModelConfig):
     """:mod:`xlite._C.ModelConfig` subclass with safe attribute setting for better backwards compatibility."""
 
 
+@dataclass
+class AttnMetadataRouter:
+    """A router for attention metadata objects of different types. This is used to handle the differences in attention
+    metadata across different model architectures and vLLM/vLLM-ascend versions in a more robust way.
+
+    The router provides unified access to commonly used attention metadata attributes (e.g., actual sequence lengths for
+    query and block tables) via properties.
+
+    Currently included metadata types:
+
+    - `AscendMetadata`
+    - `AscendMLAMetadata`
+    - `AscendSFAMetadata`
+
+    Typically, the attention metadata has the following notations::
+
+        |---------- N-1 iteration --------|
+        |---------------- N iteration ---------------------|
+        |- tokenA -|......................|-- newTokens ---|
+        |---------- context_len ----------|
+        |-------------------- seq_len ---------------------|
+                                          |-- query_len ---|
+    """
+
+    attn_metadata: Any
+    """The attention metadata object to route, e.g., an instance of `AscendMetadata` or `AscendSFAMetadata`."""
+    device: str | torch.device | int | None = "cpu"
+    """Device specification for the returned tensors. If None, the tensors will be on the same device as the original
+    metadata tensors. The current implementation assumes `cpu` device for minimal data transfer."""
+
+    @contextmanager
+    def on_device(self, device: str | torch.device | int | None) -> Generator["AttnMetadataRouter", None, None]:
+        """Context manager to temporarily set the device for the router. This is useful for cases where we want to
+        access multiple properties on the same device without repeatedly specifying the device.
+
+        Usage::
+
+            with router.on_device("cpu"):
+                query_lens = router.cu_query_lens  # on cpu
+                block_tables = router.block_tables  # also on cpu
+        """
+        original_device = self.device
+        self.device = device
+        try:
+            yield self
+        finally:
+            self.device = original_device
+
+    def __getattr__(self, name: str) -> Any:
+        """Route attribute access to the appropriate handler method based on the attribute name."""
+        if (value := getattr(self.attn_metadata, name, _MISSING)) is not _MISSING:
+            return value
+
+        raise AttributeError(f"{type(self.attn_metadata).__name__} has no attribute {name}.")
+
+    @property
+    def cu_query_lens(self) -> torch.Tensor:
+        """Get the cumulative query lengths from the attention metadata, if available."""
+        if isinstance(self.attn_metadata, (AscendMetadata, AscendMLAMetadata)):
+            return torch.as_tensor(self.attn_metadata.query_start_loc, device=self.device)
+
+        if isinstance(self.attn_metadata, AscendSFAMetadata):
+            return torch.as_tensor(self.attn_metadata.cum_query_lens, device=self.device)
+
+        for candidate in ["query_start_loc", "cum_query_lens", "actual_seq_lengths_q"]:
+            if (lengths := getattr(self.attn_metadata, candidate, None)) is not None:
+                return torch.as_tensor(lengths, device=self.device)
+
+        raise ValueError(
+            f"Cannot find actual sequence lengths for query in attention metadata of type {type(self.attn_metadata)}."
+        )
+
+    @property
+    def block_tables(self) -> torch.Tensor:
+        """Get the block tables from the attention metadata, if available."""
+        if isinstance(self.attn_metadata, AscendMetadata):
+            return torch.as_tensor(self.attn_metadata.block_tables, device=self.device)
+
+        if isinstance(self.attn_metadata, AscendSFAMetadata):
+            return torch.as_tensor(self.attn_metadata.block_table, device=self.device)
+
+        if isinstance(self.attn_metadata, AscendMLAMetadata):
+            # AscendMLAMetadataBuilder.build_decode_metadata breaks `AscendMLAMetadata.block_tables`
+            # thus we may need to patch together block tables from prefill and decode metadata if available
+            block_tables = []
+            if self.attn_metadata.decode is not None:
+                block_tables.append(torch.as_tensor(self.attn_metadata.decode.block_table, device=self.device))
+            if self.attn_metadata.prefill is not None:
+                block_tables.append(torch.as_tensor(self.attn_metadata.prefill.block_table, device=self.device))
+            if block_tables:
+                return torch.concat(block_tables, dim=0)
+            return torch.as_tensor(self.attn_metadata.block_tables, device=self.device)
+
+        for candidate in ["block_tables", "block_table"]:
+            if (tables := getattr(self.attn_metadata, candidate)) is not None:
+                return torch.as_tensor(tables, device=self.device)
+
+        raise ValueError(f"Cannot find block tables in attention metadata of type {type(self.attn_metadata)}.")
+
+    @property
+    def seq_lens(self) -> torch.Tensor:
+        """Return the per-sequence `seq_lens` tensor in a device-safe torch.Tensor form."""
+        if isinstance(self.attn_metadata, (AscendMetadata, AscendSFAMetadata)):
+            return torch.as_tensor(self.attn_metadata.seq_lens_cpu, device=self.device)
+
+        if isinstance(self.attn_metadata, AscendMLAMetadata):
+            # AscendMLAMetadataBuilder.build_decode_metadata breaks `AscendMLAMetadata.seq_lens`
+            # thus prefill metadata's seq_lens is preferentially used if available
+            if self.attn_metadata.prefill is not None:
+                return torch.as_tensor(self.attn_metadata.prefill.seq_lens, device=self.device)
+            return torch.as_tensor(self.attn_metadata.seq_lens_cpu, device=self.device)
+
+        for candidate in ["seq_lens_cpu", "seq_lens"]:
+            if (s := getattr(self.attn_metadata, candidate)) is not None:
+                return torch.as_tensor(s, device=self.device)
+
+        raise ValueError(f"Cannot find seq_lens in attention metadata of type {type(self.attn_metadata)}.")
+
+    @property
+    def num_prefills(self) -> int:
+        for candidate in ["num_prefills"]:
+            if (num_prefills := getattr(self.attn_metadata, candidate)) is not None:
+                return int(num_prefills)
+        return 0
+
+    @property
+    def num_decodes(self) -> int:
+        for candidate in ["num_decodes"]:
+            if (num_decodes := getattr(self.attn_metadata, candidate)) is not None:
+                return int(num_decodes)
+        return 0
+
+    @property
+    def num_decode_tokens(self) -> int:
+        for candidate in ["num_decode_tokens"]:
+            if (num_decode_tokens := getattr(self.attn_metadata, candidate, None)) is not None:
+                return int(num_decode_tokens)
+        return 0
+
+    @property
+    def num_actual_tokens(self) -> int:
+        """Return the number of actual tokens (excluding padding)."""
+        for candidate in ["num_actual_tokens"]:
+            if (num_actual_tokens := getattr(self.attn_metadata, candidate)) is not None:
+                return int(num_actual_tokens)
+        raise ValueError(f"Cannot find num_actual_tokens in attention metadata of type {type(self.attn_metadata)}.")
+
+
 def get_nested_attr(obj: Any, /, *attrs: str, default: Any = None, raises: bool = False) -> Any:
     """Get/collect a nested attribute from an object.
 
@@ -345,7 +461,6 @@ class WeightGetterConfig(TypedDict, total=False):
     mask: Sequence[bool] | None
     secondary_flattening: str | slice | None
     post_processor: Callable[[torch.Tensor], torch.Tensor] | None
-    check_is_contiguous: bool
 
 
 def get_layer_weights(
@@ -355,7 +470,6 @@ def get_layer_weights(
     mask: Sequence[bool] | None = None,
     secondary_flattening: str | slice | None = None,
     post_processor: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    check_is_contiguous: bool = True,
     **kwargs: Any,
 ) -> list[torch.Tensor]:
     """Extract specified weights from a sequence of layers with optional secondary flattening and post-processing.
@@ -388,9 +502,7 @@ def get_layer_weights(
 
             Cannot be specified at the same time as `mask`.
         post_processor (Callable[[torch.Tensor], torch.Tensor] | None, optional): An optional function to apply to
-            each retrieved tensor before returning the final list of weights. Dummy placeholders are left unchanged.
-        check_is_contiguous (bool, optional): If True, checks that each retrieved tensor is contiguous in memory. If
-            any tensor is not contiguous, a ValueError is raised. Default is True.
+            each retrieved tensor before returning the final list of weights.
         **kwargs: Additional keyword arguments for future extensions.
 
     Returns:
@@ -436,9 +548,7 @@ def get_layer_weights(
             )
 
         if post_processor:
-            weights = transform_weights(weights, post_processor)
-        if check_is_contiguous and not all(weight.is_contiguous() for weight in weights):
-            raise ValueError("xlite: Found non-contiguous tensor in the retrieved weights.")
+            weights = [post_processor(weight) for weight in weights]
 
         if weights:
             return weights

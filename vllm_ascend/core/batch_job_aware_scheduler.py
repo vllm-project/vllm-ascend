@@ -447,8 +447,6 @@ class BatchJobAwareRequestQueue(RequestQueue):
             return
 
         if bucket.remove(request):
-            if self._peeked is request:
-                self._peeked = None
             self._num_requests -= 1
             if job_name in self._cold_start_reqs:
                 self._cold_start_reqs[job_name].discard(request.request_id)
@@ -514,8 +512,7 @@ class BatchJobAwareRequestQueue(RequestQueue):
     def _admission_budget(self) -> int:
         """Calculate admission budget in tokens."""
         free_blocks = self._free_blocks()
-        # An idle scheduler has no running requests to reserve blocks for.
-        reserve_blocks = self._block_reserver.predict() if self._scheduler.running else 0
+        reserve_blocks = self._block_reserver.predict()
         block_size = self._scheduler.block_size
         return max(0, (free_blocks - reserve_blocks) * block_size)
 

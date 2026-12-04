@@ -196,7 +196,7 @@ def fused_recurrent_kda(
         "HAS_BIAS": lambda args: args["b"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["T", "Y_ROWS", "eps", "G_ROW_STRIDE", "G_COL_STRIDE"])
+@triton.jit(do_not_specialize=["T", "eps", "G_ROW_STRIDE", "G_COL_STRIDE"])
 def layer_norm_gated_fwd_kernel(
     x,  # pointer to the input
     g,  # pointer to the gate
@@ -209,12 +209,10 @@ def layer_norm_gated_fwd_kernel(
     rstd,  # pointer to the 1/std
     eps,  # epsilon to avoid division by zero
     T,  # number of rows in x
-    Y_ROWS,  # output capacity, including zero padding
     G_ROW_STRIDE,
     G_COL_STRIDE,
     D: tl.constexpr,  # number of columns in x
     H: tl.constexpr,  # number of heads per token
-    PAD_OUTPUT: tl.constexpr,
     PACKED_GATE: tl.constexpr,
     STRIDED_GATE: tl.constexpr,
     STORE_RSTD: tl.constexpr,
@@ -283,14 +281,8 @@ def layer_norm_gated_fwd_kernel(
     elif ACTIVATION == "sigmoid":
         b_y = b_y * tl.sigmoid(b_g)
 
-    if PAD_OUTPUT:
-        # Input/gate loads stop at T; padded output rows must still be written.
-        # Select zero explicitly so NaN weights/bias cannot contaminate padding.
-        b_y = tl.where(rows[:, None] < T, b_y, 0.0)
-        output_mask = (rows[:, None] < Y_ROWS) & m_d[None, :]
-        tl.store(y + offsets, b_y.to(y.dtype.element_ty), output_mask)
-    else:
-        tl.store(y + offsets, b_y.to(y.dtype.element_ty), mask)
+    # Write output
+    tl.store(y + offsets, b_y.to(y.dtype.element_ty), mask)
 
 
 @triton.heuristics(
@@ -431,12 +423,10 @@ def layer_norm_gated_fwd(
             rstd=rstd,
             eps=eps,
             T=T,
-            Y_ROWS=T,
             G_ROW_STRIDE=g.stride(0),
             G_COL_STRIDE=g.stride(1),
             D=D,
             H=1,
-            PAD_OUTPUT=False,
             PACKED_GATE=False,
             STRIDED_GATE=strided_gate,
             STORE_RSTD=return_stats,
@@ -489,29 +479,7 @@ def rms_norm_gated(
     eps: float = 1e-6,
     out: torch.Tensor | None = None,
 ):
-    """Apply gated RMSNorm, optionally zero-padding a caller-owned output.
-
-    For [T,H,D] or [1,T,H,D] inputs, out may have a larger token dimension.
-    Only input tokens read x/g; all extra output tokens are explicitly zero.
-    Residual and prenorm modes retain the original equal-shape contract.
-    """
     x_shape_og = x.shape
-    padded_output = out is not None and out.shape != x.shape
-    if padded_output:
-        if (
-            residual is not None
-            or prenorm
-            or x.ndim not in (3, 4)
-            or (x.ndim == 4 and x.shape[0] != 1)
-            or out.ndim != x.ndim
-            or out.shape[:-3] != x.shape[:-3]
-            or out.shape[-2:] != x.shape[-2:]
-            or out.shape[-3] < x.shape[-3]
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                "Padded norm output requires a contiguous token-extended output without residual or prenorm."
-            )
     # K3 gates are views into the packed BFG projection. Flattening their
     # token/head dimensions would materialize the projection gaps each layer.
     if (
@@ -534,8 +502,8 @@ def rms_norm_gated(
     ):
         if g.shape[-3:] != x.shape[-3:]:
             raise ValueError("The norm input and gate must have matching rows and features.")
-        if out is not None and (out.dtype != x.dtype or out.device != x.device):
-            raise ValueError("The norm output must match the input dtype and device.")
+        if out is not None and (out.shape != x.shape or out.dtype != x.dtype or out.device != x.device):
+            raise ValueError("The norm output must match the input shape, dtype and device.")
         if out is not None and not out.is_contiguous():
             raise ValueError("Direct norm output must be contiguous.")
         if weight is not None and weight.shape != (x.shape[-1],):
@@ -544,8 +512,7 @@ def rms_norm_gated(
             raise ValueError("The norm bias must match the feature dimension.")
         y = torch.empty_like(x) if out is None else out
         rows = x.numel() // x.shape[-1]
-        output_rows = y.numel() // x.shape[-1]
-        if output_rows:
+        if rows:
             packed_gate = not g.is_contiguous()
             # Spread small decode batches over the vector cores, while keeping
             # the original per-program row count for chunked prefill.
@@ -557,7 +524,7 @@ def rms_norm_gated(
                 block_rows = _NORM_MULTIROW_DEFAULT_TILE_ROWS
             if x.shape[-1] > _KIMI_NORM_WIDE_FEATURE_THRESHOLD:
                 block_rows = min(block_rows, _KIMI_NORM_WIDE_FEATURE_TILE_ROWS)
-            layer_norm_gated_fwd_kernel[(cdiv(output_rows, block_rows),)](
+            layer_norm_gated_fwd_kernel[(cdiv(rows, block_rows),)](
                 x=x,
                 g=g,
                 y=y,
@@ -569,12 +536,10 @@ def rms_norm_gated(
                 rstd=None,
                 eps=eps,
                 T=rows,
-                Y_ROWS=output_rows,
                 G_ROW_STRIDE=x.shape[-1],
                 G_COL_STRIDE=1,
                 D=x.shape[-1],
                 H=x.shape[-2],
-                PAD_OUTPUT=padded_output,
                 PACKED_GATE=packed_gate,
                 STRIDED_GATE=False,
                 STORE_RSTD=False,
@@ -588,8 +553,8 @@ def rms_norm_gated(
     if out is not None:
         if residual is not None or prenorm:
             raise ValueError("Direct norm output does not support residual or prenorm.")
-        if out.dtype != x.dtype or out.device != x.device:
-            raise ValueError("The norm output must match the input dtype and device.")
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("The norm output must match the input shape, dtype and device.")
     # reshape input data into 2D tensor
     x = x.contiguous().reshape(-1, x.shape[-1])
     # Unsupported layouts may still need materialization during reshape.
@@ -613,11 +578,7 @@ def rms_norm_gated(
     )
     y = y.reshape(x_shape_og)
     if out is not None:
-        if padded_output:
-            out.narrow(-3, 0, x_shape_og[-3]).copy_(y)
-            out.narrow(-3, x_shape_og[-3], out.shape[-3] - x_shape_og[-3]).zero_()
-        else:
-            out.copy_(y)
+        out.copy_(y)
         return out
     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
 
@@ -1314,8 +1275,6 @@ def chunk_kda_fwd(
     output_final_state: bool,
     cu_seqlens: torch.Tensor | None = None,
     prebuilt_meta=None,
-    checkpoint_state: torch.Tensor | None = None,
-    checkpoint_offsets: torch.Tensor | None = None,
 ):
     chunk_size = FLA_CHUNK_SIZE
     chunk_indices_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_indices_chunk64
@@ -1366,8 +1325,6 @@ def chunk_kda_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices_chunk64,
         chunk_offsets=chunk_offsets_chunk64,
-        checkpoint_state=checkpoint_state,
-        checkpoint_offsets=checkpoint_offsets,
     )
     del w, u, kg
     o = chunk_gla_fwd_o_gk(
@@ -1398,8 +1355,6 @@ def chunk_kda(
     use_qk_l2norm_in_kernel: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     prebuilt_meta=None,
-    checkpoint_state: torch.Tensor | None = None,
-    checkpoint_offsets: torch.Tensor | None = None,
     **kwargs,
 ):
     if scale is None:
@@ -1420,8 +1375,6 @@ def chunk_kda(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         prebuilt_meta=prebuilt_meta,
-        checkpoint_state=checkpoint_state,
-        checkpoint_offsets=checkpoint_offsets,
     )
     return o, final_state
 
@@ -1441,7 +1394,6 @@ def kda_gate_fwd_kernel(
     A,
     y,
     g_bias,
-    lower_bound,
     beta: tl.constexpr,
     threshold: tl.constexpr,
     T,
@@ -1450,7 +1402,6 @@ def kda_gate_fwd_kernel(
     BT: tl.constexpr,
     BD: tl.constexpr,
     HAS_BIAS: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
 ):
     i_t, i_h = tl.program_id(0), tl.program_id(1)
     n_t = i_t * BT
@@ -1487,20 +1438,13 @@ def kda_gate_fwd_kernel(
         b_bias = tl.load(g_bias + i_h * D + n_d, mask=bias_mask, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
 
-    if USE_LOWER_BOUND:
-        # Upstream's bounded gate: y = lower_bound * sigmoid(a * g), a
-        # closed form that replaces the softplus path. b_a carries the
-        # negated A here (see its load above), so the flip restores
-        # upstream's sign.
-        b_y = lower_bound * tl.sigmoid(-b_a * b_g)
-    else:
-        # softplus(x, beta) = (1/beta) * log(1 + exp(beta * x))
-        # When beta * x > threshold, use linear approximation x
-        # Use threshold to switch to linear when beta*x > threshold
-        g_scaled = b_g * beta
-        use_linear = g_scaled > threshold
-        sp = tl.where(use_linear, b_g, (1.0 / beta) * tl.log(1.0 + tl.exp(g_scaled)))
-        b_y = b_a * sp
+    # softplus(x, beta) = (1/beta) * log(1 + exp(beta * x))
+    # When beta * x > threshold, use linear approximation x
+    # Use threshold to switch to linear when beta*x > threshold
+    g_scaled = b_g * beta
+    use_linear = g_scaled > threshold
+    sp = tl.where(use_linear, b_g, (1.0 / beta) * tl.log(1.0 + tl.exp(g_scaled)))
+    b_y = b_a * sp
 
     tl.store(y_ptr, b_y.to(y.dtype.element_ty), boundary_check=(0, 1))
 
@@ -1512,7 +1456,6 @@ def fused_kda_gate(
     g_bias: torch.Tensor | None = None,
     beta: float = 1.0,
     threshold: float = 20.0,
-    lower_bound: float | None = None,
 ) -> torch.Tensor:
     """
     Forward pass for KDA gate:
@@ -1520,7 +1463,6 @@ def fused_kda_gate(
       param A: [H] or [1, 1, H, 1]
       beta: softplus beta parameter
       threshold: softplus threshold parameter
-      lower_bound: optional gate lower bound (bounded sigmoid path)
       return  : [..., H, D]
     """
     orig_shape = g.shape[:-1]
@@ -1541,7 +1483,6 @@ def fused_kda_gate(
         A,
         y,
         g_bias,
-        lower_bound or 0.0,
         beta,
         threshold,
         T,
@@ -1549,7 +1490,6 @@ def fused_kda_gate(
         head_k_dim,
         BD=next_power_of_2(head_k_dim),
         HAS_BIAS=g_bias is not None,
-        USE_LOWER_BOUND=lower_bound is not None,
     )
 
     y = y.view(*orig_shape, H, head_k_dim)
@@ -1567,12 +1507,10 @@ def chunk_kda_with_fused_gate(
     scale: float | None = None,
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
-    lower_bound: float = -5.0,
     use_qk_l2norm_in_kernel: bool = False,
     cu_seqlens: torch.Tensor | None = None,
-    # NPU-only parameter in the tail; **kwargs keeps upstream-only
-    # extras harmless.
     safe_gate: bool = False,
+    lower_bound: float = -5.0,
     **kwargs,
 ):
     """Prefill KDA from a raw gate projection, matching upstream FLA's API.

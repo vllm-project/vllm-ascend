@@ -1,4 +1,0 @@
-pr: 24439
-entries:
-  - category: bugfix
-    text: Fixed a prefill hang when serving DeepSeek V4.1 with piecewise graphs and layerwise KV pooling.

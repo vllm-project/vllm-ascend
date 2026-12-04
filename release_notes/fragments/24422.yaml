@@ -1,4 +1,0 @@
-pr: 24422
-entries:
-  - category: bugfix
-    text: On 310P Model Runner V2, requests with logprobs=-1 now return log probabilities for the full vocabulary in regular and speculative decoding.

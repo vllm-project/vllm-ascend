@@ -1,54 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from __future__ import annotations
-
 import sys
 from collections.abc import Mapping
-from copy import copy
-from dataclasses import replace
 from math import lcm
 
-import vllm.v1.core.kv_cache_coordinator as upstream
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
+import vllm
+import vllm.envs as envs_vllm
+import vllm.v1.core.kv_cache_coordinator as vllm_kv_cache_coordinator
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
+    KVCacheCoordinator,
+    SpecGroup,
+)
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    BlockHashList,
+    KVCacheBlock,
+)
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    get_manager_for_kv_cache_spec,
+)
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheSpec,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,
+)
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
-if vllm_version_is("0.34.0"):
-    import vllm
-    import vllm.v1.core.kv_cache_coordinator as vllm_kv_cache_coordinator
-    from vllm.utils.math_utils import cdiv
-    from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_coordinator import (
-        HybridKVCacheCoordinator,
-        KVCacheCoordinator,
-        SpecGroup,
-    )
-    from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-    from vllm.v1.core.kv_cache_utils import (
-        BlockHash,
-        BlockHashList,
-        KVCacheBlock,
-    )
-
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import get_manager_for_kv_cache_spec
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupRole,
-        KVCacheSpec,
-        MambaSpec,
-        UniformTypeKVCacheSpecs,
-    )
-
-    from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-    _orig_get_kv_cache_coordinator = vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator
+_orig_get_kv_cache_coordinator = vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator
 
 
 def _skips_eagle_block_drop(kv_transfer_config) -> bool:
@@ -129,7 +115,6 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         max_in_flight_tokens: int | None = None,
         scheduler_block_size: int | None = None,
         num_prefill_lookahead: int = 0,
-        num_hash_lookahead_tokens: int = 0,
         allow_partial_hash_hits: bool = True,
     ):
         # Keep pcp_world_size in this patched constructor for compatibility
@@ -150,7 +135,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # behavior. The scheduler always supplies the real value at runtime.
         token_budget = _select_kv_token_budget(max_model_len, max_in_flight_tokens)
         self.max_in_flight_tokens = token_budget
-        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
+        self.retention_interval = getattr(envs_vllm, "VLLM_PREFIX_CACHE_RETENTION_INTERVAL", None)
         validate_retention_interval = getattr(
             vllm_kv_cache_coordinator,
             "_validate_prefix_cache_retention_interval",
@@ -168,7 +153,6 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             hash_block_size=hash_block_size,
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
 
         # KV cache group indices that get the EAGLE last-block drop.
@@ -177,17 +161,14 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         }
         # Fall back to flagging only full-attention groups when no group is
         # flagged. Mamba/GDN state hits do not use the eagle drop (a draft
-        # model has no mamba layers). Checkpoint-write drop is configured
-        # separately below using the scheduler's common replay boundary.
+        # model has no mamba layers), and flagging mamba groups truncates
+        # cached state writes, collapsing hybrid prefix-cache hits to 0.
         if use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = {
                 i
                 for i, g in enumerate(kv_cache_config.kv_cache_groups)
                 if isinstance(g.kv_cache_spec, FullAttentionSpec)
             }
-        # vLLM main (#61589) reads this base-class attribute in cache_blocks();
-        # lookahead hashes clear the drop while keeping the groups flagged.
-        self.drop_eagle_group_ids = self.eagle_group_ids if use_eagle else set()
 
         extra_mgr_kwargs: dict = {"scheduler_block_size": scheduler_block_size}
         extra_mgr_kwargs["needs_kv_cache_zeroing"] = kv_cache_config.needs_kv_cache_zeroing
@@ -197,9 +178,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 block_pool=self.block_pool,
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
-                dcp_world_size=(
-                    1 if isinstance(_manager_spec(kv_cache_group.kv_cache_spec), MambaSpec) else dcp_world_size
-                ),
+                dcp_world_size=dcp_world_size,
                 pcp_world_size=1,
                 max_in_flight_tokens=token_budget,
                 max_model_len=max_model_len,
@@ -207,6 +186,12 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        # vLLM #53614 aligns exported Mamba checkpoints with EAGLE replay.
+        if use_eagle:
+            for manager in self.single_type_managers:
+                if isinstance(manager, MambaManager):
+                    manager.drop_eagle_checkpoint_block = True
+
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
         # different KV cache groups have different block sizes, the actual block size
@@ -221,22 +206,12 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 for g in kv_cache_config.kv_cache_groups
                 if is_prefix_cacheable(g.kv_cache_spec)
             ), "block_size must be divisible by hash_block_size"
-        self.enable_partial_hash_hits = allow_partial_hash_hits and any(
+        self.enable_partial_hash_hits = dcp_world_size == 1 and any(
             isinstance(g.kv_cache_spec, MambaSpec)
             and g.kv_cache_spec.mamba_cache_mode == "align"
-            and (
-                g.kv_cache_spec.block_size > hash_block_size
-                or (dcp_world_size > 1 and g.kv_cache_spec.block_size == hash_block_size)
-            )
+            and g.kv_cache_spec.block_size > hash_block_size
             for g in kv_cache_config.kv_cache_groups
         )
-        if self.enable_partial_hash_hits:
-            self.enable_partial_hash_hits = all(
-                not is_prefix_cacheable(g.kv_cache_spec)
-                or getattr(manager, "block_size", self._get_effective_block_size(g.kv_cache_spec)) == hash_block_size
-                or getattr(manager, "supports_fine_grained_hash_lookup", False)
-                for manager, g in zip(self.single_type_managers, kv_cache_config.kv_cache_groups)
-            )
         self.verify_and_split_kv_cache_groups()
 
         # Align the WRITE-path mask granularity (reachable_block_mask) with the
@@ -251,9 +226,8 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
 
         self.use_eagle = use_eagle
         # Roles are derived here, where they are used, from the kv-transfer
-        # config attached by the ``get_kv_cache_config_from_groups`` builder in
-        # ``vllm_ascend.core.kv_cache_config_builder`` (``KVCacheConfig`` has no
-        # native field;
+        # config attached by the ``get_kv_cache_config_from_groups`` builder
+        # in ``patch_kv_cache_utils`` (``KVCacheConfig`` has no native field;
         # the attach survives the scheduler-side deepcopy and is dropped by
         # worker pickle IPC, which never reads it). Configs built without it
         # (e.g. unit tests) read as standalone (``kv_transfer_config is
@@ -268,14 +242,6 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # of typical ~2K prompts, pinning P-side prefix hits to 0.
         kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
         self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
-        # Keep Mamba checkpoint writes on the same boundary as prefill split
-        # and cache lookup. Only roles using EAGLE replay need the block drop.
-        if use_eagle and not self.skips_eagle_block_drop:
-            for manager in self.single_type_managers:
-                # All recurrent groups share the scheduler's checkpoint
-                # boundary, including groups outside the draft model.
-                if isinstance(manager, MambaManager):
-                    manager.drop_eagle_checkpoint_block = True
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
@@ -286,9 +252,9 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
 
     def _get_effective_block_size(self, kv_cache_spec: KVCacheSpec) -> int:
         block_size = kv_cache_spec.block_size
-        if isinstance(kv_cache_spec, MambaSpec):
+        if isinstance(kv_cache_spec, MambaSpec) and self.enable_caching:
             return block_size
-        if kv_cache_spec.dcp_sharded:
+        if self.dcp_world_size > 1:
             block_size *= self.dcp_world_size
         return block_size
 
@@ -455,7 +421,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                     kv_cache_spec=spec,
                     drop_eagle_block=drop_eagle_block,
                     alignment_tokens=self._cache_hit_alignment_tokens,
-                    dcp_world_size=self.dcp_world_size if spec.dcp_sharded else 1,
+                    dcp_world_size=self.dcp_world_size,
                     pcp_world_size=1,
                 )
                 hit_blocks, _new_hit_length = hit_result
@@ -517,7 +483,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 kv_cache_spec=spec,
                 drop_eagle_block=use_eagle and not self.skips_eagle_block_drop,
                 alignment_tokens=self._cache_hit_alignment_tokens,
-                dcp_world_size=self.dcp_world_size if spec.dcp_sharded else 1,
+                dcp_world_size=self.dcp_world_size,
                 pcp_world_size=1,
             )
             for gid, blks in zip(group_ids, blocks):
@@ -540,7 +506,6 @@ def get_kv_cache_coordinator(  # type: ignore[misc]
     eagle_attn_layer_names: list[str] | None = None,
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_prefill_lookahead: int = 0,
-    num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
 ) -> KVCacheCoordinator:
     # Keep pcp_world_size in this patched function for upstream call
@@ -561,39 +526,22 @@ def get_kv_cache_coordinator(  # type: ignore[misc]
         max_in_flight_tokens=token_budget,
         scheduler_block_size=scheduler_block_size,
         num_prefill_lookahead=num_prefill_lookahead,
-        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
     # vLLM main (#54736) added allow_partial_hash_hits.
     hybrid_kwargs["allow_partial_hash_hits"] = allow_partial_hash_hits
-    if any(group.role == KVCacheGroupRole.HISPARSE_SOURCE for group in kv_cache_config.kv_cache_groups):
-        # Core owns HiSparse admission, HMA roles, eviction and prefix state.
-        # Remove this bypass when the Ascend coordinator factory patch retires.
-        return _orig_get_kv_cache_coordinator(
-            **{name: value for name, value in hybrid_kwargs.items() if name != "eagle_attn_layer_names"}
-        )
     # Private state blocks are excluded by the block-size resolver. Keep
     # their independent manager geometry when prefix caching is disabled too.
     num_cacheable_groups = sum(is_prefix_cacheable(group.kv_cache_spec) for group in kv_cache_config.kv_cache_groups)
     has_private_groups = 0 < num_cacheable_groups < len(kv_cache_config.kv_cache_groups)
-    if num_cacheable_groups and (_is_deepseek_v4_kv_cache_config(kv_cache_config) or has_private_groups):
+    if _is_deepseek_v4_kv_cache_config(kv_cache_config) or has_private_groups:
         return AscendHybridKVCacheCoordinator(**hybrid_kwargs)  # type: ignore[call-arg]
 
-    if num_cacheable_groups == 0 or len(kv_cache_config.kv_cache_groups) == 1 or not enable_caching:
-        if num_cacheable_groups == 0:
-            # Upstream's no-prefix coordinator expects scheduler specs rather
-            # than the planner's uniform wrappers. Preserve the caller's config.
-            kv_cache_config = copy(kv_cache_config)
-            kv_cache_config.kv_cache_groups = [
-                replace(group, kv_cache_spec=_manager_spec(group.kv_cache_spec))
-                for group in kv_cache_config.kv_cache_groups
-            ]
+    if len(kv_cache_config.kv_cache_groups) == 1 or not enable_caching:
         orig_kwargs = dict(
             kv_cache_config=kv_cache_config,
             max_model_len=max_model_len,
             use_eagle=use_eagle,
-            # A SWA-only bounded-replay backbone has no persistent KV to hit.
-            # Keep its private managers without constructing a hybrid lookup.
-            enable_caching=enable_caching and num_cacheable_groups > 0,
+            enable_caching=enable_caching,
             enable_kv_cache_events=enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             pcp_world_size=1,
@@ -604,73 +552,17 @@ def get_kv_cache_coordinator(  # type: ignore[misc]
         orig_kwargs["scheduler_block_size"] = scheduler_block_size
         orig_kwargs["num_prefill_lookahead"] = num_prefill_lookahead
         orig_kwargs["allow_partial_hash_hits"] = allow_partial_hash_hits
-        # Both supported versions accept lookahead hash tokens.
-        orig_kwargs["num_hash_lookahead_tokens"] = num_hash_lookahead_tokens
         return _orig_get_kv_cache_coordinator(**orig_kwargs)
 
     return AscendHybridKVCacheCoordinator(**hybrid_kwargs)  # type: ignore[call-arg]
 
 
-class _NativeHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
-    """Use native cache managers with Ascend's prefix lookup policy."""
+vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator = get_kv_cache_coordinator  # type: ignore[attr-defined]
 
-    @property
-    def _cache_hit_alignment_tokens(self) -> int:
-        tail_alignment = lcm(
-            1,
-            *(
-                getattr(spec, "compress_ratio", 1)
-                for group in self.kv_cache_config.kv_cache_groups
-                if not group.prefix_cacheable
-                for spec in group.kv_cache_specs.values()
-            ),
-        )
-        return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
-
-
-def _get_native_kv_cache_coordinator(
-    kv_cache_config,
-    max_model_len,
-    max_in_flight_tokens,
-    enable_caching,
-    enable_kv_cache_events,
-    dcp_world_size,
-    pcp_world_size,
-    scheduler_block_size,
-    hash_block_size,
-    metrics_collector=None,
-    num_hash_lookahead_tokens=0,
-    allow_partial_hash_hits=True,
-):
-    # Bounded-replay SWA can allocate private pages without caching a prefix.
-    has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
-    return _native_factory(
-        kv_cache_config,
-        max_model_len,
-        max_in_flight_tokens,
-        enable_caching and has_cacheable_groups,
-        enable_kv_cache_events,
-        dcp_world_size,
-        pcp_world_size,
-        scheduler_block_size,
-        hash_block_size,
-        metrics_collector,
-        num_hash_lookahead_tokens,
-        allow_partial_hash_hits,
-    )
-
-
-if vllm_version_is("0.34.0"):
-    vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator = get_kv_cache_coordinator
-    # Preserve the cached factory binding when the manager was imported first.
-    _kv_cache_manager = sys.modules.get("vllm.v1.core.kv_cache_manager")
-    if _kv_cache_manager is not None:
-        _kv_cache_manager.get_kv_cache_coordinator = get_kv_cache_coordinator  # type: ignore[attr-defined]
-else:
-    AscendHybridKVCacheCoordinator = _NativeHybridKVCacheCoordinator  # type: ignore[misc, assignment]
-    get_kv_cache_coordinator = _get_native_kv_cache_coordinator  # type: ignore[assignment]
-    upstream.get_kv_cache_coordinator = _get_native_kv_cache_coordinator
-    _kv_cache_manager = sys.modules.get("vllm.v1.core.kv_cache_manager")
-    if _kv_cache_manager is not None:
-        _kv_cache_manager.get_kv_cache_coordinator = _get_native_kv_cache_coordinator  # type: ignore[attr-defined]
-    upstream.HybridKVCacheCoordinator = _NativeHybridKVCacheCoordinator
+# `kv_cache_manager` imports `get_kv_cache_coordinator` with
+# `from ... import ...`, so if it was loaded before this patch runs
+# (for example through the recompute scheduler path), it keeps the
+# old function object. Update that cached binding as well.
+_kv_cache_manager = sys.modules.get("vllm.v1.core.kv_cache_manager")
+if _kv_cache_manager is not None:
+    _kv_cache_manager.get_kv_cache_coordinator = get_kv_cache_coordinator  # type: ignore[attr-defined]

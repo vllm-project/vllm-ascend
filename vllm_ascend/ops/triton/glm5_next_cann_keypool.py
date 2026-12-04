@@ -1,24 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused adapters for CANN pooled indexing: inputs, cache writes and indices."""
+"""Three fused adapters for CANN pooled indexing: inputs, cache writes and indices."""
 
 from types import SimpleNamespace
 
-import torch
 from vllm.triton_utils import tl, triton
-
-FP8_E4M3_MAX = tl.constexpr(448.0)
 
 
 @triton.jit(do_not_specialize=["tail_rows", "tail_blocks", "cache_blocks", "INPUT_STRIDE", "INPUT_WIDTH"])
 def _write_keypool_caches_kernel(
     tail,
     cache,
-    scale_cache,
     key,
     gate,
     pooled,
-    pooled_scales,
     writes,
     state_rows,
     state,
@@ -31,13 +26,10 @@ def _write_keypool_caches_kernel(
     cache_blocks,
     BLOCK_SIZE: tl.constexpr,
     CACHE_STRIDE: tl.constexpr,
-    SCALE_STRIDE: tl.constexpr,
     POOLED_STRIDE: tl.constexpr,
     INPUT_STRIDE,
     INPUT_WIDTH,
     SPECULATIVE: tl.constexpr,
-    FP8: tl.constexpr,
-    INT8: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -61,44 +53,22 @@ def _write_keypool_caches_kernel(
         slot = tl.load(slots + pool_row).to(tl.int64)
         valid = (slot >= 0) & (slot < cache_blocks * BLOCK_SIZE)
         pool_value = tl.load(pooled + pool_row * POOLED_STRIDE + cols, valid & (cols < HEAD_DIM), other=0)
-        if FP8:
-            pool_value = pool_value.to(tl.float32)
-            maximum = tl.max(tl.abs(pool_value), 0)
-            scale = tl.where(maximum > 0, maximum / FP8_E4M3_MAX, 1.0)
-            pool_value = pool_value / scale
-            tl.store(scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE, scale, valid)
         address = cache + slot // BLOCK_SIZE * CACHE_STRIDE + slot % BLOCK_SIZE * HEAD_DIM + cols
         tl.store(address, pool_value, valid & (cols < HEAD_DIM))
-        if INT8:
-            scale = tl.load(pooled_scales + pool_row, valid, other=1.0)
-            scale_address = scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE
-            tl.store(scale_address, scale, valid)
 
 
-def write_keypool_caches(
-    tail, cache, key, gate, pooled, metadata, tail_metadata, state, scale_cache=None, pooled_scales=None
-):
+def write_keypool_caches(tail, cache, key, gate, pooled, metadata, tail_metadata, state):
     inputs = tail_metadata.cann_inputs
     writes = inputs.write_indices
     tail_rows = writes.numel()
     pooled_rows = pooled.shape[0]
-    fp8 = cache.dtype == torch.float8_e4m3fn
-    int8 = cache.dtype == torch.int8
-    if int8 != (pooled_scales is not None):
-        raise ValueError("INT8 KPool keys and scales must be provided together.")
-    if int8 and (
-        scale_cache is None or scale_cache.shape != (*cache.shape[:-1], 1) or pooled_scales.shape != (pooled_rows,)
-    ):
-        raise ValueError("INT8 KPool scales must match physical cache slots and pooled rows.")
     # Each program writes one row: tail rows first, then pooled rows.
     _write_keypool_caches_kernel[(tail_rows + pooled_rows,)](
         tail,
         cache,
-        scale_cache,
         key,
         gate,
         pooled,
-        pooled_scales,
         writes,
         inputs.state_indices,
         state,
@@ -111,13 +81,10 @@ def write_keypool_caches(
         cache.shape[0],
         cache.shape[1],
         cache.stride(0),
-        scale_cache.stride(0) if scale_cache is not None else 0,
         pooled.stride(0),
         writes.stride(0),
         writes.shape[1],
         key is not None,
-        fp8,
-        int8,
         triton.next_power_of_2(2 * cache.shape[-1]),
     )
 
@@ -182,7 +149,7 @@ METADATA_PROGRAMS = 32
 METADATA_REQUEST_BLOCK = 128
 
 
-@triton.jit(do_not_specialize=["n", "tokens", "source", "actual", "pooled_rows", "WIDTH"])
+@triton.jit(do_not_specialize=["n", "tokens", "source", "actual", "pooled_rows", "cp_start", "cp_end", "WIDTH"])
 def _build_keypool_metadata_kernel(
     raw_query,
     raw_lengths,
@@ -223,6 +190,12 @@ def _build_keypool_metadata_kernel(
     BLOCK: tl.constexpr,
     REQUESTS: tl.constexpr,
     COLUMNS: tl.constexpr,
+    cp_ends,
+    cp_seq,
+    cp_tails,
+    cp_start,
+    cp_end,
+    CP_MODE: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     q0 = tl.load(raw_query + row * QUERY_STRIDE, row <= n, other=0)
@@ -245,20 +218,16 @@ def _build_keypool_metadata_kernel(
                 safe.to(tl.int64),
                 (row[:, None] < n) & (cols[None, :] < WIDTH),
             )
-            valid_row = (
-                (row[:, None] < n) & (cols[None, :] < WIDTH) & (source_row >= q0[:, None]) & (source_row < q1[:, None])
-            )
-            # The circular manager provides no token slot mapping.
-            if raw_slots is not None:
-                slot = tl.load(raw_slots + safe * SLOT_STRIDE, valid_row, other=-1)
-                valid_row = valid_row & (slot >= 0)
+            slot = tl.load(
+                raw_slots + safe * SLOT_STRIDE, (row[:, None] < n) & (cols[None, :] < WIDTH) & (safe < actual), other=-1
+            ).to(tl.int64)
             pos = tl.load(
                 raw_positions + safe * POS_STRIDE,
-                valid_row,
+                (row[:, None] < n) & (cols[None, :] < WIDTH) & (safe < actual),
                 other=0,
             ).to(tl.int64)
             address = page[:, None] * PAGE_ROWS + pos % CAPACITY
-            address = tl.where(valid_row & (page[:, None] >= 0), address, -1)
+            address = tl.where((source_row >= q0[:, None]) & (slot >= 0) & (page[:, None] >= 0), address, -1)
         else:
             end = start % POOL + length
             state_row = (row + 1 + tl.where(end >= POOL, n, 0))[:, None] * POOL + cols[None, :]
@@ -286,6 +255,13 @@ def _build_keypool_metadata_kernel(
         tl.store(starts + row, start, row < n)
         tl.store(tails + row, raw_len % POOL, row < n)
         tl.store(offsets + row, start % POOL, row < n)
+        if CP_MODE:
+            local_end = tl.minimum(q1, cp_end)
+            has_query = local_end > tl.maximum(q0, cp_start)
+            local_length = tl.where(has_query, tl.maximum(raw_len - tl.maximum(q1 - cp_end, 0), 0), 0)
+            tl.store(cp_ends + row, tl.maximum(local_end - cp_start, 0), row < n)
+            tl.store(cp_seq + row, local_length // POOL, row < n)
+            tl.store(cp_tails + row, local_length % POOL, row < n)
         # Invert request pool counts to locate each compact output's boundary
         # token directly; evicted slots still occupy their CANN output row.
         prefix = tl.full((), 0, tl.int32)
@@ -316,7 +292,7 @@ def _build_keypool_metadata_kernel(
             tl.store(compact, -1)
 
 
-def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
+def build_keypool_metadata(common, buffers, tokens, source, logical, ratio, *, query_metadata=None, local_start=0):
     n = common.num_reqs
     pooled = min(tokens, tokens // ratio + n)
     # Fully padded buckets can have empty source tensors. Keep masked input
@@ -367,6 +343,12 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
         block,
         METADATA_REQUEST_BLOCK,
         1,
+        query_metadata.cum_query_lens if query_metadata is not None else None,
+        query_metadata.seq_lens if query_metadata is not None else None,
+        query_metadata.pool_tail if query_metadata is not None else None,
+        local_start,
+        local_start + query_metadata.positions.numel() if query_metadata is not None else 0,
+        query_metadata is not None,
     )
     return (
         buffers.positions[:tokens],
@@ -380,19 +362,18 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
     )
 
 
-def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers, *, use_slot_mapping=True):
+def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers):
     n = common.num_reqs
     width = retained_width or pool
     history = buffers["history"][:n]
     writes = buffers["writes"].view(-1)[: n * width].view(n, width)
     state = buffers["state"].view(-1)[: n * width].view(n, width)
     retained = buffers["retained"].view(-1)[: n * width].view(n, width) if retained_width else None
-    slot_mapping = common.slot_mapping if use_slot_mapping else None
     _build_keypool_metadata_kernel[(triton.cdiv(n + 1, METADATA_MIN_BLOCK),)](
         common.query_start_loc,
         common.seq_lens,
         common.positions,
-        slot_mapping,
+        common.slot_mapping,
         common.block_table_tensor,
         None,
         None,
@@ -416,7 +397,7 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
         common.query_start_loc.stride(0),
         common.seq_lens.stride(0),
         common.positions.stride(0),
-        slot_mapping.stride(0) if slot_mapping is not None else 0,
+        common.slot_mapping.stride(0),
         common.block_table_tensor.stride(0),
         0,
         pool,
@@ -428,6 +409,12 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
         METADATA_MIN_BLOCK,
         1,
         triton.next_power_of_2(max(pool, capacity)),
+        None,
+        None,
+        None,
+        0,
+        0,
+        False,
     )
     return SimpleNamespace(
         history_indices=history,
