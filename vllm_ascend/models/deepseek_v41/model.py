@@ -1294,7 +1294,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         parallel = vllm_config.parallel_config
         reuse_qsli_metadata = (
             vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-            and parallel.decode_context_parallel_size == 1
             and not parallel.use_ubatching
             and not uses_a5_packed_cache()
         )
