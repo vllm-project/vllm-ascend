@@ -139,12 +139,15 @@ def _install_fake_npugraph_ex(monkeypatch, py_code: str) -> Any:
     """Install minimal npugraph_ex stubs in sys.modules for CPU unit tests."""
 
     class _FakeCompiledGM:
+        def __init__(self, code: str):
+            self._code = code
+
         def get_code(self):
-            return py_code
+            return self._code
 
     class _FakeNpuFxCompiler:
         def _get_compiled_gm(self, graph, example_inputs):
-            return _FakeCompiledGM()
+            return _FakeCompiledGM(getattr(graph, "code", py_code))
 
     class _FakeCompiledFxArtifacts:
         py_code: str = ""
@@ -275,10 +278,12 @@ def test_npugraph_ex_compile_skips_triton_and_returns_none_handle(monkeypatch, t
 
 
 def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_path):
-    _install_fake_npugraph_ex(monkeypatch, "def fn(): pass\n")
+    nfx_mod = _install_fake_npugraph_ex(monkeypatch, "def fn(): pass\n")
+    original_get_compiled_gm = nfx_mod._NpuFxCompiler._get_compiled_gm
     vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
     cache_dir = tmp_path / "cache"
     fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    real_replace = os.replace
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
     monkeypatch.setattr(os, "replace", MagicMock(side_effect=OSError("disk full")))
     with (
@@ -286,7 +291,7 @@ def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_
         pytest.raises(OSError, match="disk full"),
     ):
         npugraph_ex_compile(
-            SimpleNamespace(),
+            SimpleNamespace(code="def fn_a(): return 'a'\n"),
             [],
             {},
             vllm_config,
@@ -297,6 +302,55 @@ def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_
         )
 
     assert list(cache_dir.iterdir()) == []
+    assert nfx_mod._NpuFxCompiler._get_compiled_gm is original_get_compiled_gm
+
+    # A subsequent compile for a different key in the same process must not
+    # invoke a stale wrapper or write into the previously failed key's path.
+    monkeypatch.setattr(os, "replace", real_replace)
+    with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
+        compiled_fn, handle = npugraph_ex_compile(
+            SimpleNamespace(code="def fn_b(): return 'b'\n"),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="next_key",
+            cache_dir=str(cache_dir),
+        )
+
+    assert compiled_fn is not None
+    assert handle == ("next_key", str(cache_dir / "next_key"))
+    assert [p.name for p in cache_dir.iterdir()] == ["next_key"]
+    assert (cache_dir / "next_key").read_text(encoding="utf-8") == "def fn_b(): return 'b'\n"
+    assert not (cache_dir / "fail_key").exists()
+    assert nfx_mod._NpuFxCompiler._get_compiled_gm is original_get_compiled_gm
+
+
+def test_npugraph_ex_compile_restores_hook_on_backend_setup_error(monkeypatch, tmp_path):
+    nfx_mod = _install_fake_npugraph_ex(monkeypatch, "def fn(): pass\n")
+    original_get_compiled_gm = nfx_mod._NpuFxCompiler._get_compiled_gm
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(
+        sys.modules["npugraph_ex"],
+        "get_npu_backend",
+        MagicMock(side_effect=RuntimeError("backend init failed")),
+    )
+    with pytest.raises(RuntimeError, match="backend init failed"):
+        npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="setup_fail_key",
+            cache_dir=str(tmp_path / "cache"),
+        )
+
+    assert nfx_mod._NpuFxCompiler._get_compiled_gm is original_get_compiled_gm
 
 
 @pytest.mark.parametrize(

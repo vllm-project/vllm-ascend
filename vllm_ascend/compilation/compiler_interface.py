@@ -238,14 +238,16 @@ def npugraph_ex_compile(
                             raise
             return compiled_gm
 
-        nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-        backend = nge.get_npu_backend(compiler_config=config)
-        # torch.compile requires the output of the fx graph to be a tuple
-        if not graph_returns_tuple(graph):
-            compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
-        else:
-            compiled_fn = backend(graph, example_inputs)
-        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
+        try:
+            nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
+            backend = nge.get_npu_backend(compiler_config=config)
+            # torch.compile requires the output of the fx graph to be a tuple
+            if not graph_returns_tuple(graph):
+                compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            else:
+                compiled_fn = backend(graph, example_inputs)
+        finally:
+            nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
         return compiled_fn, ((key, cache_path) if cache_saved else None)
     except ImportError:
         import torchair
