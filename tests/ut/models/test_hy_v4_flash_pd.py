@@ -129,11 +129,10 @@ def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch)
 
 
 @pytest.mark.parametrize("handoff", [True, False])
-def test_flash_pd_prefix_hit_requires_complete_handoff(monkeypatch, handoff):
+def test_flash_pd_prefix_hit_requires_complete_handoff(handoff):
     from unittest.mock import Mock
 
     from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
     from vllm_ascend.models.hy_v4_flash.scheduler import FlashPDScheduler
@@ -152,14 +151,17 @@ def test_flash_pd_prefix_hit_requires_complete_handoff(monkeypatch, handoff):
         kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
         create_kv_cache_blocks=lambda blocks: blocks,
     )
-    scheduler.connector = SimpleNamespace(can_restore_sliding_window=lambda request: handoff)
+    scheduler.connector = SimpleNamespace(
+        can_restore_sliding_window=lambda request: handoff, supports_divergent_local_hybrid_hits=True
+    )
     request = SimpleNamespace(block_hashes=[1, 2, 3], get_max_cache_hit_length=lambda limit: limit, num_tokens=49)
     original = (None, 16, 0, False)
-    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", lambda *args: original)
+    scheduler.kv_cache_manager.get_computed_blocks_for_connector = Mock(return_value=original)
     result = scheduler._get_local_prefix_cache_hit(request, 48)
     if handoff:
         assert result == (([1, 2], [4, 5], []), 32, 0, True)
         coordinator.find_longest_cache_hit_per_group.assert_called_once_with(request.block_hashes, 48, 49)
     else:
         assert result is original
+        scheduler.kv_cache_manager.get_computed_blocks_for_connector.assert_called_once_with(request, 48)
         coordinator.find_longest_cache_hit_per_group.assert_not_called()

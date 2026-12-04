@@ -796,7 +796,7 @@ class FlashModelState(AscendModelState):
             from vllm.v1.worker.gpu.sample.sampler import Sampler
 
             if type(sampler) is Sampler:
-                from vllm_ascend.worker.v2.hy4_prefill_greedy import PrefillSampler
+                from .prefill import PrefillSampler
 
                 return PrefillSampler(sampler), None
         return super().custom_sampler(sampler)

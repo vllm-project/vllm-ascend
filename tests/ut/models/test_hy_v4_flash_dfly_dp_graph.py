@@ -201,6 +201,8 @@ def target_inputs(spec, batch):
         torch.arange(batch, dtype=torch.int32) % 6,
         torch.arange(spec.max_num_reqs * 2).view(-1, 2) + 1000,
         torch.arange(batch * 6 * spec.hidden_size).view(-1, spec.hidden_size).to(spec.dtype),
+        torch.zeros(spec.max_num_reqs),
+        torch.arange(spec.max_num_reqs),
     )
 
 
@@ -214,6 +216,8 @@ def test_nonuniform_target_queries_use_accepted_rows_and_request_state_mapping()
         torch.tensor([1, 0, 0]),
         torch.arange(16).view(8, 2) + 1000,
         torch.arange(36).view(9, 4).to(torch.bfloat16),
+        torch.zeros(8),
+        torch.arange(8),
     )
     spec._prepare_query(inputs, 3, 5)
     assert spec.source_rows[:5].tolist() == [2, 7, 8, 0, 0]

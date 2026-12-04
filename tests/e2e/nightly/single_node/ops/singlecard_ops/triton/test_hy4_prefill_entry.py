@@ -14,8 +14,8 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.hy_v4_flash.prefill import prepare_hy4_prefill_inputs
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
-from vllm_ascend.worker.v2.hy4_prefill_inputs import prepare_hy4_prefill_inputs
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="HY4 Prefill targets A5")

@@ -46,7 +46,7 @@ def mamba_prefill_checkpoint_fields(
     return {"mamba_prefill_checkpoints": checkpoints}
 
 if TYPE_CHECKING:
-    from .hy4_prefill_inputs import HY4PrefillInputs
+    from vllm_ascend.models.hy_v4_flash.prefill import HY4PrefillInputs
 
 
 class AscendInputBuffers(InputBuffers):

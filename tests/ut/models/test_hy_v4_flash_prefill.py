@@ -481,3 +481,56 @@ def test_native_sparse_attention_uses_wide_groups_and_keeps_32_head_tail(monkeyp
     )
     assert lengths == [(257, 64), (256, 64), (257, 32), (256, 32)]
     torch.testing.assert_close(result[..., 0].float(), sink.expand(rows, heads))
+
+
+def test_eager_prefill_batch_uses_current_runner_buffers(monkeypatch):
+    import numpy as np
+    from vllm.config import CUDAGraphMode
+
+    from vllm_ascend.models.hy_v4_flash import prefill
+    from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState
+
+    state = FlashModelState.__new__(FlashModelState)
+    state.kvpp_is_dummy_run = False
+    state.num_new_sampled_tokens_per_step = 1
+    state.model = SimpleNamespace(token_lookback_depth=2)
+    positions = torch.arange(5)
+    state.rope_state = SimpleNamespace(get_positions=lambda count: positions[:count])
+    state.prefill_vocab_parameters = lambda: (7, 11)
+    runner = SimpleNamespace(
+        model_state=state,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        block_tables=SimpleNamespace(num_kv_cache_groups=2, cp_size=1),
+        pcp_manager=None,
+        dcp_size=1,
+        input_buffers=object(),
+        req_states=object(),
+    )
+    desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
+    req = SimpleNamespace(
+        num_computed_prefill_tokens_np=np.array([3, 6]),
+        prefill_len_np=np.array([8, 12]),
+        num_scheduled_tokens=np.array([2, 3]),
+        num_tokens=5,
+    )
+    fusion = prefill.FlashPrefill(2, torch.device("cpu"), torch.ones(5, dtype=torch.bool))
+    assert not fusion.no_padding.any()
+    assert fusion.logit_offsets.tolist() == [0, 1, 2] and fusion.local_positions.tolist() == [0, 0]
+    mapping, starts = torch.tensor([1, 0]), torch.tensor([0, 2, 5])
+
+    def prepare(buffers, requests, indices, offsets, **kwargs):
+        assert buffers is runner.input_buffers and requests is runner.req_states
+        assert indices is mapping and offsets is starts
+        assert kwargs == dict(
+            lookback_depth=2, tables=runner.block_tables, num_tokens=5, rope=state.rope_state, vocab=(7, 11)
+        )
+        return starts[1:] - 1, None, None, None
+
+    monkeypatch.setattr(prefill, "prepare_hy4_prefill_inputs", prepare)
+    args = (runner, req, desc, mapping, starts)
+    result = fusion.prepare_batch(*args, draft_tokens={}, has_padding=False)
+    assert result.logits_indices.tolist() == [1, 4] and torch.equal(result.rope_positions, positions)
+    assert fusion.prepare_batch(*args, draft_tokens={}, has_padding=True) is None
+    assert fusion.prepare_batch(*args, draft_tokens={0: [2]}, has_padding=False) is None
+    req.num_computed_prefill_tokens_np[1] = 12
+    assert fusion.prepare_batch(*args, draft_tokens={}, has_padding=False) is None
