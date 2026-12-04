@@ -3942,32 +3942,19 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(request.transfer.load_keys, keys)
         self.assertEqual(worker._step_load_keys, set(keys))
 
-    def test_ssd_load_rewarms_without_a_lease_and_queries_the_new_pinned_address(self):
-        for first_status, final_status in ((-3101, 0), (-3102, 0), (-3101, -3101), (-1, 0)):
-            with self.subTest(first_status=first_status, final_status=final_status):
-                worker = self._make_gva_worker()
-                store = worker.m_store
-                resident = SimpleNamespace(size=lambda: 64, gva_list=lambda: [101])
-                warmed = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
-                pinned = SimpleNamespace(size=lambda: 64, gva_list=lambda: [301])
-                store.batch_add_lease.side_effect = [[0, first_status], [final_status]]
-                store.batch_get_key_info.side_effect = [[resident, warmed], [pinned]]
+    def test_batched_load_unmatched_partial_fails_fast(self):
+        worker = self._make_gva_worker(2)
+        keys = ["group0-full", "group0-partial", "group1-full", "group1-partial"]
+        before = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])] * 4
+        pinned = [SimpleNamespace(gva_list=lambda value=value: [value]) for value in (301, 303)]
+        worker.m_store.batch_get_key_info.side_effect = [before, pinned]
+        worker.m_store.batch_add_lease.return_value = [0, -3101, 0, -3101]
 
-                leased_ssd = first_status != -1 and final_status == 0
-                self.assertEqual(
-                    worker._data_plane._lease_load_gvas(["resident", "ssd"]), [101, 301 if leased_ssd else 0]
-                )
+        self.assertEqual(worker._data_plane._lease_load_gvas(keys), [301, 0, 303, 0])
 
-                operations = [
-                    call.batch_add_lease(["resident", "ssd"], LAYERWISE_READ_LEASE_TTL_MS),
-                    call.batch_get_key_info(["resident", "ssd"]),
-                ]
-                if first_status != -1:
-                    operations.append(call.batch_add_lease(["ssd"], LAYERWISE_READ_LEASE_TTL_MS))
-                if leased_ssd:
-                    operations.append(call.batch_get_key_info(["ssd"]))
-                self.assertEqual(store.mock_calls, operations)
-                self.assertEqual(worker._step_load_keys, {"resident", "ssd"} if leased_ssd else {"resident"})
+        self.assertEqual(worker.m_store.batch_add_lease.call_count, 1)
+        self.assertEqual(worker.m_store.batch_add_lease.call_args.args[0], keys)
+        self.assertEqual(worker._step_load_keys, {"group0-full", "group1-full"})
 
     @staticmethod
     def _make_multi_block_gva_request(block_hashes):

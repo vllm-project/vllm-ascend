@@ -371,19 +371,23 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(m.can_save)
         self.assertFalse(m.transfer.load_keys)
 
-    def test_unpublished_partial_lease_fails_without_retry(self):
+    def test_partial_lease_unmatched_fails_fast(self):
         w = worker()
         t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
         save(w, step(t, 127, []))
         reset(w)
         m = step(t, 129, [], 127)
-        pending = SimpleNamespace(size=lambda: 4096, gva_list=lambda: [0])
         with (
-            patch.object(w.m_store, "batch_add_lease", side_effect=[[-3101], [0]]) as lease,
-            patch.object(w.m_store, "batch_get_key_info", return_value=[pending]),
+            patch.object(
+                w.m_store,
+                "batch_add_lease",
+                return_value=[MEMCACHE_UNMATCHED_STATE],
+            ) as lease,
+            patch.object(time, "sleep") as sleep,
         ):
             w._data_plane._prepare_load_gvas([m])
         lease.assert_called_once()
+        sleep.assert_not_called()
         self.assertEqual(w._invalid_block_ids, {1})
         self.assertFalse(m.transfer.load_keys)
 

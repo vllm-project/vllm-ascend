@@ -11,10 +11,6 @@ from heapq import merge
 import numpy as np
 from vllm.logger import logger
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
-    MEMCACHE_UNMATCHED_STATE,
-    retry_private_read_lease,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 
 
@@ -119,14 +115,6 @@ class MemcacheStoreLayoutIO:
         try:
             if results is None or len(results) != len(keys):
                 raise RuntimeError("MemCache returned an incomplete read lease response")
-            for key, status in statuses.items():
-                if status == MEMCACHE_UNMATCHED_STATE and key.rsplit("@", 1)[-1].startswith(
-                    ("partial_", "pd_state_", "pd_mtp_")
-                ):
-                    retry = retry_private_read_lease(self.backend, key, lease_ttl_ms)
-                    if retry is None:
-                        raise RuntimeError("MemCache returned an incomplete read lease retry")
-                    statuses[key] = retry
             failed = {status for status in statuses.values() if status != 0}
             if failed:
                 raise MemCacheReadLeaseError(failed)
