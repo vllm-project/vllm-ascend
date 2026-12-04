@@ -92,12 +92,14 @@ def test_reuse_saves_keep_events_and_wait_for_every_owner(traced):
         ]
 
 
+@pytest.mark.parametrize("aborted", [False, True])
 @pytest.mark.parametrize("result", [0, 128, -1])
-def test_range_backend_result_is_recorded(result):
+def test_range_backend_result_is_recorded(result, aborted):
     trace = MagicMock()
     worker = SimpleNamespace(
         _active_load_indices=None,
         _load_abort_event=threading.Event(),
+        _load_session_lock=threading.Lock(),
         _stagger_h2d_submit=MagicMock(),
         _range_transfer_batches=KVTransferThread._range_transfer_batches,
         max_transfer_blocks=0,
@@ -107,9 +109,15 @@ def test_range_backend_result_is_recorded(result):
         _mark_invalid_range_indices=MagicMock(),
         final_layer_id=1,
     )
+    if aborted:
+        worker._load_abort_event.set()
     worker.m_store.batch_copy_get.return_value = [result]
     metadata = SimpleNamespace(layer_id=0, keys=["key"], all_buffers=[[1000]], all_sizes=[[128]], all_offsets=[[0]])
     KVCacheStoreLayerRecvingThread._handle_range_request(worker, metadata, SimpleNamespace())
+    if aborted:
+        worker.m_store.batch_copy_get.assert_not_called()
+        trace.mark.assert_not_called()
+        return
     assert [call.args[0] for call in trace.mark.call_args_list] == (
         ["backend_submit", "backend_complete"] + (["backend_error"] if result < 0 else [])
     )
