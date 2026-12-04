@@ -6,6 +6,7 @@ import torch_npu
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import scale_from_float_to_int64
 from vllm_ascend.utils import enable_custom_op
 
 enable_custom_op()
@@ -173,6 +174,9 @@ def test_mla_preprocess_supported_modes(cache_mode: str, quant_mode: str, dtype:
         beta1 = torch.randn((q_lora,), dtype=dtype, device="npu")
         de_scale0 = torch.rand((mm1_out,), dtype=torch.float32, device="npu")
         de_scale1 = torch.rand((head_num * 192,), dtype=torch.float32, device="npu")
+        if dtype == torch.float16:
+            de_scale0 = scale_from_float_to_int64(de_scale0)
+            de_scale1 = scale_from_float_to_int64(de_scale1)
         bias0 = torch.randint(0, 7, (mm1_out,), dtype=torch.int32, device="npu")
         bias1 = torch.randint(0, 7, (head_num * 192,), dtype=torch.int32, device="npu")
         quant_scale0 = torch.tensor([0.25], dtype=dtype, device="npu")
@@ -532,7 +536,7 @@ def test_mla_preprocess_nq_kernel(enable_rope: bool):
         device=hidden_states.device,
     )
 
-    torch.ops._C_ascend.mla_preprocess(
+    inputs = (
         hidden_states,
         wdqkv,
         None,
@@ -544,17 +548,14 @@ def test_mla_preprocess_nq_kernel(enable_rope: bool):
         cos if enable_rope else None,
         sin if enable_rope else None,
         wuk,
+    )
+    quant_args = (None,) * 8
+    torch.ops._C_ascend.mla_preprocess(
+        *inputs,
         kv_cache,
         kv_cache_rope,
         slotmapping,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        *quant_args,
         cache_mode="krope_ctkv",
         quant_mode="no_quant",
         enable_inner_out=False,
@@ -570,6 +571,20 @@ def test_mla_preprocess_nq_kernel(enable_rope: bool):
     assert _tensor_written_nq(q_rope_out), "q_rope was not written"
     assert _tensor_written_nq(kv_cache), "kv_cache was not written"
     assert _tensor_written_nq(kv_cache_rope), "kv_cache_rope was not written"
+
+    # One case exercises the Direct Host check with the same valid no-quant inputs.
+    if enable_rope:
+        with pytest.raises(RuntimeError):
+            torch.ops._C_ascend.mla_preprocess_with_kv_offload(
+                *inputs,
+                *quant_args,
+                quant_mode="no_quant",
+                q_out0=q_nope_out,
+                q_out1=q_rope_out,
+                inner_out=q_down,
+                current_k=kv_cache[0, :token_num],
+                current_rope=kv_cache_rope[0, :token_num],
+            )
 
     gc.collect()
     torch.npu.empty_cache()

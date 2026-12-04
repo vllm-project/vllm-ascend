@@ -241,6 +241,7 @@ def _make_plan_manager():
     manager.fused_plan_status_npu = manager.fused_plan_metadata_npu[:1]
     manager.fused_plan_current_linear_slots_npu = manager.fused_plan_metadata_npu[1:]
     manager.current_kv_by_layer = {}
+    manager.producer_writeback_layers = set()
     manager.fused_overlap_membership_map = None
     manager.fused_overlap_membership_map_rows = 0
     manager.fused_overlap_plan_owner_layer_id = None
@@ -542,13 +543,21 @@ def test_capture_without_fused_overlap_stays_on_current_stream():
     manager.fused_plan_stream.wait_event.assert_not_called()
 
 
-def test_current_kv_injection_uses_planner_linear_slots_and_sentinel():
+@pytest.mark.parametrize("producer_writeback", [False, True])
+def test_current_kv_injection_uses_planner_linear_slots_and_sentinel(producer_writeback):
     manager = _make_plan_manager()
     manager.topk_buffer_size = 4
-    manager.current_kv_by_layer[0] = (
+    k, rope = (
         torch.tensor([[10.0, 11.0], [20.0, 21.0]]),
         torch.tensor([[30.0], [40.0]]),
     )
+    manager.tp_size = 2
+    manager.fused_overlap_plan_owner_layer_id = 1
+    manager._offload_new_kv_on_current_stream = MagicMock()
+    manager.offload_new_kv(
+        "layer.0", torch.tensor([0, 1]), None, None, None, None, k, rope, writeback_in_producer=producer_writeback
+    )
+    assert manager._offload_new_kv_on_current_stream.call_count == int(not producer_writeback)
     manager.fused_plan_current_linear_slots_npu[:2].copy_(torch.tensor([6, 3]))
     selection_kv = torch.arange(16, dtype=torch.float32).reshape(8, 2)
     selection_rope = torch.arange(8, dtype=torch.float32).reshape(8, 1)
@@ -574,3 +583,122 @@ def test_current_kv_injection_uses_planner_linear_slots_and_sentinel():
     torch.testing.assert_close(selection_kv[0], torch.tensor([0.0, 1.0]))
     torch.testing.assert_close(selection_rope[0], torch.tensor([0.0]))
     assert scatter_op.call_count == 2
+    if producer_writeback:
+        manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_status_npu, src=0)
+    else:
+        manager.tp_group.broadcast.assert_not_called()
+
+
+def test_producer_writeback_skips_current_kv_save_stream_in_capture():
+    manager = _make_plan_manager()
+    manager.current_kv_save_stream = MagicMock()
+    current_stream = MagicMock()
+    input_event = object()
+    current_stream.record_event.return_value = input_event
+    manager._offload_new_kv_on_current_stream = MagicMock()
+    k = torch.ones((2, 4), dtype=torch.bfloat16)
+    rope = torch.ones((2, 2), dtype=torch.bfloat16)
+
+    with (
+        patch.object(manager_module.torch_npu.npu, "current_stream", return_value=current_stream),
+        patch.object(manager_module.torch_npu.npu, "stream", side_effect=lambda _: nullcontext()),
+    ):
+        manager.offload_new_kv(
+            layer_name="layer.0",
+            slot_mapping=torch.tensor([0, 1], dtype=torch.int32),
+            k_cache_cpu=None,
+            v_cache_cpu=None,
+            k_cache_npu=None,
+            v_cache_npu=None,
+            k=k,
+            v=rope,
+            capturing=True,
+            writeback_in_producer=True,
+        )
+        manager.wait_for_current_kv_writeback(capturing=True, layer_name="layer.0")
+
+        current_stream.record_event.assert_not_called()
+        manager.current_kv_save_stream.wait_event.assert_not_called()
+        current_stream.wait_stream.assert_not_called()
+        manager._offload_new_kv_on_current_stream.assert_not_called()
+        assert 0 in manager.producer_writeback_layers
+        assert manager.current_kv_by_layer[0] == (k, rope)
+
+        # The next layer writes back on the save stream and waits for completion.
+        manager.offload_new_kv(
+            layer_name="layer.1",
+            slot_mapping=torch.tensor([0, 1], dtype=torch.int32),
+            k_cache_cpu=torch.empty(1),
+            v_cache_cpu=torch.empty(1),
+            k_cache_npu=None,
+            v_cache_npu=None,
+            k=k,
+            v=rope,
+            capturing=True,
+            writeback_in_producer=False,
+        )
+        manager.wait_for_current_kv_writeback(capturing=True, layer_name="layer.1")
+
+    current_stream.record_event.assert_called_once()
+    manager.current_kv_save_stream.wait_event.assert_called_once_with(input_event)
+    current_stream.wait_stream.assert_called_once_with(manager.current_kv_save_stream)
+    assert 1 not in manager.producer_writeback_layers
+
+
+def test_register_kv_caches_validates_fused_overlap_cpu_pools_and_caches_capacity():
+    def _make_manager() -> SparseKVOffloadManager:
+        manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
+        manager.use_fused_overlap = True
+        manager.use_fused_copy_sfa = False
+        manager.tp_rank = 0
+        manager.block_size = 4
+        manager.topk_buffer_size = 8
+        manager.max_num_tokens = 4
+        manager.max_num_topk_rows = 4
+        manager.kv_cache_config = SimpleNamespace(num_blocks=2)
+        manager.tp_group = MagicMock()
+
+        def _register_offload_layers(caches) -> None:
+            manager.offload_layer_names = list(caches)
+            manager.layer_name_to_offload_id = {name: layer_id for layer_id, name in enumerate(caches)}
+            manager.num_layers = len(caches)
+
+        manager._register_offload_layers = _register_offload_layers
+        manager._init_fused_overlap_planner = MagicMock()
+        return manager
+
+    real_zeros = torch.zeros
+    real_tensor = torch.tensor
+
+    def _cpu_zeros(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return real_zeros(*args, **kwargs)
+
+    def _cpu_tensor(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return real_tensor(*args, **kwargs)
+
+    topk_k = torch.empty((1, 8, 1, 4), dtype=torch.bfloat16)
+    topk_v = torch.empty((1, 8, 1, 2), dtype=torch.bfloat16)
+    k_cpu = torch.empty((2, 4, 1, 4), dtype=torch.bfloat16)
+    v_cpu = torch.empty((2, 4, 1, 2), dtype=torch.bfloat16)
+
+    manager = _make_manager()
+    with (
+        patch.object(manager_module.torch, "zeros", side_effect=_cpu_zeros),
+        patch.object(manager_module.torch, "tensor", side_effect=_cpu_tensor),
+        patch.object(manager_module.torch_npu.npu, "Stream", return_value=MagicMock()),
+    ):
+        manager.register_kv_caches({"layer.0": (None, None, k_cpu, v_cpu, topk_k, topk_v)})
+
+    assert manager.cpu_kv_token_capacities == [8]
+    assert manager.gvas_k_bases == [k_cpu.data_ptr()]
+    assert manager.gvas_v_bases == [v_cpu.data_ptr()]
+
+    # Non-contiguous CPU pool, mismatched K/V capacities, and wrong width must fail.
+    non_contig_k = torch.empty((2, 4, 1, 8), dtype=torch.bfloat16)[..., ::2]
+    mismatched_v = torch.empty((3, 4, 1, 2), dtype=torch.bfloat16)
+    wrong_width_k = torch.empty((2, 4, 1, 8), dtype=torch.bfloat16)
+    for bad_k, bad_v in ((non_contig_k, v_cpu), (k_cpu, mismatched_v), (wrong_width_k, v_cpu)):
+        with pytest.raises(ValueError, match="CPU KV"):
+            _make_manager().register_kv_caches({"layer.0": (None, None, bad_k, bad_v, topk_k, topk_v)})

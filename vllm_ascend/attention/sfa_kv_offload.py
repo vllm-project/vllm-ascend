@@ -50,6 +50,7 @@ from vllm_ascend.attention.sfa_v1 import (
     PreprocessType,
 )
 from vllm_ascend.attention.utils import (
+    MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
     split_decodes_and_prefills,
 )
@@ -58,6 +59,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     get_sparse_kv_offload_manager,
 )
+from vllm_ascend.quantization.methods import AscendW8A8LinearMethod
 
 # LIM bounds mirror both BF16 and quantized kernel constants headers;
 # source-checkout tests enforce parity, independently of the draft checkpoint.
@@ -597,13 +599,130 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.fused_overlap_last_req_ids: torch.Tensor | None = None
         self._fused_overlap_selection_capacity: tuple[int, int, int, int] | None = None
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype):
+        super().process_weights_after_loading(act_dtype)
+
+        if (
+            self.use_fused_overlap
+            and self.preprocess_type == PreprocessType.MLAPO
+            and not hasattr(self, "_mlapo_current_k")
+        ):
+            # Per-layer output storage is shared by graph buckets and MTP steps.
+            # Attention joins writeback before this layer can reuse the buffers.
+            device = self.gamma2.device
+            self._mlapo_current_k, self._mlapo_current_rope = (
+                torch.empty((MLAPO_MAX_SUPPORTED_TOKENS, self.kv_lora_rank), dtype=act_dtype, device=device),
+                torch.empty((MLAPO_MAX_SUPPORTED_TOKENS, self.qk_rope_head_dim), dtype=act_dtype, device=device),
+            )
+
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
-        if self.use_fused_copy_sfa and not get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache:
+        offload_config = get_ascend_config().sparse_kv_offload_config
+        if self.use_fused_copy_sfa and not offload_config.keep_device_kv_cache:
             return super()._resolve_preprocess_type(act_dtype)
-        logger.warning_once(
-            "Sparse KV offload requires the native SFA preprocessing path; sfa_prolog_v3/mlapo is disabled."
+
+        quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
+        self._quant_type = type(quant_method) if quant_method is not None else None
+        reasons = []
+        if not self.use_fused_overlap:
+            reasons.append("use_fused_overlap=False")
+        if offload_config.keep_device_kv_cache:
+            reasons.append("keep_device_kv_cache=True")
+        if act_dtype != torch.bfloat16:
+            reasons.append(f"act_dtype={act_dtype}")
+        if not self.enable_mlapo:
+            reasons.append("enable_mlapo=False")
+        if self._quant_type is not AscendW8A8LinearMethod:
+            reasons.append(f"fused_qkv_a_proj_quant={self._quant_type}")
+        if not reasons and not self._try_enable_type(PreprocessType.MLAPO, act_dtype):
+            reasons.append("fused MLAPO unsupported")
+        if reasons:
+            logger.warning_once(
+                "Direct MLAPO was not selected for the current sparse KV offload configuration; "
+                "using Native SFA preprocessing. Reasons: %s",
+                ", ".join(reasons),
+            )
+            return PreprocessType.NATIVE
+
+        return PreprocessType.MLAPO
+
+    def _sfa_preprocess_mlapo_direct(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        *,
+        num_input_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        manager = get_sparse_kv_offload_manager()
+        current_k = self._mlapo_current_k[:num_input_tokens]
+        current_rope = self._mlapo_current_rope[:num_input_tokens]
+        ql_nope = torch.empty(
+            (num_input_tokens, self.W_UK_T.shape[0], self.kv_lora_rank),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
-        return PreprocessType.NATIVE
+        q_pe = torch.empty(
+            (num_input_tokens, self.W_UK_T.shape[0], self.qk_rope_head_dim),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        q_c = torch.empty(
+            (num_input_tokens, self.q_lora_rank),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        layer_name = self._offload_layer_name()
+        writeback_kwargs: dict[str, torch.Tensor | int] = {}
+        if manager.tp_rank == 0:
+            layer_id = manager._get_offload_layer_id(layer_name)
+            writeback_kwargs = {
+                "writeback_slots": slot_mapping,
+                "writeback_k_base": manager.gvas_k_bases[layer_id],
+                "writeback_rope_base": manager.gvas_v_bases[layer_id],
+                "writeback_capacity": manager.cpu_kv_token_capacities[layer_id],
+            }
+        torch.ops._C_ascend.mla_preprocess_with_kv_offload(
+            hidden_states,
+            self.wd_qkv,
+            self.deq_scale_qkv,
+            self.gamma1,
+            self.beta1,
+            self.wu_q,
+            self.qb_deq_scl,
+            self.gamma2,
+            cos,
+            sin,
+            self.W_UK_T,
+            quant_scale0=self.quant_scale0,
+            quant_offset0=self.quant_offset0,
+            bias0=self.quant_bias_qkv,
+            quant_scale1=self.quant_scale1,
+            quant_offset1=self.quant_offset1,
+            bias1=self.qb_qt_bias,
+            ctkv_scale=self.ctkv_scale,
+            q_nope_scale=self.q_nope_scale,
+            quant_mode="per_tensor_quant_asymm",
+            q_out0=ql_nope,
+            q_out1=q_pe,
+            inner_out=q_c,
+            current_k=current_k,
+            current_rope=current_rope,
+            **writeback_kwargs,
+        )
+        manager.offload_new_kv(
+            layer_name=layer_name,
+            slot_mapping=slot_mapping,
+            k_cache_cpu=None,
+            v_cache_cpu=None,
+            k_cache_npu=None,
+            v_cache_npu=None,
+            k=current_k,
+            v=current_rope,
+            has_prefill=False,
+            writeback_in_producer=True,
+        )
+        return hidden_states, ql_nope, q_pe, q_c
 
     @staticmethod
     def _cpu_cache_pair(manager, layer_name: str):
@@ -918,8 +1037,14 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
     ]:
         if attn_metadata is not None and self._is_decode_only(attn_metadata):
+            if self.use_fused_overlap:
+                return self._sfa_preprocess_mlapo_direct(
+                    hidden_states, cos, sin, slot_mapping, num_input_tokens=num_input_tokens
+                )
             kv_cache = self._get_current_layer_resident_cache_tensors()
             slot_mapping = attn_metadata.copy_sfa_device_slots
+        else:
+            _check_device_kv_cache_exist()
         return super()._sfa_preprocess_mlapo(
             hidden_states=hidden_states,
             kv_cache=kv_cache,
@@ -1652,7 +1777,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         )
         attn_output = fused_op(**fused_inputs)
         attn_output = attn_output[..., : ql_nope_decode.shape[-1]].contiguous()
-        manager.wait_for_current_kv_writeback(bool(_EXTRA_CTX.capturing))
+        manager.wait_for_current_kv_writeback(bool(_EXTRA_CTX.capturing), layer_name=layer_name)
         return attn_output
 
     def _execute_sparse_flash_attention_process(

@@ -803,6 +803,7 @@ class SparseKVOffloadManager:
         self.topk_buffers_v: list[torch.Tensor] = []
         self.k_caches_cpu: list[torch.Tensor] = []
         self.v_caches_cpu: list[torch.Tensor] = []
+        self.cpu_kv_token_capacities: list[int] = []
         for layer_name in self.offload_layer_names:
             cache_or_caches = self._as_cache_tuple(kv_caches[layer_name])
             tuple_len = len(cache_or_caches)
@@ -816,6 +817,28 @@ class SparseKVOffloadManager:
             if self.tp_rank == 0:
                 self.k_caches_cpu.append(cache_or_caches[OFFLOAD_K_CACHE_CPU_INDEX])
                 self.v_caches_cpu.append(cache_or_caches[OFFLOAD_V_CACHE_CPU_INDEX])
+                if self.use_fused_overlap:
+                    # Validate the CPU pool layout once, when it is registered.
+                    k_cpu, v_cpu = self.k_caches_cpu[-1], self.v_caches_cpu[-1]
+                    k_width = self.topk_buffers_k[-1].size(-1)
+                    v_width = self.topk_buffers_v[-1].size(-1)
+                    if (
+                        not k_cpu.is_contiguous()
+                        or not v_cpu.is_contiguous()
+                        or k_cpu.dtype != torch.bfloat16
+                        or v_cpu.dtype != torch.bfloat16
+                        or k_width <= 0
+                        or v_width <= 0
+                        or k_cpu.shape[-1] != k_width
+                        or v_cpu.shape[-1] != v_width
+                    ):
+                        raise ValueError(f"Sparse KV offload layer {layer_name}: invalid fused-overlap CPU KV pools")
+                    capacity = k_cpu.numel() // k_width
+                    if capacity <= 0 or capacity != v_cpu.numel() // v_width:
+                        raise ValueError(
+                            f"Sparse KV offload layer {layer_name}: CPU KV capacities must be positive and equal"
+                        )
+                    self.cpu_kv_token_capacities.append(capacity)
 
         kv_head_num = self.topk_buffers_k[0].size(-2)
         head_dim_k = self.topk_buffers_k[0].size(-1)
@@ -877,6 +900,7 @@ class SparseKVOffloadManager:
             self.fused_plan_status_npu = self.fused_plan_metadata_npu[:1]
             self.fused_plan_current_linear_slots_npu = self.fused_plan_metadata_npu[1:]
             self.current_kv_by_layer: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            self.producer_writeback_layers: set[int] = set()
         self.d2h_size_npu = torch.empty(1, dtype=torch.int32, device=device)
         self.d2h_token_indices_npu = torch.arange(self.max_num_tokens, dtype=torch.int64, device=device)
 
@@ -1215,10 +1239,18 @@ class SparseKVOffloadManager:
         v: torch.Tensor | None,
         has_prefill: bool = False,
         capturing: bool = False,
+        writeback_in_producer: bool = False,
     ) -> None:
+        if writeback_in_producer:
+            assert k is not None and v is not None
+            layer_id = self._get_offload_layer_id(layer_name)
+            self.current_kv_by_layer[layer_id] = (k, v)
+            self.producer_writeback_layers.add(layer_id)
+            return
         if not has_prefill and k is not None and v is not None and self.use_fused_overlap:
             layer_id = self._get_offload_layer_id(layer_name)
             self.current_kv_by_layer[layer_id] = (k, v)
+            self.producer_writeback_layers.discard(layer_id)
         use_side_stream = self.tp_rank == 0 and self.use_fused_overlap and capturing and not has_prefill
         if not use_side_stream:
             self._offload_new_kv_on_current_stream(
@@ -1442,6 +1474,8 @@ class SparseKVOffloadManager:
                         ],
                         non_blocking=True,
                     )
+                # Waiting for plan_inputs_ready also orders producer CPU writes
+                # before the metadata broadcast to peer TP ranks.
                 self.tp_group.broadcast(self.fused_plan_metadata_npu, src=0)
             self.fused_overlap_plan_owner_layer_id = layer_id
             self.fused_overlap_plan_topk = self.topk
@@ -1560,9 +1594,19 @@ class SparseKVOffloadManager:
         torch_npu.npu_scatter_nd_update_(flat_kv, indices, current_k)
         torch_npu.npu_scatter_nd_update_(flat_rope, indices, current_rope)
 
-    def wait_for_current_kv_writeback(self, capturing: bool = False) -> None:
-        if self.use_fused_overlap and capturing and self.tp_rank == 0:
-            torch_npu.npu.current_stream().wait_stream(self.current_kv_save_stream)
+        if layer_id in self.producer_writeback_layers:
+            # Scatter follows the producer's fused CPU writeback. The owner
+            # planner's broadcast publishes completed writes; reuse layers need
+            # their own publication, including eager calls on this stream.
+            if self.tp_size > 1 and layer_id != self.fused_overlap_plan_owner_layer_id:
+                self.tp_group.broadcast(self.fused_plan_status_npu, src=0)
+
+    def wait_for_current_kv_writeback(self, capturing: bool = False, layer_name: str | None = None) -> None:
+        if not (self.use_fused_overlap and capturing and self.tp_rank == 0):
+            return
+        if layer_name is not None and self._get_offload_layer_id(layer_name) in self.producer_writeback_layers:
+            return
+        torch_npu.npu.current_stream().wait_stream(self.current_kv_save_stream)
 
     # ===== Delayed batch D2H (merged 2026-10-22) =====
     @staticmethod

@@ -8,18 +8,27 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from vllm.config import CUDAGraphMode  # noqa: E402
+
 from vllm_ascend.attention.attention_v1 import AscendAttentionState  # noqa: E402
 from vllm_ascend.attention.sfa_kv_offload import (  # noqa: E402
     AscendSFAKVOffloadImpl,
     AscendSFAKVOffloadMetadataBuilder,
     AscendSFAOffloadMetadata,
 )
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder  # noqa: E402
+from vllm_ascend.attention.sfa_v1 import (  # noqa: E402
+    AscendSFAImpl,
+    AscendSFAMetadata,
+    AscendSFAMetadataBuilder,
+    PreprocessType,
+)
+from vllm_ascend.attention.utils import MLAPO_MAX_SUPPORTED_TOKENS  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (  # noqa: E402
     FSA_EXTERNAL_PLAN_READY_MARKER,
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT,
 )
+from vllm_ascend.quantization.methods import AscendW8A8LinearMethod  # noqa: E402
 
 
 @pytest.mark.parametrize("defer_wait", [False, True])
@@ -258,9 +267,10 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
         assert kwargs["selection_k_rope"].shape == (8, 4, 1)
         assert kwargs["capturing"] is False
 
-    def wait_for_writeback(capturing):
+    def wait_for_writeback(capturing: bool, layer_name: str | None = None) -> None:
         call_order.append("wait_writeback")
         assert capturing is False
+        assert layer_name == "model.layers.0.self_attn"
 
     def fused_op(**kwargs):
         call_order.append("fused")
@@ -514,3 +524,221 @@ def test_offload_attention_dispatch_after_removing_unfused_mode(mode):
         paged_attention.assert_not_called()
     assert impl._copy_sfa_attention.call_count == (mode == "copy_sfa")
     assert impl._execute_fused_overlap_offload_decode.call_count == (mode == "overlap")
+
+
+def test_resolve_preprocess_type_coexists_copy_sfa_and_fused_overlap():
+    copy_impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    copy_impl.use_fused_copy_sfa = True
+    copy_impl.use_fused_overlap = False
+    copy_impl.kv_lora_rank = 512
+    copy_impl.qk_rope_head_dim = 64
+    copy_impl.gamma2 = torch.zeros(512, dtype=torch.bfloat16)
+
+    offload_config = SimpleNamespace(keep_device_kv_cache=False)
+    cfg = SimpleNamespace(sparse_kv_offload_config=offload_config)
+    with (
+        patch("vllm_ascend.attention.sfa_kv_offload.get_ascend_config", return_value=cfg),
+        patch.object(
+            AscendSFAImpl,
+            "_resolve_preprocess_type",
+            return_value=PreprocessType.MLAPO,
+        ) as parent_resolve,
+    ):
+        assert copy_impl._resolve_preprocess_type(torch.bfloat16) is PreprocessType.MLAPO
+        parent_resolve.assert_called_once_with(torch.bfloat16)
+
+    with patch.object(AscendSFAImpl, "process_weights_after_loading", side_effect=lambda _: None):
+        copy_impl.preprocess_type = PreprocessType.MLAPO
+        copy_impl.process_weights_after_loading(torch.bfloat16)
+    assert not hasattr(copy_impl, "_mlapo_current_k")
+
+    overlap_impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    overlap_impl.use_fused_copy_sfa = False
+    overlap_impl.use_fused_overlap = True
+    overlap_impl.enable_mlapo = True
+    overlap_impl.kv_lora_rank = 512
+    overlap_impl.qk_rope_head_dim = 64
+    overlap_impl.gamma2 = torch.zeros(512, dtype=torch.bfloat16)
+    quant_method = AscendW8A8LinearMethod.__new__(AscendW8A8LinearMethod)
+    overlap_impl.fused_qkv_a_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_method))
+    overlap_impl._try_enable_type = MagicMock(return_value=True)
+
+    with patch("vllm_ascend.attention.sfa_kv_offload.get_ascend_config", return_value=cfg):
+        assert overlap_impl._resolve_preprocess_type(torch.bfloat16) is PreprocessType.MLAPO
+        overlap_impl._try_enable_type.assert_called_once_with(PreprocessType.MLAPO, torch.bfloat16)
+        assert overlap_impl._resolve_preprocess_type(torch.float16) is PreprocessType.NATIVE
+
+    overlap_impl.enable_mlapo = False
+    with patch("vllm_ascend.attention.sfa_kv_offload.get_ascend_config", return_value=cfg):
+        assert overlap_impl._resolve_preprocess_type(torch.bfloat16) is PreprocessType.NATIVE
+
+    overlap_impl.enable_mlapo = True
+    debug_cfg = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(keep_device_kv_cache=True))
+    with patch("vllm_ascend.attention.sfa_kv_offload.get_ascend_config", return_value=debug_cfg):
+        assert overlap_impl._resolve_preprocess_type(torch.bfloat16) is PreprocessType.NATIVE
+
+    with patch.object(AscendSFAImpl, "process_weights_after_loading", side_effect=lambda _: None):
+        overlap_impl.preprocess_type = PreprocessType.MLAPO
+        overlap_impl.process_weights_after_loading(torch.bfloat16)
+    assert overlap_impl._mlapo_current_k.shape == (MLAPO_MAX_SUPPORTED_TOKENS, 512)
+    assert overlap_impl._mlapo_current_rope.shape == (MLAPO_MAX_SUPPORTED_TOKENS, 64)
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_sfa_preprocess_mlapo_direct_uses_cached_bases_and_gates_writeback_slots(tp_rank):
+    impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    impl.use_fused_overlap = True
+    impl.layer_name = "model.layers.0.self_attn"
+    impl.kv_lora_rank = 4
+    impl.qk_rope_head_dim = 2
+    impl.q_lora_rank = 6
+    impl.W_UK_T = torch.zeros((2, 3, 4), dtype=torch.bfloat16)
+    impl._mlapo_current_k = torch.zeros((8, 4), dtype=torch.bfloat16)
+    impl._mlapo_current_rope = torch.zeros((8, 2), dtype=torch.bfloat16)
+    for attr in (
+        "wd_qkv",
+        "deq_scale_qkv",
+        "gamma1",
+        "beta1",
+        "wu_q",
+        "qb_deq_scl",
+        "gamma2",
+        "quant_scale0",
+        "quant_offset0",
+        "quant_bias_qkv",
+        "quant_scale1",
+        "quant_offset1",
+        "qb_qt_bias",
+        "ctkv_scale",
+        "q_nope_scale",
+    ):
+        setattr(impl, attr, None)
+
+    manager = SimpleNamespace(
+        tp_rank=tp_rank,
+        _get_offload_layer_id=lambda _: 0,
+        gvas_k_bases=[4096],
+        gvas_v_bases=[8192],
+        cpu_kv_token_capacities=[128],
+        offload_new_kv=MagicMock(),
+        wait_for_current_kv_writeback=MagicMock(),
+    )
+    direct_op = MagicMock()
+    hidden = torch.zeros((2, 8), dtype=torch.bfloat16)
+    cos = torch.zeros((2, 2), dtype=torch.bfloat16)
+    sin = torch.zeros((2, 2), dtype=torch.bfloat16)
+    slots = torch.tensor([3, 5], dtype=torch.int32)
+    decode_metadata = SimpleNamespace(
+        attn_state=AscendAttentionState.DecodeOnly,
+        num_prefills=0,
+        num_decodes=2,
+    )
+
+    with (
+        patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
+        patch("vllm_ascend.attention.sfa_kv_offload.is_forward_context_available", return_value=True),
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.get_forward_context",
+            return_value=SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL),
+        ),
+        patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=False)),
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.torch.ops._C_ascend",
+            SimpleNamespace(mla_preprocess_with_kv_offload=direct_op),
+        ),
+    ):
+        assert impl._in_graph_runtime() is True
+        out = impl._sfa_preprocess_mlapo(
+            hidden,
+            (),
+            cos,
+            sin,
+            slots,
+            num_input_tokens=2,
+            attn_metadata=decode_metadata,
+        )
+
+    assert out[0] is hidden
+    direct_op.assert_called_once()
+    kwargs = direct_op.call_args.kwargs
+    if tp_rank == 0:
+        assert kwargs["writeback_slots"] is slots
+        assert kwargs["writeback_k_base"] == 4096
+        assert kwargs["writeback_rope_base"] == 8192
+        assert kwargs["writeback_capacity"] == 128
+    else:
+        assert "writeback_slots" not in kwargs
+        assert "writeback_k_base" not in kwargs
+        assert "writeback_rope_base" not in kwargs
+        assert "writeback_capacity" not in kwargs
+    manager.offload_new_kv.assert_called_once()
+    assert manager.offload_new_kv.call_args.kwargs["writeback_in_producer"] is True
+    manager.wait_for_current_kv_writeback.assert_not_called()
+
+
+def test_sfa_preprocess_mlapo_rejects_non_decode_without_device_kv_cache():
+    impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    impl.use_fused_overlap = True
+    impl._sfa_preprocess_mlapo_direct = MagicMock()
+    mixed_metadata = SimpleNamespace(
+        attn_state=AscendAttentionState.ChunkedPrefill,
+        num_prefills=1,
+        num_decodes=1,
+    )
+    cfg = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(keep_device_kv_cache=False))
+    hidden = torch.zeros((2, 8), dtype=torch.bfloat16)
+    cos = torch.zeros((2, 2), dtype=torch.bfloat16)
+    sin = torch.zeros((2, 2), dtype=torch.bfloat16)
+    slots = torch.tensor([0, 1], dtype=torch.int32)
+
+    with (
+        patch("vllm_ascend.attention.sfa_kv_offload.get_ascend_config", return_value=cfg),
+        patch.object(AscendSFAImpl, "_sfa_preprocess_mlapo") as parent_mlapo,
+        pytest.raises(RuntimeError, match="prefill/mixed batch"),
+    ):
+        impl._sfa_preprocess_mlapo(
+            hidden,
+            (),
+            cos,
+            sin,
+            slots,
+            num_input_tokens=2,
+            attn_metadata=mixed_metadata,
+        )
+
+    impl._sfa_preprocess_mlapo_direct.assert_not_called()
+    parent_mlapo.assert_not_called()
+
+
+def test_sfa_preprocess_mlapo_copy_sfa_delegates_to_parent():
+    impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    impl.use_fused_overlap = False
+    resident_cache = (torch.zeros(1), torch.zeros(1))
+    device_slots = torch.tensor([7], dtype=torch.int32)
+    impl._get_current_layer_resident_cache_tensors = MagicMock(return_value=resident_cache)
+    metadata = SimpleNamespace(
+        attn_state=AscendAttentionState.DecodeOnly,
+        num_prefills=0,
+        num_decodes=1,
+        copy_sfa_device_slots=device_slots,
+    )
+    hidden = torch.zeros((1, 4), dtype=torch.bfloat16)
+    cos = torch.zeros((1, 2), dtype=torch.bfloat16)
+    sin = torch.zeros((1, 2), dtype=torch.bfloat16)
+    expected = (hidden, hidden, hidden, hidden)
+
+    with patch.object(AscendSFAImpl, "_sfa_preprocess_mlapo", return_value=expected) as parent_mlapo:
+        result = impl._sfa_preprocess_mlapo(
+            hidden,
+            (),
+            cos,
+            sin,
+            torch.tensor([0], dtype=torch.int32),
+            num_input_tokens=1,
+            attn_metadata=metadata,
+        )
+
+    assert result is expected
+    parent_mlapo.assert_called_once()
+    assert parent_mlapo.call_args.kwargs["kv_cache"] is resident_cache
+    assert parent_mlapo.call_args.kwargs["slot_mapping"] is device_slots
