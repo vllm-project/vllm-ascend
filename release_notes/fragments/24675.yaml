@@ -1,0 +1,4 @@
+pr: 24675
+entries:
+  - category: documentation
+    text: Added GLM-5.2 W8A8C8 recipes for single-node, two-node data parallel, and four-node prefill/decode serving on Ascend A3. The presets include the validated 0.30.0 image, PP2 prefill topology, and INT8 KV-cache settings.
