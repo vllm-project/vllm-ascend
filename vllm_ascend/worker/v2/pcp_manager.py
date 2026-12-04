@@ -65,6 +65,8 @@ class AscendPCPAttentionContext:
     local_token_indices: torch.Tensor | None = None
     # Padded tensor width consumed by each rank's model forward.
     local_num_tokens: int | None = None
+    # ReduceScatter requires a single destination for each prefill row.
+    all_prefill_rows_sharded: bool = False
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
 
@@ -852,6 +854,17 @@ class AscendPCPManager(PCPManager):
         assert hidden_restore_idx is not None
         global_block_table_num_blocks = None
         local_to_global_req_indices = None
+        all_prefill_rows_sharded = False
+        if (self.vllm_config.additional_config or {}).get("enable_kda_pcp_prefill_mmrs", False):
+            num_reqs = global_batch.num_reqs
+            prefilling = apply_prefill_as_decode_mask(
+                global_batch.is_prefilling_np, getattr(global_batch, "prefill_runs_as_decode_np", None)
+            )[:num_reqs]
+            all_prefill_rows_sharded = bool(
+                num_reqs
+                and prefilling.all()
+                and not self.replicated_requests(global_batch.num_scheduled_tokens[:num_reqs], prefilling).any()
+            )
         if self.dcp_world_size > 1 and has_requests_to_run_as_prefill(global_batch):
             global_block_table_num_blocks = torch.from_numpy(
                 self._block_tables.num_blocks.np[:, global_batch.idx_mapping_np[: global_batch.num_reqs]]
@@ -878,4 +891,5 @@ class AscendPCPManager(PCPManager):
             padded_gather_idx=self._padded_gather_idx,
             gathered_kv_write_mask=self._gathered_kv_write_mask,
             global_block_table_num_blocks=global_block_table_num_blocks,
+            all_prefill_rows_sharded=all_prefill_rows_sharded,
         )

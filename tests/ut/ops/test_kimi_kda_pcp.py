@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionMetadataBuilder,
@@ -14,7 +15,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNPCPMetadataBuilder,
 )
 from vllm_ascend.models.kimi_k3 import kimi_k3
-from vllm_ascend.ops import head_parallel, recurrent_pcp
+from vllm_ascend.ops import head_parallel, kimi_kda, recurrent_pcp
 from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention, KimiKDAHostMetadataBuilder, KimiKDAInputParallelLinear
 
 
@@ -198,6 +199,85 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     return builder
 
 
+@pytest.mark.parametrize("all_prefill_rows_sharded", [False, True])
+def test_mmrs_metadata_reuses_rank_major_layout(all_prefill_rows_sharded):
+    builder = make_builder(0)
+    context = SimpleNamespace(
+        global_batch=SimpleNamespace(num_tokens=3),
+        local_num_tokens=2,
+        local_token_indices=torch.tensor([1]),
+        hidden_restore_idx=torch.tensor([2, 0, 3]),
+        all_prefill_rows_sharded=all_prefill_rows_sharded,
+        padded_gather_idx=torch.tensor([1, 0, 0, 2]),
+        gathered_kv_write_mask=torch.tensor([True, False, True, True]),
+    )
+    metadata = builder._attach_pcp(SimpleNamespace(), context)
+    if all_prefill_rows_sharded:
+        assert metadata.pcp_mmrs_idx is context.padded_gather_idx
+        assert metadata.pcp_mmrs_mask is context.gathered_kv_write_mask
+    else:
+        assert not hasattr(metadata, "pcp_mmrs_idx")
+
+
+@pytest.mark.parametrize(
+    ("mode", "sharded", "decode", "spec_decode", "dtype", "expected_path"),
+    [
+        (CUDAGraphMode.NONE, True, 0, 0, torch.bfloat16, "mmrs"),
+        (CUDAGraphMode.NONE, False, 0, 0, torch.bfloat16, "allreduce"),
+        (CUDAGraphMode.NONE, True, 1, 0, torch.bfloat16, "allreduce"),
+        (CUDAGraphMode.NONE, True, 0, 1, torch.bfloat16, "allreduce"),
+        (CUDAGraphMode.FULL, True, 0, 0, torch.bfloat16, "allreduce"),
+        (CUDAGraphMode.NONE, True, 0, 0, torch.float32, "allreduce"),
+    ],
+)
+def test_kda_pcp_projection_returns_same_local_rows(
+    monkeypatch, mode, sharded, decode, spec_decode, dtype, expected_path
+):
+    metadata = SimpleNamespace(
+        pcp_local_idx=torch.tensor([1, 0]),
+        pcp_local_mask=torch.tensor([True, False]),
+        num_prefills=1,
+        num_decodes=decode,
+        num_spec_decodes=spec_decode,
+    )
+    if sharded:
+        metadata.pcp_mmrs_idx = torch.tensor([1, 0, 0, 2])
+        metadata.pcp_mmrs_mask = torch.tensor([True, False, True, True])
+    inputs = torch.arange(4, dtype=dtype).view(4, 1).expand(-1, 256)
+    calls = []
+
+    def allreduce_projection(value):
+        calls.append("allreduce")
+        return value[:, :2] + 1
+
+    projection = SimpleNamespace(
+        weight=torch.ones((2, 256), dtype=dtype),
+        quant_method=kimi_kda.UnquantizedLinearMethod(),
+        hcom="pcp",
+        forward_allreduce=allreduce_projection,
+    )
+    context = SimpleNamespace(
+        attn_metadata={"kda": metadata},
+        no_compile_layers={"kda": SimpleNamespace(o_proj=projection)},
+        cudagraph_runtime_mode=mode,
+    )
+
+    def mmrs(value, weight, hcom, size):
+        calls.append("mmrs")
+        assert hcom == "pcp" and size == 2 and weight is projection.weight
+        expected = inputs[[1, 0, 0, 2]].clone()
+        expected[1].zero_()
+        torch.testing.assert_close(value, expected)
+        return torch.tensor([[2, 2], [0, 0]], dtype=dtype)
+
+    monkeypatch.setattr(kimi_kda, "get_forward_context", lambda: context)
+    monkeypatch.setattr(recurrent_pcp, "get_forward_context", lambda: context)
+    monkeypatch.setattr(kimi_kda.KimiOProjMMReduceScatterOp, "run_bf16", mmrs)
+    actual = kimi_kda._kimi_kda_pcp_output_projection(inputs, 2, 2, "kda")
+    torch.testing.assert_close(actual, torch.tensor([[2, 2], [0, 0]], dtype=dtype))
+    assert calls == [expected_path]
+
+
 @pytest.mark.parametrize(
     ("rank_inputs", "restore", "local_indices"),
     [
@@ -305,6 +385,7 @@ def test_pcp_fake_ops_keep_shapes_traceable():
         global_tokens = torch.ops.vllm.pcp_gather_tokens(local, 2, "kda")
         assert global_tokens.shape == (14, 32)
         assert torch.ops.vllm.pcp_scatter_tokens(global_tokens, 2, "kda").shape == local.shape
+        assert torch.ops.vllm.kimi_kda_pcp_output_projection(global_tokens, 64, 2, "kda").shape == (7, 64)
 
 
 def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():

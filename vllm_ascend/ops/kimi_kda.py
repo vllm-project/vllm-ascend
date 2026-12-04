@@ -11,11 +11,13 @@ from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -25,10 +27,12 @@ from vllm.models.kimi_k3.nvidia.kda import (
     _KimiGDNMergedColumnParallelLinear,
     _make_decode_conv1d_weight_loader,
 )
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
@@ -48,7 +52,8 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_scatter_tokens
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -62,6 +67,7 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
+_KDA_MMRS_PCP_SIZE = 8
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
 
@@ -78,6 +84,85 @@ class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParalle
         # Keep upstream replication/padding setup; the next MRO class allocates
         # its merged projection using the combined TP/PCP rank.
         super().__init__(input_size, output_sizes, replicated_shard_id=4, tp_size=tp_size, **kwargs)
+
+
+def _use_kda_pcp_mmrs(vllm_config) -> bool:
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    if "enable_kda_pcp_prefill_mmrs" not in additional:
+        return False
+    config = get_ascend_config()
+    parallel = vllm_config.parallel_config
+    fine_tp = config.finegrained_tp_config
+    return (
+        config.enable_kda_pcp_prefill_mmrs
+        and config.weight_nz_mode != 2
+        and parallel.tensor_parallel_size == 1
+        and parallel.prefill_context_parallel_size == _KDA_MMRS_PCP_SIZE
+        and fine_tp.qkv_iproj_tensor_parallel_size <= 1
+        and fine_tp.gproj_tensor_parallel_size <= 1
+        and vllm_config.lora_config is None
+        and get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE)
+        and callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None))
+    )
+
+
+class KimiPCPOutputProjection(HeadParallelRowLinear):
+    """Return the KDA output in the local PCP token layout."""
+
+    def __init__(self, input_size: int, output_size: int, **kwargs):
+        super().__init__(input_size, output_size, **kwargs)
+        group = self.pcp_group
+        backend = group.device_group._get_backend(torch.device("npu"))
+        self.hcom = backend.get_hccl_comm_name(group.rank_in_group)
+        self.layer_name = self.prefix.removesuffix(".o_proj")
+
+    def forward(self, input_):
+        return torch.ops.vllm.kimi_kda_pcp_output_projection(
+            input_, self.output_size, self.pcp_group.world_size, self.layer_name
+        ), None
+
+    def forward_allreduce(self, input_):
+        return super().forward(input_)[0]
+
+
+def _kimi_kda_pcp_output_projection(
+    input_: torch.Tensor, output_size: int, pcp_size: int, layer_name: str
+) -> torch.Tensor:
+    context = get_forward_context()
+    projection = context.no_compile_layers[layer_name].o_proj
+    metadata = (context.attn_metadata or {}).get(layer_name)
+    indices = getattr(metadata, "pcp_mmrs_idx", None)
+    mask = getattr(metadata, "pcp_mmrs_mask", None)
+    weight = projection.weight
+    if (
+        context.cudagraph_runtime_mode in (None, CUDAGraphMode.NONE)
+        and indices is not None
+        and mask is not None
+        and indices.numel() == mask.numel() == input_.size(0)
+        and metadata.num_prefills > 0
+        and metadata.num_decodes == 0
+        and metadata.num_spec_decodes == 0
+        and isinstance(projection.quant_method, UnquantizedLinearMethod)
+        and KimiOProjMMReduceScatterOp.supports_bf16_shape(input_, weight, pcp_size)
+    ):
+        # These phase, layout and shape gates agree across the PCP ranks.
+        packed = input_.index_select(0, indices).masked_fill_(~mask[:, None], 0)
+        return KimiOProjMMReduceScatterOp.run_bf16(packed, weight, projection.hcom, pcp_size)
+    return pcp_scatter_tokens(projection.forward_allreduce(input_), pcp_size, layer_name)
+
+
+def _kimi_kda_pcp_output_projection_fake(
+    input_: torch.Tensor, output_size: int, pcp_size: int, layer_name: str
+) -> torch.Tensor:
+    return input_.new_empty((input_.shape[0] // pcp_size, output_size))
+
+
+direct_register_custom_op(
+    op_name="kimi_kda_pcp_output_projection",
+    op_func=_kimi_kda_pcp_output_projection,
+    mutates_args=[],
+    fake_impl=_kimi_kda_pcp_output_projection_fake,
+)
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
@@ -453,7 +538,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.tp_rank,
             None,
         )
-        self.o_proj = HeadParallelRowLinear(
+        output_projection = KimiPCPOutputProjection if _use_kda_pcp_mmrs(vllm_config) else HeadParallelRowLinear
+        self.o_proj = output_projection(
             self.projection_size,
             self.hidden_size,
             bias=False,
@@ -481,7 +567,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if self.pcp_size > 1:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, self.pcp_size, self.prefix)
         output = self._forward_projections(hidden_states, positions)
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and not isinstance(self.o_proj, KimiPCPOutputProjection):
             output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_size, self.prefix)
         return output
 

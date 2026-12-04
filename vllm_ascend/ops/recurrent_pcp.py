@@ -77,6 +77,11 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         metadata.pcp_restore_mask = restore_mask
         metadata.pcp_local_idx = local_idx
         metadata.pcp_local_mask = local_mask
+        if getattr(context, "all_prefill_rows_sharded", False):
+            # Without replicated rows the canonical KV write mask also
+            # describes which rank-major rows are valid for ReduceScatter.
+            metadata.pcp_mmrs_idx = context.padded_gather_idx
+            metadata.pcp_mmrs_mask = context.gathered_kv_write_mask
         return metadata
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
