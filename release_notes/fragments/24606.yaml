@@ -1,0 +1,10 @@
+pr: 24606
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 Flash on Ascend 950 can shard HBM Engram tables across
+      data-parallel ranks and fetch rows across nodes using DeepEP. Enable
+      embedding_across_dp in the Engram configuration with TP, PCP and DCP
+      set to 1 and DP shared memory disabled.
+    model: DeepSeek V4.1 Flash
+    hardware: [A5]
