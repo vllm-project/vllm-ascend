@@ -190,6 +190,9 @@ def load_builder(*, full_graph=False):
     class Base:
         kv_cache_spec = None
 
+        def __init__(self, spec, names, config, device):
+            self.vllm_config = config
+
         def build(self, _, common, *args, **kwargs):
             return SimpleNamespace(
                 block_table=getattr(common, "block_table_tensor", "kept"),
@@ -213,10 +216,11 @@ def load_builder(*, full_graph=False):
         build_qsa_request_plan=plan,
     )
     exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
-    builder_cls = namespace["AscendQSAMetadataBuilder"]
-    instance = builder_cls.__new__(builder_cls)
-    instance.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    return instance, plans
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    return namespace["AscendQSAMetadataBuilder"](None, [], config, "cpu"), plans
 
 
 def test_metadata_builder_keeps_decode_capture_on_gbsa():

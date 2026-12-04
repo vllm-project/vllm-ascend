@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Build global read views for DCP-sharded QSA pages."""
+
+from copy import copy
+from dataclasses import dataclass
+from math import lcm
+from typing import Any
+
+import numpy as np
+import torch
+from vllm.distributed import get_dcp_group
+from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens, split_prefill_chunks
+from vllm.v1.worker.utils import select_common_block_size
+from vllm.v1.worker.workspace import current_workspace_manager
+
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
+from vllm_ascend.distributed.utils import all_gather_async
+
+
+def _page_budget(config, page: int, ratio: int) -> int:
+    parallel = config.parallel_config
+    alignment = lcm(parallel.cp_kv_cache_interleave_size // ratio, page)
+    return cdiv(config.model_config.max_model_len, parallel.decode_context_parallel_size * alignment * ratio) * (
+        alignment // page
+    )
+
+
+def _workspace(count, world, unit, page, components, heads, width, dtype):
+    send = components * count
+    receive = world * send
+    scratch = send if unit % page == 0 else receive
+    (buffer,) = current_workspace_manager().get_simultaneous(((receive + scratch, page, heads, width), dtype))
+    return buffer.split((receive, scratch))
+
+
+def reserve_qsa_gather_workspace(layer) -> None:
+    config = layer.vllm_config
+    parallel = config.parallel_config
+    compressed = layer.indexer.compressed_key_cache
+    block = compressed.cache_config.block_size
+    index_page = select_common_block_size(block, [compressed.get_attn_backend()]) // compressed.compress_ratio
+    main_page = select_common_block_size(block, [layer.get_attn_backend()])
+    for ratio, page, components, heads, width, dtype in (
+        (1, main_page, 2, layer.num_kv_heads, layer.head_dim, layer.kv_cache_torch_dtype),
+        (compressed.compress_ratio, index_page, 1, 1, compressed.head_size, compressed.dtype),
+    ):
+        _workspace(
+            _page_budget(config, page, ratio),
+            parallel.decode_context_parallel_size,
+            parallel.cp_kv_cache_interleave_size // ratio,
+            page,
+            components,
+            heads,
+            width,
+            dtype,
+        )
+
+
+@dataclass
+class QSAGatherBatch:
+    blocks: torch.Tensor
+    # Contiguous local request/token ranges and their global read tables.
+    # Even a rank with no local queries contributes its owned history.
+    views: list[tuple[slice, slice, Any]]
+    interleave: int
+
+    def gather(self, *caches: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        group = get_dcp_group()
+        page, heads, width = caches[0].shape[1:]
+        # Pack descriptor-backed pages directly, never flatten the persistent pool.
+        count = self.blocks.numel()
+        received, scratch = _workspace(
+            count, group.world_size, self.interleave, page, len(caches), heads, width, caches[0].dtype
+        )
+        send = scratch[: count * len(caches)]
+        for cache, dst in zip(caches, send.split(count), strict=True):
+            torch.index_select(as_byte_view(cache), 0, self.blocks, out=as_byte_view(dst))
+        all_gather_async(as_byte_view(send), group, output=as_byte_view(received), async_op=False)
+        if self.interleave % page == 0:
+            # Each view starts at its component, and the read table skips other
+            # components between ranks. No copy after AllGather.
+            extent = received.shape[0] - (len(caches) - 1) * count
+            return tuple(received.narrow(0, i * count, extent) for i in range(len(caches)))
+        # A kernel page spans interleaves from several ranks. Each request's
+        # packed shard ends on both an interleave and a page boundary.
+        stripes = received.view(group.world_size, len(caches), -1, self.interleave, heads, width)
+        restored = stripes.permute(1, 2, 0, 3, 4, 5)
+        scratch.view(restored.shape).copy_(restored)
+        return scratch.view(len(caches), -1, page, heads, width).unbind()
+
+
+def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> list[QSAGatherBatch]:
+    """Plan collectives in global request order and bound each by one maximum context."""
+    parallel = config.parallel_config
+    world = parallel.decode_context_parallel_size
+    unit = parallel.cp_kv_cache_interleave_size // ratio
+    context = common.pcp_context
+    if context is None:
+        table = common.block_table_tensor
+        lengths = common.seq_lens_cpu_upper_bound[: common.num_reqs]
+        local_ids = np.arange(common.num_reqs)
+    else:
+        batch = context.global_batch
+        table = context.global_block_tables[common.pcp_cache_group_idx]
+        lengths = batch.seq_lens_cpu_upper_bound[: batch.num_reqs]
+        ids = context.local_to_global_req_indices
+        local_ids = np.arange(batch.num_reqs) if ids is None else np.asarray(ids, dtype=np.int64)
+    largest = get_dcp_local_seq_lens(lengths // ratio, world, 0, unit)
+    # Round each sender to the same stripe geometry. Before a group closes LI
+    # still needs an addressable (fully masked) page.
+    alignment = lcm(unit, page)
+    pages = ((largest.clamp_min(1) + alignment - 1) // alignment * (alignment // page)).numpy()
+    used = ((largest + page - 1) // page).numpy()
+    groups = split_prefill_chunks(torch.from_numpy(pages), _page_budget(config, page, ratio))
+    device = table.device
+    offsets = common.query_start_loc_cpu
+    plans = []
+    for start, stop in groups:
+        counts = pages[start:stop]
+        bases = np.cumsum(counts) - counts
+        rows = np.repeat(np.arange(start, stop), counts)
+        col = np.arange(len(rows)) - np.repeat(bases, counts)
+        # Padding can extend past allocated columns of the last local cycle.
+        col[col >= used[rows]] = 0
+        rows_device = torch.from_numpy(rows).to(device)
+        columns_device = torch.from_numpy(col).to(device)
+        blocks = table[rows_device, columns_device].long()
+        if context is not None and context.global_block_table_num_blocks is not None:
+            allocated = context.global_block_table_num_blocks[common.pcp_cache_group_idx]
+            blocks.masked_fill_(columns_device >= allocated[rows_device], 0)
+        local = np.flatnonzero((local_ids >= start) & (local_ids < stop))
+        views = []
+        for run in np.split(local, np.flatnonzero(np.diff(local) != 1) + 1):
+            if not len(run):
+                continue
+            reqs = local_ids[run] - start
+            columns = torch.arange(int(counts[reqs].max()) * world, device=device)
+            base = torch.from_numpy(bases[reqs]).to(device)[:, None]
+            if unit % page == 0:
+                stripe = unit // page
+                owner = columns // stripe % world
+                local_col = columns // (world * stripe) * stripe + columns % stripe
+                # The two main K/V components share one collective.
+                components = 2 if ratio == 1 else 1
+                read_table = owner * (components * len(rows)) + base + local_col
+            else:
+                read_table = base * world + columns
+            read_table.masked_fill_(columns >= torch.from_numpy(counts[reqs] * world).to(device)[:, None], 0)
+            first, end = int(run[0]), int(run[-1]) + 1
+            tokens = slice(int(offsets[first]), min(int(offsets[end]), common.num_actual_tokens))
+            if tokens.start >= tokens.stop:
+                continue
+            view = copy(metadata)
+            view.block_table = read_table.int()
+            view.num_actual_tokens = tokens.stop - tokens.start
+            view.query_start_loc = common.query_start_loc[first : end + 1] - tokens.start
+            if ratio != 1:
+                view.seq_lens = metadata.seq_lens[first:end]
+                view.token_to_req = metadata.token_to_req[tokens] - first
+                view.logical_positions = metadata.logical_positions[tokens]
+            else:
+                view.query_start_loc = view.query_start_loc.long()
+            views.append((slice(first, end), tokens, view))
+        plans.append(QSAGatherBatch(blocks, views, unit))
+    return plans
