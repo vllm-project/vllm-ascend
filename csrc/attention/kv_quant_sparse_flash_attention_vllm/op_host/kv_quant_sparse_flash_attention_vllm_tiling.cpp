@@ -619,6 +619,11 @@ void QSFAMlaTiling::CalcBlockDim()
             usedCoreNum_ = taskNum;
             tilingData_.singleCoreParams.set_usedCoreNum(usedCoreNum_);
         }
+    } else if (hisparseHostRows_ > 0 && qsfaInfo_->gSize == 8 &&
+               qsfaInfo_->qTSize > 0 && qsfaInfo_->qTSize < usedCoreNum_) {
+        // qTSize is the graph's row capacity, rather than the runtime Q end.
+        usedCoreNum_ = qsfaInfo_->qTSize;
+        tilingData_.singleCoreParams.set_usedCoreNum(usedCoreNum_);
     }
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(qsfaInfo_->platformInfo);
     auto aicNum = usedCoreNum_;
