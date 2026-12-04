@@ -204,7 +204,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "scatter_nd_update_sk"
         "add_rms_norm_bias"
         "moe_gating_top_k_hash"
-        "inplace_partial_rotary_mul"
         "kv_compress_epilog_v2"
         "compressor"
         "compressor_metadata"
@@ -230,12 +229,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
-    if [[ "${VLLM_ASCEND_A5_CANN930_ROTARY:-0}" == 1 ]]; then
-        CUSTOM_OPS=";${CUSTOM_OPS};"
-        CUSTOM_OPS="${CUSTOM_OPS/;inplace_partial_rotary_mul;/;}"
-        CUSTOM_OPS="${CUSTOM_OPS#;}"
-        CUSTOM_OPS="${CUSTOM_OPS%;}"
-    fi
 else
     # others
     # currently, no custom aclnn ops for other series
