@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass, is_dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
@@ -2770,11 +2770,16 @@ def test_host_conv_indices_are_shared_and_refreshed(monkeypatch):
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("num_speculative_tokens", [7, 8, 9])
-def test_long_fixed_drafts_use_strided_recurrent_route(monkeypatch, builder_cls, device_type, num_speculative_tokens):
-    monkeypatch.setattr(
-        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+@pytest.mark.parametrize("fallback_min_query_len", [None, 9])
+def test_long_fixed_drafts_use_strided_recurrent_route(
+    monkeypatch, builder_cls, device_type, num_speculative_tokens, fallback_min_query_len
+):
+    profile = replace(
+        get_hardware_profile(device_type),
+        gdn_fixed_spec_recurrent_fallback_min_query_len=fallback_min_query_len,
     )
-    expected_fused = False
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: profile)
+    expected_fallback = fallback_min_query_len is not None and num_speculative_tokens + 1 >= fallback_min_query_len
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -2792,10 +2797,10 @@ def test_long_fixed_drafts_use_strided_recurrent_route(monkeypatch, builder_cls,
     metadata = builder.build_for_cudagraph_capture(common)
     assert metadata.num_spec_decodes == 2
     torch.testing.assert_close(metadata.spec_state_indices_tensor, state_slots[:, :query_len])
-    assert metadata.spec_decode_metadata.use_upstream_recurrent is expected_fused
-    assert metadata.spec_decode_metadata.use_native_2d_state_indices
+    assert metadata.spec_decode_metadata.use_upstream_recurrent is expected_fallback
+    assert metadata.spec_decode_metadata.use_native_2d_state_indices is not expected_fallback
     assert not metadata.spec_decode_metadata.use_upstream_conv
-    assert (metadata.spec_decode_metadata.actual_seq_lengths is None) is expected_fused
+    assert (metadata.spec_decode_metadata.actual_seq_lengths is None) is expected_fallback
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])

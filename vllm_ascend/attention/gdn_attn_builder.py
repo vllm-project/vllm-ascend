@@ -659,26 +659,26 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_num_rows = attn_metadata.spec_query_start_loc.size(0) - 1
 
         use_upstream_recurrent = False
-        use_native_2d_state_indices = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
             if getattr(self.speculative_config, "enable_adaptive_verification", False):
                 # Variable query lengths must retain the previous accepted
                 # state offset on every supported adaptive backend.
                 use_upstream_recurrent = True
             else:
-                # FLA recurrent GDN supports full 2-D checkpoint rows, including
-                # when accepted_prev exceeds the current query length.
-                # Graph replay does not re-execute this Python branch. Select
-                # the same index ABI for uniform capture and trimmed replay.
-                use_native_2d_state_indices = True
                 # Retain the existing hardware-specific numerical workaround.
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
                 )
+        # Select the index layout only after the existing recurrent route is
+        # decided. Current FLA supports full 2-D checkpoint rows; use the same
+        # layout for uniform graph capture and short-query replay.
+        use_native_2d_state_indices = bool(
+            self._USE_COMMON_KERNEL_METADATA and self.speculative_config and not use_upstream_recurrent
+        )
         attn_metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
             use_upstream_recurrent=use_upstream_recurrent,
-            use_native_2d_state_indices=use_native_2d_state_indices and not use_upstream_recurrent,
+            use_native_2d_state_indices=use_native_2d_state_indices,
             use_upstream_conv=bool(
                 self._USE_COMMON_KERNEL_METADATA
                 and self.speculative_config
