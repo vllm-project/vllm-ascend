@@ -77,6 +77,41 @@ def test_model_config_keeps_target_model_pp_validation(monkeypatch):
         ModelConfig.verify_with_parallel_config(model_config, parallel_config)
 
 
+def test_qsa_pcp_axis_dcp_keeps_runtime_size_and_other_head_checks(monkeypatch):
+    config = ModelConfig.__new__(ModelConfig)
+    config._architecture = "Qwen4ExpForConditionalGeneration"
+    config.hf_config = config.hf_text_config = SimpleNamespace(layer_types=["indexed_attention"], indexer_n_heads=16)
+    config.model_arch_config = SimpleNamespace(
+        total_num_attention_heads=24,
+        total_num_kv_heads=2,
+        architectures=[config._architecture],
+    )
+    config.multimodal_config = None
+    monkeypatch.setattr(ModelConfig, "use_mla", property(lambda _self: False))
+    parallel = SimpleNamespace(
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=2,
+        enable_expert_parallel=False,
+        enable_eplb=False,
+        pipeline_parallel_size=1,
+        enable_hc_sp=False,
+    )
+    config.verify_with_parallel_config(parallel)
+    assert parallel.decode_context_parallel_size == 2
+    parallel.tensor_parallel_size = 5
+    with pytest.raises(ValueError, match="attention heads.*divisible"):
+        config.verify_with_parallel_config(parallel)
+    parallel.tensor_parallel_size = 1
+    parallel.prefill_context_parallel_size = 1
+    with pytest.raises(ValueError, match="GQA/MQA"):
+        config.verify_with_parallel_config(parallel)
+    parallel.prefill_context_parallel_size = 2
+    config.hf_text_config.layer_types = ["full_attention"]
+    with pytest.raises(ValueError, match="GQA/MQA"):
+        config.verify_with_parallel_config(parallel)
+
+
 def test_pp_mtp_patch_reentry():
     _apply_patch()
     _patch_model_config_validation()

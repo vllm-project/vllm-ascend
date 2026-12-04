@@ -222,6 +222,9 @@ class Qwen4ExpPreparedInputAdapter:
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
             if main is None or raw is None or compressed is None:
                 continue
+            if getattr(main, "qsa_dcp_batches", None) is not None:
+                # Each gathered view uses its own request boundaries and page table.
+                continue
             self._prepare_lightning(
                 layer,
                 compressed,
