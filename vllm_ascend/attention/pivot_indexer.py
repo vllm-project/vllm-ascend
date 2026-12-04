@@ -10,16 +10,84 @@ from __future__ import annotations
 
 import dataclasses
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.ascend_config import PIVOT_MAX_GROUP_SIZE
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 # Candidate budgets include the local window; Reuse emits the final sparse budget directly.
 _COARSE_BUDGET = 4096
 _REFINE_BUDGET = 2048
+# PivotGeometry keeps a full request group dense below this history length.
+_REUSE_MIN_HISTORY = 4095
+
+
+class PivotDraftConfidence:
+    """DSpark proposal weights by request slot and graph-stable verification weights."""
+
+    def __init__(self, max_reqs: int, group_size: int, device: torch.device):
+        self.group_size = group_size
+        self.proposal = torch.zeros((max_reqs, group_size), dtype=torch.float32, device=device)
+        self.weights = torch.zeros_like(self.proposal)
+        # The final row is a zero-weight sentinel for requests without a proposal.
+        self.missing_slot = max_reqs
+        self.pending = torch.zeros((max_reqs + 1, group_size), dtype=torch.float32, device=device)
+        self.pending_requests: dict[int, str] = {}
+        self.uniform_ends = torch.arange(1, max_reqs + 1, dtype=torch.int32, device=device) * group_size
+
+    def publish(self, confidence: torch.Tensor) -> None:
+        proposal = self.proposal[: confidence.shape[0]]
+        proposal[:, 1:].copy_(confidence)
+        proposal[:, 1:].nan_to_num_(nan=1.0).clamp_(0, 1)
+        # A nonzero anchor also marks the rows that contain a full proposal.
+        proposal[:, 0].fill_(1)
+
+    def store_proposal(self, batch: InputBatch) -> None:
+        self.pending.index_copy_(0, batch.idx_mapping, self.proposal[: batch.num_reqs])
+        self.pending_requests.update(zip(batch.idx_mapping_np.tolist(), batch.req_ids))
+
+    def prepare_verification(self, batch: InputBatch, draft_tokens: dict[str, list[int]]) -> None:
+        self.weights.zero_()
+        indices = []
+        for row, (slot, request) in enumerate(zip(batch.idx_mapping_np.tolist(), batch.req_ids)):
+            owner = self.pending_requests.pop(slot, None)
+            valid = (
+                owner == request
+                and not batch.is_prefilling_np[row]
+                and batch.num_scheduled_tokens[row] == self.group_size
+                and len(draft_tokens.get(request, ())) == self.group_size - 1
+            )
+            indices.append(slot if valid else self.missing_slot)
+        if indices:
+            device_indices = async_tensor_h2d(indices, dtype=torch.int64, device=self.pending.device)
+            self.weights[: batch.num_reqs].copy_(self.pending.index_select(0, device_indices))
+
+    def pool_query(self, query: torch.Tensor, query_ends: torch.Tensor, key_lengths: torch.Tensor) -> torch.Tensor:
+        batch_size = query_ends.numel()
+        groups = query.reshape(batch_size, self.group_size, *query.shape[1:])
+        weights = self.weights[:batch_size]
+        trailing_dims = (1,) * (query.ndim - 1)
+        row_weights = weights.view(batch_size, self.group_size, *trailing_dims)
+        norm = weights.sum(dim=1).clamp_min(1).view(batch_size, 1, *trailing_dims)
+        proxy = (groups.float() * row_weights).sum(dim=1, keepdim=True) / norm
+        # The unmodified kernel still takes the mean. Identical rows yield the
+        # weighted proxy, while dense-prefix rows must keep their own queries.
+        uniform = (query_ends == self.uniform_ends[:batch_size]).all()
+        enabled = uniform & (weights[:, 0] > 0) & (key_lengths - self.group_size >= _REUSE_MIN_HISTORY)
+        return torch.where(enabled.view(batch_size, 1, *trailing_dims), proxy.to(query.dtype), groups).reshape_as(query)
+
+
+def get_pivot_draft_confidence(vllm_config: VllmConfig) -> PivotDraftConfidence | None:
+    # The target and its shallow-copied draft config share this spec config.
+    return getattr(vllm_config.speculative_config, "_pivot_draft_confidence", None)
 
 
 def _request_counts(cum: torch.Tensor) -> torch.Tensor:
@@ -122,6 +190,9 @@ class PivotIndexer:
         key_lengths = seq_lens[:K]
 
         q_dq = q_li[:D]  # raw BF16 [D, H, Dh]
+        confidence = attn_metadata.pivot_draft_confidence
+        if reuse and confidence is not None and g == confidence.group_size:
+            q_dq = confidence.pool_query(q_dq, query_lengths, key_lengths)
 
         # Pass the current KV lengths directly; the op derives the historical
         # prefix, group means, and window union itself.
@@ -221,7 +292,7 @@ def select_pivot(sfa_impl, query, weights, kv_cache, metadata, query_lengths, ke
     if sfa_impl.enable_sparse_li_c8:
         return None
     pivot_config = metadata.pivot_config
-    reuse = pivot_config.mode == "reuse"
+    reuse = pivot_config.mode != "refine"
     decode_rows = metadata.num_decode_tokens
     prefill_rows = metadata.num_actual_tokens - decode_rows
     use_prefill_pivot = prefill_rows > 0 and pivot_config.prefill_group_size > 0

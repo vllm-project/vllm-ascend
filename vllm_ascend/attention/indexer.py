@@ -47,7 +47,12 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
-from vllm_ascend.attention.pivot_indexer import build_prefill_geometry, pivot_topk_selector
+from vllm_ascend.attention.pivot_indexer import (
+    PivotDraftConfidence,
+    build_prefill_geometry,
+    get_pivot_draft_confidence,
+    pivot_topk_selector,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     RuntimeComponentShape,
@@ -236,6 +241,7 @@ class AscendSFAIndexerMetadata:
     pivot_decode_g: int | None = None
     pivot_prefill: Any | None = None
     pivot_config: PivotConfig | None = None
+    pivot_draft_confidence: PivotDraftConfidence | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
     # Optional selection supplied by the owning attention implementation.
@@ -1355,6 +1361,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.pivot_config = get_ascend_config().pivot_config
+        self.pivot_draft_confidence = (
+            get_pivot_draft_confidence(vllm_config) if self.pivot_config.use_draft_confidence else None
+        )
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
         self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
@@ -1996,6 +2005,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             pivot_decode_g=pivot_decode_g,
             pivot_prefill=pivot_prefill,
             pivot_config=self.pivot_config if pivot_enabled else None,
+            pivot_draft_confidence=self.pivot_draft_confidence if pivot_enabled else None,
             topk_selector=pivot_topk_selector if pivot_enabled else None,
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,

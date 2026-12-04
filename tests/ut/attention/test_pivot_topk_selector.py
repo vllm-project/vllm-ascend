@@ -17,6 +17,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import torch
 from pydantic import ValidationError
 
@@ -109,6 +110,7 @@ def _metadata(**overrides):
         pivot_decode_g=2,
         pivot_prefill=None,
         pivot_config=PivotConfig(enabled=True),
+        pivot_draft_confidence=None,
         cum_query_lens=torch.tensor([2, 4], dtype=torch.int32),
         seq_lens=torch.tensor([130, 258], dtype=torch.int32),
         block_table=torch.zeros(2, 2, dtype=torch.int32),
@@ -351,6 +353,109 @@ class TestPivotConfigAndPrefill(unittest.TestCase):
                 with self.subTest(tensor=name):
                     self.assertEqual(value.device, block_table.device)
                     self.assertEqual(value.dtype, torch.int32)
+
+
+class TestWeightedReuse(unittest.TestCase):
+    def setUp(self):
+        self.state = pivot_indexer.PivotDraftConfidence(4, 4, torch.device("cpu"))
+        self.group = torch.arange(24, dtype=torch.bfloat16).view(4, 2, 3)
+        self.batch = self.make_batch(["request"], [0])
+        self.query_ends = torch.tensor([4], dtype=torch.int32)
+
+    @staticmethod
+    def make_batch(requests, slots):
+        count = len(requests)
+        return SimpleNamespace(
+            req_ids=requests,
+            num_reqs=count,
+            idx_mapping=torch.tensor(slots, dtype=torch.int64),
+            idx_mapping_np=np.array(slots),
+            is_prefilling_np=np.zeros(count, dtype=bool),
+            num_scheduled_tokens=np.full(count, 4),
+        )
+
+    def publish(self, confidence):
+        self.state.publish(confidence)
+        self.state.store_proposal(self.batch)
+
+    def prepare(self, batch):
+        self.state.prepare_verification(batch, {request: [1, 2, 3] for request in batch.req_ids})
+
+    def test_weighted_decode_calls_the_reuse_operator(self):
+        weights = torch.rand(4, 2, dtype=torch.bfloat16)
+        self.publish(torch.tensor([[0.5, 0.25, 0.0]]))
+        self.prepare(self.batch)
+        metadata = _metadata(
+            num_decodes=1,
+            pivot_decode_g=4,
+            cum_query_lens=torch.tensor([4], dtype=torch.int32),
+            seq_lens=torch.tensor([8192], dtype=torch.int32),
+            pivot_config=PivotConfig(enabled=True, mode="mtp_weighted_reuse"),
+            pivot_draft_confidence=self.state,
+        )
+        candidates = torch.zeros(4, 2048, dtype=torch.int32)
+        with mock.patch.object(
+            torch.ops._C_ascend, "npu_indexer_coarse_screen", return_value=(candidates, None), create=True
+        ) as coarse:
+            result = pivot_indexer.select_pivot(
+                _FakeIndexer(),
+                self.group,
+                weights,
+                (torch.empty(0), None),
+                metadata,
+                metadata.cum_query_lens,
+                metadata.seq_lens,
+            )
+        q, unchanged_weights, _ = coarse.call_args.args
+        expected = (self.group[0].float() + self.group[1].float() * 0.5 + self.group[2].float() * 0.25) / 1.75
+        torch.testing.assert_close(q, expected.bfloat16().expand_as(self.group))
+        torch.testing.assert_close(unchanged_weights, weights)
+        torch.testing.assert_close(result, candidates.unsqueeze(1))
+        self.assertEqual(coarse.call_args.kwargs["coarse_count"], 2048)
+        self.assertTrue(coarse.call_args.kwargs["is_modify_localwindow"])
+
+    def test_no_proposal_short_context_and_consumed_confidence_keep_original_queries(self):
+        long_keys = torch.tensor([8192])
+        torch.testing.assert_close(self.state.pool_query(self.group, self.query_ends, long_keys), self.group)
+        self.publish(torch.zeros(1, 3))
+        self.prepare(self.batch)
+        torch.testing.assert_close(self.state.pool_query(self.group, self.query_ends, torch.tensor([4098])), self.group)
+        torch.testing.assert_close(
+            self.state.pool_query(self.group, self.query_ends, torch.tensor([4099])),
+            self.group[:1].expand_as(self.group),
+        )
+        self.prepare(self.batch)
+        torch.testing.assert_close(self.state.pool_query(self.group, self.query_ends, long_keys), self.group)
+
+    def test_different_request_does_not_inherit_confidence(self):
+        self.publish(torch.zeros(1, 3))
+        self.prepare(self.make_batch(["new_request"], [0]))
+        torch.testing.assert_close(self.state.pool_query(self.group, self.query_ends, torch.tensor([8192])), self.group)
+
+    def test_each_request_keeps_its_confidence_after_reordering(self):
+        proposal_batch = self.make_batch(["a", "b"], [1, 3])
+        self.state.publish(torch.tensor([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]))
+        self.state.store_proposal(proposal_batch)
+        self.prepare(self.make_batch(["b", "a"], [3, 1]))
+        other = self.group + 48
+        queries = torch.cat((self.group, other), dim=0)
+        pooled = self.state.pool_query(queries, torch.tensor([4, 8]), torch.tensor([8192, 8192]))
+        expected = torch.cat((self.group.float().mean(0).bfloat16().expand_as(self.group), other[:1].expand_as(other)))
+        torch.testing.assert_close(pooled, expected)
+        torch.testing.assert_close(
+            self.state.pool_query(queries, torch.tensor([3, 8]), torch.tensor([8192, 8192])), queries
+        )
+
+    def test_partial_and_prefill_requests_keep_their_queries(self):
+        batch = self.make_batch(["partial", "prefill"], [0, 2])
+        self.state.publish(torch.zeros(2, 3))
+        self.state.store_proposal(batch)
+        batch.is_prefilling_np[1] = True
+        self.state.prepare_verification(batch, {"partial": [1, 2], "prefill": [1, 2, 3]})
+        queries = torch.cat((self.group, self.group), dim=0)
+        torch.testing.assert_close(
+            self.state.pool_query(queries, torch.tensor([4, 8]), torch.tensor([8192, 8192])), queries
+        )
 
 
 if __name__ == "__main__":

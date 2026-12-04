@@ -32,7 +32,7 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
@@ -75,9 +75,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.pivot_indexer import PivotDraftConfidence
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -199,6 +201,14 @@ class NPUModelRunner(GPUModelRunner):
                     "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
                     "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
                 )
+        self.pivot_draft_confidence = None
+        if self.ascend_config.pivot_config.use_draft_confidence:
+            spec = vllm_config.speculative_config
+            assert spec is not None and spec.num_speculative_tokens is not None
+            self.pivot_draft_confidence = PivotDraftConfidence(
+                get_cp_max_num_reqs(vllm_config), spec.num_speculative_tokens + 1, device
+            )
+            spec._pivot_draft_confidence = self.pivot_draft_confidence
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         # Adaptive verification uses this flag to apply FIA-specific query
@@ -445,7 +455,29 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
+        pivot_confidence = getattr(self, "pivot_draft_confidence", None)
+        relay_confidence = pivot_confidence is not None and state is not None and state.num_spec_tokens_to_schedule > 0
+        if relay_confidence:
+            pivot_confidence.proposal.zero_()
         output = super().sample_tokens(grammar_output)
+        if relay_confidence:
+            # Use the same batch and source ranks as draft-token synchronization.
+            batch = self.pcp_manager.global_batch if self.pcp_manager is not None else state.input_batch
+            proposal = pivot_confidence.proposal[: batch.num_reqs]
+            if self.is_last_pp_rank and self.pcp_manager is not None:
+                get_pcp_group().broadcast(proposal, src=0)
+            if self.pp_handler is not None:
+                # Keep confidence on the sampled-token communicator so it
+                # cannot interleave with PP hidden-state sends.
+                stream = torch.npu.current_stream()
+                broadcast_stream = self.pp_handler.broadcast_stream
+                broadcast_stream.wait_stream(stream)
+                with torch.npu.stream(broadcast_stream):
+                    torch.distributed.broadcast(
+                        proposal, src=self.pp_handler.last_rank, group=self.pp_handler.broadcast_group
+                    )
+                stream.wait_stream(broadcast_stream)
+            pivot_confidence.store_proposal(batch)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -862,6 +894,7 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            pivot_confidence = getattr(self, "pivot_draft_confidence", None)
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -875,6 +908,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if pivot_confidence is not None:
+                    pivot_confidence.weights.zero_()
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1283,6 +1318,12 @@ class NPUModelRunner(GPUModelRunner):
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+
+        pivot_confidence = getattr(self, "pivot_draft_confidence", None)
+        if pivot_confidence is not None:
+            # The PCP partition omits local draft counts. Match the scheduler's
+            # global draft list by ID and gather in final local batch order.
+            pivot_confidence.prepare_verification(input_batch, draft_tokens)
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)

@@ -357,11 +357,13 @@ llm = LLM(
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | Enable PIVOT for eligible batches. |
-| `mode` | str | `"refine"` | Use `"reuse"` for shared Top-2048 with per-query window updates or `"refine"` for per-query reranking of 4,096 candidates. |
+| `mode` | str | `"refine"` | Use `"reuse"` for shared Top-2048, `"refine"` for per-query reranking of 4,096 candidates, or `"mtp_weighted_reuse"` for Reuse with a confidence-weighted decode query. |
 | `enable_decode` | bool | `true` | Enable PIVOT for eligible grouped decode batches. |
 | `prefill_group_size` | int | `0` | Number of consecutive queries per prefill group. A value of 0 disables grouped prefill. Refine uses groups of 2–16, and Reuse uses groups of 1–16. |
 
 For example, pass `--additional-config '{"pivot_config":{"enabled":true,"mode":"refine","prefill_group_size":4}}'`.
+
+`mtp_weighted_reuse` requires DSpark with a trained, enabled confidence head. In each matching full-width verification group, the anchor has weight 1 and each draft query has its predicted acceptance probability as weight. Reuse takes the normalized weighted mean. PCP replicates the confidence from the draft-token source, and PP relays it from the last stage. Prefill and decode steps without matching confidence use ordinary Reuse. Layouts that require the native indexer, including PCP-sharded batches, keep that fallback.
 
 ### Example
 
