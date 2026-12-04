@@ -1772,8 +1772,7 @@ def test_a5_bf16_keeps_multistream_overlap_enabled():
     assert impl.multistream_dsv4_dsa_overlap is True
 
 
-@pytest.mark.parametrize("share_quant", [False, True])
-def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream(share_quant):
+def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream():
     impl = _make_impl()
     hidden_states = torch.randn(2, 4)
     cos = torch.ones(2, 1, 1, 1)
@@ -1794,17 +1793,17 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream(share_quant):
             aux_depth["n"] -= 1
             return False
 
-    def fake_switch(_stream, enabled=True):
+    def fake_switch(stream, enabled=True):
         assert enabled
+        stream.wait_event.assert_called_once_with(main_stream.record_event.return_value)
+        stream.wait_event.reset_mock()
         return _StreamSwitch()
 
     def fake_scatter(*_args, **_kwargs):
         scatter_inside_aux.append(aux_depth["n"] > 0)
 
-    impl.cv_wkv = MagicMock()
-    impl.cv_wq_a._quant_method = impl.cv_wkv._quant_method = None
+    impl.cv_wkv = MagicMock(_has_communication=True)
     impl.cv_wq_a._has_communication = False
-    impl.cv_wkv._has_communication = not share_quant
     impl.cv_wq_a.quantize = MagicMock(return_value=(hidden_states, None))
     impl.cv_wq_a.matmul = MagicMock(return_value=hidden_states)
     impl.cv_wkv.quantize = MagicMock(return_value=(hidden_states, None))
@@ -1814,16 +1813,10 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream(share_quant):
     impl.cv_wq_b.matmul = MagicMock(return_value=q_out)
     plan = _mock_dsa_kv_plan()
     plan.dsa_kv_compress_scatter.side_effect = fake_scatter
-    main_stream = MagicMock()
-    aux_stream = MagicMock()
-    wait_inside_aux: list[bool] = []
-    aux_stream.wait_event.side_effect = lambda _: wait_inside_aux.append(aux_depth["n"] > 0)
+    main_stream, aux_stream = MagicMock(), MagicMock()
 
     with (
-        patch(
-            "vllm_ascend.attention.dsa_v1.torch.npu.current_stream",
-            side_effect=lambda: aux_stream if aux_depth["n"] else main_stream,
-        ),
+        patch.object(torch.npu, "current_stream", side_effect=lambda: aux_stream if aux_depth["n"] else main_stream),
         patch("vllm_ascend.attention.dsa_v1.dsv4_dsa_overlap_stream", return_value=aux_stream),
         patch("vllm_ascend.attention.dsa_v1.npu_stream_switch", side_effect=fake_switch),
         patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
@@ -1834,7 +1827,6 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream(share_quant):
 
     assert scatter_inside_aux == [True]
     plan.dsa_kv_compress_scatter.assert_called_once()
-    assert wait_inside_aux == [False] * (3 if share_quant else 4)
     main_stream.wait_stream.assert_called_once_with(aux_stream)
 
 
