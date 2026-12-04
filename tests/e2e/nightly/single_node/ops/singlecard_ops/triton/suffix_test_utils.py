@@ -12,12 +12,7 @@ from vllm.platforms import current_platform
 if current_platform.device_type != "npu":
     pytest.skip("requires Ascend NPU", allow_module_level=True)
 
-# These tests instantiate the speculator without an NPUWorker.
-from vllm_ascend.patch.worker import patch_triton  # noqa: E402, F401
-from vllm_ascend.platform import NPUPlatform  # noqa: E402
 from vllm_ascend.worker.v2.spec_decode.suffix.speculator import AscendSuffixSpeculator  # noqa: E402
-
-NPUPlatform.register_triton_kernel_overrides()
 
 DEVICE = torch.device("npu")
 
