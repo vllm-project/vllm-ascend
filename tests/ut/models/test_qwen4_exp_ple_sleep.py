@@ -15,7 +15,10 @@ from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 
 def test_ple_offsets_buffer_registration():
-    cfg = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
 
     def fake_init(enabled):
         def _init(state, *_args):
