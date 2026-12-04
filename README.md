@@ -74,7 +74,7 @@ Whether you are a performance tuner looking to deploy vllm-ascend in production 
         - A2: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-910b-ubuntu22.04-py3.12`
         - A3: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-a3-ubuntu22.04-py3.12`
         - 950PR & 950DT: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-ubuntu22.04-py3.12`
-    - PyTorch == 2.13.0, TorchNPU == 2.13.0
+    - PyTorch == 2.13.0, TorchNPU == 2.13.0.post1
     - vLLM (the same version as vllm-ascend)
 
 ## Accessing Ascend NPU
