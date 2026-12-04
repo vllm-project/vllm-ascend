@@ -141,6 +141,10 @@ class HardwareCapability(Enum):
     # Register the FX graph rewrite that fuses q/k RMSNorm, RoPE and the weight-less
     # v RMSNorm into the SIMD ``split_qkv_rmsnorm_rope_vnorm`` Triton kernel.
     GRAPH_QKV_NORM_ROPE_FUSION = auto()
+    # Dispatch the Qwen2-VL vision encoder through the fused ``vit_qkv_rope``
+    # Triton kernel (QKV split + RoPE). Validated on Atlas A2 (910B) devices;
+    # profiles without this capability keep the upstream vision forward.
+    VIT_QKV_ROPE_FUSION = auto()
     # Let inplace_partial_rotary_mul negate sine internally; profiles without
     # this contract negate the sine input explicitly and pass negate_sin=False.
     INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN = auto()
@@ -440,6 +444,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             capabilities=_STANDARD_CAPABILITIES
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.VIT_QKV_ROPE_FUSION,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,

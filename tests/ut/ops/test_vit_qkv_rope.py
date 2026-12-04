@@ -82,7 +82,7 @@ def test_vit_qkv_rope_matches_reference(dtype, tol, seq, batch):
     init_device_properties_triton()
     qkv, cos, sin = _make_inputs(seq, batch, dtype, "npu")
 
-    q, k, v, gate = torch.ops.vllm.vit_qkv_rope(
+    q, k, v = torch.ops.vllm.vit_qkv_rope(
         qkv=qkv,
         cos=cos.contiguous(),
         sin=sin.contiguous(),
@@ -95,7 +95,6 @@ def test_vit_qkv_rope_matches_reference(dtype, tol, seq, batch):
     assert q.shape == rq.shape
     assert k.shape == rk.shape
     assert v.shape == rv.shape
-    assert gate.shape == (batch, seq, 0)
     assert (q.float() - rq.float()).abs().max().item() <= tol
     assert (k.float() - rk.float()).abs().max().item() <= tol
     assert (v.float() - rv.float()).abs().max().item() == 0.0
@@ -112,7 +111,7 @@ def test_fake_impl_output_shapes():
     seq, batch = 64, 2
     with FakeTensorMode():
         qkv, cos, sin = _make_inputs(seq, batch, torch.bfloat16, "cpu")
-        q, k, v, gate = torch.ops.vllm.vit_qkv_rope(
+        q, k, v = torch.ops.vllm.vit_qkv_rope(
             qkv=qkv,
             cos=cos,
             sin=sin,
@@ -123,7 +122,6 @@ def test_fake_impl_output_shapes():
     assert q.shape == (batch, seq, NUM_HEADS, HEAD_DIM)
     assert k.shape == (batch, seq, NUM_HEADS, HEAD_DIM)
     assert v.shape == (batch, seq, NUM_HEADS, HEAD_DIM)
-    assert gate.shape == (batch, seq, 0)
 
 
 class _RecordingKernel:
@@ -159,12 +157,10 @@ def test_kernel_launch_grid_and_token_partitioning(
     assert captured["grid"] == (exp_grid,)
     args = captured["args"]
     # Kernel signature: 11 tensor pointers, then the scalars under test.
-    num_tokens, front_core_num, front_each, tail_each, sequence, batch_arg = args[11:17]
+    num_tokens, front_core_num, front_each, tail_each, sequence, batch_arg = args[6:12]
     assert num_tokens == seq * batch
     assert front_core_num == exp_front
     assert front_each == exp_front_each
     assert tail_each == exp_tail_each
     assert sequence == seq
     assert batch_arg == batch
-    # RMSNorm/bias pointers are compiled out but must still be passed.
-    assert all(arg.shape == (1,) for arg in args[1:5])

@@ -30,6 +30,9 @@ The patch is fail-safe (no opt-in flag, matching the sibling
 ``split_qkv_rmsnorm_rope`` fused-kernel patches). The upstream forward
 runs unchanged when:
 
+* the device profile does not enable the fusion (``VIT_QKV_ROPE_FUSION``
+  is currently granted to the Atlas A2 / 910B family, where the kernel is
+  validated; other device families keep the upstream forward);
 * the Triton op is not registered (``HAS_TRITON`` is false on this build);
 * tensor parallelism is enabled -- the upstream ``split_qkv`` all-gathers the
   local shard across TP ranks, which the fused kernel does not do;
@@ -43,9 +46,10 @@ e.g. MinerU2.5-Pro, and dots.ocr).
 from __future__ import annotations
 
 import torch
-from einops import rearrange
 from vllm.logger import logger
 from vllm.model_executor.models.qwen2_vl import Qwen2VisionAttention
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _ORIGINAL_FORWARD = Qwen2VisionAttention.forward
 
@@ -53,13 +57,9 @@ _ORIGINAL_FORWARD = Qwen2VisionAttention.forward
 # module was not imported", instead of "the first vision forward did not run".
 logger.info("Qwen2-VL fused QKV+RoPE patch installed; it activates on the first vision forward.")
 
-_fused_op = None
-_resolved = False
-
 
 def _disable_fused_op(reason: object) -> None:
-    global _fused_op
-    _fused_op = None
+    Qwen2VisionAttention._fused_op = None
     logger.warning_once(
         "Qwen2-VL fused QKV+RoPE disabled, falling back to the upstream forward: %s",
         reason,
@@ -67,17 +67,25 @@ def _disable_fused_op(reason: object) -> None:
 
 
 def _get_fused_op():
-    global _fused_op, _resolved
-    if _resolved:
-        return _fused_op
-    _resolved = True
+    """Resolve the fused op once and cache it on the patched class.
+
+    The class attribute doubles as the resolved marker: the attribute is
+    absent until the first resolution attempt, and ``None`` afterwards
+    when the fused path was disabled (device profile, missing op, or a
+    first-call kernel exception).
+    """
+    if "_fused_op" in Qwen2VisionAttention.__dict__:
+        return Qwen2VisionAttention._fused_op
+    if not get_current_hardware_profile().supports(HardwareCapability.VIT_QKV_ROPE_FUSION):
+        _disable_fused_op("the current device profile does not enable VIT_QKV_ROPE_FUSION")
+        return None
     op = getattr(torch.ops.vllm, "vit_qkv_rope", None)
     if op is None:
         _disable_fused_op("torch.ops.vllm.vit_qkv_rope is not registered")
         return None
-    _fused_op = op
+    Qwen2VisionAttention._fused_op = op
     logger.info_once("Qwen2-VL fused QKV+RoPE is enabled.")
-    return _fused_op
+    return op
 
 
 def _fused_qwen2_vision_attention_forward(
@@ -97,7 +105,7 @@ def _fused_qwen2_vision_attention_forward(
     num_heads = self.num_attention_heads_per_partition
 
     try:
-        q, k, v, _ = op(
+        q, k, v = op(
             qkv=qkv,
             cos=rotary_pos_emb_cos.contiguous(),
             sin=rotary_pos_emb_sin.contiguous(),
@@ -116,7 +124,7 @@ def _fused_qwen2_vision_attention_forward(
         cu_seqlens=cu_seqlens,
         max_seqlen=max_seqlen,
     )
-    context_layer = rearrange(context_layer, "b s h d -> s b (h d)").contiguous()
+    context_layer = context_layer.transpose(0, 1).flatten(2)
     output, _ = self.proj(context_layer)
     return output
 

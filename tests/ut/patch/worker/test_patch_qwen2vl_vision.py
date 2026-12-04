@@ -38,9 +38,9 @@ class _StubAttention:
         self.qkv = Mock(return_value=(torch.zeros(SEQ, BATCH, 3 * HEADS * HEAD_DIM), None))
 
 
-def _patch_fused_op(monkeypatch, op):
-    monkeypatch.setattr(patch_qwen2vl_vision, "_fused_op", op)
-    monkeypatch.setattr(patch_qwen2vl_vision, "_resolved", True)
+def _resolve_fused_op(monkeypatch, op):
+    """Pretend the op was already resolved to ``op`` on the patched class."""
+    monkeypatch.setattr(Qwen2VisionAttention, "_fused_op", op, raising=False)
 
 
 def test_forward_is_replaced():
@@ -55,28 +55,49 @@ def test_original_forward_kept_for_fallback():
 
 def test_get_fused_op_returns_registered_op(monkeypatch):
     pytest.importorskip("vllm_ascend.ops.triton.linearnorm.vit_split_qkv_rope")
-    monkeypatch.setattr(patch_qwen2vl_vision, "_fused_op", None)
-    monkeypatch.setattr(patch_qwen2vl_vision, "_resolved", False)
+    monkeypatch.delattr(Qwen2VisionAttention, "_fused_op", raising=False)
     op = patch_qwen2vl_vision._get_fused_op()
     assert op is torch.ops.vllm.vit_qkv_rope
-    assert patch_qwen2vl_vision._resolved is True
-    assert patch_qwen2vl_vision._fused_op is op
+    assert Qwen2VisionAttention._fused_op is op
 
 
 def test_get_fused_op_returns_none_when_not_registered(monkeypatch):
     stub_torch = SimpleNamespace(ops=SimpleNamespace(vllm=SimpleNamespace()))
     monkeypatch.setattr(patch_qwen2vl_vision, "torch", stub_torch)
-    monkeypatch.setattr(patch_qwen2vl_vision, "_fused_op", None)
-    monkeypatch.setattr(patch_qwen2vl_vision, "_resolved", False)
+    monkeypatch.delattr(Qwen2VisionAttention, "_fused_op", raising=False)
     assert patch_qwen2vl_vision._get_fused_op() is None
-    assert patch_qwen2vl_vision._fused_op is None
+    assert Qwen2VisionAttention._fused_op is None
+
+
+def test_device_gate_disables_fused_op_without_launching(monkeypatch):
+    sentinel = object()
+    original = Mock(return_value=sentinel)
+    monkeypatch.setattr(patch_qwen2vl_vision, "_ORIGINAL_FORWARD", original)
+    fused_op = Mock()
+    monkeypatch.delattr(Qwen2VisionAttention, "_fused_op", raising=False)
+    stub_profile = SimpleNamespace(supports=lambda capability: False)
+    monkeypatch.setattr(patch_qwen2vl_vision, "get_current_hardware_profile", lambda: stub_profile)
+
+    out = patch_qwen2vl_vision._fused_qwen2_vision_attention_forward(_StubAttention(), "x", "cu", "cos", "sin", None)
+
+    assert out is sentinel
+    fused_op.assert_not_called()
+    original.assert_called_once()
+    assert Qwen2VisionAttention._fused_op is None
+
+
+def test_device_gate_allows_resolution_on_supported_profile(monkeypatch):
+    pytest.importorskip("vllm_ascend.ops.triton.linearnorm.vit_split_qkv_rope")
+    monkeypatch.delattr(Qwen2VisionAttention, "_fused_op", raising=False)
+    assert patch_qwen2vl_vision._get_fused_op() is torch.ops.vllm.vit_qkv_rope
+    assert Qwen2VisionAttention._fused_op is torch.ops.vllm.vit_qkv_rope
 
 
 def test_falls_back_when_fused_op_is_none(monkeypatch):
     sentinel = object()
     original = Mock(return_value=sentinel)
     monkeypatch.setattr(patch_qwen2vl_vision, "_ORIGINAL_FORWARD", original)
-    _patch_fused_op(monkeypatch, None)
+    _resolve_fused_op(monkeypatch, None)
 
     self = _StubAttention()
     out = patch_qwen2vl_vision._fused_qwen2_vision_attention_forward(self, "x", "cu", "cos", "sin", 7)
@@ -90,7 +111,7 @@ def test_falls_back_on_guard_conditions(monkeypatch, tp_size, head_dim):
     original = Mock(return_value=sentinel)
     monkeypatch.setattr(patch_qwen2vl_vision, "_ORIGINAL_FORWARD", original)
     fused_op = Mock()
-    _patch_fused_op(monkeypatch, fused_op)
+    _resolve_fused_op(monkeypatch, fused_op)
 
     self = _StubAttention(tp_size=tp_size, head_dim=head_dim)
     out = patch_qwen2vl_vision._fused_qwen2_vision_attention_forward(self, "x", "cu", "cos", "sin", None)
@@ -107,14 +128,14 @@ def test_kernel_exception_disables_fused_op_once(monkeypatch):
     def raising_op(**kwargs):
         raise RuntimeError("boom")
 
-    _patch_fused_op(monkeypatch, raising_op)
-    self = _StubAttention()
+    _resolve_fused_op(monkeypatch, raising_op)
 
+    self = _StubAttention()
     out = patch_qwen2vl_vision._fused_qwen2_vision_attention_forward(self, "x", "cu", "cos", "sin", None)
     assert out is sentinel
     original.assert_called_once()
-    # One-shot disable: the fused op is dropped after the first failure.
-    assert patch_qwen2vl_vision._fused_op is None
+    # One-shot disable: the fused op is dropped from the class after failure.
+    assert Qwen2VisionAttention._fused_op is None
 
     # Subsequent calls skip the fused path entirely and keep falling back.
     out = patch_qwen2vl_vision._fused_qwen2_vision_attention_forward(self, "x", "cu", "cos", "sin", None)
@@ -126,7 +147,6 @@ def test_fused_path_wires_qkv_outputs_into_attention(monkeypatch):
     q = torch.randn(BATCH, SEQ, HEADS, HEAD_DIM)
     k = torch.randn(BATCH, SEQ, HEADS, HEAD_DIM)
     v = torch.randn(BATCH, SEQ, HEADS, HEAD_DIM)
-    gate = torch.empty(BATCH, SEQ, 0)
     cos = torch.randn(SEQ, HEAD_DIM // 2)
     sin = torch.randn(SEQ, HEAD_DIM // 2)
 
@@ -137,7 +157,7 @@ def test_fused_path_wires_qkv_outputs_into_attention(monkeypatch):
         assert kwargs["head_size"] == HEAD_DIM
         assert kwargs["cos"].shape == cos.shape
         assert kwargs["sin"].shape == sin.shape
-        return q, k, v, gate
+        return q, k, v
 
     context = torch.randn(BATCH, SEQ, HEADS, HEAD_DIM)
     attn = Mock(return_value=context)
@@ -152,7 +172,7 @@ def test_fused_path_wires_qkv_outputs_into_attention(monkeypatch):
         hidden_size_per_attention_head=HEAD_DIM,
         num_attention_heads_per_partition=HEADS,
     )
-    _patch_fused_op(monkeypatch, fake_op)
+    _resolve_fused_op(monkeypatch, fake_op)
 
     out = patch_qwen2vl_vision._fused_qwen2_vision_attention_forward(
         self, torch.randn(SEQ, BATCH, 4), "cu", cos, sin, None

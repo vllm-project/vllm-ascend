@@ -15,19 +15,16 @@
 # limitations under the License.
 #
 
-"""QKV split + optional RMSNorm + RoPE, registered as ``torch.ops.vllm.vit_qkv_rope``.
+"""QKV split + RoPE in one pass, registered as ``torch.ops.vllm.vit_qkv_rope``.
 
-The kernel body is ported verbatim from
-``fae_ops.triton.src.split_qkv_rmsnorm_rope``; nothing is specialised away.
-RMSNorm (Q/K), bias, gate and partial RoPE all stay in the kernel as the
-original ``use_qk_norm`` / ``has_bias`` / ``gate_size`` / ``IS_PARTIAL_ROPE``
-constexpr branches.
+The kernel body is adapted from ``fae_ops.triton.src.split_qkv_rmsnorm_rope``
+with the RMSNorm, bias, gate and partial-RoPE branches removed: the Qwen2-VL
+vision encoder has no Q/K normalization and no gate, its projection bias is
+already applied inside the ``qkv`` linear, and it always uses full-width
+NeoX-half RoPE, so those branches would be dead code here.
 
-The Qwen2-VL vision encoder has **no** Q/K normalization, so this wrapper calls
-the kernel with ``use_qk_norm=False``, ``has_bias=False``, ``has_gate=False``
-and full RoPE. The name therefore keeps the ViT-specific ``vit_qkv_rope``: the
-RMSNorm capability exists in the kernel, it is simply not enabled for this
-model.
+The Qwen2-VL vision encoder has ``embed_dim=1280`` with 16 heads, so the
+attention head dimension is even and ``rope_dim == head_size``.
 """
 
 import torch
@@ -41,9 +38,9 @@ try:
         insert_slice,
     )
 except ImportError:  # pragma: no cover - only when Triton is unavailable
-    extract_slice = None
-    insert_slice = None
-    get_vectorcore_num = None
+    extract_slice = None  # type: ignore[assignment]
+    insert_slice = None  # type: ignore[assignment]
+    get_vectorcore_num = None  # type: ignore[assignment]
 
 _DEFAULT_CORES = 40
 
@@ -58,20 +55,22 @@ def _core_num() -> int:
 
 
 @triton.jit(
-    do_not_specialize=["num_tokens", "front_core_num", "num_tokens_each_front_core", "num_tokens_each_tail_core"]
+    do_not_specialize=[
+        "num_tokens",
+        "front_core_num",
+        "num_tokens_each_front_core",
+        "num_tokens_each_tail_core",
+        "sequence",
+        "batch",
+    ]
 )
 def vit_qkv_rope_kernel(
     in_qkv_ptr: torch.Tensor,
-    q_weight_ptr: torch.Tensor,
-    q_bias_ptr: torch.Tensor,
-    k_weight_ptr: torch.Tensor,
-    k_bias_ptr: torch.Tensor,
     cos_ptr: torch.Tensor,
     sin_ptr: torch.Tensor,
     out_q_ptr: torch.Tensor,
     out_k_ptr: torch.Tensor,
     out_v_ptr: torch.Tensor,
-    out_gate_ptr: torch.Tensor,
     num_tokens,
     front_core_num,
     num_tokens_each_front_core,
@@ -83,13 +82,8 @@ def vit_qkv_rope_kernel(
     head_size: tl.constexpr,
     q_size: tl.constexpr,
     kv_size: tl.constexpr,
-    eps: tl.constexpr,
-    has_bias: tl.constexpr,
     rope_dim: tl.constexpr,
     half_rope_dim: tl.constexpr,
-    IS_PARTIAL_ROPE: tl.constexpr,
-    gate_size: tl.constexpr,
-    use_qk_norm: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
 
@@ -103,49 +97,19 @@ def vit_qkv_rope_kernel(
             num_tokens_each_front_core * front_core_num + (block_idx - front_core_num) * num_tokens_each_tail_core
         )
 
-    if use_qk_norm:
-        q_rmsnorm_weight = tl.load(q_weight_ptr + tl.arange(0, head_size))
-        k_rmsnorm_weight = tl.load(k_weight_ptr + tl.arange(0, head_size))
-
-    if has_bias:
-        q_bias = tl.load(q_bias_ptr + tl.arange(0, head_size))
-        k_bias = tl.load(k_bias_ptr + tl.arange(0, head_size))
-
     for index in tl.range(loop_num):
         ## load ##
         # q
-        in_q_offset = in_qkv_ptr + (block_offset + index) * (q_size + gate_size + 2 * kv_size)
-        if gate_size > 0:
-            in_q_gate_tensor = (
-                tl.load(in_q_offset + tl.arange(0, q_size + gate_size))
-                .to(tl.float32)
-                .reshape(num_q_heads, head_size * 2)
-            )
-            in_q_tensor = extract_slice(
-                in_q_gate_tensor,
-                offsets=(0, 0),
-                sizes=(num_q_heads, head_size),
-                strides=(1, 1),
-            )
-            in_gate_tensor = extract_slice(
-                in_q_gate_tensor,
-                offsets=(0, head_size),
-                sizes=(num_q_heads, head_size),
-                strides=(1, 1),
-            ).reshape(q_size)
-        else:
-            in_q_tensor = tl.load(in_q_offset + tl.arange(0, q_size)).to(tl.float32).reshape(num_q_heads, head_size)
-
+        in_q_offset = in_qkv_ptr + (block_offset + index) * (q_size + 2 * kv_size)
+        in_q_tensor = tl.load(in_q_offset + tl.arange(0, q_size)).to(tl.float32).reshape(num_q_heads, head_size)
         # k
-        in_k_offset = in_q_offset + q_size + gate_size
+        in_k_offset = in_q_offset + q_size
         in_k_tensor = tl.load(in_k_offset + tl.arange(0, kv_size)).to(tl.float32).reshape(num_kv_heads, head_size)
         # v
         in_v_offset = in_k_offset + kv_size
         in_v_tensor = tl.load(in_v_offset + tl.arange(0, kv_size))
 
-        # cos, sin - standard RoPE: separate pointers
-        # cos layout: [seq_len, half_rope_dim], sin layout: [seq_len, half_rope_dim]
-        # Indexed by sequence position (shared across batch)
+        # cos, sin: [seq_len, half_rope_dim] indexed by sequence position (shared across batch)
         global_id = block_offset + index
         sid = global_id // batch
         bid = global_id % batch
@@ -164,30 +128,10 @@ def vit_qkv_rope_kernel(
         sin_tensor = tl.broadcast_to(sin_tensor, (2, half_rope_dim)).reshape(1, rope_dim)
 
         ## compute ##
+        q_normalized = in_q_tensor
+        k_normalized = in_k_tensor
 
-        if use_qk_norm:
-            # q-rmsnorm
-            squares = in_q_tensor * in_q_tensor
-            variances = tl.sum(squares, axis=1) / head_size
-            reciprocal_std = (1 / tl.sqrt(variances + eps)).reshape(num_q_heads, 1)
-            q_normalized = in_q_tensor * reciprocal_std
-            q_normalized = q_normalized * q_rmsnorm_weight
-            if has_bias:
-                q_normalized = q_normalized + q_bias
-
-            # k-rmsnorm
-            squares = in_k_tensor * in_k_tensor
-            variances = tl.sum(squares, axis=1) / head_size
-            reciprocal_std = (1 / tl.sqrt(variances + eps)).reshape(num_kv_heads, 1)
-            k_normalized = in_k_tensor * reciprocal_std
-            k_normalized = k_normalized * k_rmsnorm_weight
-            if has_bias:
-                k_normalized = k_normalized + k_bias
-        else:
-            q_normalized = in_q_tensor
-            k_normalized = in_k_tensor
-
-        # q-rope (Neox-style: split into halves, rotate, apply cos/sin)
+        # q-rope (NeoX-half style: split into halves, rotate, apply cos/sin)
         x1 = extract_slice(
             q_normalized,
             offsets=(0, 0),
@@ -215,16 +159,7 @@ def vit_qkv_rope_kernel(
             sizes=(num_q_heads, half_rope_dim),
             strides=(1, 1),
         )
-        if IS_PARTIAL_ROPE:
-            orig_qk = extract_slice(
-                q_normalized,
-                offsets=(0, 0),
-                sizes=(num_q_heads, rope_dim),
-                strides=(1, 1),
-            )
-        else:
-            orig_qk = q_normalized
-        roped_q = cat_x * sin_tensor + orig_qk * cos_tensor
+        roped_q = cat_x * sin_tensor + q_normalized * cos_tensor
 
         # k-rope
         y1 = extract_slice(
@@ -254,36 +189,12 @@ def vit_qkv_rope_kernel(
             sizes=(num_kv_heads, half_rope_dim),
             strides=(1, 1),
         )
-        if IS_PARTIAL_ROPE:
-            orig_qk = extract_slice(
-                k_normalized,
-                offsets=(0, 0),
-                sizes=(num_kv_heads, rope_dim),
-                strides=(1, 1),
-            )
-        else:
-            orig_qk = k_normalized
-        roped_k = cat_y * sin_tensor + orig_qk * cos_tensor
+        roped_k = cat_y * sin_tensor + k_normalized * cos_tensor
 
-        if IS_PARTIAL_ROPE:
-            q_normalized = insert_slice(
-                q_normalized,
-                roped_q,
-                offsets=(0, 0),
-                sizes=(num_q_heads, rope_dim),
-                strides=(1, 1),
-            )
-            k_normalized = insert_slice(
-                k_normalized,
-                roped_k,
-                offsets=(0, 0),
-                sizes=(num_kv_heads, rope_dim),
-                strides=(1, 1),
-            )
-        else:
-            q_normalized = roped_q
-            k_normalized = roped_k
+        q_normalized = roped_q
+        k_normalized = roped_k
 
+        ## store ##
         out_q_offset = out_q_ptr + (bid * sequence + sid) * q_size
         out_k_offset = out_k_ptr + (bid * sequence + sid) * kv_size
         out_v_offset = out_v_ptr + (bid * sequence + sid) * kv_size
@@ -291,10 +202,6 @@ def vit_qkv_rope_kernel(
         tl.store(out_q_offset + tl.arange(0, q_size), q_normalized.reshape(q_size))
         tl.store(out_k_offset + tl.arange(0, kv_size), k_normalized.reshape(kv_size))
         tl.store(out_v_offset + tl.arange(0, kv_size), in_v_tensor)
-
-        if gate_size > 0:
-            out_gate_offset = out_gate_ptr + (bid * sequence + sid) * gate_size
-            tl.store(out_gate_offset + tl.arange(0, gate_size), in_gate_tensor)
 
 
 def vit_qkv_rope(
@@ -304,8 +211,8 @@ def vit_qkv_rope(
     num_q_heads: int,
     num_kv_heads: int,
     head_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused QKV split + (optional) RMSNorm + RoPE, ViT configuration.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused QKV split + RoPE for the Qwen2-VL vision encoder.
 
     Args:
         qkv: ``[sequence, batch, num_q_heads*head_size + 2*num_kv_heads*head_size]``.
@@ -313,9 +220,7 @@ def vit_qkv_rope(
         sin: ``[sequence, head_size // 2]``.
 
     Returns:
-        ``q``, ``k``, ``v`` shaped ``[batch, sequence, heads, head_size]`` and an
-        empty gate tensor. RMSNorm, bias and gate are compiled out because the
-        vision encoder has none of them.
+        ``q``, ``k``, ``v`` shaped ``[batch, sequence, heads, head_size]``.
     """
     core_num = _core_num()
 
@@ -327,10 +232,7 @@ def vit_qkv_rope(
 
     num_tokens = sequence * batch
 
-    gate_size = 0
-
     rope_dim = head_size
-    IS_PARTIAL_ROPE = False
 
     # When tokens do not divide evenly across cores, the front cores take one extra token each.
     front_core_num = core_num
@@ -348,32 +250,19 @@ def vit_qkv_rope(
     q_output = torch.empty(batch, sequence, num_q_heads, head_size, device=qkv.device, dtype=qkv.dtype)
     k_output = torch.empty(batch, sequence, num_kv_heads, head_size, device=qkv.device, dtype=qkv.dtype)
     v_output = torch.empty(batch, sequence, num_kv_heads, head_size, device=qkv.device, dtype=qkv.dtype)
-    gate_output = torch.empty(batch, sequence, gate_size, device=qkv.device, dtype=qkv.dtype)
 
     total_core = front_core_num + tail_core_num
     block_dim = core_num
     if total_core < core_num:
         block_dim = total_core
 
-    has_bias = False
-    use_qk_norm = False
-
-    # The RMSNorm / bias pointers are unused (compiled out), but the kernel
-    # signature still expects tensors.
-    dummy = torch.empty(1, device=qkv.device, dtype=qkv.dtype)
-
     vit_qkv_rope_kernel[(block_dim,)](
         qkv,
-        dummy,
-        dummy,
-        dummy,
-        dummy,
         cos,
         sin,
         q_output,
         k_output,
         v_output,
-        gate_output,
         num_tokens,
         front_core_num,
         num_tokens_each_front_core,
@@ -385,16 +274,11 @@ def vit_qkv_rope(
         head_size,
         q_size,
         kv_size,
-        1e-6,
-        has_bias,
         rope_dim,
         rope_dim // 2,
-        IS_PARTIAL_ROPE,
-        gate_size,
-        use_qk_norm,
     )
 
-    return q_output, k_output, v_output, gate_output
+    return q_output, k_output, v_output
 
 
 def vit_qkv_rope_fake(
@@ -404,14 +288,13 @@ def vit_qkv_rope_fake(
     num_q_heads: int,
     num_kv_heads: int,
     head_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     sequence = qkv.shape[0]
     batch = qkv.shape[1]
     q_output = torch.empty(batch, sequence, num_q_heads, head_size, device=qkv.device, dtype=qkv.dtype)
     k_output = torch.empty(batch, sequence, num_kv_heads, head_size, device=qkv.device, dtype=qkv.dtype)
     v_output = torch.empty(batch, sequence, num_kv_heads, head_size, device=qkv.device, dtype=qkv.dtype)
-    gate_output = torch.empty(batch, sequence, 0, device=qkv.device, dtype=qkv.dtype)
-    return q_output, k_output, v_output, gate_output
+    return q_output, k_output, v_output
 
 
 direct_register_custom_op(
