@@ -12,7 +12,6 @@ import contextlib
 import json
 import os
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -595,7 +594,8 @@ def test_shared_listener_and_worker_restart(running_proxy):
         for child in psutil.Process(process.pid).children():
             with contextlib.suppress(psutil.NoSuchProcess):
                 result.extend(
-                    child for conn in child.net_connections(kind="tcp")
+                    child
+                    for conn in child.net_connections(kind="tcp")
                     if conn.status == "LISTEN" and conn.laddr.port == port
                 )
         return result
