@@ -469,7 +469,6 @@ class TestMooncakeHybrid(unittest.TestCase):
                 use_hybrid=True,
                 grouped_block_size=scheduler.grouped_block_size,
             )
-        scheduler.layerwise_max_transfer_blocks = 1
         scheduler.store_scheduler = MagicMock()
         scheduler.cache_coordinator = MagicMock()
 
