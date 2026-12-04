@@ -19,9 +19,9 @@ from typing import Any
 import regex as re
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, get_tp_group, tensor_model_parallel_all_gather
-from vllm.logger import logger
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.model_executor.models.config import _strip_qwen4_exp_mrope
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
@@ -33,7 +33,6 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 from vllm_ascend.ops.triton.qwen4_exp import mtp_embedding as _mtp_embedding  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import mtp_sampling as _mtp_sampling  # noqa: F401
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
@@ -50,7 +49,14 @@ def _mtp_entry_all_to_all_comm(recv_buf: torch.Tensor, send_buf: torch.Tensor) -
 
 def _mtp_entry_all_to_all_impl(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
     num_tokens, hc_count, local_hidden = local_combined.shape
-    chunk = num_tokens // tp_size
+    if num_tokens == 0:
+        return local_combined.new_empty((0, hc_count * tp_size * local_hidden))
+    # Graph replay can run the traced collective with an unaligned token count.
+    # Pad inside the custom op, matching the token layout of sp_shard.
+    sp_pad = (-num_tokens) % tp_size
+    if sp_pad:
+        local_combined = F.pad(local_combined, (0, 0, 0, 0, 0, sp_pad))
+    chunk = (num_tokens + sp_pad) // tp_size
     send_buf = local_combined.contiguous().view(tp_size, chunk, hc_count, local_hidden)
     recv_buf = torch.empty_like(send_buf)
     _mtp_entry_all_to_all_comm(recv_buf, send_buf)
@@ -60,7 +66,7 @@ def _mtp_entry_all_to_all_impl(local_combined: torch.Tensor, tp_size: int) -> to
 def _mtp_entry_all_to_all_fake(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
     num_tokens, hc_count, local_hidden = local_combined.shape
     return torch.empty(
-        (num_tokens // tp_size, hc_count * tp_size * local_hidden),
+        ((num_tokens + tp_size - 1) // tp_size, hc_count * tp_size * local_hidden),
         dtype=local_combined.dtype,
         device=local_combined.device,
     )
@@ -72,39 +78,6 @@ direct_register_custom_op(
     fake_impl=_mtp_entry_all_to_all_fake,
     mutates_args=[],
 )
-
-
-def prepare_qwen4_exp_mtp_entry_nz(model: torch.nn.Module) -> int:
-    """Convert eligible BF16/FP16 MTP entry linear weights to FRACTAL_NZ in place."""
-    if not use_fused_mtp_entry():
-        return 0
-    predictor = getattr(model, "model", model)
-    converted = 0
-    for attr in ("fc_embedding", "fc_hidden"):
-        linear = getattr(predictor, attr, None)
-        weight = getattr(linear, "weight", None)
-        if (
-            not isinstance(weight, torch.Tensor)
-            or weight.device.type != "npu"
-            or weight.dtype not in (torch.bfloat16, torch.float16)
-            or weight.ndim != 2
-            or any(dim <= 0 or dim % 16 != 0 for dim in weight.shape)
-        ):
-            continue
-        import torch_npu
-
-        if torch_npu.get_npu_format(weight.data) == ACL_FORMAT_FRACTAL_NZ:
-            continue
-        try:
-            nz_weight = torch_npu.npu_format_cast(weight.detach().contiguous(), ACL_FORMAT_FRACTAL_NZ)
-        except RuntimeError as exc:
-            logger.warning_once("Qwen4Exp MTP %s FRACTAL_NZ conversion skipped: %s", attr, exc)
-            continue
-        if torch_npu.get_npu_format(nz_weight) != ACL_FORMAT_FRACTAL_NZ:
-            continue
-        weight.data = nz_weight
-        converted += 1
-    return converted
 
 
 def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
@@ -305,11 +278,8 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             return torch.ops.vllm.all_reduce(output_parallel, embed.output_reduce_group.unique_name)
         return super().embed_input_ids(input_ids)
 
-    def _can_fuse_entry_all_to_all(self, num_tokens: int) -> bool:
+    def _can_fuse_entry_all_to_all(self) -> bool:
         if not self._can_fuse_entry_all_gather():
-            return False
-        tp_size = int(getattr(self.fc_embedding, "tp_size", 1))
-        if num_tokens <= 0 or num_tokens % tp_size != 0:
             return False
         tp_group = get_tp_group()
         return getattr(tp_group, "device_group", None) is not None
@@ -374,7 +344,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             if inputs_embeds is None:
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
-            use_entry_a2a = self.use_hc_sequence_parallel and self._can_fuse_entry_all_to_all(hidden_states.shape[0])
+            use_entry_a2a = self.use_hc_sequence_parallel and self._can_fuse_entry_all_to_all()
             hidden_states = self._forward_entry_projections(
                 inputs_embeds,
                 hidden_states,
@@ -424,6 +394,8 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
 
     def process_weights_after_loading(self) -> None:
+        # Keep entry projection weights in ND so both FP16 and BF16 use the
+        # baseline matmul path at decode shapes such as M=80.
         from .hc_fused import prepare_model_textgr_weights
 
         parent_hook = getattr(super(), "process_weights_after_loading", None)
@@ -431,7 +403,6 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
             parent_hook()
         prepare_model_textgr_weights(self)
         prepare_qwen4_exp_lm_head_nz(self)
-        prepare_qwen4_exp_mtp_entry_nz(self)
 
     @property
     def prefers_local_argmax_reduction(self) -> bool:

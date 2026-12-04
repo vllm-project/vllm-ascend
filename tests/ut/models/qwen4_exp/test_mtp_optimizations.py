@@ -139,6 +139,27 @@ def test_lm_head_nz_skips_tied_and_disabled(monkeypatch):
     assert not model.prepare_qwen4_exp_lm_head_nz(None)
 
 
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_mtp_argmax_pairs_match_ascend_nonfinite_and_signed_zero_order(tp_size):
+    from vllm_ascend.ops.triton.qwen4_exp.mtp_sampling import (
+        pack_local_argmax_pair,
+        reduce_tp_argmax_pairs,
+    )
+
+    # These are already-selected local maxima, one per shard. The expected
+    # ordering is the full-vocabulary Ascend ArgMax ordering for BF16 logits.
+    first = torch.tensor([float("nan"), 1.0, float("nan"), -0.0, 0.0, -0.0, 3.0])
+    second = torch.tensor([float("inf"), float("nan"), float("nan"), 0.0, -0.0, -0.0, 3.0])
+    shards = [first, second, *[torch.full_like(first, -float("inf")) for _ in range(tp_size - 2)]]
+    local_indices = torch.zeros(first.shape[0], dtype=torch.int64)
+    pairs = torch.cat(
+        [pack_local_argmax_pair(scores[:, None].bfloat16(), local_indices, rank) for rank, scores in enumerate(shards)]
+    )
+
+    expected = torch.tensor([0, 1, 0, 1, 0, 0, 0])
+    assert torch.equal(reduce_tp_argmax_pairs(pairs, tp_size), expected)
+
+
 # ---------------------------------------------------------------------------
 # Item 6a & 6b: Step/MTP Metadata Triton Kernels + MTP Single-AllGather Entry
 # ---------------------------------------------------------------------------
@@ -551,10 +572,11 @@ def test_fused_vocab_parallel_embedding_lookup_matches_standard(tp_size: int):
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_mtp_entry_all_to_all_matches_all_gather_plus_sp_shard(monkeypatch, tp_size: int):
+@pytest.mark.parametrize("rows", [1, 5, 8])
+def test_mtp_entry_all_to_all_matches_all_gather_plus_sp_shard(monkeypatch, tp_size: int, rows: int):
     from vllm_ascend.models.qwen4_exp import mtp
 
-    rows, hc, width = 8, 4, 32
+    hc, width = 4, 32
     local_w = width // tp_size
     torch.manual_seed(99 + tp_size)
     emb = torch.randn((rows, width), dtype=torch.bfloat16)
@@ -572,7 +594,10 @@ def test_mtp_entry_all_to_all_matches_all_gather_plus_sp_shard(monkeypatch, tp_s
     hid_shards = [F.linear(norm_hid(hidden).reshape(-1, width), w) for w in hid_weights]
     local_sums = [e.unsqueeze(1) + h.reshape(rows, hc, -1) for e, h in zip(emb_shards, hid_shards)]
     full_expected = torch.cat(local_sums, dim=-1).flatten(-2)
-    chunk = rows // tp_size
+    pad = (-rows) % tp_size
+    full_expected = F.pad(full_expected, (0, 0, 0, pad))
+    chunks = [F.pad(shard, (0, 0, 0, 0, 0, pad)).reshape(tp_size, -1, hc, local_w) for shard in local_sums]
+    chunk = (rows + pad) // tp_size
 
     class Column:
         gather_output = True
@@ -586,9 +611,9 @@ def test_mtp_entry_all_to_all_matches_all_gather_plus_sp_shard(monkeypatch, tp_s
     for rank in range(tp_size):
 
         def fake_a2a(recv_buf, send_buf, rank=rank):
-            assert torch.equal(send_buf, local_sums[rank].contiguous().view(tp_size, chunk, hc, local_w))
-            for src in range(tp_size):
-                recv_buf[src].copy_(local_sums[src].contiguous().view(tp_size, chunk, hc, local_w)[rank])
+            assert torch.equal(send_buf, chunks[rank])
+            for src, shard in enumerate(chunks):
+                recv_buf[src].copy_(shard[rank])
 
         monkeypatch.setattr(mtp, "_mtp_entry_all_to_all_comm", fake_a2a)
         monkeypatch.setattr(mtp, "get_tp_group", lambda: SimpleNamespace(device_group=object()))
@@ -602,23 +627,29 @@ def test_mtp_entry_all_to_all_matches_all_gather_plus_sp_shard(monkeypatch, tp_s
         predictor.fc_hidden = Column(hid_weights[rank])
         predictor._fuse_mtp_entry = True
 
-        assert predictor._can_fuse_entry_all_to_all(rows)
-        assert not predictor._can_fuse_entry_all_to_all(rows + 1)
+        assert predictor._can_fuse_entry_all_to_all()
         actual = predictor._forward_entry_projections(emb, hidden, shard_for_hc_sp=True)
         expected_shard = full_expected[rank * chunk : (rank + 1) * chunk]
         assert torch.equal(actual, expected_shard)
 
 
-def test_mtp_entry_nz_skips_when_disabled_or_cpu(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import mtp
+def test_mtp_load_hook_preserves_entry_weights(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import hc_fused, mtp
 
-    dummy = SimpleNamespace(
-        model=SimpleNamespace(
-            fc_embedding=SimpleNamespace(weight=torch.randn((32, 32), dtype=torch.bfloat16)),
-            fc_hidden=SimpleNamespace(weight=torch.randn((32, 32), dtype=torch.bfloat16)),
-        )
-    )
-    monkeypatch.setattr(mtp, "use_fused_mtp_entry", lambda: False)
-    assert mtp.prepare_qwen4_exp_mtp_entry_nz(dummy) == 0
-    monkeypatch.setattr(mtp, "use_fused_mtp_entry", lambda: True)
-    assert mtp.prepare_qwen4_exp_mtp_entry_nz(dummy) == 0
+    wrapper = mtp.AscendQwen4ExpMTP.__new__(mtp.AscendQwen4ExpMTP)
+    nn.Module.__init__(wrapper)
+    fc_embedding = nn.Linear(32, 32, bias=False, dtype=torch.float16)
+    fc_hidden = nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+    wrapper.model = SimpleNamespace(fc_embedding=fc_embedding, fc_hidden=fc_hidden)
+    entry_weights = (fc_embedding.weight, fc_hidden.weight)
+    hooks = Mock()
+    monkeypatch.setattr(mtp.upstream_mtp.Qwen4ExpMTP, "process_weights_after_loading", hooks.parent, raising=False)
+    monkeypatch.setattr(hc_fused, "prepare_model_textgr_weights", hooks.hc)
+    monkeypatch.setattr(mtp, "prepare_qwen4_exp_lm_head_nz", hooks.lm_head)
+
+    wrapper.process_weights_after_loading()
+
+    assert fc_embedding.weight is entry_weights[0]
+    assert fc_hidden.weight is entry_weights[1]
+    for hook in (hooks.parent, hooks.hc, hooks.lm_head):
+        hook.assert_called_once()

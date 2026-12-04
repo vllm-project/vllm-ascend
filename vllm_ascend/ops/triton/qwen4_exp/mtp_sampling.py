@@ -8,19 +8,15 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
-_NEG_INF_ORDERED_KEY = -2139095041  # float32(-inf) (0xFF800000) ^ 0x7FFFFFFF
+_NAN_ORDERED_KEY = 0x7FFFFFFF
 
 
 def _float32_to_ordered_int32_torch(vals: torch.Tensor) -> torch.Tensor:
-    """Bijectively map IEEE-754 float32 values to signed int32 preserving numeric order."""
-    f32 = vals.to(torch.float32).contiguous()
-    is_nan = torch.isnan(f32)
-    bits = f32.view(torch.int32)
-    # Normalize -0.0 (0x80000000 == -2147483648) to +0.0 (0) in integer bits
-    # so CPU/NPU FTZ mode never flushes subnormal floats during +0.0 arithmetic.
-    bits = torch.where(bits == -2147483648, torch.zeros_like(bits), bits)
+    """Encode Ascend ArgMax ordering, including NaNs and signed zero."""
+    bits = vals.to(torch.float32).contiguous().view(torch.int32)
+    is_nan = torch.bitwise_and(bits, 0x7FFFFFFF) > 0x7F800000
     ordered = torch.where(bits < 0, torch.bitwise_xor(bits, 0x7FFFFFFF), bits)
-    return torch.where(is_nan, torch.full_like(ordered, _NEG_INF_ORDERED_KEY), ordered)
+    return torch.where(is_nan, torch.full_like(ordered, _NAN_ORDERED_KEY), ordered)
 
 
 @triton.jit(do_not_specialize=["rows", "vocab_start"])
@@ -32,7 +28,7 @@ def _pack_local_argmax_pair_kernel(
     logits_stride_1,
     rows,
     vocab_start,
-    NEG_INF_KEY: tl.constexpr,
+    NAN_KEY: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -41,11 +37,12 @@ def _pack_local_argmax_pair_kernel(
     local_idx = tl.load(indices_ptr + row, mask=mask, other=0).to(tl.int32)
     offset = row.to(tl.int64) * logits_stride_0 + local_idx.to(tl.int64) * logits_stride_1
     val = tl.load(logits_ptr + offset, mask=mask, other=0.0).to(tl.float32)
-    is_nan = val != val
     bits = val.to(tl.int32, bitcast=True)
-    bits = tl.where(bits == -2147483648, 0, bits)
+    # Match the full-vocabulary Ascend ArgMax. NaNs precede all numbers and
+    # +0.0 ranks ahead of -0.0. Equal keys keep the first shard during reduction.
+    is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
     ordered_key = tl.where(bits < 0, bits ^ 2147483647, bits)
-    ordered_key = tl.where(is_nan, NEG_INF_KEY, ordered_key)
+    ordered_key = tl.where(is_nan, NAN_KEY, ordered_key)
     global_idx = local_idx + vocab_start
     tl.store(out_pair_ptr + row * 2, ordered_key, mask=mask)
     tl.store(out_pair_ptr + row * 2 + 1, global_idx, mask=mask)
@@ -94,7 +91,7 @@ def pack_local_argmax_pair(
             logits.stride(1),
             rows,
             int(vocab_start),
-            NEG_INF_KEY=_NEG_INF_ORDERED_KEY,
+            NAN_KEY=_NAN_ORDERED_KEY,
             BLOCK_M=block_m,
             num_warps=1,
         )
