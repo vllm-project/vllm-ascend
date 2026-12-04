@@ -197,52 +197,6 @@ class TestNPUWorker(TestBase):
         self.assertEqual(scale(256), 0)
         transfer.has_connector.assert_called_with("AscendStoreConnector")
 
-    def test_hisparse_pd_reserves_indexer_staging_outside_kv_budget(self):
-        from vllm.config import KVTransferConfig
-
-        from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-        from vllm_ascend.worker.worker import NPUWorker
-
-        worker = NPUWorker.__new__(NPUWorker)
-        budget = 64 * 1024**2
-        staging_reserve = 36 * 1024**2
-        for role, c8, push in (
-            ("kv_consumer", True, False),
-            ("kv_producer", True, False),
-            ("kv_consumer", False, False),
-            ("kv_consumer", True, True),
-        ):
-            with self.subTest(role=role, c8=c8, push=push):
-                spec = AscendSFAIndexerCacheSpec(
-                    block_size=128,
-                    num_kv_heads=1,
-                    head_size=128,
-                    dtype=torch.float8_e4m3fn,
-                    scale_dim=int(c8),
-                    scale_dtype=torch.float32,
-                    cache_sparse_li_c8=c8,
-                )
-                transfer = KVTransferConfig(
-                    kv_connector="MultiConnector",
-                    kv_role=role,
-                    kv_connector_extra_config={
-                        "connectors": [
-                            {"kv_connector": "HiSparseConnector", "kv_role": role},
-                            {
-                                "kv_connector": "MooncakeConnectorV2",
-                                "kv_role": role,
-                                "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": push},
-                            },
-                        ]
-                    },
-                )
-                worker.vllm_config = SimpleNamespace(
-                    attention_config=SimpleNamespace(hisparse_config=object()), kv_transfer_config=transfer
-                )
-                worker.get_kv_cache_spec = MagicMock(return_value={"indexer": spec})
-                expected = budget - staging_reserve if role == "kv_consumer" and c8 else budget
-                self.assertEqual(worker._scale_kv_cache_memory_for_multi_group(budget), expected)
-
     def test_deepseek_v4_shared_tuple_layout_does_not_scale_budget(self):
         from vllm_ascend.worker.worker import NPUWorker
 

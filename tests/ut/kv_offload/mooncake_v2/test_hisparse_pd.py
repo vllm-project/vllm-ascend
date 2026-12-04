@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
-import threading
-from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
@@ -13,19 +11,14 @@ import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
-    _HiSparsePushWorker,
     _MemFabricPushWorker,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
-    MooncakePullConnectorWorker,
-    MooncakePullRecvingThread,
-)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
@@ -193,193 +186,6 @@ def test_pull_reads_split_mla_components_into_one_host_page():
     assert _flatten_chunks(local, peer, sizes) == ([106, 110, 118, 122], [1004, 2002, 1016, 2008], [4, 2, 4, 2])
 
 
-@pytest.mark.parametrize("worker_cls", [_HiSparsePDWorker, _HiSparsePushWorker])
-def test_int8_c8_indexer_staging_is_pull_only(monkeypatch, worker_cls):
-    worker = worker_cls.__new__(worker_cls)
-    worker.kv_cache_config = NS(
-        host_group_ids=[], kv_cache_groups=[NS(role="hisparse_indexer", layer_names=["indexer"])]
-    )
-    worker.vllm_config = NS(compilation_config=NS(static_forward_context={"indexer": NS()}))
-    staging = object()
-    key = NS(device=NS(type="npu"), new_empty=MagicMock(return_value=staging))
-    scale = object()
-    spec = NS(cache_sparse_li_c8=True, dtype=torch.int8)
-    monkeypatch.setattr(hisparse_pd, "get_hisparse_indexer_specs", lambda _: {"indexer": spec})
-    monkeypatch.setattr(hisparse_pd, "as_kv_cache_tensors", tuple)
-
-    worker._prepare_destination_caches({"indexer": [key, scale]}, {0})
-
-    if worker_cls is _HiSparsePDWorker:
-        assert worker._indexer_destinations == {"indexer": (key, scale)}
-        assert worker._indexer_staging is staging
-    else:
-        key.new_empty.assert_not_called()
-        assert worker._indexer_staging is None
-
-
-@pytest.mark.parametrize("key_dtype,scale_dtype", [(torch.uint8, torch.float32), (torch.int8, torch.float16)])
-@pytest.mark.parametrize("api_mode", ["arrays", "list"])
-def test_indexer_pull_coalesces_source_and_reuses_staging(monkeypatch, key_dtype, scale_dtype, api_mode):
-    thread, _ = pull_layout()
-    key_in = torch.arange(12, dtype=key_dtype).reshape(6, 2, 1, 1)
-    scale_in = torch.arange(12, dtype=scale_dtype).reshape(6, 2, 1, 1)
-    key_out = torch.full_like(key_in, 127)
-    scale_out = torch.full_like(scale_in, -1)
-    scale_page_bytes = 2 * scale_in.element_size()
-    scratch = torch.empty(2 * (2 + scale_page_bytes), dtype=torch.uint8)
-    reads = []
-    events = []
-    thread._indexer_staging_stream = NS(synchronize=lambda: events.append("sync"))
-    monkeypatch.setattr(torch.npu, "stream", lambda stream: nullcontext())
-
-    def read(session, local, peer, sizes):
-        events.append("read")
-        reads.append((tuple(map(int, local)), list(map(int, sizes))))
-        for dst, src, size in zip(local, peer, sizes, strict=True):
-            ctypes.memmove(int(dst), int(src), int(size))
-        return 0
-
-    def scatter(key, scale, keys, scales, slots):
-        events.append("scatter")
-        key[slots[::2] // 2] = keys
-        scale[slots[::2] // 2] = scales
-
-    monkeypatch.setattr("vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd.write_hisparse_indexer_c8", scatter)
-    thread.engine = (
-        NS(batch_transfer_sync_read_arrays=read) if api_mode == "arrays" else NS(batch_transfer_sync_read=read)
-    )
-    assert (
-        thread._pull_indexer_entry(
-            "prefill",
-            scratch,
-            (key_out, scale_out),
-            (key_in.data_ptr(), scale_in.data_ptr()),
-            [2, scale_page_bytes],
-            [(1, 4), (2, 1), (4, 5), (5, 2)],
-        )
-        == 4
-    )
-    assert reads == [((scratch.data_ptr(), scratch.data_ptr() + 4), [4, 2 * scale_page_bytes])] * 2
-    assert events == ["read", "scatter", "sync"] * 2
-    for remote, local in [(1, 4), (2, 1), (4, 5), (5, 2)]:
-        assert torch.equal(key_out[local], key_in[remote])
-        assert torch.equal(scale_out[local], scale_in[remote])
-    assert torch.all(key_out[[0, 3]] == 127)
-    assert torch.all(scale_out[[0, 3]] == -1)
-
-
-@pytest.mark.parametrize(
-    "mode, local_tp_size, remote_tp_size, remote_dcp_size",
-    [
-        ("staged", 2, 2, 1),
-        ("direct", 2, 2, 1),
-        ("mixed", 2, 2, 1),
-        ("mixed_same_spec", 2, 2, 1),
-        ("overlapping_destinations", 2, 2, 1),
-        ("staged", 2, 4, 1),
-        ("staged", 4, 2, 1),
-        ("staged", 2, 2, 2),
-    ],
-)
-def test_indexer_pull_stages_adjacent_remote_pages_or_keeps_direct_read(
-    monkeypatch, mode, local_tp_size, remote_tp_size, remote_dcp_size
-):
-    thread, remote = pull_layout()
-    key = torch.empty((6, 2, 1, 1), dtype=torch.uint8)
-    scale = torch.empty((6, 2, 1, 1), dtype=torch.float32)
-    thread._indexer_destinations = {"indexer": (key, scale)}
-    thread._indexer_staging = torch.empty(20, dtype=torch.uint8)
-    thread._indexer_staging_lock = threading.Lock()
-    thread.kv_cache_config.kv_cache_groups[0].host_resident = False
-    thread.layer_names = ["indexer"]
-    thread.tp_rank = 0
-    thread.tp_size = local_tp_size
-    thread.block_lens = [[2, 8]]
-    thread.block_strides = [[12, 12]]
-    remote.block_lens = remote.block_strides = [[2, 8]]
-    peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
-    peer.local_ip, peer.te_rpc_port = "127.0.0.1", 9000
-    thread.local_metadata = NS(local_ip="127.0.0.1")
-    events = []
-
-    def read(*args):
-        events.append("direct")
-        return 0
-
-    def scatter(*args):
-        events.append("staged")
-        return 2
-
-    def append_direct(*args):
-        for addresses in args[-3:]:
-            addresses.append(np.array([1], dtype=np.uint64))
-
-    thread.engine = NS(batch_transfer_sync_read=read)
-    staged = MagicMock(side_effect=scatter)
-    monkeypatch.setattr(thread, "_pull_indexer_entry", staged)
-    remote_blocks = [1, 3] if mode == "direct" else [3, 2]
-    entries = {0: {(0, 0): [("req", [4, 1], remote_blocks)]}}
-    short_entry = ("short", [0], [5])
-    if mode == "mixed":
-        entries[1] = {(0, 0): [("direct", [0, 3], [1, 3])]}
-    elif mode == "mixed_same_spec":
-        thread.layer_names.append("indexer_next")
-        thread.group_indices.append(0)
-        thread._indexer_destinations["indexer_next"] = (key, scale)
-        thread.block_lens.append([2, 8])
-        thread.block_strides.append([12, 12])
-        remote.block_lens.append([2, 8])
-        peer.kv_caches_base_addr.append([3000, 4000])
-        entries[0][(0, 0)].append(short_entry)
-        entries[0][(1, 1)] = entries[0][(0, 0)].copy()
-    elif mode == "overlapping_destinations":
-        entries[0][(0, 0)].append(("short", [4], [5]))
-
-    with patch.object(
-        MooncakePullRecvingThread, "_append_spec_transfer_addresses", side_effect=append_direct
-    ) as direct:
-        thread._execute_tp_transfer_bucket(0, 0, 0, 1, remote_tp_size, remote_dcp_size, remote, entries)
-
-    assert (
-        events
-        == {
-            "staged": ["staged"],
-            "direct": ["direct"],
-            "mixed": ["direct", "staged"],
-            "mixed_same_spec": ["direct", "staged", "staged"],
-            "overlapping_destinations": ["direct"],
-        }[mode]
-    )
-    if mode in ("direct", "overlapping_destinations"):
-        staged.assert_not_called()
-    else:
-        assert staged.call_args.args[-1] == [(2, 1), (3, 4)]
-    if mode == "staged":
-        direct.assert_not_called()
-    elif mode == "mixed_same_spec":
-        assert direct.call_args.args[6] == {(0, 0): [short_entry], (1, 1): [short_entry]}
-        assert staged.call_args_list[0].args[-1] is staged.call_args_list[1].args[-1]
-        assert all(len(layer_entries) == 2 for layer_entries in entries[0].values())
-    else:
-        assert direct.call_args.args[6] == entries[int(mode == "mixed")]
-
-
-def test_indexer_pull_failure_does_not_scatter(monkeypatch):
-    thread, _ = pull_layout()
-    key = torch.empty((2, 2, 1, 1), dtype=torch.uint8)
-    scale = torch.empty((2, 2, 1, 1), dtype=torch.float32)
-    thread.engine = NS(batch_transfer_sync_read=lambda *args: -1)
-    thread._indexer_staging_stream = NS()
-    scatter = MagicMock()
-    monkeypatch.setattr("vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd.write_hisparse_indexer_c8", scatter)
-
-    with pytest.raises(RuntimeError, match="staged read failed"):
-        thread._pull_indexer_entry(
-            "prefill", torch.empty(20, dtype=torch.uint8), (key, scale), [1000, 2000], [2, 8], [(0, 1), (1, 0)]
-        )
-    scatter.assert_not_called()
-
-
 @pytest.mark.parametrize("api_mode", ["arrays", "list"])
 @pytest.mark.parametrize("tokens,nope_bytes,rope_bytes", [(2, 2, 1), (128, 512, 144)])
 @pytest.mark.parametrize("duplicate_page", [False, True])
@@ -458,25 +264,6 @@ def test_pull_uses_selected_prefill_pcp_rank():
     sizes: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(0, 1, 0, 2, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, local, peer, sizes)
     assert _flatten_chunks(local, peer, sizes) == ([106, 110], [3004, 4002], [4, 2])
-
-
-def test_pull_imports_prefill_dcp_blocks_into_host_pages():
-    thread, remote = pull_layout()
-    spec = make_full_spec(block_size=2)
-    thread.kv_cache_specs = [spec]
-    thread.dcp_size = 1
-    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[1] = NS(kv_caches_base_addr=[[3000, 4000]])
-    pairs = thread._compute_group_block_ids(
-        "req", [[0, 1]], 2, 0, 2, 2, [1, 2], [1, 2], [3], 5, 4, 0, 1, 1, spec, 0, remote_interleave_size=2
-    )
-    local: list[npt.NDArray[np.uint64]] = []
-    peer: list[npt.NDArray[np.uint64]] = []
-    sizes: list[npt.NDArray[np.uint64]] = []
-    for rank, local_blocks, remote_blocks in pairs:
-        thread._append_spec_transfer_addresses(
-            0, 0, rank, 1, 2, 2, {(0, 0): [("req", local_blocks, remote_blocks)]}, remote, local, peer, sizes
-        )
-    assert _flatten_chunks(local, peer, sizes) == ([106, 110, 112, 116], [1012, 2006, 3012, 4006], [4, 2, 4, 2])
 
 
 def test_pull_rejects_different_component_sizes():

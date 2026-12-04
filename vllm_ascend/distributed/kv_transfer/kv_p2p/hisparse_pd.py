@@ -3,9 +3,8 @@
 """Adapt Mooncake transfers to HiSparse Host Source and NPU Indexer groups."""
 
 import ctypes
-import logging
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -14,8 +13,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config import ModelConfig, VllmConfig
-from vllm.logger import logger
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -39,23 +37,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFa
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import batch_transfer_sync_read
-from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array, concat_uint64_chunks
-from vllm_ascend.hisparse.binding import get_hisparse_indexer_specs, write_hisparse_indexer_c8
+from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 WriteAddresses = tuple[list[int], list[int], list[int]]
-
-_INDEXER_STAGING_BYTES = 32 * 1024 * 1024
-# Two batches of index tensors plus the per-page slot offset fit in 4 MiB for C8 K128/block128.
-_INDEXER_STAGING_INDEX_BYTES = 4 * 1024 * 1024
-
-
-def get_indexer_staging_reserve_bytes(specs: Iterable[KVCacheSpec]) -> int:
-    """Reserve the shared staging buffer and its index tensors."""
-    if any(isinstance(spec, AscendSFAIndexerCacheSpec) and spec.cache_sparse_li_c8 for spec in specs):
-        return _INDEXER_STAGING_BYTES + _INDEXER_STAGING_INDEX_BYTES
-    return 0
 
 
 def _contiguous_page_ranges(local_ids: Sequence[int], remote_ids: Sequence[int]):
@@ -74,166 +59,6 @@ def _contiguous_page_ranges(local_ids: Sequence[int], remote_ids: Sequence[int])
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
-    _indexer_staging: torch.Tensor | None = None
-    _indexer_staging_stream: Any
-    _indexer_staging_lock: threading.Lock
-    _indexer_destinations: dict[str, tuple[torch.Tensor, torch.Tensor]]
-
-    def _execute_tp_transfer_bucket(
-        self,
-        remote_pp_rank,
-        remote_pcp_rank,
-        remote_tp_rank,
-        remote_pcp_size,
-        remote_tp_size,
-        remote_dcp_size,
-        remote_metadata,
-        transfer_entries_by_spec,
-    ) -> None:
-        direct = transfer_entries_by_spec
-        staging = self._indexer_staging
-        staged = []
-        session_id = ""
-        if staging is not None and self.pcp_size == 1:
-            peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-            session_id = f"{peer.local_ip}:{peer.te_rpc_port}"
-            direct = {}
-            for spec_index, layers in transfer_entries_by_spec.items():
-                plan, direct_layers = self._plan_indexer_reads(peer, remote_metadata, layers)
-                staged.extend(plan)
-                if direct_layers:
-                    direct[spec_index] = direct_layers
-        super()._execute_tp_transfer_bucket(
-            remote_pp_rank,
-            remote_pcp_rank,
-            remote_tp_rank,
-            remote_pcp_size,
-            remote_tp_size,
-            remote_dcp_size,
-            remote_metadata,
-            direct,
-        )
-        if not staged or staging is None:
-            return
-
-        ranges = 0
-        with self._indexer_staging_lock:
-            for _, caches, remote_bases, page_sizes, pairs in staged:
-                ranges += self._pull_indexer_entry(session_id, staging, caches, remote_bases, page_sizes, pairs)
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "HiSparse Indexer staged READ for requests %s used %d ranges on TP rank %d",
-                sorted({request_id for request_id, *_ in staged}),
-                ranges,
-                self.tp_rank,
-            )
-
-    def _plan_indexer_reads(self, peer, remote_metadata, layers):
-        plan = []
-        direct = {}
-        sorted_pairs: dict[tuple[int, int, int], list[tuple[int, int]] | None] = {}
-        for layer_pair, entries in layers.items():
-            local_index, remote_index = layer_pair
-            caches = self._indexer_destinations.get(self.layer_names[local_index])
-            remote_bases = peer.kv_caches_base_addr[remote_index]
-            page_sizes = remote_metadata.block_lens[remote_index]
-            if (
-                caches is None
-                or len(remote_bases) != 2
-                or page_sizes != self.block_lens[local_index]
-                or page_sizes != remote_metadata.block_strides[remote_index]
-                or page_sizes == self.block_strides[local_index]
-            ):
-                return [], layers
-            layer_plan = []
-            direct_entries = []
-            local_capacity = caches[0].shape[0]
-            for entry in entries:
-                request_id, local_blocks, remote_blocks = entry
-                # Mooncake reuses the same block lists for layers sharing a mapping.
-                cache_key = (id(local_blocks), id(remote_blocks), local_capacity)
-                if cache_key not in sorted_pairs:
-                    if (
-                        len(local_blocks) != len(remote_blocks)
-                        or len(set(local_blocks)) != len(local_blocks)
-                        or any(not 0 <= block < local_capacity for block in local_blocks)
-                        or any(block < 0 for block in remote_blocks)
-                    ):
-                        return [], layers
-                    pairs = sorted(zip(remote_blocks, local_blocks, strict=True))
-                    sorted_pairs[cache_key] = (
-                        pairs if any(right[0] == left[0] + 1 for left, right in zip(pairs, pairs[1:])) else None
-                    )
-                cached_pairs = sorted_pairs[cache_key]
-                if cached_pairs is None:
-                    direct_entries.append(entry)
-                else:
-                    layer_plan.append((request_id, caches, remote_bases, page_sizes, cached_pairs))
-
-            if direct_entries and layer_plan:
-                # Splitting reads must preserve the order of writes to shared pages.
-                direct_blocks = {block for _, blocks, _ in direct_entries for block in blocks}
-                if not direct_blocks.isdisjoint(block for *_, pairs in layer_plan for _, block in pairs):
-                    direct[layer_pair] = entries
-                    continue
-            if direct_entries:
-                direct[layer_pair] = direct_entries
-            plan.extend(layer_plan)
-        return plan, direct
-
-    def _pull_indexer_entry(self, session_id, staging, caches, remote_bases, page_sizes, pairs):
-        key, scale = caches
-        page_bytes = sum(page_sizes)
-        capacity = staging.numel() // page_bytes
-        key_bytes = capacity * page_sizes[0]
-        staging_key = staging[:key_bytes].view(key.dtype).view(capacity, *key.shape[1:])
-        staging_scale = staging[key_bytes : capacity * page_bytes].view(scale.dtype).view(capacity, *scale.shape[1:])
-        block_size = key.shape[1]
-        stream = self._indexer_staging_stream
-        range_count = 0
-        for offset in range(0, len(pairs), capacity):
-            remote_blocks, local_blocks = zip(*pairs[offset : offset + capacity], strict=True)
-            count = len(local_blocks)
-            block_ranges = self._prepare_block_transfer_ranges(list(range(count)), list(remote_blocks), coalesce=True)
-            local_chunks: list[npt.NDArray[np.uint64]] = []
-            remote_chunks: list[npt.NDArray[np.uint64]] = []
-            length_chunks: list[npt.NDArray[np.uint64]] = []
-            for buffer, remote_base, size in zip((staging_key, staging_scale), remote_bases, page_sizes, strict=True):
-                self._append_block_transfer_addresses(
-                    block_ranges,
-                    buffer.data_ptr(),
-                    remote_base,
-                    size,
-                    size,
-                    size,
-                    local_chunks,
-                    remote_chunks,
-                    length_chunks,
-                )
-            lengths = concat_uint64_chunks(length_chunks)
-            if (
-                batch_transfer_sync_read(
-                    self.engine,
-                    session_id,
-                    concat_uint64_chunks(local_chunks),
-                    concat_uint64_chunks(remote_chunks),
-                    lengths,
-                )
-                < 0
-            ):
-                raise RuntimeError(f"HiSparse Indexer staged read failed for session {session_id}")
-            try:
-                with torch.npu.stream(stream):
-                    pages = torch.tensor(local_blocks, dtype=torch.int64, device=key.device)
-                    tokens = torch.arange(block_size, device=key.device)
-                    slots = (pages[:, None] * block_size + tokens).flatten()
-                    write_hisparse_indexer_c8(key, scale, staging_key[:count], staging_scale[:count], slots)
-            finally:
-                # The next READ may reuse the same registered addresses.
-                stream.synchronize()
-            range_count += lengths.size
-        return range_count
-
     def _append_spec_transfer_addresses(
         self,
         spec_index,
@@ -248,8 +73,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         dst_list,
         length_list,
     ) -> Callable[[], None] | None:
-        if self.pcp_size != 1:
-            raise ValueError("HiSparse Pull requires D PCP=1")
+        if self.pcp_size != 1 or remote_dcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
@@ -444,9 +269,6 @@ def _mla_components(
 
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
-    _indexer_staging: torch.Tensor | None = None
-    _stage_indexer_reads = False
-
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
         regions: dict[int, int] = {}
@@ -459,8 +281,6 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                     ptr, length = base, size
                     break
             regions[ptr] = max(regions.get(ptr, 0), length)
-        if self._indexer_staging is not None:
-            regions[self._indexer_staging.data_ptr()] = self._indexer_staging.nbytes
         super()._register_transfer_buffers(list(regions), list(regions.values()))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
@@ -519,27 +339,13 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         self._host_pool_regions = {
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
-        self._indexer_destinations: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        indexer_specs = get_hisparse_indexer_specs(config) if self._stage_indexer_reads else {}
         for group_id in transfer_group_ids:
             group = config.kv_cache_groups[group_id]
             if group.role == "hisparse_indexer":
                 for name in group.layer_names:
-                    parts = as_kv_cache_tensors(caches[name])
                     stride = getattr(context[name], "hisparse_block_stride", 1)
                     if stride > 1:
-                        parts = tuple(cache[::stride] for cache in parts)
-                        caches[name] = list(parts)
-                    spec = indexer_specs.get(name)
-                    if spec is None or not spec.cache_sparse_li_c8 or len(parts) != 2:
-                        continue
-                    key, scale = parts
-                    if key.device.type != "npu":
-                        continue
-                    # HiSparse's C8 binding already validates K/scale shapes and alignment.
-                    if self._indexer_staging is None:
-                        self._indexer_staging = key.new_empty((_INDEXER_STAGING_BYTES,), dtype=torch.uint8)
-                    self._indexer_destinations[name] = (key, scale)
+                        caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
 
     def _set_host_handshake_layout(self) -> None:
         metadata = self.xfer_handshake_metadata
@@ -563,18 +369,11 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
 
 class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
-    _stage_indexer_reads = True
     receiving_thread_cls = _HiSparsePullThread
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
-        thread = super()._create_recving_thread(ready_event)
-        if isinstance(thread, _HiSparsePullThread) and self._indexer_staging is not None:
-            thread._indexer_staging = self._indexer_staging
-            thread._indexer_destinations = self._indexer_destinations
-            thread._indexer_staging_lock = threading.Lock()
-            thread._indexer_staging_stream = torch.npu.Stream(device=self._indexer_staging.device)
-        return thread
+        return super()._create_recving_thread(ready_event)
 
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):

@@ -874,19 +874,11 @@ class NPUWorker(GPUWorker):
         buffers to fit.
         """
         if self.vllm_config.attention_config.hisparse_config is not None:
-            from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
-
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
             transfer = self.vllm_config.kv_transfer_config
             if transfer is not None and transfer.has_connector("AscendStoreConnector"):
-                available_memory = max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
-            if transfer is not None and uses_memfabric_pd(transfer) and transfer.has_connector("HiSparseConnector"):
-                from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import get_indexer_staging_reserve_bytes
-
-                reserve = get_indexer_staging_reserve_bytes(self.get_kv_cache_spec().values())
-                if reserve:
-                    return max(0, available_memory - reserve)
+                return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
             return available_memory
         if vllm_version_is("0.34.0"):
             layouts = self.get_kv_cache_spec()
