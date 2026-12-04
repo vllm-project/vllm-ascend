@@ -42,7 +42,7 @@ def _enabled(capturing=False):
     return not capturing and _HOST_MASK_WRITES.get() is not None and _HOST_MASK_WRITES.get() == _scope_owner()
 
 
-def try_write_prefix_mask(mask, actual, prefix_value, *, capturing=False):
+def try_write_prefix_mask(mask, actual, *, capturing=False):
     """Fuse two fills at the existing write point, retaining the original view."""
     if not _enabled(capturing):
         return False
@@ -65,7 +65,6 @@ def try_write_prefix_mask(mask, actual, prefix_value, *, capturing=False):
             mask.stride(0),
             mask.numel(),
             actual,
-            bool(prefix_value),
             256,
         )
     return True

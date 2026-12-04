@@ -1344,9 +1344,8 @@ class NPUModelRunner(GPUModelRunner):
         update_cos_sin(input_batch.positions)
 
         input_batch.hy4_skip_cpu_length_wait = skip_cpu_length_wait
-        # Pass the current batch's request state through the existing model-state
-        # hook; no companion vLLM change or previous-batch state is required.
-        input_batch.hy4_engram_req_states = self.req_states
+        if hasattr(self.model_state, "prepare_attn_with_engram"):
+            input_batch.hy4_engram_req_states = self.req_states
         input_batch.hy4_prefill = hy4_inputs
         return input_batch
 

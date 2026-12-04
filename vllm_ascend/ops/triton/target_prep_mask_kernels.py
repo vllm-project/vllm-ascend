@@ -10,12 +10,10 @@ def _prefix_mask_write_kernel(
     MASK_STRIDE: tl.constexpr,
     SIZE: tl.constexpr,
     ACTUAL: tl.constexpr,
-    PREFIX_VALUE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    value = tl.where(lane < ACTUAL, PREFIX_VALUE, not PREFIX_VALUE)
-    tl.store(mask + lane * MASK_STRIDE, value, lane < SIZE)
+    tl.store(mask + lane * MASK_STRIDE, lane < ACTUAL, lane < SIZE)
 
 
 @triton.jit

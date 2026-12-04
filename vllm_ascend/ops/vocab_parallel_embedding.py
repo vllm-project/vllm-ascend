@@ -24,7 +24,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
@@ -256,20 +256,19 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
-        from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
+        self._use_hy4_vocab_indices = False
+        if self.parallel_mode == VocabParallelMode.STANDARD and self.tp_size > 1 and HAS_TRITON:
+            from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
 
-        vllm_config = get_current_vllm_config()
-        model = vllm_config.model_config
-        self._use_hy4_vocab_indices = (
-            HAS_TRITON
-            and model is not None
-            and model.enforce_eager
-            and model.hf_text_config.model_type == "hy_v4_flash"
-            and uses_prefill_ops(vllm_config)
-            and self.parallel_mode == VocabParallelMode.STANDARD
-            and self.tp_size > 1
-            and is_950()
-        )
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None and vllm_config.model_config is not None:
+                model = vllm_config.model_config
+                self._use_hy4_vocab_indices = (
+                    model.enforce_eager
+                    and model.hf_text_config.model_type == "hy_v4_flash"
+                    and uses_prefill_ops(vllm_config)
+                    and is_950()
+                )
         quant_method = None
         if quant_config is not None:
             quant_method = quant_config.get_quant_method(self, prefix=prefix)

@@ -1009,7 +1009,7 @@ class NPUPlatform(Platform):
             reserved_mc2_mask = get_mc2_mask()
             if mc2_mask is None and reserved_mc2_mask is not None:
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
-                if not try_write_prefix_mask(mc2_mask, num_actual_tokens, True, capturing=capturing):
+                if not try_write_prefix_mask(mc2_mask, num_actual_tokens, capturing=capturing):
                     mc2_mask[:num_actual_tokens] = True
                     mc2_mask[num_actual_tokens:] = False
         return {
