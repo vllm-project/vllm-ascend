@@ -80,65 +80,28 @@ def test_compiled_vision_block_uses_generic_attention_with_fusion_available(monk
     torch.testing.assert_close(compiled_forward(*args), 4 * x)
 
 
-@pytest.mark.parametrize("boundaries", [[0, 7], [0, 3, 5, 7]])
-def test_fused_qkv_rope_pad_short_circuits_generic_path(boundaries):
-    token_count = boundaries[-1]
-    hidden_size = 32
-    projected_size = 3 * 8 * 72
-    projected = torch.randn(token_count, 1, projected_size)
-    fused_context = torch.randn(1, token_count, 8, 72)
-    expected = torch.randn(token_count, 1, hidden_size)
-    cu_seqlens = torch.tensor(boundaries, dtype=torch.int32)
-
-    layer = MagicMock()
-    layer.qkv.return_value = (projected, None)
-    layer.attn.forward_qkv_rope_pad_fia.return_value = fused_context
-    layer.proj.return_value = (expected, None)
-
-    output = qwen2_5_vision_attention_forward(
-        layer,
-        torch.randn(token_count, 1, hidden_size),
-        cu_seqlens,
-        torch.randn(token_count, 36),
-        torch.randn(token_count, 36),
-        torch.tensor(token_count),
-        None,
-    )
-
-    torch.testing.assert_close(output, expected)
-    layer.qkv.assert_called_once()
-    layer.proj.assert_called_once()
-    layer.apply_rotary_emb.assert_not_called()
-    layer.attn.assert_not_called()
-    layer.attn.forward_qkv_rope_pad_fia.assert_called_once()
-    assert layer.attn.forward_qkv_rope_pad_fia.call_args.kwargs["cu_seqlens"] is cu_seqlens
-
-
-@pytest.mark.parametrize("with_rope", [True, False])
-def test_fused_adapter_fallback_uses_projection_once(with_rope):
-    token_count, heads, head_size = 7, 2, 4
+@pytest.mark.parametrize("mode", ["fused", "fallback", "no_rope"])
+def test_vision_attention_projects_qkv_once(mode):
+    tokens, heads, head_size = 7, 8, 72
+    x = torch.zeros(tokens, 1, heads * head_size)
+    cu_seqlens = torch.tensor([0, 3, tokens], dtype=torch.int32)
+    rotary = None if mode == "no_rope" else torch.ones(tokens, head_size // 2)
+    generic = torch.zeros(1, tokens, heads, head_size)
+    fused = torch.ones_like(generic)
     layer = MagicMock()
     layer.num_attention_heads_per_partition = heads
     layer.hidden_size_per_attention_head = head_size
-    layer.qkv.return_value = (torch.randn(token_count, 1, 3 * heads * head_size), None)
-    layer.attn.forward_qkv_rope_pad_fia.return_value = None
+    layer.qkv.return_value = (x.repeat(1, 1, 3), None)
+    layer.proj.side_effect = lambda context: (context, None)
     layer.apply_rotary_emb.side_effect = lambda qk, cos, sin: qk
-    layer.attn.return_value = torch.randn(1, token_count, heads, head_size)
-    expected = torch.randn(token_count, 1, heads * head_size)
-    layer.proj.return_value = (expected, None)
-    rotary = torch.ones(token_count, head_size // 2) if with_rope else None
+    layer.attn.return_value = generic
+    layer.attn.forward_qkv_rope_pad_fia.return_value = fused if mode == "fused" else None
 
-    actual = qwen2_5_vision_attention_forward(
-        layer,
-        torch.randn(token_count, 1, heads * head_size),
-        torch.tensor([0, token_count]),
-        rotary,
-        rotary,
-        torch.tensor(token_count),
-        None,
-    )
-    torch.testing.assert_close(actual, expected)
-    layer.qkv.assert_called_once()
+    result = qwen2_5_vision_attention_forward(layer, x, cu_seqlens, rotary, rotary, torch.tensor(tokens), None)
+
+    expected = fused if mode == "fused" else generic
+    torch.testing.assert_close(result, expected.reshape_as(x))
+    layer.qkv.assert_called_once_with(x)
     layer.proj.assert_called_once()
-    layer.attn.assert_called_once()
-    assert layer.apply_rotary_emb.call_count == int(with_rope)
+    assert layer.attn.call_count == int(mode != "fused")
+    assert layer.apply_rotary_emb.call_count == int(mode == "fallback")

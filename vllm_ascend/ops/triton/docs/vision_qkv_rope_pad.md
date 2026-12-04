@@ -2,17 +2,10 @@
 
 ## Description
 
-- **Function**: Prepare packed Qwen vision Q/K/V for the eager fused infer attention score (FIA) call.
-- **Formula**: For each token and head, split Q and K into two halves. The outputs are
-  `x0 * cos - x1 * sin` and `x1 * cos + x0 * sin`. Copy V without rotation and
-  write zeros in columns 72 through 127 of all three outputs.
-- **Algorithm flow**: Read Q, K, and V planes from the packed projection. Apply
-  half-split RoPE to Q and K in the tile and store each result in its final padded
-  TND layout. Each Triton program owns a contiguous run of token tiles.
-- **Supported modes**: The model adapter enables this eager path on Ascend A2
-  when Triton and the input contract are available. Operator accuracy and
-  performance were measured on Ascend 910B3. Other device families use the
-  generic attention path.
+The kernel reads packed Qwen vision QKV and writes the padded inputs for
+FIA. For each Q and K head, it computes `x0 * cos - x1 * sin` and
+`x1 * cos + x0 * sin` from the two halves. It copies V and fills columns
+72 through 127 with zeros in all outputs.
 
 ## Parameters
 
@@ -24,47 +17,28 @@
 
 ## Constraints
 
-All inputs are on the current NPU and remain unchanged. The outputs are
-disjoint views of one buffer. The model adapter reads CPU sequence boundaries
-for FIA in each attention block. Unsupported layouts, dtypes, compiled vision
-blocks, and encoder ACL graph capture use the generic vision attention path.
-
-The target model configuration is Qwen3.5-35B-A3B with vision tensor
-parallelism of two. Its 16 vision heads of dimension 72 give eight heads per
-rank. The shared Qwen vision attention class also serves Qwen2.5-VL models,
-whose standard 80-dimensional vision heads use the generic path.
-
-Each tile contains four tokens and uses aligned block stores. The grid is
-capped by the tile count and the device's reported vector-core count.
+Inputs stay unchanged on the same NPU. Outputs share one allocation with
+disjoint storage ranges. The adapter targets Qwen3.5-35B-A3B TP2 in eager
+mode on A2 with CPU sequence boundaries. Compiled callers, ACL graph capture,
+and inputs outside this contract use generic attention.
 
 ## Origin and Differences
 
-- **Origin**: The generic Qwen path extracts Q/K/V, invokes
-  `AscendApplyRotaryEmb` (`npu_rotary_mul`), and applies
-  [the existing padding helper](../../mm_encoder_attention.py) before FIA.
-- **Differences**: [The standalone Triton RoPE](../rope.py) takes unpacked Q and K
-  and writes unpadded outputs. Using it here still requires separate Q/K views,
-  materialization of noncontiguous inputs, and padding of Q, K, and V. The fused
-  producer consumes the packed projection directly and writes FIA-ready buffers.
-  Both paths use the same FIA call and output unpadding.
+The existing Qwen path extracts Q/K/V, runs CANN RoPE, and pads each input
+before FIA. [Standalone Triton RoPE](../rope.py) also takes unpacked Q/K.
+The fused kernel writes the padded layout directly from the packed projection
+and reuses the same FIA call and unpadding.
 
-Token count and tile scheduling values are runtime arguments excluded from
-value specialization. BF16, layout, and the four-token tile are fixed. Buffer
-alignment and backend options can still change the cache key. Grid size alone
-does not require a new variant. Dedicated startup warmup is N/A.
-In a fresh process on 910B3, the in-process cache contained one specialization
-after the first launch and stayed at one entry for token counts 1, 4, 41, 196,
-257, 1024, 4096, and 8160, including a repeat of 41. This direct operator test
-does not measure compilation during model startup or serving.
+The grid uses the device's reported vector-core count and four-token tiles.
+Token count and tile scheduling are runtime arguments. Alignment and backend
+options can still affect specialization. An operator-only run on 910B3
+observed one cache entry across eight token counts from 1 to 8,160.
 
 ## Test Cases
 
-The nightly test checks Q/K and FIA against a PyTorch FP32 reference cast to
-BF16 (`atol=rtol=0.01`), and checks V and padding exactly. It covers single
-and packed sequences, including 196 tokens from a 224x224 image.
-The standalone operator test is validated on Ascend A2 and A3. It is skipped
-on A5 and 310P, which have not been validated. The production model adapter
-continues to enable the fused path on A2 only.
+The A2/A3 nightly suite checks Q/K and single and packed FIA outputs against
+a PyTorch FP32 reference cast to BF16 (`atol=rtol=0.01`). It checks V and
+padding exactly and skips A5 and 310P.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_vision_qkv_rope_pad.py

@@ -42,27 +42,20 @@ def reference(
     return F.pad(q, padding), F.pad(k, padding), F.pad(v, padding)
 
 
+def make_inputs(token_count: int, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(seed)
+    device = torch.device("npu:0")
+    qkv = torch.randn(token_count, 3 * NUM_HEADS * HEAD_DIM, dtype=torch.bfloat16, device=device)
+    cos = torch.randn(token_count, HEAD_DIM // 2, dtype=torch.bfloat16, device=device)
+    return qkv, cos, torch.randn_like(cos)
+
+
 @pytest.mark.parametrize("token_count", TOKEN_COUNTS)
 @torch.inference_mode()
 def test_vision_qkv_rope_pad(token_count: int):
-    torch.manual_seed(20260911)
-    device = torch.device("npu:0")
-    qkv_proj = torch.randn(
-        token_count,
-        3 * NUM_HEADS * HEAD_DIM,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    cos_half = torch.randn(
-        token_count,
-        HEAD_DIM // 2,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    sin_half = torch.randn_like(cos_half)
-
-    actual = vision_qkv_rope_pad(qkv_proj, cos_half, sin_half)
-    expected = reference(qkv_proj, cos_half, sin_half)
+    inputs = make_inputs(token_count, seed=20260911)
+    actual = vision_qkv_rope_pad(*inputs)
+    expected = reference(*inputs)
 
     for output, golden in zip(actual[:2], expected[:2]):
         torch.testing.assert_close(output, golden, atol=1e-2, rtol=1e-2)
@@ -108,17 +101,10 @@ def _fia(
 @torch.inference_mode()
 def test_vision_qkv_rope_pad_multi_sequence_fia(boundaries: list[int]):
     """Packed multi-sequence inputs keep sequence boundaries through FIA."""
-    token_count = boundaries[-1]
-    torch.manual_seed(20260914)
-    device = torch.device("npu:0")
-    qkv_proj = torch.randn(token_count, 3 * NUM_HEADS * HEAD_DIM, dtype=torch.bfloat16, device=device)
-    cos_half = torch.randn(token_count, HEAD_DIM // 2, dtype=torch.bfloat16, device=device)
-    sin_half = torch.randn_like(cos_half)
-
-    actual = vision_qkv_rope_pad(qkv_proj, cos_half, sin_half)
-    expected = reference(qkv_proj, cos_half, sin_half)
-
+    inputs = make_inputs(boundaries[-1], seed=20260914)
     lengths = boundaries[1:]
-    fused_output = _fia(actual[0], actual[1], actual[2], lengths)
-    reference_output = _fia(expected[0], expected[1], expected[2], lengths)
+    actual = vision_qkv_rope_pad(*inputs)
+    expected = reference(*inputs)
+    fused_output = _fia(*actual, lengths)
+    reference_output = _fia(*expected, lengths)
     torch.testing.assert_close(fused_output, reference_output, atol=1e-2, rtol=1e-2)

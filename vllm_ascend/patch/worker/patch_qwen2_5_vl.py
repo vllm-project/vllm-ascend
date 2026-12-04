@@ -35,13 +35,12 @@ def qwen2_5_vision_attention_forward(
     x, _ = self.qkv(x)
     seq_len, batch_size, _ = x.shape
 
-    # The fused adapter reads sequence metadata in Python outside the attention custom op.
-    fused_qkv_fia = None if torch.compiler.is_compiling() else getattr(self.attn, "forward_qkv_rope_pad_fia", None)
-    context_layer = (
-        fused_qkv_fia(x, rotary_pos_emb_cos, rotary_pos_emb_sin, cu_seqlens=cu_seqlens)
-        if fused_qkv_fia is not None
-        else None
-    )
+    # Skip the eager metadata checks while tracing the vision block.
+    context_layer = None
+    if not torch.compiler.is_compiling():
+        fused_qkv_fia = getattr(self.attn, "forward_qkv_rope_pad_fia", None)
+        if fused_qkv_fia is not None:
+            context_layer = fused_qkv_fia(x, rotary_pos_emb_cos, rotary_pos_emb_sin, cu_seqlens=cu_seqlens)
     if context_layer is None:
         qkv = einops.rearrange(
             x,
