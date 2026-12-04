@@ -320,15 +320,14 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             attention_layer_names.append(layer_name)
             continue
 
-    if pooled_hisparse:
-        kv_cache_spec.update(mamba_specs)
-    elif mamba_specs and any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-        # NPUPlatform already pads the paired recurrent states. Keep the
-        # indexer and draft pages native, and let HiSparse resolve its pages.
-        kv_cache_spec.update(mamba_specs)
-        if not hisparse_enabled:
-            return kv_cache_spec, configs
-    elif mamba_specs:
+    # Pooled HiSparse and dedicated planners need native recurrent page sizes.
+    # With an SFA indexer, platform setup handles any recurrent padding.
+    if (
+        mamba_specs
+        and not pooled_hisparse
+        and not any(getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs)
+        and not any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values())
+    ):
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
         # attention layer (including the QSA main owners) pads its page up
@@ -347,7 +346,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 spec = kv_cache_spec[layer_name]
                 if spec.page_size_bytes < mamba_page_size:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
-            kv_cache_spec.update(mamba_specs)
         else:
             _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
@@ -360,7 +358,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             for layer_name, spec in mamba_specs.items():
                 if spec.page_size_bytes < common_page_size:
                     mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
-            kv_cache_spec.update(mamba_specs)
+    kv_cache_spec.update(mamba_specs)
 
     if hisparse_enabled:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
