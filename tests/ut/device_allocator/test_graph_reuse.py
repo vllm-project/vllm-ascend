@@ -95,6 +95,8 @@ def controller(case):
 def test_undeclared_model_keeps_graphs_resident(case, monkeypatch):
     # The checkpoint still reports Qwen2, but the loaded model has not opted in.
     case.runner.model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
+    case.allocator.allocator_and_pools.clear()
     inventory = MagicMock()
     monkeypatch.setattr(module, "graph_resource_signature", inventory)
     reuse = controller(case)
@@ -172,11 +174,17 @@ def test_parameter_replacement_invalidates(case):
         assert before != graph_resource_signature(case.config, case.runner, ())
 
 
-def test_peer_rejection_keeps_graphs_resident(case, monkeypatch):
+@pytest.mark.parametrize("captured", [False, True])
+def test_ranks_with_different_capture_decisions_fail_closed(case, monkeypatch, captured):
+    if not captured:
+        case.config.compilation_config.cudagraph_capture_sizes = [16]
+        case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
+        case.allocator.allocator_and_pools.clear()
     monkeypatch.setattr(SleepGraphReuse, "unanimous", staticmethod(lambda local: False))
     reuse = controller(case)
-    assert not reuse.prepare_sleep(1, ())
-    assert reuse.reason == "peer_not_reusable"
+    with pytest.raises(RuntimeError, match="restart all workers"):
+        reuse.prepare_sleep(1, ())
+    assert reuse.state == "ERROR" and reuse.cycles == 0
 
 
 def test_inventory_exception_votes_against_offload(case, monkeypatch):
@@ -189,8 +197,10 @@ def test_inventory_exception_votes_against_offload(case, monkeypatch):
 
     monkeypatch.setattr(module, "reuse_unsupported_reason", MagicMock(side_effect=RuntimeError("inventory")))
     monkeypatch.setattr(reuse, "unanimous", vote)
-    assert not reuse.prepare_sleep(1, (case.group,))
-    assert votes == [False]
+    with pytest.raises(RuntimeError, match="restart all workers"):
+        reuse.prepare_sleep(1, (case.group,))
+    assert votes == [False, False]
+    assert reuse.state == "ERROR"
     assert reuse.reason == "resource_inventory_failed"
 
 
@@ -237,7 +247,7 @@ def test_manager_keeps_communicators_and_skips_capture(case):
     assert manager.graph_reuse.reuses == 1
 
 
-@pytest.mark.parametrize("failure", ["local_mapping", "peer_mapping", "signature"])
+@pytest.mark.parametrize("failure", ["local_mapping", "peer_mapping", "asleep_allocation", "signature"])
 def test_failed_wake_rejects_inference_without_capture(case, failure):
     manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
     manager.hccl.iter_alive_group_coordinators = lambda: iter((case.group,))
@@ -246,18 +256,25 @@ def test_failed_wake_rejects_inference_without_capture(case, failure):
     backend = CaMemBackend(lambda: allocator)
     manager.sleep(backend=backend)
     manager.restore_graph_resources(backend, ["weights"], MagicMock())
-    assert backend.state() == "RESUMING"
+    assert backend.state() == "RUNNING"
+    assert manager.graph_reuse.state == "PARTIAL"
     if failure == "local_mapping":
         allocator.wake_up.side_effect = RuntimeError("ACL mapping failed")
     elif failure == "peer_mapping":
         manager.graph_reuse.unanimous = lambda local: False
+    elif failure == "asleep_allocation":
+        case.allocator.pointer_to_data[1] = SimpleNamespace(is_asleep=True)
     else:
         case.graph.tasks[0].event = object()
 
-    with pytest.raises(RuntimeError, match="restart all workers"):
-        manager.restore_graph_resources(backend, ["kv_cache"], MagicMock())
+    reregister = MagicMock()
+    with pytest.raises(RuntimeError, match="restart all workers") as raised:
+        manager.restore_graph_resources(backend, ["kv_cache"], reregister)
+    if failure == "asleep_allocation":
+        assert "asleep allocations" in str(raised.value.__cause__)
+        reregister.assert_not_called()
     assert manager.graph_reuse.state == "ERROR"
-    assert backend.state() == "RESUMING"
+    assert backend.state() == ("RESUMING" if failure == "local_mapping" else "RUNNING")
     manager.acl_graph.sleep.assert_not_called()
     manager.acl_graph.wakeup.assert_not_called()
 
@@ -392,21 +409,35 @@ def test_ineligible_graphs_and_communicators_stay_resident(case):
     manager.acl_graph = MagicMock()
     case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
     allocator = MagicMock()
-    graph = SimpleNamespace(tag="cudagraph", is_asleep=False)
-    kv = SimpleNamespace(tag="kv_cache", is_asleep=False)
-    allocator.pointer_to_data = {1: graph, 2: kv}
+    case.config.compilation_config.cudagraph_capture_sizes = [16]
+    case.allocator.allocator_and_pools.clear()
     backend = CaMemBackend(lambda: allocator)
     manager.sleep(2, backend=backend)
     assert not manager.graph_reuse.offloading
-    backend.suspend(resident_tags=("cudagraph",))
-    allocator.sleep_allocations.assert_called_once()
-    allocations, offload_tags, discardable = allocator.sleep_allocations.call_args.args
-    assert list(allocations) == [(2, kv)]
-    assert offload_tags == ("weights", "runtime", "cudagraph")
-    assert discardable == ()
+    backend.suspend()
+    allocator.sleep.assert_called_once_with(("weights", "runtime", "cudagraph"), ())
     manager.restore_graph_resources(backend, None, MagicMock())
     manager.acl_graph.sleep.assert_not_called()
     manager.acl_graph.wakeup.assert_not_called()
     manager.hccl.sleep.assert_not_called()
     manager.hccl.wakeup.assert_not_called()
     assert manager.graph_reuse.state == "READY"
+
+
+@pytest.mark.parametrize("drift", ["capture_marker", "missing_pool", "new_exclusion", "orphan_pages"])
+def test_managed_graphs_must_be_certified_before_suspend(case, drift):
+    manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
+    manager.hccl.iter_alive_group_coordinators = lambda: iter((case.group,))
+    allocator = MagicMock()
+    if drift in ("capture_marker", "orphan_pages"):
+        case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
+    if drift in ("missing_pool", "orphan_pages"):
+        case.allocator.allocator_and_pools.clear()
+    if drift in ("new_exclusion", "orphan_pages"):
+        case.config.compilation_config.cudagraph_capture_sizes = [16]
+    case.allocator.pointer_to_data[1] = SimpleNamespace(tag="cudagraph", is_asleep=False)
+    with pytest.raises(RuntimeError, match="restart all workers"):
+        manager.sleep(2, backend=CaMemBackend(lambda: allocator))
+    assert manager.graph_reuse.state == "ERROR"
+    assert manager.graph_reuse.cycles == 0
+    allocator.sleep.assert_not_called()

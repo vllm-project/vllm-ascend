@@ -8,7 +8,7 @@ workspaces and HCCL communicators. Keep that inventory alive until every rank
 has checked it and agreed that replay is safe.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
@@ -242,19 +242,32 @@ class SleepGraphReuse:
         if self.state == "ERROR":
             raise RuntimeError("Sleep graph recovery failed; restart the worker before inference")
 
-    def prepare_sleep(self, level: int, groups: tuple) -> bool:
-        runner = self.runner_getter()
+    def prepare_sleep(self, level: int, groups: Iterable) -> bool:
         signature = None
         owners: list = []
+        resident = False
         try:
+            runner = self.runner_getter()
             self.reason = reuse_unsupported_reason(self.config, runner)
             manager = getattr(runner, "cudagraph_manager", None)
-            if self.reason is None and not getattr(manager, "sleep_reuse_capture_ready", False):
-                self.reason = "graphs_not_captured_in_sleep_pool"
+            captured = getattr(manager, "sleep_reuse_capture_ready", False)
+            allocator = CaMemAllocator.get_instance()
+            has_pool = bool(allocator.allocator_and_pools.get("cudagraph"))
             if self.reason is None:
-                signature = graph_resource_signature(self.config, runner, groups, owners)
+                if captured and has_pool:
+                    signature = graph_resource_signature(self.config, runner, tuple(groups), owners)
+                else:
+                    self.reason = "graphs_not_captured_in_sleep_pool"
+            else:
+                # An unsupported capture uses the ordinary graph pool. CaMem
+                # must not own any of its pages when suspend runs.
+                resident = (
+                    not captured
+                    and not has_pool
+                    and not any(data.tag == "cudagraph" for data in allocator.pointer_to_data.values())
+                )
         except Exception:
-            logger.exception("Could not certify ACL graph resources before sleep; keeping graphs resident.")
+            logger.exception("Could not certify ACL graph resources before sleep")
             self.reason = "resource_inventory_failed"
         self.offloading = self.unanimous(self.reason is None)
         if self.offloading:
@@ -263,6 +276,11 @@ class SleepGraphReuse:
             self.resource_owners = tuple(owners)
         else:
             self.reason = self.reason or "peer_not_reusable"
+            if not self.unanimous(resident):
+                self.state = "ERROR"
+                raise RuntimeError(
+                    f"Cannot certify sleep graph resources on every rank ({self.reason}); restart all workers"
+                )
             self.signature = None
             self.resource_owners = ()
         self.level = level
@@ -287,9 +305,9 @@ class SleepGraphReuse:
             self.pending_tags.difference_update(tags)
         self.state = "PARTIAL" if self.pending_tags else "RESTORING"
 
-    def can_replay(self, groups: tuple) -> bool:
+    def can_replay(self, groups: Iterable) -> bool:
         try:
-            valid = self.signature == graph_resource_signature(self.config, self.runner_getter(), groups)
+            valid = self.signature == graph_resource_signature(self.config, self.runner_getter(), tuple(groups))
         except Exception:
             valid = False
         valid = self.unanimous(valid)

@@ -18,8 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Collection
 
 from vllm.device_allocator.sleep_mode_backend import CuMemBackend, SleepModeBackendFactory
 
@@ -35,40 +34,16 @@ class CaMemBackend(CuMemBackend):
 
     def __init__(self, allocator: Callable[[], CaMemAllocator] | None = None) -> None:
         super().__init__()
-        self._staged_final: bool | None = None
         self._allocator = allocator or CaMemAllocator.get_instance
 
-    def suspend(self, discardable: Collection[int] = (), *, resident_tags: tuple[str, ...] = ()) -> None:
+    def suspend(self, discardable: Collection[int] = ()) -> None:
         self._state = "SUSPENDED"
-        allocator = self._allocator()
-        offload_tags = ("weights", "runtime", "cudagraph")
-        if resident_tags:
-            allocations = (
-                (ptr, data) for ptr, data in allocator.pointer_to_data.items() if data.tag not in resident_tags
-            )
-            allocator.sleep_allocations(allocations, offload_tags, discardable)
-        else:
-            allocator.sleep(offload_tags, discardable)
+        self._allocator().sleep(("weights", "runtime", "cudagraph"), discardable)
 
     def resume(self, tags: list[str] | None = None) -> None:
         self._state = "RESUMING"
         self._allocator().wake_up(tags)
-        if self._staged_final and any(data.is_asleep for data in self._allocator().pointer_to_data.values()):
-            raise RuntimeError("CaMem still has asleep allocations after staged resume")
-        if self._staged_final is None:
-            self._state = "RUNNING"
-
-    @contextmanager
-    def staged_resume(self, *, final: bool) -> Iterator[None]:
-        """Publish readiness after all work in the final restore step succeeds."""
-        self._state = "RESUMING"
-        self._staged_final = final
-        try:
-            yield
-            if final:
-                self._state = "RUNNING"
-        finally:
-            self._staged_final = None
+        self._state = "RUNNING"
 
     def discard(self, tags: tuple[str, ...]) -> None:
         self._state = "SUSPENDED"

@@ -30,6 +30,7 @@ class SleepGraphReuseProbe:
     model_runner: Any
     sleep_wakeup_manager: Any
     execute_model: Callable[..., Any]
+    sleep: Callable[..., None]
 
     def sleep_graph_reuse_snapshot(self):
         manager = self.model_runner.cudagraph_manager
@@ -53,6 +54,11 @@ class SleepGraphReuseProbe:
             ),
             "free_bytes": torch.npu.mem_get_info()[0],
         }
+
+    def sleep_graph_reuse_reject_uncertified_capture(self):
+        self.model_runner.cudagraph_manager.sleep_reuse_capture_ready = False
+        with pytest.raises(RuntimeError, match="Cannot certify sleep graph resources"):
+            self.sleep(level=1)
 
     def sleep_graph_reuse_probe_inference(self):
         try:
@@ -189,6 +195,14 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
             )
         if level == 1:
             _check_request_boundary(model, sampling, baseline)
+            before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
+            model.collective_rpc("sleep_graph_reuse_reject_uncertified_capture")
+            rejected = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
+            assert rejected["state"] == "ERROR"
+            assert rejected["mapped_bytes"] == before["pool_bytes"] > 0
+            for key in ("graphs", "pool_addresses", "backup_bytes", "capture_calls", "lower_captures", "replays"):
+                assert rejected[key] == before[key]
+            assert model.collective_rpc("sleep_graph_reuse_probe_inference") == [True]
     finally:
         _shutdown(model)
         del model
