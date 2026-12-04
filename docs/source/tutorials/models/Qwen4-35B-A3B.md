@@ -147,7 +147,7 @@ Before starting:
 
 === "A2 series"
 
-    This deployment uses TP2 × DP1, a maximum context length of 1048576 tokens, and up to 32 active sequences.
+    This W4A8 deployment uses TP2 × DP1, a maximum context length of 1048576 tokens, and up to 32 active sequences.
 
     ```bash
     export VLLM_USE_MODELSCOPE=True
@@ -161,11 +161,12 @@ Before starting:
     export OPENBLAS_NUM_THREADS=1
     export TASK_QUEUE_ENABLE=1
 
-    vllm serve Qwen/Qwen4-35B-A3B \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 0.0.0.0 \
         --port 8000 \
         --served-model-name qwen4-35B \
         --trust-remote-code \
+        --quantization ascend \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
         --enable-expert-parallel \
@@ -656,7 +657,13 @@ Expected result: HTTP 200 with a JSON response containing the `choices` field wi
 
 ### 7.1 Using AISBench
 
-Follow [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md) for evaluation.
+Follow [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md) for evaluation. The results below are for reference; validate accuracy for the checkpoint and deployment configuration you use.
+
+| Hardware | Dataset | Metric | Score |
+| --- | --- | --- | --- |
+| A2 series | GPQA Diamond | Accuracy | 84.85 |
+| A3 series | GPQA Diamond | Accuracy | 86.36 |
+| 950DT products | GPQA Diamond | Accuracy | 84.85 |
 
 ## 8 Performance Evaluation
 
