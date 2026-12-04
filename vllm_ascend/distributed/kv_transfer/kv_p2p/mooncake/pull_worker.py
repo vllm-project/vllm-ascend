@@ -45,17 +45,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
     worker_rank_to_dcp_rank,
     zmq_ctx,
-)
-from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import (
-    MEMFABRIC_ROLE_DECODE,
-    MEMFABRIC_ROLE_PREFILL,
-    global_memfabric_te,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     batch_transfer_sync_read,
@@ -1642,16 +1638,5 @@ __all__ = [
 ]
 
 
-class _MemFabricPullWorker(MooncakePullConnectorWorker):
-    def _get_transfer_engine(self, device_name: str | None):
-        extra = self.kv_transfer_config.kv_connector_extra_config or {}
-        protocol = extra.get("memfabric_transfer_protocol", "device_urma")
-        global_memfabric_te.configure(
-            role=MEMFABRIC_ROLE_DECODE if self.kv_transfer_config.is_kv_consumer else MEMFABRIC_ROLE_PREFILL,
-            device_id=torch.npu.current_device(),
-            transfer_protocol=protocol,
-        )
-        return global_memfabric_te.get_transfer_engine(self.side_channel_host)
-
-    def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
-        global_memfabric_te.register_buffer(ptrs, lengths)
+class _MemFabricPullWorker(_MemFabricTransport, MooncakePullConnectorWorker):
+    pass
