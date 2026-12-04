@@ -79,6 +79,7 @@ def test_register_customop_selects_gdn_before_import(device_type):
         mock.patch("builtins.__import__", side_effect=guarded_import),
     ):
         utils.register_ascend_customop()
+        assert ("LayerNorm" in utils.REGISTERED_ASCEND_OPS) == (device_type != AscendDeviceType._310P)
         assert utils.REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] is expected_gdn
         register.assert_any_call(_decorated_op_cls=expected_gdn, name="GatedDeltaNetAttention")
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)

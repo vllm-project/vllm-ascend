@@ -16,9 +16,10 @@
 
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from vllm.config import get_current_vllm_config
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm, RMSNorm, RMSNormGated
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
@@ -42,6 +43,21 @@ def _quant_description_has_norm_bias(quant_description: dict) -> bool:
     has_norm_bias = any("norm.bias" in name for name in quant_description)
     _NORM_BIAS_IN_QUANT_DESCRIPTION[cache_key] = (quant_description, has_norm_bias)
     return has_norm_bias
+
+
+class AscendLayerNorm(LayerNorm):
+    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
+        # CANN accepts low-precision input with FP32 affine parameters and
+        # returns the input dtype. Keep the promotion fallback for other
+        # combinations instead of materializing two full activation casts.
+        if (
+            x.dtype in (torch.float16, torch.bfloat16)
+            and self.weight is not None
+            and self.weight.dtype == torch.float32
+            and (self.bias is None or self.bias.dtype == torch.float32)
+        ):
+            return F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
+        return super().forward_native(x)
 
 
 class AscendRMSNorm(RMSNorm):
