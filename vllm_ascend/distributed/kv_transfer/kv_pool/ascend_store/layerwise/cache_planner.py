@@ -33,6 +33,8 @@ SPEC_REUSE_RULES = MappingProxyType(
         "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_SPEC_REUSE_RULES",
         "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
         "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
+        "kimi_linear": "vllm_ascend.models.kimi_k3.cache_reuse.KIMI_K3_SPEC_REUSE_RULES",
+
     }
 )
 
