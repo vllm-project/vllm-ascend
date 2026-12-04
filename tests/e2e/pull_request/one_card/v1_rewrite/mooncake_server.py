@@ -25,6 +25,7 @@ def serve_mooncake(
     max_seqs: int = 1,
     pool_bytes: int = 1 << 30,
     buffer_bytes: int = 64 << 20,
+    worker_extension: str | None = None,
 ) -> Iterator[RemoteOpenAIServer]:
     master_port, metrics_port, server_port, lookup_port = get_open_ports_list(4)
     pool_config = MooncakeKVPoolConfig(
@@ -52,6 +53,8 @@ def serve_mooncake(
         --max-num-seqs {max_seqs} --gpu-memory-utilization 0.8 --enable-prefix-caching --prefix-caching-hash-algo sha256
         --enforce-eager --no-enable-chunked-prefill --no-async-scheduling --seed 42
     """) + ["--kv-transfer-config", json.dumps(transfer)]
+    if worker_extension:
+        args.extend(("--worker-extension-cls", worker_extension))
     with SingleNodeMooncakeManager(pool_config, f"{tmp_path.name}-{master_port}") as pool:
         env = {
             **pool.server_envs,
