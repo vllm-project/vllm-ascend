@@ -1574,12 +1574,11 @@ def is_qfa_int8_kv_quant(vllm_config: VllmConfig | None) -> bool:
     """Weight-driven: the ModelSlim config detects QK_INT8_DYNAMIC_V_INT8.
 
     The scheme is selected by the checkpoint's per-layer quant_type combined
-    with --kv-cache-dtype int8; no separate dtype string exists. The property
-    on the quant config is set after the quant_description is parsed.
+    with --kv-cache-dtype int8; no separate dtype string exists.
     """
     if vllm_config is None:
         return False
-    quant_config = getattr(vllm_config.model_config, "quantization_config", None)
+    quant_config = getattr(vllm_config, "quant_config", None)
     return bool(getattr(quant_config, "enable_qfa_int8_quant", False))
 
 
