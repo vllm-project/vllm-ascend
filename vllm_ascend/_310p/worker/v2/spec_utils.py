@@ -6,11 +6,59 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextvars import ContextVar, Token
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 import torch
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+
+from vllm_ascend._310p.worker.v2.sample.random_sample import random_sample
+
+_ASYNC_MTP_COMMIT: ContextVar[Callable[[], None] | None] = ContextVar(
+    "310p_async_mtp_commit",
+    default=None,
+)
+
+
+def get_async_mtp_commit() -> Callable[[], None] | None:
+    return _ASYNC_MTP_COMMIT.get()
+
+
+def set_async_mtp_commit(
+    commit: Callable[[], None] | None,
+) -> Token[Callable[[], None] | None]:
+    return _ASYNC_MTP_COMMIT.set(commit)
+
+
+def reset_async_mtp_commit(
+    token: Token[Callable[[], None] | None],
+) -> None:
+    _ASYNC_MTP_COMMIT.reset(token)
+
+
+@lru_cache(maxsize=16)
+def cached_offsets(device: torch.device, capacity: int) -> torch.Tensor:
+    return torch.arange(capacity, device=device)
+
+
+@lru_cache(maxsize=64)
+def cached_uniform_req_of_tok(device: torch.device, num_reqs: int, width: int) -> torch.Tensor:
+    return torch.arange(num_reqs, device=device).repeat_interleave(width)
+
+
+def copy_prefix_310p(buffer: torch.Tensor, values: torch.Tensor, offsets: torch.Tensor) -> None:
+    values = values.reshape(-1)
+    count = values.numel()
+    if count == 0:
+        return
+    if buffer.device.type == "npu" and (count * buffer.element_size()) % 32 != 0:
+        # An unaligned 310P prefix copy can overwrite the next padded slots.
+        buffer.index_copy_(0, offsets[:count], values)
+    else:
+        buffer[:count].copy_(values)
 
 
 def expand_idx_mapping_cpu(
@@ -185,23 +233,18 @@ def greedy_rejection_sample_cpu(
     )
 
 
-def _draw_uniform_cpu(generator: torch.Generator | None) -> float:
-    if generator is None:
-        u = torch.rand((), dtype=torch.float32)
-    else:
-        u = torch.rand((), dtype=torch.float32, generator=generator)
-    return float(u.clamp_min_(_UNIFORM_TINY).item())
+def _draw_uniform(generator: torch.Generator | None, device: torch.device) -> float:
+    uniform = torch.rand((1,), dtype=torch.float32, device=device, generator=generator)
+    return float(uniform.clamp_min_(_UNIFORM_TINY).item())
 
 
-def _sample_from_probs_row_cpu(probs_row: torch.Tensor, generator: torch.Generator | None) -> int:
-    """Inverse-CDF sample one token from a 1-D probability row (CPU)."""
-    row = probs_row.detach().to(dtype=torch.float32, device="cpu")
-    total = float(row.sum().item())
-    if total <= 0.0:
-        return int(row.argmax().item())
-    u = _draw_uniform_cpu(generator) * total
-    cdf = row.cumsum(dim=-1)
-    return int(torch.searchsorted(cdf, torch.tensor([u], dtype=torch.float32), right=True).item())
+def _sample_from_probs_row(probs_row: torch.Tensor, generator: torch.Generator | None) -> int:
+    """Sample on the logits device and return the token for CPU bookkeeping."""
+    generators = {0: generator} if generator is not None else {}
+    # The shared sampler divides probabilities in place. Preserve the caller's
+    # probability row, which may be a view into the rejection sampling batch.
+    sampled = random_sample(probs_row.unsqueeze(0).clone(), generators)
+    return int(sampled.item())
 
 
 def probabilistic_rejection_sample_cpu(
@@ -215,15 +258,13 @@ def probabilistic_rejection_sample_cpu(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """MTP rejection with temperature (Leviathan, draft one-hot / IS_NGRAM).
 
-    Aligns with MRV1 ``rejection_random_sample_pytorch`` when ``draft_probs`` is
-    None: accept draft iff ``u < p_target(draft)``; on reject sample a recovered
-    token from the residual distribution; bonus token sampled from the last
-    logit row. Greedy requests (``temperature≈0``) keep argmax semantics.
+    Treat each draft as a one-hot distribution. Accept it iff
+    ``u < p_target(draft)``. On rejection, sample from the residual distribution.
+    If all drafts are accepted, sample a bonus token from the last logit row.
+    Greedy requests use argmax.
 
     ``target_logits`` must already include temperature / top-k / top-p processing.
     """
-    from vllm_ascend._310p.sample.sampler import _prepare_cpu_generators_310p
-
     cu_np = cu_num_logits_np
     num_reqs = cu_np.shape[0] - 1
     max_tokens = num_speculative_steps + 1
@@ -235,10 +276,6 @@ def probabilistic_rejection_sample_cpu(
     target_argmax_cpu = target_logits.argmax(dim=-1).to(dtype=torch.int32).detach().cpu().numpy()
     draft_cpu = draft_sampled_cpu.to(dtype=torch.int32).numpy()
 
-    # Prepare CPU RNG keyed by request-state index (MRV1 generator cache).
-    sources = {int(req): gen for req, gen in source_generators.items()}
-    prepared = _prepare_cpu_generators_310p(sources) if sources else {}
-
     for batch_idx in range(num_reqs):
         start = int(cu_np[batch_idx])
         end = int(cu_np[batch_idx + 1])
@@ -246,7 +283,7 @@ def probabilistic_rejection_sample_cpu(
             continue
         req_state_idx = int(idx_mapping_np[batch_idx])
         is_greedy = float(temperature_np[req_state_idx]) < _SAMPLING_EPS
-        gen = prepared.get(req_state_idx)
+        gen = source_generators.get(req_state_idx)
 
         accepted = 0
         for logit_idx in range(start, end):
@@ -263,31 +300,31 @@ def probabilistic_rejection_sample_cpu(
                 accepted += 1
                 break
 
-            # Probabilistic (MRV1 IS_NGRAM / MTP): u < p(draft).
+            # Probabilistic acceptance: u < p(draft).
             if accepted < num_speculative_steps and not is_bonus:
                 draft_token = int(draft_cpu[logit_idx + 1])
                 if draft_token < 0:
                     # Invalid pad draft → force recover/bonus path.
-                    row = probs[logit_idx].detach().cpu()
-                    sampled_cpu[batch_idx, accepted] = _sample_from_probs_row_cpu(row, gen)
+                    row = probs[logit_idx]
+                    sampled_cpu[batch_idx, accepted] = _sample_from_probs_row(row, gen)
                     accepted += 1
                     break
                 p_draft = float(probs[logit_idx, draft_token].item())
-                u = _draw_uniform_cpu(gen)
+                u = _draw_uniform(gen, target_logits.device)
                 if u < p_draft:
                     sampled_cpu[batch_idx, accepted] = draft_token
                     accepted += 1
                     continue
                 # Reject: sample recovered token from residual (zero draft mass).
-                row = probs[logit_idx].detach().cpu().clone()
+                row = probs[logit_idx].clone()
                 row[draft_token] = 0.0
-                sampled_cpu[batch_idx, accepted] = _sample_from_probs_row_cpu(row, gen)
+                sampled_cpu[batch_idx, accepted] = _sample_from_probs_row(row, gen)
                 accepted += 1
                 break
 
             # Bonus token (all drafts accepted) or final logit.
-            row = probs[logit_idx].detach().cpu()
-            sampled_cpu[batch_idx, accepted] = _sample_from_probs_row_cpu(row, gen)
+            row = probs[logit_idx]
+            sampled_cpu[batch_idx, accepted] = _sample_from_probs_row(row, gen)
             accepted += 1
             break
 
@@ -321,6 +358,93 @@ def prepare_prefill_inputs_cpu(
     Full-buffer ``.cpu()`` of target/draft tensors was a major 310P MTP cost.
     """
     del max_num_reqs
+    if _ASYNC_MTP_COMMIT.get() is not None:
+        n = input_batch.num_reqs
+        num_tokens = int(input_batch.query_start_loc_np[n])
+        device = input_buffers.input_ids.device
+        full_offsets = cached_offsets(
+            device,
+            max(
+                input_buffers.input_ids.numel(),
+                input_buffers.query_start_loc.numel(),
+                num_tokens,
+            ),
+        )
+        if num_tokens > 0 and n > 0:
+            offsets = full_offsets[:num_tokens]
+            qsl = input_batch.query_start_loc[: n + 1]
+            qsl_long = qsl.to(dtype=torch.long)
+            starts = qsl_long[:-1]
+            ends = qsl_long[1:]
+            counts = ends - starts
+            rejected = num_rejected[:n].to(dtype=torch.long)
+            kept_end = ends - rejected
+            kept_len = (kept_end - starts).clamp_min(0)
+            kept_last = (kept_end - 1).clamp_min(0)
+
+            # Fast path for uniform-width batches avoids repeat_interleave kernel.
+            qsl_np = input_batch.query_start_loc_np[: n + 1]
+            width = num_tokens // n if num_tokens % n == 0 else 0
+            if width > 0 and int(qsl_np[0]) == 0 and np.all(np.diff(qsl_np) == width):
+                req_of_tok = cached_uniform_req_of_tok(device, n, width)
+            else:
+                req_of_tok = torch.repeat_interleave(full_offsets[:n], counts, output_size=num_tokens)
+
+            req_idx = input_batch.idx_mapping[:n].to(dtype=torch.long)
+            last_tok = last_sampled.reshape(-1).index_select(0, req_idx)
+            next_prefill = next_prefill_tokens.reshape(-1).index_select(0, req_idx).to(last_tok.dtype)
+            next_tok = torch.where(num_sampled[:n] > 0, last_tok, next_prefill)
+
+            kept_end_tok = kept_end.index_select(0, req_of_tok)
+            kept_len_tok = kept_len.index_select(0, req_of_tok)
+            has_kept = kept_len_tok > 0
+            is_shift = has_kept & (offsets < kept_end_tok - 1)
+            is_last = has_kept & (offsets == kept_end_tok - 1)
+
+            shift_ids = input_batch.input_ids.index_select(0, (offsets + 1).clamp_max(num_tokens - 1))
+            next_tok_per_tok = next_tok.index_select(0, req_of_tok)
+            old_ids = input_buffers.input_ids[:num_tokens]
+            new_ids = torch.where(
+                is_shift,
+                shift_ids.to(old_ids.dtype),
+                torch.where(is_last, next_tok_per_tok.to(old_ids.dtype), old_ids),
+            )
+            copy_prefix_310p(input_buffers.input_ids, new_ids, full_offsets)
+
+            old_pos = input_buffers.positions[:num_tokens]
+            new_pos = torch.where(
+                is_shift | is_last,
+                input_batch.positions[:num_tokens].to(old_pos.dtype),
+                old_pos,
+            )
+            copy_prefix_310p(input_buffers.positions, new_pos, full_offsets)
+
+            current_draft_step.zero_()
+            input_buffers.query_start_loc.fill_(num_tokens)
+            copy_prefix_310p(
+                input_buffers.query_start_loc,
+                qsl.to(input_buffers.query_start_loc.dtype),
+                full_offsets,
+            )
+            input_buffers.seq_lens.zero_()
+            copy_prefix_310p(
+                input_buffers.seq_lens,
+                input_batch.seq_lens[:n].to(input_buffers.seq_lens.dtype),
+                full_offsets,
+            )
+            last_token_indices.zero_()
+            copy_prefix_310p(
+                last_token_indices,
+                kept_last.to(last_token_indices.dtype),
+                full_offsets,
+            )
+        else:
+            current_draft_step.zero_()
+            input_buffers.query_start_loc.zero_()
+            input_buffers.seq_lens.zero_()
+            last_token_indices.zero_()
+        return last_token_indices
+
     num_reqs = input_batch.num_reqs
     query_start_loc_np = input_batch.query_start_loc_np
     idx_mapping_np = input_batch.idx_mapping_np
@@ -371,7 +495,7 @@ def prepare_prefill_inputs_cpu(
         kept_end = query_start + query_len
         if query_len > 1:
             # 310P: NPU slice-assign can corrupt the destination tail element
-            # (see llm_base_proposer_310.set_inputs_first_pass). Save/restore
+            # on the persistent drafter input_ids buffer. Save/restore
             # draft_input_ids[kept_end-1] around the shift copy.
             tail_idx = kept_end - 1
             tail_save = draft_input_ids[tail_idx].clone()
@@ -505,6 +629,11 @@ def set_prefill_host_meta(
         "last_sampled_np": last_sampled_np,
         "next_prefill_np": next_prefill_np,
     }
+
+
+def clear_prefill_host_meta() -> None:
+    global _PREFILL_HOST_META
+    _PREFILL_HOST_META = None
 
 
 def update_draft_inputs_cpu(

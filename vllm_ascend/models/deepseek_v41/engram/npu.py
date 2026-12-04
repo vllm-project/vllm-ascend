@@ -10,8 +10,12 @@ copy nor a host-side gather.
 """
 
 import ctypes
+import logging
+import mmap
 from functools import cache
 from multiprocessing import shared_memory
+from time import monotonic
+from typing import cast
 from unittest.mock import patch
 
 import torch
@@ -25,6 +29,14 @@ SCALE_GROUP = 32
 # can express, so the device address of every group of rows is published
 # separately.
 CHUNK_ROWS = 1 << 22
+
+
+def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
+    """Ask the kernel to back a shared Engram mapping with shmem THPs."""
+    try:
+        cast(mmap.mmap, shm.buf.obj).madvise(mmap.MADV_HUGEPAGE, 0, size)
+    except (AttributeError, OSError) as exc:
+        logger.warning("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", exc)
 
 
 def engram_cpu_offload(vllm_config) -> bool:
@@ -132,25 +144,48 @@ def _host_library() -> ctypes.CDLL:
     return lib
 
 
+class HostUvaBufferCleanupError(RuntimeError):
+    """Keep a partially constructed host buffer available for cleanup retry."""
+
+    def __init__(self, host_buffer, initialization_error, cleanup_error):
+        super().__init__(
+            f"Host buffer initialization failed: {initialization_error}; "
+            f"cleanup failed: {cleanup_error}. Retry host_buffer.close()."
+        )
+        self.host_buffer = host_buffer
+
+
 class HostUvaBuffer:
     """Host memory the device gathers from directly."""
 
-    def __init__(self, shape, dtype, device):
+    def __init__(self, shape, dtype, device, buffer_name, module):
         self.lib = _host_library()
+        self._registered = False
+        self.ptrs = None
+        self.tensor = None
+        self.buffer = None
         rows = int(shape[0])
         row_elements = int(torch.Size(shape[1:]).numel())
         self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
         size = rows * self.row_bytes
-        self.pointer = ctypes.c_void_p()
-        rc = self.lib.aclrtMallocHost(ctypes.byref(self.pointer), size, 0)
+        # Align the payload to avoid incorrect device reads observed on A3/CANN 9.2;
+        # retain the original allocation for free.
+        alignment = 64 * 1024
+        self._allocation_pointer = ctypes.c_void_p()
+        rc = self.lib.aclrtMallocHost(ctypes.byref(self._allocation_pointer), size + alignment - 1, 0)
         if rc:
             raise RuntimeError(f"aclrtMallocHost failed: rc={rc} size={size}")
-        self.buffer = (ctypes.c_char * size).from_address(self.pointer.value)
-        self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
+        allocation_address = self._allocation_pointer.value
+        if allocation_address is None:
+            raise RuntimeError("aclrtMallocHost returned a NULL pointer")
+        self.pointer = ctypes.c_void_p((allocation_address + alignment - 1) // alignment * alignment)
         try:
+            self.buffer = (ctypes.c_char * size).from_address(self.pointer.value)
+            self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
             rc = self.lib.aclrtHostRegisterV2(self.pointer, size, DeviceOperator.host_register_flags())
             if rc:
                 raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
+            self._registered = True
             address = ctypes.c_void_p()
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
             if rc:
@@ -160,14 +195,22 @@ class HostUvaBuffer:
                 dtype=torch.int64,
                 device=device,
             )
-        except Exception:
-            # A half-built buffer must not leave the host range registered: the
-            # caller only sees the exception, so nothing else can release it.
-            self.lib.aclrtHostUnregister(self.pointer)
-            self.lib.aclrtFreeHost(self.pointer)
-            self.tensor = None
-            self.buffer = None
-            self.pointer = ctypes.c_void_p()
+            # Own the address table on the owning module: it is a device tensor
+            # built while the sleep-mode weights mem-pool is active, and
+            # level-2 sleep backs up nothing while restoring only
+            # ``named_buffers()``, so an unregistered table comes back empty and
+            # the gather kernel then dereferences garbage.  Registering here
+            # rather than at the call site keeps every construction covered.
+            module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
+        except Exception as initialization_error:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                # Assignment to the caller's owner has not completed. Retain
+                # this allocation on the exception rather than lose the only
+                # handle capable of retrying unregister/free.
+                raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
+            raise
             raise
 
     def close(self):
@@ -181,15 +224,18 @@ class HostUvaBuffer:
             return
         if self.ptrs is not None and self.ptrs.device.type == "npu":
             torch.npu.synchronize()
-        rc = self.lib.aclrtHostUnregister(self.pointer)
+        if self._registered:
+            rc = self.lib.aclrtHostUnregister(self.pointer)
+            if rc:
+                raise RuntimeError(f"aclrtHostUnregister failed: rc={rc}")
+            self._registered = False
+        # A failed free must remain retryable without unregistering twice.
+        rc = self.lib.aclrtFreeHost(self._allocation_pointer)
         if rc:
-            raise RuntimeError(f"aclrtHostUnregister failed: rc={rc}")
+            raise RuntimeError(f"aclrtFreeHost failed: rc={rc}")
         self.tensor = None
         self.buffer = None
         self.ptrs = None
-        rc = self.lib.aclrtFreeHost(self.pointer)
-        if rc:
-            raise RuntimeError(f"aclrtFreeHost failed: rc={rc}")
         self.pointer = ctypes.c_void_p()
 
 
@@ -214,6 +260,7 @@ def gather_dequantize_host_uva(
     from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
     pad_heads = local_heads if pad_heads is None else pad_heads
+    assert codes.tensor is not None
     width = codes.tensor.shape[-1]
     vocab_end = codes.tensor.shape[0] if vocab_end is None else vocab_end
     tokens = ids.shape[0]
@@ -255,7 +302,7 @@ class SharedUvaBuffer:
     mapping with CANN. The leader unlinks it after all ranks have attached.
     """
 
-    def __init__(self, shape, dtype, device, group):
+    def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
         self.lib = _host_library()
         self.group = group
         rows = int(shape[0])
@@ -293,14 +340,30 @@ class SharedUvaBuffer:
                     self.shm = shared_memory.SharedMemory(name=name)
             assert self.shm.size >= size
             address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
-            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, DeviceOperator.host_register_flags())
+            _madvise_hugepage(self.shm, size)
+            flags = DeviceOperator.host_register_flags()
+            reporting_error = ""
+            log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
+            if log_registration:
+                rank = dist.get_global_rank(cpu_group, group.rank_in_group)
+                table = buffer_name.removeprefix("_").removesuffix("_uva")
+                registration = f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={size} shm={name}"
+                logger.info("Shared Engram registration start %s", registration)
+                started = monotonic()
+            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, flags)
+            if not rc:
+                # Let close() unregister the range even if the end clock or logger raises.
+                self.pointer = address_of_mapping
+            if log_registration:
+                try:
+                    elapsed = monotonic() - started
+                    logger.info("Shared Engram registration end %s elapsed=%.6fs rc=%d", registration, elapsed, rc)
+                except Exception as exc:
+                    if not rc:
+                        raise
+                    reporting_error = f"; completion reporting failed: {type(exc).__name__}: {exc}"
             if rc:
-                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
-            # Registration succeeded: from here on the mapping owes exactly one
-            # aclrtHostUnregister, and close() must keep the owner until it
-            # returns success.  ``pointer`` is therefore set only
-            # after the registration it has to undo exists.
-            self.pointer = address_of_mapping
+                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}{reporting_error}")
             address = ctypes.c_void_p()
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
             if rc:
@@ -311,24 +374,34 @@ class SharedUvaBuffer:
                 dtype=torch.int64,
                 device=device,
             )
+            # Registered here for the same reason as in HostUvaBuffer.__init__:
+            # a level-2 wake restores ``named_buffers()`` only.
+            module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
         except Exception as exc:  # noqa: BLE001 - aggregated below
             error = f"{type(exc).__name__}: {exc}"
 
         errors: list[str | None] = [None] * group.world_size
         dist.all_gather_object(errors, error, group=cpu_group)
-        failures = "; ".join(f"rank {rank}: {failure}" for rank, failure in enumerate(errors) if failure is not None)
+        failures = "; ".join(
+            f"rank {dist.get_global_rank(cpu_group, index)}: {failure}"
+            for index, failure in enumerate(errors)
+            if failure is not None
+        )
         # Fence every mapping (or every failure) before the leader unlinks.
         dist.barrier(group=cpu_group)
-        if failures:
-            try:
-                self.close()
-            except RuntimeError as exc:  # a rank that did register still owes it
-                failures = f"{failures}; release failed: {exc}"
-            if group.rank_in_group == 0:
-                self._unlink()
-            raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
+        # Unlink while the leader still owns the SharedMemory handle: close()
+        # clears it. Existing mappings remain valid until each rank closes them.
         if group.rank_in_group == 0:
             self._unlink()
+        if failures:
+            initialization_error = RuntimeError(f"Engram shared-memory initialization failed: {failures}")
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                # Construction has not returned an owner to the caller yet.
+                # Keep the mapping alive until unregister/close can be retried.
+                raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
+            raise initialization_error
 
     def _unlink(self) -> None:
         try:

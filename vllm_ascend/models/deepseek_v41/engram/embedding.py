@@ -14,7 +14,7 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 
 import json
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -32,8 +32,15 @@ from vllm.model_executor.utils import set_weight_attrs
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
+from .local_shared_vmm import (
+    EngramSharedInitError,
+    LocalSharedVmmBuffer,
+    LocalSharedVmmScaleView,
+    local_vmm_available,
+)
 from .npu import (
     HostUvaBuffer,
+    HostUvaBufferCleanupError,
     SharedUvaBuffer,
     gather_dequantize_engram_int8,
     gather_dequantize_host_uva,
@@ -46,6 +53,54 @@ from .parallel import (
     get_engram_dp_group,
     get_engram_dp_size,
 )
+from .shared_pool import rollback_shared_engram
+
+if TYPE_CHECKING:
+    from .shared_host import HostTableSlice
+    from .shared_pool import SharedPoolClient
+
+HOST_OFFLOAD_STORAGE_ATTR = "_host_offload_storage"
+SKIP_DUMMY_INIT_ATTR = "_ascend_skip_dummy_init"
+
+_HOST_OFFLOAD_PARAMS = (
+    ("weight", "_codes_uva"),
+    ("weight_scale_inv", "_scales_uva"),
+)
+
+
+def register_host_offload_storage(module: nn.Module) -> None:
+    """Expose a host-offloaded table's storage to reload and weight updates.
+
+    ``cpu_offload`` aliases ``weight``/``weight_scale_inv`` onto registered host
+    memory.  A layerwise reload moves the parameters to the meta device and would
+    materialize them again on the device - a full per-rank allocation for a table
+    this large (see ``worker/patch_offload_reload.py`` in
+    ``vllm_ascend/patch/__init__.py``).  Attaching the host range here gives the
+    reload the tensor to rebuild the parameter on, so an update lands in the
+    storage the lookup kernel already reads.
+    """
+    for param_name, holder_attr in _HOST_OFFLOAD_PARAMS:
+        param = getattr(module, param_name, None)
+        holder = getattr(module, holder_attr, None)
+        if holder is None:
+            continue
+        if not isinstance(param, nn.Parameter):
+            raise TypeError(f"{type(module).__name__}.{param_name} must be a Parameter to carry {holder_attr}")
+        # Registered storage, not a registered buffer: a non-persistent buffer
+        # that aliases a parameter's storage is deliberately not captured for
+        # reloading (`_is_non_persistent_parameter_alias_buffer`), and the
+        # quantized scale parameter is a second alias of the codes range.
+        try:
+            param.__dict__[HOST_OFFLOAD_STORAGE_ATTR] = holder.tensor
+        except AttributeError as exc:
+            raise RuntimeError(
+                f"{type(module).__name__}.{param_name} cannot carry its host storage; a layerwise reload would "
+                f"rebuild the offloaded table on the device and run out of memory"
+            ) from exc
+
+
+class EngramSharedLoadError(RuntimeError):
+    """A checkpoint error has been propagated to the entire sharing group."""
 
 
 class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
@@ -61,13 +116,40 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         cpu_offload: bool = False,
         dp_shared_memory: bool = False,
         storage_dtype: torch.dtype = torch.int8,
+        local_vmm: bool = False,
+        remote_reader=None,
+        shared_pool_endpoint: str | None = None,
+        shared_pool_identity: str | None = None,
+        shared_pool_key: str | None = None,
+        checkpoint_layer_id: int | None = None,
+        dummy: bool = False,
     ) -> None:
+        if local_vmm and (remote_reader is not None or shared_pool_endpoint):
+            raise ValueError("Local Engram VMM cannot be combined with an external shared table")
+        self._remote_reader = remote_reader
+        if remote_reader is not None and shared_pool_endpoint:
+            raise ValueError("Remote reader and shared pool are mutually exclusive")
+        if remote_reader is not None and (
+            not cpu_offload or not dp_shared_memory or storage_dtype not in (torch.int8, torch.float8_e4m3fn)
+        ):
+            raise ValueError("Remote Engram requires INT8 or FP8 cpu_offload with dp_shared_memory")
+        self._shared_pool_spec = (shared_pool_endpoint, shared_pool_identity, shared_pool_key)
+        self._shared_pool_client: SharedPoolClient | None = None
+        if shared_pool_endpoint and (
+            not cpu_offload or storage_dtype != torch.int8 or not shared_pool_identity or not shared_pool_key
+        ):
+            raise ValueError("Shared Engram requires INT8 host storage and an explicit pool identity/key")
         self.storage_dtype = storage_dtype
         if storage_dtype not in (torch.bfloat16, torch.int8, torch.float8_e4m3fn):
             raise ValueError(f"Unsupported Engram storage dtype: {storage_dtype}")
         self.scale_dtype = torch.uint8 if storage_dtype == torch.float8_e4m3fn else torch.float32
+        self._dummy = dummy
         self.cpu_offload = cpu_offload
+        self.local_vmm = local_vmm
+        if local_vmm and (not cpu_offload or not dp_shared_memory or storage_dtype != torch.int8):
+            raise ValueError("Local Engram VMM requires shared CPU offload with INT8/FP32 storage")
         self.layer_hash_index = layer_hash_index
+        self.checkpoint_layer_id = checkpoint_layer_id
         self._shared_group = None
         if not all(in_the_same_node_as(get_tp_group().cpu_group)):
             raise ValueError("Ascend Engram requires the TP ranks of one replica to stay on a single node")
@@ -80,13 +162,15 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             if group is None or group.world_size <= 1:
                 raise ValueError("dp_shared_memory needs a node-local sharing group with more than one rank")
             self._shared_group = group
+            if self.local_vmm:
+                self.local_vmm = local_vmm_available(group)
             # DP x PCP peers map the same TP shard and look up their own
             # tokens without per-step DP lookup collectives.
             self.dp_size = 1
         else:
             self.dp_size = max(get_engram_dp_size(), 1)
-        self._codes_uva: HostUvaBuffer | SharedUvaBuffer | None = None
-        self._scales_uva: HostUvaBuffer | SharedUvaBuffer | None = None
+        self._codes_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmBuffer | None = None
+        self._scales_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmScaleView | None = None
         # The upstream constructor queries CUDA properties; keep its parameter
         # contract with Ascend storage and device allocation.
         nn.Module.__init__(self)
@@ -110,27 +194,45 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self.vocab_end_idx = sum(head_sizes[: self.head_start + self.part_n_hash_cols])
         self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
         weight, scales = self._allocate_weights()
-        self.weight = nn.Parameter(weight, requires_grad=False)
-        self.weight_scale_inv = nn.Parameter(scales, requires_grad=False) if scales is not None else None
-        for param in (self.weight, self.weight_scale_inv):
-            if param is None:
-                continue
-            set_weight_attrs(param, {"weight_loader": self._weight_loader, "engram_vocab_start": self.vocab_start_idx})
-        if cpu_offload:
-            set_weight_attrs(self.weight, {"dummy_weight_value": 0})
-            if self.weight_scale_inv is not None:
-                scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
-                set_weight_attrs(self.weight_scale_inv, {"dummy_weight_value": scale_one})
-            logger.info(
-                "Engram table offloaded to registered host memory: %d rows x %d, %.2f GiB per rank",
-                self.part_num_embeddings,
-                self.dim,
-                (
-                    weight.numel() * weight.element_size()
-                    + (scales.numel() * scales.element_size() if scales is not None else 0)
+        try:
+            self.weight = nn.Parameter(weight, requires_grad=False)
+            self.weight_scale_inv = nn.Parameter(scales, requires_grad=False) if scales is not None else None
+            for param in (self.weight, self.weight_scale_inv):
+                if param is None:
+                    continue
+                set_weight_attrs(
+                    param, {"weight_loader": self._weight_loader, "engram_vocab_start": self.vocab_start_idx}
                 )
-                / 1024**3,
-            )
+            if remote_reader is None:
+                scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
+                is_shared_follower = self._shared_group is not None and self._shared_group.rank_in_group != 0
+                skip_dummy_init = self._dummy or is_shared_follower
+                for param, value in ((self.weight, 0), (self.weight_scale_inv, scale_one)):
+                    if param is not None:
+                        set_weight_attrs(param, {"dummy_weight_value": value, SKIP_DUMMY_INIT_ATTR: skip_dummy_init})
+            if cpu_offload and remote_reader is None:
+                logger.info(
+                    "Engram table offloaded to %s host memory: %d rows x %d, %.2f GiB per rank",
+                    "VMM-mapped" if self.local_vmm else "registered",
+                    self.part_num_embeddings,
+                    self.dim,
+                    (
+                        weight.numel() * weight.element_size()
+                        + (scales.numel() * scales.element_size() if scales is not None else 0)
+                    )
+                    / 1024**3,
+                )
+
+        except BaseException:
+            if self._shared_pool_client is not None:
+                if rollback_shared_engram(self._shared_pool_client.close):
+                    self._shared_pool_client = None
+            raise
+
+        register_host_offload_storage(self)
+
+    def process_weights_after_loading(self) -> None:
+        """Ascend storage setup is complete at load time and has no GPU peer table to finalize."""
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:
@@ -142,31 +244,113 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         scales_shape = (self.part_num_embeddings, self.dim // self.block_size)
         device = torch.device("npu", torch.npu.current_device())
         quantized = self.storage_dtype != torch.bfloat16
-        if not self.cpu_offload:
+        if getattr(self, "_remote_reader", None) is not None:
             return (
-                # Zeroed, not empty: the engine profiles the model (and runs the
-                # Engram lookups) before the checkpoint is read, and a table of
-                # uninitialised rows poisons the stream enough to break the MoE
-                # routing later in that same forward.
-                torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
-                torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
+                torch.empty(codes_shape, dtype=self.storage_dtype, device="meta"),
+                torch.empty(scales_shape, dtype=self.scale_dtype, device="meta"),
             )
-        if self._shared_group is not None:
-            # One physical copy of the mapped range, registered by each
-            # rank in the sharing group.
-            self._codes_uva = SharedUvaBuffer(codes_shape, self.storage_dtype, device, self._shared_group)
-            if quantized:
-                self._scales_uva = SharedUvaBuffer(scales_shape, self.scale_dtype, device, self._shared_group)
-            return self._codes_uva.tensor, self._scales_uva.tensor if self._scales_uva is not None else None
-        self._codes_uva = HostUvaBuffer(codes_shape, self.storage_dtype, device)
+        pool_endpoint, identity, key = self._shared_pool_spec
+        if pool_endpoint:
+            from .common import warmup_shared_engram_aicpu
+            from .shared_pool import SharedPoolClient
+
+            assert identity is not None and key is not None
+            warmup_shared_engram_aicpu()
+            client = SharedPoolClient(pool_endpoint, identity, device=device)
+            self._shared_pool_client = client
+            try:
+                self._codes_uva = codes = client.view(
+                    key + ".weight",
+                    self.vocab_start_idx,
+                    self.vocab_end_idx,
+                    rows=self.num_embeddings,
+                    width=self.dim,
+                    dtype=torch.int8,
+                )
+                self._scales_uva = scales = client.view(
+                    key + ".scale",
+                    self.vocab_start_idx,
+                    self.vocab_end_idx,
+                    rows=self.num_embeddings,
+                    width=self.dim // self.block_size,
+                    dtype=torch.float32,
+                )
+                return codes.tensor, scales.tensor
+            except BaseException:
+                rollback_shared_engram(client.close)
+                raise
+        dummy = getattr(self, "_dummy", False)
+        scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
+        if not self.cpu_offload:
+            # Use a byte view because NPU zero_ does not support FP8.
+            codes_dtype = torch.uint8 if self.storage_dtype == torch.float8_e4m3fn else self.storage_dtype
+            codes = torch.zeros(codes_shape, dtype=codes_dtype, device=device).view(self.storage_dtype)
+            scales = (
+                torch.full(scales_shape, scale_one if dummy else 0, dtype=self.scale_dtype, device=device)
+                if quantized
+                else None
+            )
+            return codes, scales
+        if self.local_vmm:
+            assert self._shared_group is not None
+            try:
+                codes = LocalSharedVmmBuffer(
+                    codes_shape,
+                    self.storage_dtype,
+                    device,
+                    self._shared_group,
+                    scales_shape=scales_shape,
+                    scale_dtype=self.scale_dtype,
+                    dummy=dummy,
+                )
+            except EngramSharedInitError as exc:
+                logger.warning("Engram Host VMM allocation failed; using HostRegister: %s", exc)
+                self.local_vmm = False
+                self._shared_group._engram_local_vmm_available = False
+            else:
+                self._codes_uva = codes
+                assert codes.scales is not None
+                self._scales_uva = codes.scales
+                return codes.tensor, codes.scales.tensor
+        self._codes_uva = self._allocate_host_table(codes_shape, self.storage_dtype, device, "_codes_uva")
         if quantized:
-            self._scales_uva = HostUvaBuffer(scales_shape, self.scale_dtype, device)
-            self._scales_uva.tensor.zero_()
-        # Same reason as the device path: aclrtMallocHost hands back whatever
-        # was in the pages, and the profiling forward looks up before the
-        # checkpoint load fills them.
-        self._codes_uva.tensor.zero_()
+            try:
+                self._scales_uva = self._allocate_host_table(scales_shape, self.scale_dtype, device, "_scales_uva")
+            except BaseException as initialization_error:
+                try:
+                    self._codes_uva.close()
+                except Exception as cleanup_error:
+                    # The scales error can itself carry a buffer that needs a cleanup retry.
+                    raise HostUvaBufferCleanupError(
+                        self._codes_uva, initialization_error, cleanup_error
+                    ) from initialization_error
+                self._codes_uva = None
+                self._buffers.pop("_codes_uva_ptrs", None)
+                raise
+        if dummy and self._scales_uva is not None:
+            if self._shared_group is None or self._shared_group.rank_in_group == 0:
+                assert self._scales_uva.tensor is not None
+                self._scales_uva.tensor.fill_(scale_one)
+            if self._shared_group is not None:
+                dist.barrier(group=self._shared_group.cpu_group)
+        if self._shared_group is None:
+            # aclrtMallocHost may return dirty pages that the profiling forward
+            # reads before the checkpoint load fills them.
+            if not dummy and self._scales_uva is not None:
+                assert self._scales_uva.tensor is not None
+                self._scales_uva.tensor.zero_()
+            assert self._codes_uva.tensor is not None
+            self._codes_uva.tensor.zero_()
         return self._codes_uva.tensor, self._scales_uva.tensor if self._scales_uva is not None else None
+
+    def _allocate_host_table(
+        self, shape: tuple[int, int], dtype: torch.dtype, device: torch.device, name: str
+    ) -> HostUvaBuffer | SharedUvaBuffer:
+        if self._shared_group is None:
+            return HostUvaBuffer(shape, dtype, device, name, self)
+        return SharedUvaBuffer(
+            shape, dtype, device, self._shared_group, name, self, checkpoint_layer_id=self.checkpoint_layer_id
+        )
 
     def close_host_offload(self) -> None:
         """Release the registered host ranges (shutdown / reload path).
@@ -178,6 +362,28 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         stays retryable and a half-finished release never leaves a live
         parameter pointing at memory the other buffer has already freed.
         """
+        reader = getattr(self, "_remote_reader", None)
+        if reader is not None:
+            reader.close()
+            return
+        client = getattr(self, "_shared_pool_client", None)
+        if client is not None:
+            client.close()
+            self._shared_pool_client = None
+            self._codes_uva = self._scales_uva = None
+            self.weight = nn.Parameter(torch.empty(0, dtype=self.storage_dtype, device="meta"), requires_grad=False)
+            self.weight_scale_inv = nn.Parameter(
+                torch.empty(0, dtype=self.scale_dtype, device="meta"), requires_grad=False
+            )
+            return
+        if isinstance(self._codes_uva, LocalSharedVmmBuffer):
+            self._codes_uva.close_collective()
+            self._codes_uva = self._scales_uva = None
+            self.weight = nn.Parameter(torch.empty(0, dtype=self.storage_dtype, device="meta"), requires_grad=False)
+            self.weight_scale_inv = nn.Parameter(
+                torch.empty(0, dtype=self.scale_dtype, device="meta"), requires_grad=False
+            )
+            return
         aliases = {
             "_codes_uva": "weight",
             "_scales_uva": "weight_scale_inv",
@@ -189,6 +395,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             buffer.close()
             setattr(self, name, None)
             param = getattr(self, alias)
+            # The released range is gone; drop the host storage the alias was
+            # rebuilt on so a later reload cannot materialize a parameter into
+            # unmapped host memory.
+            if isinstance(param, nn.Parameter):
+                param.__dict__.pop(HOST_OFFLOAD_STORAGE_ATTR, None)
             setattr(
                 self,
                 alias,
@@ -209,6 +420,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._checkpoint_key = key
 
     def _weight_loader(self, param, loaded_weight) -> None:
+        if getattr(self, "_remote_reader", None) is not None:
+            return
         if param is self.weight:
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
 
@@ -218,6 +431,15 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         Shared head slices have one writer per DP x PCP group. The final CPU
         collective synchronizes writes and propagates loading failures.
         """
+        if getattr(self, "_remote_reader", None) is not None:
+            return
+        if getattr(self, "_shared_pool_client", None) is not None:
+            pool_key = self._shared_pool_spec[2]
+            assert pool_key is not None
+            expected = pool_key + ".weight"
+            if key != expected:
+                raise ValueError("Shared Engram checkpoint key mismatch")
+            return  # The external owner has already loaded and published these rows.
         if self._shared_group is None:
             self._load_into_storage(model_path, key, chunk_rows)
             return
@@ -231,6 +453,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         dist.all_gather_object(errors, error, group=self._shared_group.cpu_group)
         failures = "; ".join(f"rank {rank}: {failure}" for rank, failure in enumerate(errors) if failure is not None)
         if failures:
+            if getattr(self, "local_vmm", False):
+                raise EngramSharedLoadError(f"Engram shared load failed: {failures}")
             raise RuntimeError(f"Engram shared load failed: {failures}")
 
     # The Ascend table is streamed out of these indexed safetensors shards.
@@ -262,6 +486,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             f"Engram table {key!r} is not in an indexed safetensors checkpoint "
             f"under {root} (found: {', '.join(named) or 'no index'})."
         )
+
+    def _store_rows(self, parameter, buffer, offset, source):
+        if isinstance(buffer, (LocalSharedVmmBuffer, LocalSharedVmmScaleView)):
+            buffer.publish(offset, source.to(dtype=parameter.dtype))
+        else:
+            parameter.data[offset : offset + len(source)].copy_(source)
 
     def _load_into_storage(self, model_path, key, chunk_rows) -> None:
         root = Path(model_path)
@@ -301,9 +531,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     for chunk_start in range(start, end, chunk_rows):
                         stop = min(chunk_start + chunk_rows, end)
                         offset = chunk_start - self.vocab_start_idx
-                        target_end = offset + (stop - chunk_start)
-                        self.weight.data[offset:target_end].copy_(tensor[chunk_start:stop])
-                        self.weight_scale_inv.data[offset:target_end].copy_(scale[chunk_start:stop])
+                        self._store_rows(
+                            self.weight, getattr(self, "_codes_uva", None), offset, tensor[chunk_start:stop]
+                        )
+                        self._store_rows(
+                            self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scale[chunk_start:stop]
+                        )
             elif source_dtype in ("F8_E4M3", "F8_E4M3FN"):
                 # Older devices use INT8/FP32 storage. Decode the checkpoint's
                 # E8M0 group-32 scales before requantizing; A5 takes the native
@@ -313,39 +546,43 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     for chunk_start in range(start, end, chunk_rows):
                         stop = min(chunk_start + chunk_rows, end)
                         offset = chunk_start - self.vocab_start_idx
-                        target_end = offset + (stop - chunk_start)
                         values = tensor[chunk_start:stop].float()
                         group_scales = scale[chunk_start:stop].float()
                         values = (values.unflatten(-1, (-1, self.block_size)) * group_scales.unsqueeze(-1)).flatten(-2)
                         codes, scales = quantize_engram_rows(values)
-                        self.weight.data[offset:target_end].copy_(codes)
-                        self.weight_scale_inv.data[offset:target_end].copy_(scales)
+                        self._store_rows(self.weight, getattr(self, "_codes_uva", None), offset, codes)
+                        self._store_rows(self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scales)
             else:
                 for chunk_start in range(start, end, chunk_rows):
                     stop = min(chunk_start + chunk_rows, end)
                     offset = chunk_start - self.vocab_start_idx
-                    target_end = offset + (stop - chunk_start)
                     codes, scales = quantize_engram_rows(tensor[chunk_start:stop].to(torch.float32))
-                    self.weight.data[offset:target_end].copy_(codes)
-                    self.weight_scale_inv.data[offset:target_end].copy_(scales)
+                    self._store_rows(self.weight, getattr(self, "_codes_uva", None), offset, codes)
+                    self._store_rows(self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scales)
         logger.info("Engram rows [%d, %d) loaded from %s", start, end, index[key])
 
-    def embed_gathered(self, gathered: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    def embed_gathered(
+        self, gathered: torch.Tensor, num_tokens: int, *, cpu_ids=None, local_values=None
+    ) -> torch.Tensor:
         """Embed ids already gathered across the EDP group.
 
         ``gathered`` is ``[slot * EDP, n_hash_cols]`` rank-major; each replica
         keeps its own ``num_tokens`` window. Returns ``[num_tokens, n_hash_cols,
         dim]`` bf16 with the heads back in checkpoint order.
         """
-        # The kernel walks ids as [token, columns] with a unit inner stride, and
-        # `gathered` is a slice of a [tokens, layers, columns] buffer.
-        gathered = gathered.contiguous()
-        out = torch.zeros(
-            (gathered.shape[0], self.part_n_hash_cols, self.dim),
-            dtype=torch.bfloat16,
-            device=gathered.device,
-        )
-        self.lookup(gathered, out)
+        # The kernel supports the per-layer slice without a contiguous copy.
+        if local_values is not None:
+            out = local_values
+        else:
+            out = torch.empty(
+                (gathered.shape[0], self.part_n_hash_cols, self.dim),
+                dtype=torch.bfloat16,
+                device=gathered.device,
+            )
+            if cpu_ids is None:
+                self.lookup(gathered, out)
+            else:
+                self.lookup(gathered, out, cpu_ids=cpu_ids)
         if self.dp_size > 1:
             out = exchange_engram_rows(out, num_tokens)
         else:
@@ -375,13 +612,17 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         gathered = gather_engram_hashes(indices, dp_shared_memory=self._shared_group is not None)
         return self.embed_gathered(gathered, num_tokens)
 
-    def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False) -> None:
+    def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False, *, cpu_ids=None) -> None:
         """Look up this shard's heads into ``[tokens, padded_heads, dim]`` bf16.
 
         All local head columns are written, including zeroes for invalid IDs.
         """
         tokens = indices.shape[0]
         if tokens == 0 or self.part_n_hash_cols == 0:
+            return
+        reader = getattr(self, "_remote_reader", None)
+        if reader is not None:
+            reader.lookup(self, indices, out, cpu_ids=cpu_ids)
             return
         launch = dict(
             head_start=self.head_start,

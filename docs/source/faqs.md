@@ -2,6 +2,8 @@
 
 ## Version Specific FAQs
 
+- [[v0.34.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/23465)
+- [[v0.32.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/19888)
 - [[v0.30.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/17748)
 - [[v0.26.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/14766)
 - [[v0.23.0] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/12916)
@@ -16,14 +18,14 @@
 
 ### 1. What devices are currently supported?
 
-Currently, **ONLY** Atlas A2 series (Ascend-cann-kernels-910b), Atlas A3 series (Atlas-A3-cann-kernels) and Atlas 300I (Ascend-cann-kernels-310p) series are supported:
+The following devices are supported. See
+[Installation > Environment requirements](getting_started/installation.md#installation-environment-requirements)
+for the validated hardware and software stack of each release:
 
-- Atlas A2 Training series (Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2)
-- Atlas 800I A2 Inference series (Atlas 800I A2)
-- Atlas A3 Training series (Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD)
-- Atlas 800I A3 Inference series (Atlas 800I A3)
-- [Experimental] Atlas 300I Inference series (Atlas 300I Duo).
-- [Experimental] Currently for 310I Duo the stable version is vllm-ascend v0.10.0rc1.
+- Atlas A2 Products: Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2, Atlas 800I A2, and others
+- Atlas A3 Products: Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD, Atlas 800I A3, and others
+- 950PR & 950DT Products: Atlas 850E, Atlas 650E, Atlas 850, Atlas 650, and others
+- [Experimental] Atlas Inference Series Products: Atlas 300I Duo and Atlas 200I Pro
 
 Below series are NOT supported yet:
 
@@ -34,7 +36,7 @@ From a technical view, vllm-ascend supports devices if TorchNPU is supported. Ot
 
 ### 2. How to get our docker containers?
 
-You can get our containers at `Quay.io`, e.g., [<u>vllm-ascend</u>](https://quay.io/repository/ascend/vllm-ascend?tab=tags) and [<u>cann</u>](https://quay.io/repository/ascend/cann?tab=tags).
+You can get our containers at `Quay.io`, e.g., [<u>vllm-ascend</u>](https://quay.io/repository/ascend/vllm-ascend?tab=tags) and [<u>CANN</u>](https://quay.io/repository/ascend/cann?tab=tags).
 
 If you are in China, you can use `daocloud` or some other mirror sites to accelerate your downloading:
 
@@ -74,7 +76,7 @@ docker images | grep vllm-ascend
 
 ### 3. What models does vllm-ascend support?
 
-Find more details [<u>here</u>](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_models.html).
+Find more details on [<u>supported models</u>](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_models.html).
 
 ### 4. How to get in touch with our community?
 
@@ -83,11 +85,11 @@ There are many channels that you can communicate with our community developers /
 - Submit a GitHub [<u>issue</u>](https://github.com/vllm-project/vllm-ascend/issues?page=1).
 - Join our [<u>weekly meeting</u>](https://docs.google.com/document/d/1hCSzRTMZhIB8vRq1_qOOjx4c9uYUxvdQvDsMV2JcSrw/edit?tab=t.0#heading=h.911qu8j8h35z) and share your ideas.
 - Join our [<u>WeChat</u>](https://github.com/vllm-project/vllm-ascend/issues/227) group and ask your questions.
-- Join our ascend channel in [<u>vLLM forums</u>](https://discuss.vllm.ai/c/hardware-support/vllm-ascend-support/6) and publish your topics.
+- Join our Ascend channel in [<u>vLLM forums</u>](https://discuss.vllm.ai/c/hardware-support/vllm-ascend-support/6) and publish your topics.
 
 ### 5. What features does vllm-ascend V1 support?
 
-Find more details [<u>here</u>](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_features.html).
+Find more details on [<u>supported features</u>](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_features.html).
 
 ### 6. How to solve the problem of "Failed to infer device type" or "libatb.so: cannot open shared object file"?
 
@@ -115,6 +117,19 @@ If all above steps are not working, feel free to submit a GitHub issue.
 
 Yes, vllm-ascend supports Prefill-Decode Disaggregation feature with Mooncake backend. See the [official tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html) for example.
 
+If Mooncake reports `TransferEngine initialization previously failed`, inspect the
+first initialization error, correct its cause, and restart the affected process.
+The shared transfer engine is published only after initialization succeeds. Once
+native construction or initialization fails, further attempts in that process
+are rejected because Mooncake `0.3.11.post1` can leak native transport resources
+on failure. This guard prevents repeated failures from accumulating resources;
+it does not reclaim resources leaked by the first failure.
+
+The upstream cleanup fix, [Mooncake #2332](https://github.com/kvcache-ai/Mooncake/pull/2332),
+is included in the `v0.3.12` source. Retrying remains disabled until the minimum
+supported dependency includes the fix and repeated-failure cleanup is validated
+on Ascend. Installing a newer Mooncake package alone does not disable this guard.
+
 ### 9. Does vllm-ascend support quantization method?
 
 Currently, w8a8, w4a8, and w4a4 quantization methods are already supported by vllm-ascend.
@@ -135,7 +150,13 @@ For each release, we'll publish the performance test and accuracy test report in
 
 ### 11. How to fix the error "InvalidVersion" when using vllm-ascend?
 
-The problem is usually caused by the installation of a development or editable version of the vLLM package. In this case, we provide the environment variable `VLLM_VERSION` to let users specify the version of vLLM package to use. Please set the environment variable `VLLM_VERSION` to the version of the vLLM package you have installed. The format of `VLLM_VERSION` should be `X.Y.Z`.
+This problem can occur when a development or editable build reports a valid version that differs from the vLLM source it was built from. vLLM Ascend uses the detected vLLM version to select version-specific code paths. For example, suppose the installed vLLM development build reports version `0.32.1`, but was built from the vLLM `0.32.0` source. To make vLLM Ascend select the compatibility path for the vLLM `0.32.0` APIs, set:
+
+```bash
+export VLLM_VERSION=0.32.0
+```
+
+`VLLM_VERSION` overrides the vLLM version that vLLM Ascend uses for compatibility checks; it does not change the installed version of either package. This may also resolve import errors such as `No module named 'vllm.v1.core.kv_cache_planning'` when that module is not present in the vLLM source version you built. Set `VLLM_VERSION` to the release version that source is based on. See the [versioning policy](community/versioning_policy.md#backward-compatibility) for details.
 
 ### 12. How to handle the out-of-memory issue?
 
@@ -170,57 +191,57 @@ There are several factors that affect output determinism:
 
 1. Sampler method: using **greedy sampling** by setting `temperature=0` in `SamplingParams`, e.g.:
 
-   ```python
-   from vllm import LLM, SamplingParams
+    ```python
+    from vllm import LLM, SamplingParams
 
-   prompts = [
+    prompts = [
       "Hello, my name is",
       "The president of the United States is",
       "The capital of France is",
       "The future of AI is",
-   ]
+      ]
 
-   # Create a sampling params object.
-   sampling_params = SamplingParams(temperature=0)
-   # Create an LLM.
-   llm = LLM(model="Qwen/Qwen3-0.6B")
+    # Create a sampling params object.
+    sampling_params = SamplingParams(temperature=0)
+    # Create an LLM.
+    llm = LLM(model="Qwen/Qwen3-0.6B")
 
-   # Generate texts from the prompts.
-   outputs = llm.generate(prompts, sampling_params)
-   for output in outputs:
+    # Generate texts from the prompts.
+    outputs = llm.generate(prompts, sampling_params)
+    for output in outputs:
       prompt = output.prompt
       generated_text = output.outputs[0].text
       print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-   ```
+    ```
 
 2. Set the following environment parameters:
 
-   ```bash
-   export LCCL_DETERMINISTIC=1
-   export HCCL_DETERMINISTIC=true
-   export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-   export ATB_LLM_LCOC_ENABLE=0
-   ```
+    ```bash
+    export LCCL_DETERMINISTIC=1
+    export HCCL_DETERMINISTIC=true
+    export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+    export ATB_LLM_LCOC_ENABLE=0
+    ```
 
 ### 16. How to fix the error "ImportError: Please install vllm[audio] for audio support" for the multi-modal models?
 
-Some multi-modal models requires the `librosa` package to be installed, you need to install the `qwen-omni-utils` package to ensure all dependencies are met, for Qwen-omni, run `pip install qwen-omni-utils`.
+Some multi-modal models requires the `librosa` package to be installed. You need to install the `qwen-omni-utils` package to ensure all dependencies are met. For Qwen-omni, run `pip install qwen-omni-utils`.
 This package will install `librosa` and its related dependencies, resolving the `ImportError: No module named 'librosa'` issue and ensuring that the audio processing functionality works correctly.
 
 ### 17. How to troubleshoot and resolve size capture failures resulting from stream resource exhaustion, and what are the underlying causes?
 
-```text
+```output
 capture_begin:../torch_npu/csrc/core/npu/NPUGraph.cpp:230 NPU function error: c10_npu::acl::AclmdlRICaptureBegin(capture_stream_, capture_mode), error code is 207008
 [Error]: Stream resources are insufficient.
 [PID: ...] Insufficient_Stream_Resources(EL0009): The stream resources are insufficient.
 ```
 
-When vLLM Ascend recognizes this capture-time stream-resource signature in the error text, it re-raises the error with targeted guidance for ACL graph sizing and mitigation.
+When vllm-ascend recognizes this capture-time stream-resource signature in the error text, it re-raises the error with targeted guidance for ACL graph sizing and mitigation.
 
 Recommended mitigation strategies:
 
 1. Upgrade to a newer HDK/CANN stack if one is available for your environment. Recent releases improve ACL graph capacity, so older workarounds may no longer be necessary.
-2. Manually reduce the configured graph sizes, for example: '{"cudagraph_capture_sizes":[size1, size2, size3, ...]}', or lower `max_cudagraph_capture_size`.
+2. Manually reduce the configured graph sizes, for example: '{"cudagraph_capture_sizes":[size1, size2, size3, …]}', or lower `max_cudagraph_capture_size`.
 3. If your workload is mostly uniform decode, try ACLGraph's `FULL` or `FULL_DECODE_ONLY` mode instead of the `PIECEWISE`.
 4. If you use `PIECEWISE` or `FULL_AND_PIECEWISE` and still hit this failure after upgrading, set `cudagraph_capture_sizes` manually according to your real workload and reduce the configured coverage.
 5. If you are debugging a startup failure, temporarily disable graph mode (`cudagraph_mode="NONE"` / `enforce_eager=True`) to confirm the issue is capture-related.
@@ -232,7 +253,7 @@ ACL graph capture can still fail when the runtime resources required by the sele
 
 TorchNPU will be overridden when installing vllm-ascend. If you need to install a specific version of TorchNPU, you can manually install the specified version of TorchNPU after vllm-ascend is installed.
 
-### 19. On certain systems (e.g., Kylin OS), `docker pull` may fail with an `invalid tar header` error
+### 19. On certain systems (e.g., Kylin OS), docker pull may fail with an invalid tar header error
 
 On certain operating systems, such as Kylin OS, you may encounter an `invalid tar header` error during the `docker pull` process:
 
@@ -244,26 +265,26 @@ This is often due to system compatibility issues. You can resolve this by using 
 
 1. On a separate host machine (e.g., a standard Ubuntu server), pull the image for the target ARM64 architecture and package it into a `.tar` file.
 
-   ```bash
-   export IMAGE_TAG=v0.10.0rc1-310p
-   export IMAGE_NAME="quay.io/ascend/vllm-ascend:${IMAGE_TAG}"
-   # If in China region, uncomment to use a mirror:
-   # export IMAGE_NAME="m.daocloud.io/quay.io/ascend/vllm-ascend:${IMAGE_TAG}"
+    ```bash
+    export IMAGE_TAG=v0.10.0rc1-310p
+    export IMAGE_NAME="quay.io/ascend/vllm-ascend:${IMAGE_TAG}"
+    # If in China region, uncomment to use a mirror:
+    # export IMAGE_NAME="m.daocloud.io/quay.io/ascend/vllm-ascend:${IMAGE_TAG}"
 
-   # Pull the image for the ARM64 platform and save it
-   docker pull --platform linux/arm64 "${IMAGE_NAME}"
-   docker save -o "vllm_ascend_${IMAGE_TAG}.tar" "${IMAGE_NAME}"
-   ```
+    # Pull the image for the ARM64 platform and save it
+    docker pull --platform linux/arm64 "${IMAGE_NAME}"
+    docker save -o "vllm_ascend_${IMAGE_TAG}.tar" "${IMAGE_NAME}"
+    ```
 
 2. Transfer the image archive
 
-Copy the `vllm_ascend_<tag>.tar` file (where `<tag>` is the image tag you used) to your target machine
+   Copy the `vllm_ascend_<tag>.tar` file (where `<tag>` is the image tag you used) to your target machine
 
 ### 20. Why am I getting an error when executing the script to start a Docker container? The error message is: "operation not permitted"
 
-When using `--shm-size`, you may need to add the `--privileged=true` flag to your `docker run` command to grant the container necessary permissions. Please be aware that using `--privileged=true` grants the container extensive privileges on the host system, which can be a security risk. Only use this option if you understand the implications and trust the container's source.
+`--shm-size` sets the size of `/dev/shm`; it does not itself require a privileged container. Check which operation reports "operation not permitted". For NPU access, pass the required device nodes with `--device` and ensure the container user can access them. If the failure is caused by insufficient shared memory, increase `--shm-size` instead.
 
-### 21. How to set `SOC_VERSION` when building from source on a CPU-only machine?
+### 21. How to set SOC_VERSION when building from source on a CPU-only machine?
 
 When building from source (e.g. `pip install -e .`), the build may try to infer the target chip via `npu-smi`. If `npu-smi` is not available (common in CPU-only build environments), you must set `SOC_VERSION` manually before installation.
 
@@ -288,8 +309,8 @@ export SOC_VERSION="<value starting with ascend950>"
 When testing a vLLM server, one may find that TPOT increases as concurrency increases (for example, TPOT increases by 0.5 ~ 1ms when concurrency increases by 4). This phenomenon is normal in most cases. However, sometimes TPOT may increase dramatically (10 to 100ms for example) as concurrency grows. This is possibly caused by [**PREEMPTION**](https://docs.vllm.ai/en/latest/configuration/optimization/#preemption) in vLLM.
 Generally, when your server hits KV cache limits, vLLM tries to free KV cache of requests to ensure sufficient space for other requests, which is called preemption in vLLM. When a request is preempted, the default behavior is to recompute the KV cache of this request again in the future, which is why the performance might drop significantly. There are several ways to verify this:
 
-- vLLM usually logs stats on your server. You might see metrics like `GPU KV cache usage: 99.0%,`. When reaching 100%, it triggers preemption.
-- When launching a vLLM server, you will see logs like `GPU KV cache size: 66340 tokens` and `Maximum concurrency for 16,384 tokens per request: 4.05`. These are estimated KV cache capacity for a single DP group. You can adjust the overall request traffic according to this.
+- vLLM usually logs stats on your server. You might see metrics like `NPU KV cache usage: 99.0%`. When reaching 100%, it triggers preemption.
+- When launching a vLLM server, you will see logs like `NPU KV cache size: 66340 tokens` and `Maximum concurrency for 16,384 tokens per request: 4.05`. These are estimated KV cache capacity for a single DP group. You can adjust the overall request traffic according to this.
 
 Preemption cannot be avoided completely since KV cache usage always has a limit. But there are methods to reduce the chances of preemption. As is suggested in [**PREEMPTION**](https://docs.vllm.ai/en/latest/configuration/optimization/#preemption), the core strategy is to increase available KV cache. For example, one can increase `--gpu-memory-utilization` or decrease `--max-num-seqs` && `--max-num-batched-tokens`.
 
@@ -305,4 +326,102 @@ Single-node deployment is recommended when the model fits within the memory of a
 
 ### 25. What is the difference between FIA and PA operators for attention?
 
-FIA (Flash Attention) is the default attention operator in vLLM-Ascend. In some batch-size settings (particularly medium concurrency), FIA may exhibit suboptimal performance. The PA (Page Attention) operator can be manually enabled via `pa_shape_list` in `--additional-config`. When the runtime batch size matches a value in `pa_shape_list`, the framework switches to PA. This is a temporary tuning knob — future FIA optimizations will make this parameter obsolete.
+FIA (Fused Infer Attention) is the default attention operator in vLLM-Ascend. In some batch-size settings (particularly medium concurrency), FIA may exhibit suboptimal performance. The PA (Page Attention) operator can be manually enabled via `pa_shape_list` in `--additional-config`. When the runtime batch size matches a value in `pa_shape_list`, the framework switches to PA. This is a temporary tuning knob — future FIA optimizations will make this parameter obsolete.
+
+### 26. Why do host pinned memory allocations fail with 207001 / EL0018 "out of memory" when the host still has free memory? {: #faq-host-pinned-memory-207001 }
+
+```text
+torch.OutOfMemoryError: allocate_host_memory_slowpath:
+  ../torch_npu/csrc/core/npu/CachingHostAllocator.cpp:252
+  NPU function error: aclrtMallocHostWithCfg, error code is 207001
+
+[Error]: EL0018 Resource_Error_Insufficient_Host_Memory:
+  Failed to allocate 134217728 bytes (128MB) host memory requested by
+  the RUNTIME module. rtsMallocHost execution failed,
+  reason=driver error: out of memory
+```
+
+`207001` (torch_npu) and `EL0018` (CANN runtime) report the same failed host
+pinned allocation.
+
+**Root cause:** the Ascend driver backs host pinned memory with 2 MB compound
+pages, so one 128 MB request needs 64 contiguous 2 MB blocks. On a host that
+also runs long-lived large host-memory consumers, the remaining free memory is
+mostly 4 KB fragments, and the kernel can rebuild 2 MB blocks only by
+compaction, which needs CPU time. When the supply of 2 MB blocks reaches zero,
+the allocation fails even though hundreds of GB are still free. The failure can
+occur while a worker starts or while the service is running, and it is a
+host-side problem: `free -g` and `dmesg` look normal and every NPU stays
+healthy.
+
+**Mitigation:**
+
+**Step 1: check how many 2 MB blocks the host still has free.**
+
+```bash
+# Free 2 MB blocks in every Normal zone. The buddy order follows the page size:
+# 4 KB pages use order 9, 64 KB pages (common on ARM64 servers) use order 5.
+ps=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+awk -v ps="$ps" 'BEGIN {o = 0; while ((2 ^ o) * ps < 2097152) o++} $4 == "Normal" {s += $(5 + o)} END {print s + 0}' /proc/buddyinfo
+```
+
+Compare the result with a known-good value from the same host: a healthy
+idle 2-3 TB host reports several thousand, and a 1 TB server proportionally
+less. Close to zero means the next pinned allocation will probably fail.
+
+**Step 2: if the number is low, check where the host memory went.**
+
+```bash
+free -h
+```
+
+When `free` is small while `buff/cache` is large, reclaim the file cache.
+Only page cache, dentries and inodes are dropped; process memory and pinned
+memory are not affected:
+
+```bash
+# Needs root; if the shell is not root, use:
+#   echo 3 | sudo tee /proc/sys/vm/drop_caches
+echo 3 > /proc/sys/vm/drop_caches
+```
+
+**Step 3: merge the fragmented 4 KB pages back into 2 MB blocks.**
+
+```bash
+# Needs root; if the shell is not root, use:
+#   echo 1 | sudo tee /proc/sys/vm/compact_memory
+echo 1 > /proc/sys/vm/compact_memory
+```
+
+Run the check from step 1 again. The count normally recovers within seconds
+to a couple of minutes; start the service after it is back to the healthy
+range.
+
+**Step 4: once the service is up, check `free -h` again.** If `free` is still
+small, clear the cache to give the memory back:
+
+```bash
+# Drops clean file cache only; the running service keeps its memory.
+# Needs root; if the shell is not root, use:
+#   echo 3 | sudo tee /proc/sys/vm/drop_caches
+echo 3 > /proc/sys/vm/drop_caches
+```
+
+The next weight load will be slower, because the weights have to be read
+from storage again.
+
+Steps 2 and 3 are most effective right before a (re)start, because weight
+loading fills the page cache again and compaction recovers the blocks only for a
+short while.
+
+### 27. Why is prefix cache reuse low when requests share a long prefix?
+
+For hybrid GDN and KDA models with prefix caching enabled, reuse requires a
+recurrent-state checkpoint within the shared prefix. With the default retention
+interval of `0`, a cold request may leave its replay checkpoint in its unique
+suffix. A later request with a different suffix may then recompute the shared prefix.
+
+For this workload, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval)
+to the serving command (Prefill in a PD deployment). Denser retention can
+increase cache use. Compare against the default using fresh prefixes in each
+run. Record prefix-cache hits, time to first token (TTFT), and cache usage.

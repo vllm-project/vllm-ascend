@@ -11,11 +11,10 @@ Data plane (see zsc-sfa-kv-offload-merge-plan.md):
   cache as usual, then the layer's cache rows are committed D2H
   (``cache_cpu[slot] = cache_npu[slot]``) through the manager;
 - decode: no NPU main K/V cache at all (indexer K cache only). The current
-  token's K/V is produced compute-only and committed D2H directly; top-k
-  misses are loaded H2D into the resident (topk) buffer and a single
-  resident SFA attention runs.
-- fused_overlap decode (optional via ``use_fused_overlap``): replace resident
-  onload + SFA with ``npu_fused_sparse_attention_overlap``, reading full KV
+  token's K/V is produced compute-only. Fused LIM and Copy-SFA manage the
+  hot buffer and attend to the selected KV by default.
+- fused_overlap decode (optional via ``use_fused_overlap``): replace fused
+  LIM + Copy-SFA with ``npu_fused_sparse_attention_overlap``, reading full KV
   from the shared CPU pool while keeping a selection buffer on NPU.
 """
 
@@ -52,16 +51,13 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    build_valid_topk_mask,
     split_decodes_and_prefills,
 )
-from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT,
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     get_sparse_kv_offload_manager,
 )
-from vllm_ascend.utils import enable_dsa_cp
 
 # LIM bounds mirror both BF16 and quantized kernel constants headers;
 # source-checkout tests enforce parity, independently of the draft checkpoint.
@@ -356,10 +352,13 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         # Compute row geometry once; LIM state and attention consume the same
         # values. CPU seq_lens may still be optimistic after MTP rejection.
         seq_lens = torch.where(active, common_attn_metadata.seq_lens[:count], widths)
-        prefix = (
-            torch.div((seq_lens - widths).clamp_min(0), LIM_CACHE_BLOCK_SIZE, rounding_mode="floor")
-            * LIM_CACHE_BLOCK_SIZE
-        )
+        # The resident working table lags computed tokens by up to two
+        # blocks; only retired full blocks may leave the resident tail,
+        # so geometry follows the runner-owned stable prefixes.
+        stable_prefixes = common_attn_metadata.req_topk_buffer_stable_prefixes
+        if stable_prefixes is None:
+            raise RuntimeError("delayed D2H requires runner-owned stable prefixes")
+        prefix = torch.where(active, stable_prefixes[:count], 0)
         is_short = prefix < self.copy_sfa_hot_tokens
         cache = torch.where(active, torch.where(is_short, 0, prefix.clamp_max(self.copy_sfa_hot_tokens)), LIM_TOPK)
         logical = torch.where(active, torch.where(is_short, seq_lens, cache + seq_lens - prefix), 0)
@@ -387,7 +386,7 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         metadata.lim_request_state = state
         if draft_index == 0:
             buffer = self.copy_sfa_vectors["reuse_logical_lens"][step, :count]
-            buffer.copy_(torch.where(active, torch.where(is_short, seq_lens, cache), 0))
+            buffer.copy_(logical)
             metadata.copy_sfa_reuse_logical_lens = buffer
 
         cache_blocks = cache[:, None] // LIM_CACHE_BLOCK_SIZE
@@ -528,8 +527,6 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             kv_sharing_target_layer_name,
             **kwargs,
         )
-        if enable_dsa_cp():
-            raise NotImplementedError("Sparse KV offload currently requires TP without context parallelism")
         if self.uses_packed_sfa_main_cache:
             raise NotImplementedError(
                 "Sparse KV offload does not support packed SFA main caches "
@@ -601,6 +598,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self._fused_overlap_selection_capacity: tuple[int, int, int, int] | None = None
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
+        if self.use_fused_copy_sfa and not get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache:
+            return super()._resolve_preprocess_type(act_dtype)
         logger.warning_once(
             "Sparse KV offload requires the native SFA preprocessing path; sfa_prolog_v3/mlapo is disabled."
         )
@@ -612,38 +611,6 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if manager.tp_rank != 0:
             return None, None
         return manager.k_caches_cpu[layer_id], manager.v_caches_cpu[layer_id]
-
-    @staticmethod
-    def _resident_views(manager, layer_name: str, rows: int):
-        layer_id = manager._get_offload_layer_id(layer_name)
-        buffer_k = manager.topk_buffers_k[layer_id]
-        buffer_v = manager.topk_buffers_v[layer_id]
-        pages_per_row = manager.topk_buffer_size // manager.block_size
-        resident_pages = rows * pages_per_row
-        resident_k = buffer_k.reshape(-1, buffer_k.shape[-2], buffer_k.shape[-1])[
-            : rows * manager.topk_buffer_size
-        ].view(
-            resident_pages,
-            manager.block_size,
-            buffer_k.shape[-2],
-            buffer_k.shape[-1],
-        )
-        resident_v = buffer_v.reshape(-1, buffer_v.shape[-2], buffer_v.shape[-1])[
-            : rows * manager.topk_buffer_size
-        ].view(
-            resident_pages,
-            manager.block_size,
-            buffer_v.shape[-2],
-            buffer_v.shape[-1],
-        )
-        return (
-            resident_k,
-            resident_v,
-            manager.current_slots_npu[:rows],
-            manager.resident_block_table_npu[:rows],
-            manager.resident_query_lens_npu[:rows],
-            manager.resident_seq_lens_npu[:rows],
-        )
 
     def _offload_layer_name(self) -> str:
         layer_name = self.layer_name or self._current_layer_name
@@ -889,6 +856,80 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         )
         return k_nope, k_pe
 
+    def _get_current_layer_resident_cache_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
+        manager = get_sparse_kv_offload_manager()
+        layer_name = self._offload_layer_name()
+        layer_id = manager._get_offload_layer_id(layer_name)
+        resident_k = manager.topk_buffers_k[layer_id].view(
+            -1,
+            self.block_size,
+            self.num_kv_heads,
+            self.kv_lora_rank,
+        )
+        resident_v = manager.topk_buffers_v[layer_id].view(
+            -1,
+            self.block_size,
+            self.num_kv_heads,
+            self.qk_rope_head_dim,
+        )
+        return (resident_k, resident_v)
+
+    def _sfa_preprocess_prolog_v3(  # type: ignore[override]
+        self,
+        hidden_states: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        *,
+        attn_metadata: M | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        if attn_metadata is not None and self._is_decode_only(attn_metadata):
+            kv_cache = self._get_current_layer_resident_cache_tensors()
+            slot_mapping = attn_metadata.copy_sfa_device_slots
+        return super()._sfa_preprocess_prolog_v3(
+            hidden_states=hidden_states,
+            kv_cache=kv_cache,
+            cos=cos,
+            sin=sin,
+            slot_mapping=slot_mapping,
+            attn_metadata=attn_metadata,
+        )
+
+    def _sfa_preprocess_mlapo(  # type: ignore[override]
+        self,
+        hidden_states: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        *,
+        num_input_tokens: int = 0,
+        attn_metadata: M | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        if attn_metadata is not None and self._is_decode_only(attn_metadata):
+            kv_cache = self._get_current_layer_resident_cache_tensors()
+            slot_mapping = attn_metadata.copy_sfa_device_slots
+        return super()._sfa_preprocess_mlapo(
+            hidden_states=hidden_states,
+            kv_cache=kv_cache,
+            cos=cos,
+            sin=sin,
+            slot_mapping=slot_mapping,
+            num_input_tokens=num_input_tokens,
+            attn_metadata=attn_metadata,
+        )
+
     def exec_kv(
         self,
         kv_no_split: torch.Tensor,
@@ -897,23 +938,29 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         kv_cache: tuple,
         slots: torch.Tensor,
         attn_metadata: AscendSFAMetadata,
+        *,
+        defer_wait: bool = False,
     ):
+        # Offload completes synchronously, including cache writes and CPU commits.
         attn_metadata = cast(AscendSFAOffloadMetadata, attn_metadata)
         if self._is_decode_only(attn_metadata):
-            k_nope, k_pe = self._compute_kv_only(kv_no_split, cos, sin)
             manager = get_sparse_kv_offload_manager()
             layer_name = self._offload_layer_name()
-            k_cache_cpu, v_cache_cpu = self._cpu_cache_pair(manager, layer_name)
             if attn_metadata.fused_copy_sfa_enabled:
-                layer_id = manager._get_offload_layer_id(layer_name)
-                device_slots = attn_metadata.copy_sfa_device_slots
-                assert device_slots is not None
-                for cache_tensor, value in (
-                    (manager.topk_buffers_k[layer_id], k_nope),
-                    (manager.topk_buffers_v[layer_id], k_pe),
-                ):
-                    rows = cache_tensor.view(-1, cache_tensor.shape[-1])
-                    rows.index_copy_(0, device_slots[: value.shape[0]], value.reshape(value.shape[0], -1))
+                # Fused normalize/rotate/write: current-token KV is scattered
+                # directly into the resident tail pages by one operator.
+                kv_cache = self._get_current_layer_resident_cache_tensors()
+                slot_mapping = attn_metadata.copy_sfa_device_slots
+                return super().exec_kv(
+                    kv_no_split=kv_no_split,
+                    cos=cos,
+                    sin=sin,
+                    kv_cache=kv_cache,
+                    slots=slot_mapping,
+                    attn_metadata=attn_metadata,
+                )
+            k_nope, k_pe = self._compute_kv_only(kv_no_split, cos, sin)
+            k_cache_cpu, v_cache_cpu = self._cpu_cache_pair(manager, layer_name)
             manager.offload_new_kv(
                 layer_name=layer_name,
                 slot_mapping=slots,
@@ -962,6 +1009,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         the last chunk leaves exactly the state the first decode expects.
         """
         if not self.use_fused_copy_sfa or not get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache:
+            return
+        if layer_name not in manager.layer_name_to_offload_id:
+            # Resident DSpark draft layers have no copy-SFA row to fill.
             return
         pool_slots = getattr(attn_metadata, "copy_sfa_prefill_pool_slots", None)
         if pool_slots is None:
@@ -1626,8 +1676,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             result = self._copy_sfa_attention(ql_nope, q_pe, topk_indices, attn_metadata, manager, layer_name)
             return self._pad_to_input_tokens(result, ql_nope.shape[0])
 
-        if num_decode_tokens == 0:
-            # Pure prefill batch (colocate debug only).
+        if num_decode_tokens == 0 or not self.use_fused_overlap:
+            # Prefill/mixed Copy-SFA debug batches retain the full device KV.
             _check_device_kv_cache_exist()
             return super()._execute_sparse_flash_attention_process(
                 ql_nope,
@@ -1643,112 +1693,17 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if attn_metadata.req_ids_tensor is None or attn_metadata.token_to_req is None:
             raise RuntimeError("Sparse KV offload requires req_ids_tensor/token_to_req metadata")
 
-        if self.use_fused_overlap:
-            decode_attn_output = self._execute_fused_overlap_offload_decode(
-                ql_nope[:num_decode_tokens],
-                q_pe[:num_decode_tokens],
-                topk_indices[:num_decode_tokens],
-                attn_metadata,
-                actual_seq_lengths_query[:num_decodes],
-                actual_seq_lengths_key[:num_decodes],
-                layer_name,
-            )
-            if num_prefills == 0:
-                return self._pad_to_input_tokens(decode_attn_output, ql_nope.shape[0])
-            _check_device_kv_cache_exist()
-            prefill_query_offset = actual_seq_lengths_query[num_decodes - 1]
-            prefill_query_lens = actual_seq_lengths_query[num_decodes:] - prefill_query_offset
-            prefill_block_table = attn_metadata.block_table[num_decodes : num_decodes + num_prefills]
-            prefill_attn_output = super()._execute_sparse_flash_attention_process(
-                ql_nope[num_decode_tokens:],
-                q_pe[num_decode_tokens:],
-                kv_cache,
-                topk_indices[num_decode_tokens:],
-                attn_metadata,
-                prefill_query_lens,
-                actual_seq_lengths_key[num_decodes:],
-                block_table=prefill_block_table,
-            )
-            attn_output = torch.cat([decode_attn_output, prefill_attn_output], dim=0)
-            return self._pad_to_input_tokens(attn_output, ql_nope.shape[0])
-
-        token_to_req = attn_metadata.token_to_req[:num_decode_tokens]
-        row_to_req = token_to_req.to(dtype=torch.int64)
-        decode_seq_lens = torch.index_select(
-            actual_seq_lengths_key[:num_decodes],
-            0,
-            row_to_req,
-        )
-        decode_cum_query_lens = actual_seq_lengths_query[:num_decodes]
-        decode_query_lens = decode_cum_query_lens.clone()
-        if num_decodes > 1:
-            decode_query_lens[1:] -= decode_cum_query_lens[:-1]
-        # Only the query span can be rewritten by the next MTP step.
-        stable_prefix_lens = (actual_seq_lengths_key[:num_decodes] - decode_query_lens).clamp_min_(0)
-        decode_stable_prefix_lens = torch.index_select(
-            stable_prefix_lens,
-            0,
-            row_to_req,
-        )
-        decode_topk = topk_indices[:num_decode_tokens]
-        seq_len_thresholds = decode_seq_lens.view(
-            decode_seq_lens.shape[0],
-            *([1] * (decode_topk.ndim - 1)),
-        )
-        valid_topk = build_valid_topk_mask(decode_topk, seq_len_thresholds)
-        decode_topk = torch.where(
-            valid_topk,
-            decode_topk,
-            torch.full_like(decode_topk, -1),
-        )
-        if decode_topk.ndim == 3 and decode_topk.shape[1] == 1:
-            decode_topk = decode_topk.squeeze(1)
-        if decode_topk.ndim != 2:
-            raise ValueError("Sparse KV offload top-k must have [tokens, topk] shape")
-
-        (
-            resident_k,
-            resident_v,
-            resident_slot_indices,
-            resident_block_table,
-            resident_query_lens,
-            resident_seq_lens,
-        ) = self._resident_views(manager, layer_name, num_decode_tokens)
-        decode_req_ids = torch.index_select(
-            attn_metadata.req_ids_tensor[:num_decodes],
-            0,
-            row_to_req,
-        )
-        manager.onload_topk_kv(
-            layer_name,
-            num_decode_tokens,
-            num_decodes,
-            attn_metadata.block_table[:num_decodes],
-            decode_topk,
-            resident_slot_indices,
-            decode_req_ids,
-            decode_stable_prefix_lens,
-            token_to_req,
-            capturing=self._in_graph_runtime(),
-            skip_topk=self.skip_topk,
-        )
-        decode_attn_output = DeviceOperator.execute_sparse_flash_attention_process(
-            self,
+        decode_attn_output = self._execute_fused_overlap_offload_decode(
             ql_nope[:num_decode_tokens],
             q_pe[:num_decode_tokens],
-            (resident_k, resident_v),
-            resident_slot_indices.unsqueeze(1),
+            topk_indices[:num_decode_tokens],
             attn_metadata,
-            resident_query_lens,
-            resident_seq_lens,
-            block_table=resident_block_table,
+            actual_seq_lengths_query[:num_decodes],
+            actual_seq_lengths_key[:num_decodes],
+            layer_name,
         )
         if num_prefills == 0:
             return self._pad_to_input_tokens(decode_attn_output, ql_nope.shape[0])
-
-        # Mixed batch (colocate debug only): prefill rows still attend the NPU
-        # paged cache. The cumulative query lengths are rebased to the first
-        # prefill request.
         _check_device_kv_cache_exist()
         prefill_query_offset = actual_seq_lengths_query[num_decodes - 1]
         prefill_query_lens = actual_seq_lengths_query[num_decodes:] - prefill_query_offset
