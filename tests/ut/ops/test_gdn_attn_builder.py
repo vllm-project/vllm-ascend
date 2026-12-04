@@ -1277,6 +1277,41 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
     assert chunk_meta.chunk_indices_chunk64_host == tuple(expected.to(torch.int64).flatten().tolist())
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_host_metadata_builds_compact_kda_chunk32_descriptors(monkeypatch, enabled):
+    _patch_missing_runtime_cdiv(monkeypatch)
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2)
+    )
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device, num_heads=32, num_speculative_tokens=0, builder_cls=Glm5NextGDNHostMetadataBuilder
+    )
+    chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
+        builder,
+        torch.tensor([0, 31, 31, 96], dtype=torch.int32),
+        device,
+        build_device_metadata=False,
+        build_kda_chunk32_metadata=enabled,
+    )
+
+    assert chunk_meta.cu_seqlens_host == (0, 31, 31, 96)
+    assert chunk_meta.cu_seqlens_kern == (0, 31, 96)
+    torch.testing.assert_close(chunk_meta.keep_meta, torch.tensor([True, False, True]))
+    assert chunk_meta.chunk_indices_chunk64 is None
+    assert chunk_meta.chunk_offsets_chunk64 is None
+    if not enabled:
+        assert chunk_meta.kda_chunk32 is None
+        return
+
+    kda_meta = chunk_meta.kda_chunk32
+    assert kda_meta is not None
+    expected_indices = torch.tensor([[0, 0], [1, 0], [1, 1], [1, 2]])
+    torch.testing.assert_close(kda_meta.cu_seqlens, torch.tensor([0, 31, 96]), check_dtype=False)
+    torch.testing.assert_close(kda_meta.chunk_indices, expected_indices, check_dtype=False)
+    torch.testing.assert_close(kda_meta.chunk_offsets, torch.tensor([0, 1, 4]), check_dtype=False)
+
+
 @pytest.mark.parametrize("has_pcp_context", [False, True])
 def test_host_builder_exposes_host_descriptors_without_device_chunks(has_pcp_context):
     builder = _make_builder(

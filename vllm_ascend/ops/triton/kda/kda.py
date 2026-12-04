@@ -27,8 +27,9 @@ from .fused_recurrent_kda import fused_recurrent_gated_delta_rule_fwd_kernel
 from .gate import DEFAULT_KDA_LOWER_BOUND, apply_kda_gate
 from .l2norm import l2norm_fwd
 from .solve_tril import solve_tril_kda
-from .utils import FLA_CHUNK_SIZE, prepare_chunk_indices
+from .utils import FLA_CHUNK_SIZE, prepare_chunk_indices, prepare_chunk_offsets
 
+KDA_CHUNK32_SIZE = 32
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [4, 8, 16, 32]
 RCP_LN2 = 1.4426950408889634
@@ -1316,15 +1317,39 @@ def chunk_kda_fwd(
     prebuilt_meta=None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    *,
+    chunk_size: int = FLA_CHUNK_SIZE,
 ):
-    chunk_size = FLA_CHUNK_SIZE
-    chunk_indices_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_indices_chunk64
-    chunk_offsets_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_offsets_chunk64
+    if chunk_size not in (KDA_CHUNK32_SIZE, FLA_CHUNK_SIZE):
+        raise ValueError(f"KDA prefill chunk_size must be {KDA_CHUNK32_SIZE} or {FLA_CHUNK_SIZE}.")
+
+    chunk_indices = None
+    chunk_offsets = None
+    if chunk_size == FLA_CHUNK_SIZE:
+        if prebuilt_meta is not None:
+            chunk_indices = prebuilt_meta.chunk_indices_chunk64
+            chunk_offsets = prebuilt_meta.chunk_offsets_chunk64
+    else:
+        if checkpoint_state is not None or checkpoint_offsets is not None:
+            raise ValueError("Triton KDA chunk32 does not support internal prefill checkpoints.")
+        if prebuilt_meta is not None:
+            chunk_indices = prebuilt_meta.chunk_indices
+            chunk_offsets = prebuilt_meta.chunk_offsets
+        elif cu_seqlens is not None:
+            # Standalone calls do not have the compact descriptors built for serving.
+            offsets_cpu = prepare_chunk_offsets(cu_seqlens.cpu(), chunk_size)
+            entries = [
+                (sequence_id, chunk_id)
+                for sequence_id, count in enumerate(offsets_cpu.diff().tolist())
+                for chunk_id in range(count)
+            ]
+            chunk_indices = cu_seqlens.new_tensor(entries).reshape(-1, 2)
+            chunk_offsets = offsets_cpu.to(cu_seqlens.device)
     g = chunk_local_cumsum(
         g,
         chunk_size=chunk_size,
         cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices_chunk64,
+        chunk_indices=chunk_indices,
     )
     g = g * RCP_LN2
     # the intra Aqk is kept in fp32
@@ -1336,14 +1361,14 @@ def chunk_kda_fwd(
         beta=beta,
         scale=scale,
         cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices_chunk64,
+        chunk_indices=chunk_indices,
         chunk_size=chunk_size,
         output_dtype=torch.float32,
     )
     A = solve_tril_kda(
         A=A,
         cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices_chunk64,
+        chunk_indices=chunk_indices,
         output_dtype=k.dtype,
     )
     w, u, _, kg = recompute_w_u_fwd(
@@ -1353,7 +1378,7 @@ def chunk_kda_fwd(
         A=A,
         gk=g,
         cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices_chunk64,
+        chunk_indices=chunk_indices,
     )
     del A
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h_kda(
@@ -1364,8 +1389,9 @@ def chunk_kda_fwd(
         initial_state=initial_state,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices_chunk64,
-        chunk_offsets=chunk_offsets_chunk64,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        chunk_size=chunk_size,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
     )
@@ -1379,7 +1405,7 @@ def chunk_kda_fwd(
         o=v,
         scale=scale,
         cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices_chunk64,
+        chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
     del Aqk, v_new, h
@@ -1400,6 +1426,8 @@ def chunk_kda(
     prebuilt_meta=None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    *,
+    chunk_size: int = FLA_CHUNK_SIZE,
     **kwargs,
 ):
     if scale is None:
@@ -1422,6 +1450,7 @@ def chunk_kda(
         prebuilt_meta=prebuilt_meta,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        chunk_size=chunk_size,
     )
     return o, final_state
 
@@ -1558,6 +1587,9 @@ def chunk_kda_with_fused_gate(
     cu_seqlens: torch.Tensor | None = None,
     safe_gate: bool = False,
     lower_bound: float = -5.0,
+    *,
+    chunk_size: int = FLA_CHUNK_SIZE,
+    prebuilt_meta=None,
     **kwargs,
 ):
     """Prefill KDA from a raw gate projection, matching upstream FLA's API.
@@ -1578,4 +1610,6 @@ def chunk_kda_with_fused_gate(
         output_final_state=output_final_state,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         cu_seqlens=cu_seqlens,
+        prebuilt_meta=prebuilt_meta,
+        chunk_size=chunk_size,
     )
