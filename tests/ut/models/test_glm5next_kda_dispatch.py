@@ -10,6 +10,66 @@ import torch
 import vllm_ascend.models.glm5next.kda as model_kda
 
 
+@pytest.mark.parametrize(
+    ("starts", "pages", "checkpoints", "accepted", "eligible"),
+    [
+        ([0, 2, 4], [5, 1], [2, 6], [1, 2], True),
+        ([0, 1, 4], [5, 1], [2, 6], [1, 2], False),
+        ([0, 2, 4, 4], [5, 1], [2, 6], [1, 2], False),
+        ([0, 2, 4], [5, 0], [2, 6], [1, 2], False),
+        ([0, 2, 4], [5, 1], [2, 7], [1, 2], False),
+        ([0, 2, 4], [5, 1], [2, 6], [1, 3], False),
+    ],
+)
+def test_whole_kda_prepares_only_valid_uniform_requests(starts, pages, checkpoints, accepted, eligible):
+    metadata = SimpleNamespace(
+        num_spec_decodes=2,
+        spec_state_indices_tensor=torch.tensor(checkpoints).unsqueeze(1),
+        spec_query_start_loc=torch.tensor(starts),
+        spec_decode_metadata=SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(
+                cache_indices=torch.tensor(pages),
+                num_accepted_tokens=torch.tensor(accepted),
+            )
+        ),
+    )
+    packed = model_kda.Glm5NextLinearAttention._prepare_whole_kda_inputs(metadata, 2, (6, 7, 2))
+    if eligible:
+        torch.testing.assert_close(packed, torch.tensor((pages, checkpoints, accepted), dtype=torch.int32))
+    else:
+        assert packed is None
+
+
+@pytest.mark.parametrize("mode", [model_kda.CUDAGraphMode.NONE, model_kda.CUDAGraphMode.FULL])
+@pytest.mark.parametrize("needs_output_buffer", [False, True])
+def test_whole_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, mode, needs_output_buffer):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "kda"
+    layer._enable_whole_kda = True
+    fallback = Mock(return_value=None)
+    layer.projection_tp = SimpleNamespace(project=fallback)
+    hidden = torch.ones(2, 4)
+    fast = Mock(return_value=hidden * 3)
+    monkeypatch.setattr(layer, "_try_whole_kda", fast)
+    monkeypatch.setattr(
+        model_kda,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"kda": None}, cudagraph_runtime_mode=mode),
+    )
+    output_buffer = torch.zeros_like(hidden) if needs_output_buffer else None
+    result = layer._forward(hidden, output_buffer)
+    if needs_output_buffer:
+        assert result is None
+    if mode == model_kda.CUDAGraphMode.NONE:
+        fast.assert_called_once_with(hidden, None)
+        fallback.assert_not_called()
+        torch.testing.assert_close(output_buffer if needs_output_buffer else result, hidden * 3)
+    else:
+        fast.assert_not_called()
+        fallback.assert_called_once_with(layer, hidden)
+
+
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
 def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, needs_output_buffer):
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)

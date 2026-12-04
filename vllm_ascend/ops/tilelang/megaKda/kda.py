@@ -219,6 +219,7 @@ def compile_hybrid(
     *,
     part,
     reuse_weights=False,
+    records_by_request=False,
 ):
     from tilelang.jit.kernel import JITKernel
 
@@ -233,6 +234,7 @@ def compile_hybrid(
         strided_history=strided_history,
         vector_checkpoint=vector_checkpoint,
         output_k_group=output_k_group,
+        records_by_request=records_by_request,
         tokens=tokens,
         heads=64,
         hidden=4096,
@@ -285,11 +287,15 @@ class WholeKDA:
     same verification length T in [1, 16]. Prepare metadata with the scheduler.
     """
 
-    def __init__(self, layer, batch=None, *, vendor_gemm=False):
+    def __init__(self, layer, batch=None, *, vendor_gemm=False, records_by_request=False):
         import torch
         import torch_npu
 
-        conv, state, corr, kg = layer.kv_cache
+        if records_by_request:
+            conv, state = layer.kv_cache
+            corr, kg = layer.recoverssm_records.correction, layer.recoverssm_records.key_gate
+        else:
+            conv, state, corr, kg = layer.kv_cache
         if layer._conv_state_dim_first:
             conv = conv.transpose(-1, -2)
         if (
@@ -303,7 +309,11 @@ class WholeKDA:
             or kg.ndim != 4
             or kg.shape[1] != 64
             or kg.shape[3] != 256
-            or any(not t[0].is_contiguous() for t in (state, corr, kg))
+            or any(not t.size(0) or not t[0].is_contiguous() for t in (state, corr, kg))
+            or conv.dtype != torch.bfloat16
+            or state.dtype != torch.float32
+            or corr.dtype != torch.float32
+            or kg.dtype != torch.bfloat16
         ):
             raise ValueError("Unsupported ReplaySSM page layout")
         strides = (conv.stride(0), conv.stride(1), state.stride(0), corr.stride(0), kg.stride(0))
@@ -313,7 +323,9 @@ class WholeKDA:
         # Record pages can be sized for a longer window than the current request.
         layout = tuple(stride // width for stride, width in zip(strides, widths)) + (corr.shape[2], kg.shape[2])
         self.tokens_capacity = min(conv.shape[1] - 2, corr.shape[2], kg.shape[2])
-        self.atlas_850e = torch.npu.get_device_name(conv.device) == "Ascend950DT_9581"
+        self.atlas_850e = self.supports_tuned_device(conv.device)
+        self._records_by_request = records_by_request
+        self._record_capacity = min(corr.shape[0], kg.shape[0])
         self.config = (layer.o_norm.eps, layer.kda_lower_bound, layout)
 
         def flat(t, width):
@@ -329,22 +341,38 @@ class WholeKDA:
         input_weight, output_weight = weight(layer.in_proj_qkvbfg_a), weight(layer.o_proj)
         if vendor_gemm:
             self._input_weight_t, self._output_weight_t = input_weight.t(), output_weight.t()
-        self.win = pack_weight(input_weight, 0, 0)
-        self.wo = pack_weight(output_weight, 0, 0)
+            # The middle launch retains the endpoint arguments in its ABI but
+            # never reads them when vendor GEMMs are used.
+            self.win = input_weight.view(256, 24896, 16)
+            self.wo = output_weight.view(512, 4096, 16)
+        else:
+            self.win = pack_weight(input_weight, 0, 0)
+            self.wo = pack_weight(output_weight, 0, 0)
         self.wf = weight(layer.f_b_proj).reshape(32, 256, 128)
         self.wg = weight(layer.g_b_proj).reshape(32, 256, 128)
-        self.cw = (
-            torch.stack([m.weight.reshape(64, 128, 4) for m in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d)], dim=1)
-            .permute(0, 1, 3, 2)
-            .bfloat16()
-            .contiguous()
-        )
+        if records_by_request:
+            self.cw = layer._merged_conv_weight.view(4, 3, 64, 128).permute(2, 1, 0, 3).contiguous()
+        else:
+            self.cw = (
+                torch.stack(
+                    [m.weight.reshape(64, 128, 4) for m in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d)], dim=1
+                )
+                .permute(0, 1, 3, 2)
+                .bfloat16()
+                .contiguous()
+            )
         self.a = layer.A_log.reshape(64).float().contiguous()
         self.dt = layer.dt_bias.reshape(64, 128).float().contiguous()
         self.nw = layer.o_norm.weight.reshape(128).bfloat16().contiguous()
         self.conv, self.state, self.corr, self.kg = [
             flat(t, w) for t, w in zip((conv, state, corr, kg), (128, 128, 128, 256))
         ]
+
+    @staticmethod
+    def supports_tuned_device(device):
+        import torch
+
+        return torch.npu.get_device_name(device) == "Ascend950DT_9581"
 
     @staticmethod
     def allocate(x):
@@ -373,6 +401,8 @@ class WholeKDA:
         tokens, remainder = divmod(rows, batch)
         if remainder or not 1 <= tokens <= min(16, self.tokens_capacity):
             raise ValueError("Expected 1–16 uniform tokens per request within the bound cache capacity")
+        if self._records_by_request and batch > self._record_capacity:
+            raise ValueError("Verification batch exceeds the request record capacity")
         buffers = self.allocate(x) if workspace is None else workspace
         if len(buffers) == 3:
             gate_shape = ((rows + 31) // 32 * 32, 64, 128)
@@ -440,9 +470,13 @@ class WholeKDA:
         # Each core revisits the same head pair across requests. Keep its
         # convolution, decay, and bias weights resident across short batches.
         reuse_weights = self.atlas_850e and batch in WEIGHT_REUSE_BATCHES_BY_TOKENS.get(tokens, ())
-        compile_hybrid(*schedule, vector_checkpoint=vector_checkpoint, part="middle", reuse_weights=reuse_weights)(
-            *args
-        )
+        compile_hybrid(
+            *schedule,
+            vector_checkpoint=vector_checkpoint,
+            part="middle",
+            reuse_weights=reuse_weights,
+            records_by_request=self._records_by_request,
+        )(*args)
 
         # Keep the staggered output schedule for two six-token requests.
         short_output = self.atlas_850e and m == 16 and batch <= 10 and tokens <= 8 and (batch, tokens) != (2, 6)

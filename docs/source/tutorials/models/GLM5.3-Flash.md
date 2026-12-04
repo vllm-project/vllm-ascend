@@ -41,6 +41,12 @@ All deployment examples on this page use Model Runner V2 with
 `VLLM_USE_V2_MODEL_RUNNER=1`. A3 PD deployments use TP1/PCP16 on Prefill.
 The 950DT and A2 PD deployments use TP1/PCP8 on Prefill. Decode uses PCP1.
 
+Ascend 950DT (9581) can use the optional TileLang verifier for uniform
+speculative verification in an eager TP1/PCP1 configuration with ReplaySSM,
+BF16 KDA projections, and FP32 checkpoints. The standard command examples
+use native KDA. See the [WholeKDA operator guide](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/docs/whole_kda.md)
+for the exact eligibility conditions and validation commands.
+
 The [A3 series PD example](#glm53-flash-5-3-a3) uses Prefill Context
 Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
 

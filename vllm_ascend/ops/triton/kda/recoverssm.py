@@ -663,6 +663,46 @@ def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor | N
     return decay, torch.empty_like(decay) if decay is not None else None
 
 
+@triton.jit
+def _materialize_kda_verify_caches(
+    key_gate,
+    decay,
+    normalized_key,
+    a_log,
+    dt_bias,
+    lower_bound,
+    HEADS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    request, head, token = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    dims = tl.arange(0, DIM)
+    base = ((request * HEADS + head) * CAPACITY + token) * DIM
+    k = tl.load(key_gate + 2 * base + dims).to(tl.float32)
+    g = tl.load(key_gate + 2 * base + DIM + dims).to(tl.float32)
+    bias = tl.load(dt_bias + head * DIM + dims)
+    scale = tl.exp(tl.load(a_log + head))
+    tl.store(normalized_key + base + dims, _kda_l2_normalize(k))
+    tl.store(decay + base + dims, tl.exp(_kda_gate(g, bias, scale, lower_bound, True)))
+
+
+def materialize_kda_verify_caches(
+    key_gate: torch.Tensor,
+    decay: torch.Tensor,
+    normalized_key: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float,
+    batch: int,
+    tokens: int,
+) -> None:
+    """Build A5 commit inputs from contiguous request-indexed raw TileLang records."""
+    _, heads, capacity, width = key_gate.shape
+    _materialize_kda_verify_caches[(batch, heads, tokens)](
+        key_gate, decay, normalized_key, a_log, dt_bias, lower_bound, heads, capacity, width // 2
+    )
+
+
 def kda_recoverssm_verify(
     q: torch.Tensor,
     k: torch.Tensor,

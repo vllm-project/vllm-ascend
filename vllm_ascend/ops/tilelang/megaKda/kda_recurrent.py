@@ -22,6 +22,7 @@ def small_batch_program(
     single_wave = c.batch == 1
     vector_checkpoint = getattr(c, "vector_checkpoint", False)
     packed_output_gate = batch_gates
+    records_by_request = getattr(c, "records_by_request", False)
     register_prefix = batch_gates or c.batch != 2
     B, L, H, D = T.dynamic("B"), c.tokens, c.heads, c.dim
     # Both query and key rows are packed into the same Cube operand.
@@ -511,8 +512,9 @@ def small_batch_program(
                             y[t, v] = yf[t, v]
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
-                    cr = Accepted[1, b] * corr_stride + h * corr_head_stride
-                    kr = Accepted[1, b] * kg_stride + h * kg_head_stride
+                    record = b if records_by_request else Accepted[1, b]
+                    cr = record * corr_stride + h * corr_head_stride
+                    kr = record * kg_stride + h * kg_head_stride
                     T.copy(corr, Correction[cr : cr + L, :])
                     T.copy(kg, KG[kr : kr + L, :])
                 else:
