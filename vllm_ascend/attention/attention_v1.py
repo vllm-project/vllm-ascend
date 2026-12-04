@@ -22,7 +22,7 @@ from typing import Any, ClassVar
 import torch
 import torch_npu
 import vllm.envs as envs_vllm
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
@@ -122,7 +122,10 @@ class AscendAttentionBackend(AttentionBackend):
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
         from vllm_ascend.utils import is_qfa_int8_kv_quant
 
-        if is_qfa_int8_kv_quant(get_current_vllm_config()):
+        # get_impl_cls can run without a config context (unit tests call it
+        # bare); no config means int8_qfa is not enabled, so fall back to
+        # the default impl.
+        if is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
             from vllm_ascend.attention.attention_a3_qfa import AscendQFA3Int8Impl
 
             return AscendQFA3Int8Impl
