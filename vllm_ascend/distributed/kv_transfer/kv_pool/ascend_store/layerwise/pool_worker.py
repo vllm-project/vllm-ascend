@@ -151,8 +151,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if self.layerwise_backend is not None and self.layerwise_data_plane is not None
             else None
         )
-        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
-        self.layerwise_max_transfer_bytes = int(extra_config.get("layerwise_max_transfer_bytes", 0))
         # The plane routes the plane-specific parts of each transfer step; it
         # resolves worker helpers at call time, so post-init flag adjustments
         # in tests keep affecting it.
@@ -523,15 +521,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.block_size,
                 self.tp_rank,
-                self.tp_size,
                 self.dcp_size,
                 self.page_size_bytes,
                 ready_event_sending,
                 self.num_layers,
                 self.layer_save_finished_events,
                 self.sync_save_events,
-                self.layerwise_max_transfer_blocks,
-                self.layerwise_max_transfer_bytes,
                 group_builders=self._build_group_layer_builders(),
                 put_started_keys=self._put_started_keys,
                 put_started_keys_lock=self._put_started_keys_lock,
@@ -548,7 +543,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.token_database,
             self.block_size,
             self.tp_rank,
-            self.tp_size,
             self.dcp_size,
             self.page_size_bytes,
             ready_event,
@@ -556,9 +550,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_finished_events,
             self.sync_save_events,
             self.num_layers,
-            self.h2d_stagger_us,
-            self.layerwise_max_transfer_blocks,
-            self.layerwise_max_transfer_bytes,
             group_builders=self._build_group_layer_builders(),
             external_slot_release_waiter=self.external_slot_release_waiter,
             save_failure_checker=(self.kv_send_thread.raise_if_failed if self.kv_send_thread is not None else None),
@@ -609,14 +600,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _copy_dspark_prefix(self, gvas: Any, addrs: Any, sizes: Any, direction: int) -> int:
         assert isinstance(self.kv_recv_thread, KVTransferThread)
-        return self.kv_recv_thread._batch_copy_with_limits(
-            gvas,
-            addrs,
-            sizes,
-            direction,
-            self.layerwise_max_transfer_blocks,
-            self.layerwise_max_transfer_bytes,
-        )
+        return self.kv_recv_thread._batch_copy(gvas, addrs, sizes, direction)
 
     def start_load_kv(self, metadata: AscendConnectorMetadata) -> None:
         # wait_for_layer_load submits loads from tasks prepared at bind.
@@ -824,10 +808,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         return full_blocks, get_saved_key
 
-    def _layerwise_key_batches(self, keys: list[str]) -> list[list[str]]:
-        batch_size = self.layerwise_max_transfer_blocks if self.layerwise_max_transfer_blocks > 0 else max(1, len(keys))
-        return [keys[start : start + batch_size] for start in range(0, len(keys), batch_size)]
-
     def _probe_pool_missing_keys(self, keys: list[str], exists, error_context: str) -> list[str]:
         """Batched existence probe returning the keys not yet in the pool.
 
@@ -837,25 +817,21 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         in input order, duplicates preserved; callers deduplicate when the
         probe pattern, not the key list, must stay minimal.
         """
-        missing: list[str] = []
-        for key_batch in self._layerwise_key_batches(keys):
-            try:
-                states = exists(key_batch)
-                if len(states) != len(key_batch):
-                    raise RuntimeError(
-                        f"{error_context} existence check returned unexpected number of states: "
-                        f"expected={len(key_batch)}, actual={len(states)}"
-                    )
-                missing.extend(key for key, state in zip(key_batch, states, strict=True) if int(state) != 1)
-            except Exception as exc:
-                logger.error(
-                    "%s existence check failed keys=%d error=%s; treating all as missing",
-                    error_context,
-                    len(key_batch),
-                    exc,
+        if not keys:
+            return []
+        try:
+            states = exists(keys)
+            if len(states) != len(keys):
+                raise RuntimeError(
+                    f"{error_context} existence check returned unexpected number of states: "
+                    f"expected={len(keys)}, actual={len(states)}"
                 )
-                missing.extend(key_batch)
-        return missing
+            return [key for key, state in zip(keys, states, strict=True) if int(state) != 1]
+        except Exception as exc:
+            logger.error(
+                "%s existence check failed keys=%d error=%s; treating all as missing", error_context, len(keys), exc
+            )
+            return keys
 
     def _filter_pool_existing_keys(self, keys: list[str]) -> list[str]:
         """Drop keys whose block is already readable in the pool.
@@ -885,28 +861,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return self._probe_pool_missing_keys(keys, exists, "Block-key pool")
 
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
-        results: list[int] = []
-        for key_batch in self._layerwise_key_batches(keys):
-            results.extend(
-                require_aligned_batch_results(
-                    "batch_put_start",
-                    key_batch,
-                    self.m_store.batch_put_start(key_batch, [object_size] * len(key_batch)),
-                )
-            )
-        return results
+        if not keys:
+            return []
+        return require_aligned_batch_results(
+            "batch_put_start", keys, self.m_store.batch_put_start(keys, [object_size] * len(keys))
+        )
 
     def _start_layerwise_get_keys(self, keys: list[str]) -> list[int]:
-        results: list[int] = []
-        for key_batch in self._layerwise_key_batches(keys):
-            results.extend(
-                require_aligned_batch_results(
-                    "batch_get_start",
-                    key_batch,
-                    self.m_store.batch_get_start(key_batch),
-                )
-            )
-        return results
+        if not keys:
+            return []
+        return require_aligned_batch_results("batch_get_start", keys, self.m_store.batch_get_start(keys))
 
     def _layerwise_object_size_bytes(self) -> int:
         group_block_len = getattr(self, "group_block_len", {}).get(0, [])
@@ -927,13 +891,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._put_started_keys.difference_update(keys)
 
     def _end_layerwise_load_keys(self, keys: list[str]) -> None:
-        for key_batch in self._layerwise_key_batches(list(dict.fromkeys(keys))):
-            try:
-                result = self.m_store.batch_get_end(key_batch)
-                if result != 0:
-                    logger.error("Layerwise batch_get_end failed keys=%s result=%s", key_batch, result)
-            except Exception as exc:
-                logger.error("Layerwise batch_get_end raised keys=%s error=%s", key_batch, exc)
+        if not keys:
+            return
+        keys = list(dict.fromkeys(keys))
+        try:
+            result = self.m_store.batch_get_end(keys)
+            if result != 0:
+                logger.error("Layerwise batch_get_end failed keys=%s result=%s", keys, result)
+        except Exception as exc:
+            logger.error("Layerwise batch_get_end raised keys=%s error=%s", keys, exc)
 
     def _release_layerwise_requests_for_retry(self, req_ids: set[str]) -> None:
         with self._load_session_lock:
