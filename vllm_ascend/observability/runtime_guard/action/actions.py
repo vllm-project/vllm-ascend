@@ -34,9 +34,13 @@ from vllm_ascend.observability.runtime_guard.dump import (
     REQUEST_FINISHED_AT_DUMP_KEY,
     KvCacheReader,
     free_bytes_at,
+    group0_pages,
+    manager_ids_from_pages,
+    request_manager_blocks,
     write_kv_dump_request_info,
     write_kv_dump_skipped,
 )
+from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     anomaly_check_rank_skip_reason,
     dump_rank_tag,
@@ -45,7 +49,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     should_run_anomaly_check_on_rank,
 )
 from vllm_ascend.observability.runtime_guard.report import ReportWriter
-from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, DumpQuota, Incident
+from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, DumpQuota, Incident, WaveTracker
 
 logger = init_logger_ascend(__name__)
 
@@ -62,6 +66,7 @@ class ActionContext:
     tokenizer: Any | None = None
     detail: dict[str, Any] = field(default_factory=dict)
     action_overrides: dict[str, Any] = field(default_factory=dict)
+    wave_tracker: WaveTracker | None = None
 
 
 class Action(ABC):
@@ -137,15 +142,14 @@ class DumpKvPrepared:
 class DumpKvAction(Action):
     """Arm a KV dump: record jobs on TP0; last-PP all TP dump at sample end.
 
-    Default ``scope=request`` uses ``incident.block_ids`` only — saves D2H time
-    and disk vs dumping every block. ``incident_type=manual_trigger`` always
-    uses ``all_requests`` (``scope`` ignored).
+    Default ``scope=request`` freezes the request's block rows across KV groups.
+    Manual triggers always use ``all_requests``.
 
     Detection stays last-PP TP0. This action does **not** D2H; it queues
     ``{req_id, ...}``. Drain is +1 wave (detector) or end-of-wave (manual).
     Reaped ids are refused at arm; finished-but-not-reaped may still arm
     (``mark_finished`` can precede ``check_after_sample``) and stamp
-    ``request_finished_at_dump``. Armed jobs always attempt D2H. Other PP
+    ``request_finished_at_dump``. D2H rechecks ownership of the armed pages. Other PP
     stages are not dumped.
 
     Two-phase like every async action: ``prepare`` (inference thread) gates,
@@ -181,7 +185,7 @@ class DumpKvAction(Action):
                 scope,
             )
             return DumpKvPrepared(skip=_dump_skip_kwargs(ctx, reason="no_dump_targets", detail={"scope": scope}))
-        if all(not bids for _req, bids in targets):
+        if not any(any(target.rows) for target in targets):
             # Manual arm runs in begin_wave *before* prepare_inputs, so the
             # first prefill wave often has req ids but empty block tables.
             # Still queue; drain at sample-end flush resolves block_ids. Auto
@@ -208,11 +212,12 @@ class DumpKvAction(Action):
             )
 
         estimated = 0
-        for _req_id, block_ids in targets:
-            if not block_ids:
+        for target in targets:
+            rows = target.rows
+            if not any(rows):
                 continue
             try:
-                piece = ctx.kv_reader.estimate_dump_bytes(block_ids=block_ids)
+                piece = ctx.kv_reader.estimate_dump_bytes(manager_block_ids_by_group=rows)
                 estimated += int(piece)
             except (TypeError, ValueError):
                 continue
@@ -278,7 +283,7 @@ class DumpKvAction(Action):
                 )
             infos = _build_request_infos_for_targets(
                 ctx,
-                [(r, b) for r, b in targets if r in queued_ids],
+                [target for target in targets if target.req_id in queued_ids],
             )
             if not infos:
                 return None
@@ -321,39 +326,47 @@ def _dump_skip_kwargs(
     }
 
 
+@dataclass
+class _DumpTarget:
+    req_id: str
+    rows: list[list[int]]
+    table_wave: int | None
+    table_end_wave: int | None
+
+    def wave_fields(self) -> dict[str, int | None]:
+        fields = {"dump_block_table_wave": self.table_wave}
+        if self.table_end_wave != self.table_wave:
+            fields["dump_block_table_end_wave"] = self.table_end_wave
+        return fields
+
+
 def _resolve_dump_targets(
     ctx: ActionContext,
     scope: str,
-) -> list[tuple[str, list[int]]]:
-    """Build ``(req_id, block_ids)`` for arm-time estimate / request_info / queue.
-
-    ``scope=all_requests`` lists live local requests via
-    ``iter_local_request_rows`` and resolves each req's blocks via
-    ``block_ids_for_request`` (never reuses the incident's ``detail.block_ids``
-    for other requests).
-    """
-    from vllm_ascend.observability.runtime_guard.dump import block_ids_for_request
+) -> list[_DumpTarget]:
+    """Capture the manager block rows once for the estimate, metadata and queued copy."""
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore, iter_local_request_rows
 
-    if scope != "all_requests":
-        return [
-            (str(ctx.incident.req_id or "unknown"), list(ctx.incident.block_ids or [])),
+    incident = ctx.incident
+    requests: list[tuple[str, int | None]]
+    if scope == "all_requests":
+        store = RequestGuardStore.get()
+        requests = [
+            (rid, idx) for rid, idx in iter_local_request_rows(ctx.runner) if rid and store.kv_dump_allowed(rid)
         ]
-
-    rows = list(iter_local_request_rows(ctx.runner))
-    store = RequestGuardStore.get()
-    targets: list[tuple[str, list[int]]] = []
-    for req_id, req_idx in rows:
-        rid = str(req_id)
-        if not rid:
-            continue
-        if not store.kv_dump_allowed(rid):
-            continue
-        if rid == str(ctx.incident.req_id or "") and ctx.incident.block_ids:
-            bids = list(ctx.incident.block_ids)
-        else:
-            bids = list(block_ids_for_request(ctx.runner, rid, req_idx))
-        targets.append((rid, bids))
+    else:
+        requests = [(str(incident.req_id or "unknown"), None)]
+    targets = []
+    for rid, idx in requests:
+        start = ctx.wave_tracker.current_wave() if ctx.wave_tracker is not None else None
+        rows = request_manager_blocks(ctx.runner, rid, idx)
+        end = ctx.wave_tracker.current_wave() if ctx.wave_tracker is not None else None
+        if not any(rows) and rid == incident.req_id and incident.block_ids:
+            # A finishing request may have only the row retained by the alert.
+            # Keep its original read time. Drain still verifies ownership.
+            rows[0] = manager_ids_from_pages(ctx.runner, incident.block_ids, 0)
+            start, end = incident.block_ids_read_waves or (None, None)
+        targets.append(_DumpTarget(rid, rows, start, end))
     return targets
 
 
@@ -365,12 +378,17 @@ def _detail_for_dump_req(ctx: ActionContext, req_id: str) -> dict[str, Any]:
         for entry in requests:
             if isinstance(entry, dict) and str(entry.get("req_id") or "") == str(req_id):
                 return dict(entry)
-    return detail
+    if req_id == ctx.incident.req_id:
+        return detail
+    snap = RequestIoSnapshotManager.get().snapshot(
+        ctx.runner, req_id, include_token_ids=ctx.runtime_config.report_save_sensitive_info(), use_cache=False
+    )
+    return {"trigger_req_id": ctx.incident.req_id, **snap.as_detail_fields()}
 
 
 def _build_request_infos_for_targets(
     ctx: ActionContext,
-    targets: list[tuple[str, list[int]]],
+    targets: list[_DumpTarget],
 ) -> list[dict[str, Any]]:
     """Arm-time TP0: per-target ``write_kv_dump_request_info`` kwargs (commit writes)."""
     if runner_tp_rank(ctx.runner) != 0:
@@ -388,17 +406,22 @@ def _build_request_infos_for_targets(
 
     store = RequestGuardStore.get()
     infos: list[dict[str, Any]] = []
-    for req_id, block_ids in targets:
-        rid = str(req_id)
+    for target in targets:
+        rid, rows = target.req_id, target.rows
+        pages = group0_pages(ctx.runner, rows)
+        detail = _detail_for_dump_req(ctx, rid)
+        detail["block_ids"] = pages
         infos.append(
             {
                 "dump_root": dump_root,
                 "req_id": rid,
                 "incident_type": incident_type,
-                "detail": _detail_for_dump_req(ctx, rid),
+                "detail": detail,
                 "rank_tag": rank_tag,
                 "wave": wave,
-                "block_ids": list(block_ids) if block_ids else None,
+                "block_ids": pages,
+                "manager_block_ids_by_group": rows,
+                **target.wave_fields(),
                 "tokenizer": ctx.tokenizer,
                 "save_sensitive_info": save_sensitive,
                 "decode_token_ids": decode_ids,
@@ -412,13 +435,13 @@ def _build_request_infos_for_targets(
 
 def _queue_kv_dumps(
     ctx: ActionContext,
-    targets: list[tuple[str, list[int]]],
+    targets: list[_DumpTarget],
 ) -> set[str]:
     """TP0 records dump jobs; last-PP all TP (incl. TP0) drain at sample end.
 
     Returns the set of ``req_id`` newly queued. Pending list dedupes by
     ``(wave, req_id)`` (at most one dump job per request per arm wave).
-    Freezes arm-time ``block_ids`` and ``request_finished_at_dump`` into the job.
+    Records each group's arm-time manager blocks and ``request_finished_at_dump``.
     """
     if runner_tp_rank(ctx.runner) != 0:
         return set()
@@ -432,9 +455,8 @@ def _queue_kv_dumps(
     consume = bool(ctx.incident.consume_quota)
     wave = ctx.incident.wave
     queued: set[str] = set()
-    for req_id, block_ids in targets:
-        rid = str(req_id)
-        bids = list(block_ids) if block_ids else []
+    for target in targets:
+        rid = target.req_id
         added = queue(
             {
                 "req_id": rid,
@@ -442,7 +464,8 @@ def _queue_kv_dumps(
                 "consume_quota": consume,
                 "arm_id": arm_id,
                 "wave": int(wave) if wave is not None else None,
-                "block_ids": bids,
+                "manager_block_ids_by_group": target.rows,
+                **target.wave_fields(),
                 REQUEST_FINISHED_AT_DUMP_KEY: store.is_request_finished(rid),
             }
         )
@@ -495,11 +518,13 @@ class ActionExecutor:
         report_writer: ReportWriter,
         quota: DumpQuota,
         action_queue: ActionQueue | None = None,
+        wave_tracker: WaveTracker | None = None,
     ) -> None:
         self._runner = runner
         self._runtime_config = runtime_config
         self._report_writer = report_writer
         self._quota = quota
+        self._wave_tracker = wave_tracker
         self._kv_reader = KvCacheReader(runner)
         self._queue = (
             action_queue if action_queue is not None else ActionQueue(maxsize=runtime_config.action_queue_max_size())
@@ -595,6 +620,7 @@ class ActionExecutor:
             tokenizer=tokenizer,
             detail=detail,
             action_overrides=overrides,
+            wave_tracker=self._wave_tracker,
         )
 
         # sync_only → prepare → queue commit; prefer report before dump_kv.

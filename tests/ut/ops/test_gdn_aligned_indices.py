@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import inspect
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -20,7 +21,7 @@ def _context(output):
     )
 
 
-@pytest.mark.parametrize("num_reqs,separate_tables", [(0, False), (17, False), (17, True)])
+@pytest.mark.parametrize("num_reqs,separate_tables", [(0, False), (17, False), (17, True), (32, True)])
 def test_gather_uses_existing_output(monkeypatch, num_reqs, separate_tables):
     kernel = MagicMock()
     monkeypatch.setattr(aligned_indices, "_aligned_indices_kernel", kernel)
@@ -37,12 +38,26 @@ def test_gather_uses_existing_output(monkeypatch, num_reqs, separate_tables):
     if not num_reqs:
         kernel.__getitem__.assert_not_called()
         return
-    kernel.__getitem__.assert_called_once()
+    kernel.__getitem__.assert_called_once_with((num_reqs, 24))
     launch = kernel.__getitem__.return_value
     launch.assert_called_once()
-    args, _ = launch.call_args
+    args, kwargs = launch.call_args
     assert args[0] is table_ptrs and args[1] is seq_lens and args[2] is output
     assert args[3:] == (64, 2, num_reqs)
+    assert kwargs == {
+        "MAX_REQS": 33,
+        "STATE_SLOTS": 3,
+        "CACHE_BLOCK_SIZE": 16,
+        "multibuffer": False,
+        "unit_flag": False,
+    }
+
+
+def test_kernel_has_no_pointer_tensors():
+    source = inspect.getsource(aligned_indices._aligned_indices_kernel)
+    assert "tl.arange" not in source
+    assert "tl.splat" not in source
+    assert "tl.static_range" in source
 
 
 def test_npu_gather_rejects_non_contiguous_output():
