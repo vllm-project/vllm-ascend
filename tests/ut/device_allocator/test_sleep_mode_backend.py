@@ -3,7 +3,7 @@
 """Unit tests for the Ascend sleep-mode backend."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 from vllm.device_allocator.sleep_mode_backend import SleepModeBackendFactory
@@ -75,23 +75,3 @@ def test_factory_creates_camem_backend():
     backend = SleepModeBackendFactory.create_backend(model_config)
 
     assert isinstance(backend, CaMemBackend)
-
-
-def test_staged_resume_uses_standard_tags_and_defers_running(allocator):
-    backend = CaMemBackend()
-    with backend.staged_resume(final=False):
-        backend.resume(["weights"])
-    assert backend.state() == "RESUMING"
-    with backend.staged_resume(final=True):
-        backend.resume(["kv_cache"])
-        assert backend.state() == "RESUMING"
-    assert backend.state() == "RUNNING"
-    assert allocator.wake_up.call_args_list == [call(["weights"]), call(["kv_cache"])]
-
-
-def test_incomplete_final_resume_stays_unavailable(allocator):
-    backend = CaMemBackend()
-    allocator.pointer_to_data = {1: SimpleNamespace(is_asleep=True)}
-    with pytest.raises(RuntimeError, match="asleep allocations"), backend.staged_resume(final=True):
-        backend.resume(None)
-    assert backend.state() == "RESUMING"

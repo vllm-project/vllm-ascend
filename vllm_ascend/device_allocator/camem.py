@@ -19,7 +19,7 @@
 import atexit
 import gc
 import os
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -199,15 +199,7 @@ class CaMemAllocator(CuMemAllocator):
             offload_tags = (offload_tags,)
 
         assert isinstance(offload_tags, tuple)
-        self.sleep_allocations(self.pointer_to_data.items(), offload_tags, discardable)
 
-    def sleep_allocations(
-        self,
-        allocations: Iterable[tuple[int, AllocationData]],
-        offload_tags: tuple[str, ...],
-        discardable: Collection[int],
-    ) -> None:
-        """Apply the sleep policy to the caller's selection of allocations."""
         # Workaround for verl v0.8.0: synchronize pending NPU work before
         # unmapping tensor memory. The exact root cause is unclear, but this
         # avoids rtMemcpy errors observed when releasing the mappings too early.
@@ -223,7 +215,7 @@ class CaMemAllocator(CuMemAllocator):
             if ptr in self.pointer_to_data and self.pointer_to_data[ptr].tag == "weights"
         }
 
-        for ptr, data in allocations:
+        for ptr, data in self.pointer_to_data.items():
             offload = data.tag in offload_tags and ptr not in discarded
             if data.is_asleep:
                 if offload != (data.cpu_backup_tensor is not None):

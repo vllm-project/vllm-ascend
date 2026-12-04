@@ -574,14 +574,3 @@ class TestCaMem(PytestBase):
             )
             create_pool.assert_called_once_with(create_allocator.return_value._allocator)
             enter_pool.assert_not_called()
-
-    def test_sleep_allocations_unmaps_only_the_selected_entries(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        graph = AllocationData((0, 16, 1000, 1), "cudagraph")
-        kv = AllocationData((0, 16, 2000, 2), "kv_cache")
-        monkeypatch.setattr(allocator, "pointer_to_data", {1000: graph, 2000: kv})
-        with patch.object(camem_module, "unmap_and_release") as unmap:
-            allocator.sleep_allocations(((2000, kv),), ("weights", "runtime", "cudagraph"), ())
-        unmap.assert_called_once_with(kv.handle)
-        assert not graph.is_asleep and graph.cpu_backup_tensor is None
-        assert kv.is_asleep

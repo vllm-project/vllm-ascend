@@ -106,10 +106,13 @@ llm = LLM(
 With this option, sleep keeps the graph objects, their virtual addresses and
 their HCCL communicators alive. The capture pool lives until worker shutdown.
 
-- **Before sleep**, all ranks decide whether the captured graph pages can be
-  offloaded. Eligible pages are copied to pinned host memory and unmapped from
-  the NPU. If a rank rejects offload, the graph pages stay mapped on every rank.
-  Weights and KV still follow the requested sleep level.
+- **At capture**, supported configurations allocate their graph pages in the
+  CaMem graph pool. Other configurations use the ordinary resident pool.
+- **Before sleep**, all ranks verify the capture decision. For managed graphs,
+  every rank must certify its resources before CaMem copies the pages to pinned
+  host memory and unmaps them. If certification fails or ranks disagree, sleep
+  stops before unregistering buffers or suspending allocations. Restart the
+  workers before serving further requests.
 - **On wake**, CaMem restores the requested allocations. With a staged level-2
   wake, restore weights, reload them in place, then wake KV. Inference resumes
   only after the final stage. For offloaded graphs each rank also verifies the

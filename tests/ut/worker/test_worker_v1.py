@@ -672,6 +672,7 @@ class TestNPUWorker(TestBase):
             manager = SleepWakeupManager.__new__(SleepWakeupManager)
             manager.transition_lock = RLock()
             manager.graph_reuse = MagicMock(state="ASLEEP")
+            manager.graph_reuse.complete_after.return_value = False
             manager.graph_reuse.unanimous.return_value = False
             manager.wakeup = MagicMock()
             worker.sleep_wakeup_manager = manager

@@ -32,6 +32,7 @@ from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
 
 from vllm_ascend.compilation import acl_graph
+from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.graph_reuse import SleepGraphReuse
 from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME
@@ -112,8 +113,7 @@ class SleepWakeupManager:
             if not isinstance(backend, CaMemBackend):
                 raise RuntimeError("ACL graph offload requires the CaMem sleep backend")
             # Both offloaded and resident graphs retain their captured HCCL groups.
-            groups = tuple(self.hccl.iter_alive_group_coordinators())
-            self.graph_reuse.prepare_sleep(level, groups)
+            self.graph_reuse.prepare_sleep(level, self.hccl.iter_alive_group_coordinators())
             return
         free_bytes_before_cleanup = torch.npu.mem_get_info()[0]
         if model_runner.use_aclgraph:
@@ -134,21 +134,22 @@ class SleepWakeupManager:
         if not isinstance(backend, CaMemBackend):
             raise RuntimeError("ACL graph offload requires the CaMem sleep backend")
         final = reuse.complete_after(tags)
-        with backend.staged_resume(final=final):
-            restore_error = None
-            try:
-                backend.resume(tags)
-                if tags is None or "kv_cache" in tags:
-                    reregister_buffer()
-            except Exception as error:
-                restore_error = error
-                logger.exception("Sleep allocation restore failed on this rank")
-            if not reuse.unanimous(restore_error is None):
-                reuse.state = "ERROR"
-                raise RuntimeError(
-                    "Sleep allocation restore failed on at least one rank; restart all workers"
-                ) from restore_error
-            self.wakeup(tags)
+        restore_error = None
+        try:
+            backend.resume(tags)
+            if final and any(data.is_asleep for data in CaMemAllocator.get_instance().pointer_to_data.values()):
+                raise RuntimeError("CaMem still has asleep allocations after final resume")
+            if tags is None or "kv_cache" in tags:
+                reregister_buffer()
+        except Exception as error:
+            restore_error = error
+            logger.exception("Sleep allocation restore failed on this rank")
+        if not reuse.unanimous(restore_error is None):
+            reuse.state = "ERROR"
+            raise RuntimeError(
+                "Sleep allocation restore failed on at least one rank; restart all workers"
+            ) from restore_error
+        self.wakeup(tags)
 
     def wakeup(self, tags: list[str] | None = None) -> None:
         reuse = self.graph_reuse
@@ -156,7 +157,7 @@ class SleepWakeupManager:
             reuse.note_restored(tags)
             if reuse.pending_tags:
                 return
-            if reuse.offloading and not reuse.can_replay(tuple(self.hccl.iter_alive_group_coordinators())):
+            if reuse.offloading and not reuse.can_replay(self.hccl.iter_alive_group_coordinators()):
                 reuse.state = "ERROR"
                 raise RuntimeError("Restored ACL graph resources changed; restart all workers before inference")
             reuse.finish()
