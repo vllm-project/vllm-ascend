@@ -5,8 +5,10 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.attention.sfa_v1 import _apply_rank_local_sfa_gate
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate
 from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -36,3 +38,17 @@ def test_mega_post_sfa_gate(tokens, gate_capacity, out_capacity, chunk):
     expected = attention.transpose(0, 1) * activated_gate
     torch.testing.assert_close(actual[:, :tokens], expected, rtol=2e-3, atol=2e-3)
     torch.testing.assert_close(actual[:, tokens:], torch.zeros_like(actual[:, tokens:]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [4, 8, 256])
+def test_sfa_rank_local_gate_preserves_all_attention_rows(rows):
+    generator = torch.Generator().manual_seed(7)
+    attention = torch.randn((rows, 1536), generator=generator).to(torch.bfloat16).npu()
+    gate = torch.randn((rows, 1536), generator=generator).to(torch.bfloat16).npu()
+
+    actual = _apply_rank_local_sfa_gate(attention, gate)
+    expected = flash_attention_gate(attention.clone(), gate)
+
+    # The native helper returns the buffer consumed by the standard O projection.
+    assert actual.data_ptr() != attention.data_ptr()
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=2e-3, atol=2e-3)
