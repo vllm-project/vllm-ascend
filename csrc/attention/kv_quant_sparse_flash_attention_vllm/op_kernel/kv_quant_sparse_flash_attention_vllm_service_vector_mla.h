@@ -1634,18 +1634,14 @@ __aicore__ inline bool QSFAVectorService<QSFAT>::PrepareQueryAddresses(int64_t t
         DataCopyPad(table, blkTableGm_[info.bIdx * constInfo.maxBlockNumPerBatch], params, padding);
         SetFlag<HardEvent::MTE2_S>(6);
         WaitFlag<HardEvent::MTE2_S>(6);
-        addressTableValid_ = true;
-        workspaceAddressTableValid_ = workspaceKvPages_ != 0;
+        uint32_t maxPhysicalPage = 0;
         for (int32_t i = 0; i < tableCount; ++i) {
-            const int32_t physicalPage = table.GetValue(i);
-            if (static_cast<uint32_t>(physicalPage) >= workspaceKvPages_) {
-                workspaceAddressTableValid_ = false;
-            }
-            // Keep the cached physical token offset within signed int32.
-            if (physicalPage < 0 || physicalPage > (INT32_MAX - 127) / 128) {
-                addressTableValid_ = false;
-            }
+            // Unsigned conversion puts negative page IDs above both valid limits.
+            const uint32_t physicalPage = static_cast<uint32_t>(table.GetValue(i));
+            maxPhysicalPage = physicalPage > maxPhysicalPage ? physicalPage : maxPhysicalPage;
         }
+        addressTableValid_ = maxPhysicalPage <= (INT32_MAX - 127) / 128;
+        workspaceAddressTableValid_ = maxPhysicalPage < workspaceKvPages_;
         addressTableBatch_ = info.bIdx;
     }
     if (!addressTableValid_) {
@@ -1864,37 +1860,35 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                 MergeWorkspaceKv(kvVecRunInfo, queryCacheBase, totalRows, qsfaS2GmStartOffset, qsfaMergeMte3Idx);
                 qsfaMte2Size = totalRows;
             } else {
-                DataCopyExtParams kvParams;
-                kvParams.blockCount = 2;
-                kvParams.blockLen = combineBytes_;
-                kvParams.srcStride = 0;
-                kvParams.dstStride = 0;
-                DataCopyPadExtParams<KV_T> kvPadding{true, 0, 16, 0};
+                const DataCopyExtParams singleRow{1, combineBytes_, 0, 0, 0};
+                DataCopyExtParams rowPair{2, combineBytes_, 0, 0, 0};
+                const DataCopyPadExtParams<KV_T> kvPadding{true, 0, 16, 0};
                 for (int32_t row = 0; row < totalRows; row += 32) {
-                    int32_t rows = totalRows - row < 32 ? totalRows - row : 32;
+                    const int32_t rows = totalRows - row < 32 ? totalRows - row : 32;
                     WaitFlag<HardEvent::MTE3_MTE2>(qsfaMergeMte3Idx % MTE2_SLOT_NUM);
-                    int64_t ubBase = (qsfaMergeMte3Idx % MTE2_SLOT_NUM) * mte2SlotElems_;
-                    for (int32_t j = 0; j < rows; j += 2) {
-                        int64_t p0, p1;
-                        p0 = v0ValidSizeUb_.GetValue(512 + queryCacheBase + row + j);
-                        p1 = j + 1 < rows ? v0ValidSizeUb_.GetValue(512 + queryCacheBase + row + j + 1) : -1;
-                        int64_t lo = p0 < p1 ? p0 : p1;
-                        int64_t gap = p0 > p1 ? p0 - p1 : p1 - p0;
-                        int64_t stride = (gap - 1) * combineBytes_;
-                        if (j + 1 < rows && p0 >= 0 && p1 >= 0 && stride >= 0 && stride < INT32_MAX) {
-                            kvParams.blockCount = 2;
-                            kvParams.srcStride = stride;
-                            DataCopyPad(kvMergUb_[ubBase + j * combineDimAlign_], keyGm_[lo * combineBytes_], kvParams, kvPadding);
+                    const int64_t ubBase = (qsfaMergeMte3Idx % MTE2_SLOT_NUM) * mte2SlotElems_;
+                    LocalTensor<int32_t> physicalRows = v0ValidSizeUb_[512 + queryCacheBase + row];
+                    // The address preparation validated the entire cached prefix.
+                    int32_t j = 0;
+                    for (; j + 1 < rows; j += 2) {
+                        const int64_t first = physicalRows.GetValue(j);
+                        const int64_t second = physicalRows.GetValue(j + 1);
+                        const int64_t lower = first < second ? first : second;
+                        const int64_t gap = first > second ? first - second : second - first;
+                        const int64_t stride = (gap - 1) * combineBytes_;
+                        LocalTensor<KV_T> dst = kvMergUb_[ubBase + j * combineDimAlign_];
+                        if (stride >= 0 && stride < INT32_MAX) {
+                            rowPair.srcStride = static_cast<uint32_t>(stride);
+                            DataCopyPad(dst, keyGm_[lower * combineBytes_], rowPair, kvPadding);
                         } else {
-                            kvParams.blockCount = 1;
-                            kvParams.srcStride = 0;
-                            if (p0 >= 0) {
-                                DataCopyPad(kvMergUb_[ubBase + j * combineDimAlign_], keyGm_[p0 * combineBytes_], kvParams, kvPadding);
-                            }
-                            if (j + 1 < rows && p1 >= 0) {
-                                DataCopyPad(kvMergUb_[ubBase + (j + 1) * combineDimAlign_], keyGm_[p1 * combineBytes_], kvParams, kvPadding);
-                            }
+                            DataCopyPad(dst, keyGm_[first * combineBytes_], singleRow, kvPadding);
+                            DataCopyPad(dst[combineDimAlign_], keyGm_[second * combineBytes_], singleRow, kvPadding);
                         }
+                    }
+                    if (j < rows) {
+                        const int64_t last = physicalRows.GetValue(j);
+                        DataCopyPad(kvMergUb_[ubBase + j * combineDimAlign_], keyGm_[last * combineBytes_],
+                                    singleRow, kvPadding);
                     }
                     qsfaMte2Size += rows;
                     CopyOutMrgeResultOptimized(qsfaMte2Size, qsfaMte3Size, qsfaS2GmStartOffset, qsfaMergeMte3Idx,
