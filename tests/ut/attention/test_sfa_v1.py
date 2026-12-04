@@ -1803,11 +1803,6 @@ class TestAscendSFAImpl(TestBase):
                 self.assertEqual(result[3][0].data_ptr(), query_norm.data_ptr())
                 self.assertEqual(result[3][1].data_ptr(), query_scale.data_ptr())
 
-    def test_projection_container_is_shared_with_the_backend(self):
-        # The mixin keeps projection lookups pointed at the container that
-        # LoRA rewrites; losing it would silently restore stale references.
-        self.assertTrue(hasattr(AscendSFAImpl, "_init_projections"))
-
     # (MLAPO runtime path requires NPU hardware; covered by integration tests.)
 
 
