@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .mistral_mla_q import _round_bf16
+from .mla_q import _round_bf16
 
 
 @triton.jit

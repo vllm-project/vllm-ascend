@@ -19,7 +19,7 @@ entries:
     text: >-
       Mistral Large 4 BF16 query preparation now automatically uses compatible
       Triton fusions on Ascend 950. Key RoPE uses fusion only in FULL decode graphs;
-      eager, piecewise, prefill, and other hardware retain their native key path.
+      eager, piecewise, and prefill retain their native key path.
       VLLM_ASCEND_MISTRAL_MLA_Q_FUSION and VLLM_ASCEND_MISTRAL_MLA_K_ROPE_FUSION
       are no longer needed.
     model: mistral-large-4

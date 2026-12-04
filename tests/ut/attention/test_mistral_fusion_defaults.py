@@ -30,23 +30,21 @@ def load_method(relative, class_name, method_name, scope):
 
 
 @pytest.mark.parametrize(
-    "mode,hardware,has_triton,prefills,decode_tokens,use_rope,query_fused,key_fused",
+    "mode,has_triton,prefills,decode_tokens,use_rope,query_fused,key_fused",
     [
-        (GraphMode.FULL, "A5", True, 0, 1, True, True, True),
-        (GraphMode.NONE, "A5", True, 0, 1, True, True, False),
-        (GraphMode.PIECEWISE, "A5", True, 0, 1, True, True, False),
-        (GraphMode.FULL, "A3", True, 0, 1, True, False, False),
-        (GraphMode.FULL, "A2", True, 0, 1, True, False, False),
-        (GraphMode.FULL, "A5", False, 0, 1, True, False, False),
-        (GraphMode.FULL, "A5", True, 1, 1, True, False, False),
-        (GraphMode.FULL, "A5", True, 1, 0, True, False, False),
-        (GraphMode.FULL, "A5", True, 0, 0, True, False, False),
-        (GraphMode.FULL, "A5", True, 0, 1, False, False, False),
-        (GraphMode.FULL, "A5", True, 0, 1, None, False, False),
+        (GraphMode.FULL, True, 0, 1, True, True, True),
+        (GraphMode.NONE, True, 0, 1, True, True, False),
+        (GraphMode.PIECEWISE, True, 0, 1, True, True, False),
+        (GraphMode.FULL, False, 0, 1, True, False, False),
+        (GraphMode.FULL, True, 1, 1, True, False, False),
+        (GraphMode.FULL, True, 1, 0, True, False, False),
+        (GraphMode.FULL, True, 0, 0, True, False, False),
+        (GraphMode.FULL, True, 0, 1, False, False, False),
+        (GraphMode.FULL, True, 0, 1, None, False, False),
     ],
 )
 def test_query_and_key_preserve_native_fallbacks(
-    mode, hardware, has_triton, prefills, decode_tokens, use_rope, query_fused, key_fused
+    mode, has_triton, prefills, decode_tokens, use_rope, query_fused, key_fused
 ):
     decide = load_method(
         "vllm_ascend/attention/sfa_v1.py",
@@ -54,8 +52,6 @@ def test_query_and_key_preserve_native_fallbacks(
         "_use_mistral_decode_fusion",
         {
             "HAS_TRITON": has_triton,
-            "HardwareCapability": SimpleNamespace(MISTRAL_BF16_PREPARATION_FUSION="mistral_preparation"),
-            "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda capability: hardware == "A5"),
             "get_forward_context": lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
             "CUDAGraphMode": GraphMode,
         },
@@ -128,8 +124,8 @@ def test_indexer_default_preserves_existing_eligibility(
         "AscendMistralIndexer": object,
         "torch": torch,
         "HAS_TRITON": has_triton,
-        "HardwareCapability": SimpleNamespace(MISTRAL_BF16_PREPARATION_FUSION="mistral_preparation"),
-        "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda capability: hardware == "A5"),
+        "AscendDeviceType": SimpleNamespace(A5="A5"),
+        "get_ascend_device_type": lambda: hardware,
         "get_current_vllm_config": lambda: SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=dcp)
         ),

@@ -12,7 +12,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.mistral_test_utils 
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mistral_indexer_q import try_fused_indexer_query
+from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Production fusion requires A5")
 

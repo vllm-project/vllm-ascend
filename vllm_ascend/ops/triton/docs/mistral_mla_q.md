@@ -12,10 +12,9 @@
 - **Algorithm flow**: one program handles one token/head pair. It scales the
   64 content values, rotates 32 adjacent query pairs, rounds the rotation,
   scales the rotated values, and writes the two 32-value halves separately.
-- **Supported modes**: NPU BF16 decode. Production enables the fusion on A5
-  with Triton available; other devices retain the native preparation path.
-  The wrapper itself has no chip-specific restriction. A5 arithmetic is
-  validated; A2/A3 kernel execution remains unverified. CUDA is not accepted.
+- **Supported modes**: NPU BF16 decode with Triton available. This model is
+  deployed on Ascend 950 (A5), where the arithmetic is validated. The wrapper
+  itself has no chip-specific restriction. CUDA is not accepted.
 
 ## Parameters
 
@@ -81,7 +80,7 @@ validation; single-operator tests do not establish those results.
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.mistral_mla_q import try_ssmax_split_rope
+from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
 prepared = try_ssmax_split_rope(query, log_positions, slope, bias, cos, sin)
 if prepared is not None:
