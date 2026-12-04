@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
+from vllm_ascend.utils import vllm_version_is
 
 
 class AscendInputBuffers(InputBuffers):
@@ -87,6 +88,7 @@ class AscendInputBatch(InputBatch):
         input_buffers: AscendInputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        uniform_token_count: int | None = None,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
@@ -99,13 +101,24 @@ class AscendInputBatch(InputBatch):
             # PIECEWISE pads model inputs without adding scheduled queries.
             num_tokens = input_buffers.dummy_num_tokens
             assert num_tokens <= num_tokens_after_padding
-        input_batch = InputBatch.make_dummy(
-            num_reqs,
-            num_tokens,
-            input_buffers,
-            max_query_len=max_query_len,
-            is_padding=is_padding,
-        )
+        if vllm_version_is("0.34.0"):
+            # The release tree's make_dummy predates uniform graph padding.
+            input_batch = InputBatch.make_dummy(
+                num_reqs,
+                num_tokens,
+                input_buffers,
+                max_query_len=max_query_len,
+                is_padding=is_padding,
+            )
+        else:
+            input_batch = InputBatch.make_dummy(
+                num_reqs,
+                num_tokens,
+                input_buffers,
+                max_query_len=max_query_len,
+                is_padding=is_padding,
+                uniform_token_count=uniform_token_count,
+            )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
             input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
@@ -114,12 +127,15 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
-        base_tokens = num_tokens // num_reqs
-        num_extra = num_tokens % num_reqs
-        input_buffers.seq_lens_np[: num_reqs - num_extra] = base_tokens
-        input_buffers.seq_lens_np[num_reqs - num_extra : num_reqs] = base_tokens + 1
-        input_buffers.seq_lens_np[num_reqs:] = 0
-        seq_lens_np = input_buffers.seq_lens_np[:num_reqs]
+        # Mirror the base method's per-request query lengths on the CPU view.
+        # With `uniform_token_count` the active request count can be smaller
+        # than `num_reqs_after_padding`; unused graph slots stay at zero.
+        num_active_reqs = input_batch.num_reqs
+        num_reqs_after_padding = input_batch.num_reqs_after_padding
+        input_buffers.seq_lens_np[:num_active_reqs] = input_batch.num_scheduled_tokens
+        input_buffers.seq_lens_np[num_active_reqs:num_reqs_after_padding] = 0
+        input_buffers.seq_lens_np[num_reqs_after_padding:] = 0
+        seq_lens_np = input_buffers.seq_lens_np[:num_reqs_after_padding]
         update_cos_sin(input_batch.positions)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(

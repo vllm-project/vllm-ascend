@@ -88,6 +88,8 @@ def validate_structured_outputs(params, config):
 
 
 def test_sampling_params_auto_selects_structured_output_backends(monkeypatch):
+    if vllm_version_is("0.34.0"):
+        pytest.importorskip("lmformatenforcer")
     allow_guidance_tokenizer(monkeypatch)
 
     def fake_validate_xgrammar(sampling_params):
@@ -129,6 +131,8 @@ def test_sampling_params_auto_selects_structured_output_backends(monkeypatch):
 
 
 def test_sampling_params_allows_consistent_guidance_backend(monkeypatch):
+    if vllm_version_is("0.34.0"):
+        pytest.importorskip("lmformatenforcer")
     allow_guidance_tokenizer(monkeypatch)
     monkeypatch.setattr(
         backend_guidance,
@@ -154,6 +158,8 @@ def test_sampling_params_allows_consistent_guidance_backend(monkeypatch):
 
 
 def test_failed_first_validation_does_not_lock_config(monkeypatch):
+    if vllm_version_is("0.34.0"):
+        pytest.importorskip("lmformatenforcer")
     allow_guidance_tokenizer(monkeypatch)
     monkeypatch.setattr(
         backend_xgrammar,

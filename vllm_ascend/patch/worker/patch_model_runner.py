@@ -252,11 +252,14 @@ def initialize_kv_cache(
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    # Model-state initialization may allocate ReplaySSM trackers. Collect the
-    # final tensors after that binding so scheduler copies keep live references.
-    self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
-        self.compilation_config.static_forward_context
-    )
+    if release_lane:
+        # Release lane: model-state initialization allocates ReplaySSM trackers
+        # separately. Collect the final tensors after that binding so scheduler
+        # copies keep live references. Upstream main stores the trackers in each
+        # Mamba page, so there is nothing to collect.
+        self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
+            self.compilation_config.static_forward_context
+        )
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:

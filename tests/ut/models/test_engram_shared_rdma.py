@@ -743,10 +743,21 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
 def test_packed_dequant_preserves_signed_codes_and_scales(scale_dtype, row_bytes, code_dtype):
     import torch_npu  # noqa: F401
 
+    # The UT conftest installs a mocked `torch.npu` when `npu-smi` is
+    # unavailable; `/dev/davinci_manager` can still exist there, so skip unless
+    # the imported backend is real (a mock's `is_available()` is not `True`).
+    npu = getattr(torch, "npu", None)
+    npu_is_available = getattr(npu, "is_available", None)
+    if not callable(npu_is_available) or npu_is_available() is not True:
+        pytest.skip("requires a real NPU backend")
+
     import vllm_ascend.ops  # noqa: F401
     from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
 
-    torch.npu.set_device(1 if torch.npu.device_count() > 1 else 0)
+    # Other UT modules may leave `torch.npu` replaced by a bare mock whose
+    # `device_count()` is not an int; only use a real multi-device count.
+    device_count = torch.npu.device_count()
+    torch.npu.set_device(1 if isinstance(device_count, int) and device_count > 1 else 0)
     codes = torch.arange(-128, 128, dtype=torch.int16).to(torch.int8).repeat(3, 1)
     if code_dtype == "F8_E4M3":
         codes = codes.float().div(8).to(torch.float8_e4m3fn)

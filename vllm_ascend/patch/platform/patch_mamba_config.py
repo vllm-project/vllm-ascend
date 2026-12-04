@@ -171,7 +171,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.sched.scheduler import Scheduler  # type: ignore[import-not-found]
 
     _original_scheduler_init = Scheduler.__init__
 

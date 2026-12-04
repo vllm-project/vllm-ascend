@@ -147,6 +147,11 @@ base_speculator.gumbel_sample = categorical_sample
 dspark_speculator.gumbel_sample = categorical_sample
 sampler.gumbel_sample = categorical_sample
 topk_topp_sampler.apply_top_k_top_p_triton = apply_top_k_top_p
+# vLLM main's dispatcher calls `topk_topp_triton.apply_top_k_top_p_triton`
+# and the call-site module globals, so also replace those entry points.
+topk_topp_sampler.apply_top_k_top_p = apply_top_k_top_p
+states.apply_top_k_top_p = apply_top_k_top_p
+sampler.apply_top_k_top_p = apply_top_k_top_p
 structured_outputs._apply_grammar_bitmask_kernel = _apply_grammar_bitmask_kernel
 mamba_utils.precopy_mamba_align_fused_kernel = precopy_mamba_align_fused_kernel
 # This patch may be revisited or reverted once the compiler and Triton Ascend toolkit

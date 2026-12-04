@@ -948,7 +948,7 @@ def _qsa_page_boundary_metadata(manager_block_size, block_table):
 def _create_qsa_page_builders(group, cache_group, runtime_config, device, kernel_block_size):
     kwargs = {}
     if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup  # type: ignore[import-not-found]
 
         from tests.ut.kvpp_utils import make_layer_cache_configs
         from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
