@@ -3,6 +3,22 @@
 """Contiguous-window KDA verify schedules for BF16 speculative requests on Ascend 950."""
 
 import tilelang.ascend.language as T
+from tvm import tirx  # type: ignore[import-not-found,import-untyped]
+
+
+def commit_cache_abi(func, records_by_request):
+    """Keep the original PrimFunc signature for standalone verification."""
+    if records_by_request:
+        return func
+    params = func.params[:-2]
+    return tirx.PrimFunc(
+        params,
+        func.body,
+        ret_type=func.ret_type,
+        buffer_map={param: func.buffer_map[param] for param in params},
+        attrs=func.attrs,
+        span=func.span,
+    )
 
 
 def small_batch_program(
@@ -57,6 +73,7 @@ def small_batch_program(
         corr_shape = (B + 1, H, L, D)
         kg_shape = (B + 1, H, L, 2 * D)
         metadata_shape = (B,)
+    commit_shape = (kg_shape[0], D)
 
     def jobs(core):
         if single_wave:
@@ -78,6 +95,8 @@ def small_batch_program(
         Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
         Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
         KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
+        CommitDecay: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
+        CommitKey: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.MixedKernel(32, sids=2) as (bx, sid):
             al1 = T.alloc_l1((16, D), "bfloat16")
@@ -127,6 +146,8 @@ def small_batch_program(
             T.set_hf32_mode(None)
             corr = T.alloc_shared((L, D), "float32")
             kg = T.alloc_shared((L, 2 * D), "bfloat16")
+            if paged and records_by_request:
+                commit_values = T.alloc_shared((2, L, D), "bfloat16")
             of = T.alloc_shared((L, D), "float32")
             core = T.alloc_shared((L, D), "bfloat16")
             y = T.alloc_shared((L, D), "bfloat16")
@@ -517,8 +538,16 @@ def small_batch_program(
                     kr = record * kg_stride + h * kg_head_stride
                     T.copy(corr, Correction[cr : cr + L, :])
                     T.copy(kg, KG[kr : kr + L, :])
+                    if records_by_request:
+                        # Reuse the recurrence's FP32 values and round once at the commit-cache boundary.
+                        with T.SimtVF(threads=128):
+                            for t, j in T.Parallel(L, D):
+                                commit_values[0, t, j] = decay[t, j]
+                                commit_values[1, t, j] = knq[1, t, j]
+                        T.copy(commit_values[0, :, :], CommitDecay[kr : kr + L, :])
+                        T.copy(commit_values[1, :, :], CommitKey[kr : kr + L, :])
                 else:
                     T.copy(corr, Correction[b + 1, h, :, :])
                     T.copy(kg, KG[b + 1, h, :, :])
 
-    return main
+    return commit_cache_abi(main, paged and records_by_request)

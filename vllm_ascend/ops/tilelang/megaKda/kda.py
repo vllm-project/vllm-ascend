@@ -11,7 +11,7 @@ import tilelang.ascend.language as T
 from .kda_diagonal import diagonal_replay
 from .kda_gate import gate_projection_program
 from .kda_projection import pack_weight, program
-from .kda_recurrent import small_batch_program
+from .kda_recurrent import commit_cache_abi, small_batch_program
 from .kda_recurrent_simd import small_batch_program as simd_middle_program
 
 WEIGHT_REUSE_BATCHES_BY_TOKENS = {2: range(3, 6), 5: range(2, 5)}
@@ -25,6 +25,7 @@ def abi_program(c):
     state_shape = (T.dynamic("state_rows"), D)
     corr_shape = (T.dynamic("correction_rows"), D)
     kg_shape = (T.dynamic("kg_rows"), 2 * D)
+    commit_shape = (kg_shape[0], D)
     metadata_shape = (3, B)
     M, CORES = 64, 32
     PCOLS = PITCH
@@ -50,6 +51,8 @@ def abi_program(c):
         GF: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),  # type: ignore[valid-type]
         GG: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),  # type: ignore[valid-type]
         KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
+        CommitDecay: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
+        CommitKey: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.MixedKernel(CORES, sids=2) as (bx, sid):
             # Preserve tensor and shape arguments for the Cython launch adapter.
@@ -82,10 +85,12 @@ def abi_program(c):
                     + T.cast(GG[0, 0, 0], "float32")
                     + T.cast(KG[0, 0], "float32")
                 )
+                if c.records_by_request:
+                    tmp[0] += T.cast(CommitDecay[0, 0], "float32") + T.cast(CommitKey[0, 0], "float32")
             with T.SimtVF(threads=1):
                 Out[0, 0] = T.cast(tmp[0] + shared[0, 0], "bfloat16")
 
-    return main
+    return commit_cache_abi(main, c.records_by_request)
 
 
 def compose(c, layout, lower, *, part, reuse_weights=False):
@@ -285,6 +290,7 @@ class WholeKDA:
     metadata contains conv page IDs, checkpoint page IDs, and accepted lengths.
     Each column describes one request. All requests in a call must have the
     same verification length T in [1, 16]. Prepare metadata with the scheduler.
+    Request-ordered records include BF16 decay and normalized-key commit caches.
     """
 
     def __init__(self, layer, batch=None, *, vendor_gemm=False, records_by_request=False):
@@ -293,7 +299,8 @@ class WholeKDA:
 
         if records_by_request:
             conv, state = layer.kv_cache
-            corr, kg = layer.recoverssm_records.correction, layer.recoverssm_records.key_gate
+            records = layer.recoverssm_records
+            corr, kg = records.correction, records.key_gate
         else:
             conv, state, corr, kg = layer.kv_cache
         if layer._conv_state_dim_first:
@@ -336,6 +343,21 @@ class WholeKDA:
 
         def weight(module):
             return torch_npu.npu_format_cast(module.weight, 2).contiguous()
+
+        if records_by_request:
+            commit_caches = (records.decay_cache, records.normalized_key_cache)
+            commit_shape = (*kg.shape[:-1], kg.size(-1) // 2)
+            # Match the key/gate row numbering and use the same JIT shape parameter.
+            if not kg.is_contiguous() or any(
+                cache is None
+                or cache.shape != commit_shape
+                or cache.dtype != torch.bfloat16
+                or cache.device != kg.device
+                or not cache.is_contiguous()
+                for cache in commit_caches
+            ):
+                raise ValueError("Unsupported ReplaySSM commit cache layout")
+            self._commit_caches = tuple(flat(cache, commit_shape[-1]) for cache in commit_caches)
 
         self._vendor_gemm = vendor_gemm
         input_weight, output_weight = weight(layer.in_proj_qkvbfg_a), weight(layer.o_proj)
@@ -470,13 +492,14 @@ class WholeKDA:
         # Each core revisits the same head pair across requests. Keep its
         # convolution, decay, and bias weights resident across short batches.
         reuse_weights = self.atlas_850e and batch in WEIGHT_REUSE_BATCHES_BY_TOKENS.get(tokens, ())
+        middle_args = (*args, *self._commit_caches) if self._records_by_request else args
         compile_hybrid(
             *schedule,
             vector_checkpoint=vector_checkpoint,
             part="middle",
             reuse_weights=reuse_weights,
             records_by_request=self._records_by_request,
-        )(*args)
+        )(*middle_args)
 
         # Keep the staggered output schedule for two six-token requests.
         short_output = self.atlas_850e and m == 16 and batch <= 10 and tokens <= 8 and (batch, tokens) != (2, 6)

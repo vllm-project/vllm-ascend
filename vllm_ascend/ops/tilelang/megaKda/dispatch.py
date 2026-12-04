@@ -7,7 +7,6 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import ForwardContext
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend.attention.utils import (
@@ -15,7 +14,6 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.triton.kda.recoverssm import _kda_gate, _kda_l2_normalize
 
 _PACKED_INPUTS_KEY = "glm53_flash_whole_kda_inputs"
 _MAX_BATCH = 10
@@ -109,16 +107,6 @@ def try_whole_kda(
 
     wait_for_kv_layer_from_connector(layer.prefix)
     output = binding[3](hidden_states, packed)
-    _write_commit_caches(
-        records.key_gate,
-        decay_cache,
-        normalized_key_cache,
-        layer.A_log,
-        layer.dt_bias,
-        layer.kda_lower_bound,
-        batch,
-        tokens,
-    )
     maybe_save_kv_layer_to_connector(layer.prefix, [])
     return output
 
@@ -170,42 +158,3 @@ def _prepare_whole_kda_inputs(
     if not valid.item():
         return None
     return torch.stack((pages, checkpoint, accepted)).to(torch.int32)
-
-@triton.jit
-def _write_commit_caches_kernel(
-    key_gate,
-    decay,
-    normalized_key,
-    a_log,
-    dt_bias,
-    lower_bound,
-    HEADS: tl.constexpr,
-    CAPACITY: tl.constexpr,
-    DIM: tl.constexpr,
-):
-    request, head, token = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    dims = tl.arange(0, DIM)
-    base = ((request * HEADS + head) * CAPACITY + token) * DIM
-    k = tl.load(key_gate + 2 * base + dims).to(tl.float32)
-    g = tl.load(key_gate + 2 * base + DIM + dims).to(tl.float32)
-    bias = tl.load(dt_bias + head * DIM + dims)
-    scale = tl.exp(tl.load(a_log + head))
-    tl.store(normalized_key + base + dims, _kda_l2_normalize(k))
-    tl.store(decay + base + dims, tl.exp(_kda_gate(g, bias, scale, lower_bound, True)))
-
-
-def _write_commit_caches(
-    key_gate: torch.Tensor,
-    decay: torch.Tensor,
-    normalized_key: torch.Tensor,
-    a_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    lower_bound: float,
-    batch: int,
-    tokens: int,
-) -> None:
-    """Write the normalized key and decay expected by the existing RecoverSSM commit."""
-    _, heads, capacity, width = key_gate.shape
-    _write_commit_caches_kernel[(batch, heads, tokens)](
-        key_gate, decay, normalized_key, a_log, dt_bias, lower_bound, heads, capacity, width // 2
-    )

@@ -151,8 +151,12 @@ def test_whole_kda_dispatch(
         compile_output.assert_not_called()
 
 
-def test_vendor_projections_wrap_the_fused_middle(kda, operator):
+@pytest.mark.parametrize("records_by_request", [False, True])
+def test_vendor_projections_wrap_the_fused_middle(kda, operator, records_by_request):
     operator._vendor_gemm = True
+    operator._records_by_request = records_by_request
+    operator._record_capacity = 2
+    operator._commit_caches = (object(), object())
     operator._input_weight_t = object()
     operator._output_weight_t = object()
     x = torch.empty(8, 4096, dtype=torch.bfloat16, device="meta")
@@ -161,6 +165,7 @@ def test_vendor_projections_wrap_the_fused_middle(kda, operator):
     launched = []
 
     def compile_part(*args, part, **kwargs):
+        assert kwargs["records_by_request"] is records_by_request
         return lambda *buffers: launched.append((part, buffers))
 
     def gemm(a, b, *, out):
@@ -172,7 +177,9 @@ def test_vendor_projections_wrap_the_fused_middle(kda, operator):
     assert [part for part, _ in launched] == ["gemm", "middle", "gemm"]
     a, b, out = launched[0][1]
     assert a is x and b is operator._input_weight_t and out._base is workspace[0]
-    assert launched[1][1][4] is workspace[0] and launched[1][1][14] is workspace[1]
+    middle = launched[1][1]
+    assert middle[4] is workspace[0] and middle[14] is workspace[1]
+    assert middle[19:] == (operator._commit_caches if records_by_request else ())
     a, b, out = launched[2][1]
     assert a._base is workspace[1] and b is operator._output_weight_t and out._base is workspace[2]
     assert result._base is workspace[2]

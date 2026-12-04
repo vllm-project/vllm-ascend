@@ -80,7 +80,7 @@ def test_whole_kda_declines_graph_before_accessing_inputs():
     assert whole_kda.try_whole_kda(None, None, None, context) is None
 
 
-def test_whole_kda_reuses_binding_and_writes_commit_caches(monkeypatch):
+def test_whole_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
     events = Mock()
     fast_output = torch.ones(2, 4)
     events.verify.return_value = fast_output
@@ -91,7 +91,6 @@ def test_whole_kda_reuses_binding_and_writes_commit_caches(monkeypatch):
     monkeypatch.setattr(whole_kda, "UnquantizedLinearMethod", object, raising=False)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
     monkeypatch.setattr(whole_kda, "wait_for_kv_layer_from_connector", events.wait, raising=False)
-    monkeypatch.setattr(whole_kda, "_write_commit_caches", events.write, raising=False)
     monkeypatch.setattr(whole_kda, "maybe_save_kv_layer_to_connector", events.save, raising=False)
 
     def projection(shape):
@@ -137,10 +136,7 @@ def test_whole_kda_reuses_binding_and_writes_commit_caches(monkeypatch):
     assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
     assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
     factory.assert_called_once_with(layer, vendor_gemm=True, records_by_request=True)
-    events.write.assert_called_with(
-        records.key_gate, records.decay_cache, records.normalized_key_cache, layer.A_log, layer.dt_bias, -5.0, 1, 2
-    )
-    assert [event[0] for event in events.mock_calls] == ["wait", "verify", "write", "save"] * 2
+    assert [event[0] for event in events.mock_calls] == ["wait", "verify", "save"] * 2
     assert events.verify.call_args_list[0].args[1] is events.verify.call_args_list[1].args[1]
 
 

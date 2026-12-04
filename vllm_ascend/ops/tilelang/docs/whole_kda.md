@@ -48,8 +48,8 @@ configured draft and cache capacities. Other configurations use native KDA.
 
 Serving selects WholeKDA inside the existing KDA custom op. WholeKDA uses
 CANN GEMMs for the endpoint projections and writes correction and key/gate
-records in request order. Its wrapper computes the normalized key and decay
-that the existing Ascend 950 ReplaySSM commit consumes. Packed inputs are
+records in request order. The fused stage also writes the BF16 normalized keys
+and decays that the existing Ascend 950 ReplaySSM commit consumes. Packed inputs are
 reused across layers for the lifetime of one forward context.
 
 The projection and recurrent stages specialize for the verification length.

@@ -475,8 +475,9 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
         check_replay()
 
 
+@pytest.mark.parametrize(("batch", "tokens"), [(1, 2), (3, 2), (2, 6), (8, 6), (10, 8)])
 @torch.inference_mode()
-def test_glm53_flash_whole_kda_serving_layout(monkeypatch):
+def test_glm53_flash_whole_kda_serving_layout(monkeypatch, batch, tokens):
     from vllm.config import CUDAGraphMode
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -488,20 +489,22 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch):
     torch.npu.set_device(0)
     if not WholeKDA.supports_tuned_device(torch.device("npu", 0)):
         pytest.skip("The GLM-5.3-Flash verifier is selected on Ascend 950DT")
-    config = KDAConfig(batch=3, tokens=2)
+    config = KDAConfig(batch=batch, tokens=tokens)
     inputs = make_inputs(config, device="npu", seed=2026)
     native = NativeKDAReference(config, inputs)
-    native.accepted[1] = 2
+    native.accepted.copy_(torch.arange(batch, device="npu") % tokens + 1)
     expected = native()
     conv_ids = native.indices.flip((0,))
     conv = torch.zeros_like(native.cs)
     conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
     checkpoint = native.state.clone()
+    # Reserve an unused request and token slot to check the commit-cache stride.
+    record_shape = (batch + 1, config.heads, tokens + 1, config.dim)
     records = SimpleNamespace(
-        correction=torch.full_like(native.correction, float("nan")),
-        key_gate=torch.full_like(native.kg, float("nan")),
-        decay_cache=torch.full_like(native.kg[..., : config.dim], float("nan")),
-        normalized_key_cache=torch.full_like(native.kg[..., : config.dim], float("nan")),
+        correction=native.correction.new_full(record_shape, float("nan")),
+        key_gate=native.kg.new_full((*record_shape[:-1], 2 * config.dim), float("nan")),
+        decay_cache=native.kg.new_full(record_shape, float("nan")),
+        normalized_key_cache=native.kg.new_full(record_shape, float("nan")),
     )
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
@@ -549,21 +552,23 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch):
     monkeypatch.setattr(whole_kda_dispatch, "maybe_save_kv_layer_to_connector", lambda *_: None)
     output = torch.empty_like(expected)
     assert layer._forward(native.x, output) is None
+    assert layer._whole_kda_binding is not None
 
     torch.npu.synchronize()
     check_bf16_output(output, expected)
     assert relative_error(output, expected) < 0.012
     assert relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]) < 0.003
-    assert relative_error(records.correction[: config.batch], native.correction[: config.batch]) < 0.003
-    assert relative_error(records.key_gate[: config.batch], native.kg[: config.batch]) < 0.003
+    assert relative_error(records.correction[:batch, :, :tokens], native.correction[:batch]) < 0.003
+    assert relative_error(records.key_gate[:batch, :, :tokens], native.kg[:batch]) < 0.003
     torch.testing.assert_close(checkpoint, native.state, rtol=0, atol=0)
-    key, raw_gate = records.key_gate[: config.batch].float().chunk(2, dim=-1)
+    key, raw_gate = records.key_gate[:batch, :, :tokens].float().chunk(2, dim=-1)
     norm_squared = (key * key).sum(dim=-1, keepdim=True)
     key = key * torch.rsqrt(torch.where(norm_squared > 0, norm_squared, 1.0))
     a = inputs["a_log"].exp().view(1, -1, 1, 1)
     bias = inputs["dt_bias"].view(1, config.heads, 1, config.dim)
     decay = (config.lower_bound * torch.sigmoid(a * (raw_gate + bias))).exp()
-    torch.testing.assert_close(records.normalized_key_cache[: config.batch], key.bfloat16(), rtol=0.01, atol=0.0001)
-    torch.testing.assert_close(records.decay_cache[: config.batch], decay.bfloat16(), rtol=0.01, atol=0.0001)
-    assert records.correction[config.batch :].isnan().all().item()
-    assert records.key_gate[config.batch :].isnan().all().item()
+    torch.testing.assert_close(records.normalized_key_cache[:batch, :, :tokens], key.bfloat16(), rtol=0.01, atol=0.0001)
+    torch.testing.assert_close(records.decay_cache[:batch, :, :tokens], decay.bfloat16(), rtol=0.01, atol=0.0001)
+    for cache in (records.correction, records.key_gate, records.normalized_key_cache, records.decay_cache):
+        assert cache[batch:].isnan().all().item()
+        assert cache[:batch, :, tokens:].isnan().all().item()
