@@ -428,6 +428,15 @@
 #       supports local drafter models with PP > 1, or moves the PP validation to a
 #       separate hook that can be overridden per-model-type.
 #
+# platform/patch_dmtp_sampling.py: SamplingParams.verify has
+# the engine's spec config at request admission. Remove the wrapper once
+# upstream provides a per-method sampling-parameter validation hook.
+# worker/patch_model_runner.py: defer DMTP construction until NPUModelRunner
+# replaces the parent request state. Upstream #71185 imports CUDA-only native
+# MTP code while constructing the otherwise discarded GPU speculator. Remove
+# this exception when upstream exposes a platform speculator factory or makes
+# its DMTP module importable without CUDA extensions.
+#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
@@ -1524,12 +1533,3 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
-
-# platform/patch_dmtp_sampling.py: SamplingParams.verify has
-# the engine's spec config at request admission. Remove the wrapper once
-# upstream provides a per-method sampling-parameter validation hook.
-# worker/patch_model_runner.py: defer DMTP construction until NPUModelRunner
-# replaces the parent request state. Upstream #71185 imports CUDA-only native
-# MTP code while constructing the otherwise discarded GPU speculator. Remove
-# this exception when upstream exposes a platform speculator factory or makes
-# its DMTP module importable without CUDA extensions.
