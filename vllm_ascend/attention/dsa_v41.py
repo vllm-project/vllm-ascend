@@ -667,7 +667,7 @@ class AscendDSAV41Impl:
             source_sin,
         )
         latent = latent.view(-1, 1, attn.head_dim)
-        self._apply_rotary(attn, latent, source_cos, source_sin)
+        AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         self._store_long_kv(attn, compressor_metadata.cache, latent.squeeze(1))
 
     @staticmethod
