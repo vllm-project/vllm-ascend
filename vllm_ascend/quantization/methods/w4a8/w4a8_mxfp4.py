@@ -321,11 +321,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # DeepGEMM 后端自行转换并释放权重，跳过下面的 NZ/scale 变换。
         # The DeepGEMM backend converts and releases the weights itself, so the
         # NZ / scale transformations below are skipped for its layers.
-        from vllm_ascend.ascend_config import get_ascend_config
+        from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
 
-        if getattr(get_ascend_config(), "enable_deep_gemm_megamoe", False):
-            from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
-
+        if deep_gemm_megamoe.is_enabled():
             # 只有本后端保证被选中时才释放原始权重；否则运行时可能走 MC2/ALLGATHER/
             # ALLTOALL 并读到已释放的张量，那种配置下保持原有加载流程。
             # Only release the original weights when this backend is guaranteed to serve

@@ -112,6 +112,25 @@ def _validate_layout(layout: ExpertLayout) -> bool:
     return layout.hidden % _MX_SF_DIVISOR == 0 and (2 * layout.intermediate) % _MX_SF_DIVISOR == 0
 
 
+def is_enabled() -> bool:
+    """本后端是否被启用；ascend 配置尚未初始化时按未启用处理。
+
+    直接调用本模块相关代码的单测没有 ``init_ascend_config``，此时 ``get_ascend_config()``
+    会抛 RuntimeError；生产路径上配置总是已初始化，因此"未初始化 ⇒ 未启用"是安全的。
+
+    Whether the backend is switched on. Treats "ascend config not initialised" (direct unit
+    tests that never call ``init_ascend_config``) as disabled; on the production path the
+    config is always initialised, so the fallback is safe.
+    """
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    try:
+        config = get_ascend_config()
+    except RuntimeError:
+        return False
+    return bool(getattr(config, "enable_deep_gemm_megamoe", False))
+
+
 def _serving_preconditions_ok(
     *,
     enabled: bool,
