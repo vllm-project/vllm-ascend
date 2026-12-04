@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Deterministic checkpoint payloads for weight-transfer tests.
 
-Two sources share this module, the seeding scheme and the tensor sampler:
+Synthetic model sources share the seeding scheme and tensor sampler:
 
 ``FixedRandomWeightSource``
     Enumerates a Transformers meta model.  That works for every architecture
@@ -13,6 +13,9 @@ Two sources share this module, the seeding scheme and the tensor sampler:
     Derives the geometry from the published checkpoint's safetensors headers,
     because Transformers has no ``deepseek_v41`` to enumerate; see the class
     docstring and ``_dsv41_fetch_header``.
+
+``IndexedCheckpointSource``
+    Reads tensors from an existing indexed safetensors checkpoint.
 """
 
 import contextlib
@@ -32,6 +35,7 @@ from typing import Any
 
 import regex as re
 import torch
+from safetensors import safe_open
 from transformers import AutoModelForCausalLM
 from vllm import envs
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
@@ -173,6 +177,21 @@ def _apply_hf_overrides(config, overrides: dict[str, Any]) -> None:
 # Default payload shared by the transfer tests.
 FIXED_WEIGHT_SEED = 20260915
 
+SAFETENSORS_DTYPES = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+
 
 def _parameter_seed(name: str, payload_seed: int) -> int:
     """Stable per-name seed, so a payload does not depend on iteration order."""
@@ -235,6 +254,74 @@ def _sampled_tensor(
     else:
         tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
     return tensor.to(device=device, dtype=dtype)
+
+
+def sample_checkpoint_tensors(
+    specs: dict[str, dict], *, norm_suffixes: tuple[str, ...], constant_suffixes: dict[str, float]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Generate floating-point fixture tensors from their checkpoint names, shapes and storage dtypes."""
+    cpu = torch.device("cpu")
+    for name, spec in specs.items():
+        shape = tuple(spec["shape"])
+        dtype = SAFETENSORS_DTYPES[spec["dtype"]]
+        if not dtype.is_floating_point:
+            raise ValueError(f"{name}: expected a floating-point fixture tensor, got {dtype}")
+        for suffix, value in constant_suffixes.items():
+            if name.endswith(suffix):
+                yield name, torch.full(shape, value, dtype=dtype, device=cpu)
+                break
+        else:
+            yield (
+                name,
+                _sampled_tensor(
+                    name,
+                    shape,
+                    dtype,
+                    cpu,
+                    payload_seed=FIXED_WEIGHT_SEED,
+                    num_experts=0,
+                    sample_on_cpu=True,
+                    norm_suffixes=norm_suffixes,
+                    integer_topk_names=None,
+                ),
+            )
+
+
+class IndexedCheckpointSource(WeightSource):
+    """Read an indexed safetensors checkpoint for the shared transfer transaction."""
+
+    case_id = "indexed-checkpoint"
+    seed = 0  # The case identifies the immutable, already materialised checkpoint.
+
+    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
+        self.directory = Path(case.model).resolve()
+        self.device = device
+        index = self.directory / "model.safetensors.index.json"
+        self.entries = sorted(json.loads(index.read_text())["weight_map"].items())
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return self.iter_full()
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, shard in self.entries:
+            with safe_open(self.directory / shard, framework="pt") as handle:
+                yield name, handle.get_tensor(name).to(self.device)
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        result = []
+        for name, shard in self.entries:
+            with safe_open(self.directory / shard, framework="pt") as handle:
+                tensor = handle.get_slice(name)
+                result.append(ParamMeta(name, SAFETENSORS_DTYPES[tensor.get_dtype()], tuple(tensor.get_shape())))
+        return result
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        """Let the startup reference load the original files independently of iter_full."""
+        target = Path(directory).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        for entry in self.directory.iterdir():
+            (target / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
 
 
 class FixedRandomWeightSource(WeightSource):
@@ -477,21 +564,6 @@ _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flas
 # Target size of one checkpoint shard written by the V4.1 ``write_checkpoint``.
 _DSV41_SHARD_BYTES = 4 << 30
 
-_DSV41_TORCH_DTYPES = {
-    "F64": torch.float64,
-    "F32": torch.float32,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-    "I64": torch.int64,
-    "I32": torch.int32,
-    "I16": torch.int16,
-    "I8": torch.int8,
-    "U8": torch.uint8,
-    "BOOL": torch.bool,
-}
-
 _DSV41_GATE_TENSOR = re.compile(r"^layers\.\d+\.ffn\.gate\.(weight|bias|bias_vl)$")
 _DSV41_LAYER_INDEX = re.compile(r"^layers\.(\d+)\.")
 _DSV41_VISION_BLOCK = re.compile(r"^vision\.blocks\.(\d+)\.")
@@ -505,6 +577,22 @@ class TensorSpec:
     name: str
     dtype: torch.dtype
     shape: tuple[int, ...]
+
+
+def download_modelscope_assets(output: Path, repository: str, revision: str, hashes: dict[str, str]) -> None:
+    """Fetch pinned checkpoint assets and verify their contents before writing."""
+    import requests
+
+    # ModelScope <1.38 validates SDK revisions as branch/tag names and rejects
+    # commit SHAs. Its file endpoint accepts the immutable commit directly.
+    url = f"https://modelscope.cn/api/v1/models/{repository}/repo"
+    for name, expected in hashes.items():
+        response = requests.get(url, params={"Revision": revision, "FilePath": name}, timeout=60)
+        response.raise_for_status()
+        content = response.content
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise ValueError(f"{repository}@{revision}: checksum mismatch for {name}")
+        (output / name).write_bytes(content)
 
 
 def _model_file(model: str, name: str) -> Path | None:
@@ -771,8 +859,8 @@ class DeepseekV41WeightSource(WeightSource):
             return torch.bfloat16, shape
         if _DSV41_GATE_TENSOR.match(name):
             # The router is shaped by the expert count.
-            return _DSV41_TORCH_DTYPES[dtype], (self._num_experts, *shape[1:])
-        return _DSV41_TORCH_DTYPES[dtype], shape
+            return SAFETENSORS_DTYPES[dtype], (self._num_experts, *shape[1:])
+        return SAFETENSORS_DTYPES[dtype], shape
 
     def _read_layout(self) -> list[TensorSpec]:
         weight_map = _dsv41_fetch_weight_map()
