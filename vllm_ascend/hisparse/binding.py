@@ -46,8 +46,8 @@ def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> 
     if spec.block_size < PA_BLOCK_ALIGNMENT or spec.block_size % PA_BLOCK_ALIGNMENT != 0:
         return spec
     existing = spec.block_stride_alignment
-    if existing is None or isinstance(existing, MultipleOf):
-        base = existing.base if existing is not None else 1
+    if existing in (None, 1) or isinstance(existing, MultipleOf):
+        base = existing.base if isinstance(existing, MultipleOf) else 1
         target = MultipleOf(math.lcm(base, PA_BLOCK_ALIGNMENT))
         return replace(spec, block_stride_alignment=target) if target != existing else spec
     target_bytes = math.lcm(spec.get_block_stride_alignment(), PA_BLOCK_ALIGNMENT * packed_row_bytes)

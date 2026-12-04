@@ -277,7 +277,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
-        if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
+        is_hisparse_mla = type(spec) is MLAAttentionSpec and vllm_config.attention_config.hisparse_config is not None
+        if (
+            isinstance(spec, AttentionSpec)
+            and not is_hisparse_mla
+            and getattr(attn_module, "align_kv_cache_with_mamba", True)
+        ):
             attention_layer_names.append(layer_name)
             continue
 

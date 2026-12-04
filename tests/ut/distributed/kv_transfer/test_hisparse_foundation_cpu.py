@@ -712,6 +712,7 @@ def test_c8_subpage_alignment_rules(indexer_spec):
         "c8_indexer": c8_indexer,
         "non_sparse": replace(base_mla, cache_role=SparseCacheRole.INDEXER),
         "sparse_none": base_mla,
+        "sparse_one": replace(base_mla, block_stride_alignment=1),
         "sparse_mul8": replace(base_mla, block_stride_alignment=MultipleOf(8)),
         "sparse_mul32": replace(base_mla, block_stride_alignment=MultipleOf(32)),
         "sparse_int": replace(base_mla, block_stride_alignment=256),
@@ -729,6 +730,7 @@ def test_c8_subpage_alignment_rules(indexer_spec):
     assert result["non_sparse"] is specs["non_sparse"]
     assert base_mla.block_stride_alignment is None
     assert result["sparse_none"].block_stride_alignment == MultipleOf(16)
+    assert result["sparse_one"].block_stride_alignment == MultipleOf(16)
     assert result["sparse_mul8"].block_stride_alignment == MultipleOf(16)
     assert result["sparse_mul32"] is specs["sparse_mul32"]
     assert result["sparse_int"].get_block_stride_alignment() == math.lcm(256, 16 * C8_ROW_BYTES)
