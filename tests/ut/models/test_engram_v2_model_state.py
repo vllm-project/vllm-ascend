@@ -121,8 +121,8 @@ def test_overlapped_modes_publish_events_on_the_aux_stream(runtime, mode):
     assert first["engram_lookups"] is second["engram_lookups"]
 
 
-@pytest.mark.parametrize("mode", [CUDAGraphMode.PIECEWISE, None])
-def test_non_overlappable_modes_stay_synchronous(runtime, mode):
+@pytest.mark.parametrize("mode", [None])
+def test_unknown_modes_stay_synchronous(runtime, mode):
     calls, _, _, _ = runtime
     model = make_model()
     model.prepare_engram = Mock(return_value=None)
@@ -143,6 +143,46 @@ def test_non_overlappable_modes_stay_synchronous(runtime, mode):
     assert model._engram_prepare_stream is None
     assert "engram_pending" not in result and "engram_mask_ready_event" not in result
     assert "engram_graph_events" not in result
+
+
+@pytest.mark.parametrize("overlap_enabled", [True, False])
+def test_piecewise_steps_publish_plain_events_with_overlap(runtime, overlap_enabled):
+    calls, _, _, _ = runtime
+    model = make_model()
+    model._engram_overlap_enabled = overlap_enabled
+    model.prepare_engram = Mock(return_value=None)
+    seen = {}
+
+    def prepare(tokens, positions, lookback, query, slots, blocks, **kwargs):
+        # PIECEWISE stays synchronous: no auxiliary producer stream.
+        assert torch.npu.current_stream().name == "main"
+        seen.update(kwargs)
+
+    model.prepare_engram.side_effect = prepare
+    result = model.prepare_engram_inputs(
+        torch.ones(4, dtype=torch.int32),
+        torch.arange(4),
+        4,
+        torch.full((2, 2), -1, dtype=torch.int32),
+        torch.tensor([0, 4]),
+        cg_mode=CUDAGraphMode.PIECEWISE,
+    )
+    assert model._engram_prepare_stream is None
+    # A region traced for FULL capture indexes engram_pending and can replay
+    # under a piecewise step of the same shape, so the deferred prepare must
+    # hand a dict of plain events to the forward whenever overlap is enabled;
+    # with the flag off no step publishes, so no region ever traces the
+    # subscript and every mode passes None consistently.
+    if overlap_enabled:
+        assert tuple(result["engram_pending"]) == (1, 2)
+        assert result["engram_mask_ready_event"] is not None
+        assert "engram_graph_events" not in result
+        assert seen["ready_events"] is result["engram_pending"]
+        assert seen["mask_ready_event"] is result["engram_mask_ready_event"]
+    else:
+        assert "engram_pending" not in result and "engram_mask_ready_event" not in result
+        assert "engram_graph_events" not in result
+        assert seen["ready_events"] is None and seen["mask_ready_event"] is None
 
 
 def test_dummy_steps_zero_buffers_and_skip_hashing(runtime):
