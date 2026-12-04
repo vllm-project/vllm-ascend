@@ -9,7 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import transformers
 from transformers import CONFIG_MAPPING
+from vllm import ModelRegistry
 from vllm.config import vllm as vllm_config_module
 from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
@@ -57,9 +59,6 @@ def _write_qwen4_moe_config(tmp_path: Path) -> Path:
 
 
 def test_qwen4_moe_config_and_runtime_wiring(tmp_path: Path) -> None:
-    import transformers
-    from vllm import ModelRegistry
-
     qwen4_exp_cls = getattr(transformers, "Qwen4ExpConfig", None)
     if qwen4_exp_cls is None:
         pytest.skip("Installed transformers does not define Qwen4ExpConfig")
@@ -114,6 +113,28 @@ def test_patch_preserves_existing_upstream_entries(monkeypatch: pytest.MonkeyPat
     assert fake_config_registry["qwen4_moe"] is sentinel_cfg
     assert fake_models_map["Qwen4MoeForConditionalGeneration"] is sentinel_model_cfg
     assert "qwen4_moe" in _CONFIG_REGISTRY or "qwen4_moe" in CONFIG_MAPPING
+
+
+def test_patch_skips_when_qwen4_exp_config_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_config_registry: dict[str, object] = {}
+    fake_models_map: dict[str, object] = {}
+    initial_breakable: frozenset[str] = frozenset()
+    fake_vllm_mod = SimpleNamespace(
+        DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES=initial_breakable,
+        default_breakable_cudagraph_architectures=SimpleNamespace(cache_clear=lambda: None),
+    )
+
+    monkeypatch.setattr(patch_mod, "Qwen4ExpForConditionalGenerationConfig", None)
+    monkeypatch.setattr(patch_mod, "_CONFIG_REGISTRY", fake_config_registry)
+    monkeypatch.setattr(patch_mod, "MODELS_CONFIG_MAP", fake_models_map)
+    monkeypatch.setattr(patch_mod, "vllm_config_module", fake_vllm_mod)
+    monkeypatch.setattr(patch_mod, "CONFIG_MAPPING", {})
+
+    patch_mod.apply_qwen4_moe_config_patch()
+
+    assert fake_config_registry == {}
+    assert fake_models_map == {}
+    assert fake_vllm_mod.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES is initial_breakable
 
 
 def test_cpu_length_sync_accepts_qwen4_moe_architecture() -> None:

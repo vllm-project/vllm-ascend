@@ -11,13 +11,18 @@ from __future__ import annotations
 
 from typing import Any
 
+import transformers
 from transformers import CONFIG_MAPPING
 from vllm.config import vllm as vllm_config_module
-from vllm.model_executor.models.config import (
-    MODELS_CONFIG_MAP,
-    Qwen4ExpForConditionalGenerationConfig,
-)
+from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+try:
+    from vllm.model_executor.models.config import (
+        Qwen4ExpForConditionalGenerationConfig,
+    )
+except ImportError:
+    Qwen4ExpForConditionalGenerationConfig = None  # type: ignore[assignment]
 
 _QWEN4_MOE_ARCH = "Qwen4MoeForConditionalGeneration"
 _QWEN4_MOE_MODEL_TYPE = "qwen4_moe"
@@ -38,8 +43,6 @@ def _normalize_qwen4_moe_config_dict(config_dict: dict[str, Any]) -> dict[str, A
 
 
 def _build_qwen4_moe_config_adapter() -> type | None:
-    import transformers
-
     qwen4_exp_config_cls: Any = getattr(transformers, "Qwen4ExpConfig", None)
     if qwen4_exp_config_cls is None:
         return None
@@ -73,6 +76,9 @@ def _build_qwen4_moe_config_adapter() -> type | None:
 
 def apply_qwen4_moe_config_patch() -> None:
     """Register Qwen4 MoE config and runtime metadata unless already present upstream."""
+    if Qwen4ExpForConditionalGenerationConfig is None:
+        return
+
     if _QWEN4_MOE_MODEL_TYPE not in CONFIG_MAPPING and _QWEN4_MOE_MODEL_TYPE not in _CONFIG_REGISTRY:
         adapter_cls = _build_qwen4_moe_config_adapter()
         if adapter_cls is not None:
