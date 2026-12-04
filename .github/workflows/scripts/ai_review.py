@@ -488,11 +488,11 @@ def merge_findings(state: State, result: dict, workspace: Path) -> list[Finding]
 def resolve_domains(domains_yaml: str, files: list[str]) -> list[dict]:
     """Select review domains whose path patterns match the changed files."""
     registry = yaml.safe_load(domains_yaml)
-    return [
-        domain
-        for domain in registry["domains"]
-        if any(fnmatch.fnmatch(path, pattern) for path in files for pattern in domain["paths"])
-    ]
+    selected = []
+    for domain in registry["domains"]:
+        if any(fnmatch.fnmatch(path, pattern) for path in files for pattern in domain["paths"]):
+            selected.append(domain)
+    return selected
 
 
 def quote_reference(text: str) -> str:
@@ -508,9 +508,13 @@ def render_template(template: str, values: dict) -> str:
 def build_prompt(workspace: Path, request: dict) -> str:
     """Combine review rules, PR changes, prior findings and the user's comment."""
     kb = workspace / ".github/agent-review"
+    allowed = set(request["domains"])
     mapping = []
     for path in sorted(kb.rglob("*.md")):
         if path.name in ("instructions.md", "README.md", "prompt_template.md"):
+            continue
+        parts = path.relative_to(kb).parts
+        if parts[0] == "L2" and len(parts) > 1 and parts[1] not in allowed:
             continue
         ids = re.findall(r"^-\s+`([\w-]+#\w[\w-]*)`", path.read_text(), re.M)
         mapping.append(f"- {path.relative_to(kb)}: {', '.join(ids)}")
@@ -1147,7 +1151,7 @@ def main() -> int:
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 output.write(f"review=true\nhead={request['state']['head']}\n")
                 output.write(f"vllm_pin_file={request['vllm_pin_file']}\n")
-                if "doc-quality" in request["domains"]:
+                if {"doc-quality", "model-tutorial", "feature-guide"} & set(request["domains"]):
                     output.write("doc_quality=true\n")
 
     return 0
