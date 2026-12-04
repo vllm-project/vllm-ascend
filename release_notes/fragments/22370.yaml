@@ -1,4 +1,0 @@
-pr: 22370
-entries:
-  - category: feature
-    text: GLM-5.3-Flash can use TileLang on Ascend 950DT for eligible eager BF16 ReplaySSM verification batches.
