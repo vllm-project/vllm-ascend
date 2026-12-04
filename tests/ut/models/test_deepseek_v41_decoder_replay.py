@@ -417,3 +417,27 @@ def test_piecewise_replay_needs_breakable_capture(breakable, kept):
     model, config = _piecewise_replay_inputs(breakable)
     replay = replay_mod.make_decoder_replay(model, config)
     assert (replay is not None) is kept
+
+
+@pytest.mark.parametrize(("pcp_size", "expected"), [(1, 768), (2, None)])
+def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expected):
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_decoder_replay=True,
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                decoder_replay_trim_threshold=768,
+            ),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+            lora_config=None,
+            model_config=SimpleNamespace(enable_prompt_embeds=False),
+        )
+    )
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected

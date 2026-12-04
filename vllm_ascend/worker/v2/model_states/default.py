@@ -186,6 +186,13 @@ class AscendModelState(DefaultModelState):
         Only breakable capture has a graph break, and only a break lets the tail
         run at a token count the graph was not captured at. The threshold has to
         clear the replay window, or the replay batch is the batch it trims.
+
+        Prefill context parallelism is excluded: it rewrites
+        `num_tokens_after_padding` from the global request count and the
+        uniform token count, so it no longer follows the graph's
+        `batch_descriptor.num_tokens`. The break decision reads that descriptor
+        at capture and the padded count at run time, so under PCP the two could
+        disagree about breaking out.
         """
         from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
 
@@ -194,6 +201,7 @@ class AscendModelState(DefaultModelState):
             not compilation.cudagraph_decoder_replay
             or not compilation.cudagraph_mode.has_piecewise_cudagraphs()
             or not supports_replay_graph_mode(compilation)
+            or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
             or self.vllm_config.lora_config is not None
             or self.vllm_config.model_config.enable_prompt_embeds
         ):
