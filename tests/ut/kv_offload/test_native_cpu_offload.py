@@ -356,3 +356,101 @@ def test_offloading_connector_is_registered_with_ascend_adapter(
         "CPUOffloadingSpec",
         "TieringOffloadingSpec",
     }
+
+
+def test_ascend_connector_worker_registers_packed_kernel_page_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single-tensor cache whose dim 0 counts kernel pages must register the
+    unpadded manager page and the manager-block stride.
+
+    Qwen4 QSA keeps its compressed keys in one tensor whose dim 0 counts
+    *kernel* pages: one manager block spans ``kernel_pages`` adjacent kernel
+    pages, and the spec's ``page_size_bytes`` is padded up to the shared hybrid
+    page while the tensor only holds ``unpadded_page_size_bytes`` per block.
+    Registering ``stride(0)`` as the manager stride, or the padded page as the
+    row width, makes manager block b address bytes ``b * kernel_page_bytes``
+    while it physically lives at ``b * kernel_pages * kernel_page_bytes``, so
+    every offloaded block past the first round-trips through the wrong bytes.
+
+    A tuple cache is registered alongside it because that is what puts the
+    worker on the Ascend layout-adaptation path in production; without it the
+    connector delegates to vLLM's generic registration.
+    """
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    main_layer = "model.layers.0.self_attn.attn"
+    comp_layer = "model.layers.0.self_attn.attn_compressed"
+    num_blocks, kernel_pages, kernel_page_bytes = 3, 13, 8192
+    unpadded_page_bytes = kernel_pages * kernel_page_bytes
+    # The hybrid pool pads every attention page up to the shared page.
+    padded_page_bytes = 2 * unpadded_page_bytes
+
+    comp_spec = MLAAttentionSpec(
+        block_size=1664,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    assert comp_spec.unpadded_page_size_bytes == unpadded_page_bytes
+    object.__setattr__(comp_spec, "page_size_padded", padded_page_bytes)
+    assert comp_spec.page_size_bytes == padded_page_bytes
+
+    main_spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+    main_page_bytes = main_spec.page_size_bytes
+    assert main_page_bytes % 2 == 0
+    main_part_bytes = main_page_bytes // 2
+
+    kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[
+            KVCacheGroupSpec([main_layer], main_spec),
+            KVCacheGroupSpec([comp_layer], comp_spec),
+        ],
+        kv_cache_tensors=[
+            # The compressed tensor is packed: its declared block stride is the
+            # unpadded manager page, which is what makes the connector trust stride(0).
+            SimpleNamespace(layers=[comp_layer], block_stride=unpadded_page_bytes),
+        ],
+        prefix_cacheable_group_ids=(0, 1),
+        hisparse_host_num_blocks=None,
+    )
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = kv_cache_config
+    worker.vllm_config = object()
+    worker.spec = SimpleNamespace(
+        config=SimpleNamespace(worker_kv_bytes_per_block=unpadded_page_bytes + main_page_bytes)
+    )
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
+
+    main_raw = torch.zeros(num_blocks * main_page_bytes, dtype=torch.int8)
+    main_k = main_raw.as_strided((num_blocks, main_part_bytes), (main_page_bytes, 1), 0)
+    main_v = main_raw.as_strided((num_blocks, main_part_bytes), (main_page_bytes, 1), main_part_bytes)
+
+    # Flat slab where kernel page p owns bytes [p * kernel_page_bytes, +kernel_page_bytes).
+    comp_raw = (torch.arange(num_blocks * unpadded_page_bytes, dtype=torch.int32) % 251).to(torch.int8)
+    comp_cache = comp_raw.as_strided(
+        (num_blocks * kernel_pages, kernel_page_bytes),
+        (kernel_page_bytes, 1),
+    )
+
+    worker.register_kv_caches({main_layer: (main_k, main_v), comp_layer: comp_cache})
+
+    assert len(captured) == 1
+    canonical = captured[0]
+    comp_views = [
+        canonical.tensors[ref.tensor_idx].tensor
+        for refs in canonical.group_data_refs
+        for ref in refs
+        if canonical.tensors[ref.tensor_idx].tensor.shape[1] == unpadded_page_bytes
+    ]
+    assert len(comp_views) == 1, "compressed view must keep the unpadded page width"
+    view = comp_views[0]
+    assert view.shape == (num_blocks, unpadded_page_bytes)
+    assert view.stride(0) == unpadded_page_bytes, "manager-block stride must span every kernel page"
+    for block in range(num_blocks):
+        expected = comp_raw[block * unpadded_page_bytes : (block + 1) * unpadded_page_bytes]
+        assert torch.equal(view[block], expected), f"manager block {block} addresses the wrong bytes"
