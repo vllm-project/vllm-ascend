@@ -94,9 +94,6 @@ def test_builder_disables_only_affected_full_graphs():
 def test_fallback_tiles_live_lengths_and_rejects_full(monkeypatch, row_limit, expected_lengths):
     module = load_gbsa(128)
     calls = []
-    fia = ModuleType("qsa_compat_test.fia")
-    fia.QSA_FIA_MASK_BUDGET_BYTES = 512
-    fia.QSA_FIA_QUERY_TILE = row_limit
 
     def prepare(keys, values, table, length):
         calls.append(("prepare", table.clone(), length))
@@ -107,8 +104,14 @@ def test_fallback_tiles_live_lengths_and_rejects_full(monkeypatch, row_limit, ex
         output.fill_(1)
         return output
 
-    fia.prepare_qsa_fia_paged_kv, fia.qsa_fia_attention = prepare, attention
-    monkeypatch.setitem(sys.modules, "qsa_compat_test.fia", fia)
+    fia = ModuleType("qsa_compat_test.fia")
+    vars(fia).update(
+        QSA_FIA_MASK_BUDGET_BYTES=512,
+        QSA_FIA_QUERY_TILE=row_limit,
+        prepare_qsa_fia_paged_kv=prepare,
+        qsa_fia_attention=attention,
+    )
+    monkeypatch.setitem(sys.modules, fia.__name__, fia)
     context = SimpleNamespace(cudagraph_runtime_mode="none")
     module.update(
         __package__="qsa_compat_test",
