@@ -1528,3 +1528,21 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** 38. File: worker/patch_mm_lora.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.worker.gpu.mm.lora.set_active_mm_loras`
+#    Why:
+#      v0.34.0 maps scheduled encoder items even when the encoder runner will
+#      not encode them (`data=None`, or an output already in
+#      `encoder_outputs`). The tower/connector LoRA mapping then exceeds the
+#      encoder output and the kernels can read and write past their buffers.
+#    How:
+#      Filter only the local scheduled-input view passed to the original
+#      function; keep request keys so active LoRA-request collection is
+#      unchanged. Rebind importers that already captured the old function.
+#    Related PR:
+#      https://github.com/vllm-project/vllm/pull/68754
+#    Future Plan:
+#      Remove this patch when v0.34.0 is no longer supported. The verified-main
+#      pin already contains the upstream fix.

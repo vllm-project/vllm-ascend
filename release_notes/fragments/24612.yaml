@@ -1,0 +1,8 @@
+pr: 24612
+entries:
+  - category: bugfix
+    text: >-
+      Fixed multimodal tower/connector LoRA inference when scheduled encoder
+      items had no processor data or their encoder output was already cached.
+      The LoRA mapping no longer exceeds the encoder output and read or write
+      past its buffers.
