@@ -115,6 +115,24 @@ def test_engram_patch_retains_layer_check(engram_config):
         engram_config.engram_config.verify_model_config(engram_config.model_config)
 
 
+def test_cross_node_hbm_engram_config(engram_config, monkeypatch):
+    from vllm.config import EngramConfig, VllmConfig
+
+    from vllm_ascend import platform
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+
+    engram_config.parallel_config.tensor_parallel_size = 1
+    engram_config.parallel_config.data_parallel_size = 16
+    engram_config.parallel_config.data_parallel_size_local = 8
+    engram_config.engram_config = EngramConfig(cpu_offload=False, dp_shared_memory=False, embedding_across_dp=True)
+    VllmConfig._resolve_and_verify_engram_config(engram_config)
+    platform._validate_engram_config(engram_config)
+    assert engram_config.engram_config.embedding_across_dp
+
+
 def test_platform_leaves_non_engram_models_alone(engram_config):
     from vllm_ascend.platform import _validate_engram_config
 

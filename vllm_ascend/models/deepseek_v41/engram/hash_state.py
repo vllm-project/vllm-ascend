@@ -87,28 +87,37 @@ class AscendNgramHashState(NgramHashState):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         query_start_loc: torch.Tensor,
-        dead_mask: torch.Tensor,
+        dead_mask: torch.Tensor | None,
         lookback_token_ids: torch.Tensor,
-        lookback_dead_mask: torch.Tensor,
+        lookback_dead_mask: torch.Tensor | None,
         slot_mapping: torch.Tensor | None = None,
         block_table: torch.Tensor | None = None,
+        *,
+        image_token_id: int = -1,
+        image_pad_token_id: int = -1,
+        valid_token_count: torch.Tensor | None = None,
+        mask_out: torch.Tensor | None = None,
+        blocked_mask: bool = False,
+        layer_first: bool = False,
     ) -> torch.Tensor:
-        """Compute [tokens, layers, hash columns] int32 n-gram hashes.
+        """Compute [tokens, layers, hash columns] (or layer-first) int32 hashes.
 
-        History comes from the current chunk, then the runner's lookback
-        window, then the optional V1 slot cache.
+        When ``dead_mask`` is None, image-sentinel and valid-token masking plus
+        keep-mask emission are fused into ``_hash_ids_kernel``.
         """
         cache = self._cache if self.use_slot_cache else None
         num_tokens = input_ids.shape[0]
         num_layers, max_ngram = self.multipliers.shape
         num_heads = self.primes.shape[-1]
-        output = input_ids.new_empty((num_tokens, num_layers, (max_ngram - 1) * num_heads), dtype=torch.int32)
+        num_cols = (max_ngram - 1) * num_heads
+        out_shape = (num_layers, num_tokens, num_cols) if layer_first else (num_tokens, num_layers, num_cols)
+        output = input_ids.new_empty(out_shape, dtype=torch.int32)
         if num_tokens == 0:
             return output
         # Ascend needs the request search out of the hash body (E3); one launch
         # still covers every layer.
         req_ids = input_ids.new_empty(num_tokens, dtype=torch.int32)
-        from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel
+        from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel, _hash_ids_kernel
 
         _engram_req_index_kernel[(triton.cdiv(num_tokens, 32),)](
             query_start_loc,
@@ -118,8 +127,7 @@ class AscendNgramHashState(NgramHashState):
             query_start_loc.stride(0),
             BLOCK_T=32,
         )
-        from vllm_ascend.ops.triton.engram_hash import _hash_ids_kernel
-
+        fused_dead = dead_mask is None
         _hash_ids_kernel[(triton.cdiv(num_tokens, 32), num_layers)](
             input_ids,
             self.token_map,
@@ -139,7 +147,7 @@ class AscendNgramHashState(NgramHashState):
             cache.shape[0] if cache is not None else 0,
             self.pad_id,
             input_stride=input_ids.stride(0),
-            mask_stride=dead_mask.stride(0),
+            mask_stride=0 if dead_mask is None else dead_mask.stride(0),
             position_stride=positions.stride(0),
             table_stride=block_table.stride(0) if block_table is not None else 0,
             table_col_stride=block_table.stride(1) if block_table is not None else 0,
@@ -155,8 +163,17 @@ class AscendNgramHashState(NgramHashState):
             lookback_depth=lookback_token_ids.shape[1],
             lookback_row_stride=lookback_token_ids.stride(0),
             lookback_col_stride=lookback_token_ids.stride(1),
-            lookback_mask_row_stride=lookback_dead_mask.stride(0),
-            lookback_mask_col_stride=lookback_dead_mask.stride(1),
+            lookback_mask_row_stride=0 if lookback_dead_mask is None else lookback_dead_mask.stride(0),
+            lookback_mask_col_stride=0 if lookback_dead_mask is None else lookback_dead_mask.stride(1),
+            valid_token_count_ptr=valid_token_count,
+            mask_out=mask_out,
+            image_token_id=image_token_id,
+            image_pad_token_id=image_pad_token_id,
+            FUSED_DEAD_MASK=fused_dead,
+            HAS_VALID_COUNT=valid_token_count is not None,
+            WRITE_MASK=mask_out is not None,
+            BLOCKED_MASK=blocked_mask,
+            LAYER_FIRST=layer_first,
             num_warps=4,
         )
         return output

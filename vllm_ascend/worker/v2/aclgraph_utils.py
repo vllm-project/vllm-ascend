@@ -134,7 +134,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
-            if prepare_engram is not None:
+            has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
+            if prepare_engram is not None and has_pending_engram:
                 # Match FULL replay's DP padding before lookup consumes it.
                 with (
                     set_current_vllm_config(self.vllm_config),

@@ -2505,9 +2505,16 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
 
     if model_config is None or model_config.architecture != "DeepseekV41ForCausalLM":
         raise ValueError("Ascend Engram requires DeepSeek V4.1.")
-    if engram_config.embedding_across_dp:
-        raise ValueError("Ascend Engram does not support embedding_across_dp")
     parallel_config = vllm_config.parallel_config
+    if engram_config.embedding_across_dp:
+        if (
+            engram_config.cpu_offload
+            or parallel_config.tensor_parallel_size != 1
+            or parallel_config.prefill_context_parallel_size != 1
+        ):
+            raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")
+        if not get_current_hardware_profile().supports(HardwareCapability.CROSS_DP_HBM_ENGRAM):
+            raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
     if (
         parallel_config.enable_elastic_ep
         or parallel_config.tensor_parallel_size not in (1, 2, 4, 8)

@@ -306,3 +306,27 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     assert calls == (["lookup"] if failure == "lookup" else ["lookup", "replay"])
     metadata.finish_replay.assert_called_once_with()
     assert not is_forward_context_available()
+
+
+def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.update_stream = Mock()
+    prepare_engram = Mock()
+    manager.model_runner = SimpleNamespace(
+        dp_size=8,
+        attn_groups=[],
+        model_state=SimpleNamespace(
+            attn_metadata={}, prepare_engram=prepare_engram, has_pending_engram=False, device_metadata=Mock()
+        ),
+    )
+    manager.vllm_config = SimpleNamespace()
+    monkeypatch.setattr(graph_mod, "set_current_vllm_config", lambda *args: nullcontext())
+    monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
+    monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: True)
+    monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
+    manager._updatable_graph_replay = Mock()
+    manager.run_fullgraph(SimpleNamespace(num_tokens=32, cg_mode=CUDAGraphMode.FULL))
+    prepare_engram.assert_not_called()
+    manager._updatable_graph_replay.assert_called_once()
