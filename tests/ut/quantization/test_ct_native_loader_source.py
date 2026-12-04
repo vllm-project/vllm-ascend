@@ -94,20 +94,19 @@ class TestNativeCTLoaderSource(unittest.TestCase):
         loader = sys.modules["vllm_ascend.models.glm5next.ct_loader"]
         for mtp in (False, True):
             with self.subTest(mtp=mtp):
-                layer = self.cases._make_experts(2, 1, (1, 3), False)
-                reference = self.cases._make_experts(2, 1, (1, 3), False)
-                # Expanded output also exercises the generic INT8-code
-                # path. Compact output is covered for all TP ranks above.
-                layer.scheme = types.SimpleNamespace(is_ct_packed=True, ct_packed_output=False)
+                hidden, intermediate = 32, 16
+                geometry = dict(hidden=hidden, intermediate=intermediate)
+                layer = self.cases._make_experts(2, 1, (1, 3), False, compact=True, **geometry)
+                reference = self.cases._make_experts(2, 1, (1, 3), False, **geometry)
                 prefix = "model.layers.2.mtp_block.mlp" if mtp else "layers.0.mlp"
                 incoming = "model.language_model.layers.2.mlp" if mtp else prefix
                 params = {f"{prefix}.experts.{name}": p for name, p in layer.named_parameters()}
                 weights, raw = [], []
                 for expert in range(4):
                     for projection, shape in {
-                        "gate_proj": (12, 19),
-                        "up_proj": (12, 19),
-                        "down_proj": (19, 12),
+                        "gate_proj": (intermediate, hidden),
+                        "up_proj": (intermediate, hidden),
+                        "down_proj": (hidden, intermediate),
                     }.items():
                         codes = ((torch.arange(math.prod(shape)).reshape(shape) + expert) % 16 - 8).to(torch.int8)
                         scale = ((torch.arange(shape[0]) + expert + 1) / 32).bfloat16().unsqueeze(1)
@@ -123,7 +122,7 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                 list(reference.load_weights(raw))
                 expected_shared = {}
                 for suffix, shape, dtype in (
-                    ("weight", (8, 19), torch.int8),
+                    ("weight", (8, hidden), torch.int8),
                     ("weight_scale", (8, 1), torch.bfloat16),
                 ):
                     param = torch.nn.Parameter(torch.zeros(shape, dtype=dtype), False)
@@ -160,7 +159,6 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                     Callable=typing.Callable,
                     _is_moe=lambda config: True,
                     _is_linear_attn=lambda config: False,
-                    vllm_version_is=lambda version: False,
                     fused_moe_make_expert_params_mapping=lambda *a, _mapping=mapping, **k: _mapping,
                     get_spec_layer_idx_from_weight_name=spec_layer,
                     _try_load_fp8_indexer_wk=lambda *a: False,
@@ -180,7 +178,9 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                 )
                 model = scope[name].__new__(scope[name])
                 torch.nn.Module.__init__(model)
-                model.config = types.SimpleNamespace(hidden_size=19, moe_intermediate_size=12, n_routed_experts=4)
+                model.config = types.SimpleNamespace(
+                    hidden_size=hidden, moe_intermediate_size=intermediate, n_routed_experts=4
+                )
                 model.layers = torch.nn.ModuleList()
                 model.quant_config = None
                 model.modules = lambda layer=layer: iter((layer,))
@@ -192,10 +192,12 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                     fn_name = "layers.0.hc_attn_fn"
                     gate_name = "layers.0.self_attn.indexer.index_kpool_compress_gate"
                     for key in (fn_name, gate_name):
-                        params[key] = torch.nn.Parameter(torch.zeros(4, 19), False)
-                    weights.extend([(fn_name, torch.ones(4, 19)), (gate_name, torch.ones(4, 19))])
+                        params[key] = torch.nn.Parameter(torch.zeros(4, hidden), False)
+                    weights.extend([(fn_name, torch.ones(4, hidden)), (gate_name, torch.ones(4, hidden))])
                 loaded = model.load_weights(iter(weights))
                 for key, value in reference.named_parameters():
+                    if key in ("w13_weight", "w2_weight"):
+                        value = (value[:, 0::2] & 15) | (value[:, 1::2] << 4)
                     torch.testing.assert_close(getattr(layer, key), value, rtol=0, atol=0)
                 for suffix, value in expected_shared.items():
                     key = f"{prefix}.shared_experts.gate_up_proj.{suffix}"

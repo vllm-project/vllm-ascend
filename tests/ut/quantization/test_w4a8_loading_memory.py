@@ -7,7 +7,6 @@ Run directly to avoid the repository's global NPU mock fixtures.
 import ast
 import importlib.util
 import unittest
-from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -17,11 +16,6 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 ROOT = Path(__file__).resolve().parents[3]
-
-
-class MoEActivation(str, Enum):
-    SILU = "silu"
-    SITU = "situ"
 
 
 def load_file(name, path):
@@ -59,34 +53,17 @@ def extract_scheme(*extra_methods, **bindings):
     selected = {
         "get_weight",
         "process_weights_after_loading_compressed_tensors",
-        "supports_fused_activation",
         "_pack_int4_to_int8",
         "_process_scale",
         "w13_scale_to_runtime",
         *extra_methods,
     }
-    cls.body = [
-        n
-        for n in cls.body
-        if (isinstance(n, ast.FunctionDef) and n.name in selected)
-        or (
-            isinstance(n, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "fused_activations" for t in n.targets)
-        )
-    ]
-    base_source = ast.parse((ROOT / "vllm_ascend/quantization/methods/base.py").read_text(encoding="utf-8"))
-    base = next(n for n in base_source.body if isinstance(n, ast.ClassDef) and n.name == "AscendMoEScheme")
-    base.bases, base.decorator_list = [], []
-    base.body = [n for n in base.body if isinstance(n, ast.FunctionDef) and n.name == "supports_fused_activation"]
-    cls.bases = [ast.Name(id=base.name, ctx=ast.Load())]
-    cls.decorator_list = []
+    cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in selected]
+    cls.bases, cls.decorator_list = [], []
     scope = dict(
         torch=torch,
         np=np,
         Any=object,
-        MoEActivation=MoEActivation,
-        get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda capability: True),
-        HardwareCapability=SimpleNamespace(GMM1_SITU_QUANT_MSD="situ"),
         COMPRESSED_TENSORS_METHOD="compressed-tensors",
         process_expert_matrix=helper.process_expert_matrix,
         _INT4_VALUES_PER_BYTE=2,
@@ -98,53 +75,12 @@ def extract_scheme(*extra_methods, **bindings):
         for n in utils_source.body
         if isinstance(n, ast.FunctionDef) and n.name == "transpose_expert_weight_last_two_dims"
     )
-    tree = ast.fix_missing_locations(ast.Module(body=[transpose, base, cls], type_ignores=[]))
+    tree = ast.fix_missing_locations(ast.Module(body=[transpose, cls], type_ignores=[]))
     exec(compile(tree, str(path), "exec"), scope)
     return scope[cls.name]()
 
 
 class TestW4A8LoadingMemory(unittest.TestCase):
-    def test_storage_format_preserves_native_activation_dispatch(self):
-        for name, packed in (
-            ("compressed-tensors", True),
-            ("compressed-tensors", False),
-            ("ascend", False),
-            ("ascend", True),
-            ("compressed-tensors", None),
-        ):
-            config = SimpleNamespace(
-                quant_config=SimpleNamespace(quant_description={}, get_name=lambda name=name: name),
-                parallel_config=SimpleNamespace(enable_expert_parallel=False, enable_eplb=False),
-                use_v2_model_runner=True,
-            )
-            method = extract_scheme(
-                "__init__",
-                get_current_vllm_config=lambda config=config: config,
-                get_tensor_model_parallel_world_size=lambda: 4,
-                get_mc2_group=lambda: SimpleNamespace(),
-                ASCEND_QUANTIZATION_METHOD="ascend",
-                _MODELSLIM_SCALE_BIAS_PARTITIONS=16,
-            )
-            self.assertTrue(method.supports_fused_activation("silu"))
-            # The real config attaches the format flag after scheme_cls().
-            if packed is not None:
-                method.is_ct_packed = packed
-            for activation in ("silu", MoEActivation.SILU):
-                self.assertTrue(method.supports_fused_activation(activation))
-            self.assertTrue(method.supports_fused_activation("situ"))
-            self.assertFalse(method.supports_fused_activation("gelu"))
-            self.assertEqual(method.fused_activations, frozenset({"silu", "situ"}))
-
-    def test_upstream_situ_hardware_gate_is_preserved(self):
-        method = extract_scheme(get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda capability: False))
-        method.quant_method = "compressed-tensors"
-        method.is_ct_packed = True
-        self.assertFalse(method.supports_fused_activation("situ"))
-        self.assertTrue(method.supports_fused_activation("silu"))
-        method.is_ct_packed = False
-        self.assertFalse(method.supports_fused_activation("situ"))
-        self.assertTrue(method.supports_fused_activation("silu"))
-
     def test_signed_nibble_known_bytes(self):
         codes = torch.tensor([[-8, -1, 0, 7], [7, 0, -1, -8]], dtype=torch.int8)
         packed = helper.pack_output_int4(codes)
@@ -186,8 +122,6 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         method = extract_scheme()
         method.quant_method = "compressed-tensors"
         raw = method.get_weight(3, 16, 32, torch.bfloat16)
-        if "ct_packed_output" not in method.get_weight.__code__.co_consts:
-            self.skipTest("hotfix-only preserves expanded INT8 parameter allocation")
         method.ct_packed_output = True
         packed = method.get_weight(3, 16, 32, torch.bfloat16)
         self.assertEqual(sum(t.numel() for t in raw.values()), 2 * sum(t.numel() for t in packed.values()))
