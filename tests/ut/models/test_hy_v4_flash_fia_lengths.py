@@ -41,3 +41,12 @@ def test_request_slice_and_provider_identity():
     b = FIALengthProvider("attn", 6, 6, 128, 128)
     assert a != b  # Repeated layer invocations each register one task/provider.
     assert a.resolve(metadata([1000, 6]))["actual_seq_kvlen"] == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("window", [None, 128])
+def test_ragged_slice_skips_empty_requests_and_preserves_trailing_padding(window):
+    batch = SimpleNamespace(query_start_loc=(0, 0, 2, 2, 3), seq_lens=(0, 12, 0, 27))
+    provider = FIALengthProvider("layer", 1, 4, 2048, window)
+    assert provider.resolve({"layer": batch})["actual_seq_kvlen"] == [12, 27, 1, 1]
+    empty = SimpleNamespace(query_start_loc=(0,), seq_lens=())
+    assert provider.resolve(empty)["actual_seq_kvlen"] == [1] * 4

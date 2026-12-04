@@ -46,7 +46,7 @@ def test_draft_attention_substitutes_causal_query_rows(batch, width):
     kv_c = torch.randn(batch * width, latent, generator=generator)
     k_pe = torch.randn(batch * width, rope, generator=generator)
     output = torch.empty(batch * width, heads * value)
-    layer._forward_paged(None, None, q_nope, q_pe, kv_c, k_pe, positions, output)
+    assert layer._forward_paged(None, None, q_nope, q_pe, kv_c, k_pe, positions, output) is output
 
     # Build dense causal histories independently of the paged reader and draft
     # substitution: stale target-cache rows at query positions must be ignored.

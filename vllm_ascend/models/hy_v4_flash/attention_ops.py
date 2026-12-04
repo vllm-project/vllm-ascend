@@ -15,7 +15,7 @@ from .attention_metadata import PackedC8KV
 from .cache import gather_c8_qk as gather_c8_qk
 from .cache import gather_c8_rows as gather_c8_rows
 from .cache import write_c8_rows as write_c8_rows
-from .config import uses_prefill_ops
+from .config import uses_decode_fusions as uses_decode_fusions
 from .indexer import copy_pool_keys as copy_pool_keys
 from .indexer import encode_indexpool_fp8 as encode_indexpool_fp8
 
@@ -284,9 +284,9 @@ def expand_decode_candidates(groups, visible):
     return output
 
 
-def uses_decode_fusions(config):
-    """Decode fusion is part of the 950 runtime, independent of configuration."""
-    return not uses_prefill_ops(config) and is_950()
+def is_prefill_batch(batch):
+    """Pure prefill requires a known flag for every request in this batch."""
+    return batch is not None and bool(batch.prefill_reqs) and all(batch.prefill_reqs)
 
 
 def is_decode_batch(batch):

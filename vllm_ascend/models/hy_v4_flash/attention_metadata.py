@@ -88,22 +88,29 @@ class FIALengthProvider:
     budget: int = 511
     graph_queries: int | None = None
 
+    def _visible_positions(self, meta):
+        """Yield the last visible KV position for each row; padding has no history."""
+        rows = range(self.row_start, self.row_start + self.rows)
+        if self.graph_queries is not None:
+            for row in rows:
+                request, offset = divmod(row, self.graph_queries)
+                yield meta.seq_lens[request] - self.graph_queries + offset if request < len(meta.seq_lens) else -1
+            return
+
+        starts = meta.query_start_loc
+        request = bisect_right(starts, self.row_start) - 1
+        for row in rows:
+            while request + 1 < len(starts) and row >= starts[request + 1]:
+                request += 1
+            if 0 <= request < len(meta.seq_lens) and request + 1 < len(starts):
+                yield meta.seq_lens[request] - (starts[request + 1] - row)
+            else:
+                yield -1
+
     def resolve(self, context):
         meta = context[self.layer_name] if isinstance(context, dict) else context
         lengths = []
-        for row in range(self.row_start, self.row_start + self.rows):
-            if self.graph_queries is not None:
-                request, offset = divmod(row, self.graph_queries)
-                count = self.graph_queries
-            else:
-                request = bisect_right(meta.query_start_loc, row) - 1
-                offset = row - meta.query_start_loc[request]
-                count = meta.query_start_loc[request + 1] - meta.query_start_loc[request]
-            if request >= len(meta.seq_lens):
-                # Padded graph requests use a zero KV row and are zeroed at output.
-                lengths.append(1)
-                continue
-            visible = meta.seq_lens[request] - count + offset
+        for visible in self._visible_positions(meta):
             if self.window is not None:
                 length = min(visible + 1, self.window)
             elif visible // self.ratio > self.budget:

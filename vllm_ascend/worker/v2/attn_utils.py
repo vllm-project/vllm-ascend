@@ -99,7 +99,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache
+from vllm_ascend.models.hy_v4_flash.config import hy4_packed_cache_regions, is_hy4_packed_cache
 from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
@@ -986,27 +986,7 @@ def _allocate_hy4_packed_kv_cache(
     specs: dict[str, KVCacheSpec],
     allocate: Callable[[int], torch.Tensor],
 ) -> dict[str, torch.Tensor]:
-    descriptors = kv_cache_config.kv_cache_tensors
-    sizes = {descriptor.size for descriptor in descriptors}
-    if len(sizes) != 1:
-        raise ValueError("HY4 packed KV cache requires one shared backing allocation.")
-    size = sizes.pop()
-    regions = {}
-    for descriptor in descriptors:
-        for index, name in enumerate(get_kv_cache_tensor_layers(descriptor)):
-            page_size = specs[name].page_size_bytes
-            length = kv_cache_config.num_blocks * page_size
-            start = descriptor.offset + index * descriptor.layer_stride
-            if (
-                descriptor.layer_stride != length
-                or descriptor.block_stride != page_size
-                or start < 0
-                or start + length > size
-            ):
-                raise ValueError(f"Invalid HY4 packed KV cache descriptor for {name}.")
-            regions[name] = (start, length)
-    if regions.keys() != specs.keys():
-        raise ValueError("HY4 packed KV cache descriptors must cover every layer.")
+    size, regions = hy4_packed_cache_regions(kv_cache_config, specs)
     backing = allocate(size)
     return {name: backing.narrow(0, start, length) for name, (start, length) in regions.items()}
 

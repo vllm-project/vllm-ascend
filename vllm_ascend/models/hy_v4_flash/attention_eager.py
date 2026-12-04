@@ -21,6 +21,7 @@ from .attention_ops import (
     MAX_FUSED_C8_READ_ROWS,
     QUERY_CHUNK,
     _head_bmm,
+    is_prefill_batch,
     logical_positions,
     reuse_prefill_metadata,
     window_candidates,
@@ -113,6 +114,53 @@ class EagerAttentionMixin:
             snapshot[loop_stop:stop, : self.window].copy_(window_candidates(logical, self.window))
         return _head_bmm(context, wv)
 
+    def _needs_index_scores(self, seq_len):
+        return self.indexer is not None and (seq_len - 1) // self.indexer.ratio > self.indexer.budget
+
+    def _encode_eager_index_queries(self, meta, cache, hidden, q_c, positions, query, all_prefill):
+        if self.indexer is None or not any(self._needs_index_scores(length) for length in meta.seq_lens):
+            return None, None, False
+        count = query.shape[0]
+        inputs = (hidden[:count], q_c[:count], positions[..., :count])
+        if not all_prefill:
+            query_rows, weights = self.indexer.encode_queries(*inputs)
+            return query_rows, weights, False
+        # E4M3 bins with power-of-two scales are exactly representable in BF16.
+        store_bf16 = (
+            self.fuse_c8_qk
+            and query.dtype == torch.bfloat16
+            and cache.dtype == torch.uint8
+            and any(
+                stop - start >= QUERY_CHUNK
+                and seq_len - (stop - start) >= (self.indexer.budget + 1) * self.indexer.ratio
+                for seq_len, start, stop in zip(meta.seq_lens, meta.query_start_loc, meta.query_start_loc[1:])
+            )
+        )
+        query_rows, weights = self.indexer.encode_queries(
+            *inputs, shared_positions=positions, output_dtype=torch.bfloat16 if store_bf16 else torch.float32
+        )
+        return query_rows, weights, store_bf16
+
+    def _window_suffix_start(self, query, cache, block_table, start, stop, seq_len, is_prefill):
+        num_queries = stop - start
+        if (
+            self.fuse_c8_prefill_window
+            and is_prefill
+            and self.indexer is None
+            and self.window == 512
+            and query.device.type == "npu"
+            and query.dtype == torch.bfloat16
+            and query.is_contiguous()
+            and cache.dtype == torch.uint8
+            and cache.is_contiguous()
+            and block_table.is_contiguous()
+        ):
+            early = max(0, self.window - 1 - (seq_len - num_queries))
+            early = ((early + QUERY_CHUNK - 1) // QUERY_CHUNK) * QUERY_CHUNK
+            if num_queries - early >= QUERY_CHUNK:
+                return start + early
+        return stop
+
     def _attend_eager(self, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False):
         parts = [] if reuse_output else None
 
@@ -123,37 +171,11 @@ class EagerAttentionMixin:
             else:
                 parts.append((start, stop, value))
 
-        num_tokens = query.shape[0]
         snapshot = self.topk_snapshot
-        uses_indexpool = self.indexer is not None and any(
-            (length - 1) // self.indexer.ratio > self.indexer.budget for length in meta.seq_lens
+        all_prefill = self.use_cann_prefill and is_prefill_batch(meta)
+        index_query, index_weight, can_store_bf16 = self._encode_eager_index_queries(
+            meta, cache, hidden, q_c, positions, query, all_prefill
         )
-        index_query = index_weight = None
-        all_prefill = uses_indexpool and self.use_cann_prefill and bool(meta.prefill_reqs and all(meta.prefill_reqs))
-        if uses_indexpool:
-            # The E4M3 bins with power-of-two scaling are exactly representable
-            # in BF16. Store them in the LI dtype and restore FP32 for fallback.
-            can_store_bf16 = (
-                all_prefill
-                and self.fuse_c8_qk
-                and query.dtype == torch.bfloat16
-                and cache.dtype == torch.uint8
-                and any(
-                    stop - start >= QUERY_CHUNK
-                    and seq_len - (stop - start) >= (self.indexer.budget + 1) * self.indexer.ratio
-                    for seq_len, start, stop in zip(meta.seq_lens, meta.query_start_loc, meta.query_start_loc[1:])
-                    if stop > start
-                )
-            )
-            index_inputs = (hidden[:num_tokens], q_c[:num_tokens], positions[..., :num_tokens])
-            if all_prefill:
-                index_query, index_weight = self.indexer.encode_queries(
-                    *index_inputs,
-                    shared_positions=positions,
-                    output_dtype=torch.bfloat16 if can_store_bf16 else torch.float32,
-                )
-            else:
-                index_query, index_weight = self.indexer.encode_queries(*index_inputs)
         for i, seq_len in enumerate(meta.seq_lens):
             start, stop = meta.query_start_loc[i : i + 2]
             if start == stop:
@@ -182,7 +204,7 @@ class EagerAttentionMixin:
             )
             is_prefill = not verify and bool(meta.prefill_reqs and meta.prefill_reqs[i])
             block_table = meta.block_table[i]
-            may_score_groups = uses_indexpool and (seq_len - 1) // self.indexer.ratio > self.indexer.budget
+            may_score_groups = index_query is not None and self._needs_index_scores(seq_len)
             pooled_history = None
             fallback_pool = None
             if may_score_groups:
@@ -207,23 +229,7 @@ class EagerAttentionMixin:
                 else:
                     history = torch.arange(seq_len, device=hidden.device)
                     raw_keys, key_pos = self._read_index_rows(cache, block_table, block_size, history, positions.ndim)
-            loop_stop = stop
-            if (
-                self.fuse_c8_prefill_window
-                and is_prefill
-                and self.indexer is None
-                and self.window == 512
-                and query.device.type == "npu"
-                and query.dtype == torch.bfloat16
-                and query.is_contiguous()
-                and cache.dtype == torch.uint8
-                and cache.is_contiguous()
-                and block_table.is_contiguous()
-            ):
-                early = max(0, self.window - 1 - (seq_len - num_queries))
-                early = ((early + QUERY_CHUNK - 1) // QUERY_CHUNK) * QUERY_CHUNK
-                if num_queries - early >= QUERY_CHUNK:
-                    loop_stop = start + early
+            loop_stop = self._window_suffix_start(query, cache, block_table, start, stop, seq_len, is_prefill)
             reuse_window = is_prefill and self.indexer is None and num_queries > QUERY_CHUNK and loop_stop > start
             batch_early_window = (
                 reuse_window

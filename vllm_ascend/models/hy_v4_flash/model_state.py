@@ -33,6 +33,9 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
+MAX_FUSED_QUERY_LEN = 6
+
+
 @triton.jit
 def _fused_engram_hash_kernel(
     ids,
@@ -180,7 +183,7 @@ def fused_engram_hashes(
     output,
     *,
     num_reqs=None,
-    max_query_len=6,
+    max_query_len=MAX_FUSED_QUERY_LEN,
     rope_state=None,
     prefill_lens=None,
     packed_output=None,
@@ -294,6 +297,11 @@ def _target_embedding_prepare_kernel(
     tl.store(output + row * OUTPUT_ROW + col * OUTPUT_COL, values, col < HIDDEN)
 
 
+def _supports_fused_query_lengths(input_batch):
+    starts = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+    return all(0 <= int(end) - int(start) <= MAX_FUSED_QUERY_LEN for start, end in zip(starts, starts[1:]))
+
+
 def _embedding_eligible(embedding, ids, output):
     """Metadata-only gate; no device data reads, reductions or uploads."""
     if type(embedding) is not AscendVocabParallelEmbedding:
@@ -383,7 +391,8 @@ class FlashAclGraphManager(ModelAclGraphManager):
         ]
         if not layers:
             return
-        self._short_limit = min((layer.indexer.budget + 1) * layer.indexer.ratio for layer in layers)
+        self._short_limits = {layer.layer_name: (layer.indexer.budget + 1) * layer.indexer.ratio for layer in layers}
+        self._short_limit = max(self._short_limits.values())
         long_graphs = self.graphs
         self.graphs = {}
         try:
@@ -429,28 +438,44 @@ class FlashAclGraphManager(ModelAclGraphManager):
         return isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes
 
     def run_fullgraph(self, desc):
-        metadata = self.model_runner.model_state.attn_metadata
-        batch = next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
         short_graph = getattr(self, "_short_graphs", {}).get(desc)
-        use_short = (
-            not self.model_runner.model_state._skip_decode_cpu_length_wait
-            and short_graph is not None
-            and batch is not None
-            and max(batch.seq_lens, default=0) <= self._short_limit
-        )
-        original = self.graphs[desc]
-        try:
-            if use_short:
-                self.graphs[desc] = short_graph
+        state = self.model_runner.model_state
+        if (
+            short_graph is not None
+            and not state._skip_decode_cpu_length_wait
+            and self._can_replay_short_graph(state.attn_metadata)
+        ):
+            original = self.graphs[desc]
+            self.graphs[desc] = short_graph
+            try:
+                output = super().run_fullgraph(desc)
+            finally:
+                self.graphs[desc] = original
+        else:
             output = super().run_fullgraph(desc)
-        finally:
-            self.graphs[desc] = original
         graph_logger.info_once(
             "FULL ACLGraph replay is active for HYV4 Flash target (%d requests, %d query tokens).",
             desc.num_reqs,
             desc.num_tokens,
         )
         return output
+
+    def _can_replay_short_graph(self, metadata):
+        if not isinstance(metadata, dict):
+            return False
+        # KV groups can supply different sequence lengths. Check every captured
+        # sparse layer and reuse the maximum across layers sharing a group.
+        maxima = {}
+        for name, limit in self._short_limits.items():
+            batch = metadata.get(name)
+            if batch is None or not batch.seq_lens:
+                return False
+            key = id(batch)
+            if key not in maxima:
+                maxima[key] = max(batch.seq_lens)
+            if maxima[key] > limit:
+                return False
+        return True
 
 
 logger = init_logger_ascend(__name__)
@@ -927,17 +952,12 @@ class FlashModelState(AscendModelState):
             and self.model.token_lookback_depth > 0
             and input_batch.num_tokens_after_padding > 0
             and self.rope_state is not None
+            and (input_batch.hy4_prefill is None or input_batch.hy4_prefill.lookback_token_ids is None)
             # Original RopeState launches once for every mapping entry, while
             # hash uses num_reqs. Fall back if those scopes differ (padding).
             and input_batch.idx_mapping.ndim == 1
             and input_batch.idx_mapping.shape[0] == input_batch.num_reqs
-            and all(
-                0 <= int(b) - int(a) <= 6
-                for a, b in zip(
-                    input_batch.query_start_loc_np[: input_batch.num_reqs],
-                    input_batch.query_start_loc_np[1 : input_batch.num_reqs + 1],
-                )
-            )
+            and _supports_fused_query_lengths(input_batch)
         )
 
     def prepare_inputs(self, input_batch, req_states):
@@ -967,14 +987,8 @@ class FlashModelState(AscendModelState):
         if (
             self._graph_decode
             and not input_batch.is_dummy
-            and all(
-                0 <= int(b) - int(a) <= 6
-                for a, b in zip(
-                    input_batch.query_start_loc_np[: input_batch.num_reqs],
-                    input_batch.query_start_loc_np[1 : input_batch.num_reqs + 1],
-                )
-            )
             and self._decode_optimizations
+            and (rope_state is not None or _supports_fused_query_lengths(input_batch))
         ):
             inputs = self.prepare_engram_dummy_inputs(
                 input_batch.num_reqs_after_padding, input_batch.num_tokens_after_padding

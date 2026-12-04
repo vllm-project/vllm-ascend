@@ -48,7 +48,12 @@ def load_class(path, name, methods, env):
 
 ENV = dict(np=np, CUDAGraphMode=NS(FULL="FULL"), UpdatableGraph=Graph, graph_logger=NS(info_once=lambda *a: None))
 ENV["logger"] = ENV["graph_logger"]
-Manager = load_class(ROOT / STATE, "FlashAclGraphManager", {"has_device_length_only_graph", "run_fullgraph"}, ENV)
+Manager = load_class(
+    ROOT / STATE,
+    "FlashAclGraphManager",
+    {"has_device_length_only_graph", "_can_replay_short_graph", "run_fullgraph"},
+    ENV,
+)
 State = load_class(
     ROOT / STATE, "FlashModelState", {"can_skip_decode_cpu_length_wait", "prepare_attn", "_prepare_attn_metadata"}, ENV
 )
@@ -64,6 +69,7 @@ def setup():
     manager = Manager()
     manager.graphs = {"full": Graph()}
     manager._short_limit = 2048
+    manager._short_limits = {"layer": 2048}
     batch = NS(
         req_ids=["a", "b"],
         has_prefill=False,

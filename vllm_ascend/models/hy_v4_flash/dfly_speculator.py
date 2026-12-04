@@ -442,7 +442,7 @@ class FlashDFlySpeculator(DraftModelSpeculator):
                 return
         compilation = self.vllm_config.compilation_config
         width = self.num_query_per_req
-        max_reqs = min(self.max_num_reqs, self.max_num_tokens // width)
+        max_reqs = self.query_capacity
         graph_batches = sorted(
             {size for size in compilation.decode_cudagraph_capture_request_sizes or () if 0 < size <= max_reqs}
         )
@@ -595,38 +595,45 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             self.query_indices,
             strict=True,
         ):
-            prepared = False
-            if num_reqs and self.device.type == "npu":
-                prepared = try_prepare_c8_metadata(
-                    index.topk_snapshot,
-                    target_metadata[source.layer_name].block_table,
-                    table,
-                    indices,
-                    self.active_requests,
-                    self.source_rows,
-                    self.anchors,
-                    num_reqs,
-                    batch,
-                    self.model.config.context_local_window or 0,
-                )
-            if not prepared:
-                table[:batch].zero_()
-                indices[:batch].fill_(-1)
-            if num_reqs and not prepared:
-                current = target_metadata[source.layer_name].block_table
-                table[:num_reqs].copy_(current[:num_reqs, : table.shape[1]])
-                selected = build_reuse_indices(
-                    index.topk_snapshot[self.source_rows[:num_reqs]],
-                    self.anchors[:num_reqs],
-                    self.num_query_per_req,
-                    self.model.config.context_local_window or 0,
-                    self.active_requests[:num_reqs],
-                )
-                indices[:num_reqs].copy_(selected)
+            current = target_metadata[source.layer_name].block_table if num_reqs else None
+            self._prepare_layer_metadata(index.topk_snapshot, current, table, indices, num_reqs, batch)
             metadata[layer.self_attn.layer_name] = DFlyAttentionMetadata(
                 source.kv_cache.shape[2], table[:batch], indices[:batch], positions
             )
         return metadata
+
+    def _prepare_layer_metadata(self, snapshot, current, table, indices, num_reqs, batch):
+        window = self.model.config.context_local_window or 0
+        if num_reqs and self.device.type == "npu":
+            if try_prepare_c8_metadata(
+                snapshot,
+                current,
+                table,
+                indices,
+                self.active_requests,
+                self.source_rows,
+                self.anchors,
+                num_reqs,
+                batch,
+                window,
+            ):
+                return
+
+        # Active request slots are overwritten below. Clear only replay padding
+        # so stale rows from a larger preceding batch cannot enter the graph.
+        if num_reqs < batch:
+            table[num_reqs:batch].zero_()
+            indices[num_reqs:batch].fill_(-1)
+        if num_reqs:
+            table[:num_reqs].copy_(current[:num_reqs, : table.shape[1]])
+            selected = build_reuse_indices(
+                snapshot[self.source_rows[:num_reqs]],
+                self.anchors[:num_reqs],
+                self.num_query_per_req,
+                window,
+                self.active_requests[:num_reqs],
+            )
+            indices[:num_reqs].copy_(selected)
 
     def _run_query_model(self, count, metadata, cg_mode):
         """Shared model-only execution boundary, as in upstream DFly."""
