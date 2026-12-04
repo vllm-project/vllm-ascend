@@ -5,5 +5,6 @@ entries:
       On Linux AArch64 (Ascend A3), the four-worker layerwise PD example proxy
       forwarded 95.86 requests/s versus 9.37 requests/s for the previous
       single-worker proxy with 64K-token prompts, 128 concurrent requests,
-      and mock P/D backends. The proxy defaults to four workers; use --workers N
-      to change the worker count. Decode callbacks use the proxy's inference port.
+      and mock P/D backends. Both PD example proxies now default to four workers;
+      use --workers 1 for single-worker mode. Layerwise decode callbacks use
+      the proxy's inference port.
