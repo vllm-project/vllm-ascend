@@ -1,0 +1,11 @@
+pr: 24689
+entries:
+  - category: dependency
+    text: >-
+      Ascend builds and runtime installations now use PyTorch 2.13.0 and
+      TorchNPU 2.13.0.post1. Install the updated dependencies before rebuilding
+      from source. XliteGraph users should also install xlite==0.2.0rc7.dev213.
+  - category: bugfix
+    text: >-
+      Fixed a graph replay failure that could interrupt DeepSeek V4 inference
+      with multistream DSA enabled on the PyTorch 2.13 stack.
