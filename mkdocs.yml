@@ -287,6 +287,7 @@ nav:
     - Features and Models:
         - user_guide/support_matrix/index.md
         - user_guide/support_matrix/supported_models.md
+        - user_guide/support_matrix/structured_decisions_models.md
         - user_guide/support_matrix/supported_features.md
         - user_guide/support_matrix/feature_matrix.md
     - Configuration:
@@ -307,7 +308,6 @@ nav:
         - user_guide/feature_guide/quantization.md
         - user_guide/feature_guide/sleep_mode.md
         - user_guide/feature_guide/runtime_guard.md
-        - user_guide/feature_guide/kv_trace.md
         - user_guide/feature_guide/structured_output.md
         - user_guide/feature_guide/lora.md
         - user_guide/feature_guide/expert_parallelism_load_balancer.md
@@ -317,11 +317,13 @@ nav:
         - user_guide/feature_guide/kv_cache_pool_ascend_store.md
         - user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md
         - user_guide/feature_guide/mooncake_hybrid_attention.md
+        - user_guide/feature_guide/mooncake_sfa_v2.md
         - user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md
         - user_guide/feature_guide/kvpp.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
         - user_guide/feature_guide/encoder_cache_cpu_offload.md
         - user_guide/feature_guide/preempt_offload_connector.md
+        - user_guide/feature_guide/qwen_shared_ple.md
         - user_guide/feature_guide/large_scale_ep.md
         - user_guide/feature_guide/ucm_deployment.md
         - user_guide/feature_guide/Fine_grained_TP.md
@@ -348,6 +350,7 @@ nav:
         - developer_guide/contribution/e2e_ci_test.md
         - developer_guide/contribution/dependency_version_management.md
         - developer_guide/contribution/triton_operators.md
+        - developer_guide/contribution/contributing_tilelang_operators.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md
