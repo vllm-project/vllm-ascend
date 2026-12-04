@@ -810,6 +810,103 @@ def test_copy_kv_cache_blocks_flattens_mamba_lists() -> None:
     assert copies_arg is copies
 
 
+def test_copy_kv_cache_blocks_shared_slab_copies_all_layers() -> None:
+    """Attention layers sliced from a shared slab share untyped_storage() but have distinct data_ptr()."""
+    runner = object.__new__(NPUModelRunner310V2)
+    # 3 layers x 2 (K/V) x 4 logical blocks x 2 sub-blocks x 3 features in ONE backing slab.
+    slab = torch.arange(3 * 2 * 4 * 2 * 3, dtype=torch.float32).view(3, 2, 8, 3)
+    k0, v0 = slab[0, 0], slab[0, 1]
+    k1, v1 = slab[1, 0], slab[1, 1]
+    k2, v2 = slab[2, 0], slab[2, 1]
+    assert k0.untyped_storage().data_ptr() == k1.untyped_storage().data_ptr() == k2.untyped_storage().data_ptr()
+
+    expected_k = [k0[2:4].clone(), k1[2:4].clone(), k2[2:4].clone()]
+    expected_v = [v0[2:4].clone(), v1[2:4].clone(), v2[2:4].clone()]
+
+    runner._attn_kv_copy_params = [(k0, v0, 2), (k1, v1, 2), (k2, v2, 2)]
+    runner.kv_caches = []
+    runner.kv_cache_config = SimpleNamespace(num_blocks=4)
+    copies = [SimpleNamespace(src_block_id=1, dst_block_id=3)]
+
+    NPUModelRunner310V2._copy_kv_cache_blocks_310p(runner, copies)
+
+    for layer_idx, (k_layer, v_layer) in enumerate([(k0, v0), (k1, v1), (k2, v2)]):
+        torch.testing.assert_close(k_layer[6:8], expected_k[layer_idx])
+        torch.testing.assert_close(v_layer[6:8], expected_v[layer_idx])
+
+
+def test_copy_kv_cache_blocks_overlapping_cyclic_and_chained_swaps() -> None:
+    """Cyclic (1->2, 2->1) and chained (0->1, 1->2) CoW copies must not clobber unread sources."""
+    runner = object.__new__(NPUModelRunner310V2)
+    k_cache = torch.arange(4 * 2 * 3, dtype=torch.float32).view(8, 3)
+    v_cache = (torch.arange(4 * 2 * 3, dtype=torch.float32) + 100.0).view(8, 3)
+    orig_k = k_cache.clone()
+    orig_v = v_cache.clone()
+
+    runner._attn_kv_copy_params = [(k_cache, v_cache, 2)]
+    runner.kv_caches = []
+    runner.kv_cache_config = SimpleNamespace(num_blocks=4)
+
+    # Cyclic swap: block 1 <-> block 2.
+    cyclic_copies = [
+        SimpleNamespace(src_block_id=1, dst_block_id=2),
+        SimpleNamespace(src_block_id=2, dst_block_id=1),
+    ]
+    NPUModelRunner310V2._copy_kv_cache_blocks_310p(runner, cyclic_copies)
+    torch.testing.assert_close(k_cache[4:6], orig_k[2:4])
+    torch.testing.assert_close(k_cache[2:4], orig_k[4:6])
+    torch.testing.assert_close(v_cache[4:6], orig_v[2:4])
+    torch.testing.assert_close(v_cache[2:4], orig_v[4:6])
+
+    # Chained move: block 0 -> block 1, block 1 -> block 2 (must read pre-move block 1).
+    pre_chain_k = k_cache.clone()
+    pre_chain_v = v_cache.clone()
+    chained_copies = [
+        SimpleNamespace(src_block_id=0, dst_block_id=1),
+        SimpleNamespace(src_block_id=1, dst_block_id=2),
+    ]
+    NPUModelRunner310V2._copy_kv_cache_blocks_310p(runner, chained_copies)
+    torch.testing.assert_close(k_cache[2:4], pre_chain_k[0:2])
+    torch.testing.assert_close(k_cache[4:6], pre_chain_k[2:4])
+    torch.testing.assert_close(v_cache[2:4], pre_chain_v[0:2])
+    torch.testing.assert_close(v_cache[4:6], pre_chain_v[2:4])
+
+
+def test_copy_kv_cache_blocks_deduplicates_aliased_views() -> None:
+    """Aliased attention/Mamba views sharing exact (data_ptr, shape, stride) must only copy once."""
+    runner = object.__new__(NPUModelRunner310V2)
+    k_cache = torch.arange(8 * 3, dtype=torch.float32).view(8, 3)
+    v_cache = (torch.arange(8 * 3, dtype=torch.float32) + 50.0).view(8, 3)
+    orig_k = k_cache.clone()
+    orig_v = v_cache.clone()
+    # Duplicate aliased attention pair (e.g. shared_layers) under a cyclic swap:
+    # if copied twice, block 1 and block 2 would swap back to their original values!
+    runner._attn_kv_copy_params = [(k_cache, v_cache, 2), (k_cache, v_cache, 2)]
+    m0 = torch.zeros(4, 2)
+    m1 = torch.zeros(4, 2)
+    runner.kv_caches = [[m0, m1], [m0, m1]]
+    runner.kv_cache_config = SimpleNamespace(num_blocks=4)
+    copies = [
+        SimpleNamespace(src_block_id=1, dst_block_id=2),
+        SimpleNamespace(src_block_id=2, dst_block_id=1),
+    ]
+
+    with patch.object(model_runner_module, "copy_kv_cache_blocks_inplace") as mock_copy:
+        NPUModelRunner310V2._copy_kv_cache_blocks_310p(runner, copies)
+
+    # Swapped exactly once (not twice).
+    torch.testing.assert_close(k_cache[4:6], orig_k[2:4])
+    torch.testing.assert_close(k_cache[2:4], orig_k[4:6])
+    torch.testing.assert_close(v_cache[4:6], orig_v[2:4])
+    torch.testing.assert_close(v_cache[2:4], orig_v[4:6])
+    # Deduplicated Mamba tensors passed once.
+    mock_copy.assert_called_once()
+    tensors_arg, num_blocks, copies_arg = mock_copy.call_args[0]
+    assert tensors_arg == [m0, m1]
+    assert num_blocks == 4
+    assert copies_arg is copies
+
+
 @pytest.mark.parametrize("scale, expected", [(None, 0.8), (0.0, 0.0), (0.5, 0.4), (0.001, 0.01)])
 def test_sampler_stages_draft_temperature(scale, expected):
     sampler = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=4, draft_temperature_scale=scale)
