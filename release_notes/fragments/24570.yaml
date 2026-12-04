@@ -1,0 +1,5 @@
+pr: 24570
+entries:
+  - category: feature
+    text: Qwen3.8-27B on Atlas A3 now supports layerwise Prefill KV offload in disaggregated deployments, reducing device memory per cache block for full attention and Gated DeltaNet state.
+    model: qwen3.8-27b
