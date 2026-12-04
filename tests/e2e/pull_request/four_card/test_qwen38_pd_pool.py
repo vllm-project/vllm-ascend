@@ -72,6 +72,7 @@ MTP_CONFIG = {"method": "qwen3_5_mtp", "num_speculative_tokens": 3}
 COMPILATION_CONFIG = {"cudagraph_mode": "FULL_DECODE_ONLY"}
 
 SERVER_ENV = {
+    "VLLM_SERVER_DEV_MODE": "1",
     "VLLM_KV_CACHE_LAYOUT": "HND",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
@@ -133,7 +134,7 @@ def _transfer_config(role: str, kv_port: str, *, use_pool: bool) -> str:
 
 
 def _common_args(port: int, role: str, *, use_pool: bool, kv_port: str) -> list[str]:
-    args = [
+    return [
         POOL_MODEL,
         "--host",
         "0.0.0.0",
@@ -155,17 +156,15 @@ def _common_args(port: int, role: str, *, use_pool: bool, kv_port: str) -> list[
         "--kv-transfer-config",
         _transfer_config(role, kv_port, use_pool=use_pool),
     ]
-    if use_pool:
-        # vLLM main removed mamba_cache_mode and keeps mamba_block_size at
-        # max_model_len when prefix caching is off, so the pool block hash
-        # becomes coarser than a KV block. Pin it to the attention block size
-        # to keep the hybrid groups aligned on both vLLM 0.34 and main.
-        args += ["--mamba-block-size", str(BLOCK_SIZE)]
-    return args
 
 
 def _prefill_args(port: int, *, use_pool: bool, kv_port: str) -> list[str]:
-    """Prefill node: eager, wide chunks; the pool is the only remote KV tier."""
+    """Prefill node: eager, wide chunks.
+
+    Both legs keep the local prefix cache on because the hybrid Mamba state
+    only aligns with the KV block size when prefix caching is enabled. The
+    pool leg clears it before every measured request instead.
+    """
     return [
         *_common_args(port, "kv_producer", use_pool=use_pool, kv_port=kv_port),
         "--max-num-seqs",
@@ -173,15 +172,16 @@ def _prefill_args(port: int, *, use_pool: bool, kv_port: str) -> list[str]:
         "--max-num-batched-tokens",
         str(PREFILL_MAX_NUM_BATCHED_TOKENS),
         "--enforce-eager",
-        "--enable-prefix-caching" if not use_pool else "--no-enable-prefix-caching",
+        "--enable-prefix-caching",
     ]
 
 
 def _decode_args(port: int, *, use_pool: bool, kv_port: str) -> list[str]:
     """Decode node: one spec step per schedule and FULL_DECODE_ONLY graphs.
 
-    The decode node never computes prompt KV, so its prefix cache cannot serve
-    a prompt hit and stays off in both legs (pooled and control).
+    Both legs keep the decode local prefix cache on so the hybrid Mamba state
+    uses the attention block size. The case clears it before every measured
+    request, so a decode-side hit cannot stand in for the prefill or pool hit.
     """
     return [
         *_common_args(port, "kv_consumer", use_pool=use_pool, kv_port=kv_port),
@@ -192,17 +192,27 @@ def _decode_args(port: int, *, use_pool: bool, kv_port: str) -> list[str]:
         "--async-scheduling",
         "--compilation-config",
         json.dumps(COMPILATION_CONFIG),
-        "--no-enable-prefix-caching",
+        "--enable-prefix-caching",
     ]
 
 
 class _PDRunner:
     """Greedy generation through the PD proxy plus engine counters."""
 
-    def __init__(self, proxy_url: str, prefill_port: int, decode_port: int) -> None:
+    def __init__(
+        self,
+        proxy_url: str,
+        prefill_port: int,
+        decode_port: int,
+        *,
+        reset_prefill: bool,
+        reset_decode: bool,
+    ) -> None:
         self._url = f"{proxy_url}/v1/completions"
         self._prefill = f"http://127.0.0.1:{prefill_port}"
         self._decode = f"http://127.0.0.1:{decode_port}"
+        self._reset_prefill = reset_prefill
+        self._reset_decode = reset_decode
 
     def _request(self, prompt: Any, max_tokens: int) -> tuple[list[int], str]:
         response = requests.post(
@@ -222,8 +232,35 @@ class _PDRunner:
         return list(choice["prompt_token_ids"]) + list(choice["token_ids"]), choice["text"]
 
     def generate_greedy(self, prompts: list[Any], max_tokens: int) -> list[tuple[list[int], str]]:
+        if self._reset_decode and not self._reset_engine(self._decode):
+            print("[kv_pool] decode local prefix cache reset failed; D hits may pollute this leg", flush=True)
         with ThreadPoolExecutor(max_workers=min(len(prompts), 16)) as executor:
             return list(executor.map(lambda prompt: self._request(prompt, max_tokens), prompts))
+
+    @staticmethod
+    def _reset_engine(base_url: str) -> bool:
+        response = requests.post(
+            f"{base_url}/reset_prefix_cache",
+            params={"reset_running_requests": True, "reset_external": False},
+            timeout=60,
+        )
+        response.raise_for_status()
+        return bool(response.json().get("success"))
+
+    def reset_prefix_cache(self, *, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
+        """Reset the prefill node's local cache, never the pool or the decode cache."""
+        if not self._reset_prefill:
+            return True
+        response = requests.post(
+            f"{self._prefill}/reset_prefix_cache",
+            params={
+                "reset_running_requests": reset_running_requests,
+                "reset_external": reset_connector,
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+        return bool(response.json().get("success"))
 
     @staticmethod
     def _scrape(base_url: str) -> dict[str, float]:
@@ -311,7 +348,13 @@ def _leg(use_pool: bool, case_name: str):
         )
         proxy_url = stack.enter_context(_layerwise_proxy(prefill_port, decode_port))
         time.sleep(LEG_SETTLE_S)
-        yield _PDRunner(proxy_url, prefill_port, decode_port)
+        yield _PDRunner(
+            proxy_url,
+            prefill_port,
+            decode_port,
+            reset_prefill=use_pool,
+            reset_decode=True,
+        )
 
 
 @pytest.mark.e2e_model(POOL_MODEL)
@@ -341,6 +384,7 @@ def test_qwen38_w8a8_pd_mooncake_pool_ab() -> None:
             prompt_tokens=PROMPT_TOKENS,
             prompt_ids=prompt_ids,
             lcm_block_size=LCM_BLOCK_SIZE,
+            reset_local_cache=True,
             answer_secret=POOL_SECRET,
             check_output=False,
             tag="qwen38-pd-mooncake",
@@ -355,8 +399,10 @@ def test_qwen38_w8a8_pd_mooncake_pool_ab() -> None:
         perf_prompt_tokens=PERF_PROMPT_TOKENS,
         token_identity=False,
         trim_perf_waves=True,
-        # A has no local prefix cache, so its hits can only come from the pool;
-        # both prefill nodes align their Mamba cache automatically.
+        # The pool leg clears the prefill local cache before every measured
+        # request, and both legs clear the decode local cache, so A hits can
+        # only come from the pool and B hits only from the prefill cache.
+        perf_reset_local=True,
         perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
     )
