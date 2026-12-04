@@ -7,7 +7,8 @@ entries:
       speculative decoding. ModelSlim W4A8_MXFP checkpoints with group size
       32 use --quantization ascend on both services. Dedicated Prefill supports
       TP4 and eager TP2/PP2. Use hy4flash_dfly_dp_graph for local TP1/DP
-      draft graph capture with FULL_DECODE_ONLY.
+      draft graph capture with FULL_DECODE_ONLY. Local DP ranks can share a
+      CPU-offloaded Engram table during mapped Prefill lookups.
     highlight: true
     model: hy4-flash
     hardware:

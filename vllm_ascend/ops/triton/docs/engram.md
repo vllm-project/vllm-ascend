@@ -14,6 +14,23 @@ table layout or arithmetic.
 | `engram_lookback.py` | Gather the tokens preceding each request's chunk from device token history. Respect request-state reordering and fill missing history and padded requests with `-1`. |
 | `engram_gate.py` | Fuse the FP32 normalization, key/query weighting, gate and residual addition used by native A5 Engram checkpoints. Retain the unfused operation order rather than contracting the residual into an FMA. |
 
+## HY4 Flash on Ascend 950DT
+
+HY4 keeps table ownership and checkpoint loading in its model layer. The
+worker schedules native BF16 host lookup and owns the pinned buffers until
+the device has consumed them. The model uses the V4.1 host registration
+implementation for private and DP-shared UVA tables.
+
+- `engram_lookup.py` gathers HY4 rows into FP32 outputs shaped
+  `[tokens, local_heads, width]`. A negative hash produces zero. A positive
+  hash outside the local vocabulary is clamped to the shard boundary. FP8
+  tables use one BF16 scale per row. Contiguous BF16 mappings retain their
+  batched and repeated-row paths.
+- `engram_gate.py` applies HY4's learned per-channel residual scales. The
+  single-channel, four-channel and fused-residual Prefill paths use the same
+  gate calculation, including BF16 rounding after scaling, square root and sign.
+  Decode retains its packed and individual projection paths.
+
 ## Current hardware usage
 
 Hash generation and lookback gathering are shared model paths, including A3.

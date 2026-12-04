@@ -24,11 +24,24 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .config import uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
-from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
 
 FLASHCOMM_950_PEER_BYTES = 768 * 1024
+
+
+class PrefetchedEngramRows:
+    """Wait only for the table read by the consuming layer."""
+
+    def __init__(self, outputs):
+        self.outputs = outputs
+
+    def __getitem__(self, index):
+        rows, ready = self.outputs[index]
+        stream = torch.npu.current_stream(device=rows.device)
+        stream.wait_event(ready)
+        rows.record_stream(stream)
+        return rows
 
 
 def validate_runtime(vllm_config: VllmConfig) -> None:

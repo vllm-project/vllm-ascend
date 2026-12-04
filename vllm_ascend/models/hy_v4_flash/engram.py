@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HYV4 Flash Engram with request-local n-grams and TP-sharded row storage."""
 
+import math
 import os
+from multiprocessing import shared_memory
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -343,6 +346,50 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             )
 
 
+class PageableEngramBuffer:
+    def __init__(self, shape, dtype, group):
+        self.shm = None
+        self.tensor = None
+        self.group = group
+        count = math.prod(shape)
+        size = count * torch.empty((), dtype=dtype).element_size()
+        leader = dist.get_global_rank(group.cpu_group, 0)
+        payload = [None]
+        if group.rank_in_group == 0:
+            try:
+                self.shm = shared_memory.SharedMemory(create=True, size=size)
+                payload[0] = self.shm.name
+            except Exception as exc:
+                payload[0] = "ERROR: " + repr(exc)
+        dist.broadcast_object_list(payload, src=leader, group=group.cpu_group)
+        if payload[0] is None or payload[0].startswith("ERROR:"):
+            raise RuntimeError(f"CPU shared Engram creation failed: {payload[0]}")
+        error = None
+        try:
+            if self.shm is None:
+                with patch("multiprocessing.resource_tracker.register", lambda *a, **k: None):
+                    self.shm = shared_memory.SharedMemory(name=payload[0])
+            self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=count).reshape(shape)
+        except Exception as exc:
+            error = repr(exc)
+        errors = [None] * group.world_size
+        dist.all_gather_object(errors, error, group=group.cpu_group)
+        dist.barrier(group=group.cpu_group)
+        if group.rank_in_group == 0:
+            self.shm.unlink()
+        if any(errors):
+            raise RuntimeError(f"CPU shared Engram mapping failed: {errors}")
+
+    def close(self):
+        self.tensor = None
+        if self.shm is not None:
+            try:
+                self.shm.close()
+            except BufferError:
+                return
+            self.shm = None
+
+
 class FlashEmbedding(nn.Module):
     def __init__(self, sizes, dim, dtype, cpu_offload, dp_shared_memory=False, *, map_host_weight=False):
         super().__init__()
@@ -389,8 +436,6 @@ class FlashEmbedding(nn.Module):
     def _allocate_storage(self, shape, dtype, leaf):
         if self._shared_group is not None and shape[0]:
             if not self.map_host_weight:
-                from .engram_ops import PageableEngramBuffer
-
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
             else:
                 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
@@ -400,6 +445,8 @@ class FlashEmbedding(nn.Module):
                     dtype,
                     torch.device("npu", torch.npu.current_device()),
                     self._shared_group,
+                    f"_host_{leaf}",
+                    self,
                 )
             self._host_buffers[leaf] = buffer
             logger.info(
@@ -461,6 +508,9 @@ class FlashEmbedding(nn.Module):
             buffer.close()
             parameter = getattr(self.embedding, leaf)
             parameter.data = torch.empty(0, dtype=parameter.dtype, device="cpu")
+            name = f"_host_{leaf}_ptrs"
+            if name in self._buffers:
+                delattr(self, name)
             del self._host_buffers[leaf]
 
     def load_weight(self, leaf, value):
@@ -505,16 +555,23 @@ class FlashEmbedding(nn.Module):
             set_weight_attrs(self.embedding.weight_scale_inv, {"weight_loader": self._load_shard})
 
     def prefetch_rows(self, hashes):
-        from .engram_ops import gather_mapped_rows
+        from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
+        from vllm_ascend.ops.triton.engram_lookup import gather_flash_engram_rows
 
-        return gather_mapped_rows(
+        weight = self._host_buffers["weight"]
+        scale = self._host_buffers.get("weight_scale_inv") if self.fp8 else None
+        return gather_flash_engram_rows(
             hashes,
-            self._host_buffers["weight"],
-            self._host_buffers.get("weight_scale_inv") if self.fp8 else None,
+            weight.ptrs,
+            scale.ptrs if scale is not None else None,
             self.head_start,
             self.head_end,
             self.vocab_start,
             self.vocab_end,
+            width=weight.tensor.size(1),
+            chunk_rows=CHUNK_ROWS,
+            contiguous_bf16=isinstance(weight, (HostUvaBuffer, SharedUvaBuffer))
+            and weight.tensor.dtype == torch.bfloat16,
         )
 
     def gather_rows(self, hashes):
@@ -726,7 +783,7 @@ class FlashEngram(nn.Module):
             or projections[0].stride() != ((self.hc_mult + 1) * self.hidden_size, 1)
         ):
             return None
-        from .engram_ops import fused_norm_dot_gates
+        from vllm_ascend.ops.triton.engram_gate import fused_norm_dot_gates
 
         return fused_norm_dot_gates(
             projections[0], hidden, self._decode_gate_key_gamma, self._decode_gate_query_gamma, *self._decode_gate_eps
@@ -782,6 +839,9 @@ class FlashEngram(nn.Module):
             and self._lookup_gamma is not None
             and self._lookup_gamma.device == hidden.device
         )
+        if use_fused:
+            from vllm_ascend.ops.triton import engram_gate
+
         gamma = (
             self._lookup_gamma
             if use_fused
@@ -811,7 +871,7 @@ class FlashEngram(nn.Module):
             else _engram_inverse_rms(x, gamma[0], eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         )
         if use_lookup_kernel and (inverse is None or (inverse.dtype == torch.float32 and inverse.is_contiguous())):
-            from .engram_prefill import apply_lookup_norm
+            from vllm_ascend.ops.triton.engram_lookup import apply_lookup_norm
 
             x = apply_lookup_norm(x, gamma, hidden.dtype, eps, inverse=inverse)
         else:
@@ -838,11 +898,9 @@ class FlashEngram(nn.Module):
 
         # Match CANN reductions for the two full Prefill scheduling buckets.
         if use_fused and x.shape[0] in (2048, 4096) and self._key_gamma is not None:
-            from .engram_prefill import engram_gate_residual, gate_dot, gate_value_inverse
-
             dots = tuple(
-                gate_dot(
-                    packed_keys[channel] if packed_projection else self._project(projection, x),
+                engram_gate.gate_dot(
+                    self._project(projection, x),
                     hidden,
                     self._key_gamma[channel],
                     self._query_gamma[channel],
@@ -851,10 +909,9 @@ class FlashEngram(nn.Module):
                 )
                 for channel, projection in enumerate(self.key_projs)
             )
-            if not packed_projection:
-                value = self._project(self.value_proj, x)
-            inverse = gate_value_inverse(value, eps)
-            return engram_gate_residual(
+            value = self._project(self.value_proj, x)
+            inverse = engram_gate.gate_value_inverse(value, eps)
+            return engram_gate.engram_gate_residual(
                 hidden,
                 hashes,
                 dots,
@@ -866,14 +923,12 @@ class FlashEngram(nn.Module):
             )
 
         if use_batched_norm:
-            from .engram_prefill import engram_batched_dots
-
             keys = (
                 tuple(packed_keys)
                 if packed_projection
                 else tuple(self._project(projection, x) for projection in self.key_projs)
             )
-            dots = engram_batched_dots(keys, hidden, self._key_gamma, self._query_gamma)
+            dots = engram_gate.engram_batched_dots(keys, hidden, self._key_gamma, self._query_gamma)
         else:
             dots = []
             for channel, projection in enumerate(self.key_projs):
@@ -892,9 +947,7 @@ class FlashEngram(nn.Module):
                     and key_norm.weight.is_contiguous()
                     and query_norm.weight.is_contiguous()
                 ):
-                    from .engram_prefill import engram_normalized_dot
-
-                    dot = engram_normalized_dot(key, query, key_norm.weight, query_norm.weight)
+                    dot = engram_gate.engram_normalized_dot(key, query, key_norm.weight, query_norm.weight)
                 else:
                     dot = (key_norm(key) * query_norm(query)).sum(-1)
                 dots.append(dot)
@@ -906,10 +959,8 @@ class FlashEngram(nn.Module):
             use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 512 <= value.shape[0] <= 4096
         )
         if contiguous_value_norm and simple_dots:
-            from .engram_prefill import engram_gate_residual, engram_value_inverse
-
-            inverse = engram_value_inverse(value, eps)
-            return engram_gate_residual(
+            inverse = engram_gate.engram_value_inverse(value, eps)
+            return engram_gate.engram_gate_residual(
                 hidden,
                 hashes,
                 dots,
@@ -921,22 +972,18 @@ class FlashEngram(nn.Module):
             )
 
         if use_fused:
-            from .engram_prefill import engram_gate_epilogue, engram_gates, engram_residual
-
             if simple_dots:
-                gate = engram_gates(dots, gate_scale)
+                gate = engram_gate.engram_gates(dots, gate_scale)
             else:
                 gate = hidden.new_empty((hidden.shape[0], self.hc_mult))
                 for channel, dot in enumerate(dots):
-                    engram_gate_epilogue(dot, gate, channel, gate_scale)
+                    engram_gate.engram_gate_epilogue(dot, gate, channel, gate_scale)
         else:
             scaled = [dot * gate_scale for dot in dots]
             gate = torch.stack([(g.abs().clamp_min(1e-6).sqrt() * g.sign()).sigmoid() for g in scaled], dim=1)
         if contiguous_value_norm:
-            from .engram_prefill import engram_value_inverse
-
-            inverse = engram_value_inverse(value, eps)
-            return engram_residual(
+            inverse = engram_gate.engram_value_inverse(value, eps)
+            return engram_gate.engram_residual(
                 hidden,
                 hashes,
                 gate,
@@ -948,7 +995,7 @@ class FlashEngram(nn.Module):
         value = value.float()
         if use_fused:
             signal = self._pre_gamma * value * (value.square().mean(-1, keepdim=True) + eps).rsqrt()
-            return engram_residual(hidden, hashes, gate, self._residual_scales, signal)
+            return engram_gate.engram_residual(hidden, hashes, gate, self._residual_scales, signal)
         gamma = self.unified_pre_gamma.float()
         inverse = _engram_inverse_rms(value, gamma, eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         signal = gamma * value * inverse
@@ -957,67 +1004,35 @@ class FlashEngram(nn.Module):
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
     def _forward_decode(self, hidden, hashes, embedding_rows=None):
-        native_norm = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
+        from vllm_ascend.ops.triton.engram_gate import fused_norm_dot_gate, fused_residual
+        from vllm_ascend.ops.triton.engram_lookup import fused_lookup_norm
+
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps
-        if native_norm:
-            if self._decode_pack_constants is None:
-                # Parameters are immutable after checkpoint loading. Capture
-                # stable tensors instead of rebuilding them on every replay.
-                self._decode_pack_constants = (
-                    torch.stack([norm.weight for norm in self.lookup_per_head_norms]).float(),
-                    torch.stack(list(self.unified_per_hc_scales)).float(),
-                    self.unified_pre_gamma.detach().float(),
-                )
-            gamma, packed_scales, unified_gamma = self._decode_pack_constants
-        else:
-            gamma = torch.stack([norm.weight for norm in self.lookup_per_head_norms]).float()
-            packed_scales = None
+        if self._decode_pack_constants is None:
+            # Graph replays consume the same checkpoint-derived tensors.
+            self._decode_pack_constants = (
+                torch.stack([norm.weight for norm in self.lookup_per_head_norms]).float(),
+                torch.stack(list(self.unified_per_hc_scales)).float(),
+                self.unified_pre_gamma.detach().float(),
+            )
+        gamma, scales, unified_gamma = self._decode_pack_constants
         local = self.multi_head_embedding
         local_hashes = hashes[:, local.head_start : local.head_end]
-        if native_norm:
-            from .engram_ops import fused_lookup_norm, fused_norm_dot_gate
-
-            x = fused_lookup_norm(rows, local_hashes, gamma, eps, hidden.dtype).flatten(1)
-        else:
-            x = rows.masked_fill(local_hashes.unsqueeze(-1) < 0, 0)
-            inverse = _engram_inverse_rms(
-                x, gamma[0], eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name
-            )
-            x = (x * inverse * gamma).to(hidden.dtype).flatten(1)
-        packed_projections = self._project_decode_kv(x) if native_norm else None
-        gate = self._project_decode_gates(packed_projections, hidden) if native_norm else None
+        x = fused_lookup_norm(rows, local_hashes, gamma, eps, hidden.dtype).flatten(1)
+        packed_projections = self._project_decode_kv(x)
+        gate = self._project_decode_gates(packed_projections, hidden)
         if gate is None:
             gates = []
-            for channel in range(self.hc_mult):
-                key = (
-                    packed_projections[channel]
-                    if packed_projections is not None
-                    else self._project(self.key_projs[channel], x)
+            for channel, projection in enumerate(self.key_projs):
+                key = packed_projections[channel] if packed_projections is not None else self._project(projection, x)
+                gates.append(
+                    fused_norm_dot_gate(key, hidden[:, channel], self.norm_key[channel], self.norm_query[channel])
                 )
-                if native_norm:
-                    gate = fused_norm_dot_gate(
-                        key,
-                        hidden[:, channel],
-                        self.norm_key[channel],
-                        self.norm_query[channel],
-                    )
-                else:
-                    norm_key = self.norm_key[channel](key)
-                    norm_query = self.norm_query[channel](hidden[:, channel])
-                    gate = (norm_key * norm_query).sum(-1) * self.hidden_size**-0.5
-                    gate = (gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid()
-                gates.append(gate)
             gate = torch.stack(gates, dim=1)
         value = packed_projections[-1] if packed_projections is not None else self._project(self.value_proj, x)
         value = value.float()
-        gamma = unified_gamma if native_norm else self.unified_pre_gamma.float()
-        inverse = _engram_inverse_rms(value, gamma, eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
-        scales = packed_scales if packed_scales is not None else torch.stack(list(self.unified_per_hc_scales)).float()
-        if native_norm:
-            from .engram_ops import fused_residual
-
-            return fused_residual(hidden, value, gamma, inverse, gate, scales, hashes)
-        signal = gamma * value * inverse
-        result = ((gate.float().unsqueeze(-1) + scales) * signal.unsqueeze(1)).to(hidden.dtype)
-        return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
+        inverse = _engram_inverse_rms(
+            value, unified_gamma, eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name
+        )
+        return fused_residual(hidden, value, unified_gamma, inverse, gate, scales, hashes)

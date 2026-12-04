@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash model state."""
 
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -15,6 +18,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
+from vllm_ascend.ops.triton.engram_lookup import pack_engram_row_hashes, scatter_engram_rows
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -452,6 +456,204 @@ class FlashAclGraphManager(ModelAclGraphManager):
 logger = init_logger_ascend(__name__)
 
 
+NUM_LAYERS = 4
+METADATA_FIELDS = 4
+
+
+@lru_cache(maxsize=1)
+def _lookup_library():
+    """Retain one library handle for this worker process; CDLL calls release the GIL."""
+    try:
+        library = ctypes.CDLL(str(Path(__file__).with_name("engram_row_lookup_cpu.so")))
+        fn = library.hy4_engram_rows
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_void_p,
+            *([ctypes.c_int64] * 5),
+        ]
+        fn.restype = ctypes.c_int
+        return library, fn
+    except (OSError, AttributeError) as exc:
+        graph_logger.warning_once("HYV4 row preparation native library unavailable; retaining original path: %s", exc)
+        return None
+
+
+class _RowWorkspace:
+    def __init__(self, hashes, rows, embeddings, capacity, signature):
+        self.signature = signature
+        self.capacity = capacity
+        layers, _, heads = hashes.shape
+        _, local_heads, dim = rows[0].shape
+        self.hash_host = torch.empty(layers * capacity * heads, dtype=torch.int32, pin_memory=True)
+        self.hash_device = torch.empty_like(self.hash_host, device=hashes.device)
+        size = layers * capacity * local_heads * dim
+        self.row_host = torch.empty(size, dtype=torch.bfloat16, pin_memory=True)
+        self.row_device = torch.empty(size, dtype=torch.bfloat16, device=hashes.device)
+        self.weights = tuple(e.embedding.weight for e in embeddings)
+        self.pointers = (ctypes.c_void_p * layers)(*(w.data_ptr() for w in self.weights))
+        self.metadata = (ctypes.c_int64 * (layers * METADATA_FIELDS))(
+            *(value for e in embeddings for value in (e.head_start, e.head_end, e.vocab_start, e.vocab_end))
+        )
+        self.download = torch.npu.Event()
+        self.consumed = torch.npu.Event()
+        self.pending = False
+
+
+def _lookup_engram_rows(fn, args):
+    """CPU-only task: CDLL releases the GIL; pointers are owned by the ticket."""
+    result = fn(*args)
+    if result:
+        raise RuntimeError(f"Engram native row lookup contract failed: {result}")
+
+
+def _lookup_engram_rows_after_download(download, fn, args):
+    # Wait for this batch's D2H on the worker, while the caller builds CPU
+    # metadata. The ticket retains pinned buffers until this task is joined.
+    # All copies, kernels, and consumed-event recording stay on the caller.
+    download.synchronize()
+    _lookup_engram_rows(fn, args)
+
+
+class _PendingEngramRows:
+    def __init__(self, future, workspace, rows, row_count, shape):
+        self.future = future
+        self.workspace = workspace
+        self.rows = rows
+        self.row_count = row_count
+        self.shape = shape
+
+    def wait(self):
+        self.future.result()
+
+    def finish(self):
+        self.wait()
+        workspace = self.workspace
+        host_rows = workspace.row_host[: self.row_count]
+        device_rows = workspace.row_device[: self.row_count].view(NUM_LAYERS, *self.shape)
+        device_rows.copy_(host_rows.view(NUM_LAYERS, *self.shape), non_blocking=True)
+        if not scatter_engram_rows(device_rows, self.rows):
+            raise RuntimeError("Validated Engram row scatter unexpectedly declined")
+        workspace.consumed.record(torch.npu.current_stream(device_rows.device))
+        workspace.pending = True
+
+
+def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor=None):
+    """Return False on fallback, True when complete, or a task to finish on the caller stream."""
+    embeddings = state._engram_embeddings
+    if (
+        len(rows) != NUM_LAYERS
+        or len(embeddings) != NUM_LAYERS
+        or hashes.ndim != 3
+        or hashes.shape[0] != NUM_LAYERS
+        or hashes.dtype != torch.int32
+        or hashes.device.type != "npu"
+    ):
+        return False
+    tokens, heads = hashes.shape[1:]
+    shape = tuple(rows[0].shape)
+    if len(shape) != 3 or shape[0] != tokens:
+        return False
+    for embedding, out in zip(embeddings, rows, strict=True):
+        weight = embedding.embedding.weight
+        if (
+            tuple(out.shape) != shape
+            or out.dtype != torch.float32
+            or out.device != hashes.device
+            or weight.device.type != "cpu"
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or weight.ndim != 2
+            or embedding.fp8
+            or embedding.dim != shape[2]
+            or weight.shape[1] != shape[2]
+            or embedding.head_start < 0
+            or embedding.head_end > heads
+            or embedding.head_end - embedding.head_start != shape[1]
+            or embedding.vocab_end <= embedding.vocab_start
+            or weight.shape[0] < embedding.vocab_end - embedding.vocab_start
+        ):
+            return False
+    if packed_hashes is not None and (
+        packed_hashes.shape != hashes.shape
+        or packed_hashes.dtype != hashes.dtype
+        or packed_hashes.device != hashes.device
+        or not packed_hashes.is_contiguous()
+    ):
+        raise ValueError("Invalid packed Engram hash staging view")
+    library = _lookup_library()
+    if library is None:
+        return False
+    fn = library[1]
+    if tokens == 0:
+        return True
+    signature = (
+        heads,
+        shape[1:],
+        hashes.device,
+        tuple(
+            (
+                e.embedding.weight.data_ptr(),
+                tuple(e.embedding.weight.shape),
+                e.head_start,
+                e.head_end,
+                e.vocab_start,
+                e.vocab_end,
+                e.dim,
+            )
+            for e in embeddings
+        ),
+    )
+    workspace = getattr(state, "_engram_row_workspace", None)
+    if workspace is None or workspace.signature != signature or workspace.capacity < tokens:
+        if workspace is not None and workspace.pending:
+            workspace.consumed.synchronize()
+        capacity = max(tokens, state._graph_hashes.shape[1])
+        workspace = state._engram_row_workspace = _RowWorkspace(hashes, rows, embeddings, capacity, signature)
+    if workspace.pending:
+        # CPU pinned buffers cannot be overwritten while the previous H2D reads them.
+        workspace.consumed.synchronize()
+        workspace.pending = False
+    stream = torch.npu.current_stream(hashes.device)
+    count = hashes.numel()
+    host_hashes = workspace.hash_host[:count].view(hashes.shape)
+    source = packed_hashes
+    if source is None:
+        source = workspace.hash_device[:count].view(hashes.shape)
+        pack_engram_row_hashes(hashes, source)
+    host_hashes.copy_(source, non_blocking=True)
+    workspace.download.record(stream)
+    row_count = NUM_LAYERS * tokens * shape[1] * shape[2]
+    host_rows = workspace.row_host[:row_count]
+    args = (
+        host_hashes.data_ptr(),
+        workspace.pointers,
+        workspace.metadata,
+        host_rows.data_ptr(),
+        NUM_LAYERS,
+        tokens,
+        heads,
+        shape[1],
+        shape[2],
+    )
+    if executor is not None:
+        future = executor.submit(_lookup_engram_rows_after_download, workspace.download, fn, args)
+        return _PendingEngramRows(future, workspace, rows, row_count, shape)
+    workspace.download.synchronize()  # Synchronous fallback retains its original dependency.
+    _lookup_engram_rows(fn, args)
+    device_rows = workspace.row_device[:row_count].view(NUM_LAYERS, *shape)
+    device_rows.copy_(host_rows.view(NUM_LAYERS, *shape), non_blocking=True)
+    if not scatter_engram_rows(device_rows, rows):
+        raise RuntimeError("Validated Engram row scatter unexpectedly declined")
+    workspace.consumed.record(stream)
+    workspace.pending = True
+    graph_logger.info_once(
+        "HYV4 Engram row preparation: pinned buffers, native CPU batch lookup and fused scatter enabled"
+    )
+    return True
+
+
 class FlashModelState(AscendModelState):
     aclgraph_manager_cls = FlashAclGraphManager
 
@@ -855,8 +1057,6 @@ class FlashModelState(AscendModelState):
 
     def _prepare_engram_rows(self, hashes, rows, *, packed_hashes=None):
         if self._decode_optimizations:
-            from .engram_ops import try_prepare_engram_rows
-
             executor = self._engram_lookup_executor if getattr(self, "_engram_defer_lookup", False) else None
             result = try_prepare_engram_rows(self, hashes, rows, packed_hashes, executor=executor)
             if result:
@@ -891,8 +1091,6 @@ class FlashModelState(AscendModelState):
             device_rows = torch.stack(host_rows).to(hashes.device)
             fused_rows = False
             if self._decode_optimizations:
-                from .engram_ops import scatter_engram_rows
-
                 fused_rows = scatter_engram_rows(device_rows, rows)
             if not fused_rows:
                 for output, layer_rows in zip(rows, device_rows, strict=True):

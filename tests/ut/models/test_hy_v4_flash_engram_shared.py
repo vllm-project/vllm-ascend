@@ -6,8 +6,8 @@ import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41.engram import npu
+from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
 from vllm_ascend.models.hy_v4_flash import engram
-from vllm_ascend.models.hy_v4_flash import engram_ops as engram_ops
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def shared_embedding(monkeypatch):
     monkeypatch.setattr(engram, "get_dp_group", lambda: group)
     monkeypatch.setattr(engram, "in_the_same_node_as", lambda _: [True, True])
     monkeypatch.setattr(npu, "SharedUvaBuffer", SharedBuffer)
-    monkeypatch.setattr(engram_ops, "PageableEngramBuffer", SharedBuffer)
+    monkeypatch.setattr(engram, "PageableEngramBuffer", SharedBuffer)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
     original = engram.FlashEmbedding._allocate_storage
 
@@ -182,13 +182,40 @@ def test_shared_storage_follows_mapping_requirements(shared_embedding, monkeypat
     calls = []
 
     class Buffer:
-        def __init__(self, shape, dtype, *args):
-            calls.append("uva" if len(args) == 2 else "pageable")
+        def __init__(self, shape, dtype, group):
+            calls.append("pageable")
             self.tensor = torch.empty(shape, dtype=dtype)
             self.shm = SimpleNamespace(name="route-test")
 
-    monkeypatch.setattr(npu, "SharedUvaBuffer", Buffer)
-    monkeypatch.setattr(engram_ops, "PageableEngramBuffer", Buffer)
+    def device_pointer(host, out, flags):
+        out._obj.value = host.value
+        return 0
+
+    library = SimpleNamespace(
+        aclrtHostRegisterV2=lambda *args: 0,
+        aclrtHostGetDevicePointer=device_pointer,
+        aclrtHostUnregister=lambda *args: 0,
+    )
+    monkeypatch.setattr(npu, "_host_library", lambda: library)
+    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(npu.dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *args, **kwargs: None)
+
+    def mapped_buffer(shape, dtype, device, group, buffer_name, module):
+        assert group is shared_embedding and device.type == "npu"
+        assert buffer_name == "_host_weight" and module is embedding
+        calls.append("uva")
+        # Use the real V4.1 allocation and ownership code with a CPU pointer table.
+        return SharedUvaBuffer(shape, dtype, "cpu", group, buffer_name, module)
+
+    monkeypatch.setattr(npu, "SharedUvaBuffer", mapped_buffer)
+    monkeypatch.setattr(engram, "PageableEngramBuffer", Buffer)
     embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped)
     embedding.load_weight("weight", torch.zeros(7, 2, dtype=torch.bfloat16))
     assert calls == ["uva" if mapped else "pageable"]
+    if mapped:
+        ptrs = embedding._host_buffers["weight"].ptrs
+        assert dict(embedding.named_buffers())["_host_weight_ptrs"] is ptrs
+        assert "_host_weight_ptrs" not in embedding.state_dict()
+        embedding.close_host_offload()
+        assert "_host_weight_ptrs" not in dict(embedding.named_buffers())

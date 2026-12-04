@@ -103,7 +103,7 @@ def test_download_dependency_runs_off_caller_and_precedes_lookup():
             calls.append("download_complete")
 
     worker = definition(
-        "engram_ops.py",
+        "model_state.py",
         ["_lookup_engram_rows_after_download"],
         {
             "_lookup_engram_rows": lambda fn, args: calls.append(("lookup", args)),
@@ -125,7 +125,7 @@ def test_download_failure_does_not_read_host_hashes():
             raise RuntimeError("D2H failed")
 
     worker = definition(
-        "engram_ops.py",
+        "model_state.py",
         ["_lookup_engram_rows_after_download"],
         {
             "_lookup_engram_rows": lambda *a: pytest.fail("read before successful download"),
