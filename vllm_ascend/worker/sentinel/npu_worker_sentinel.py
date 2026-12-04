@@ -35,6 +35,7 @@ from vllm_ascend.ascend_forward_context import (
     select_moe_comm_method,
     use_cann_megamoe,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
@@ -42,6 +43,7 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     densify_routing_tables,
     reload_experts_from_disk,
     validate_expert_checkpoint_layout,
+    validate_expert_reload_methods,
 )
 
 if TYPE_CHECKING:
@@ -181,7 +183,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         torch.npu.synchronize()
 
     def _validate_scale_down_preconditions(self) -> None:
-        """Validate scale-down support before changing recovery state."""
+        """Validate scale-down support before the worker starts recovery."""
+        if is_950():
+            # TODO: Enable A5 scale-down once CANN supports rank masks and the shared MegaMoE buffer owner is bound.
+            raise ValueError("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
+
         config = self.worker.vllm_config
         model_runner = self.worker.model_runner
         eplb_config = self.worker.parallel_config.eplb_config
@@ -211,9 +217,14 @@ class WorkerSentinel(GPUWorkerSentinel):
                     "Please upgrade the CANN/torch_npu version."
                 )
 
-        self._get_drafter_reload_info()
+        drafter_info = self._get_drafter_reload_info()
+        target_model = self._eplb_model_state().model
+        validate_expert_reload_methods(target_model.moe_layers)
+        if drafter_info is not None:
+            draft_state, _, _ = drafter_info
+            validate_expert_reload_methods(draft_state.model.moe_layers)
         validate_expert_checkpoint_layout(
-            self._eplb_model_state().model,
+            target_model,
             config.model_config,
             config.load_config,
         )

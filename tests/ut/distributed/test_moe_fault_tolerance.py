@@ -21,11 +21,11 @@ from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel
 class FakeSymmBuffer:
     def __init__(self):
         self.ep_world_size = 4
-        self.mask_buffer = None
+        self.mask_buffer: torch.Tensor
         self.ccl = torch.ones(32, dtype=torch.uint8)
 
     def clean_mask_buffer(self):
-        if self.mask_buffer is None:
+        if not hasattr(self, "mask_buffer"):
             self.mask_buffer = torch.zeros(self.ep_world_size, dtype=torch.int32)
         else:
             self.mask_buffer.zero_()
@@ -47,6 +47,7 @@ def test_mega_moe_warmup_binds_mask_before_first_operator_call():
     comm.get_symm_buffer_for_mega_moe = Mock(return_value=buffer)
     group = SimpleNamespace(ranks=list(range(4)), device_group=object())
     with (
+        patch.object(moe_comm_method, "is_950", return_value=False),
         patch.object(moe_comm_method, "get_mc2_group", return_value=group),
         patch.object(moe_comm_method, "get_ep_group", return_value=group),
         patch.object(moe_comm_method, "get_ep_all2all_manager", return_value=manager),

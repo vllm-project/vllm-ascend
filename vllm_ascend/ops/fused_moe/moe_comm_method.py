@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -405,8 +406,9 @@ class FusedMC2CommImpl(MoECommMethod):
     ):
         params = self.mega_moe_buffer_params(dispatch_quant_mode, dispatch_quant_out_dtype)
         mc2_group = get_mc2_group()
-        fault_tolerance_enabled = self.token_dispatcher.fault_tolerance_enabled
-        if fault_tolerance_enabled and mc2_group.ranks != get_ep_group().ranks:
+        # A5 has no MegaMoe rank mask and fault-tolerant scale-down is blocked.
+        rank_mask_enabled = self.token_dispatcher.fault_tolerance_enabled and not is_950()
+        if rank_mask_enabled and mc2_group.ranks != get_ep_group().ranks:
             raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
         buffer = self.get_symm_buffer_for_mega_moe(
             mc2_group.device_group,
@@ -415,7 +417,7 @@ class FusedMC2CommImpl(MoECommMethod):
             params.pop("num_topk"),
             **params,
         )
-        if fault_tolerance_enabled:
+        if rank_mask_enabled:
             try:
                 get_ep_all2all_manager().bind_mega_moe_buffer(buffer)
             except Exception:
