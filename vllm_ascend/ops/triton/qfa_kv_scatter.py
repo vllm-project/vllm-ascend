@@ -15,12 +15,16 @@ def _is_pow2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
+# The PA_NZ fragment lane width (bytes) the packet cache and these kernels share.
+_LANE_BYTES = 32
+
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def _scatter_kv_payload_kernel(
-    source,
-    cache,
-    block_ids,
-    pos_ids,
+    source_ptr,
+    cache_ptr,
+    block_ids_ptr,
+    pos_ids_ptr,
     num_tokens,
     num_heads: tl.constexpr,
     num_frags: tl.constexpr,
@@ -31,18 +35,18 @@ def _scatter_kv_payload_kernel(
     block_index_stride: tl.constexpr,
     pos_index_stride: tl.constexpr,
 ):
-    # One program moves one (token, head) payload: num_frags lanes of 32
-    # bytes. Source bytes are contiguous; the destination breaks into
-    # num_frags fragments of 32 bytes at frag_stride apart.
+    # One program moves one (token, head) payload: num_frags lanes of
+    # _LANE_BYTES. Source bytes are contiguous; the destination breaks into
+    # num_frags fragments at frag_stride apart.
     pid = tl.program_id(0)
     token = pid // num_heads
     head = pid % num_heads
     frag_offs = tl.arange(0, num_frags)
-    lane_offs = tl.arange(0, 32)
-    block = tl.load(block_ids + token * block_index_stride).to(tl.int64)
-    pos = tl.load(pos_ids + token * pos_index_stride).to(tl.int64)
-    src_offs = (token * num_heads + head) * (num_frags * 32) + frag_offs[:, None] * 32 + lane_offs[None, :]
-    value = tl.load(source + src_offs)
+    lane_offs = tl.arange(0, _LANE_BYTES)
+    block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
+    pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
+    src_offs = (token * num_heads + head) * (num_frags * _LANE_BYTES) + frag_offs[:, None] * _LANE_BYTES + lane_offs[None, :]
+    value = tl.load(source_ptr + src_offs)
     dst_offs = (
         block * block_stride
         + head.to(tl.int64) * head_stride
@@ -50,15 +54,15 @@ def _scatter_kv_payload_kernel(
         + frag_offs[:, None].to(tl.int64) * frag_stride
         + lane_offs[None, :]
     )
-    tl.store(cache + dst_offs, value)
+    tl.store(cache_ptr + dst_offs, value)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
 def _scatter_k_descale_kernel(
-    source,
-    cache,
-    block_ids,
-    pos_ids,
+    source_ptr,
+    cache_ptr,
+    block_ids_ptr,
+    pos_ids_ptr,
     num_tokens,
     num_heads: tl.constexpr,
     block_stride: tl.constexpr,
@@ -71,11 +75,11 @@ def _scatter_k_descale_kernel(
     # (blocks, N, Bs).
     token = tl.program_id(0)
     head_offs = tl.arange(0, num_heads)
-    block = tl.load(block_ids + token * block_index_stride).to(tl.int64)
-    pos = tl.load(pos_ids + token * pos_index_stride).to(tl.int64)
-    value = tl.load(source + token * num_heads + head_offs)
+    block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
+    pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
+    value = tl.load(source_ptr + token * num_heads + head_offs)
     dst_offs = block * block_stride + head_offs.to(tl.int64) * head_stride + pos * pos_stride
-    tl.store(cache + dst_offs, value)
+    tl.store(cache_ptr + dst_offs, value)
 
 
 def scatter_kv_payload(
