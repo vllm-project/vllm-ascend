@@ -42,13 +42,15 @@ for the complete support matrix and the
 configuration.
 
 Deployment examples include DSpark speculative decoding and
-`FULL_DECODE_ONLY` ACL Graph. The following table summarizes the
-hardware-specific configurations.
+`FULL_DECODE_ONLY` ACL Graph. For the optional combination of adaptive
+verification and DSpark draft graph execution, see the
+[A3 colocated configuration](#511-dspark-adaptive-verification-with-acl-graph).
+The following table summarizes the hardware-specific configurations.
 
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
 | --- | --- | --- | --- |
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Four nodes: Prefill DP4/TP4 and Decode DP8/TP2; optional Mooncake pooling. |
-| A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
+| A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes, DP16/TP1 per role; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
 | 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache pooling. |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
@@ -341,6 +343,57 @@ vLLM Ascend revision.
         communication optimizations
         used by this configuration. `enable_cpu_binding` pins worker processes to
         CPUs, while `enable_npugraph_ex` enables the enhanced ACL Graph path.
+
+#### 5.1.1 DSpark Adaptive Verification with ACL Graph
+
+Adaptive verification uses the DSpark confidence head to choose how many draft
+tokens the target model verifies for each request at each decode step. It is
+opt-in and requires Model Runner V2, a checkpoint with a DSpark confidence head,
+and full decode ACL Graphs on the target. Set both
+`--prefill-context-parallel-size` and `--decode-context-parallel-size` to `1`
+(the defaults). Startup rejects adaptive verification if either size exceeds
+`1`, including on the Prefill node in the A2 W4A8 PD example with PCP4.
+See the [adaptive verification guide](../../user_guide/feature_guide/speculative_decoding.md#adaptive-verification)
+and [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137).
+
+For this A3 example, follow [Source Code Installation](#42-source-code-installation)
+and select a vLLM Ascend revision that includes
+[PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137), together with
+the upstream vLLM commit recorded at that revision. The `v0.32.0rc1-a3` image
+from Section 4.1 does not support this configuration: its V4.1 attention
+backend only declares `UNIFORM_BATCH` graph support, so adaptive verification
+fails the variable-length decode graph check at startup.
+
+Start from the A3 colocated serving command above with this source build,
+`VLLM_USE_V2_MODEL_RUNNER=1`, and a compatible checkpoint. The
+[A3 evaluation](#81-a3-dspark-draft-graph-evaluation) used W8A8 weights. Replace
+only `--compilation-config` and `--speculative-config` with the following block.
+Keep the trailing `\` on its closing line so that `--async-scheduling`,
+`--no-swa-bounded-replay`, `--engram-config`, and `--additional-config` remain
+part of the same `vllm serve` command.
+
+```shell
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--speculative-config '{
+    "method":"dspark",
+    "num_speculative_tokens":5,
+    "enable_adaptive_verification":true,
+    "enforce_eager":false
+}' \
+```
+
+`FULL_DECODE_ONLY` enables target graph replay for eligible decode batches,
+including batches with different verification lengths across requests.
+Leave the top-level `--enforce-eager` flag unset to keep these target graphs.
+`enforce_eager` inside `--speculative-config` controls the draft model. Set it
+to `false` to allow FULL draft graph replay for eligible batches, or `true`
+to run the draft model eagerly while retaining target decode graphs and
+adaptive verification.
+
+With the optimization in [PR #23110](https://github.com/vllm-project/vllm-ascend/pull/23110),
+the draft graph path avoids a redundant attention metadata build before
+eligible V4.1 FULL draft replays without context parallelism. Use a build
+that includes that change to get the optimization with the same serving flags.
 
 ### 5.2 1P1D PD Disaggregated Deployment
 
@@ -896,10 +949,8 @@ vLLM Ascend revision.
 === "A3 series"
 
     This example uses W4A8 weights and model runner V2 on two Atlas 800 A3
-    servers. The Prefill node runs DP4/PCP4/TP1, and the Decode node runs
-    DP16/TP1. Both layouts consume all 16 logical devices on their respective
-    servers. Mooncake transfers KV cache from the Prefill engines to the Decode
-    engines.
+    servers. Both nodes run DP16/PCP1/TP1, with one DP rank per logical device.
+    Mooncake transfers KV cache from the Prefill engines to the Decode engines.
 
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
@@ -1129,16 +1180,16 @@ vLLM Ascend revision.
         }'
     ```
 
-    Start four DP4/PCP4/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
+    Start sixteen DP16/PCP1/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
 
     ```shell
     PREFILL_NODE_IP="<PREFILL_NODE_IP>"
 
     python launch_online_dp.py \
-        --dp-size 4 \
+        --dp-size 16 \
         --tp-size 1 \
-        --pcp-size 4 \
-        --dp-size-local 4 \
+        --pcp-size 1 \
+        --dp-size-local 16 \
         --dp-rank-start 0 \
         --dp-address "$PREFILL_NODE_IP" \
         --dp-rpc-port 12321 \
@@ -1240,13 +1291,35 @@ vLLM Ascend revision.
 
     #### 5.2.1.4 Deploy the PD Proxy
 
-    After all Prefill and Decode engines are ready, deploy the proxy as described
-    in [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
-    Configure the proxy with Prefill endpoints `<PREFILL_NODE_IP>:7100` through
-    `<PREFILL_NODE_IP>:7103` and Decode endpoints `<DECODE_NODE_IP>:7100` through
-    `<DECODE_NODE_IP>:7115`. Add `--workers 4` to the proxy command to run four
-    proxy worker processes with shared scheduling state. This does not change
-    the number of Prefill or Decode engines.
+    After all Prefill and Decode engines are ready, run the following command
+    in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
+    the actual node IP addresses. This deployment uses the non-layerwise proxy
+    with sixteen endpoints on each node:
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host "$P_IP" \
+        --port 1999 \
+        --workers 4 \
+        --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+        --prefiller-ports {7100..7115} \
+        --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+                        "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+                        "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+                        "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+        --decoder-ports {7100..7115}
+    ```
+
+    `--workers 4` starts four proxy worker processes with shared scheduling
+    state. This does not change the number of Prefill or Decode engines.
+    For more details, see
+    [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
 
     #### 5.2.1.5 Key Parameter Descriptions
 
@@ -1276,16 +1349,15 @@ vLLM Ascend revision.
         See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
     - `--data-parallel-size`, `--prefill-context-parallel-size`, and
-      `--tensor-parallel-size` define DP4/PCP4/TP1 on Prefill and DP16/PCP1/TP1
-      on Decode. Their product is 16 on each node. The launcher assigns four
-      devices to each Prefill rank and one device to each Decode rank.
-    - `--swa-bounded-replay` enables SWA bounded replay on Prefill together with
-      PCP4; Prefill still uses `--enforce-eager`.
+      `--tensor-parallel-size` define DP16/PCP1/TP1 on both nodes. The launcher
+      assigns one logical device to each DP rank.
+    - Prefill uses `--swa-bounded-replay` to enable SWA bounded replay and
+      `--enforce-eager` to run the target model in eager mode.
     - `--data-parallel-address` and `--data-parallel-rpc-port` coordinate DP ranks
       within one role. Prefill and Decode use their respective node IPs; port
       `12321` can be reused because the roles run on different hosts.
-    - `--vllm-start-port 7100` assigns API ports `7100-7103` on Prefill and
-      `7100-7115` on Decode. These endpoints must be reachable by the PD proxy.
+    - `--vllm-start-port 7100` assigns API ports `7100-7115` on each node.
+      These endpoints must be reachable by the PD proxy.
     - Both roles use `--max-model-len 1048576`. Prefill uses
       `--max-num-batched-tokens 8192` and `--max-num-seqs 16` to favor prompt
       throughput, while Decode uses `432` and `72` respectively to limit the
@@ -1684,9 +1756,7 @@ Select the tab for the target hardware.
     `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
     stores reusable prefixes; Decode receives KV from Prefill. Set
     `use_layerwise: true` in the Prefill `AscendStoreConnector` child and
-    `use_layerwise: false` in the Decode child. Set `use_layerwise: true` in
-    both `MooncakeConnectorV2` children to use layerwise push transfer with the
-    proxy shown in [Section 5.3.1.4](#5314-start-the-proxy-and-verify-pooling).
+    `use_layerwise: false` in the Decode child.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
     PD deployment. Prefill uses the same EPLB settings. Keep
@@ -1867,10 +1937,7 @@ Select the tab for the target hardware.
                     {
                         "kv_connector": "MooncakeConnectorV2",
                         "kv_role": "kv_consumer",
-                        "kv_port": 27010,
-                        "kv_connector_extra_config": {
-                            "use_layerwise": true
-                        }
+                        "kv_port": 27010
                     },
                     {
                         "kv_connector": "AscendStoreConnector",
@@ -1978,10 +2045,7 @@ Select the tab for the target hardware.
                     {
                         "kv_connector": "MooncakeConnectorV2",
                         "kv_role": "kv_producer",
-                        "kv_port": 26010,
-                        "kv_connector_extra_config": {
-                            "use_layerwise": true
-                        }
+                        "kv_port": 26010
                     },
                     {
                         "kv_connector": "AscendStoreConnector",
@@ -2006,24 +2070,41 @@ Select the tab for the target hardware.
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
-    the layerwise proxy in a separate terminal inside the Prefill node's 950DT
-    container. Set `P_IP` and `D_IP` to the corresponding server IPs. Decode must
-    be able to reach the proxy at `$P_IP:1999`.
+    the proxy inside the 950DT container in a separate terminal on a node that
+    can reach both servers. This proxy serves `MooncakeConnectorV2` in
+    non-layerwise pull mode. The command starts four proxy workers on port
+    `1999` and registers all eight API endpoints for each role.
 
     ```shell
     P_IP="<PREFILL_IP>"
     D_IP="<DECODE_IP>"
 
-    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
-        --host "$P_IP" \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 \
         --port 1999 \
+        --workers 4 \
         --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
         --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Verify the service using [Section 5.6](#56-service-verification).
+    Check `GET /health` on every backend API endpoint (`7100-7107` on each
+    node) before sending requests through the proxy. The proxy's
+    `/healthcheck` reports configured instance counts, not backend readiness.
+    Verify the proxy and model entry with:
+
+    ```shell
+    export SERVICE_URL="http://<PROXY_IP>:1999"
+
+    curl -sS -o /dev/null -w 'HTTP %{http_code}\n' "$SERVICE_URL/healthcheck"
+    curl -sS "$SERVICE_URL/v1/models"
+    ```
+
+    The health request should return `HTTP 200`, and the model list should
+    contain `dsv41`. Reuse `SERVICE_URL` for the text request in
+    [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
+
     Send a long prompt to populate the pool, then reuse its prefix with a
     different suffix. Local prefix caching is enabled in this recipe, so an
     HBM cache hit alone does not demonstrate Memcache reuse. For an external-pool
@@ -2062,11 +2143,10 @@ Select the tab for the target hardware.
     `MultiConnector`.
 
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
-    Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
+    Prefill DP16/PCP1/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.5`.
-    `MooncakeConnectorV2` uses its default non-layerwise pull mode; keep the
-    `AscendStoreConnector` child for pool access. Check connector port allocations
+    The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 
     Before starting vLLM, follow the
@@ -2120,6 +2200,20 @@ Select the tab for the target hardware.
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
+
+    For optional **SSD caching**, update or add the following settings
+    in `mmc-local-standalone.conf`:
+
+    ```ini
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path = <SSD_DEVICE_PATH>
+    ubsio.mem.size_in_gb = 50
+    ubsio.standalone.device_count = 1
+    ubsio.standalone.force_new_disk = true
+    ```
+
+    Replace `<SSD_DEVICE_PATH>` with the path to the dedicated block device for
+    SSD caching.
 
     `world_size` is the maximum number of LocalServices that can join the pool, not
     the DP size. Changing it after LocalServices connect requires restarting
@@ -2289,8 +2383,21 @@ Select the tab for the target hardware.
     ```
 
     Use the PCP-aware launcher from [Section 5.2.1.1](#5211-prepare-the-dp-launcher).
-    Start the four DP4/PCP4/TP1 Prefill engines with the launcher command from
-    [Section 5.2.1.2](#5212-start-the-prefill-node).
+    Start sixteen DP16/PCP1/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
+
+    ```shell
+    PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+
+    python launch_online_dp.py \
+        --dp-size 16 \
+        --tp-size 1 \
+        --pcp-size 1 \
+        --dp-size-local 16 \
+        --dp-rank-start 0 \
+        --dp-address "$PREFILL_NODE_IP" \
+        --dp-rpc-port 12321 \
+        --vllm-start-port 7100
+    ```
 
     ##### 5.3.2.3 Start the Decode Node with Pooling
 
@@ -2410,10 +2517,37 @@ Select the tab for the target hardware.
     PD proxy.
 
     Wait until both standalone Memcache processes report successful initialization
-    before starting the Decode engines. Then wait until every Decode engine reports
-    `Application startup complete` before starting Prefill. After every Prefill engine is ready, start the proxy with the
-    same endpoint mapping and `--workers 4` setting described in
-    [Section 5.2.1.4](#5214-deploy-the-pd-proxy).
+    before starting the engines.
+
+    After all Prefill and Decode engines are ready, run the following command
+    in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
+    the actual node IP addresses. This deployment uses the non-layerwise proxy
+    with sixteen endpoints on each node:
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host "$P_IP" \
+        --port 1999 \
+        --workers 4 \
+        --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+        --prefiller-ports {7100..7115} \
+        --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+                        "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+                        "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+                        "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+        --decoder-ports {7100..7115}
+    ```
+
+    `--workers 4` starts four proxy worker processes with shared scheduling
+    state. This does not change the number of Prefill or Decode engines.
+    For more details, see
+    [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
 
     Send a long prompt to populate the pool, then reuse its prefix with a
     different suffix. Check all Prefill ranks for increased
@@ -2861,7 +2995,7 @@ readiness. Reuse `SERVICE_URL` for the requests in [Section 6](#6-functional-ver
 
 ## 6 Functional Verification
 
-### 6.1 Text Request
+### 6.1 Text Request {: #61-text-request }
 
 Use `SERVICE_URL` from [Section 5.6](#56-service-verification). To set
 reasoning effort to an integer from 1 to 100, pass it through
@@ -2925,8 +3059,8 @@ deployments of DeepSeek-V4.1-Flash-1017.
 
 | Dataset | Hardware | Score | generation_kwargs |
 |---------|----------|-------|-------------------|
-| GPQA | A3 series | 89.9 | `temperature=1.0, top_p=1.0, max_tokens=131072` |
-| GPQA | 950DT products | 90.4 | `temperature=1.0, top_p=1.0` |
+| GPQA | A3 series | 92.42 | `temperature=1.0, top_p=1.0, max_tokens=131072` |
+| GPQA | 950DT products | 91.92 | `temperature=1.0, top_p=1.0` |
 
 ## 8 Performance Evaluation
 
@@ -2935,13 +3069,39 @@ Refer to the
 or the [vLLM benchmark guide](https://github.com/vllm-project/vllm/blob/84030bbe3d74d99bad477a3d2e37a973ccd8865c/docs/benchmarking/README.md).
 No production performance baseline is published for this configuration.
 
+### 8.1 A3 DSpark Draft Graph Evaluation
+
+The A3 validation snapshot compares eager and graph execution for the draft
+model on DeepSeek-V4.1-Flash-1017-HW-W8A8 (`20261020_01`). Both runs used colocated
+prefill and decode on 16 logical devices with DP4/TP4 and expert parallelism,
+Model Runner V2, five speculative tokens with adaptive verification,
+target `FULL_DECODE_ONLY` with capture size 192, async scheduling, disabled
+prefix caching, the same frozen adaptive verification cost tables,
+`ACLNN_CACHE_LIMIT=100000`, and `TASK_QUEUE_ENABLE=1`. Only the draft
+`enforce_eager` setting differed. The table reports the median of three
+rounds of 256 requests at concurrency 10, with a 128-token input target and
+100 output tokens per request. See the
+[benchmark setup in PR #22369](https://github.com/vllm-project/vllm-ascend/pull/22369).
+
+| Metric | Draft eager | Draft graph |
+| --- | --- | --- |
+| Mean time per output token (TPOT) | 34.30 ms | 33.07 ms |
+| Output throughput | 270.07 tokens/s | 279.56 tokens/s |
+
+In a separate graph-only comparison on that workload, setting
+`ACLNN_CACHE_LIMIT=100000` instead of leaving it unset reduced mean TPOT
+from 36.57 ms to 33.02 ms and increased estimated peak whole-host memory
+use by about 88.3 GiB.
+Treat the cache setting as optional workload-specific tuning and check
+available host memory before using it.
+
 ## 9 Performance Tuning
 
 The values in [Section 5.1](#51-single-node-colocated-deployment) and [Section 5.2](#52-1p1d-pd-disaggregated-deployment) are starting points rather than globally
 optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,
 output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment,
-or Prefill DP4/PCP4/TP1 and Decode DP16/TP1 for A3 PD deployment, until an
+or DP16/TP1 on both nodes for A3 W4A8 PD deployment, until an
 alternative configuration has been validated. For A2 PD deployment, keep
 Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096` and Decode
 DP8/TP1 with `--kv-cache-memory-bytes` fixed, until an alternative
@@ -2995,6 +3155,59 @@ Keep the following options in the serving command:
 --reasoning-parser deepseek_v41 \
 --enable-auto-tool-choice
 ```
+
+### 10.2 Which shared Engram table is still registering on 950DT&950PR products?
+
+With `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`, these
+events come only from the local `SharedUvaBuffer` path, where DP or PCP peers
+map the same TP shard. With four-card TP4/DP1/PCP1 and local host offload,
+each shard has no sharing peer and uses a private `HostUvaBuffer`. The remote
+Engram path on these products skips local table allocation. Skip this check
+for both paths.
+
+Each participating worker logs `Shared Engram registration start` before
+entering `aclrtHostRegisterV2`. Match it to the `end` event by global rank,
+checkpoint layer, table (`codes` or `scales`), bytes and shared memory name (`shm`).
+An unmatched start identifies the last call entered by that worker. The end
+event gives the time inside the call in seconds and the CANN return code.
+For the 1017 checkpoint, compare the maximum `elapsed` across ranks for
+`layer=14 table=codes`. Each rank registers each table in one call.
+
+To check a mapping's backing, wait for its matching `end` with `rc=0` and
+sample while that worker still holds the mapping. In the single-node 950DT
+run of the 1017 checkpoint with DP4/TP1/PCP1, all four ranks registered
+codes and scales for layers 1 and 14. We sampled after all 16 calls succeeded
+(4 ranks × 2 layers × 2 tables). From the worker's PID namespace, use its PID
+and the exact `shm` name from its log. This reads mapping metadata without
+touching table contents.
+
+```bash
+pid=1234       # worker PID
+shm=psm_abcd   # shm from the corresponding event
+if ! awk -v path="/dev/shm/$shm" '
+    /^[[:xdigit:]]+-[[:xdigit:]]+ / { match_vma = ($6 == path); vmas += match_vma }
+    match_vma && $1 == "Size:"           { size += $2; sizes++ }
+    match_vma && $1 == "ShmemPmdMapped:" { pmd += $2; pmds++ }
+    END {
+        if (!vmas || !size || sizes != vmas || pmds != vmas) exit 1
+        printf "ShmemPmdMapped=%d KiB Size=%d KiB coverage=%.5f%%\n", pmd, size, 100*pmd/size
+    }' "/proc/$pid/smaps"; then
+    echo 'PMD coverage unknown'
+fi
+```
+
+For Docker, a private tmpfs with `huge=advise` lets Linux honor the existing
+`MADV_HUGEPAGE` request when shmem transparent huge pages are available.
+The four-rank 1017 experiment used a 208 GiB volume for 188.8 GiB of shared
+tables plus other IPC. Size the volume for your own replica.
+
+```bash
+docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
+    --opt 'o=size=208g,huge=advise' engram-shm
+```
+
+Pass `-v engram-shm:/dev/shm` to `docker run`. Check coverage on each rank
+because the kernel can fall back to smaller pages under memory pressure.
 
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).

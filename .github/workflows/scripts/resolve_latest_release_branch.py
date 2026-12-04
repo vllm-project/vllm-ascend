@@ -25,7 +25,8 @@ RELEASE_BRANCH_RE = re.compile(r"^releases/v[0-9][0-9A-Za-z._-]*$")
 COVERAGE_SUFFIX_RE = re.compile(r"^v[0-9][0-9A-Za-z._-]*$")
 SEARCH_URL = "https://api.github.com/search/issues"
 RETRY_STATUS = {403, 429}
-RETRY_DELAY_SECONDS = 2
+RETRY_DELAY_SECONDS = 60
+MAX_RETRIES = 10
 
 
 def filter_release_branches(names: list[str]) -> list[str]:
@@ -96,15 +97,16 @@ def earliest_pr_created_at(repo: str, branch: str, token: str) -> str | None:
     return created_at_from_search(payload)
 
 
-def _read_json(request: urllib.request.Request, allow_retry: bool = True) -> dict:
+def _read_json(request: urllib.request.Request, retries_left: int = MAX_RETRIES) -> dict:
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        if allow_retry and exc.code in RETRY_STATUS:
-            time.sleep(RETRY_DELAY_SECONDS)
-            return _read_json(request, allow_retry=False)
         detail = exc.read().decode("utf-8", errors="replace")
+        if retries_left > 0 and exc.code in RETRY_STATUS:
+            # Search quota resets once a minute.
+            time.sleep(RETRY_DELAY_SECONDS)
+            return _read_json(request, retries_left - 1)
         raise RuntimeError(f"GitHub search failed ({exc.code}): {detail}") from exc
 
 
