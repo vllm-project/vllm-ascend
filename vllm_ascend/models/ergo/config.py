@@ -6,6 +6,7 @@ from transformers import PretrainedConfig
 
 class ErgoConfig(PretrainedConfig):
     model_type = "ergo"
+    supports_shared_full_sliding_kv_cache = True
 
     def __init__(
         self,

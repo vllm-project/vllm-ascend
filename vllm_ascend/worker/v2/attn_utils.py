@@ -950,7 +950,8 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     """
     model_config = getattr(vllm_config, "model_config", None)
     text_config = getattr(model_config, "hf_text_config", None)
-    if getattr(text_config, "model_type", None) not in {"gemma4_text", "ergo"}:
+    model_opt_in = getattr(text_config, "supports_shared_full_sliding_kv_cache", None) is True
+    if not model_opt_in and getattr(text_config, "model_type", None) != "gemma4_text":
         return False
     if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
