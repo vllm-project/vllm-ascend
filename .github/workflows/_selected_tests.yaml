@@ -546,15 +546,6 @@ jobs:
             pattern: selected-test-coverage-*
             merge-multiple: true
 
-        - name: Upload collected coverage files
-          uses: actions/upload-artifact@v7
-          with:
-            name: collected-coverage-${{ inputs.coverage-file-suffix || 'main' }}-${{ inputs.base_sha }}
-            path: all-coverage
-            if-no-files-found: error
-            retention-days: 14
-            compression-level: 0
-
         - name: Check full coverage data completeness
           id: coverage-completeness
           env:
