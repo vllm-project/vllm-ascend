@@ -1,13 +1,14 @@
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
+from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available, set_forward_context
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
@@ -22,6 +23,34 @@ from vllm_ascend.utils import (
     has_layer_idx,
     is_moe_model,
 )
+
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
+
+
+PCP_REPLAY_BROADCAST_KEY = "pcp_replay_broadcast"
+
+
+@dataclass(frozen=True)
+class PCPReplayBroadcast:
+    """The owner and token order of a compact pure-prefill replay batch."""
+
+    owner_rank: int
+    input_ids: torch.Tensor
+
+    def broadcast_rows(self, value: torch.Tensor, group: "GroupCoordinator") -> torch.Tensor:
+        num_rows = self.input_ids.shape[0]
+        if group.rank_in_group == self.owner_rank:
+            rows = value[:num_rows].contiguous()
+        else:
+            rows = value.new_empty((num_rows, *value.shape[1:]))
+        return group.broadcast(rows, src=self.owner_rank)
+
+
+def get_pcp_replay_broadcast() -> PCPReplayBroadcast | None:
+    if not is_forward_context_available():
+        return None
+    return get_forward_context().additional_kwargs.get(PCP_REPLAY_BROADCAST_KEY)
 
 
 class MoECommType(Enum):
