@@ -1,0 +1,4 @@
+pr: 24687
+entries:
+  - category: feature
+    text: Qwen3.8-Flash-Next prefill workers can shard the QSA cache across PCP ranks by setting the decode and prefill context parallel sizes to the same value.
