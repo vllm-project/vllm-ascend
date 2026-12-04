@@ -47,7 +47,7 @@ Select the image for your target hardware.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -115,15 +115,12 @@ For source installation on A2 series, A3 series, or 950DT products, follow the [
 
 Initialize the CANN and ATB environments in the serving shell as described in the installation guide. For multi-node deployment, set up the environment on each node.
 
-### 4.3 Verify the GBSA interface
+### 4.3 Verify the QSA / GBSA operators
 
-Qwen4-35B-A3B uses the `cann_ops_transformer` Python interface for standard GBSA Decode
-and Union GBSA Prefill. After installing the CANN ops package for your device and initializing
-the CANN and ATB environments, run this check in the same shell you will use to start
-`vllm serve`. For Docker installations, run it inside the serving container.
+Qwen4-35B-A3B uses `cann_ops_transformer` and `vllm_ascend.ops.gbsa` for QSA indexing and block-sparse attention. After installing the CANN ops package for your device and initializing the CANN and ATB environments, run this check in the same shell you will use to start `vllm serve` (inside the serving container for Docker installations):
 
 ```bash
-python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention"
+python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic_block_sparse_attention; print('QSA/GBSA operators are ready')"
 ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
@@ -139,10 +136,9 @@ Before starting:
 
 **Common settings:**
 
-- All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
-- `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Ensure sufficient host memory for the n-gram embedding table.
-- CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
-- `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching.
+- All three examples use Ascend quantized checkpoints (`--quantization ascend`), `--trust-remote-code`, prefix caching (`--enable-prefix-caching`), decode graph capture (`FULL_DECODE_ONLY`), three-token MTP (`--speculative-config`), tool calling (`--tool-call-parser qwen4`), and reasoning parsing (`--reasoning-parser qwen4`).
+- For A2 and A3 colocated deployments, `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching.
+- For A3 and 950DT colocated deployments, `cpu_offload=true` in `--engram-config` places the n-gram embedding table in host memory; ensure sufficient host RAM.
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
 === "A2 series"
@@ -226,7 +222,8 @@ Before starting:
 
     **Key parameters:**
 
-    - TP8 × DP1 uses eight devices. NPU graph extension and static kernels are enabled; super kernels are disabled.
+    - TP8 × DP1 uses eight devices with Model Runner V2, async scheduling, expert parallelism, CPU binding, FlashComm1, shared expert DP, and shared expert overlap (`enable_fused_mc2=0`).
+    - MTP sets `enforce_eager=false` to allow graph execution; NPU graph extension and static kernels are enabled, while super kernels are disabled.
 
 === "950DT products"
 
@@ -461,7 +458,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | Mooncake role / KV port | `kv_producer` / 32000 | `kv_consumer` / 32100 |
     | Maximum context / sequences / batched tokens | 1010000 / 8 / 4096 | 1010000 / 8 / 4096 |
 
-    Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`. Set `local_ip` to the serving host address and `<HIXL_LOCAL_COMM_RES_PATH>` to the local HIXL communication resource directory. Provide sufficient host memory for Engram CPU offload.
+    Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`. Set `local_ip` to the serving host address and `<HIXL_LOCAL_COMM_RES_PATH>` to the local HIXL communication resource directory (when using physical devices `2` and `3` as shown below, confirm that `ub_endpoint_npu_2.json` and `ub_endpoint_npu_3.json` are readable under `<HIXL_LOCAL_COMM_RES_PATH>`). Provide sufficient host memory for Engram CPU offload.
 
     Run Prefill and Decode in separate terminals. Start the proxy on port `8110` after both APIs are ready.
 
@@ -662,7 +659,7 @@ Follow [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md) for
 | Hardware | Dataset | Metric | Score |
 | --- | --- | --- | --- |
 | A2 series | GPQA Diamond | Accuracy | 84.85 |
-| A3 series | GPQA Diamond | Accuracy | 86.36 |
+| A3 series | GPQA Diamond | Accuracy | 87.88 |
 | 950DT products | GPQA Diamond | Accuracy | 84.85 |
 
 ## 8 Performance Evaluation
