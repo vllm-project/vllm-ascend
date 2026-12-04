@@ -403,7 +403,6 @@ class NPUModelRunner(GPUModelRunner):
             # Upstream load_model sizes the target from the draft depth.
             self.decode_query_len = self.tree_shape.target_verification_width
             self.tree_kv_compact = TreeKVCacheCompactor(self)
-            self.speculator.tree_kv_compact = self.tree_kv_compact
             self.tree_commit = TreeCommitCoordinator(self, self.model_state)
             self.speculator.tree_commit = self.tree_commit
             with self.jit_warmup_registry.activate():
@@ -1615,11 +1614,22 @@ class NPUModelRunner(GPUModelRunner):
             # Restore its rows before Mamba aligns the accepted recurrent state.
             # Postprocess skips -1 (freed/unsampled) rows; gather needs valid indices.
             self.block_tables.gather_block_tables(idx_mapping.clamp_min(0), idx_mapping.shape[0])
-        tree_commit = getattr(self, "tree_commit", None)
+        tree_commit = self.tree_commit
         if tree_commit is not None:
             sampler = self.rejection_sampler
             if sampler.acceptance is not None:
-                tree_commit.commit(idx_mapping, sampler.acceptance, num_rejected=num_rejected)
+                # Fused path: stage the commit inputs here; the [KV-compact,
+                # state-postprocess] kernels then replay inside the fused
+                # commit+prep graph at the next propose (same stream, same
+                # order relative to every consumer). Staging falls back to
+                # the eager commit whenever ineligible.
+                if not tree_commit.stage_merged(
+                    idx_mapping,
+                    sampler.acceptance,
+                    num_rejected,
+                    num_sampled,
+                ):
+                    tree_commit.commit(idx_mapping, sampler.acceptance, num_rejected=num_rejected)
                 sampler.acceptance = None
 
         if draft_tokens is None:
@@ -1640,6 +1650,12 @@ class NPUModelRunner(GPUModelRunner):
                 query_start_loc,
                 draft_tokens,  # type: ignore[call-arg]
             )
+
+        # post_update (inside super().postprocess_sampled) has now incremented
+        # num_computed; the deferred ⑥ must see this post-increment value, the
+        # same one the eager postprocess_state received.
+        if tree_commit is not None:
+            self.model_state.stage_pp_num_computed(self.req_states.num_computed_tokens.gpu)
 
         # Non-last PP stages receive rejections without owning a speculator.
         if self.speculator is not None or self.sync_spec_pp_cpu_counts:
