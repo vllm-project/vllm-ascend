@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -37,3 +39,34 @@ def test_ergo_fixed_ep_preserves_owner_and_group_sizes():
         assert torch.equal(inputs[valid], hidden[:1])
         assert experts[valid].tolist() == [local_expert]
         assert counts.tolist() == ([1, 0] if local_expert == 0 else [0, 1])
+
+
+@pytest.mark.parametrize(
+    "use_ep, memory, eager, adaptive, k, graph_tokens, expected",
+    [
+        (True, 0.95, False, False, 8, 36, 9),
+        (True, 0.95, False, False, 8, 0, 0),
+        (True, 0.92, False, False, 8, 36, 0),
+        (False, 0.95, False, False, 8, 36, 0),
+        (True, 0.95, True, False, 8, 36, 0),
+        (True, 0.95, False, True, 8, 36, 0),
+        (True, 0.95, False, False, 12, 36, 0),
+    ],
+)
+def test_ergo_mc2_decode_token_limit(use_ep, memory, eager, adaptive, k, graph_tokens, expected):
+    from vllm.config import CUDAGraphMode
+
+    from vllm_ascend.models.ergo.model import mc2_decode_token_limit
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_expert_parallel=use_ep, tensor_parallel_size=8),
+        model_config=SimpleNamespace(enforce_eager=eager),
+        cache_config=SimpleNamespace(gpu_memory_utilization=memory),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, max_cudagraph_capture_size=graph_tokens
+        ),
+        speculative_config=SimpleNamespace(
+            method="dspark", num_speculative_tokens=k, enable_adaptive_verification=adaptive
+        ),
+    )
+    assert mc2_decode_token_limit(config) == expected
