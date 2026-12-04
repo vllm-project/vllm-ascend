@@ -263,10 +263,8 @@ class AscendMetadata:
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
     # Per-step scratch for the QFA INT8 (int8_qfa) backend, the same
-    # step-cache pattern as qfa_metadata_cache: built once per step by the
-    # first layer and shared by all layers. The current layer is published
-    # by AscendQFA3Int8Impl.forward for the write path's per-layer V scale
-    # resolution (the write runs before the attention call that owns it).
+    # step-cache pattern as qfa_metadata_cache; the current layer is
+    # published by forward for the write path's per-layer V scale.
     qfa_int8_step_cache: dict = field(default_factory=dict)
     qfa_int8_current_layer: Any = None
     pcp_local_num_input_tokens: int | None = None
