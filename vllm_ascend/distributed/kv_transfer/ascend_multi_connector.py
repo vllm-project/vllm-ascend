@@ -100,7 +100,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         children = transfer.kv_connector_extra_config.get("connectors", ())
         names = {child.get("kv_connector") for child in children}
         colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
-        if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
+        if "AscendStoreRewriteConnector" in names and uses_sfa_dspark_kv_transfer(vllm_config):
+            raise ValueError("AscendStoreRewriteConnector does not support DSpark SFA PD transfer.")
+        if "HiSparseConnector" in names and names.intersection(
+            ("MooncakeConnectorStoreV1", "AscendStoreRewriteConnector")
+        ):
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
         if colocated_pair <= names:

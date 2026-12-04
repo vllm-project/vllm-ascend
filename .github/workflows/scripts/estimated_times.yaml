@@ -74,6 +74,10 @@ estimated_times:
   tests/e2e/pull_request/one_card/rlhf/consistency/test_attention_fa3.py: 40
   tests/e2e/pull_request/one_card/rlhf/consistency/test_fa3_mixed_batches.py: 50
   tests/e2e/pull_request/one_card/rlhf/test_trace_replay.py: 110
+  # Initial routing estimate uses the selector's default; not a measured runtime.
+  tests/e2e/pull_request/one_card/test_ascendstore_v1.py: 600
+  # Initial scheduling estimate, not the execution timeout; includes correctness and four performance servers.
+  tests/e2e/pull_request/one_card/test_ascendstore_v1_layerwise.py: 3600
   tests/e2e/pull_request/one_card/test_completion_with_prompt_embeds.py: 230
   tests/e2e/pull_request/one_card/test_cpu_offloading.py: 250
   tests/e2e/pull_request/one_card/test_ec_cpu_offload.py: 280
@@ -171,6 +175,8 @@ estimated_times:
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py: 840
   tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py: 310
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py: 30
+  # Initial routing estimate uses the selector's default; not a measured runtime or timeout.
+  tests/e2e/pull_request/four_card/test_ascendstore_v1_tp_mismatch.py: 600
   tests/e2e/pull_request/four_card/test_data_parallel_tp2.py: 30
   tests/e2e/pull_request/four_card/test_engram_registration_performance.py: 32
   tests/e2e/pull_request/four_card/test_ec_mooncake_cross_encoder_store.py: 320

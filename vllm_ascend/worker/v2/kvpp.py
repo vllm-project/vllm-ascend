@@ -24,7 +24,7 @@ def _uses_layerwise_store(transfer: Any) -> bool:
         else [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra_config}]
     )
     return any(
-        connector.get("kv_connector") == "AscendStoreConnector"
+        connector.get("kv_connector") in ("AscendStoreConnector", "AscendStoreRewriteConnector")
         and (connector.get("kv_connector_extra_config") or {}).get("use_layerwise", False)
         for connector in connectors
     )
