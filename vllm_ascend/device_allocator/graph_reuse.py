@@ -51,7 +51,9 @@ def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
         return "requires_bfloat16"
     if getattr(model, "quantization", None) is not None:
         return "quantization_not_validated"
-    if model.hf_text_config.model_type not in ("qwen2", "qwen3", "qwen3_moe"):
+    runtime_model = getattr(runner, "model", None)
+    supports_offload = getattr(type(runtime_model), "supports_sleep_graph_offload", None)
+    if not callable(supports_offload) or supports_offload(model) is not True:
         return "model_not_validated"
     if model.is_multimodal_model or model.use_mla:
         return "attention_layout_not_validated"
@@ -81,10 +83,9 @@ def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
     ascend = get_ascend_config()
     if parallel.enable_eplb or ascend.ascend_compilation_config.enable_super_kernel:
         return "dynamic_eplb_or_super_kernel_not_validated"
-    if runner is not None:
-        backends = {group.backend.__module__ for groups in runner.attn_groups for group in groups}
-        if backends != {"vllm_ascend.attention.attention_v1"}:
-            return "attention_backend_not_validated"
+    backends = {group.backend.__module__ for groups in runner.attn_groups for group in groups}
+    if backends != {"vllm_ascend.attention.attention_v1"}:
+        return "attention_backend_not_validated"
     return None
 
 

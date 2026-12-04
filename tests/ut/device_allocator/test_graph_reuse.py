@@ -23,6 +23,12 @@ from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager,
 from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 
 
+class _DeclaredModel(torch.nn.Linear):
+    @classmethod
+    def supports_sleep_graph_offload(cls, config):
+        return config.hf_text_config.model_type == "qwen2"
+
+
 @pytest.fixture
 def case(monkeypatch):
     model_config = SimpleNamespace(
@@ -54,7 +60,7 @@ def case(monkeypatch):
         capture_resources={"workspace": torch.zeros(4)}, tasks=[SimpleNamespace(handle=object(), event=object())]
     )
     runner = SimpleNamespace(
-        model=torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16),
+        model=_DeclaredModel(4, 4, bias=False, dtype=torch.bfloat16),
         attn_groups=[[SimpleNamespace(backend=backend)]],
         cudagraph_manager=SimpleNamespace(
             graphs={1: graph},
@@ -84,6 +90,17 @@ def case(monkeypatch):
 
 def controller(case):
     return SleepGraphReuse(case.config, lambda: case.runner)
+
+
+def test_undeclared_model_keeps_graphs_resident(case, monkeypatch):
+    # The checkpoint still reports Qwen2, but the loaded model has not opted in.
+    case.runner.model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    inventory = MagicMock()
+    monkeypatch.setattr(module, "graph_resource_signature", inventory)
+    reuse = controller(case)
+    assert not reuse.prepare_sleep(2, (case.group,))
+    assert reuse.reason == "model_not_validated"
+    inventory.assert_not_called()
 
 
 def test_partial_wake_and_repeated_sleep_are_explicit(case):
@@ -185,6 +202,7 @@ def test_inventory_exception_votes_against_offload(case, monkeypatch):
         ("ep", "expert_parallel_not_validated"),
         ("lora", "speculation_or_lora_not_validated"),
         ("mode", "requires_full_decode_only"),
+        ("capture_size", "capture_sizes_not_validated"),
     ],
 )
 def test_unsupported_combination_has_reason(case, feature, reason):
@@ -196,8 +214,10 @@ def test_unsupported_combination_has_reason(case, feature, reason):
         case.config.parallel_config.enable_expert_parallel = True
     elif feature == "lora":
         case.config.lora_config = object()
-    else:
+    elif feature == "mode":
         case.config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    else:
+        case.config.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8, 16]
     assert reuse_unsupported_reason(case.config, case.runner) == reason
 
 
