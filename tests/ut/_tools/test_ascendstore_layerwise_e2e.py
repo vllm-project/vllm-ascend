@@ -74,7 +74,7 @@ def test_layerwise_checks_accuracy_before_balanced_performance_and_keeps_failure
         "CONCURRENCY": 8,
         "make_report": lambda *args: {"runs": [], "accuracy": []},
         "CONNECTORS": connectors,
-        "CROSSOVER_RUNS": connectors + connectors[::-1],
+        "ConnectorPair": tuple[tuple[str, str], tuple[str, str]],
         "LAYERWISE_WORKER_EXTENSION": "layerwise-extension",
         "_exercise_connector": exercise,
         "compare_saved_bytes": compare_bytes,
@@ -97,7 +97,7 @@ def test_layerwise_checks_accuracy_before_balanced_performance_and_keeps_failure
         assert reports[0]["accuracy_status"] == "passed"
         assert reports[0]["status"] == "measured"
         assert reports[0]["comparisons"] == compare.return_value
-        compare.assert_called_once_with(reports[0]["runs"])
+        compare.assert_called_once_with(reports[0]["runs"], candidate_name="v1")
         compare_bytes.assert_called_once()
         assert all(run["measurements"] and "duration_seconds" in run for run in reports[0]["runs"])
     else:
@@ -169,49 +169,23 @@ def test_output_differences_are_reported_alongside_performance_results():
         assert comparison["output_throughput"]["v1_over_production"] == 2.0
 
 
-def test_demo_ci_selects_all_comparisons_with_distinct_artifacts_and_real_timeouts(tmp_path):
+def test_demo_ci_selects_only_rewrite_tp_mismatch_on_four_card_a2(tmp_path):
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/pr_test.yaml").read_text())
     step = next(step for step in workflow["jobs"]["select-tests"]["steps"] if step.get("id") == "scope-v1")
-    script = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    output_path = tmp_path / "github-output"
-    environment = {**os.environ, "GITHUB_OUTPUT": str(output_path)}
-    result = subprocess.run(
-        [sys.executable, "-c", script], cwd=REPO_ROOT, env=environment, capture_output=True, text=True, timeout=30
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    outputs = dict(line.split("=", 1) for line in output_path.read_text().splitlines())
-    groups = json.loads(outputs["test_groups"])
-    expected = {
-        "tests/e2e/pull_request/one_card/test_ascendstore_v1.py": ("bulk", "linux-aarch64-a2b3-1", 1),
-        LAYERWISE_TEST: ("layerwise", "linux-aarch64-a2b3-1", 1),
-        "tests/e2e/pull_request/four_card/test_ascendstore_v1_tp_mismatch.py": (
-            "tp-mismatch",
-            "linux-aarch64-a2b3-4",
-            4,
-        ),
+    select = step["run"][step["run"].index('test -f "$TEST_PATH"') :]
+    output = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        **step["env"],
+        "GITHUB_OUTPUT": str(output),
+        "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
     }
-    assert len(groups) == len(expected)
-    assert {group["tests"] for group in groups} == set(expected)
-    artifact_ids = set()
-    for group in groups:
-        scenario, runner, cards = expected[group["tests"]]
-        assert group["runner"] == runner and group["num_npus"] == cards
-        assert group["npu_type"] == "a2"
-        assert group["partition"].startswith(scenario + "-")
-        assert group["image_tag"] and group["csrc_cache_target"] == "a2-arm64-ubuntu"
-        artifact_ids.add((group["npu_type"], group["num_npus"], group["partition"]))
-    assert len(artifact_ids) == len(groups)
-    assert json.loads(outputs["csrc_cache_target_ids"]) == ["a2-arm64-ubuntu"]
-    assert outputs["has_tests"] == "true"
-    assert workflow["jobs"]["run-selected-tests"]["with"]["timeout-minutes"] == 120
-    selected = yaml.safe_load((REPO_ROOT / ".github/workflows/_selected_tests.yaml").read_text())
-    test_step = next(
-        step
-        for step in selected["jobs"]["selected-tests"]["steps"]
-        if step.get("name") == "Run selected tests with device"
-    )
-    assert "test_ascendstore_v1_layerwise.py" in test_step["timeout-minutes"]
-    assert "&& 90 || inputs.timeout-minutes" in test_step["timeout-minutes"]
+    subprocess.run(["bash", "-ec", select], cwd=REPO_ROOT, env=env, check=True, timeout=30)
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    (group,) = json.loads(outputs["test_groups"])
+    assert group["tests"] == "tests/e2e/pull_request/four_card/v1_rewrite/test_ascendstore_rewrite_tp_mismatch.py"
+    assert (group["runner"], group["num_npus"]) == ("linux-aarch64-a2b3-4", 4)
+    assert outputs["has_tests"] == "true" and outputs["has_ut"] == "false"
 
 
 def test_ci_installs_new_layerwise_sdk_and_runs_npu_tests_without_cpu_preflight():

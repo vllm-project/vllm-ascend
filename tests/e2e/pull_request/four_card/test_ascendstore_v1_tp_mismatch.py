@@ -22,9 +22,11 @@ from tests.e2e.conftest import RemoteOpenAIServer
 from tests.e2e.pull_request.ascendstore_v1_benchmark import (
     BLOCK_SIZE,
     CONCURRENCY,
+    CONNECTORS,
     MODEL,
     ROUNDS_PER_RUN,
     WORKER_EXTENSION,
+    ConnectorPair,
     assert_prompt_sources,
     call_worker_rpc,
     make_report,
@@ -45,6 +47,10 @@ pytestmark = pytest.mark.e2e_model(MODEL)
 
 
 def test_production_and_v1_tp1_to_tp2_serve_performance(tmp_path: Path) -> None:
+    run_tp_comparison(tmp_path, CONNECTORS)
+
+
+def run_tp_comparison(tmp_path: Path, connectors: ConnectorPair) -> None:
     assert shutil.which("mooncake_master"), "TP serve benchmark requires mooncake_master"
     # Respect an explicitly assigned device set. The fourth CI card is deliberately left idle.
     devices = [device.strip() for device in os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3").split(",")]
@@ -54,7 +60,7 @@ def test_production_and_v1_tp1_to_tp2_serve_performance(tmp_path: Path) -> None:
     inputs = make_requests(tokenizer, "tp-benchmark")
     warmup = make_requests(tokenizer, "tp-warmup", count=CONCURRENCY)
     report = {
-        **make_report(inputs, warmup),
+        **make_report(inputs, warmup, connectors),
         "scenario": "tp_mismatch",
         "producer_tp": PRODUCER_TP,
         "consumer_tp": CONSUMER_TP,
@@ -66,7 +72,7 @@ def test_production_and_v1_tp1_to_tp2_serve_performance(tmp_path: Path) -> None:
         exercise = partial(
             _exercise_pair, model_path=model_path, tokenizer=tokenizer, inputs=inputs, warmup=warmup, devices=devices
         )
-        run_comparison(tmp_path, report, exercise)
+        run_comparison(tmp_path, report, exercise, connectors)
     except BaseException as error:
         report.update(status="incomplete", error=f"{type(error).__name__}: {error}")
         raise
@@ -136,8 +142,11 @@ def _start_server(model_path, connector, devices, port, lookup_port, pool_envs, 
             "load_async": False,
             "save_decode_cache": False,
             "discard_partial_chunks": True,
-            "consumer_is_to_load": True,
-            "consumer_is_to_put": False,
+            **(
+                {"consumer_is_to_load": True, "consumer_is_to_put": False}
+                if connector_name == "AscendStoreV1Connector"
+                else {"enable_lookup": True}
+            ),
             "prefill_tp_size": PRODUCER_TP,
             "decode_tp_size": CONSUMER_TP,
         },

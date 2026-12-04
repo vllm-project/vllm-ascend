@@ -38,8 +38,7 @@ CONNECTORS = (
     ("production", "AscendStoreConnector"),
     ("v1", "AscendStoreV1Connector"),
 )
-# Separate server lifetimes balance early/late execution without colocating competing implementations.
-CROSSOVER_RUNS = CONNECTORS + CONNECTORS[::-1]
+ConnectorPair = tuple[tuple[str, str], tuple[str, str]]
 SUMMARY_METRICS = (
     "mean_ttft_ms",
     "p50_ttft_ms",
@@ -229,7 +228,9 @@ def call_worker_rpc(
     return {"workers": workers, "duration_ms": (time.perf_counter() - start) * 1000}
 
 
-def make_report(inputs: list[SampleRequest], warmup: list[SampleRequest]) -> dict[str, Any]:
+def make_report(
+    inputs: list[SampleRequest], warmup: list[SampleRequest], connectors: ConnectorPair = CONNECTORS
+) -> dict[str, Any]:
     first_blocks = [tuple(sample.prompt[:BLOCK_SIZE]) for sample in inputs + warmup]
     assert len(set(first_blocks)) == len(first_blocks), "Warmup and measured requests must not share prefixes"
     return {
@@ -240,7 +241,7 @@ def make_report(inputs: list[SampleRequest], warmup: list[SampleRequest]) -> dic
         "concurrency": CONCURRENCY,
         "requests_per_phase": REQUEST_COUNT,
         "rounds_per_run": ROUNDS_PER_RUN,
-        "implementation_order": [item[0] for item in CROSSOVER_RUNS],
+        "implementation_order": [item[0] for item in connectors + connectors[::-1]],
         "prompt_token_id_sha256": [sha256(json.dumps(sample.prompt).encode()).hexdigest() for sample in inputs],
         "timing_scope": "upstream serving benchmark; reset, pool clear and post-response Store drain excluded",
         "load_scope": "fully External-cached prompt; one final prompt token and all output tokens still compute",
@@ -255,11 +256,13 @@ def make_report(inputs: list[SampleRequest], warmup: list[SampleRequest]) -> dic
     }
 
 
-def run_comparison(tmp_path: Path, report: dict[str, Any], exercise: Callable[..., None]) -> None:
+def run_comparison(
+    tmp_path: Path, report: dict[str, Any], exercise: Callable[..., None], connectors: ConnectorPair = CONNECTORS
+) -> None:
     """Fail the entire test before any performance server starts if accuracy fails."""
     reference_directory = None
     reference_objects = None
-    for connector in CONNECTORS:
+    for connector in connectors:
         path = tmp_path / f"accuracy-{connector[0]}"
         path.mkdir()
         directory = path / "saved-kv"
@@ -272,7 +275,7 @@ def run_comparison(tmp_path: Path, report: dict[str, Any], exercise: Callable[..
         else:
             compare_saved_bytes(reference_directory, directory, reference_objects, objects)
     report["accuracy_status"] = "passed"
-    for run_index, connector in enumerate(CROSSOVER_RUNS, start=1):
+    for run_index, connector in enumerate(connectors + connectors[::-1], start=1):
         path = tmp_path / f"performance-{run_index}-{connector[0]}"
         path.mkdir()
         run: dict[str, Any] = {"run": run_index, "implementation": connector[0], "measurements": []}
@@ -282,7 +285,7 @@ def run_comparison(tmp_path: Path, report: dict[str, Any], exercise: Callable[..
             exercise(path, connector=connector, observations=run["measurements"])
         finally:
             run["duration_seconds"] = time.monotonic() - start
-    report["comparisons"] = compare_runs(report["runs"])
+    report["comparisons"] = compare_runs(report["runs"], candidate_name=connectors[1][0])
     report["status"] = "measured"
 
 

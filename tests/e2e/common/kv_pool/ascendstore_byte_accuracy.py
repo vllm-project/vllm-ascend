@@ -21,7 +21,15 @@ class KVByteAccuracy:
     """
 
     def __init__(
-        self, backend: Any, caches: dict, production: bool, layerwise: bool, directory: str, *, transfer: Any = None
+        self,
+        backend: Any,
+        caches: dict,
+        production: bool,
+        layerwise: bool,
+        directory: str,
+        *,
+        transfer: Any = None,
+        object_batch: bool = False,
     ) -> None:
         self.backend = backend
         self.caches = tuple(
@@ -37,13 +45,28 @@ class KVByteAccuracy:
         for operation, name in zip(("store", "load"), methods, strict=True):
             original = getattr(backend, name)
             self.originals.append((backend, name, original))
-            observed = self._observe(operation, original, production and not layerwise)
+            observed = (
+                self._observe_objects(operation, original)
+                if object_batch
+                else self._observe(operation, original, production and not layerwise)
+            )
             setattr(backend, name, observed)
             if transfer is not None:
                 # Layerwise Transfer captures these methods when KV buffers are bound.
                 alias = "_store_ranges" if operation == "store" else "_load_ranges"
                 self.originals.append((transfer, alias, getattr(transfer, alias)))
                 setattr(transfer, alias, observed)
+
+    def _observe_objects(self, operation: str, original: Any) -> Any:
+        def transfer(objects):
+            result = original(objects)
+            if len(result) != len(objects) or not all(code is True for code in result):
+                self.failures.append(f"{operation} returned {result!r}")
+            for key, _, segments in objects:
+                self.records[operation].extend((key, address, size, offset) for address, size, offset in segments)
+            return result
+
+        return transfer
 
     def _observe(self, operation: str, original: Any, production_bulk: bool) -> Any:
         def transfer(keys, addresses, sizes, offsets=None):
