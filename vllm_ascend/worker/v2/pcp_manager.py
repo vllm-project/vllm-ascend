@@ -38,7 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import get_max_replicated_pcp_prefill, model_uses_kimi_kda
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
@@ -66,7 +66,7 @@ class AscendPCPAttentionContext:
     # Padded tensor width consumed by each rank's model forward.
     local_num_tokens: int | None = None
     # ReduceScatter requires a single destination for each prefill row.
-    all_prefill_rows_sharded: bool = False
+    kimi_prefill_rows_sharded: bool = False
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
 
@@ -854,13 +854,13 @@ class AscendPCPManager(PCPManager):
         assert hidden_restore_idx is not None
         global_block_table_num_blocks = None
         local_to_global_req_indices = None
-        all_prefill_rows_sharded = False
-        if (self.vllm_config.additional_config or {}).get("enable_kda_pcp_prefill_mmrs", False):
+        kimi_prefill_rows_sharded = False
+        if model_uses_kimi_kda(getattr(self.vllm_config, "model_config", None)):
             num_reqs = global_batch.num_reqs
             prefilling = apply_prefill_as_decode_mask(
                 global_batch.is_prefilling_np, getattr(global_batch, "prefill_runs_as_decode_np", None)
             )[:num_reqs]
-            all_prefill_rows_sharded = bool(
+            kimi_prefill_rows_sharded = bool(
                 num_reqs
                 and prefilling.all()
                 and not self.replicated_requests(global_batch.num_scheduled_tokens[:num_reqs], prefilling).any()
@@ -891,5 +891,5 @@ class AscendPCPManager(PCPManager):
             padded_gather_idx=self._padded_gather_idx,
             gathered_kv_write_mask=self._gathered_kv_write_mask,
             global_block_table_num_blocks=global_block_table_num_blocks,
-            all_prefill_rows_sharded=all_prefill_rows_sharded,
+            kimi_prefill_rows_sharded=kimi_prefill_rows_sharded,
         )

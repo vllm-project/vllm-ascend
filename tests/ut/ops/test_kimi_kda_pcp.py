@@ -199,24 +199,58 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     return builder
 
 
-@pytest.mark.parametrize("all_prefill_rows_sharded", [False, True])
-def test_mmrs_metadata_reuses_rank_major_layout(all_prefill_rows_sharded):
+@pytest.mark.parametrize("kimi_prefill_rows_sharded", [False, True])
+def test_mmrs_metadata_reuses_rank_major_layout(kimi_prefill_rows_sharded):
     builder = make_builder(0)
     context = SimpleNamespace(
         global_batch=SimpleNamespace(num_tokens=3),
         local_num_tokens=2,
         local_token_indices=torch.tensor([1]),
         hidden_restore_idx=torch.tensor([2, 0, 3]),
-        all_prefill_rows_sharded=all_prefill_rows_sharded,
+        kimi_prefill_rows_sharded=kimi_prefill_rows_sharded,
         padded_gather_idx=torch.tensor([1, 0, 0, 2]),
         gathered_kv_write_mask=torch.tensor([True, False, True, True]),
     )
     metadata = builder._attach_pcp(SimpleNamespace(), context)
-    if all_prefill_rows_sharded:
+    if kimi_prefill_rows_sharded:
         assert metadata.pcp_mmrs_idx is context.padded_gather_idx
         assert metadata.pcp_mmrs_mask is context.gathered_kv_write_mask
     else:
         assert not hasattr(metadata, "pcp_mmrs_idx")
+
+
+@pytest.mark.parametrize(
+    ("tp", "pcp", "a5", "batch_invariant", "has_mmrs", "expected"),
+    [
+        (1, 8, True, False, True, True),
+        (2, 8, True, False, True, False),
+        (1, 4, True, False, True, False),
+        (1, 8, False, False, True, False),
+        (1, 8, True, True, True, False),
+        (1, 8, True, False, False, False),
+    ],
+)
+def test_kimi_pcp_mmrs_selects_eligible_path_without_config_switch(
+    monkeypatch, tp, pcp, a5, batch_invariant, has_mmrs, expected
+):
+    monkeypatch.setattr(kimi_kda, "envs", SimpleNamespace(VLLM_BATCH_INVARIANT=batch_invariant))
+    monkeypatch.setattr(kimi_kda, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: a5))
+    monkeypatch.setattr(
+        kimi_kda, "torch_npu", SimpleNamespace(npu_quant_mm_reduce_scatter=(lambda: None) if has_mmrs else None)
+    )
+    monkeypatch.setattr(
+        kimi_kda,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            weight_nz_mode=1,
+            finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=1, gproj_tensor_parallel_size=1),
+        ),
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp, prefill_context_parallel_size=pcp),
+        lora_config=None,
+    )
+    assert kimi_kda._use_kda_pcp_mmrs(config) is expected
 
 
 @pytest.mark.parametrize(

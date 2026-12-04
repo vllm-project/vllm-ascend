@@ -10,6 +10,7 @@ import torch_npu
 from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group
@@ -87,22 +88,22 @@ class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParalle
 
 
 def _use_kda_pcp_mmrs(vllm_config) -> bool:
-    additional = getattr(vllm_config, "additional_config", None) or {}
-    if "enable_kda_pcp_prefill_mmrs" not in additional:
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.tensor_parallel_size != 1
+        or parallel.prefill_context_parallel_size != _KDA_MMRS_PCP_SIZE
+        or vllm_config.lora_config is not None
+        or envs.VLLM_BATCH_INVARIANT
+        or not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE)
+        or not callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None))
+    ):
         return False
     config = get_ascend_config()
-    parallel = vllm_config.parallel_config
     fine_tp = config.finegrained_tp_config
     return (
-        config.enable_kda_pcp_prefill_mmrs
-        and config.weight_nz_mode != 2
-        and parallel.tensor_parallel_size == 1
-        and parallel.prefill_context_parallel_size == _KDA_MMRS_PCP_SIZE
+        config.weight_nz_mode != 2
         and fine_tp.qkv_iproj_tensor_parallel_size <= 1
         and fine_tp.gproj_tensor_parallel_size <= 1
-        and vllm_config.lora_config is None
-        and get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE)
-        and callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None))
     )
 
 
@@ -308,7 +309,18 @@ def _prepare_beta(
     return beta if is_preprocessed else beta.float().sigmoid()
 
 
-class KimiKDAHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+class KimiPCPRecurrentMetadataBuilderMixin(PCPRecurrentMetadataBuilderMixin):
+    def _attach_pcp(self, metadata, context):
+        metadata = super()._attach_pcp(metadata, context)
+        if getattr(context, "kimi_prefill_rows_sharded", False):
+            # Each token has one destination, so the PCP KV write mask also
+            # identifies the valid rank-major ReduceScatter rows.
+            metadata.pcp_mmrs_idx = context.padded_gather_idx
+            metadata.pcp_mmrs_mask = context.gathered_kv_write_mask
+        return metadata
+
+
+class KimiKDAHostMetadataBuilder(KimiPCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     pass
 
 
