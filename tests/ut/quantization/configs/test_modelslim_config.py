@@ -8,6 +8,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from safetensors.torch import save_file
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -770,14 +771,20 @@ class TestGetRotationPath(TestBase):
 
         self.assertIsNone(get_rotation_path(vllm_config))
 
-    def test_optional_directory_without_rotation_map_raises(self):
+    def test_optional_safetensors_with_missing_rotation_map(self):
         with tempfile.TemporaryDirectory() as directory:
-            (Path(directory) / "optional").mkdir()
+            optional_path = Path(directory) / "optional"
+            rotation_dir = optional_path / "rotation"
+            rotation_dir.mkdir(parents=True)
             vllm_config = SimpleNamespace(
                 quant_config=SimpleNamespace(quant_description={}),
                 model_config=SimpleNamespace(model=directory),
             )
 
+            save_file({"rot.weight": torch.ones(1)}, optional_path / "mtp.safetensors")
+            self.assertIsNone(get_rotation_path(vllm_config))
+
+            save_file({"global_rotation": torch.eye(2)}, rotation_dir / "weights.safetensors")
             with self.assertRaisesRegex(ValueError, "Invalid model weights") as excinfo:
                 get_rotation_path(vllm_config)
             self.assertIn(directory, str(excinfo.exception))
