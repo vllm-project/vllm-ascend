@@ -5,13 +5,45 @@ from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import pad_num_tokens, vllm_version_is
+from vllm_ascend.utils import is_drafter_moe_model, is_moe_model, pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+
+
+def _drafter_needs_matching_collectives(vllm_config) -> bool:
+    """Whether the drafter's passes must run the same number of times on all DP ranks.
+
+    The MC2/EP group spans the DP ranks (see ``init_ascend_model_parallel``),
+    so a drafter that runs expert layers enqueues one EP/MC2 collective per
+    pass on that group. If two DP ranks ran a different number of passes, the
+    unmatched collective would hang the engine at the next synchronization
+    point.
+
+    A drafter without expert layers (a dense EAGLE3 draft model) has no such
+    collective, so it keeps the rank-local K=0 fast path.
+    """
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    if speculative_config is None:
+        return False
+    if not getattr(speculative_config, "num_speculative_tokens", 0):
+        return False
+    if getattr(speculative_config, "method", None) == "ngram":
+        # Host-side proposer: there is no drafter forward that could mismatch.
+        return False
+    if getattr(speculative_config, "draft_model_config", None) is None:
+        # MTP-style drafter: it runs the target's modules, so it inherits the
+        # target's expert collectives.
+        return is_moe_model(vllm_config)
+    try:
+        return is_drafter_moe_model(vllm_config)
+    except Exception:
+        # Unknown drafter shape: assume it dispatches experts, the safe side.
+        return True
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -33,6 +65,24 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             vllm_config,
             get_ascend_config().enable_shared_expert_dp,
         )
+    if vllm_config is not None and should_skip_dp_coordination() and _drafter_needs_matching_collectives(vllm_config):
+        # The DP metadata all-reduce is skipped, so ``allow_skip_drafts`` stays
+        # rank-local: upstream clones this rank's own column of the metadata
+        # tensor instead of reducing it, and two DP ranks can disagree on
+        # whether to run the drafter. The drafter's passes enqueue EP/MC2
+        # collectives on a group that spans the DP ranks, so the disagreement
+        # leaves unmatched collectives and the engine hangs.
+        #
+        # Clearing the flag on every rank restores exactly the agreement the
+        # skipped all-reduce would have produced: all ranks run the drafter,
+        # so they enqueue the same number of collectives. ``skip_drafts`` is a
+        # pure optimization - it only tells the drafter that no scheduled
+        # request can use the proposed drafts - so dropping it does not change
+        # the sampled tokens.
+        #
+        # Upstream's model runner passes ``allow_skip_drafts`` by keyword, so
+        # the override cannot collide with a positional argument.
+        kwargs["allow_skip_drafts"] = False
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 
