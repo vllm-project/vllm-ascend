@@ -2010,6 +2010,41 @@ class MooncakeConnectorWorker:
                 raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
             time.sleep(3)
 
+    def release_transfer_resources(self, timeout: float) -> None:
+        """Drain interrupted receives and release resources after device stop."""
+        recv = self.kv_recv_thread
+        if recv is None:
+            return
+        pending = recv.request_queue
+        with pending.all_tasks_done:
+            if not pending.all_tasks_done.wait_for(lambda: pending.unfinished_tasks == 0, timeout=timeout):
+                raise RuntimeError("Mooncake KV receives did not exit after device stop")
+        recv.executor.shutdown(wait=True)
+        recv.engine = None
+        self.engine = None
+        old_port = self.te_rpc_port
+        logger.info("[FT] Mooncake Decode transfer resources released after device stop: port=%s", old_port)
+
+    def restore_transfer_resources(self) -> None:
+        """Bind the rebuilt engine, refresh the handshake port and restart receive workers."""
+        recv = self.kv_recv_thread
+        if recv is None:
+            return
+        if recv.engine is not None:
+            raise RuntimeError("Stale Mooncake receive engine survived device stop")
+        engine = global_te.transfer_engine
+        if engine is None:
+            raise RuntimeError("Mooncake transfer engine was not rebuilt")
+        self.engine = recv.engine = engine
+        self.te_rpc_port = self.xfer_handshake_metadata.te_rpc_port = engine.get_rpc_port()
+        device = next(iter(recv.kv_caches.values()))[0].device
+        recv.executor = ThreadPoolExecutor(max_workers=32, initializer=torch.npu.set_device, initargs=(device,))
+        logger.info(
+            "[FT] Mooncake Decode transfer resources restored: port=%s regions=%s",
+            self.te_rpc_port,
+            len(global_te.registered_buffers),
+        )
+
     def get_finished(self) -> tuple[set[str], set[str]]:
         done_sending = (
             self.kv_send_thread.get_and_clear_finished_requests(  # type: ignore[union-attr]

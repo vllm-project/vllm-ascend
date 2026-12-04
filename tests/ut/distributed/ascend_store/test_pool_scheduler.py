@@ -1103,9 +1103,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
         request_tracker.update.assert_called_once_with(new_block_ids, 128)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_build_connector_meta_new_req(self, mock_client_cls):
-        config = self._make_config()
+    def _new_request_step(self, config):
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
 
         # Setup a request via update_state_after_alloc
@@ -1136,8 +1134,31 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         sched_output.scheduled_cached_reqs = MagicMock()
         sched_output.scheduled_cached_reqs.req_ids = []
 
+        return scheduler, request, sched_output
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_build_connector_meta_new_req(self, mock_client_cls):
+        scheduler, _, sched_output = self._new_request_step(self._make_config())
         meta = self._build_connector_meta(scheduler, sched_output)
         self.assertTrue(len(meta.requests) >= 1)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_build_connector_meta_same_step_preempt_and_resume(self, mock_client_cls):
+        config = self._make_config()
+        config.use_v2_model_runner = True
+        scheduler, request, sched_output = self._new_request_step(config)
+        sched_output.preempted_req_ids = {"r1", "old"}
+        scheduler._request_trackers["r1"] = MagicMock()
+        scheduler._unfinished_requests["old"] = (MagicMock(), [[9]])
+        scheduler._async_loading_req_ids.update({"r1", "old"})
+
+        meta = self._build_connector_meta(scheduler, sched_output)
+        self.assertTrue(len(meta.requests) >= 1)
+        self.assertIs(scheduler._unfinished_requests["r1"][0], request)
+        self.assertNotIn("old", scheduler._unfinished_requests)
+        self.assertEqual(meta.preempted_req_ids, {"r1", "old"})
+        self.assertEqual(meta.loading_req_ids, {"r1"})
+        self.assertEqual(scheduler._request_trackers["r1"].allocated_block_ids_by_group, [[0, 1]])
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_new_request_uses_full_mrv2_reprefill_range(self, mock_client_cls):

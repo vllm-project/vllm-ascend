@@ -1,0 +1,18 @@
+pr: 22274
+entries:
+  - category: feature
+    text: >-
+      Extend Ascend fault-tolerance retry to recover supported KV-cache HBM UCE
+      faults by resetting the affected DP rank’s prefix cache and recapturing the original
+      V2 target-model graph plan, including PIECEWISE and mixed graph modes. Draft and encoder graph recovery is not supported.
+      Enable fault tolerance to use recovery; unsupported faults fail recovery
+      and require engine restart. HBM retry requires abort=true and clears all local cached prefixes on each DP rank with a KV fault.
+      Other DP ranks retain their cached prefixes.
+      Retained-request recompute retries also rebuild V2 graphs and their MC2 communicator.
+      A failed graph recovery requires an engine restart.
+      FT-enabled MoE decode ranks retain DP graph-mode coordination for all retry policies,
+      including HBM recovery; this adds a per-step DP synchronization.
+      Retry restores the Mooncake Hybrid decode transport.
+      With AscendStore KV pooling, requests preempted and rescheduled in the same
+      scheduler step can resume with their new allocation. HBM retry also restores
+      the Mooncake Hybrid decode transport and the pool store sharing its transfer engine inside a composite connector.
