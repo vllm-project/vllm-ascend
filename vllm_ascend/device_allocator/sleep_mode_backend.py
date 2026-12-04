@@ -35,15 +35,20 @@ class CaMemBackend(CuMemBackend):
 
     def __init__(self, allocator: Callable[[], CaMemAllocator] | None = None) -> None:
         super().__init__()
-        self.keep_graphs_resident = False
         self._staged_final: bool | None = None
         self._allocator = allocator or CaMemAllocator.get_instance
 
-    def suspend(self, discardable: Collection[int] = ()) -> None:
+    def suspend(self, discardable: Collection[int] = (), *, resident_tags: tuple[str, ...] = ()) -> None:
         self._state = "SUSPENDED"
-        self._allocator().sleep(
-            ("weights", "runtime", "cudagraph"), discardable, keep_graphs_resident=self.keep_graphs_resident
-        )
+        allocator = self._allocator()
+        offload_tags = ("weights", "runtime", "cudagraph")
+        if resident_tags:
+            allocations = (
+                (ptr, data) for ptr, data in allocator.pointer_to_data.items() if data.tag not in resident_tags
+            )
+            allocator.sleep_allocations(allocations, offload_tags, discardable)
+        else:
+            allocator.sleep(offload_tags, discardable)
 
     def resume(self, tags: list[str] | None = None) -> None:
         self._state = "RESUMING"

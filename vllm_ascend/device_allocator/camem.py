@@ -19,7 +19,7 @@
 import atexit
 import gc
 import os
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -183,8 +183,6 @@ class CaMemAllocator(CuMemAllocator):
         self,
         offload_tags: tuple[str, ...] | str | None = None,
         discardable: Collection[int] = (),
-        *,
-        keep_graphs_resident: bool = False,
     ) -> None:
         """
         Put the allocator in sleep mode.
@@ -201,7 +199,15 @@ class CaMemAllocator(CuMemAllocator):
             offload_tags = (offload_tags,)
 
         assert isinstance(offload_tags, tuple)
+        self.sleep_allocations(self.pointer_to_data.items(), offload_tags, discardable)
 
+    def sleep_allocations(
+        self,
+        allocations: Iterable[tuple[int, AllocationData]],
+        offload_tags: tuple[str, ...],
+        discardable: Collection[int],
+    ) -> None:
+        """Apply the sleep policy to the caller's selection of allocations."""
         # Workaround for verl v0.8.0: synchronize pending NPU work before
         # unmapping tensor memory. The exact root cause is unclear, but this
         # avoids rtMemcpy errors observed when releasing the mappings too early.
@@ -217,9 +223,7 @@ class CaMemAllocator(CuMemAllocator):
             if ptr in self.pointer_to_data and self.pointer_to_data[ptr].tag == "weights"
         }
 
-        for ptr, data in self.pointer_to_data.items():
-            if keep_graphs_resident and data.tag == "cudagraph":
-                continue
+        for ptr, data in allocations:
             offload = data.tag in offload_tags and ptr not in discarded
             if data.is_asleep:
                 if offload != (data.cpu_backup_tensor is not None):
@@ -255,9 +259,8 @@ class CaMemAllocator(CuMemAllocator):
             size_in_bytes = data.handle[1]
             cpu_ptr = data.cpu_backup_tensor.data_ptr()
             ACL_MEMCPY_DEVICE_TO_HOST = 2
-            status = memcpy(cpu_ptr, size_in_bytes, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
-            if status != 0:
-                raise RuntimeError(f"CaMem backup of {data.tag} failed with ACL error {status}")
+            dest_max = cpu_ptr + size_in_bytes * 2
+            memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
@@ -285,9 +288,8 @@ class CaMemAllocator(CuMemAllocator):
                     size_in_bytes = handle[1]
                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
                     ACL_MEMCPY_HOST_TO_DEVICE = 1
-                    status = memcpy(ptr, size_in_bytes, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
-                    if status != 0:
-                        raise RuntimeError(f"CaMem restore of {data.tag} failed with ACL error {status}")
+                    dest_max = ptr + size_in_bytes * 2
+                    memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):

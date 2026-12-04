@@ -27,7 +27,7 @@ def test_backend_suspend_forwards_discardable(allocator):
 
     backend.suspend({0x1000, 0x2000})
 
-    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000, 0x2000}, keep_graphs_resident=False)
+    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000, 0x2000})
     assert backend.state() == "SUSPENDED"
 
 
@@ -36,7 +36,7 @@ def test_backend_suspend_defaults_to_no_discardable(allocator):
 
     backend.suspend()
 
-    allocator.sleep.assert_called_once_with(SLEEP_TAGS, (), keep_graphs_resident=False)
+    allocator.sleep.assert_called_once_with(SLEEP_TAGS, ())
 
 
 def test_backend_resume_and_discard(allocator):
@@ -56,7 +56,7 @@ def test_backend_accepts_allocator_factory(allocator):
 
     backend.suspend({0x1000})
 
-    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000}, keep_graphs_resident=False)
+    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000})
 
 
 def test_backend_registered_with_upstream_factory():

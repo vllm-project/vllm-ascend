@@ -103,6 +103,7 @@ from vllm_ascend.device_allocator.sleep_mem_optimized import (
     serialized_model_execution,
     serialized_sleep_transition,
 )
+from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
@@ -414,7 +415,11 @@ class NPUWorker(GPUWorker):
         global_te.unregister_buffer()
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
-        backend.suspend(discardable)
+        if reuse is not None and not reuse.offloading:
+            assert isinstance(backend, CaMemBackend)
+            backend.suspend(discardable, resident_tags=("cudagraph",))
+        else:
+            backend.suspend(discardable)
         free_bytes_after_sleep, total = torch.npu.mem_get_info()
         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
         used_bytes = total - free_bytes_after_sleep

@@ -392,10 +392,18 @@ def test_ineligible_graphs_and_communicators_stay_resident(case):
     manager.acl_graph = MagicMock()
     case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
     allocator = MagicMock()
+    graph = SimpleNamespace(tag="cudagraph", is_asleep=False)
+    kv = SimpleNamespace(tag="kv_cache", is_asleep=False)
+    allocator.pointer_to_data = {1: graph, 2: kv}
     backend = CaMemBackend(lambda: allocator)
     manager.sleep(2, backend=backend)
-    backend.suspend()
-    allocator.sleep.assert_called_once_with(("weights", "runtime", "cudagraph"), (), keep_graphs_resident=True)
+    assert not manager.graph_reuse.offloading
+    backend.suspend(resident_tags=("cudagraph",))
+    allocator.sleep_allocations.assert_called_once()
+    allocations, offload_tags, discardable = allocator.sleep_allocations.call_args.args
+    assert list(allocations) == [(2, kv)]
+    assert offload_tags == ("weights", "runtime", "cudagraph")
+    assert discardable == ()
     manager.restore_graph_resources(backend, None, MagicMock())
     manager.acl_graph.sleep.assert_not_called()
     manager.acl_graph.wakeup.assert_not_called()
