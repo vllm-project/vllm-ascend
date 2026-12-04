@@ -200,3 +200,91 @@ def test_native_context_respects_packed_reader_mask(prepacked):
         0.04,
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mask_stop", [False, True])
+def test_prefill_argmax_matches_upstream_with_chunked_rows(mask_stop):
+    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+    from vllm_ascend.models.hy_v4_flash.prefill import sample_prefill
+
+    vocab = 8201
+    logits = torch.zeros((4, vocab + 3))[:, :vocab]
+    logits[0, [5, 8194]] = 9  # Equal maxima on different tiles.
+    logits[1, 17] = float("nan")
+    logits[1, 8199] = 11
+    logits[2].fill_(float("nan"))
+    logits[3, [2, 3, 8198]] = torch.tensor([8.0, 7.0, 10.0])
+    batch = SimpleNamespace(
+        idx_mapping=torch.tensor([1, 3, 0, 2], dtype=torch.int32),
+        positions=torch.tensor([8, 15, 6, 17, 19, 7], dtype=torch.int64),
+        logits_indices=torch.tensor([2, 3, 4, 5]),
+        seq_lens=torch.tensor([7, 18, 20, 8], dtype=torch.int32),
+    )
+    lens = torch.tensor([20, 9, 8, 18], dtype=torch.int32)
+    bias = SimpleNamespace(
+        min_lens=SimpleNamespace(gpu=torch.tensor([18, 10, 10, 18])),
+        num_stop_token_ids=SimpleNamespace(gpu=torch.tensor([0, 1, 2, 1])),
+        stop_token_ids=SimpleNamespace(gpu=torch.tensor([[0, 0], [5, 0], [8198, 2], [8199, 0]])),
+    )
+    expected = logits.clone()
+    if mask_stop:
+        expected[0, 5] = -torch.inf
+        expected[3, [8198, 2]] = -torch.inf
+    token, sampled, rejected = sample_prefill(logits, batch, bias, lens, mask_stop)
+    assert torch.equal(token, greedy_argmax(expected))
+    assert sampled.tolist() == [0, 1, 1, 1] and rejected.tolist() == [0, 0, 0, 0]
+    assert logits[0, 5] == 9 and logits[3, 8198] == 10
+
+
+@pytest.mark.parametrize("with_tables", [False, True])
+def test_prefill_row_entry_preserves_prompt_state(with_tables):
+    from vllm_ascend.models.hy_v4_flash.prefill import prepare_hy4_prefill_inputs
+
+    buffers = SimpleNamespace(
+        input_ids=torch.full((8,), -1, dtype=torch.int32),
+        positions=torch.full((8,), -1, dtype=torch.int64),
+        seq_lens=torch.full((4,), -1, dtype=torch.int32),
+    )
+    ids = torch.arange(32, dtype=torch.int32).view(4, 8)
+    states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=ids),
+        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([2, 0, 3, 0], dtype=torch.int32)),
+        prefill_len=SimpleNamespace(gpu=torch.tensor([4, 8, 7, 8], dtype=torch.int32)),
+        next_prefill_tokens=torch.full((2, 4), -1, dtype=torch.int32),
+    )
+    mapping = torch.tensor([2, 0], dtype=torch.int32)
+    starts = torch.tensor([0, 3, 5], dtype=torch.int32)
+    tables = None
+    if with_tables:
+        source = torch.arange(16, dtype=torch.int32).view(4, 4) + 1
+        gathered = torch.full_like(source, -1)
+        tables = SimpleNamespace(
+            num_kv_cache_groups=1,
+            _num_dirty_rows=3,
+            input_block_tables=[gathered],
+            block_table_ptrs=torch.tensor([source.data_ptr()]),
+            input_block_table_ptrs=torch.tensor([gathered.data_ptr()]),
+            block_table_strides=torch.tensor([4]),
+            num_blocks=SimpleNamespace(gpu=torch.full((1, 4), 4, dtype=torch.int32)),
+            sliding_window_reach=torch.tensor([0]),
+            block_sizes_tensor=torch.tensor([2], dtype=torch.int32),
+            slot_mappings=torch.full((1, 8), -9, dtype=torch.int64),
+            slot_mapping_enabled=torch.tensor([True]),
+            _block_table_window_size=4,
+            has_sliding_window_groups=False,
+        )
+    indices, history, attn, _ = prepare_hy4_prefill_inputs(
+        buffers, states, mapping, starts, lookback_depth=2, tables=tables, num_tokens=5
+    )
+    assert buffers.input_ids.tolist() == [19, 20, 21, 2, 3, -1, -1, -1]
+    assert buffers.positions.tolist() == [3, 4, 5, 2, 3, -1, -1, -1]
+    assert buffers.seq_lens.tolist() == [6, 4, 0, 0]
+    assert states.next_prefill_tokens[:, mapping.long()].tolist() == [[22, 0], [0, 0]]
+    assert indices.tolist() == [2, 4] and history.tolist() == [[18, 17], [1, 0]]
+    if with_tables:
+        blocks, slots = attn
+        assert torch.equal(blocks[0], source[mapping.long()]) and not gathered[2].any()
+        assert slots.tolist() == [[21, 22, 23, 4, 5]]
+    else:
+        assert attn is None
