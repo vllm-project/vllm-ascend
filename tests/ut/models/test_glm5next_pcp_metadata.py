@@ -15,21 +15,25 @@ from vllm_ascend.models.glm5next.recoverssm_metadata import (
     Glm5NextRecoverSSMMetadataBuilder,
 )
 from vllm_ascend.ops import recurrent_pcp
-from vllm_ascend.ops.recurrent_pcp import PackedPCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
-def _make_permutation_builder(builder_cls=PackedPCPRecurrentMetadataBuilderMixin):
+def _make_permutation_builder(builder_cls=PCPRecurrentMetadataBuilderMixin):
     builder = builder_cls.__new__(builder_cls)
     builder.pcp_size = 2
     builder._is_pcp_decode_sharded = True
     builder._pcp_gather_indices = torch.empty(16, dtype=torch.int64)
+    builder._pcp_restore_idx = torch.empty(16, dtype=torch.long)
+    builder._pcp_restore_mask = torch.empty(16, dtype=torch.bool)
+    builder._pcp_local_idx = torch.empty(8, dtype=torch.long)
+    builder._pcp_local_mask = torch.empty(8, dtype=torch.bool)
     return builder
 
 
 def _make_permutation_context(local_tokens, global_tokens):
     return AscendPCPAttentionContext(
-        global_batch=SimpleNamespace(is_dummy=True, num_tokens_after_padding=global_tokens),
+        global_batch=SimpleNamespace(is_dummy=True, num_tokens_after_padding=global_tokens, num_tokens=global_tokens),
         global_block_tables=(),
         global_slot_mappings=torch.empty(0),
         hidden_restore_idx=torch.arange(global_tokens),
@@ -45,29 +49,34 @@ def _make_permutation_context(local_tokens, global_tokens):
         (3, 3, [0, 1, 2, 0, 1, 2]),
     ],
 )
-def test_glm_metadata_refreshes_capture_indices_without_mutating_pcp(local_tokens, global_tokens, expected):
+def test_glm_metadata_refreshes_capture_indices_without_mutating_pcp(
+    local_tokens, global_tokens, expected, monkeypatch
+):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = _make_permutation_builder()
     capture_context = _make_permutation_context(local_tokens, global_tokens)
     captured = builder._attach_pcp(SimpleNamespace(pcp_context=capture_context), capture_context)
-    indices = captured.pcp_context.padded_gather_idx
+    indices = captured.pcp_output_indices
     assert indices.tolist() == expected
     assert capture_context.padded_gather_idx is None
     # The graph keeps this address while subsequent batches change ownership.
     source = torch.arange(2 * local_tokens).flip(0) % global_tokens
     live_context = replace(
         capture_context,
-        global_batch=SimpleNamespace(is_dummy=False),
+        global_batch=SimpleNamespace(is_dummy=False, num_tokens=global_tokens),
         padded_gather_idx=source,
     )
     live = builder._attach_pcp(SimpleNamespace(pcp_context=live_context), live_context)
-    assert live.pcp_context.padded_gather_idx.data_ptr() == indices.data_ptr()
+    assert live.pcp_output_indices.data_ptr() == indices.data_ptr()
+    assert live.pcp_restore_idx.data_ptr() == captured.pcp_restore_idx.data_ptr()
     assert indices.data_ptr() != source.data_ptr()
     torch.testing.assert_close(indices, source)
     assert live_context.padded_gather_idx is source
 
 
 @pytest.mark.parametrize("invalid", ["missing-layout", "empty-local"])
-def test_glm_metadata_rejects_invalid_permutations(invalid):
+def test_glm_metadata_rejects_invalid_permutations(invalid, monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = _make_permutation_builder()
     context = _make_permutation_context(2, 4)
     if invalid == "missing-layout":
@@ -85,7 +94,8 @@ def test_glm_metadata_rejects_invalid_permutations(invalid):
         pytest.param(Glm5NextRecoverSSMMetadataBuilder, AscendKDARecoverSSMMetadataBuilder, id="recoverssm"),
     ],
 )
-def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
+def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls, monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = _make_permutation_builder(builder_cls)
     context = _make_permutation_context(2, 4)
     common = SimpleNamespace()
@@ -94,8 +104,8 @@ def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
         metadata = builder.build(0, common)
     build.assert_called_once_with(0, common)
     assert metadata is base_metadata
-    assert metadata.pcp_context.padded_gather_idx.data_ptr() == builder._pcp_gather_indices.data_ptr()
-    assert metadata.pcp_context.padded_gather_idx.tolist() == [0, 1, 2, 3]
+    assert metadata.pcp_output_indices.data_ptr() == builder._pcp_gather_indices.data_ptr()
+    assert metadata.pcp_output_indices.tolist() == [0, 1, 2, 3]
     assert context.padded_gather_idx is None
 
 
@@ -106,22 +116,26 @@ def test_replicated_decode_skips_permutation_until_prefill():
     source = torch.tensor([0, 1, 0, 1])
     context = replace(
         _make_permutation_context(2, 2),
-        global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=torch.tensor([False]), has_prefill=False),
+        global_batch=SimpleNamespace(
+            is_dummy=False, num_tokens=2, is_prefilling_np=torch.tensor([False]), has_prefill=False
+        ),
         padded_gather_idx=source,
     )
     metadata = SimpleNamespace(pcp_context=context)
     assert builder._attach_pcp(metadata, context) is metadata
     assert metadata.pcp_context is context
     assert metadata.pcp_context.padded_gather_idx is source
+    assert not metadata.pcp_needs_token_gather
+    assert metadata.pcp_output_indices is None
     assert torch.all(builder._pcp_gather_indices == -1)
 
     # A later prefill must still refresh the persistent graph-owned storage.
     context.global_batch.is_prefilling_np[0] = True
     context.global_batch.has_prefill = True
     metadata = builder._attach_pcp(metadata, context)
-    assert metadata.pcp_context is not context
-    assert metadata.pcp_context.padded_gather_idx.data_ptr() == builder._pcp_gather_indices.data_ptr()
-    torch.testing.assert_close(metadata.pcp_context.padded_gather_idx, source)
+    assert metadata.pcp_needs_token_gather
+    assert metadata.pcp_output_indices.data_ptr() == builder._pcp_gather_indices.data_ptr()
+    torch.testing.assert_close(metadata.pcp_output_indices, source)
     assert context.padded_gather_idx is source
 
 
@@ -129,7 +143,7 @@ def test_replicated_decode_skips_permutation_until_prefill():
     ("mode", "shard_decode", "expected_capture_size"),
     [(CUDAGraphMode.PIECEWISE, True, 4), (CUDAGraphMode.FULL, False, 4), (CUDAGraphMode.FULL, True, 8)],
 )
-def test_packed_builder_scales_only_sharded_full_graph_capacity(mode, shard_decode, expected_capture_size):
+def test_pcp_builder_scales_only_sharded_full_graph_capacity(mode, shard_decode, expected_capture_size):
     parallel = SimpleNamespace(prefill_context_parallel_size=2, pcp_shard_decode_requests=shard_decode)
     graph = SimpleNamespace(cudagraph_mode=mode, max_cudagraph_capture_size=4)
     config = SimpleNamespace(
@@ -148,25 +162,11 @@ def test_packed_builder_scales_only_sharded_full_graph_capacity(mode, shard_deco
     assert graph.max_cudagraph_capture_size == 4
 
 
-def test_shared_reorder_preserves_packed_and_masked_padding(monkeypatch):
+def test_shared_reorder_masks_fixed_input_and_local_padding(monkeypatch):
     rank_input = torch.tensor([[20.0], [99.0]])
     gathered = torch.tensor([[10.0], [30.0], [20.0], [99.0]])
     group = SimpleNamespace(rank_in_group=1, all_gather=lambda values, dim: gathered)
-    parallel = SimpleNamespace(prefill_context_parallel_size=2)
-    graph = SimpleNamespace(max_cudagraph_capture_size=None)
-    config = SimpleNamespace(
-        parallel_config=parallel, compilation_config=graph, scheduler_config=SimpleNamespace(max_num_batched_tokens=2)
-    )
-
-    class Base:
-        def __init__(self, spec, layers, config, device):
-            self.decode_cudagraph_max_bs = 0
-
-    class MaskedBuilder(recurrent_pcp.PCPRecurrentMetadataBuilderMixin, Base):
-        pass
-
     monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: group)
-    masked_builder = MaskedBuilder(None, [], config, torch.device("cpu"))
     context = replace(
         _make_permutation_context(2, 3),
         global_batch=SimpleNamespace(is_dummy=False, num_tokens=3),
@@ -174,20 +174,13 @@ def test_shared_reorder_preserves_packed_and_masked_padding(monkeypatch):
         local_token_indices=torch.tensor([1]),
         padded_gather_idx=torch.tensor([0, 2, 1, 0]),
     )
-    packed = _make_permutation_builder()._attach_pcp(SimpleNamespace(pcp_context=context), context).pcp_context
-    masked = masked_builder._attach_pcp(SimpleNamespace(), context)
+    masked = _make_permutation_builder()._attach_pcp(SimpleNamespace(), context)
     monkeypatch.setattr(recurrent_pcp, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"kda": masked}))
 
-    packed_tokens = recurrent_pcp.gather_recurrent_pcp_tokens(rank_input, group, packed.hidden_restore_idx)
     masked_tokens = recurrent_pcp.pcp_gather_tokens(rank_input, 2, "kda")
-    torch.testing.assert_close(packed_tokens, torch.tensor([[10.0], [20.0], [30.0]]))
     torch.testing.assert_close(masked_tokens, torch.tensor([[10.0], [20.0], [30.0], [0.0]]))
-
-    out = torch.empty_like(rank_input)
-    selected = recurrent_pcp.select_recurrent_pcp_tokens(packed_tokens, packed.padded_gather_idx[2:], out=out)
-    assert selected is out
-    torch.testing.assert_close(selected, torch.tensor([[20.0], [10.0]]))
-    torch.testing.assert_close(recurrent_pcp.pcp_scatter_tokens(masked_tokens, 2, "kda"), torch.tensor([[20.0], [0.0]]))
+    local = recurrent_pcp.finish_recurrent_pcp_output(masked_tokens, masked, select_rows=True)
+    torch.testing.assert_close(local, torch.tensor([[20.0], [0.0]]))
 
 
 def test_select_recurrent_pcp_tokens_masks_output_buffer_in_place():

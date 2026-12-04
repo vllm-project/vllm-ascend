@@ -800,7 +800,7 @@ def test_glm_pcp2_mtp5_capture_exceeds_local_limit(builder_cls):
     assert config.compilation_config.max_cudagraph_capture_size == 256
 
 
-def test_kimi_recoverssm_uses_glm_packed_capacity():
+def test_kimi_recoverssm_uses_shared_pcp_capacity():
     config = _make_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     config.cache_config.use_kda_recoverssm = True
     config.parallel_config.prefill_context_parallel_size = 2
@@ -810,7 +810,7 @@ def test_kimi_recoverssm_uses_glm_packed_capacity():
     builder = AscendKimiKDARecoverSSMMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
     assert builder.decode_cudagraph_max_bs == 8
     assert config.compilation_config.max_cudagraph_capture_size == 4
-    assert not hasattr(builder, "_pcp_restore_idx")
+    assert builder._pcp_restore_idx.numel() == 2 * config.scheduler_config.max_num_batched_tokens
     assert builder._pcp_gather_indices.numel() == 2 * config.scheduler_config.max_num_batched_tokens
 
 

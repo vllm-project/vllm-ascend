@@ -25,7 +25,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
 )
-from vllm_ascend.ops.recurrent_pcp import PackedPCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 
 
 @contextmanager
@@ -203,5 +203,5 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         )
 
 
-class Glm5NextRecoverSSMMetadataBuilder(PackedPCPRecurrentMetadataBuilderMixin, AscendKDARecoverSSMMetadataBuilder):
+class Glm5NextRecoverSSMMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendKDARecoverSSMMetadataBuilder):
     pass

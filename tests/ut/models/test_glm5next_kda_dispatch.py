@@ -181,6 +181,10 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     metadata = SimpleNamespace(
         pcp_context=pcp_context if pcp_size > 1 else None,
         pcp_needs_token_gather=gathers_pcp,
+        pcp_restore_idx=torch.tensor(restore + [0] * (len(mapping) - len(restore))),
+        pcp_restore_mask=torch.arange(len(mapping)) < len(restore),
+        pcp_local_idx=pcp_context.padded_gather_idx.chunk(2)[pcp_rank],
+        pcp_local_mask=torch.tensor(gathered_rows).chunk(2)[pcp_rank] >= 0 if gathers_pcp else None,
         pcp_output_indices=pcp_context.padded_gather_idx if use_reduce_scatter else None,
     )
     monkeypatch.setattr(
@@ -206,15 +210,19 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     local_input = gathered[pcp_rank * 4 : (pcp_rank + 1) * 4]
     output = layer(local_input, torch.arange(4))
 
-    assert seen == (list(range(len(restore))) if gathers_pcp else local_input[:, 0].tolist())
+    assert seen == (
+        list(range(len(restore))) + [0] * (len(mapping) - len(restore)) if gathers_pcp else local_input[:, 0].tolist()
+    )
     expected = mapping[pcp_rank * 4 : (pcp_rank + 1) * 4] if gathers_pcp else local_input[:, 0].tolist()
+    if gathers_pcp:
+        expected = [value if valid else 0 for value, valid in zip(expected, metadata.pcp_local_mask)]
     assert output[:, 0].tolist() == expected
     assert torch.count_nonzero(output[:, 1]) == 0
     if pcp_projection:
         assert projection.pcp_group.reduce_scatter.call_count == int(use_reduce_scatter)
         assert projection.pcp_group.all_reduce.call_count == int(pcp_size > 1 and not use_reduce_scatter)
         if mixed and pcp_size > 1 and not decode_sharded:
-            assert projection.pcp_group.all_reduce.call_args.args[0].shape[0] == 6
+            assert projection.pcp_group.all_reduce.call_args.args[0].shape[0] == 8
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -238,7 +246,8 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     def recurrent(qkv_proj_states, g1, beta, core_attn_out):
         # A CPU recurrence makes stale or misordered request state observable;
         # the device convolution and KDA kernels are outside this routing test.
-        assert qkv_proj_states.shape[0] == len(metadata.request_ids)
+        assert qkv_proj_states.shape[0] == metadata.pcp_restore_idx.numel()
+        assert torch.count_nonzero(qkv_proj_states[len(metadata.request_ids) :]) == 0
         core_attn_out.zero_()
         for row, req in enumerate(metadata.request_ids):
             state[req] = state.get(req, 0) + qkv_proj_states[row, 0].item()
@@ -259,6 +268,10 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
             hidden_restore_idx=torch.tensor(restore),
             padded_gather_idx=torch.tensor(mapping),
         )
+        metadata.pcp_restore_idx = torch.tensor(restore + [0] * (len(mapping) - len(restore)))
+        metadata.pcp_restore_mask = torch.arange(len(mapping)) < len(restore)
+        metadata.pcp_local_idx = torch.tensor(mapping).chunk(2)[rank]
+        metadata.pcp_local_mask = torch.ones_like(metadata.pcp_local_idx, dtype=torch.bool)
         global_hidden = torch.tensor([[value, 0] for value in values], dtype=torch.float32)
         gathered = global_hidden[mapping]
         layer.pcp_group = SimpleNamespace(all_gather=Mock(return_value=gathered))

@@ -134,13 +134,15 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     projection.return_bias = True
     projection.quant_method = SimpleNamespace(apply=lambda layer, rows, bias: rows)
     model.out_proj = projection
-    global_hidden = gathered[[0, 2, 1]]
+    global_hidden = torch.cat((gathered[[0, 2, 1]], torch.zeros_like(gathered[:1])))
     local_hidden = gathered[:2]
     output = torch.empty_like(local_hidden)
     indices = torch.tensor([0, 2, 1, 0])
     metadata = SimpleNamespace(
         pcp_needs_token_gather=True,
-        pcp_context=SimpleNamespace(hidden_restore_idx=torch.tensor([0, 2, 1]), padded_gather_idx=indices),
+        pcp_restore_idx=torch.tensor([0, 2, 1, 0]),
+        pcp_restore_mask=torch.tensor([True, True, True, False]),
+        pcp_local_mask=torch.tensor([True, True]),
         pcp_output_indices=indices,
     )
     forward_context = SimpleNamespace(attn_metadata={model.prefix: metadata}, no_compile_layers={model.prefix: model})

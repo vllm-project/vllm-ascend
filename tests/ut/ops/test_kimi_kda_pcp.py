@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -232,6 +233,10 @@ def make_builder(builder_cls=KimiKDAHostMetadataBuilder, *, shard_decode=False):
     builder.pcp_size = 2
     builder._is_pcp_decode_sharded = shard_decode
     builder._pcp_gather_indices = torch.empty(16, dtype=torch.long)
+    builder._pcp_restore_idx = torch.empty(16, dtype=torch.long)
+    builder._pcp_restore_mask = torch.empty(16, dtype=torch.bool)
+    builder._pcp_local_idx = torch.empty(8, dtype=torch.long)
+    builder._pcp_local_mask = torch.empty(8, dtype=torch.bool)
     return builder
 
 
@@ -239,6 +244,7 @@ def make_packed_context(restore, mapping, local_tokens, prefills):
     return AscendPCPAttentionContext(
         local_num_tokens=local_tokens,
         global_batch=SimpleNamespace(
+            num_tokens=len(restore),
             has_prefill=any(prefills),
             is_prefilling_np=torch.tensor(prefills),
             is_dummy=False,
@@ -269,13 +275,19 @@ def test_pcp_causal_order_decode_sharding_and_padding(
     local_input = gathered.chunk(2)[rank]
     builder = make_builder(shard_decode=shard_decode)
     context = make_packed_context(restore, mapping, local_tokens, prefills)
+    local_mapping = context.padded_gather_idx.chunk(2)[rank]
+    context = replace(context, local_token_indices=local_mapping[local_input[:, 0] >= 0])
     metadata = builder._attach_pcp(SimpleNamespace(), context)
     group = SimpleNamespace(rank_in_group=rank, all_gather=Mock(return_value=gathered))
     positions = torch.arange(local_tokens)
 
     def project(hidden, passed_positions):
         assert passed_positions is positions
-        expected = gathered[restore] if metadata.pcp_needs_token_gather else local_input
+        if metadata.pcp_needs_token_gather:
+            expected = torch.zeros_like(gathered)
+            expected[: len(restore)] = gathered[restore]
+        else:
+            expected = local_input
         torch.testing.assert_close(hidden, expected)
         projected = hidden * 10 + 1
         if use_reduce_scatter:
@@ -295,19 +307,22 @@ def test_pcp_causal_order_decode_sharding_and_padding(
     assert group.all_gather.call_count == int(any(prefills) or shard_decode)
     assert (metadata.pcp_output_indices is not None) == use_reduce_scatter
     expected = gathered[restore][mapping].chunk(2)[rank] if metadata.pcp_needs_token_gather else local_input
-    torch.testing.assert_close(result, expected * 10 + 1)
+    torch.testing.assert_close(result, (expected * 10 + 1).masked_fill(local_input < 0, 0))
 
 
-def test_pcp_metadata_refresh_preserves_captured_addresses():
+def test_pcp_metadata_refresh_preserves_captured_addresses(monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = make_builder(shard_decode=True)
     capture = make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False])
     runtime = make_packed_context([2, 0, 0], [2, 0, 1, 0], 2, [False])
     first = builder._attach_pcp(SimpleNamespace(), capture)
     replay = builder._attach_pcp(SimpleNamespace(), runtime)
     assert first.pcp_output_indices.data_ptr() == replay.pcp_output_indices.data_ptr()
-    assert replay.pcp_context.hidden_restore_idx is runtime.hidden_restore_idx
     assert replay.pcp_output_indices.tolist() == [2, 0, 1, 0]
-    assert not hasattr(replay, "pcp_restore_idx")
+    assert first.pcp_restore_idx.data_ptr() == replay.pcp_restore_idx.data_ptr()
+    assert first.pcp_restore_mask.data_ptr() == replay.pcp_restore_mask.data_ptr()
+    assert replay.pcp_restore_idx.tolist() == [2, 0, 0, 0]
+    assert replay.pcp_restore_mask.tolist() == [True, True, True, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
@@ -318,7 +333,8 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
         (AscendGDNPCPMetadataBuilder, AscendGDNAttentionMetadataBuilder),
     ],
 )
-def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, base_cls):
+def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, base_cls, monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = make_builder(builder_cls, shard_decode=True)
     context = make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False])
     common = SimpleNamespace(pcp_context=context)
@@ -338,7 +354,8 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
         else:
             result = builder.build(common_prefix_len=0, common_attn_metadata=common)
     assert result.pcp_needs_token_gather
-    assert result.pcp_context.hidden_restore_idx is context.hidden_restore_idx
+    assert result.pcp_restore_idx.tolist() == [0, 2, 1, 0]
+    assert result.pcp_restore_mask.tolist() == [True, True, True, False]
     assert result.pcp_output_indices.tolist() == [0, 2, 1, 0]
 
 
@@ -349,7 +366,6 @@ def test_pcp_fake_ops_keep_shapes_traceable():
         local = torch.empty(7, 32)
         global_tokens = torch.ops.vllm.pcp_gather_tokens(local, 2, "kda")
         assert global_tokens.shape == (14, 32)
-        assert torch.ops.vllm.pcp_scatter_tokens(global_tokens, 2, "kda").shape == local.shape
         output = torch.empty_like(local)
         assert torch.ops.vllm.recurrent_pcp_forward_with_output(local, output, "kda") is None
         assert output.shape == local.shape

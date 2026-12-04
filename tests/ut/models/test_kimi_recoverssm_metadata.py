@@ -11,6 +11,7 @@ from vllm.config.compilation import CUDAGraphMode
 from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
 from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
+from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -55,9 +56,11 @@ def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config
 
     assert config.compilation_config.max_cudagraph_capture_size == 4
     assert builder.decode_cudagraph_max_bs == 4 * pcp_size
-    assert not hasattr(builder, "_pcp_restore_idx")
     if pcp_size > 1:
+        assert builder._pcp_restore_idx.numel() == 16 * pcp_size
         assert builder._pcp_gather_indices.numel() == 16 * pcp_size
+    else:
+        assert not hasattr(builder, "_pcp_restore_idx")
 
 
 def test_recoverssm_pcp_build_attaches_runner_layout():
@@ -65,11 +68,16 @@ def test_recoverssm_pcp_build_attaches_runner_layout():
     builder.pcp_size = 2
     builder._is_pcp_decode_sharded = True
     builder._pcp_gather_indices = torch.empty(8, dtype=torch.long)
+    builder._pcp_restore_idx = torch.empty(8, dtype=torch.long)
+    builder._pcp_restore_mask = torch.empty(8, dtype=torch.bool)
+    builder._pcp_local_idx = torch.empty(4, dtype=torch.long)
+    builder._pcp_local_mask = torch.empty(4, dtype=torch.bool)
     context = AscendPCPAttentionContext(
         local_num_tokens=2,
         hidden_restore_idx=torch.tensor([0, 2, 1]),
         padded_gather_idx=torch.tensor([0, 2, 1, 0]),
-        global_batch=SimpleNamespace(is_dummy=False, has_prefill=False),
+        local_token_indices=torch.tensor([0, 2]),
+        global_batch=SimpleNamespace(is_dummy=False, has_prefill=False, num_tokens=3),
         global_block_tables=(),
         global_slot_mappings=torch.empty(0),
     )
@@ -80,13 +88,15 @@ def test_recoverssm_pcp_build_attaches_runner_layout():
         result = builder.build(0, common, fast_build=True)
 
     build_base.assert_called_once_with(0, common, fast_build=True)
-    assert result.pcp_context.hidden_restore_idx is context.hidden_restore_idx
+    assert result.pcp_restore_idx.tolist() == [0, 2, 1, 0]
+    assert result.pcp_restore_mask.tolist() == [True, True, True, False]
     assert result.pcp_output_indices.tolist() == [0, 2, 1, 0]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
-def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
+def test_recoverssm_real_builder_propagates_pcp_context(for_capture, monkeypatch):
     device = torch.device("cpu")
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=1))
 
     def make_recoverssm(spec, layers, config, device):
         config.parallel_config.prefill_context_parallel_size = 2
@@ -113,7 +123,7 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
         local_num_tokens=2,
         hidden_restore_idx=torch.tensor([0, 2, 1, 3]),
         padded_gather_idx=None if for_capture else torch.tensor([0, 2, 1, 3]),
-        global_batch=SimpleNamespace(is_dummy=for_capture, num_tokens_after_padding=4, has_prefill=False),
+        global_batch=SimpleNamespace(is_dummy=for_capture, num_tokens=4, num_tokens_after_padding=4, has_prefill=False),
         global_block_tables=(),
         global_slot_mappings=torch.empty(0),
     )
@@ -125,7 +135,7 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
     else:
         metadata = builder.build(0, common, torch.ones(4, dtype=torch.int32), torch.zeros(4, dtype=torch.int32))
 
-    assert metadata.pcp_context.hidden_restore_idx is context.hidden_restore_idx
+    assert metadata.pcp_restore_idx.tolist() == [0, 2, 1, 3]
     assert metadata.recoverssm_context is recoverssm_context
     assert metadata.recoverssm_commit is not None
     assert metadata.pcp_output_indices.tolist() == ([0, 1, 2, 3] if for_capture else [0, 2, 1, 3])
@@ -139,7 +149,7 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
         replay = builder.build(0, common, torch.ones(4, dtype=torch.int32), torch.zeros(4, dtype=torch.int32))
         assert replay.pcp_output_indices.data_ptr() == packed_address
         assert replay.pcp_output_indices.tolist() == [2, 1, 0, 0]
-        assert replay.pcp_context.hidden_restore_idx.tolist() == [3, 1, 2, 0]
+        assert replay.pcp_restore_idx.tolist() == [3, 1, 2, 0]
 
 
 def test_recoverssm_commit_uses_corrected_lengths_across_page_boundary():

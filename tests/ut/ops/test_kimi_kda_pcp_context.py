@@ -50,6 +50,7 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
             global_slot_mappings=torch.empty(0),
             hidden_restore_idx=restore,
             padded_gather_idx=layout,
+            local_token_indices=torch.arange(rank, 15, 8),
         )
         common.pcp_context = context
         if for_capture:
@@ -61,7 +62,8 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
     group.all_gather = lambda x, dim: gathered
 
     def project(hidden, positions):
-        torch.testing.assert_close(hidden[:, 0], torch.arange(15).float())
+        torch.testing.assert_close(hidden[:15, 0], torch.arange(15).float())
+        assert hidden[15, 0] == 0
         return (hidden[metadata.pcp_output_indices] * 10 + 1).chunk(8)[rank]
 
     forward = SimpleNamespace(
@@ -75,4 +77,6 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
         output = torch.empty_like(local)
         recurrent_pcp.recurrent_pcp_forward_with_output(local, output, "kda")
     expected = layout.chunk(8)[rank].float() * 10 + 1
+    if rank == 7:
+        expected[1] = 0
     torch.testing.assert_close(output[:, 0], expected)

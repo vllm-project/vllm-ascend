@@ -44,9 +44,9 @@ from vllm_ascend.ops.head_parallel import (
     load_head_shard,
 )
 from vllm_ascend.ops.recurrent_pcp import (
-    PackedPCPRecurrentMetadataBuilderMixin,
+    PCPRecurrentMetadataBuilderMixin,
+    finish_recurrent_pcp_output,
     gather_recurrent_pcp_tokens,
-    select_local_recurrent_pcp_output,
 )
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
-class Glm5NextGDNHostMetadataBuilder(PackedPCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+class Glm5NextGDNHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     pass
 
 
@@ -355,17 +355,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
-        pcp_context = getattr(attn_metadata, "pcp_context", None)
         gather_pcp_tokens = getattr(attn_metadata, "pcp_needs_token_gather", False)
         local_num_tokens = hidden_states.size(0)
         if gather_pcp_tokens:
-            assert pcp_context is not None
-            assert pcp_context.padded_gather_idx is not None
             # Restore both split prefills and single-owner decodes to global
             # request order. Every rank must advance its KDA state, including
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
-            hidden_states = gather_recurrent_pcp_tokens(hidden_states, self.pcp_group, pcp_context.hidden_restore_idx)
+            hidden_states = gather_recurrent_pcp_tokens(
+                hidden_states, self.pcp_group, attn_metadata.pcp_restore_idx, attn_metadata.pcp_restore_mask
+            )
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -402,7 +401,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
             g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
-            core_attn_out = torch.empty(
+            # Projection covers the fixed PCP extent even when recurrence writes only the valid rows.
+            allocate_output = torch.zeros if gather_pcp_tokens else torch.empty
+            core_attn_out = allocate_output(
                 (1, num_tokens, self.local_num_heads, self.head_dim),
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
@@ -416,29 +417,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
         core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        if gather_pcp_tokens:
-            assert pcp_context is not None
-            if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
-                raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
         output_indices = getattr(attn_metadata, "pcp_output_indices", None)
-        if output_indices is not None and isinstance(self.o_proj, HeadParallelRowLinear):
+        reduce_scatter = output_indices is not None and isinstance(self.o_proj, HeadParallelRowLinear)
+        if reduce_scatter:
             logger.info_once("KDA PCP sharded output uses packed ReduceScatter.")
             output = self.o_proj(core_attn_out, pcp_output_indices=output_indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-            if gather_pcp_tokens:
-                assert pcp_context is not None
-                # Preserve the graph-owned output address on the fallback path.
-                local_output = select_local_recurrent_pcp_output(
-                    output, pcp_context.padded_gather_idx, self.pcp_rank, local_num_tokens, out=output_buffer
-                )
-                return local_output if output_buffer is None else None
             if self.projection_tp is not None:
                 output = output[:local_num_tokens]
-        if output_buffer is None:
-            return output
-        output_buffer.copy_(output)
-        return None
+        local_output = finish_recurrent_pcp_output(
+            output, attn_metadata, select_rows=gather_pcp_tokens and not reduce_scatter, out=output_buffer
+        )
+        return local_output if output_buffer is None else None
 
     def _forward_core(
         self,

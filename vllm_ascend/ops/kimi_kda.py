@@ -48,7 +48,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
-from vllm_ascend.ops.recurrent_pcp import PackedPCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -228,7 +228,7 @@ def _prepare_beta(
     return beta if is_preprocessed else beta.float().sigmoid()
 
 
-class KimiKDAHostMetadataBuilder(PackedPCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+class KimiKDAHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     pass
 
 
