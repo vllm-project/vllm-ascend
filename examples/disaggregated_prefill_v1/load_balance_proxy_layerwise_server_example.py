@@ -560,8 +560,9 @@ async def lifespan(app: FastAPI):
     )
     socket_dir = getattr(global_args, "socket_dir", None)
     app.state.callback_clients = {
-        worker: httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(socket_dir / f"{worker}.sock")),
-                                  timeout=None)
+        worker: httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=str(socket_dir / f"{worker}.sock")), timeout=None
+        )
         for worker in range(global_args.workers)
         if socket_dir is not None and worker != global_args.worker_id
     }
@@ -1035,8 +1036,8 @@ def run_worker(args, scheduler, worker_id, worker_token, ready, public_socket):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as callback_socket:
             callback_socket.bind(str(socket_path))
             server = WorkerServer(
-                uvicorn.Config(app, host=args.host, port=args.port,
-                               timeout_graceful_shutdown=WORKER_STOP_TIMEOUT), ready
+                uvicorn.Config(app, host=args.host, port=args.port, timeout_graceful_shutdown=WORKER_STOP_TIMEOUT),
+                ready,
             )
             server.run(sockets=[public_socket, callback_socket])
     finally:
