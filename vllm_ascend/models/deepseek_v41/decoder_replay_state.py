@@ -13,13 +13,19 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
-from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.dsa_v41 import (
+    AscendDSAV41Metadata,
+    AscendDSAV41MetadataBuilder,
+    DeepseekV41ReplaySWAPlan,
+    build_replay_swa_visible_lens,
+)
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
@@ -28,6 +34,7 @@ from vllm_ascend.utils import should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
+from .cache_config import uses_a5_packed_cache
 from .decoder_replay_layers import AscendDecoderReplayLayers
 
 if TYPE_CHECKING:
@@ -76,7 +83,7 @@ class DecoderReplayState:
         self._pcp_replay_start = CpuGpuBuffer(local_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self.slots: torch.Tensor | None = None
         self.builders: list[tuple[int, list[str], AscendDSAV41MetadataBuilder]] = []
-        self.first_swa_builder: tuple[int, list[str], AscendDSAV41MetadataBuilder] | None = None
+        self.first_swa_builder: AscendDSAV41MetadataBuilder | None = None
         self.metadata: dict[str, AscendDSAV41Metadata] = {}
         self.metadata_ready: torch.npu.Event | None = None
         self.num_tokens = 0
@@ -145,25 +152,37 @@ class DecoderReplayState:
         num_reqs = global_batch.num_reqs
         global_offsets = np.zeros(num_reqs + 1, dtype=np.int32)
         np.cumsum(global_kept_lens, out=global_offsets[1:])
-        source_rows = np.concatenate(
-            [
-                np.arange(
-                    global_batch.query_start_loc_np[req + 1] - kept,
-                    global_batch.query_start_loc_np[req + 1],
-                    dtype=np.int64,
-                )
-                for req, kept in enumerate(global_kept_lens)
-            ]
-        )
-        global_rows = torch.as_tensor(source_rows, device=self.rows.device)
-        local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
-        padded_rows = torch.full(
-            (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
-        )
-        padded_rows[: self.num_actual_tokens].copy_(local_rows)
-        gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
-        order = torch.argsort(gathered_rows)
-        restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
+        if self.layers.swa_tail_rows:
+            # Rank 0 owns all retained rows, in sequence order at the front
+            # of the rank-major replay layout.
+            tail = slice(global_batch.num_tokens - self.num_tokens, global_batch.num_tokens)
+            input_ids = global_batch.input_ids[tail]
+            positions = global_batch.positions[tail]
+            global_slots = context.global_slot_mappings[:, tail]
+            restore_idx = torch.arange(self.num_tokens, device=self.rows.device)
+        else:
+            source_rows = np.concatenate(
+                [
+                    np.arange(
+                        global_batch.query_start_loc_np[req + 1] - kept,
+                        global_batch.query_start_loc_np[req + 1],
+                        dtype=np.int64,
+                    )
+                    for req, kept in enumerate(global_kept_lens)
+                ]
+            )
+            global_rows = torch.as_tensor(source_rows, device=self.rows.device)
+            local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
+            padded_rows = torch.full(
+                (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
+            )
+            padded_rows[: self.num_actual_tokens].copy_(local_rows)
+            gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
+            order = torch.argsort(gathered_rows)
+            restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
+            input_ids = global_batch.input_ids.index_select(0, global_rows)
+            positions = global_batch.positions.index_select(0, global_rows)
+            global_slots = context.global_slot_mappings.index_select(1, global_rows)
         # replace keeps the runtime subclass, while mypy needs the base dataclass
         # to resolve its inherited fields.
         compact_batch = cast(
@@ -176,8 +195,8 @@ class DecoderReplayState:
                 num_computed_tokens_np=global_batch.seq_lens_np[:num_reqs] - global_kept_lens,
                 query_start_loc_np=global_offsets,
                 query_start_loc=torch.as_tensor(global_offsets, device=self.rows.device),
-                input_ids=global_batch.input_ids.index_select(0, global_rows),
-                positions=global_batch.positions.index_select(0, global_rows),
+                input_ids=input_ids,
+                positions=positions,
                 max_query_len=int(global_kept_lens.max(initial=0)),
             ),
         )
@@ -186,7 +205,7 @@ class DecoderReplayState:
             global_batch=compact_batch,
             # KPool pads each rank's keys to this width before all-gather.
             local_num_tokens=self.num_tokens,
-            global_slot_mappings=context.global_slot_mappings.index_select(1, global_rows),
+            global_slot_mappings=global_slots,
             # One index per retained global row restores the gathered keys.
             hidden_restore_idx=restore_idx,
             padded_gather_idx=None,
@@ -197,6 +216,7 @@ class DecoderReplayState:
         self.slots = torch.empty(
             (inputs.slot_mappings.shape[0], self.rows.numel()), dtype=torch.int64, device=self.rows.device
         )
+        reuse_first_swa = self.layers.prepare_cut_attention_inputs is not None and not uses_a5_packed_cache()
         with set_current_vllm_config(self.config):
             for group_id, groups in enumerate(inputs.attn_groups):
                 for group in groups:
@@ -207,14 +227,14 @@ class DecoderReplayState:
                         builder = builder_cls(group.kv_cache_spec, group.layer_names, self.config, self.rows.device)
                         builder.prepare_source_rope()
                         self.builders.append((group_id, group.layer_names, builder))
-                        if self.layers.first_swa_prefix in group.layer_names:
+                        if not reuse_first_swa and self.layers.first_swa_prefix in group.layer_names:
                             assert self.first_swa_builder is None
                             first_swa_builder = builder_cls(
                                 group.kv_cache_spec, group.layer_names, self.config, self.rows.device
                             )
                             first_swa_builder.prepare_source_rope()
-                            self.first_swa_builder = (group_id, group.layer_names, first_swa_builder)
-        if self.layers.first_swa_prefix is not None:
+                            self.first_swa_builder = first_swa_builder
+        if not reuse_first_swa and self.layers.first_swa_prefix is not None:
             assert self.first_swa_builder is not None, (
                 f"No decoder replay metadata builder owns {self.layers.first_swa_prefix}"
             )
@@ -249,6 +269,8 @@ class DecoderReplayState:
         self.layers.rows = None
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
+        self.layers.swa_tail_rows = 0
+        self.layers.swa_plan = None
         self.replay_pcp_context = None
         self.dp_tokens = None
         self.metadata = {}
@@ -346,6 +368,61 @@ class DecoderReplayState:
         self.dp_tokens = replica_info[1]
         return bool(replica_info[0].any())
 
+    def _build_swa_replay_plan(
+        self, context: "AscendPCPAttentionContext", global_kept: np.ndarray
+    ) -> DeepseekV41ReplaySWAPlan | None:
+        segments_by_rank = context.prefill_segments_by_rank
+        if segments_by_rank is None:
+            return None
+        offsets = context.global_batch.query_start_loc_np[: global_kept.size + 1]
+        tail_starts = np.maximum(offsets[:-1], offsets[1:] - global_kept - (self.layers.window - 1))
+        send_counts = [0] * len(segments_by_rank)
+        parts: list[tuple[int, int, int, int, int]] = []
+        for rank, segments in enumerate(segments_by_rank):
+            for segment in segments:
+                source = segment.global_batch_slice
+                start = max(source.start, int(tail_starts[segment.global_batch_req_idx]))
+                count = source.stop - start
+                if count > 0:
+                    local_start = segment.rank_local_batch_slice.start + start - source.start
+                    parts.append((start, local_start, count, rank, send_counts[rank]))
+                    send_counts[rank] += count
+
+        send_width = max(send_counts)
+        original_width = max(sum(segment.num_tokens for segment in segments) for segments in segments_by_rank)
+        # Selection materializes hidden states and RoPE. Require at least a
+        # twofold reduction in the collective width to amortize that work.
+        if not send_width or send_width * 2 > original_width:
+            return None
+
+        rank = get_pcp_group().rank_in_group
+        local_parts = [(local, count) for _, local, count, owner, _ in parts if owner == rank]
+        total_rows = sum(send_counts)
+        local_index_count = send_counts[rank] if len(local_parts) > 1 else 0
+        indices = np.empty(2 * total_rows + local_index_count, dtype=np.int64)
+        cursor = 0
+        for start, _, count, owner, send_offset in sorted(parts):
+            end = cursor + count
+            indices[cursor:end] = np.arange(start, start + count)
+            gathered_start = owner * send_width + send_offset
+            indices[total_rows + cursor : total_rows + end] = np.arange(gathered_start, gathered_start + count)
+            cursor = end
+        cursor = 2 * total_rows
+        if local_index_count:
+            for local, count in local_parts:
+                indices[cursor : cursor + count] = np.arange(local, local + count)
+                cursor += count
+        device_indices = async_tensor_h2d(indices, device=self.rows.device)
+        local_rows: slice | torch.Tensor
+        if local_index_count:
+            local_rows = device_indices[2 * total_rows :]
+        else:
+            start, count = local_parts[0] if local_parts else (0, 0)
+            local_rows = slice(start, start + count)
+        return DeepseekV41ReplaySWAPlan(
+            send_width, local_rows, device_indices[total_rows : 2 * total_rows], device_indices[:total_rows]
+        )
+
     def _prepare_compact_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
         batch = inputs.batch
         num_reqs = batch.num_reqs
@@ -368,15 +445,33 @@ class DecoderReplayState:
             global_request_indices = global_batch.idx_mapping_np[:num_global_reqs]
             global_trim = global_batch.is_prefilling_np[:num_global_reqs] & ~self.keeps_rows[global_request_indices]
             global_kept = np.where(global_trim, np.minimum(global_lens, self.layers.window), global_lens)
+            # The first retained query can see another window - 1 older
+            # positions. Later chunks can only read a suffix of these rows.
+            swa_tail_rows = 2 * self.layers.window - 1
+            if (
+                self.layers.prepare_cut_attention_inputs is not None
+                and self.first_swa_builder is None
+                and num_global_reqs == 1
+                and global_batch.num_tokens == global_lens[0]
+                and plan.num_tokens == self.layers.window
+                and inputs.pcp_context.rank_zero_prefill_tail_rows >= swa_tail_rows
+            ):
+                self.layers.swa_tail_rows = swa_tail_rows
+            elif (
+                self.layers.prepare_cut_attention_inputs is not None
+                and self.first_swa_builder is None
+                and global_batch.num_tokens == int(global_lens.sum())
+            ):
+                self.layers.swa_plan = self._build_swa_replay_plan(inputs.pcp_context, global_kept)
             # Update PCP's global batch and cross-rank restore indices to match the compact layout.
             self.replay_pcp_context = self._build_replay_pcp_context(inputs, global_kept)
             self.layers.num_padded_rows = plan.num_tokens
 
         producer = None if plan.uses_pcp_replay else inputs.metadata_producer_stream
         if producer is None:
-            self.metadata = self._build_metadata(plan.replay_inputs, offsets)
+            self.metadata = self._build_metadata(inputs, offsets)
         else:
-            self._submit_compact_metadata(plan.replay_inputs, offsets, producer)
+            self._submit_compact_metadata(inputs, offsets, producer)
         # PCP selects valid rows and pads downstream; other paths may include padding row indices.
         num_selected_rows = self.num_actual_tokens if plan.uses_pcp_replay else plan.num_tokens
         self.layers.rows = self.rows[:num_selected_rows]
@@ -389,7 +484,7 @@ class DecoderReplayState:
         tasks: list[DeviceMetadataTask] = []
         builders = [builder for _, _, builder in self.builders]
         if self.first_swa_builder is not None:
-            builders.append(self.first_swa_builder[2])
+            builders.append(self.first_swa_builder)
         with ExitStack() as stack:
             for builder in builders:
                 stack.enter_context(builder.defer_device_metadata())
@@ -427,7 +522,16 @@ class DecoderReplayState:
         positions = self.positions[: self.num_tokens]
         slot_mappings = self.slots[:, : self.num_tokens]
         if self.replay_pcp_context is not None:
-            slot_mappings = get_pcp_group().all_gather(self.slots[:, : self.num_tokens].contiguous(), dim=1)
+            pcp_group = get_pcp_group()
+            if self.layers.swa_tail_rows:
+                # The global slots are already available on all ranks.
+                # Only rank 0 has valid slots in the compact layout.
+                global_slots = self.replay_pcp_context.global_slot_mappings.to(slot_mappings.dtype)
+                slot_mappings = torch.nn.functional.pad(
+                    global_slots, (0, (pcp_group.world_size - 1) * self.num_tokens), value=-1
+                )
+            else:
+                slot_mappings = pcp_group.all_gather(slot_mappings.contiguous(), dim=1)
         rope = get_cos_and_sin_dsa(positions, use_cache=False)
         batch_shared: dict[str, Any] = {}
         group_shared: dict[int, dict[str, Any]] = {}
@@ -473,31 +577,45 @@ class DecoderReplayState:
                 tasks.extend(build_tasks)
             for name in layer_names:
                 metadata[name] = value
-            if self.first_swa_builder is not None:
-                first_group_id, _, first_builder = self.first_swa_builder
-                first_swa_prefix = self.layers.first_swa_prefix
-                if group_id == first_group_id and first_swa_prefix in layer_names:
-                    first_common = replace(
-                        common,
-                        replay_start=inputs.encoder_replay_start[:num_reqs],
+            first_swa_prefix = self.layers.first_swa_prefix
+            if first_swa_prefix not in layer_names:
+                continue
+            assert first_swa_prefix is not None
+            if self.first_swa_builder is None:
+                # C1 reads the long-KV group's SMLA plan on the band backend.
+                # The cut layer only needs its own SWA visibility lengths.
+                visible_lens = None
+                if value.num_actual_tokens:
+                    visible_lens = build_replay_swa_visible_lens(
+                        self.layers.window,
+                        value.query_start_loc[: value.num_reqs + 1],
+                        value.seq_lens,
+                        inputs.encoder_replay_start[: value.num_reqs],
+                        value.num_actual_tokens,
                     )
-                    first_value = first_builder.build(
-                        0,
-                        first_common,
-                        num_actual_reqs=num_reqs,
-                        common_v41_batch_metadata={},
-                        common_v41_metadata={},
-                        rope_views=rope,
-                        smla_plan_ratios=self.layers.first_swa_plan_ratios,
-                    )
-                    build_tasks = first_builder.take_device_metadata_tasks()
-                    if tasks is None:
-                        for task in build_tasks:
-                            task.run()
-                    else:
-                        tasks.extend(build_tasks)
-                    assert first_swa_prefix is not None
-                    metadata[first_swa_prefix] = first_value
+                metadata[first_swa_prefix] = replace(value, ori_topk_length=visible_lens)
+                continue
+            first_builder = self.first_swa_builder
+            first_common = replace(
+                common,
+                replay_start=inputs.encoder_replay_start[:num_reqs],
+            )
+            first_value = first_builder.build(
+                0,
+                first_common,
+                num_actual_reqs=num_reqs,
+                common_v41_batch_metadata={},
+                common_v41_metadata={},
+                rope_views=rope,
+                smla_plan_ratios=self.layers.first_swa_plan_ratios,
+            )
+            build_tasks = first_builder.take_device_metadata_tasks()
+            if tasks is None:
+                for task in build_tasks:
+                    task.run()
+            else:
+                tasks.extend(build_tasks)
+            metadata[first_swa_prefix] = first_value
         return metadata
 
     @contextmanager

@@ -109,7 +109,8 @@ class TestStandardConnectorHooks(unittest.TestCase):
     def test_cut_cache_only_then_normal_forward_saves_once(self):
         events = []
 
-        def prepare_inputs_and_caches(*args):
+        def prepare_inputs_and_caches(*args, cache_source=None):
+            assert cache_source is None
             events.append("final-write")
             return None, None
 
@@ -140,6 +141,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
         scope: dict[str, Any] = dict(
             torch=torch,
             AscendDSAV41Impl=SimpleNamespace(_apply_rotary=Mock()),
+            DeepseekV41ReplayCacheSource=object,
             oproj_tp_enable=lambda: False,
             get_forward_context=lambda: ctx,
             wait_for_kv_layer_from_connector=Mock(side_effect=lambda _: events.append("wait")),
