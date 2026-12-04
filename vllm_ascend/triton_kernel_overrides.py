@@ -188,13 +188,13 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # rejection_sampler module only from-imports it. One registration
     # covers both retired assignments.
     "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": npu_rejection_sample,
-    # SuffixSpeculator launches these four kernels from their defining module.
-    # The adapters select Ascend grids and reduce acceptance counts by bucket.
-    # TODO: Remove when the upstream kernels compile on Ascend and the
-    # bucket reduction no longer improves observation performance.
+    # In the tested Ascend configurations, upstream local_scan and ingest fail to
+    # compile. Upstream finalize fails at runtime with shared-corpus decoding enabled.
     "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": launch_suffix_local_scan,
     "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": launch_suffix_finalize,
     "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": launch_suffix_ingest,
+    # Upstream observe runs correctly on Ascend. In the benchmark, bucket reduction
+    # was faster than upstream atomic adds, including the cost of clearing request markers.
     "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_observe_kernel": launch_suffix_observe,
     # ---- other upstream modules --------------------------------------------
     # Defined in topk_topp_triton.py; topk_topp_sampler only from-imports
