@@ -474,6 +474,24 @@ def host_engram_table_on_cpu(monkeypatch):
     return table
 
 
+@pytest.mark.parametrize("rank", [0, 1], ids=["owner", "follower"])
+def test_dummy_shared_table_only_owner_initializes_scales(host_engram_table_on_cpu, monkeypatch, rank):
+    table = host_engram_table_on_cpu
+    table._dummy = True
+    table._shared_group = SimpleNamespace(rank_in_group=rank, cpu_group=object())
+    codes = torch.zeros((8, 64), dtype=torch.int8)
+    scales = torch.full((8, 2), 7.0)
+    allocate = Mock(side_effect=[SimpleNamespace(tensor=codes), SimpleNamespace(tensor=scales)])
+    monkeypatch.setattr(embedding_mod, "SharedUvaBuffer", allocate)
+    barrier = Mock()
+    monkeypatch.setattr(embedding_mod.dist, "barrier", barrier)
+
+    table._allocate_weights()
+
+    assert (scales == (1 if rank == 0 else 7)).all()
+    barrier.assert_called_once_with(group=table._shared_group.cpu_group)
+
+
 def test_failed_private_scales_allocation_closes_codes(host_engram_table_on_cpu, monkeypatch):
     table = host_engram_table_on_cpu
     codes = Mock()

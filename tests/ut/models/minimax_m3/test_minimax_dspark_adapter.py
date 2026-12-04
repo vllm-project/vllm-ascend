@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import get_current_vllm_config, set_current_vllm_config
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
@@ -146,6 +147,73 @@ def test_constructor_rejects_mismatched_vocab(constructor_model_module, target_v
     with pytest.raises(ValueError, match="must match target vocabulary"):
         module.model_cls(vllm_config=vllm_config)
     assert module.parent_calls == [(vllm_config, "")]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_draft_attention_scopes_actual_model_config(adapter_modules, monkeypatch, fail):
+    module = adapter_modules.model
+    draft_hf = SimpleNamespace(
+        hidden_size=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        rope_parameters={},
+        max_position_embeddings=131072,
+        head_dim=2,
+        rms_norm_eps=1e-6,
+        dspark_ffn_hidden_size=8,
+    )
+    target = SimpleNamespace()
+    draft = SimpleNamespace(hf_config=draft_hf)
+    config = SimpleNamespace(
+        model_config=target,
+        speculative_config=SimpleNamespace(draft_model_config=draft),
+        cache_config=object(),
+        quant_config=object(),
+        parallel_config=object(),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    seen = []
+
+    def attention(**kwargs):
+        current = get_current_vllm_config()
+        assert current is not config and current.model_config is draft
+        assert config.model_config is target
+        for name in ("speculative_config", "cache_config", "quant_config", "parallel_config", "compilation_config"):
+            assert getattr(current, name) is getattr(config, name)
+        assert kwargs["cache_config"] is config.cache_config
+        assert kwargs["quant_config"] is config.quant_config
+        assert kwargs["prefix"] == "draft.layers.12.self_attn"
+        seen.append(current)
+        if fail:
+            raise RuntimeError("attention initialization failed")
+        current.compilation_config.static_forward_context[kwargs["prefix"]] = object()
+        return torch.nn.Module()
+
+    def mlp(*args, **kwargs):
+        assert get_current_vllm_config() is config
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(module, "DFlashQwen3Attention", attention)
+    monkeypatch.setattr(module, "_resolve_layer_attention", lambda *_: (None, False))
+    monkeypatch.setattr(module, "GemmaRMSNorm", lambda *args, **kwargs: torch.nn.Identity())
+    monkeypatch.setattr(module, "MiniMaxM3MLP", mlp)
+    with set_current_vllm_config(config):
+        kwargs = dict(
+            config=draft_hf,
+            layer_idx=0,
+            cache_config=config.cache_config,
+            quant_config=config.quant_config,
+            prefix="draft.layers.12",
+        )
+        if fail:
+            with pytest.raises(RuntimeError, match="attention initialization failed"):
+                module.MiniMaxFlashDraftLayer(config, **kwargs)
+        else:
+            module.MiniMaxFlashDraftLayer(config, **kwargs)
+            assert "draft.layers.12.self_attn" in config.compilation_config.static_forward_context
+        assert get_current_vllm_config() is config
+        assert config.model_config is target
+    assert len(seen) == 1
 
 
 @pytest.fixture
