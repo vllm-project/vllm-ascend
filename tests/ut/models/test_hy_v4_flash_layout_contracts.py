@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash import attention, attention_decode, c8_attention
+from vllm_ascend.models.hy_v4_flash import attention, attention_decode, attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
 from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
 from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
@@ -102,7 +102,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
         assert packed.shape == (3 * queries, window, C8_ROW_BYTES)
         return torch.ones(3 * queries, heads, 512, dtype=torch.bfloat16)
 
-    monkeypatch.setattr(c8_attention, "attend_compact_c8", compact)
+    monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.use_pd_decode = True
@@ -209,7 +209,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
         observed.append(q.shape[0] // queries)
         return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
 
-    monkeypatch.setattr(c8_attention, "attend_compact_c8", compact)
+    monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
     got = layer._compact_c8_context(query, cache, table, block_size, ids)
     last = ids[..., -1].flatten()
     expected = torch.stack(

@@ -7,10 +7,6 @@ from vllm.forward_context import get_forward_context
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.reference import (
-    INDEX_DIM,
-    window_candidates,
-)
 
 from . import attention_ops as triton_ops
 from .attention_ops import (
@@ -22,9 +18,10 @@ from .attention_ops import (
     native_indexpool_select,
     native_mla_context,
     prepare_indexpool_selection,
+    window_candidates,
 )
 from .cache import empty_packed_c8_rows, gather_compact_c8_packed_rows
-from .indexer import select_pool_candidates, write_pool_scores
+from .indexer import INDEX_DIM, select_pool_candidates, write_pool_scores
 
 logger = init_logger_ascend(__name__)
 
@@ -42,7 +39,7 @@ class DecodeAttentionMixin:
     """Paged Decode attention and graph execution."""
 
     def _compact_c8_context(self, query, cache, table, block_size, selected):
-        from .c8_attention import attend_compact_c8
+        from .attention_ops import attend_compact_c8
 
         batch, queries, width = selected.shape
         contexts = []
@@ -427,7 +424,7 @@ class DecodeAttentionMixin:
                 and num_queries == BATCH_VERIFY_MAX_QUERIES
                 and selected.shape[-1] == 2048
             ):
-                from .c8_attention import attend_compact_c8
+                from .attention_ops import attend_compact_c8
 
                 packed = self._gather(cache, table, block_size, selected.clamp_min(0), slice(C8_ROW_BYTES))
                 context = attend_compact_c8(query[start:stop], packed, selected, self.learnable_sink_param, self.scale)

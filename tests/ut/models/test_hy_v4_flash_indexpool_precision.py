@@ -7,8 +7,8 @@ import torch
 
 from vllm_ascend.models.hy_v4_flash import attention, index_pool
 from vllm_ascend.models.hy_v4_flash import indexer as indexer_ops
+from vllm_ascend.models.hy_v4_flash.index_pool import pooled_keys
 from vllm_ascend.models.hy_v4_flash.indexer import select_pool_candidates
-from vllm_ascend.models.hy_v4_flash.reference import pooled_keys
 
 
 @pytest.mark.parametrize("rank", [0, 1])

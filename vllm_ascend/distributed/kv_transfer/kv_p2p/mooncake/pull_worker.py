@@ -62,7 +62,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
-from vllm_ascend.models.hy_v4_flash.cache_config import hy4_required_pages, is_hy4_packed_cache
+from vllm_ascend.models.hy_v4_flash.config import hy4_required_pages, is_hy4_packed_cache
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):

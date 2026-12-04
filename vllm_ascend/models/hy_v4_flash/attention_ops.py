@@ -9,6 +9,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 from .attention_metadata import PackedC8KV
 from .cache import gather_c8_qk as gather_c8_qk
@@ -37,6 +38,52 @@ BATCH_VERIFY_SPARSE_SHAPE = (4, 2048)
 PAGED_POOL_DECODE_SHAPE = (6, 16, 4, 511)
 # Store three int64 MRoPE coordinates in the BF16 sidecar by bit reinterpretation.
 POSITION_LANES = 3 * torch.int64.itemsize // torch.bfloat16.itemsize
+
+
+def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
+    """Run CANN sparse MLA with one packed C8 tensor as both key and value."""
+    from cann_ops_transformer import kv_quant_sparse_flash_attention
+
+    context, _, _ = kv_quant_sparse_flash_attention(
+        query,
+        kv,
+        kv,
+        indices,
+        scale,
+        2,
+        2,
+        sparse_mode=0,
+        attention_mode=2,
+        quant_scale_repo_mode=1,
+        tile_size=128,
+        rope_head_dim=64,
+        sinks=sink,
+        **layout,
+    )
+    return context
+
+
+def attend_compact_c8(query, packed, selected, sink, scale):
+    """Treat each verification slot as one independent sparse-attention batch."""
+    queries, heads, _ = query.shape
+    width = selected.shape[-1]
+    lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
+    indices = torch.arange(width, device=query.device, dtype=torch.int32)
+    indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
+    # Valid candidates precede padding in both the sorted sparse history and
+    # current partial group. Explicit lengths exclude padded tail positions.
+    kv = packed.view(queries, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+    context = c8_sparse_attention(
+        query.view(queries, 1, heads, 576),
+        kv,
+        indices,
+        sink.contiguous(),
+        scale,
+        actual_seq_lengths_kv=lengths.clamp_min(1),
+        layout_query="BSND",
+        layout_kv="BSND",
+    )
+    return context[:, 0].masked_fill(lengths[:, None, None] == 0, 0)
 
 
 def _head_bmm(tokens: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -475,6 +522,20 @@ def logical_positions(first, end, device):
     return reuse_prefill_metadata(
         device, ("logical_positions", first, end), lambda: torch.arange(first, end, device=device)
     )
+
+
+def window_candidates(positions, window):
+    offsets = torch.arange(1 - window, 1, device=positions.device)
+    return (positions[:, None] + offsets).clamp_min(-1)
+
+
+def mla_attention_probs(query, latent, candidates, sink, scale):
+    # The sink contributes a logit and a zero-valued vector.
+    scores = torch.bmm(query.float(), latent.float().transpose(1, 2)) * scale
+    scores.masked_fill_(candidates[:, None, :] < 0, -torch.inf)
+    sink_logits = sink.view(1, -1, 1).expand(query.shape[0], -1, -1)
+    probs = torch.cat((scores, sink_logits), dim=-1).softmax(dim=-1)[..., :-1]
+    return probs
 
 
 def _make_window_candidates(first, queries, width, device):

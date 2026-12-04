@@ -9,8 +9,7 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.models.hy_v4_flash import attention, attention_metadata
-from vllm_ascend.models.hy_v4_flash import c8_attention as c8_attention
+from vllm_ascend.models.hy_v4_flash import attention, attention_metadata, prefill_ops
 from vllm_ascend.models.hy_v4_flash import cache as hy4_cache
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
 
@@ -22,7 +21,7 @@ def test_banded_c8_reader_uses_runtime_page_size(monkeypatch, block_size, table_
     cache = SimpleNamespace(
         device=device,
         dtype=torch.uint8,
-        shape=(5 * block_size, c8_attention.C8_ROW_BYTES + 32),
+        shape=(5 * block_size, prefill_ops.C8_ROW_BYTES + 32),
         is_contiguous=lambda: True,
         storage_offset=lambda: 0,
     )
@@ -30,7 +29,7 @@ def test_banded_c8_reader_uses_runtime_page_size(monkeypatch, block_size, table_
         device=device, dtype=torch.int32, ndim=1, is_contiguous=lambda: True, numel=lambda: table_size
     )
     seq_len = 2 * block_size + 17
-    packed = torch.zeros((table_size, block_size, c8_attention.C8_ROW_BYTES), dtype=torch.uint8)
+    packed = torch.zeros((table_size, block_size, prefill_ops.C8_ROW_BYTES), dtype=torch.uint8)
     direct = (torch.empty(0), torch.empty(0))
 
     def read(rows, pages, size, count):
@@ -45,10 +44,10 @@ def test_banded_c8_reader_uses_runtime_page_size(monkeypatch, block_size, table_
         assert table_size == 2
         return packed
 
-    monkeypatch.setattr(c8_attention, "HAS_TRITON", True)
+    monkeypatch.setattr(prefill_ops, "HAS_TRITON", True)
     monkeypatch.setattr(hy4_cache, "read_c8_banded", read)
-    monkeypatch.setattr(c8_attention, "_pack_c8_pages", fallback)
-    result = c8_attention._prepare_banded_c8(cache, table, block_size, seq_len)
+    monkeypatch.setattr(prefill_ops, "_pack_c8_pages", fallback)
+    result = prefill_ops._prepare_banded_c8(cache, table, block_size, seq_len)
     if table_size == 3:
         assert result is direct
     else:
@@ -284,11 +283,11 @@ def test_banded_head_groups_preserve_sink_and_head_order(monkeypatch, heads):
         denominator = (scores - maximum).exp().sum(-1, keepdim=True)
         return context[None], maximum[None], denominator[None]
 
-    monkeypatch.setattr(c8_attention, "_prepare_banded_c8", lambda *args: (key, value))
-    monkeypatch.setattr(c8_attention, "_band_mask", lambda *args: None)
+    monkeypatch.setattr(prefill_ops, "_prepare_banded_c8", lambda *args: (key, value))
+    monkeypatch.setattr(prefill_ops, "_band_mask", lambda *args: None)
     monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
-    monkeypatch.setattr(c8_attention.torch_npu, "npu_fusion_attention", fusion)
-    actual = c8_attention._attend_c8_banded(query, None, None, 64, len(key), sink, scale, window=3)
+    monkeypatch.setattr(prefill_ops.torch_npu, "npu_fusion_attention", fusion)
+    actual = prefill_ops._attend_c8_banded(query, None, None, 64, len(key), sink, scale, window=3)
     expected = torch.einsum("hqk,kd->qhd", with_sink(window_logits(query, key), sink), value)
     torch.testing.assert_close(actual, expected)
     assert calls == [16] * (heads // 16)
@@ -297,15 +296,15 @@ def test_banded_head_groups_preserve_sink_and_head_order(monkeypatch, heads):
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 @pytest.mark.parametrize("heads", [32, 64])
 def test_banded_heads_use_native_call_with_sink_correction(monkeypatch, heads):
-    if not c8_attention.HAS_TRITON or not torch.npu.get_device_name().startswith("Ascend950"):
+    if not prefill_ops.HAS_TRITON or not torch.npu.get_device_name().startswith("Ascend950"):
         pytest.skip("requires the 950 Triton sink path")
     generator = torch.Generator().manual_seed(41)
     query = torch.randn(512, heads, 576, generator=generator, dtype=torch.bfloat16).npu()
     key = torch.randn(1024, 576, generator=generator, dtype=torch.bfloat16).npu()
     value = key[:, :512].contiguous()
     sink = torch.linspace(-4, 8, heads).npu()
-    monkeypatch.setattr(c8_attention, "_prepare_banded_c8", lambda *args: (key, value))
-    fusion = c8_attention.torch_npu.npu_fusion_attention
+    monkeypatch.setattr(prefill_ops, "_prepare_banded_c8", lambda *args: (key, value))
+    fusion = prefill_ops.torch_npu.npu_fusion_attention
     calls = []
 
     def record_call(q, k, v, num_heads, layout, **options):
@@ -313,22 +312,22 @@ def test_banded_heads_use_native_call_with_sink_correction(monkeypatch, heads):
         assert options["sink"] is None
         return fusion(q, k, v, num_heads, layout, **options)
 
-    monkeypatch.setattr(c8_attention.torch_npu, "npu_fusion_attention", record_call)
+    monkeypatch.setattr(prefill_ops.torch_npu, "npu_fusion_attention", record_call)
     args = (query, None, None, 64, len(key), sink, 576**-0.5, 512)
-    actual = c8_attention._attend_c8_banded(*args)
+    actual = prefill_ops._attend_c8_banded(*args)
     assert calls == [heads]
     calls.clear()
-    monkeypatch.setattr(c8_attention, "HAS_TRITON", False)
-    expected = c8_attention._attend_c8_banded(*args)
+    monkeypatch.setattr(prefill_ops, "HAS_TRITON", False)
+    expected = prefill_ops._attend_c8_banded(*args)
     assert calls == [16] * (heads // 16)
     torch.testing.assert_close(actual, expected, atol=0.001, rtol=0.01)
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 def test_split_window_sink_kernel_writes_each_head_slice():
-    if not c8_attention.HAS_TRITON or not c8_attention.is_950():
+    if not prefill_ops.HAS_TRITON or not prefill_ops.is_950():
         pytest.skip("requires the 950 Triton sink path")
-    from vllm_ascend.models.hy_v4_flash.c8_attention import _write_window_output
+    from vllm_ascend.models.hy_v4_flash.prefill_ops import _write_window_output
 
     tokens, heads = 35, 16
     generator = torch.Generator().manual_seed(19)
@@ -357,7 +356,7 @@ def test_split_window_sink_kernel_writes_each_head_slice():
 )
 def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, layout):
     block_size, length = 64, 513
-    row_bytes = c8_attention.C8_ROW_BYTES
+    row_bytes = prefill_ops.C8_ROW_BYTES
     table = torch.arange(8, -1, -1, dtype=torch.int32)
     # A distinct byte per physical row exposes page reordering and last-page truncation.
     row_ids = torch.arange(9 * block_size).to(torch.uint8)
@@ -385,7 +384,7 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
         return q[..., :1], None, None
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(kv_quant_sparse_flash_attention=sparse))
-    context = c8_attention.attend_c8_v2(query, cache, table, block_size, selected, length, sink, 1.0, compact_prefix=0)
+    context = prefill_ops.attend_c8_v2(query, cache, table, block_size, selected, length, sink, 1.0, compact_prefix=0)
     torch.testing.assert_close(context, query[..., :1])
     expected_heads = [16, 16] if heads == 32 else [heads]
     assert [call[0] for call in calls] == expected_heads
@@ -395,7 +394,7 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 @pytest.mark.parametrize("heads", [32, 64])
 def test_pack_prefill_attention_projections_with_tp1_heads(heads):
-    if not c8_attention.HAS_TRITON or not c8_attention.is_950():
+    if not prefill_ops.HAS_TRITON or not prefill_ops.is_950():
         pytest.skip("requires Ascend 950 Triton")
     from vllm_ascend.models.hy_v4_flash.prefill_ops import pack_attention_projections
 
@@ -458,15 +457,15 @@ def test_native_sparse_attention_uses_wide_groups_and_keeps_32_head_tail(monkeyp
         def device(self):
             return torch.device("npu")
 
-    monkeypatch.setattr(c8_attention, "is_950", lambda: True)
-    monkeypatch.setattr(c8_attention, "BANDED_MAX_QUERIES", 512)
+    monkeypatch.setattr(prefill_ops, "is_950", lambda: True)
+    monkeypatch.setattr(prefill_ops, "BANDED_MAX_QUERIES", 512)
     lengths = []
     rows, heads, block_size = 513, 96, 64
     sink = torch.arange(heads, dtype=torch.float32)
     query = sink.to(torch.bfloat16).view(1, heads, 1).expand(rows, heads, 576).as_subclass(NpuQuery)
     table = torch.arange(9, dtype=torch.int32)
     selected = torch.zeros((rows, 2048), dtype=torch.int32)
-    packed = torch.empty((9, block_size, c8_attention.C8_ROW_BYTES), dtype=torch.uint8)
+    packed = torch.empty((9, block_size, prefill_ops.C8_ROW_BYTES), dtype=torch.uint8)
 
     def sparse(q, key, value, indices, *args, **kwargs):
         assert kwargs["layout_kv"] == "BSND"
@@ -477,7 +476,7 @@ def test_native_sparse_attention_uses_wide_groups_and_keeps_32_head_tail(monkeyp
         return q[..., :1], None, None
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(kv_quant_sparse_flash_attention=sparse))
-    result = c8_attention.attend_c8_v2(
+    result = prefill_ops.attend_c8_v2(
         query, None, table, block_size, selected, rows, sink, 1.0, compact_prefix=0, packed_pages=packed
     )
     assert lengths == [(257, 64), (256, 64), (257, 32), (256, 32)]

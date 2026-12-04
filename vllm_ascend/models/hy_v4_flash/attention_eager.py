@@ -11,11 +11,6 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.reference import (
-    INDEX_DIM,
-    sparse_candidates,
-    window_candidates,
-)
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 from . import attention_ops as triton_ops
@@ -28,9 +23,10 @@ from .attention_ops import (
     _head_bmm,
     logical_positions,
     reuse_prefill_metadata,
+    window_candidates,
 )
-from .c8_attention import attend_c8_v2, attend_c8_window, supports_c8_prefill_heads
 from .cache import copy_paged_cache_lanes, supports_c8_qk_heads, supports_paged_cache_copy
+from .indexer import INDEX_DIM, sparse_candidates
 
 logger = init_logger_ascend(__name__)
 
@@ -102,7 +98,7 @@ class EagerAttentionMixin:
     def _attend_prefill_window_tail(
         self, query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv
     ):
-        context = attend_c8_window(
+        context = self.ops.attend_c8_window(
             query[loop_stop:stop],
             cache,
             block_table,
@@ -250,11 +246,7 @@ class EagerAttentionMixin:
                 and cache.is_contiguous()
                 and cache.shape[-1] % 4 == 0
                 and block_table.is_contiguous()
-                and (
-                    supports_c8_prefill_heads(query.shape[1])
-                    if self.use_cann_prefill
-                    else supports_c8_qk_heads(query.shape[1])
-                )
+                and (query.shape[1] > 0 if self.use_cann_prefill else supports_c8_qk_heads(query.shape[1]))
             )
             use_cann_sparse = self.use_cann_prefill and fuse_sparse_prefill
             prefill_c8_v2_rows = []
@@ -539,7 +531,7 @@ class EagerAttentionMixin:
                 if packed_pages is not None:
                     compute_stream.wait_stream(copy_stream)
                     packed_pages.record_stream(compute_stream)
-                context = attend_c8_v2(
+                context = self.ops.attend_c8_v2(
                     query[start:stop],
                     cache,
                     block_table,

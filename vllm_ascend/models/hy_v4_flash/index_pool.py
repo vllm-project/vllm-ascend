@@ -5,17 +5,42 @@
 from functools import lru_cache
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.hy_v4_flash.reference import INDEX_DIM, indexpool_fp8, pooled_keys
 
 from . import attention_ops as triton_ops
 from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import MAX_FUSED_INDEXPOOL_ROWS, is_decode_batch, native_indexpool_rope, reuse_prefill_metadata
+from .indexer import FP8_MAX, INDEX_DIM
+
+
+def indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
+    """Apply the orthonormal Hadamard transform and E4M3 row rounding."""
+    x = vectors.float()
+    width = x.shape[-1]
+    stride = 1
+    while stride < width:
+        left, right = x.reshape(-1, 2, stride).unbind(1)
+        x = torch.stack((left + right, left - right), dim=1).reshape(vectors.shape)
+        stride *= 2
+    x = x * width**-0.5
+    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(1e-4) / FP8_MAX)))
+    magnitude = (x / scale).abs().clamp_max(FP8_MAX)
+    # E4M3FN has three mantissa bits and subnormals spaced at 2**-9.
+    unit = torch.exp2(torch.floor(torch.log2(magnitude.clamp_min(2**-6))) - 3)
+    return (magnitude / unit).round() * unit * x.sign() * scale
+
+
+def pooled_keys(raw, value_weight, gate_weight, ape, norm_weight, eps):
+    values = F.linear(raw.float(), value_weight)
+    gates = F.linear(raw.float(), gate_weight)
+    pooled = (values * (gates + ape).softmax(dim=1)).sum(dim=1)
+    return F.rms_norm(pooled, (INDEX_DIM,), norm_weight, eps).to(raw.dtype)
 
 
 @lru_cache(maxsize=16)

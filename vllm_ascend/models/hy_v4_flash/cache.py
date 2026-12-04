@@ -9,9 +9,9 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
-from vllm_ascend.models.hy_v4_flash.reference import INDEX_DIM
 
 from .attention_metadata import PackedC8KV
+from .indexer import INDEX_DIM
 
 
 def compact_kv_rows(selected, nope, rope):

@@ -119,7 +119,7 @@ def test_indexer_partial_replay_preserves_live_queries(batch):
 @pytest.mark.parametrize("heads,width", [(32, 2048), (64, 512)])
 @pytest.mark.parametrize("batch", [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32, 64, 128])
 def test_tiled_c8_replay_matches_independent_requests(batch, heads, width):
-    from vllm_ascend.models.hy_v4_flash.c8_attention import attend_compact_c8
+    from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8
 
     block_size, blocks, queries = 64, width // 64, 6
     rows = (blocks + 3) * block_size

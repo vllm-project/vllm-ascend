@@ -22,7 +22,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .config import METHOD, uses_prefill_ops
+from .config import uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer
@@ -76,7 +76,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
     spec = vllm_config.speculative_config
-    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != METHOD:
+    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
     # Packed cache pages include IndexPool and position state. Mooncake V2 pull
     # copies these replicated MLA pages whole, including across unequal TP sizes.

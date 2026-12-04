@@ -9,7 +9,6 @@ import torch
 
 from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
-from vllm_ascend.models.hy_v4_flash import dfly_ops as dfly_ops
 from vllm_ascend.models.hy_v4_flash import dfly_speculator
 from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
 
@@ -88,7 +87,7 @@ def test_fused_query_matches_reference(batch, padded, mrope_dims, dtype, hidden_
     reference, actual = buffers(), buffers()
     reference._prepare_query_reference(inputs, batch, padded)
     b = actual.input_buffers
-    dfly_ops._prepare_query_kernel[(padded,)](
+    dfly_speculator._prepare_query_kernel[(padded,)](
         b.input_ids,
         b.positions,
         b.is_padding,
@@ -119,7 +118,7 @@ def test_fused_query_matches_reference(batch, padded, mrope_dims, dtype, hidden_
         count if mrope_dims else 0,
         99,
         256,
-        dfly_ops.HIDDEN_BLOCK,
+        dfly_speculator.HIDDEN_BLOCK,
     )
     for name in vars(b):
         torch.testing.assert_close(getattr(b, name), getattr(reference.input_buffers, name), rtol=0, atol=0)
@@ -143,7 +142,7 @@ def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padde
     shape = (padded, width, topk + window + width)
     actual = torch.full(shape, -77, dtype=torch.int64)
     table = torch.full((padded, columns), -77, dtype=torch.int32)
-    dfly_ops._prepare_c8_metadata_kernel[(padded, width)](
+    dfly_speculator._prepare_c8_metadata_kernel[(padded, width)](
         actual,
         table,
         snapshot,
@@ -162,7 +161,7 @@ def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padde
         table.stride(0),
         columns,
         shape[-1],
-        dfly_ops.PREPARE_BLOCK,
+        dfly_speculator.PREPARE_BLOCK,
     )
     expected = dfly_speculator.build_reuse_indices(snapshot[sources], anchors, width, window, active)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

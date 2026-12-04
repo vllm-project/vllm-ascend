@@ -8,9 +8,9 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.hy_v4_flash.reference import FP8_MAX, INDEX_DIM, sparse_candidates
 
 from .cache import cache_slots, copy_paged_cache_lanes, supports_paged_cache_copy
+from .indexer import FP8_MAX, INDEX_DIM, sparse_candidates
 
 
 @triton.jit(do_not_specialize=["First", "Past", "Current", "Rows", "Destination", "HistoryIndex"])

@@ -65,7 +65,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
-from vllm_ascend.models.hy_v4_flash.cache_config import (
+from vllm_ascend.models.hy_v4_flash.config import (
     group_hy4_packed_cache,
     hy4_transfer_layout,
     is_hy4_packed_cache,
