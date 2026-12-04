@@ -586,7 +586,7 @@ def test_shared_listener_and_worker_restart(running_proxy):
         pytest.skip("Worker replacement is a multi-process scenario")
 
     def listeners():
-        result = []
+        result: list[psutil.Process] = []
         for child in psutil.Process(process.pid).children():
             with contextlib.suppress(psutil.NoSuchProcess):
                 result.extend(
@@ -625,7 +625,7 @@ def test_shared_listener_and_worker_restart(running_proxy):
 
 def _serve_mock_backend(port):
     backend = FastAPI()
-    calls = Counter()
+    calls: Counter[str] = Counter()
     params = {}
 
     @backend.get("/healthcheck")
