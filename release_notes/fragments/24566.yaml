@@ -1,0 +1,5 @@
+pr: 24566
+entries:
+  - category: documentation
+    text: Added a deployment recipe for Amazon Ergo MXFP4 on eight Ascend 950DT devices with a 524,288-token context limit and fixed DSpark K=8.
+    model: amazon-ergo
