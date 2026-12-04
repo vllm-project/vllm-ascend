@@ -658,6 +658,7 @@ class AscendDSAV41Impl:
             and prepared_indexer.quantized_query is not None
             and prepared_indexer.quantize_done is None
             and not self.role.uses_candidate_filter
+            and local_metadata.indexer is not None
             and local_metadata.indexer.cache.num_reqs
             and self._mqa_decode_batch(local_metadata.swa)
         ):

@@ -161,7 +161,10 @@ def supports_paged_inputs(query, scale, weights, positions, slots, metadata, *, 
         and metadata.block_table.dtype == torch.int32
         and metadata.block_table.stride(1) == 1
         and metadata.num_reqs > 0
-        and all(t.is_contiguous() for t in (positions, slots, metadata.query_start_loc, metadata.cache_seq_lens))
+        and all(
+            t is not None and t.is_contiguous()
+            for t in (positions, slots, metadata.query_start_loc, metadata.cache_seq_lens)
+        )
     )
 
 
@@ -222,7 +225,13 @@ def prepare_mqa_sources(attn_metadata, group_id, heads, topk):
             continue
         slots = swa.flat_slot_mapping
         positions = swa.positions[: index.num_input_tokens]
-        if slots is None or not positions.is_contiguous() or not slots.is_contiguous():
+        if (
+            positions.numel() != index.num_input_tokens
+            or slots is None
+            or slots.numel() < positions.numel()
+            or not positions.is_contiguous()
+            or not slots.is_contiguous()
+        ):
             continue
         # The sign of the original SWA slot defines a live query. A real C2
         # query can have no compressed write slot on this token.
