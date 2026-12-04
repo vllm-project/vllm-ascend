@@ -87,7 +87,19 @@ def _ref_ingest(state, docs, cap, num_buckets, slots=8):
         state["doc_seq"] = seq + 1
 
 
-@pytest.mark.parametrize("max_len,corpus_tokens", [(64, 2), (64, 97), (2048, 300), (2048, 4096)])
+def test_minimum_corpus_keeps_only_last_token_and_separator():
+    spec, rs = _make(4, 8, 2, 64, corpus_tokens=2)
+    _set(rs, 0, [], [10, 11, 12])
+    _set(rs, 1, [], [20, 21, 22])
+    _finish(spec, rs, {"a": 0, "b": 1})
+
+    assert spec.corpus.tolist() == [22, -1]
+    assert int(spec.corpus_head) == 2
+    assert int(spec.doc_seq) == 2
+    assert (spec.table == -1).all().item()
+
+
+@pytest.mark.parametrize("max_len,corpus_tokens", [(64, 97), (2048, 300), (2048, 4096)])
 def test_ingestion_matches_reference(max_len, corpus_tokens):
     """Bursts of finished requests, including bursts larger than the ring
     that overwrite their own earlier documents, give exactly the state of
@@ -120,9 +132,7 @@ def test_ingestion_matches_reference(max_len, corpus_tokens):
 
 
 def test_corpus_drafts_are_real_continuations():
-    """A draft is the exact local draft, or follows the request's trailing
-    n-gram somewhere in a finished response, and is at least as long a
-    match as the local one."""
+    """Every draft differing from local follows the trailing two tokens in a finished document."""
     k, depth, max_reqs, max_len = 6, 8, 8, 300
     vocab = 16
     rng = np.random.default_rng(vocab)
@@ -141,8 +151,9 @@ def test_corpus_drafts_are_real_continuations():
             got = drafts[s, : num_valid[s]].tolist()
             if got == _local_draft(hist, k, depth):
                 continue
-            num_from_corpus += 1
+            assert got, (rnd, s)
             assert _follows_in_corpus(docs, hist, got), (rnd, s)
+            num_from_corpus += 1
         ids = {f"r{rnd}-{s}": s for s in range(max_reqs)}
         _finish(spec, rs, ids)
         for rid in sorted(ids):

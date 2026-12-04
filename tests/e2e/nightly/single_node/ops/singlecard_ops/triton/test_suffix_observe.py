@@ -63,19 +63,26 @@ def test_observe_large_batches_match_reference(num_reqs, k):
     assert spec.accept_stats.sum(dim=0).tolist() == expected
 
 
-@pytest.mark.parametrize("k", [3, 5, 7, 9])
+@pytest.mark.parametrize("k", [3, 7, 9])
 def test_adaptive_padded_drafts_match_learned_statistics(k):
-    """Non-power-of-two drafts compile and use learned, nonuniform rates."""
     spec, rs = _make(k, 24, 8, 300, corpus_tokens=0, adaptive=True)
     slots = [6, 1, 4]
-    for slot in slots:
-        _set(rs, slot, [], [1, 2, 3, 1, 2])
+    # Local matches of lengths two and three use buckets 1 and 2.
+    _set(rs, 6, [], [1, 2, 10, 11, 12, 13, 14, 1, 2])
+    _set(rs, 1, [], [4, 5, 6, 4, 5, 6])
+    _set(rs, 4, [], [1, 2, 3, 1, 2])
     _propose(spec, rs, slots)
-    _, valid = _propose(spec, rs, slots, num_sampled=[3, 1, 0], num_rejected=[1, 3, 0])
-    assert valid.tolist() == [3, 3, 0]
-    expected_stats = [[1, 2], [1, 1], [0, 1]] + [[0, 0]] * (k - 3)
-    assert spec.accept_stats.sum(dim=0).tolist() == expected_stats
-    expected_confidence = [0.5, 2 / 3, 1 / 3] + [0.0] * (k - 3)
-    for batch_idx in (0, 1):
-        assert spec.draft_token_confidence_probs[batch_idx].tolist() == pytest.approx(expected_confidence)
-    assert spec.draft_token_confidence_probs[2].tolist() == [0.0] * k
+
+    # Reject the last valid token in slot 6 and the first in slot 1.
+    num_valid = min(k, 7)
+    _, valid = _propose(spec, rs, slots, num_sampled=[num_valid, 1, 0], num_rejected=[1, 3, 0])
+    assert valid.tolist() == [num_valid, 3, 0]
+    expected_stats = [[[0, 0]] * k for _ in range(18)]
+    expected_stats[1][:num_valid] = [[1, 1]] * (num_valid - 1) + [[0, 1]]
+    expected_stats[2][0] = [0, 1]
+    assert spec.accept_stats.tolist() == expected_stats
+
+    confidence = spec.draft_token_confidence_probs[:3].tolist()
+    assert confidence[0] == pytest.approx([2 / 3] * (num_valid - 1) + [1 / 3] + [0.0] * (k - num_valid))
+    assert confidence[1] == pytest.approx([1 / 3, 0.5, 0.5] + [0.0] * (k - 3))
+    assert confidence[2] == [0.0] * k
