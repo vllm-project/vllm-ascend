@@ -108,7 +108,7 @@ from dataclasses import dataclass
 from enum import Enum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import httpx
 import regex as re
@@ -294,7 +294,7 @@ class LayerwiseScheduler:
         self.prefillers = {server_key(h, p): BackendLoad(i) for i, (h, p) in enumerate(prefiller_instances)}
         self.decoders = {server_key(h, p): BackendLoad(i) for i, (h, p) in enumerate(decoder_instances)}
         self._servers = {ServerRole.PREFILL: self.prefillers, ServerRole.DECODE: self.decoders}
-        self._heaps = {role: [] for role in ServerRole}
+        self._heaps: dict[ServerRole, list[tuple[float, int, int, str]]] = {role: [] for role in ServerRole}
         for role, servers in self._servers.items():
             for key in servers:
                 self._push_heap(role, key)
@@ -376,6 +376,10 @@ class LayerwiseScheduler:
 
 class LayerwiseManager(BaseManager):
     """Own the scheduler without moving HTTP clients or asyncio state across processes."""
+
+    if TYPE_CHECKING:
+        # BaseManager.register creates this factory at runtime.
+        def Scheduler(self, prefiller_instances, decoder_instances) -> LayerwiseScheduler: ...
 
 
 LayerwiseManager.register("Scheduler", LayerwiseScheduler)
