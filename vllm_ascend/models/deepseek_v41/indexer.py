@@ -21,7 +21,6 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
-from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
     register_indexer_warmup,
@@ -156,16 +155,18 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.packed_cache_ops is not None:
-            if dense_query is None:
-                self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
-                dense_inputs = None
-            else:
-                dense_inputs = self.packed_cache_ops.write_index_cache(
-                    (k_cache, scale_cache), slots, key, dense_query=dense_query
-                )
+            folded = None
             if self.k_cache_folded is not None:
-                fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache, slots)
-            return dense_inputs
+                folded = self.k_cache_folded.kv_cache
+            if folded is None and dense_query is None:
+                return self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            return self.packed_cache_ops.write_index_cache(
+                (k_cache, scale_cache),
+                slots,
+                key,
+                dense_query=dense_query,
+                folded=folded,
+            )
         quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         scatter_cache_sk(k_cache, slots, quantized)
         scatter_cache_sk(

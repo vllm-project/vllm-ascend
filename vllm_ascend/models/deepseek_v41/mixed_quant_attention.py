@@ -327,8 +327,9 @@ def write_index_cache(
     values: torch.Tensor,
     *,
     dense_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+    folded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    return write_mxfp4_indexer_cache(values, coordinates, cache[0], cache[1], dense_query=dense_query)
+    return write_mxfp4_indexer_cache(values, coordinates, cache[0], cache[1], dense_query=dense_query, folded=folded)
 
 
 class MixedQuantPackedCacheOps:

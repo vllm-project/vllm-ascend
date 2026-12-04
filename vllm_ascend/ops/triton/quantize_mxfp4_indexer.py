@@ -7,6 +7,8 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.fold_indexer_cache import FOLDED_GROUP_ROWS, validate_folded_index_cache
+
 _INDEXER_WIDTH = 128
 _GROUP_SIZE = 32
 _GROUP_COUNT = _INDEXER_WIDTH // _GROUP_SIZE
@@ -111,6 +113,7 @@ def _write_mxfp4_indexer_cache_kernel(
     slots_ptr,
     data_cache_ptr,
     scale_cache_ptr,
+    folded_ptr,
     query_sf_ptr,
     head_weight_ptr,
     dense_sf_ptr,
@@ -121,6 +124,9 @@ def _write_mxfp4_indexer_cache_kernel(
     DATA_ROW_STRIDE,
     SCALE_PAGE_STRIDE,
     SCALE_ROW_STRIDE,
+    folded_page_stride,
+    folded_group_stride,
+    FoldRows: tl.constexpr,
     BLOCK_WIDTH: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     GROUP_COUNT: tl.constexpr,
@@ -196,6 +202,13 @@ def _write_mxfp4_indexer_cache_kernel(
     packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) << 4)
     data_base = page * DATA_PAGE_STRIDE + slot * DATA_ROW_STRIDE
     tl.store(data_cache_ptr + data_base + pair_offsets, packed, mask=valid)
+    if FoldRows:
+        group = slot // FoldRows
+        lane = slot % FoldRows
+        group_base = folded_ptr + page * folded_page_stride + group * folded_group_stride
+        key_bytes = BLOCK_WIDTH // 2
+        tl.store(group_base + lane * key_bytes + pair_offsets, packed, mask=valid)
+        tl.store(group_base + FoldRows * key_bytes + lane * GROUP_COUNT + group_offsets, exponents, mask=valid)
 
 
 def quantize_mxfp4_indexer(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -231,6 +244,7 @@ def write_mxfp4_indexer_cache(
     scale_cache: torch.Tensor,
     *,
     dense_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+    folded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Quantize ``x[T,128]`` and write strided A5 cache planes in one launch."""
     if x.ndim != 2 or x.shape[1] != _INDEXER_WIDTH:
@@ -245,6 +259,8 @@ def write_mxfp4_indexer_cache(
         raise ValueError(f"scale cache must end in {expected_scale_tail}, got {tuple(scale_cache.shape)}")
     if data_cache.dtype != torch.uint8 or scale_cache.dtype != torch.uint8:
         raise ValueError("A5 index cache data and scale planes must be uint8")
+    if folded is not None:
+        validate_folded_index_cache(folded, data_cache)
     heads = 0
     query_sf = weights = dense_sf = bf16_weights = None
     if dense_query is not None:
@@ -269,6 +285,7 @@ def write_mxfp4_indexer_cache(
             slots.contiguous(),
             data_cache,
             scale_cache,
+            folded,
             query_sf,
             weights,
             dense_sf,
@@ -279,6 +296,9 @@ def write_mxfp4_indexer_cache(
             data_cache.stride(1),
             scale_cache.stride(0),
             scale_cache.stride(1),
+            folded.stride(0) if folded is not None else 0,
+            folded.stride(1) if folded is not None else 0,
+            FoldRows=FOLDED_GROUP_ROWS if folded is not None else 0,
             BLOCK_WIDTH=_INDEXER_WIDTH,
             GROUP_SIZE=_GROUP_SIZE,
             GROUP_COUNT=_GROUP_COUNT,
