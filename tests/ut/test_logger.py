@@ -80,7 +80,7 @@ class TestLoggerModule(TestBase):
         # VLLM_STACK_DUMP for worker with sequence 1
         self.assertEqual(_extract_pid("VLLM_STACK_DUMP_for_worker_1_311.log"), 311)
         # Own-pid protection: stack dump file for this process returns None
-        self.assertIsNone(_extract_pid("VLLM_STACK_DUMP_for_engine_0_%d.log" % os.getpid()))
+        self.assertIsNone(_extract_pid(f"VLLM_STACK_DUMP_for_engine_0_{os.getpid()}.log"))
         # Unrecognized file name
         self.assertIsNone(_extract_pid("unrelated_file.log"))
 
@@ -416,6 +416,7 @@ class TestLoggerModule(TestBase):
     def test_directory_budget_keeps_segment_opened_after_the_snapshot(self):
         import os
         import tempfile
+        from unittest.mock import patch
 
         from vllm_ascend.logger import RotatingAscendFileHandler
 
