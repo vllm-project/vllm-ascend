@@ -96,6 +96,7 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _load_effective_token_ascend,
     _update_committed_marker_cache_kernel_ascend,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
@@ -269,10 +270,17 @@ def register_triton_kernels() -> None:
     # install its kernel overrides.
     from vllm.triton_utils.dispatcher import register_kernels
 
-    register_kernels(TRITON_KERNEL_OVERRIDES)
+    overrides = TRITON_KERNEL_OVERRIDES
+    if not vllm_version_is("0.35.0rc0"):
+        # vLLM #66792 only dispatches the inner kernel on CUDA and ROCm.
+        # On the verified main pin Ascend must override the public wrapper.
+        overrides = dict(overrides)
+        del overrides["vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"]
+        overrides["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = apply_top_k_top_p
+    register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
-        len(TRITON_KERNEL_OVERRIDES),
+        len(overrides),
     )
 
 
