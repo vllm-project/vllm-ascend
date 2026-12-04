@@ -1,0 +1,5 @@
+pr: 24701
+entries:
+  - category: performance
+    text: >-
+      On A2, A3 and A5, LayerNorm with FP16 or BF16 activations and FP32 affine parameters avoids separate full-activation dtype conversions. Output dtype and checkpoint format are unchanged; no configuration change is required.
