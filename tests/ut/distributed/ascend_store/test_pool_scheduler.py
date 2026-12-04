@@ -1841,48 +1841,54 @@ class TestKVPoolSchedulerUpdateFinished(unittest.TestCase):
 
 @pytest.mark.parametrize(
     ("hisparse", "finished", "should_recompute"),
-    [(True, False, True), (False, False, False), (True, True, False)],
+    [(True, False, True), (False, False, True), (True, True, False)],
     ids=["hisparse-recompute", "ordinary-store", "late-abort"],
 )
-def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_recompute):
+@pytest.mark.parametrize("load_async", [False, True])
+def test_failed_store_import_skips_repeated_get(hisparse, finished, should_recompute, load_async):
     config = make_config()
-    config.kv_transfer_config.kv_connector_extra_config["load_async"] = True
+    config.kv_transfer_config.kv_connector_extra_config["load_async"] = load_async
     cache = make_resolved_cache_config(config)
     if hisparse:
         cache.hisparse_host_num_blocks = 8
     scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=cache)
     scheduler.client = MagicMock(closed=False)
     scheduler.client.lookup.return_value = StoreLookupResult(256)
-    request = SimpleNamespace(
-        skip_reading_external_kv=False,
+    request = Request(
         request_id="req",
-        num_tokens=512,
         prompt_token_ids=list(range(512)),
-        block_hashes=[b"key"] * 32,
-        is_finished=MagicMock(return_value=False),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
     )
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS if load_async else RequestStatus.RUNNING
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, load_async)
     blocks = MagicMock()
     blocks.get_block_ids.return_value = ([1],)
     scheduler.update_state_after_alloc(request, blocks, 256)
     if finished:
-        request.is_finished.return_value = True
+        request.status = RequestStatus.FINISHED_ABORTED
         scheduler.request_finished_all_groups(request, ([1],))
 
-    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"req"}, failed_recving={"req"}))
+    completed = {"req"} if load_async else set()
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving=completed, failed_recving={"req"}))
     assert not scheduler._async_loading_req_ids
     if should_recompute:
         for _ in range(3):
             assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
         scheduler.client.lookup.assert_called_once()
         assert request.request_id not in scheduler.load_specs
-        peer_request = SimpleNamespace(**vars(request))
-        peer_request.request_id = "peer"
-        assert scheduler.get_num_new_matched_tokens(peer_request, 0) == (256, True)
+        assert request.prefix_cache_hit_limit is None
+        peer_request = Request(
+            request_id="peer",
+            prompt_token_ids=list(range(512)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+        )
+        assert scheduler.get_num_new_matched_tokens(peer_request, 0) == (256, load_async)
         scheduler.request_finished_all_groups(request, ([1],))
     assert not scheduler._failed_external_load_req_ids
     # The failure record is scoped to that request's lifetime.
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, load_async)
 
 
 @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
