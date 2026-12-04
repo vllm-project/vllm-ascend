@@ -56,12 +56,7 @@ def is_dspark_prefill_context_only(vllm_config: VllmConfig) -> bool:
         return False
     model = vllm_config.model_config
     hf = getattr(model, "hf_text_config", None)
-    if (
-        spec.method != "dspark"
-        or not is_deepseek_v41(hf)
-        or not transfer.is_kv_producer
-        or transfer.is_kv_consumer
-    ):
+    if spec.method != "dspark" or not is_deepseek_v41(hf) or not transfer.is_kv_producer or transfer.is_kv_consumer:
         return False
 
     # SFA connector validation requires the full draft attention type.

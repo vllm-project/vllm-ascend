@@ -1,0 +1,15 @@
+pr: 24690
+entries:
+  - category: config
+    text: >-
+      Added the opt-in
+      `kv_connector_extra_config.dspark_prefill_context_only` option for
+      DeepSeek V4.1 DSpark prefill workers using `MooncakeHybridConnector` or
+      `MooncakeConnectorV2`. Set it to `true` to load only the components
+      needed to construct the context KV cache; it defaults to `false`.
+  - category: performance
+    text: >-
+      Reduced DeepSeek V4.1 DSpark prefill-worker model-loading memory by
+      about 5.1 GiB per Ascend 910B3 NPU in the tested PD deployment when
+      context-only loading is enabled, leaving more memory for prefill
+      batching.
