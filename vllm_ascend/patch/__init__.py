@@ -1524,3 +1524,30 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+# ** File: platform/patch_qwen4_frontend.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.tokenizers.registry.TokenizerRegistry` (`"qwen4"`)
+#   2. `vllm.renderers.registry.RENDERER_REGISTRY` (`"qwen4"`)
+#   3. `vllm.reasoning.ReasoningParserManager` (`"qwen4"`)
+#   4. `vllm.tool_parsers.ToolParserManager` (`"qwen4"`)
+#   5. `vllm.config.model.ModelConfig.__post_init__`
+#    Why:
+#       Qwen4 MoE (`Qwen4MoeForConditionalGeneration`) uses native segment-based
+#       chat encoding without a Jinja template and requires Qwen4-specific
+#       thinking-control, control-token tool-call, and special-token spacing
+#       rules in the reasoning/tool parser. The paired vLLM release and main
+#       revisions do not yet include upstream PR #71659.
+#    How:
+#       Lazily register `"qwen4"` in the tokenizer, renderer, reasoning-parser,
+#       and tool-parser registries only when not already registered upstream,
+#       backed by `platform/_qwen4_frontend.py` (`Qwen4Renderer`, `Qwen4Parser`,
+#       `Qwen4ParserReasoningAdapter`, `Qwen4EngineToolParser`). Wrap
+#       `ModelConfig.__post_init__` to default `tokenizer_mode="auto"` to
+#       `"qwen4"` for `Qwen4MoeForConditionalGeneration` while preserving
+#       explicit user overrides and upstream behavior.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/71659
+#    Future Plan:
+#       Remove this patch and `platform/_qwen4_frontend.py` once both the pinned
+#       vLLM release and verified-main revisions include upstream PR #71659.
+#
