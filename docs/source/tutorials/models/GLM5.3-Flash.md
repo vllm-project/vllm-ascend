@@ -2204,6 +2204,37 @@ options and constraints, see [Additional Configuration](../../user_guide/configu
   Prefill and Decode contribute `20GB` per worker. Confirm pool hits when
   evaluating reuse benefits.
 
+#### Long shared prefixes on Ascend A5
+
+When requests share a long prompt but have different suffixes, a later
+request can reuse the shared prefix only up to a point where both the MLA
+cache and the KDA (Mamba) state are available. If the last retained state
+falls well before the prompts diverge, the engine must recompute part of
+the shared prefix.
+
+For a single-instance GLM-5.3-Flash deployment on A5, try these optional
+settings as a baseline. Replace the corresponding options in the serving
+command in [Section 5.1](#51-single-node-online-deployment).
+
+```bash
+--enable-prefix-caching \
+--enable-chunked-prefill \
+--max-num-batched-tokens 16384 \
+--prefix-cache-retention-interval 2176
+```
+
+The tested configuration used a Mamba block size of 2176 tokens, so this
+interval retains a state at each aligned block boundary. Check the Mamba
+block size and scheduler alignment again if you change the model, cache
+layout, or parallelism. To restore the earlier dense retention behavior,
+set `--prefix-cache-retention-interval None` explicitly.
+
+Retaining more states can increase cache usage. Replay two prompts with a
+known shared prefix in the same order and compare how many tokens the
+second request must recompute. At the target concurrency, compare cache
+usage, time to first token, time per output token, and output throughput
+under the same warm-up conditions.
+
 ### 9.3 Tool-Assisted Tuning with msmodeling
 
 The msmodeling tool (MindStudio-Modeling) tunes serving and benchmark parameters
