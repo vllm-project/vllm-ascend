@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Scatter int8_qfa K/V payloads and K descale into the paged packet views.
+"""Scatter INT8-GQA K/V payloads and K descale into the paged packet views.
 
 The kernels write only the addressed bytes, consuming the packet views'
 strides explicitly (the mxfp_k_scale pattern). Design history and the

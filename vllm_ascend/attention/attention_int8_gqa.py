@@ -16,7 +16,7 @@
 #
 """A3/A2 QFA INT8-GQA attention (quant_mode=12).
 
-``--kv-cache-dtype int8_qfa`` is the sole entry: the KV cache is packet-
+``--kv-cache-dtype int8 (with QK_INT8_DYNAMIC_V_INT8 quant_type in the checkpoint)`` is the sole entry: the KV cache is packet-
 packed INT8 (PA_NZ paged K/V, TND Q with NT q_descale, per-token K
 descale stored per page, per-head static V descale). One QFA call per
 step covers decode and prefill alike.
@@ -157,7 +157,7 @@ def qfa_int8_paged_cache_views(
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     """INT8 KV cache backend computed by the A3 QFA paged operator.
 
-    Activated by ``--kv-cache-dtype int8_qfa`` alone (no recipe gate, the
+    Activated by ``--kv-cache-dtype int8 (with QK_INT8_DYNAMIC_V_INT8 quant_type in the checkpoint)`` alone (no recipe gate, the
     mxfp8 precedent). Structure mirrors the C8-MXFP backend with INT8
     semantics:
 
@@ -182,7 +182,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if not AscendQFA3Int8Impl._logged:
             logger.info(
                 "A3 QFA INT8 KV cache attention enabled "
-                "(--kv-cache-dtype int8_qfa); one QFA call per step for "
+                "(--kv-cache-dtype int8 (with QK_INT8_DYNAMIC_V_INT8 quant_type in the checkpoint)); one QFA call per step for "
                 "decode and prefill alike. KV written via the triton "
                 "scatter kernels over the packet views."
             )

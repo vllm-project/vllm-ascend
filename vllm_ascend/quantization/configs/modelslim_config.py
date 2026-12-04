@@ -46,7 +46,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
-    QFA_INT8_KV_CACHE_DTYPE,
     calc_split_factor,
     is_hif8_c8_kv_quant,
 )
@@ -78,6 +77,11 @@ _MXFP_C8_UNUSED_FA_SUFFIXES = (
     ".fa_k.offset",
 )
 _HIF8_C8_LAYER_QUANT_TYPE = "QK_HIF8_PER_TENSOR"
+# QFA INT8-GQA KV cache: per-layer quant_type in the ModelSlim description
+# (Q dynamic per-token, K dynamic per-token, V static per-head). The dtype
+# is the generic "int8"; the scheme is weight-driven.
+_QFA_INT8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8"
+_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 
 
 def _map_modelslim_moe_weight_name(weight_name: str) -> str:
@@ -632,7 +636,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             # dense GQA model has no consumer for. QFA INT8 owns fa_v.scale
             # through the suffix map; stand FAKQuant down.
             logger.warning_once(
-                "[quantization] fa_quant_type=%s is declared alongside the int8_qfa KV cache; ignoring FAKQuant.",
+                "[quantization] fa_quant_type=%s is declared alongside the INT8-GQA KV cache; ignoring FAKQuant.",
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
@@ -1072,16 +1076,22 @@ class AscendModelSlimConfig(QuantizationConfig):
 
     @property
     def enable_qfa_int8_quant(self) -> bool:
-        """QFA INT8 KV cache is enabled with ``--kv-cache-dtype int8_qfa``.
+        """QFA INT8-GQA KV cache: weight-driven scheme detection.
 
-        Same Model-config-time contract as ``enable_mxfp_c8_quant``: no
-        recipe gate -- the dtype alone installs the per-head fa_v.scale
-        channel (ones placeholder when the checkpoint lacks the keys).
+        Enabled when ``--kv-cache-dtype int8`` is set AND the checkpoint's
+        quant_model_description.json declares QK_INT8_DYNAMIC_V_INT8 on
+        attention layers. No separate dtype string -- the scheme comes from
+        the weight, the dtype only selects the storage format.
         """
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is None:
             return False
-        return vllm_config.cache_config.cache_dtype == QFA_INT8_KV_CACHE_DTYPE
+        if vllm_config.cache_config.cache_dtype != "int8":
+            return False
+        return any(
+            key.endswith(_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX) and value == _QFA_INT8_LAYER_QUANT_TYPE
+            for key, value in self.quant_description.items()
+        )
 
     @property
     def _has_mxfp_c8_recipe(self) -> bool:
@@ -1337,6 +1347,16 @@ class AscendModelSlimConfig(QuantizationConfig):
             from ..methods.kv_cache.hif8_c8 import validate_sparse_sfa_hif8
 
             validate_sparse_sfa_hif8(vllm_config, self.hif8_quant_layers)
+        # Validate: --kv-cache-dtype int8 requires a supported scheme (QFA
+        # INT8-GQA, C8, or HIF8); reject the checkpoint when none matches.
+        if vllm_config is not None and vllm_config.cache_config.cache_dtype == "int8":
+            if not (self.enable_qfa_int8_quant or self.enable_c8_quant or self.enable_hif8_c8_quant):
+                raise ValueError(
+                    "--kv-cache-dtype int8 is set but the checkpoint does not declare "
+                    "any supported INT8 KV quantization scheme. Expected one of: "
+                    "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type), C8 (kv_cache_type), "
+                    f"or {_HIF8_C8_LAYER_QUANT_TYPE} (per-layer quant_type)."
+                )
         # TODO: enable_fa_quant is currently tied to MLA C8. Refactor later so that
         #  C8 quantization is determined uniformly from `quant_type`.
         if self.hif8_quant_layers and self.enable_fa_quant:
