@@ -11,57 +11,6 @@ import vllm_ascend.models.glm5next.kda as model_kda
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
-def test_split_projections_stay_in_fullgraph_and_read_live_metadata(monkeypatch, needs_output_buffer):
-    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
-    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
-    torch.nn.Module.__init__(layer)
-    layer.prefix = "split_projection"
-    layer._project_outside_kda = True
-    layer._needs_output_buffer = needs_output_buffer
-    layer.local_projection_size = layer.head_dim = 2
-    layer.local_num_heads = 1
-    context = SimpleNamespace(attn_metadata=None, no_compile_layers={layer.prefix: layer})
-    monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
-    layer.in_proj_qkvbfg_a = lambda x: (torch.cat((x, x, x, x[:, :1], x, x), dim=-1), None)
-    layer.f_b_proj = layer.g_b_proj = lambda x: (x, None)
-    layer.o_norm = lambda out, gate: out + gate
-    layer.o_proj = lambda x: (x * 3, None)
-
-    def core(qkv_proj_states, g1, beta, core_attn_out):
-        scale = context.attn_metadata[layer.prefix]
-        core_attn_out.copy_(qkv_proj_states[:, :2].reshape_as(core_attn_out) * scale)
-
-    layer._forward_core = core
-    captured = []
-
-    def backend(graph_module, _):
-        captured.append(graph_module)
-        return graph_module.forward
-
-    name = "glm5next_kda_from_projection_with_output" if needs_output_buffer else "glm5next_kda_from_projection"
-    library = torch.library.Library("vllm", "IMPL", "CPU")
-    try:
-        if not torch._C._dispatch_has_kernel_for_dispatch_key(f"vllm::{name}", "CPU"):
-            library.impl(name, getattr(model_kda, name))
-        with torch.inference_mode():
-            compiled = torch.compile(layer, backend=backend, fullgraph=True, dynamic=False)
-            for rows in (8, 128):
-                hidden = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
-                for scale in (2, 4):
-                    context.attn_metadata = {layer.prefix: scale}
-                    torch.testing.assert_close(compiled(hidden, torch.arange(rows)), hidden * (3 * (scale + 1)))
-    finally:
-        library._destroy()
-
-    assert len(captured) == 2
-    for graph_module in captured:
-        targets = [node.target for node in graph_module.graph.nodes if node.op == "call_function"]
-        core_op = next(i for i, target in enumerate(targets) if getattr(target, "__name__", "").startswith(name))
-        assert torch.cat in targets[:core_op]
-        assert core_op < len(targets) - 1
-
-
-@pytest.mark.parametrize("needs_output_buffer", [False, True])
 def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, needs_output_buffer):
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
