@@ -126,11 +126,12 @@ class RuntimeGuardDumpMixin:
 
         One arm = one ``try_consume`` at ``DumpKvAction.prepare`` time (all jobs
         of an arm share ``arm_id``). Used when jobs are discarded before drain
-        (hot-disable / bus failure) so no dump directory was created. Once drain
-        creates the dump tree (or a skip marker), ``_run_kv_dumps`` keeps the
-        consume even if D2H fails. Quota lives on the arming rank (action
-        leader = last-PP TP0), so other ranks must not refund. Also releases
-        ``dump_jobs`` pins for dropped reqs.
+        (hot-disable / bus failure) so no dump directory was created. Once a
+        drain produces at least one KV snapshot (or a partial D2H),
+        ``_run_kv_dumps`` keeps the consume; a drain that only creates the dump
+        tree or a skip marker (``produced == 0``) refunds the unit. Quota lives
+        on the arming rank (action leader = last-PP TP0), so other ranks must
+        not refund. Also releases ``dump_jobs`` pins for dropped reqs.
         """
         from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
