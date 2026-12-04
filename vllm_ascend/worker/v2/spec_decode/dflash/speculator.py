@@ -100,10 +100,7 @@ def detect_draft_attn_architecture(
 
 def install_ascend_dflash_input_preparation() -> None:
     # DFlash and DSpark share the input-preparation symbol in the upstream module.
-    if vllm_version_is("0.34.0"):
-        dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_triton
-    else:
-        dflash_speculator.prepare_dflash_inputs = _prepare_dflash_inputs_with_block_stride
+    dflash_speculator.prepare_dflash_inputs = _prepare_dflash_inputs_with_block_stride
 
 
 def _prepare_dflash_inputs_with_block_stride(
@@ -358,18 +355,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
-        kernel_block_sizes: list[int] | None = None,
+        kernel_block_sizes: list[int],
     ) -> None:
-        assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
-            "kernel_block_sizes is required by vLLM main"
-        )
         super().set_attn(
             model_state,
             kv_cache_config,
             block_tables,
             target_input_buffers,
             target_attn_groups,
-            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
+            kernel_block_sizes=kernel_block_sizes,
         )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
@@ -412,7 +406,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
         # vLLM main skips draft metadata builders on context-KV-only prefill.
-        inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
+        inspect_mla_builders = not self.context_kv_only
         self._windowed_flashmla_builders = ()
         if inspect_mla_builders:
             self._windowed_flashmla_builders = tuple(
