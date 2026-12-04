@@ -1800,12 +1800,18 @@ def test_k3_w4a8_mxfp_multistream_schedule_on_a3_and_a5(monkeypatch, parallel_mo
         operation_order.append("shared_activation")
         return quantized_activation, activation_scale
 
-    def reduce_scatter(_states):
+    def reduce_scatter(states, *, dim):
+        assert stream_state["current"] is auxiliary_stream
+        assert states is shared_out
+        assert dim == 0
         operation_order.append("reduce_scatter")
         return reduced_out
 
     auxiliary_stream.wait_event.side_effect = lambda event: operation_order.append(f"wait_{event_names[event]}")
-    shared_experts._pad_and_reduce_scatter = MagicMock(side_effect=reduce_scatter)
+    shared_experts.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=2))
+    if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+        shared_experts.finegrained_tp_group = SimpleNamespace(reduce_scatter=reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
     monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
     if hasattr(shared_experts_module, "get_current_hardware_profile"):
         monkeypatch.setattr(
@@ -1842,11 +1848,7 @@ def test_k3_w4a8_mxfp_multistream_schedule_on_a3_and_a5(monkeypatch, parallel_mo
         "shared_activation",
         "wait_routed_combine_start",
         "shared_down",
-        *(
-            ["wait_routed_finalize_done"]
-            if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
-            else []
-        ),
+        "wait_routed_finalize_done",
         "reduce_scatter",
     ]
     main_stream.wait_stream.assert_not_called()
@@ -2290,12 +2292,18 @@ def test_runner_without_routed_output_transform_does_not_defer_shared_output_joi
 
 
 @pytest.mark.parametrize(
-    "parallel_mode",
-    [SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL],
+    ("parallel_mode", "num_tokens", "pad_size"),
+    [
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, 32, 0),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, 40, 8),
+        (SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL, 40, 0),
+    ],
 )
 def test_multistream_reduce_scatter_schedule_after_down_projection(
     monkeypatch,
     parallel_mode,
+    num_tokens,
+    pad_size,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(
@@ -2306,29 +2314,47 @@ def test_multistream_reduce_scatter_schedule_after_down_projection(
     shared_experts.quant_type = QuantType.NONE
     shared_experts.lora_context = None
     shared_experts.parallel_mode = MagicMock(return_value=parallel_mode)
-    hidden_states = torch.randn(4, 4)
-    part1_out = torch.randn(4, 8)
-    shared_out = torch.randn(4, 4)
-    shared_act = torch.randn(4, 4)
+    shared_experts.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=16))
+    hidden_states = torch.randn(num_tokens, 4)
+    part1_out = torch.randn(num_tokens, 8)
+    shared_out = torch.randn(num_tokens, 4)
+    shared_act = torch.randn(num_tokens, 4)
+    padded_out = torch.randn(num_tokens + pad_size, 4) if pad_size else shared_out
     reduced_out = torch.randn(2, 4)
     operation_order = []
     shared_experts.part1 = MagicMock(return_value=part1_out)
     shared_experts.apply_activation = MagicMock(return_value=shared_act)
+    default_stream = MagicMock()
+    auxiliary_stream = MagicMock()
+    stream_state = {"current": default_stream}
 
     def run_down_projection(*_args):
+        assert stream_state["current"] is auxiliary_stream
         operation_order.append("down_projection")
         return shared_out
 
-    def run_reduce_scatter(*_args):
+    def run_padding(states, rows):
+        assert stream_state["current"] is auxiliary_stream
+        assert states is shared_out
+        assert rows == pad_size
+        operation_order.append("pad_rows")
+        return padded_out
+
+    def run_reduce_scatter(states, *, dim):
+        assert stream_state["current"] is auxiliary_stream
+        assert states is padded_out
+        assert dim == 0
         operation_order.append("reduce_scatter")
         return reduced_out
 
     shared_experts.part2 = MagicMock(side_effect=run_down_projection)
     shared_experts._gather_sp_input = MagicMock()
-    shared_experts._pad_and_reduce_scatter = MagicMock(side_effect=run_reduce_scatter)
-    default_stream = MagicMock()
-    auxiliary_stream = MagicMock()
-    stream_state = {"current": default_stream}
+    if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+        shared_experts.finegrained_tp_group = SimpleNamespace(reduce_scatter=run_reduce_scatter)
+        monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", MagicMock())
+    else:
+        monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", run_reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "pad_rows", run_padding)
     milestones = RoutedMoEMilestones(
         shared_input_ready=MagicMock(),
         router_output_ready=MagicMock(),
@@ -2372,11 +2398,8 @@ def test_multistream_reduce_scatter_schedule_after_down_projection(
     assert operation_order == [
         "wait_before_combine",
         "down_projection",
-        *(
-            ["wait_after_routed_finalize"]
-            if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
-            else []
-        ),
+        *(["pad_rows"] if pad_size else []),
+        "wait_after_routed_finalize",
         "reduce_scatter",
     ]
     auxiliary_stream.wait_event.assert_any_call(milestones.shared_activation_overlap_start)
@@ -2385,7 +2408,6 @@ def test_multistream_reduce_scatter_schedule_after_down_projection(
     part2_hidden_states, part2_shared_act = shared_experts.part2.call_args.args
     torch.testing.assert_close(part2_hidden_states, hidden_states)
     assert part2_shared_act is shared_act
-    shared_experts._pad_and_reduce_scatter.assert_called_once_with(shared_out)
     default_stream.wait_stream.assert_not_called()
 
     shared_experts.wait_for_output()

@@ -2,7 +2,7 @@ pr: 24667
 entries:
   - category: performance
     text: >-
-      Kimi K3.1 sequence-parallel decode uses one-pass padding for unaligned
-      Shared Expert outputs on supported Ascend NPUs. Padding and reduce-scatter
-      can overlap routed expert finalization in sequence-parallel-only mode.
-      Use the existing sequence-parallel serving configuration.
+      Kimi K3.1 decode in Shared Expert sequence-parallel-only mode pads
+      unaligned outputs in one pass on supported Ascend NPUs. Set
+      `additional_config.multistream_overlap_shared_expert` to `true` to let
+      padding overlap routed expert finalization.

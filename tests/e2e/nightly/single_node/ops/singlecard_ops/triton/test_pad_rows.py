@@ -12,9 +12,12 @@ from vllm_ascend.ops.triton.pad_rows import pad_rows
 
 
 @pytest.mark.skipif(not HAS_TRITON, reason="Requires Triton")
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size", "tp_size"),
+    [pytest.param(40, 7168, 16, id="kimi-shared-expert"), pytest.param(5, 768, 8, id="partial-block")],
+)
 @torch.inference_mode()
-def test_shared_expert_padding_matches_reference_in_eager_and_aclgraph():
-    num_tokens, hidden_size, tp_size = 40, 7168, 16
+def test_shared_expert_padding_matches_reference_in_eager_and_aclgraph(num_tokens, hidden_size, tp_size):
     num_pad_rows = -num_tokens % tp_size
     hidden_states = torch.randn(num_tokens, hidden_size, device="npu", dtype=torch.bfloat16)
     padding = (0, 0, 0, num_pad_rows)

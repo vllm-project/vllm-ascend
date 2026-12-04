@@ -19,16 +19,17 @@
 
 - `T + P` must be nonnegative. The Triton path preserves input values and dtype and leaves the input unchanged.
 - The wrapper delegates to `torch.nn.functional.pad` for tensors outside the two-dimensional NPU inference path or when Triton is unavailable. The Shared Expert skips the call when `T` is already divisible by the TP size.
-- The number of input and output elements are runtime arguments. The block size is fixed. ACLGraph replay is covered by the single-card test.
+- The number of input and output elements are runtime arguments. The block size is fixed. Eager execution and ACLGraph capture launch the Triton kernel directly.
 
 ## Origin and Differences
 
 - **Origin** the Triton implementation comes from [vllm-ascend PR #24253](https://github.com/vllm-project/vllm-ascend/pull/24253).
 - **Differences** the kernel copies the valid input and writes the zero tail in one launch. This integration invokes the wrapper from the Shared Expert's SP-only ReduceScatter path.
+- With `multistream_overlap_shared_expert` enabled, the shared stream pads the output after the down projection. TP ReduceScatter starts after the shared stream waits for routed expert finalization.
 
 ## Test Cases
 
-The single-card test compares eager and ACLGraph outputs against `torch.nn.functional.pad` for the BF16 `[40, 7168]` to `[48, 7168]` case. The comparison requires exact equality.
+The single-card test requires exact equality with `torch.nn.functional.pad` in eager execution and ACLGraph replay. It covers BF16 shapes `[40, 7168]` to `[48, 7168]` and `[5, 768]` to `[8, 768]`. The second case exercises a partial tile at both the input and output boundaries.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_pad_rows.py

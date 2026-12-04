@@ -3,7 +3,6 @@
 
 import torch
 import torch.nn.functional as F
-from torch.library import wrap_triton
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
@@ -29,10 +28,7 @@ def pad_rows(x: torch.Tensor, num_pad_rows: int) -> torch.Tensor:
         x = torch.ops.npu._npu_format_cast(x, ACL_FORMAT_FRACTAL_ND).resolve_neg().contiguous()
         output = x.new_empty((x.shape[0] + num_pad_rows, x.shape[1]))
         if output.numel():
-            kernel = _pad_rows_kernel
-            if not torch.compiler.is_dynamo_compiling():
-                kernel = wrap_triton(kernel)
-            kernel[(triton.cdiv(output.numel(), _BLOCK_ELEMENTS),)](
+            _pad_rows_kernel[(triton.cdiv(output.numel(), _BLOCK_ELEMENTS),)](
                 x, output, x.numel(), output.numel(), _BLOCK_ELEMENTS
             )
     return output
