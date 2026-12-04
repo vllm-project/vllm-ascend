@@ -24,6 +24,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
@@ -37,6 +38,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExp
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.ops.fused_moe.routed_experts_capture import collect_local_routing_rows
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
@@ -208,6 +210,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     persistent=False,
                 )
 
+    def restore_routed_experts_rows(self, topk_ids: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+        return collect_local_routing_rows(
+            topk_ids,
+            ctx,
+            dp_rank=self.moe_config.dp_group.rank_in_group,
+            tp_size=self.moe_config.tp_group.world_size,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -335,6 +345,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
 
             shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
+
+        # A native transform may accumulate the shared output in its epilogue.
+        if shared_output is not None and getattr(self.routed_output_transform, "accumulates_residual", False):
+            return self.apply_routed_output_transform(fused_output, residual=shared_output)
+
         # Apply output transform (e.g. latent -> full dim)
         fused_output = self.apply_routed_output_transform(fused_output)
 
@@ -506,9 +521,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared_input = prepared_input.hidden_states
         return routed_input, shared_input
 
-    def apply_routed_output_transform(self, fused_output: torch.Tensor) -> torch.Tensor:
+    def apply_routed_output_transform(
+        self, fused_output: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Run the latent up projection before joining the SP shared output."""
-        fused_output = super().apply_routed_output_transform(fused_output)
+        if residual is not None:
+            fused_output = super().apply_routed_output_transform(fused_output, residual=residual)
+        else:
+            fused_output = super().apply_routed_output_transform(fused_output)
         shared_experts = self.ascend_shared_experts
         if self._can_overlap_sp_shared_with(self.routed_output_transform):
             assert shared_experts is not None
@@ -640,6 +660,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits=router_logits,
                     input_ids=input_ids,
                 )
+            multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
+            if multistream_overlap:
+                torch.npu.super_kernel_scope_begin(None)
             shared_input_is_gathered = self._can_overlap_sp_shared_with(self.routed_input_transform)
             defer_shared_output_wait = self._can_overlap_sp_shared_with(self.routed_output_transform)
             prepared_shared_input = (
@@ -684,4 +707,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
                 )
+            if multistream_overlap:
+                torch.npu.super_kernel_scope_end(None)
             return shared_out, routed_out

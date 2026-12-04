@@ -68,15 +68,16 @@ from vllm_ascend.utils import (
     refresh_block_size,
     update_cudagraph_capture_sizes,
     enable_sp,
+    vllm_version_is,
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 else:
     ModelConfig = None
     SpeculativeConfig = None
@@ -252,6 +253,24 @@ class NPUPlatform(Platform):
         "modelopt_mxfp8",
         "mxfp8",
     ]
+
+    @classmethod
+    def supports_eplb(cls) -> bool:
+        return True
+
+    @classmethod
+    def check_and_update_eplb_config(cls, parallel_config: ParallelConfig) -> None:
+        from vllm_ascend.patch.platform.patch_eplb import select_provisional_eplb_communicator
+
+        config = parallel_config.eplb_config
+        if config.policy is None:
+            config.policy = "stair"
+        if config.policy not in ("default", "stair"):
+            raise ValueError(f"Unknown Ascend EPLB policy: {config.policy!r}")
+        if config.communicator is None:
+            select_provisional_eplb_communicator(config)
+        elif config.communicator not in ("hixl", "torch_gloo"):
+            raise ValueError(f"Ascend EPLB requires the torch_gloo or hixl communicator, got {config.communicator!r}.")
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
@@ -588,6 +607,39 @@ class NPUPlatform(Platform):
             vllm_config.compilation_config.max_cudagraph_capture_size = reduced_cg_cap
             vllm_config.compilation_config.reduced_cg_cap = reduced_cg_cap
 
+    @classmethod
+    def apply_fault_tolerance_comm_settings(cls, parallel_config) -> None:
+        """Apply the HCCL environment overrides fault tolerance requires."""
+        # Model Runner V2 hangs with the task queue under FT; force it off.
+        os.environ["TASK_QUEUE_ENABLE"] = "0"
+        logger.warning(
+            "Fault tolerance with Model Runner V2 does not support the "
+            "task queue (TASK_QUEUE_ENABLE); forcing TASK_QUEUE_ENABLE=0."
+        )
+
+        if parallel_config.tensor_parallel_size > 1:
+            # TP>1 uses collective HCCL; disable async error handling so HCCL
+            # cannot abort the process during fault-tolerance recovery.
+            os.environ["TORCH_HCCL_ASYNC_ERROR_HANDLING"] = "0"
+
+        npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
+        env_timeouts = {
+            name: os.environ[name] for name in ("HCCL_EXEC_TIMEOUT", "HCCL_EVENT_TIMEOUT") if name in os.environ
+        }
+        if env_timeouts:
+            logger.warning(
+                "Fault tolerance: overriding HCCL timeout environment variables "
+                "%s with npu_op_timeout_seconds=%s s "
+                "(HCCL_EXEC_TIMEOUT=%s s, HCCL_EVENT_TIMEOUT=%s s).",
+                env_timeouts,
+                npu_op_timeout_seconds,
+                npu_op_timeout_seconds,
+                npu_op_timeout_seconds + 1,
+            )
+        # Keep the inner HCCL timeout lower than the outer EVENT_WAIT timeout.
+        os.environ["HCCL_EXEC_TIMEOUT"] = str(npu_op_timeout_seconds)
+        os.environ["HCCL_EVENT_TIMEOUT"] = str(npu_op_timeout_seconds + 1)
+
     def num_compute_units(cls, device_id: int = 0) -> int:
         """Return the number of Cube Cores on the NPU device.
         This is the NPU equivalent of CUDA's ``multi_processor_count``
@@ -693,7 +745,8 @@ class NPUPlatform(Platform):
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
         )
         if (
-            not cache_config.enable_prefix_caching
+            vllm_version_is("0.34.0")
+            and not cache_config.enable_prefix_caching
             and using_kv_transfer_with_hybrid
             and cache_config.mamba_cache_mode == "align"
         ):
@@ -1731,6 +1784,7 @@ def _setup_compile_backend(
             [
                 "vllm::mla_forward",
                 "vllm::dsa_forward",
+                "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
                 "vllm::step5_sparse_attention_forward",
@@ -1976,16 +2030,19 @@ def adjust_dcp_kv_cache_interleave_size(
     ):
         return
 
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    # Prefer groups that participate in prefix caching. Main stores the
+    # block size and the prefix-cache policy directly on the group.
+    if vllm_version_is("0.34.0"):
+        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+        from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
-    from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-    # Match EngineCore's scheduler geometry: use the first spec of a
-    # uniform group and prefer groups that participate in prefix caching.
-    specs = [group.kv_cache_spec for group in kv_cache_groups]
-    specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
-    block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
-    block_size = min(block_sizes or [spec.block_size for spec in specs])
+        specs = [group.kv_cache_spec for group in kv_cache_groups]
+        specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
+        block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
+        block_size = min(block_sizes or [spec.block_size for spec in specs])
+    else:
+        block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
+        block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
