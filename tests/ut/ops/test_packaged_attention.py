@@ -59,17 +59,38 @@ def test_candidate_qli_uses_cann_compute_and_metadata(monkeypatch, request):
     load_module.assert_called_once_with("cann_ops_transformer.ops")
 
 
-@pytest.mark.parametrize("candidate_topk_blocks,candidate_block_size", [(-1, -1), (2048, 16), (2048, 8)])
-def test_qli_preserves_arena_fallback(monkeypatch, candidate_topk_blocks, candidate_block_size):
-    load_cann_ops = Mock(return_value=None)
+@pytest.mark.parametrize(
+    "candidate_topk_blocks,candidate_block_size,missing_module",
+    [(-1, -1, None), (2048, 16, None), (2048, 8, "cann_ops_transformer"), (2048, 8, "cann_ops_transformer.ops")],
+)
+def test_qli_preserves_arena_fallback(
+    monkeypatch, request, candidate_topk_blocks, candidate_block_size, missing_module
+):
+    load_module = Mock(side_effect=ModuleNotFoundError(name=missing_module))
     load_arena_ops = Mock()
     monkeypatch.setattr(ops, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(ops, "_get_cann_candidate_qli_ops", load_cann_ops)
+    monkeypatch.setattr(ops, "import_module", load_module)
     monkeypatch.setattr(ops, "_get_dsl_ops", load_arena_ops)
+    ops._get_cann_candidate_qli_ops.cache_clear()
+    request.addfinalizer(ops._get_cann_candidate_qli_ops.cache_clear)
 
     assert ops._get_qli_ops(candidate_topk_blocks, candidate_block_size) is load_arena_ops.return_value
-    assert load_cann_ops.call_count == int((candidate_topk_blocks, candidate_block_size) == (2048, 8))
+    if missing_module is None:
+        load_module.assert_not_called()
+    else:
+        load_module.assert_called_once_with("cann_ops_transformer.ops")
     load_arena_ops.assert_called_once_with("quant_lightning_indexer")
+
+
+def test_candidate_qli_propagates_missing_cann_dependency(monkeypatch, request):
+    error = ModuleNotFoundError(name="missing_cann_dependency")
+    monkeypatch.setattr(ops, "import_module", Mock(side_effect=error))
+    ops._get_cann_candidate_qli_ops.cache_clear()
+    request.addfinalizer(ops._get_cann_candidate_qli_ops.cache_clear)
+
+    with pytest.raises(ModuleNotFoundError) as exc_info:
+        ops._get_cann_candidate_qli_ops()
+    assert exc_info.value is error
 
 
 @pytest.mark.parametrize("return_value,candidate_blocks", [(False, -1), (True, 2048)])
