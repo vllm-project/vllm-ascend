@@ -145,9 +145,9 @@ Before starting:
 
 **Common settings:**
 
-- All three examples use Ascend quantized checkpoints (`--quantization ascend`), `--trust-remote-code`, prefix caching (`--enable-prefix-caching`), decode graph capture (`FULL_DECODE_ONLY`), three-token MTP (`--speculative-config`), tool calling (`--tool-call-parser qwen4`), and reasoning parsing (`--reasoning-parser qwen4`).
+- All three examples use Ascend quantized checkpoints (`--quantization ascend`), `--trust-remote-code`, prefix caching (`--enable-prefix-caching`), decode graph capture (`FULL_DECODE_ONLY`), three-token MTP (`--speculative-config`), Engram CPU offload (`--engram-config`), tool calling (`--tool-call-parser qwen4`), and reasoning parsing (`--reasoning-parser qwen4`).
 - For the A2 colocated deployment, `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching.
-- For A3 and 950DT colocated deployments, `cpu_offload=true` in `--engram-config` places the n-gram embedding table in host memory; ensure sufficient host RAM.
+- `cpu_offload=true` in `--engram-config` places the n-gram embedding table in host memory; ensure sufficient host RAM.
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
 === "A2 series"
@@ -186,13 +186,14 @@ Before starting:
         --reasoning-parser qwen4 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --additional-config '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
     ```
 
     **Key parameters:**
 
     - TP2 × DP1 uses two devices (`0,1`) with a native `1048576`-token context length and up to `32` concurrent sequences.
-    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, CPU binding, shared expert DP, and shared expert multistream overlap.
+    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, Engram CPU offload (`dp_shared_memory=false`), CPU binding, shared expert DP, and shared expert multistream overlap.
 
 === "A3 series"
 
