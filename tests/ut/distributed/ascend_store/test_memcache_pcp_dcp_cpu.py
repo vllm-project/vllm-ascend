@@ -51,6 +51,7 @@ def _load_production():
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
         "UniformTypeKVCacheSpecs": _UniformSpecs,
+        "get_group_layout": lambda group: group.kv_cache_spec,
         "hashlib": hashlib,
         "json": json,
         "copy": copy,

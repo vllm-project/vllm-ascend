@@ -249,6 +249,7 @@ def test_generic_planner_reproduces_paired_sfa_pool_accounting():
     specs, config = make_specs(), make_config()
     config.model_config.max_model_len = 4096
     config.max_in_flight_tokens = 4096
+    config.cache_config.block_size = specs["model.layers.3.attn"].block_size
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     groups = paired_sfa_cache_groups(config, specs)
