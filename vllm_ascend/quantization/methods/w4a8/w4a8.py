@@ -538,14 +538,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         )
 
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
-        # The config marks packed CT after construction. Limit its correction-
-        # assist workaround to that format, retaining legacy activation dispatch.
-        if (
-            self.quant_method == COMPRESSED_TENSORS_METHOD
-            and getattr(self, "is_ct_packed", False)
-            and getattr(activation, "value", activation) == "silu"
-        ):
-            return False
         if not super().supports_fused_activation(activation):
             return False
         if MoEActivation(activation) == MoEActivation.SITU:

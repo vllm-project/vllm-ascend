@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-device A3 A8W4 acceptance against integer CPU dot products."""
+"""Single-device A3 fused/unfused A8W4 acceptance against CPU dot products."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -42,7 +42,7 @@ def test_a3_ct_gmm1_activation_gmm2(packed, group_type, hidden, intermediate):
     method.is_ct_packed = packed
     method.ct_packed_output = packed
     method.use_expert_weight_list = False
-    assert method.supports_fused_activation(MoEActivation.SILU) == (not packed)
+    assert method.supports_fused_activation(MoEActivation.SILU)
     layer, original = torch.nn.Module(), {}
     generator = torch.Generator(device="cpu").manual_seed(20261117)
     experts = 4
@@ -91,3 +91,16 @@ def test_a3_ct_gmm1_activation_gmm2(packed, group_type, hidden, intermediate):
     expected2 = _reference(q2.cpu(), sx2.cpu().flatten(), *original["w2"], expert_ids)
     actual2 = method.apply_gmm2(inputs, q2, sx2)
     torch.testing.assert_close(actual2.cpu().float(), expected2.float(), rtol=0.01, atol=0.02)
+
+    # Exercise the real fused kernel too; enabling dispatch alone does not
+    # validate packed weights and their nonzero correction-assist matrices.
+    inputs.hidden_states = x.npu()
+    inputs.dynamic_scale = sx.npu()
+    fused_q, fused_scale = method.apply_gmm1_act_quant(inputs)
+    gate, up = expected1.float().chunk(2, -1)
+    expected_fused_activation = torch.nn.functional.silu(gate.clamp(max=1.0)) * up.clamp(-1.0, 1.0)
+    fused_activation = fused_q.cpu().float() * fused_scale.cpu().reshape(-1, 1)
+    torch.testing.assert_close(fused_activation, expected_fused_activation, rtol=0.01, atol=0.02)
+    expected_fused2 = _reference(fused_q.cpu(), fused_scale.cpu().flatten(), *original["w2"], expert_ids)
+    actual_fused2 = method.apply_gmm2(inputs, fused_q, fused_scale)
+    torch.testing.assert_close(actual_fused2.cpu().float(), expected_fused2.float(), rtol=0.01, atol=0.02)

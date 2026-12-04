@@ -8,8 +8,3 @@ entries:
       non-MLP projections remain floating point.
     model: glm-5.3-flash
     hardware: [A3]
-  - category: bugfix
-    text: >-
-      Fixed GLM-5.3-Flash decode and speculative-verification failures with
-      FLA versions that require an explicit maximum query length.
-    model: glm-5.3-flash

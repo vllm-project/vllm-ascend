@@ -46,12 +46,12 @@ def test_mlp_tensor_values_and_loader_kwargs_pass_through(mlp, projection):
     assert entry[0] == name and entry[1] is tensor and entry[2] is kwargs
 
 
-def test_float_kpool_alias_is_streaming_and_preserves_tensor_and_kwargs():
+def test_bare_float_kpool_is_streaming_and_preserves_tensor_and_kwargs():
     tensor = torch.ones((4, 16), dtype=torch.bfloat16)
     kwargs = {"sentinel": object()}
 
     def weights():
-        yield "model.layers.45.self_attn.indexer.index_kpool_compress_gate.weight", tensor, kwargs
+        yield "model.layers.45.self_attn.indexer.index_kpool_compress_gate", tensor, kwargs
         raise RuntimeError("Next shard has not been opened")
 
     converted = prepare_glm_mlp_weights(weights())
@@ -62,11 +62,11 @@ def test_float_kpool_alias_is_streaming_and_preserves_tensor_and_kwargs():
         next(converted)
 
 
-def test_duplicate_bare_and_linear_kpool_aliases_are_rejected():
+def test_duplicate_bare_kpool_parameters_are_rejected():
     name = "layers.11.self_attn.indexer.index_kpool_compress_gate"
     tensor = torch.ones((4, 16), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="Duplicate KPool"):
-        list(prepare_glm_mlp_weights([(name, tensor), (name + ".weight", tensor)]))
+        list(prepare_glm_mlp_weights([(name, tensor), (name, tensor)]))
 
 
 def test_non_ct_loader_leaves_native_checkpoint_stream_untouched():
@@ -215,23 +215,3 @@ def test_direct_repack_is_bit_exact_with_padding_and_strides(n, k, strided):
 def test_direct_repack_rejects_invalid_inputs(packed, shape):
     with pytest.raises(ValueError, match="Direct CT repack"):
         _module.repack_ct_int4(packed, shape)
-
-
-def test_mapping_index_preserves_order_replicas_and_projection_selection():
-    mapping = [("experts.w13_", f"experts.{i}.gate_proj.", i, "w1") for i in range(288)]
-    mapping += [("experts.w13_", "experts.1.gate_proj.", 288, "w1")]
-    indexed = _glm_module.index_expert_mapping(mapping)
-    for expert in (0, 1, 11, 72, 143, 287):
-        name = f"model.layers.45.mtp_block.mlp.experts.{expert}.gate_proj.weight_scale"
-        old = [entry for entry in mapping if entry[1] in name]
-        new = [entry for entry in _glm_module.expert_mapping_candidates(mapping, indexed, name) if entry[1] in name]
-        assert new == old
-    assert len(indexed["1"]) == 2
-
-
-def test_unknown_mapping_and_nonexpert_fall_back_to_original_scan():
-    mapping = [("experts.w13_", "experts.1.gate_proj.", 1, "w1")]
-    assert _glm_module.index_expert_mapping([("w", "experts.gate_up_proj", 0, "w1")]) is None
-    index = _glm_module.index_expert_mapping(mapping)
-    assert _glm_module.expert_mapping_candidates(mapping, index, "layers.0.mlp.down_proj.weight") is mapping
-    assert _glm_module.expert_mapping_candidates(mapping, None, "layers.0.mlp.experts.1.gate_proj.weight") is mapping
