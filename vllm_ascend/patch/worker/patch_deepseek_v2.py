@@ -482,7 +482,7 @@ def _supports_dense_norm_quant(layer, hidden_states):
     return (
         type(projection) in (MergedColumnParallelLinear, AscendMergedColumnParallelLinear)
         and type(adapter) is AscendLinearMethod
-        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and isinstance(layer.post_attention_layernorm, AscendRMSNorm)
     )
 
@@ -534,8 +534,7 @@ def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, l
 
     # Fully Connected
     if (
-        hidden_states.dtype == torch.bfloat16
-        and residual.dtype == hidden_states.dtype
+        residual.dtype == hidden_states.dtype
         and hidden_states.shape == residual.shape
         and hidden_states.is_contiguous()
         and residual.is_contiguous()
