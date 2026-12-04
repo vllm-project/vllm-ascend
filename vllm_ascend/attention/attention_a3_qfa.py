@@ -95,7 +95,8 @@ def qfa_int8_paged_cache_views(
 
     Returns ``(k_nz, k_descale, v_nz)``:
     - ``k_nz``/``v_nz``: ``(Bn, N, D//32, Bs, 32)`` INT8 (QFA layout_kv PA_NZ)
-    - ``k_descale``: ``(Bn, N, Bs)`` FP32
+    - ``k_descale``: ``(Bn, N, Bs, 1)`` FP32 (trailing singleton keeps the
+      per-block shape 3-D for MooncakeConnectorV2's standard HND dispatch)
     """
     if raw_tensor.ndim != 1 or raw_tensor.dtype != torch.int8 or raw_tensor.stride(0) != 1:
         raise ValueError("QFA INT8 raw cache must be a contiguous 1-D int8 view.")
@@ -145,7 +146,7 @@ def qfa_int8_paged_cache_views(
         block_size,
         QFA_INT8_NZ_DIM_FRAG,
     )
-    kd_shape = (num_kernel_blocks, num_kv_heads, block_size)
+    kd_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
     return (
         _strided_view(nz_shape, 0, torch.int8, 1),  # K payload
         _strided_view(kd_shape, k_elems, torch.float32, 4),  # K descale
@@ -393,7 +394,10 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if num_tokens <= 0:
             return output
 
-        k_nz, k_descale, v_nz = kv_cache
+        k_nz, k_descale_4d, v_nz = kv_cache
+        # The operator expects the 3-D (Bn, N, Bs) descale; the trailing
+        # singleton exists only for Mooncake's per-block shape dispatch.
+        k_descale = k_descale_4d.squeeze(-1)
         self.key_cache = k_nz
         self.value_cache = v_nz
 
