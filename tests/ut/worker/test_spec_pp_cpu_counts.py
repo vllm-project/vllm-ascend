@@ -221,8 +221,9 @@ def test_deferred_mamba_postprocess_restores_batch_rows(
 @pytest.mark.parametrize("architecture", ["MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"])
 @pytest.mark.parametrize("cpu_consumer", [False, True])
 @pytest.mark.parametrize("sync_pp", [False, True])
+@pytest.mark.parametrize("model_type", ["minimax_m3_text", "minimax_m3_vl_text", "unrelated_model"])
 def test_minimax_dspark_skips_sync_only_without_cpu_consumers(
-    runner_cls, monkeypatch, architecture, cpu_consumer, sync_pp
+    runner_cls, monkeypatch, architecture, cpu_consumer, sync_pp, model_type
 ):
     flash_backend = type("FlashBackend", (), {})
     sparse_backend = type("SparseBackend", (), {"get_name": staticmethod(lambda: "ASCEND_MINIMAX_M3_SPARSE")})
@@ -234,8 +235,9 @@ def test_minimax_dspark_skips_sync_only_without_cpu_consumers(
     runner.sync_spec_pp_cpu_counts = sync_pp
     runner.speculator = object()
     runner.model_config = SimpleNamespace(
+        architecture="MiniMaxM3SparseForCausalLM",
         hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
-        hf_text_config=SimpleNamespace(model_type="minimax_m3_text"),
+        hf_text_config=SimpleNamespace(model_type=model_type),
     )
     runner.speculative_config = SimpleNamespace(
         method="dspark", draft_model_config=SimpleNamespace(architectures=[architecture])
@@ -243,7 +245,9 @@ def test_minimax_dspark_skips_sync_only_without_cpu_consumers(
     runner.attn_groups = [[SimpleNamespace(backend=flash_backend), SimpleNamespace(backend=sparse_backend)]]
     if cpu_consumer:
         runner.attn_groups[0].append(SimpleNamespace(backend=dense_backend))
-    assert runner._can_skip_spec_cpu_length_sync() is (not cpu_consumer and not sync_pp)
+    assert runner._can_skip_spec_cpu_length_sync() is (
+        model_type != "unrelated_model" and not cpu_consumer and not sync_pp
+    )
 
 
 def test_dflash_cpu_sync_policy_is_retained(runner_cls):

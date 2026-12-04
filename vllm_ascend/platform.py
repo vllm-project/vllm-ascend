@@ -2181,7 +2181,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     spec = config.speculative_config
     if spec.method != "dspark":
         return False
-    if spec.target_model_config.hf_text_config.model_type != "minimax_m3_text":
+    if spec.target_model_config.hf_text_config.model_type not in ("minimax_m3_text", "minimax_m3_vl_text"):
         return False
     parallel = config.parallel_config
     return (

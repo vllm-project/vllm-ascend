@@ -80,8 +80,23 @@ def selector_runtime(monkeypatch):
 
 @pytest.mark.parametrize("architecture", ["MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_flash_draft_selection(selector_runtime, architecture, dtype):
+@pytest.mark.parametrize("model_type", ["minimax_m3_text", "minimax_m3_vl_text", "unrelated_model"])
+def test_flash_draft_selection(selector_runtime, architecture, dtype, model_type):
     r = selector_runtime
     r.config.speculative_config.draft_model_config.architectures = [architecture]
+    r.config.speculative_config.target_model_config.hf_text_config.model_type = model_type
     r.selector.dtype = dtype
+    assert r.select((False, False, False), r.selector) is (model_type != "unrelated_model")
+
+
+def test_flash_draft_selection_with_upstream_text_config(selector_runtime):
+    from transformers import MiniMaxM3VLConfig
+
+    target = MiniMaxM3VLConfig.from_dict(
+        {"model_type": "minimax_m3_vl", "architectures": ["MiniMaxM3SparseForConditionalGeneration"], "text_config": {}}
+    )
+    r = selector_runtime
+    r.config.speculative_config.target_model_config = SimpleNamespace(
+        hf_config=target, hf_text_config=target.get_text_config()
+    )
     assert r.select((False, False, False), r.selector)
