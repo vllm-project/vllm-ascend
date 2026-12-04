@@ -147,7 +147,6 @@ Applies to all detectors:
 | Warmup (`window`, default `10` steps) | No alert until the rolling window fills |
 | Missing draft-length metadata (incl. adaptive splits without host logits offsets) | The step is skipped — a warning for missing draft lengths, silent when the adaptive no-host-copy path lacks `cu_num_logits` |
 | Threshold band | Acceptance rate is workload-dependent (draft/model fit, task difficulty, sampling): a low rate is not proof of a fault, and a rate inside the band is not proof of health. Static low / high thresholds therefore carry **high false-positive and false-negative rates** on skewed workloads — expect both missed drift (inside the band) and false alerts (legitimately low / high acceptance); tune per workload |
-| Padded row widths | Known limitation: real draft lengths are required, see [#22027](https://github.com/vllm-project/vllm-ascend/issues/22027) |
 
 Partial / Caveat rows in [Feature compatibility](#feature-compatibility) — PCP ([#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)), prefix-cache / APC dump verification, offload-backed dump, and others — additionally limit what a detector can see or capture on those paths.
 
