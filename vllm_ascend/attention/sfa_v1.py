@@ -1647,14 +1647,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
 
+        num_tokens = q_nope.shape[0]
+        large_batch = num_tokens >= TRANSPOSE_BMM_MAX_SUPPORTED_DIM
         if (
             q_nope.dtype in [torch.float16, torch.bfloat16]
             and hasattr(torch_npu, "npu_transpose_batchmatmul")
-            and (q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM or envs_vllm.VLLM_BATCH_INVARIANT)
+            and (not large_batch or envs_vllm.VLLM_BATCH_INVARIANT)
         ):
-            if q_nope.shape[0] == 0 and envs_vllm.VLLM_BATCH_INVARIANT:
+            if num_tokens == 0 and envs_vllm.VLLM_BATCH_INVARIANT:
                 return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
-            if q_nope.shape[0] >= TRANSPOSE_BMM_MAX_SUPPORTED_DIM:
+            if large_batch:
                 # In BI mode, switching to torch.bmm changes rounding when unrelated prompts share a batch.
                 chunks = q_nope.split(TRANSPOSE_BMM_MAX_SUPPORTED_DIM - 1)
                 outputs = [
