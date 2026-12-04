@@ -226,9 +226,12 @@ class NPUWorker(GPUWorker):
         register_ascend_customop(vllm_config)
         # init ascend config and soc version
         ascend_config = init_ascend_config(vllm_config)
-        from vllm_ascend.logger import configure_ascend_file_logging
+        from vllm_ascend.logger import configure_ascend_file_logging, file_log_section
 
-        configure_ascend_file_logging(ascend_config.ascend_log_path)
+        configure_ascend_file_logging(
+            ascend_config.ascend_log_path,
+            file_log_section(ascend_config.ascend_log),
+        )
         check_ascend_device_type()
 
         # Keep FT off around super(): GPUWorker builds a GPU sentinel that rejects

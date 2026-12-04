@@ -275,6 +275,18 @@ def test_hot_reload_apply_metric_level(tmp_path: Path):
         set_metric_level("basic")
 
 
+def test_ascend_log_file_is_not_a_runtime_config_key():
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = deepcopy(_DEFAULTS)
+    data["ascend_log"]["file"] = {"enabled": False, "enable_prune": True}
+    with pytest.raises(ValueError, match="unknown key"):
+        validate_runtime_config(data)
+
+
 def test_ascend_log_enabled_unknown_key_rejected():
     from copy import deepcopy
 
