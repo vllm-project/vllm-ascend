@@ -301,7 +301,7 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
             kernel_block_sizes=[16],
             blocks_per_kv_block=[1],
         )
-        num_kv_blocks = 64 if vllm_version_is("0.34.0") else [64]
+        num_kv_blocks = 64 if vllm_version_is("0.35.0rc0") else [64]
         set_dummy_context(batch, blocks, kwargs["context_len"], num_kv_blocks, 128)
         expected_positions = context_len + np.tile(np.arange(num_tokens // num_reqs), num_reqs)
         np.testing.assert_array_equal(batch.positions.numpy(), expected_positions)
@@ -334,7 +334,7 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
     assert actual_slots.shape == (1, 16)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
-    release_lane = vllm_version_is("0.34.0")
+    release_lane = vllm_version_is("0.35.0rc0")
     runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if release_lane else 2)
     runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2 if release_lane else 16)
 
