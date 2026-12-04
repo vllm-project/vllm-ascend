@@ -657,7 +657,14 @@ class AscendModelState(DefaultModelState):
         self.slot_mappings = slot_mappings
         self.kv_cache_config = kv_cache_config
         self.pcp_context = pcp_context
-        build_metadata: Callable[..., Any] = build_attn_metadata
+
+        # The generic builder serves every model; only the device-metadata
+        # protocol understands the PIECEWISE deferral kwarg, so the fallback
+        # must not let it reach build_attn_metadata.
+        def build_metadata(*args: Any, **kwargs: Any) -> Any:
+            kwargs.pop("defer_metadata_submission", None)
+            return build_attn_metadata(*args, **kwargs)
+
         if self.device_metadata is not None:
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
@@ -688,6 +695,12 @@ class AscendModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             # Same wiring as model_runner_v1
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
+            # Non-breakable PIECEWISE steps must not submit at prepare time:
+            # the producers have to stay graph-external so run_pw_graph can
+            # key their external events on the forward's batch descriptor.
+            # Eager (mode=None) keeps the auto-submit; FULL keeps its own
+            # captured-producer deferral below.
+            defer_metadata_submission=cudagraph_mode == CUDAGraphMode.PIECEWISE,
             model_specific_attn_metadata=model_specific_attn_metadata,
             req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,
             token_to_req=offload_token_to_req.gpu[:num_input_tokens] if offload_token_to_req is not None else None,
