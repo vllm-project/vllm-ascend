@@ -40,10 +40,6 @@ from vllm_ascend.device.hardware_profile import (
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
-from vllm_ascend.models.hy_v4_flash.reference import (
-    INDEX_DIM,
-    mla_attention_probs,
-)
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
@@ -67,14 +63,15 @@ from .attention_ops import (
     POSITION_LANES,
     _head_bmm,
     is_decode_batch,
+    mla_attention_probs,
     native_mla_context,
     native_rms_norm,
     uses_decode_fusions,
 )
 from .cache import cache_slots, supports_paged_cache_copy, write_packed_cache_rows
-from .cache_config import PACKED_CACHE_FORMAT
-from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .config import PACKED_CACHE_FORMAT, uses_eager_prefill_fusions, uses_prefill_ops
 from .index_pool import FlashIndexPool as FlashIndexPool
+from .indexer import INDEX_DIM
 
 logger = init_logger_ascend(__name__)
 
@@ -511,9 +508,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
             and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
         ):
-            from .prefill_ops import pack_attention_projections
-
-            q_nope, q_pe, kv_c, k_pe = pack_attention_projections(q, kv, self.rope_dim)
+            q_nope, q_pe, kv_c, k_pe = self.ops.pack_attention_projections(q, kv, self.rope_dim)
         else:
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
             q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)

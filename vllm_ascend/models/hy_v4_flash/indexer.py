@@ -10,7 +10,37 @@ from vllm.distributed import get_tp_group
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.hy_v4_flash.reference import FP8_MAX, INDEX_DIM
+
+INDEX_DIM = 128
+FP8_MAX = 448.0
+
+
+def sparse_candidates(query, weights, keys, positions, ratio, history_budget):
+    """Recall complete groups and the causally visible part of the current group."""
+    offsets = torch.arange(ratio, device=positions.device)
+    group_at_query = positions // ratio
+    num_groups = keys.shape[-2]
+    if num_groups:
+        if keys.ndim == 3:
+            per_head = torch.bmm(query, keys.transpose(1, 2))
+            scores = (per_head.relu() * weights.unsqueeze(-1)).sum(1)
+        else:
+            per_head = torch.matmul(query.transpose(0, 1), keys.T)
+            scores = (per_head.relu() * weights.T.unsqueeze(-1)).sum(0)
+        groups = torch.arange(num_groups, device=keys.device)
+        scores = scores.masked_fill(groups >= group_at_query[:, None], -torch.inf)
+        count = min(history_budget, num_groups)
+        scores, selected = scores.topk(count, dim=-1)
+        selected = selected.masked_fill(scores == -torch.inf, num_groups)
+        selected = selected.sort(dim=-1).values
+        history = selected.unsqueeze(-1) * ratio + offsets
+        history = history.masked_fill(selected.unsqueeze(-1) >= group_at_query[:, None, None], -1)
+        history = history.flatten(1)
+    else:
+        history = positions.new_empty((positions.shape[0], 0))
+    tail = group_at_query[:, None] * ratio + offsets
+    return torch.cat((history, tail.masked_fill(tail > positions[:, None], -1)), dim=-1)
+
 
 _GROUPS_PER_PROGRAM = 16
 

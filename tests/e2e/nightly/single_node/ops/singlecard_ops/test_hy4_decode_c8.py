@@ -9,7 +9,7 @@ pytest.importorskip("cann_ops_transformer")
 
 from vllm_ascend.device.device_config import is_950  # noqa: E402
 from vllm_ascend.hisparse.c8 import dequantize_c8_rows  # noqa: E402
-from vllm_ascend.models.hy_v4_flash.c8_attention import attend_compact_c8  # noqa: E402
+from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8  # noqa: E402
 from vllm_ascend.models.hy_v4_flash.indexer import (  # noqa: E402
     copy_pool_keys,
     refresh_pages,

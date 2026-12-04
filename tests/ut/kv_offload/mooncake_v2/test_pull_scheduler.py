@@ -45,7 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakeSchedulerSendingThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
-from vllm_ascend.models.hy_v4_flash.cache_config import PACKED_CACHE_FORMAT, hy4_transfer_layout
+from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, hy4_transfer_layout
 
 from .helpers import (
     make_blocks,
