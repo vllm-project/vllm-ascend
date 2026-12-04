@@ -52,10 +52,7 @@ OUTPUT_COUNTS = {
     "permute_q_b_proj": 2,
     "permute_wv_proj": 2,
 }
-# The torch operator registry is process-wide, so the CPU kernels are registered once and
-# record the arguments of the latest call of every operator here.
 CALLS = {}
-FAKE_OPS_REGISTERED = False
 
 
 def load_file(name, path):
@@ -113,16 +110,15 @@ def package(monkeypatch):
 @pytest.fixture
 def fake_ops(monkeypatch):
     """The shim as imported with the extension available, routed to recording CPU kernels."""
-    global FAKE_OPS_REGISTERED
-    if not FAKE_OPS_REGISTERED:
-        if hasattr(torch.ops.flash_mla, "sparse_prefill_fwd"):
-            pytest.skip("a real FlashMLA extension is loaded in this process")
+    # Each test owns its dispatcher registrations, including in shared xdist workers.
+    namespace = "vllm_ascend_test_flashmla"
+    with torch.library._scoped_library(namespace, "FRAGMENT") as library:
         for name, schema in SCHEMAS.items():
-            torch.library.define(f"flash_mla::{name}", schema)
-            torch.library.impl(f"flash_mla::{name}", "cpu", fake_kernel(name))
-        FAKE_OPS_REGISTERED = True
-    CALLS.clear()
-    yield from import_package(monkeypatch, available=True)
+            library.define(name + schema)
+            library.impl(name, fake_kernel(name), "CPU")
+        monkeypatch.setattr(torch.ops, "flash_mla", getattr(torch.ops, namespace))
+        CALLS.clear()
+        yield from import_package(monkeypatch, available=True)
 
 
 def sparse_decode_inputs(heads=64):
