@@ -167,11 +167,10 @@ class AscendC8KVCacheAttentionMethod(AscendAttentionScheme):
 def _qfa_v_scale_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
     """Weight loader for the QFA per-head V cache scale (``fa_v.scale``).
 
-    The checkpoint carries the FULL-width per-head FP32 scale
-    (``[Hkv_total]``); attention-module parameters bypass the linear
-    sharding, so slice it here following the same GQA TP rule vLLM uses
-    for KV heads: a plain ``tp_size``-way narrow when
-    ``Hkv_total >= tp_size``, replication groups otherwise.
+    The checkpoint carries the full-width ``[Hkv_total]`` scale; attention
+    parameters bypass the linear sharding, so slice here with the GQA TP
+    rule: plain narrow when ``Hkv_total >= tp_size``, replication groups
+    otherwise.
     """
     if loaded_weight.dim() != 1:
         loaded_weight = loaded_weight.flatten()
@@ -197,10 +196,8 @@ class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
 
     Enabled with ``--kv-cache-dtype int8_qfa`` (no recipe gate, the mxfp8
     precedent): the checkpoint's ``fa_v.scale`` keys (per-head FP32, full
-    width) map onto ``layer.v_cache_scale``. K stays dynamic (per-token
-    descale stored inside the packet cache); V uses this static scale, so
-    ``AscendQFA3Int8Impl._layer_v_scale`` reads real calibrated scales
-    instead of the ones placeholder.
+    width) map onto ``layer.v_cache_scale``; K stays dynamic per-token
+    descale inside the packet cache.
     """
 
     def __init__(self, quant_description: dict, prefix: str):

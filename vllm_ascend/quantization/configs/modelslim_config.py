@@ -968,10 +968,9 @@ class AscendModelSlimConfig(QuantizationConfig):
                 scheme = AscendC8MXFPKVCacheAttentionMethod(self.quant_description, prefix)
             elif self.enable_qfa_int8_quant and self._is_full_attention_layer(layer):
                 # QFA INT8 KV cache: no recipe gate (the mxfp8 precedent);
-                # the checkpoint's fa_v.scale (per-head FP32, from the
-                # fa_v_scale.pt calibration) maps onto layer.v_cache_scale.
-                # Without those keys the parameter stays ones (uncalibrated
-                # placeholder, _layer_v_scale's fallback).
+                # the checkpoint's fa_v.scale (per-head FP32) maps onto
+                # layer.v_cache_scale, or stays ones without those keys
+                # (uncalibrated fallback).
                 from ..methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
                 scheme = AscendQFAKVCacheAttentionMethod(self.quant_description, prefix)

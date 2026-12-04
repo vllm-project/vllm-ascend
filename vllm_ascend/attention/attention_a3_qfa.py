@@ -48,10 +48,8 @@ def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: 
     """Element counts per paged packet in physical order: K, K_descale, V.
 
     K/V payloads live in the operator's PA_NZ 5-D shape
-    ``(Bn, N, D//32, Bs, 32)`` (INT8, one byte per element); the K descale is
-    the measured ``(Bn, N, Bs)`` FP32 section (probe_panz_descale candidate A,
-    rel_fro=0.00%). All three sections are strided views over one raw
-    allocation per layer.
+    ``(Bn, N, D//32, Bs, 32)``; the K descale is a ``(Bn, N, Bs)`` FP32
+    section. All three are strided views over one raw allocation per layer.
     """
     if head_dim % QFA_INT8_NZ_DIM_FRAG:
         raise ValueError(f"QFA INT8 packet requires head_dim divisible by {QFA_INT8_NZ_DIM_FRAG}, got {head_dim}.")
@@ -97,7 +95,7 @@ def qfa_int8_paged_cache_views(
 
     Returns ``(k_nz, k_descale, v_nz)``:
     - ``k_nz``/``v_nz``: ``(Bn, N, D//32, Bs, 32)`` INT8 (QFA layout_kv PA_NZ)
-    - ``k_descale``: ``(Bn, N, Bs)`` FP32 (probe-verified section shape)
+    - ``k_descale``: ``(Bn, N, Bs)`` FP32
     """
     if raw_tensor.ndim != 1 or raw_tensor.dtype != torch.int8 or raw_tensor.stride(0) != 1:
         raise ValueError("QFA INT8 raw cache must be a contiguous 1-D int8 view.")
@@ -129,12 +127,9 @@ def qfa_int8_paged_cache_views(
             inner *= dim
         tail.reverse()
         strides = (pitch // elem_size, *tail)
-        # ``storage_offset()`` counts 1-byte elements; the dtype views re-
-        # express it in ``elem_dtype`` units, and ``as_strided`` takes an
-        # absolute offset -- so convert base + section together. Adding the
-        # base in byte units to the section in elem units (the previous form)
-        # silently worked for offset-zero raw caches (CPU tests) and exploded
-        # on the TP-aligned group-packed ones (A3 bring-up).
+        # ``as_strided`` takes an absolute offset in ``elem_dtype`` units,
+        # while the base and section offsets are both in bytes: combine in
+        # bytes, then convert once.
         storage_offset = (base_offset + offset_bytes) // elem_size
         return torch.as_strided(
             raw_tensor.view(torch.uint8).view(elem_dtype),
@@ -170,12 +165,10 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
       :func:`qfa_int8_paged_cache_views`.
     - Write path (reshape_and_cache): Q/K per-token-head dynamic
       quantization (``npu_dynamic_quant``), V static per-head
-      (layer.v_cache_scale, the fa_v.scale calibration channel); K/V
-      payloads and the K descale scattered by the triton kernels in
-      ``qfa_kv_scatter``, which write only the addressed bytes of the
-      strided packet views.
+      (layer.v_cache_scale, the fa_v.scale calibration channel), scattered
+      into the packet views by the triton kernels in ``qfa_kv_scatter``.
     - Read path: one QFA call per step for the whole batch (decode and
-      prefill alike; the causal mask covers decode rows too).
+      prefill alike).
 
     Precondition violations fail fast (unsupported model shapes must not
     silently detour to a different numerics path).
@@ -351,11 +344,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def _layer_v_scale(self, attn_metadata: AscendMetadata) -> torch.Tensor:
         """Static per-head V scale for the current layer.
 
-        Reads layer.v_cache_scale when present (fa_v.scale channel; per-head
-        [Hkv] after Step 3's weights) and falls back to a ones tensor when
-        the checkpoint carries no calibrated keys. The fallback tensor is
-        cached (capture-safe); with the fa_v weights in place this branch
-        never runs.
+        Reads layer.v_cache_scale (the fa_v.scale calibration channel) and
+        falls back to a capture-safe cached ones tensor when the checkpoint
+        carries no calibrated keys.
         """
         layer = getattr(attn_metadata, "qfa_int8_current_layer", None)
         scale = getattr(layer, "v_cache_scale", None) if layer is not None else None
@@ -418,9 +409,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
 
         v_scale = self._layer_v_scale(attn_metadata)
-        # Cached capture-safe constant: torch.tensor(..., device=npu) is a
-        # host->device copy, rejected under aclgraph capture (GLOBAL mode);
-        # the eager warmup run that always precedes capture creates it once.
         p_scale = self._capture_safe_constants(query.device)
 
         cu_seqlens_q, seqused_kv = self._step_lengths(attn_metadata, num_tokens)
@@ -451,10 +439,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             win_left=-1,
             win_right=-1,
             max_seqlen_q=max_seqlen_q,
-            # Contract: an int upper bound on the real max KV length ("not
-            # smaller than the actual max"); the -1 default produces
-            # corrupted numerics, and a per-step .item() is a D2H sync that
-            # graph capture rejects -- pin the model-length constant.
+            # Contract: an int upper bound on the real max KV length; the
+            # -1 default corrupts numerics and a per-step .item() is a
+            # capture-rejected D2H sync -- pin the model-length constant.
             max_seqlen_kv=int(self.vllm_config.model_config.max_model_len),
             layout_q="TND",
             layout_q_descale="NT",
@@ -466,17 +453,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         return output
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:
-        """block_table at kernel-block granularity.
+        """block_table at kernel-block granularity, passed through.
 
         vLLM encodes block_tables/slot_mapping at the KV-cache storage
-        granularity ("Setting kv cache block size to 128 for CUSTOM
-        backends"), which already equals the QFA kernel block: the write
-        path's slot//kernel_block and the block_tables values share the
-        same 128 grain (verified on-device 2026-11-17: pages[0] ==
-        block_tables[0][0] == 13). Do NOT re-expand by cache_config
-        .block_size // kernel_block_size (1664/128 = 13) -- that re-scales
-        already-correct block ids (13 -> 169) and points the operator at
-        untouched zero pages, making every attention output exactly zero.
-        Re-verify this encoding whenever the vLLM base is upgraded.
+        granularity, which already equals the QFA kernel block, so the
+        table is forwarded as-is -- only sliced to the real batch and cast
+        to int32. Re-verify the shared granularity whenever the vLLM base
+        changes it.
         """
         return attn_metadata.block_tables[:batch_size].to(torch.int32)
