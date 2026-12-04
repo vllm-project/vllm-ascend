@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2 suffix observe NPU tests adapted from vLLM #60339."""
 
+from inspect import signature
+from unittest.mock import Mock
+
 import pytest
+from vllm.v1.core.sched.output import NewRequestData
 
 from .suffix_test_utils import (
     _make,
@@ -35,7 +39,10 @@ def test_reused_slot_does_not_inherit_verification_stats():
     _set(rs, 0, [], [1, 2, 3, 1, 2])
     _propose(spec, rs, [0])  # the request finishes before this draft is verified
     # A new request takes slot 0; its first step verifies only placeholders.
-    spec.add_request(0)
+    if "new_req_data" in signature(spec.add_request).parameters:
+        spec.add_request(0, new_req_data=Mock(spec=NewRequestData))
+    else:
+        spec.add_request(0)  # vLLM v0.34.0
     _set(rs, 0, [], [5, 6, 7])
     _propose(spec, rs, [0], num_sampled=[1], num_rejected=[k])
     assert spec.accept_stats.sum().item() == 0
