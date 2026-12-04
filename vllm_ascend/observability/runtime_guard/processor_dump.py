@@ -309,6 +309,55 @@ class RuntimeGuardDumpMixin:
                     _skip("mkdir_failed", detail={"error": f"{type(exc).__name__}: {exc}"})
                     continue
                 produced = 0
+                # Batch this drain's snapshots into ONE heavy save job (plus
+                # produced-vs-written reconciliation). One heavy submit per
+                # shard (188 per rank) overflowed the bounded ActionQueue
+                # (maxsize 64) and the overflow was silently dropped, losing
+                # .pt shards while the rank log still claimed tensors=188.
+                batch: list = []
+
+                # Bind the loop variables as defaults (B023): the closures
+                # can run later via the async submit queue, when the loop has
+                # already moved on to another request. The lambdas also bind
+                # this iteration's _flush instance so deferred calls cannot
+                # resolve a later job's closure.
+                def _flush(shards: list, *, _req_id: str = req_id, _rank_tag: str = rank_tag) -> None:
+                    if not shards:
+                        return
+                    written = KvCacheReader.write_snapshots(shards)
+                    if len(written) != len(shards):
+                        logger.error(
+                            "[runtime_guard dump_kv] shard loss req_id=%s rank=%s: produced=%d written=%d",
+                            _req_id,
+                            _rank_tag,
+                            len(shards),
+                            len(written),
+                        )
+
+                def _enqueue(shards: list, *, _req_id: str = req_id, _rank_tag: str = rank_tag) -> bool:
+                    if not shards:
+                        return True
+                    if submit is None:
+                        _flush(shards)
+                        return True
+                    if submit(lambda s=shards, f=_flush: f(s)):
+                        return True
+                    # Queue full: degrade to bounded chunks so at most a chunk
+                    # is lost instead of the whole batch.
+                    queued_any = False
+                    for i in range(0, len(shards), 32):
+                        chunk = shards[i : i + 32]
+                        if submit(lambda c=chunk, f=_flush: f(c)):
+                            queued_any = True
+                        else:
+                            logger.error(
+                                "[runtime_guard dump_kv] batch enqueue failed req_id=%s rank=%s: %d shards lost",
+                                _req_id,
+                                _rank_tag,
+                                len(chunk),
+                            )
+                    return queued_any
+
                 try:
                     for snap in reader.iter_request_snapshots(
                         req_id=req_id,
@@ -336,11 +385,17 @@ class RuntimeGuardDumpMixin:
                             ):
                                 if key in job_detail:
                                     snap.payload.setdefault(key, job_detail[key])
-                        if submit is not None:
-                            submit(lambda s=snap: KvCacheReader.write_snapshots([s]))
-                        else:
-                            KvCacheReader.write_snapshots([snap])
+                        batch.append(snap)
                 except Exception as exc:
+                    # Partial capture: persist whatever the drain produced.
+                    try:
+                        _enqueue(batch)
+                    except Exception:
+                        logger.exception(
+                            "[runtime_guard dump_kv] partial batch enqueue failed req_id=%s rank=%s",
+                            req_id,
+                            rank_tag,
+                        )
                     logger.exception(
                         "[runtime_guard dump_kv] dump failed req_id=%s rank=%s",
                         req_id,
@@ -352,6 +407,7 @@ class RuntimeGuardDumpMixin:
                         _settle_dump_arm(self, arm_id)
                     _skip("d2h_failed", detail={"error": f"{type(exc).__name__}: {exc}"})
                     continue
+                _enqueue(batch)
                 if produced == 0:
                     logger.warning(
                         "[runtime_guard dump_kv] no tensors req_id=%s rank=%s",

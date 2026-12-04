@@ -558,12 +558,18 @@ class ActionExecutor:
     def anomaly_check_skip_reason(self) -> str | None:
         return anomaly_check_rank_skip_reason(self._runner)
 
-    def submit_heavy(self, job: Any) -> None:
-        """Queue a torch.save-scale job; drop (never inline) when the queue is full."""
-        if not self._queue.submit(job, heavy=True):
+    def submit_heavy(self, job: Any) -> bool:
+        """Queue a torch.save-scale job; drop (never inline) when the queue is full.
+
+        Returns whether the job was queued so callers can degrade (chunked
+        retry) or account for the loss instead of silently missing shards.
+        """
+        ok = self._queue.submit(job, heavy=True)
+        if not ok:
             logger.warning(
                 "[runtime_guard action] skip heavy enqueue (queue full or stopping); KV .pt save may be missing"
             )
+        return ok
 
     def resolve_actions(
         self,
