@@ -48,8 +48,10 @@ def _leaf(relative):
         # The pinned upstream file appends two pytest tests to the runtime definitions.
         data = data.split(b"\n@pytest.mark.parametrize", 1)[0].replace(b"import pytest\n", b"")
     spec = importlib.util.spec_from_file_location(leaf_name, file)
+    if spec is None:
+        raise ImportError(f"Cannot create a module spec for the DeepInfer source: {file}")
     module = importlib.util.module_from_spec(spec)
-    module.__builtins__ = {**vars(builtins), "__import__": _imports}
+    module.__dict__["__builtins__"] = {**vars(builtins), "__import__": _imports}
     sys.modules[leaf_name] = module
     try:
         exec(compile(data, str(file), "exec"), module.__dict__)

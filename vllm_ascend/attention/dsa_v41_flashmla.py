@@ -160,14 +160,18 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         # the shared indexer path.
         pass
 
-    def _write_swa_cache(self, attn, metadata, value):
-        if value.shape[0]:
-            self.kv_ops.write(
-                attn.dsa_attn.swa_cache_layer.kv_cache, metadata.flat_slot_mapping[: value.shape[0]], value
-            )
+    @staticmethod
+    def _write_swa_cache(attn, metadata, value):
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
 
-    def _store_long_kv(self, attn, metadata, latent):
-        self.kv_ops.write(attn.long_kv_cache.kv_cache, metadata.flat_slot_mapping[: latent.shape[0]], latent)
+        if value.shape[0]:
+            write(attn.dsa_attn.swa_cache_layer.kv_cache, metadata.flat_slot_mapping[: value.shape[0]], value)
+
+    @staticmethod
+    def _store_long_kv(attn, metadata, latent):
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
+
+        write(attn.long_kv_cache.kv_cache, metadata.flat_slot_mapping[: latent.shape[0]], latent)
 
     def _call_fused(self, kernel, attn, q, positions, **cache):
         values, scale, *_ = kernel(
