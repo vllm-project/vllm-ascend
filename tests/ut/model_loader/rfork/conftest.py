@@ -179,6 +179,11 @@ def rfork_helpers(monkeypatch, local_weights):
     package("vllm.utils")
     install("vllm.utils.torch_utils", set_default_torch_dtype=lambda dtype: nullcontext())
     package("vllm.model_executor.layers")
+
+    class MLAAttention(Module):
+        pass
+
+    install("vllm.model_executor.layers.attention", MLAAttention=MLAAttention)
     rope_dict = {"baseline": object()}
     install("vllm.model_executor.layers.rotary_embedding", _ROPE_DICT=rope_dict)
 
@@ -194,6 +199,7 @@ def rfork_helpers(monkeypatch, local_weights):
     install("vllm_ascend.device.hardware_profile", get_current_hardware_profile=lambda: SimpleNamespace())
     package("vllm_ascend.model_loader")
     package("vllm_ascend.model_loader.rfork")
+    _load_module(monkeypatch, "vllm_ascend.model_loader.weight_state", "../weight_state.py")
 
     safety = _load_module(monkeypatch, "rfork_restored_lifecycle_safety", "safety.py")
     install("vllm_ascend.model_loader.rfork.safety", mutable_weights_bypass_reason=safety.mutable_weights_bypass_reason)
@@ -246,6 +252,7 @@ def rfork_helpers(monkeypatch, local_weights):
         loader=loader,
         safety=safety,
         AscendMoERunner=AscendMoERunner,
+        MLAAttention=MLAAttention,
         rotary_module=rotary_module,
         dynamo_hooks=dynamo_hooks,
         rope_dict=rope_dict,
