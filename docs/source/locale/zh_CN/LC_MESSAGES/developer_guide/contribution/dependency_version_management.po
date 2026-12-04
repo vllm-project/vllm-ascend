@@ -45,11 +45,11 @@ msgstr ""
 "<https://pypi.org/simple/>（CI） |"
 
 msgid ""
-"| torch-npu | 2.13.0 | `requirements.txt`<br>`pyproject.toml` `[build-"
+"| torch-npu | 2.13.0.post1 | `requirements.txt`<br>`pyproject.toml` `[build-"
 "system]` | Ascend mirror (stable) "
 "<https://repo.huaweicloud.com/ascend/repos/pypi> |"
 msgstr ""
-"| torch-npu | 2.13.0 | `requirements.txt`<br>`pyproject.toml` `[build-"
+"| torch-npu | 2.13.0.post1 | `requirements.txt`<br>`pyproject.toml` `[build-"
 "system]` | Ascend "
 "镜像源（稳定版）<https://repo.huaweicloud.com/ascend/repos/pypi> |"
 
