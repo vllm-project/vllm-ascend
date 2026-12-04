@@ -28,6 +28,7 @@ import pytest
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.forward_context import is_forward_context_available, override_forward_context
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.utils import AttentionGroup
@@ -39,7 +40,6 @@ from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
-    draft_metadata_request_count,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
@@ -421,7 +421,7 @@ def test_lilicorr_initializes_shared_runtime_once(monkeypatch):
 @REQUIRES_LILICORR
 def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert issubclass(AscendLiLiCorrSpeculator, AscendDFlash2Speculator)
-    assert AscendLiLiCorrSpeculator.build_draft_attn_metadatas is AscendDFlashSpeculator.build_draft_attn_metadatas
+    assert AscendLiLiCorrSpeculator._build_attn_metadata is AscendDFlashSpeculator._build_attn_metadata
     assert AscendLiLiCorrSpeculator.propose is AscendDFlashSpeculator.propose
     assert "init_cudagraph_manager" in AscendLiLiCorrSpeculator.__dict__
     assert AscendLiLiCorrSpeculator._generate_draft is LiLiCorrSpeculator._generate_draft
@@ -529,7 +529,20 @@ def test_dflash_metadata_spans_padded_queries(monkeypatch, num_reqs_padded):
     monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", build)
     monkeypatch.setattr(dflash_module, "build_attn_metadata_wrapper", nullcontext)
 
-    assert speculator.build_draft_attn_metadatas(num_reqs_padded, seq_lens) == [metadata]
+    assert (
+        speculator._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL, num_tokens=num_reqs_padded * 3, num_reqs=num_reqs_padded
+            ),
+            num_reqs=2,
+            num_query_per_req=3,
+            seq_lens_cpu_upper_bound=seq_lens,
+            step=3,
+            causal=speculator._group_causal,
+        )
+        is metadata
+    )
+    assert speculator.draft_graph_replay_metadata is metadata
 
     kwargs = build.call_args.kwargs
     assert kwargs["num_reqs"] == 2
@@ -588,8 +601,20 @@ def test_dflash_dummy_metadata_fits_draft_graph(monkeypatch, num_reqs_padded):
     monkeypatch.setattr(upstream_speculator, "build_attn_metadata", build)
     monkeypatch.setattr(dflash_module, "build_attn_metadata_wrapper", nullcontext)
 
-    with draft_metadata_request_count(speculator, 1):
-        assert speculator.build_draft_attn_metadatas(num_reqs_padded, torch.full((8,), 10)) == [metadata]
+    assert (
+        speculator._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL, num_tokens=num_reqs_padded * 8, num_reqs=num_reqs_padded
+            ),
+            num_reqs=1,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=torch.full((8,), 10),
+            step=8,
+            causal=speculator._group_causal,
+        )
+        is metadata
+    )
+    assert speculator.draft_graph_replay_metadata is metadata
 
     kwargs = build.call_args.kwargs
     assert kwargs["query_start_loc_cpu"].tolist() == [0] + [8] * num_reqs_padded
@@ -597,7 +622,6 @@ def test_dflash_dummy_metadata_fits_draft_graph(monkeypatch, num_reqs_padded):
     assert kwargs["num_tokens"] == num_reqs_padded * 8 and kwargs["num_reqs"] == num_reqs_padded
     assert metadata["draft"].actual_seq_lengths_q == list(range(8, num_reqs_padded * 8 + 1, 8))
     assert speculator.input_batch.num_reqs == 8
-    assert speculator._draft_metadata_num_reqs is None
 
 
 @pytest.mark.parametrize("dummy_run,skip_attn", [(False, False), (True, False), (True, True)])
@@ -614,12 +638,12 @@ def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run
     batch = SimpleNamespace(num_reqs=8, idx_mapping=torch.arange(8))
     sync_state = SimpleNamespace(num_reqs=1)
     result = torch.zeros(8, 1, dtype=torch.int64)
+    speculator.draft_graph_replay_metadata = {"previous_batch": object()}
     received = []
 
     def propose(self, *args, **kwargs):
-        assert self.input_batch is batch
-        expected_reqs = 1 if dummy_run and not skip_attn and not pcp_enabled else 8
-        assert self._draft_metadata_num_reqs == expected_reqs
+        assert args[0] is batch
+        assert self.draft_graph_replay_metadata is None
         received.append(args[11])
         return result
 
@@ -639,7 +663,6 @@ def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run
         is result
     )
     assert received == [None if pcp_enabled or (dummy_run and skip_attn) else sync_state]
-    assert speculator._draft_metadata_num_reqs is None
     assert batch.num_reqs == 8
 
 

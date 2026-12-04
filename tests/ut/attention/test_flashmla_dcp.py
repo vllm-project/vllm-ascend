@@ -327,7 +327,6 @@ def dspark_metadata_class(parent):
         in {
             "_build_uniform_attn_metadata",
             "_build_attn_metadata",
-            "build_draft_attn_metadatas",
             "_update_draft_attn_metadata",
         }
     ]
@@ -360,21 +359,6 @@ def configure_dspark_metadata(spec, provider):
     spec.input_buffers = SimpleNamespace(positions=torch.arange(6))
     spec.attn_vllm_config = SimpleNamespace(parallel_config=object())
     spec._prepare_draft_dcp_metadata_inputs = lambda *args: (None, torch.zeros(2, dtype=torch.bool))
-
-
-@pytest.mark.parametrize("provider", ["a3", "a5", "fia"])
-def test_graph_refresh_uses_uniform_entry(provider):
-    class Parent:
-        def _build_uniform_attn_metadata(self, **kwargs):
-            return kwargs
-
-    spec = dspark_metadata_class(Parent)()
-    configure_dspark_metadata(spec, provider)
-    lengths = torch.tensor([23, 11])
-    (args,) = spec.build_draft_attn_metadatas(2, lengths)
-    assert args["seq_lens_cpu_upper_bound"] is lengths
-    assert args["num_query_per_req"] == args["step"] == 3
-    assert args["batch_desc"].cg_mode == "full"
 
 
 @pytest.mark.parametrize("size", [1, 8])
@@ -429,21 +413,17 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
         for bucket in filtered:
             for group in bucket:
                 assert group is target
-        # Upstream propose's unused FULL-graph metadata result is skipped.
-        assert (
-            spec._build_uniform_attn_metadata(
-                num_reqs=2,
-                batch_desc=SimpleNamespace(cg_mode="full", num_reqs=2, num_tokens=6),
-                num_query_per_req=3,
-                seq_lens_cpu_upper_bound=torch.tensor(lengths),
-                step=3,
-                causal=True,
-            )
-            is None
+        # The first build refreshes captured buffers; replay reuses this object.
+        metadata = spec._build_uniform_attn_metadata(
+            num_reqs=2,
+            batch_desc=SimpleNamespace(cg_mode="full", num_reqs=2, num_tokens=6),
+            num_query_per_req=3,
+            seq_lens_cpu_upper_bound=torch.tensor(lengths),
+            step=3,
+            causal=True,
         )
-        assert not calls and runtime.metadata_op.call_count == 0
-        # The real graph-manager entry refreshes the captured buffers once.
-        result = spec.build_draft_attn_metadatas(2, torch.tensor(lengths))[0]["draft.0"].external_flashmla
+        assert spec.draft_graph_replay_metadata is metadata
+        result = metadata["draft.0"].external_flashmla
         assert result is flash and addresses(result) == pointers
         assert len(calls) == (2 if size > 1 else 1)
         expected = (
@@ -459,7 +439,15 @@ def test_dspark_metadata_dispatch_preserves_non_full_and_fia(provider, mode):
     calls = []
 
     class Parent:
-        def _build_uniform_attn_metadata(self, batch_desc, **kwargs):
+        def _build_uniform_attn_metadata(self, batch_desc, num_reqs, num_query_per_req, **kwargs):
+            return self._build_attn_metadata(
+                batch_desc=batch_desc,
+                num_reqs=num_reqs,
+                query_start_loc_np=self.arange_np[: num_reqs + 1] * num_query_per_req,
+                **kwargs,
+            )
+
+        def _build_attn_metadata(self, **kwargs):
             calls.append(kwargs)
             return {"draft.0": SimpleNamespace(external_flashmla=None, decode=SimpleNamespace())}
 
@@ -472,11 +460,16 @@ def test_dspark_metadata_dispatch_preserves_non_full_and_fia(provider, mode):
         seq_lens_cpu_upper_bound=torch.tensor([17, 9]),
         step=3,
     )
-    skipped = mode == "full" and provider == "a3"
-    assert (result is None) == skipped
-    assert len(calls) == int(not skipped)
-    if calls:
-        assert calls[0]["num_query_per_req"] == calls[0]["step"] == 3
+    assert result is not None
+    assert len(calls) == 1
+    assert calls[0]["step"] == 3
+    np.testing.assert_array_equal(calls[0]["query_start_loc_np"], [0, 3, 6])
+    if mode == "full":
+        assert spec.draft_graph_replay_metadata is result
+        assert result["draft.0"].decode.actual_seq_lengths_q == [3, 6]
+    else:
+        assert not hasattr(spec, "draft_graph_replay_metadata")
+        assert not hasattr(result["draft.0"].decode, "actual_seq_lengths_q")
 
 
 def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime):
