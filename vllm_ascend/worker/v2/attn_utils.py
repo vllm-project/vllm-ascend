@@ -1535,6 +1535,18 @@ def create_kv_cache_runtime_views(
             span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
+            if (packed_layout := getattr(group.backend, "get_packed_cache_layout", None)) and spec.dtype == torch.int8:
+                kernel_pages = spec.block_size // kernel_block_size
+                shapes, dtypes = packed_layout(spec, kernel_block_size)
+                caches[name] = tuple(
+                    create_cache_component_views(
+                        backing[start : start + span],
+                        [(num_blocks * kernel_pages, *shape) for shape in shapes],
+                        dtypes,
+                        descriptor.block_stride // kernel_pages,
+                    )
+                )
+                continue
             shapes = group.backend.get_runtime_shapes(
                 spec,
                 num_blocks,
@@ -1603,7 +1615,7 @@ def unified_allocate_kv_cache(
     layout: Any,
     kernel_block_sizes: list[int],
     *,
-    dense_block_groups: Sequence[AttentionGroup] = (),
+    packed_groups: Sequence[AttentionGroup] = (),
     attn_groups: Sequence[AttentionGroup] | None = None,
     shared_layers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -1612,12 +1624,12 @@ def unified_allocate_kv_cache(
     Backends interpret each layer's page through their runtime view interface;
     allocation and component construction do not use the legacy reshape path.
     """
-    if dense_block_groups:
+    if packed_groups:
         # Keep each layer's kernel pages adjacent. The planner's block-major
         # placement can interleave them with indexer and draft pages.
         offset = 0
         tensors = []
-        for group in dense_block_groups:
+        for group in packed_groups:
             page_size = group.kv_cache_spec.page_size_bytes
             layer_stride = kv_cache_config.num_blocks * page_size
             tensors.append(
@@ -1628,7 +1640,7 @@ def unified_allocate_kv_cache(
             offset += layer_stride * len(group.layer_names)
         kv_cache_config = copy(kv_cache_config)
         kv_cache_config.kv_cache_tensors = [replace(tensor, size=offset) for tensor in tensors]
-        attn_groups = dense_block_groups
+        attn_groups = packed_groups
         shared_layers = {}
     else:
         if not kv_cache_config.kv_cache_tensors:
@@ -1733,18 +1745,17 @@ def allocate_kv_cache_main(
             shared_layers=shared_layers,
         )
 
-    dense_block_groups = [
+    packed_groups = [
         group
         for group in attn_groups
-        if (requires_dense_blocks := getattr(group.backend, "requires_dense_kv_cache_blocks", None))
-        and requires_dense_blocks(group.kv_cache_spec)
+        if hasattr(group.backend, "get_packed_cache_layout") and group.kv_cache_spec.dtype == torch.int8
     ]
     caches = {}
-    if dense_block_groups:
+    if packed_groups:
         caches = unified_allocate_kv_cache(
-            kv_cache_config, device, layout, kernel_block_sizes, dense_block_groups=dense_block_groups
+            kv_cache_config, device, layout, kernel_block_sizes, packed_groups=packed_groups
         )
-        attn_groups = [group for group in attn_groups if group not in dense_block_groups]
+        attn_groups = [group for group in attn_groups if group not in packed_groups]
         # The remaining kernels keep their existing contiguous component allocations.
         kv_cache_config = copy(kv_cache_config)
         kv_cache_config.kv_cache_tensors = [

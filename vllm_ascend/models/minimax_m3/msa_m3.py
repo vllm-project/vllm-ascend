@@ -773,38 +773,17 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         return replace(spec, state_content_bytes=spec.head_size + spec.head_size_v + get_dtype_size(torch.float32))
 
     @staticmethod
-    def requires_dense_kv_cache_blocks(spec: AttentionSpec) -> bool:
-        return spec.dtype == torch.int8
-
-    @staticmethod
-    def get_runtime_shapes(
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: Any,
-        kernel_block_size: int | None = None,
-    ) -> tuple[tuple[int, ...], ...]:
-        tokens = kernel_block_size or spec.block_size
-        blocks = num_blocks * (spec.block_size // tokens)
-        elem_size = get_dtype_size(spec.dtype)
+    def get_packed_cache_layout(
+        spec: AttentionSpec, block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
         return (
-            (blocks, spec.num_kv_heads, tokens, spec.head_size * elem_size),
-            (blocks, spec.num_kv_heads, tokens, spec.head_size_v * elem_size),
+            (
+                (block_size, spec.num_kv_heads, spec.head_size),
+                (block_size, spec.num_kv_heads, spec.head_size_v),
+                (spec.num_kv_heads, block_size, 1),
+            ),
+            (spec.dtype, spec.dtype, torch.float32),
         )
-
-    @staticmethod
-    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        key_cache, value_cache = components
-        if key_cache.dtype != torch.int8:
-            return key_cache, value_cache
-        num_blocks, block_size, num_heads, _ = key_cache.shape
-        scale_size = get_dtype_size(torch.float32)
-        # Each C8 kernel page contains K, V, then FP32 scales in [head, token] order.
-        scale_cache = key_cache.view(torch.float32).as_strided(
-            (num_blocks, num_heads, block_size, 1),
-            (key_cache.stride(0) // scale_size, block_size, 1, 1),
-            storage_offset=(value_cache.storage_offset() + value_cache[0].numel()) // scale_size,
-        )
-        return key_cache, value_cache, scale_cache
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
