@@ -5,6 +5,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any, ClassVar
 
 import torch
 import vllm.envs as envs_vllm
@@ -14,6 +15,7 @@ from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
 )
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -25,7 +27,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, notify_kv_cache_written
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, KVCacheRuntimeShapes, notify_kv_cache_written
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
@@ -51,12 +53,38 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
+    # FA3 consumes contiguous K and V component planes within each layer's byte slice.
+    uses_contiguous_cache_components: ClassVar[bool] = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True
     supported_dtypes = [torch.float16, torch.bfloat16]
     # FA3 reads FP16/BF16 KV caches on both target and draft models. C8 is unsupported.
     supported_kv_cache_dtypes = ["auto", "float16", "bfloat16"]
+
+    @staticmethod
+    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
+
+    @classmethod
+    def get_runtime_shapes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapes:
+        """Describe FA3 K/V components as [kernel_blocks, heads, tokens, bytes]."""
+        if _uses_hnd_kv_cache():
+            raise ValueError("Unified runtime views do not support HND layout for FA3.")
+        tokens = kernel_block_size or spec.num_states
+        blocks = num_blocks * (spec.num_states // tokens)
+        elem_size = get_dtype_size(spec.dtype)
+        head_size_v = getattr(spec, "head_size_v", spec.head_size)
+        return (
+            (blocks, spec.num_kv_heads, tokens, spec.head_size * elem_size),
+            (blocks, spec.num_kv_heads, tokens, head_size_v * elem_size),
+        )
 
     @staticmethod
     def get_name() -> str:

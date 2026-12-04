@@ -55,6 +55,10 @@ TITLES = {
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
     "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
     "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
+    "developer_guide/contribution/contributing_tilelang_operators.md": {
+        "en": "Contributing TileLang operators",
+        "zh": "TileLang 算子贡献指南",
+    },
     "developer_guide/contribution/dependency_version_management.md": {
         "en": "Dependency Version Management",
         "zh": "依赖版本管理",
@@ -183,7 +187,7 @@ TITLES = {
     "tutorials/models/Qwen3.6-35B-A3B.md": {"en": "Qwen3.6-35B-A3B", "zh": "Qwen3.6-35B-A3B"},
     "tutorials/models/Qwen3-Embedding.md": {"en": "Qwen3-Embedding", "zh": "Qwen3-Embedding"},
     "tutorials/models/Qwen3-Reranker.md": {"en": "Qwen3-Reranker", "zh": "Qwen3-Reranker"},
-    "tutorials/models/Step-5-Preview.md": {"en": "Step-5-Preview (Experimental)", "zh": "Step-5-Preview（实验性支持）"},
+    "tutorials/models/Step-5-Preview.md": {"en": "Step-5-Preview", "zh": "Step-5-Preview"},
     "tutorials/models/gpt-oss-120b.md": {"en": "gpt-oss-120b", "zh": "gpt-oss-120b"},
     "user_guide/configuration/additional_config.md": {"en": "Additional Configuration", "zh": "附加配置"},
     "user_guide/configuration/device_selection.md": {"en": "NPU Device Selection", "zh": "NPU 设备选择"},
@@ -204,6 +208,10 @@ TITLES = {
     "user_guide/feature_guide/batch_invariance.md": {"en": "Batch Invariance", "zh": "批次不变性"},
     "user_guide/feature_guide/context_parallel.md": {"en": "Context Parallel", "zh": "上下文并行"},
     "user_guide/feature_guide/cpu_binding.md": {"en": "CPU Binding", "zh": "CPU 绑定"},
+    "user_guide/feature_guide/dyntra_lb.md": {
+        "en": "DyntraLB: Dynamic Intra-Decoder DP Load Balancing",
+        "zh": "DyntraLB：解码内动态 DP 负载均衡",
+    },
     "user_guide/feature_guide/epd_disaggregation.md": {"en": "EPD Disaggregation", "zh": "EPD 分离"},
     "user_guide/feature_guide/encoder_cache_cpu_offload.md": {
         "en": "Encoder Cache CPU Offload",
@@ -225,6 +233,10 @@ TITLES = {
         "en": "Mooncake Layerwise Adaptation and Optimization",
         "zh": "Mooncake Layerwise 适配与优化",
     },
+    "user_guide/feature_guide/mooncake_sfa_v2.md": {
+        "en": "Mooncake V2 with SFA KV Offload",
+        "zh": "Mooncake V2 与 SFA KV 卸载",
+    },
     "user_guide/feature_guide/kvpp.md": {"en": "KVPP", "zh": "KVPP"},
     "user_guide/feature_guide/large_scale_ep.md": {"en": "Large Scale EP", "zh": "大规模 EP"},
     "user_guide/feature_guide/lmcache_ascend_deployment.md": {
@@ -235,6 +247,7 @@ TITLES = {
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
+    "user_guide/feature_guide/qwen_shared_ple.md": {"en": "Shared Qwen PLE Table", "zh": "共享 Qwen PLE 表"},
     "user_guide/feature_guide/rfork.md": {"en": "RFork", "zh": "RFork"},
     "user_guide/feature_guide/sequence_parallelism.md": {"en": "Sequence Parallelism", "zh": "序列并行"},
     "user_guide/feature_guide/short_request_first.md": {
@@ -247,8 +260,13 @@ TITLES = {
     "user_guide/feature_guide/ucm_deployment.md": {"en": "UCM Deployment", "zh": "UCM 部署"},
     "user_guide/feature_guide/rl.md": {"en": "vLLM-Ascend for RL", "zh": "vLLM-Ascend 强化学习"},
     "user_guide/index.md": {"en": "Overview", "zh": "概览"},
+    "user_guide/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
     "user_guide/release_notes.md": {"en": "Release Notes", "zh": "发布说明"},
     "user_guide/support_matrix/feature_matrix.md": {"en": "Feature Matrix", "zh": "特性矩阵"},
+    "user_guide/support_matrix/structured_decisions_models.md": {
+        "en": "Structured Decisions Models",
+        "zh": "结构化决策模型",
+    },
     "user_guide/support_matrix/supported_features.md": {"en": "Supported Features", "zh": "支持的特性"},
     "user_guide/support_matrix/supported_models.md": {"en": "Supported Models", "zh": "支持的模型"},
 }

@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from importlib.util import find_spec
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 from torch import nn
+from vllm.config import set_current_vllm_config
+from vllm.model_executor.layers.layernorm import RMSNorm
 
-from vllm_ascend.models.qwen3_dmtp import MTPT1Residual, Qwen3DMTPForCausalLM, Qwen3DMTPModel
+if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None:
+    pytest.skip("Requires upstream DMTP support from vLLM #71185", allow_module_level=True)
+
+from vllm.model_executor.models.qwen3_dmtp import MTPT1Residual  # noqa: E402
+
+from vllm_ascend.models.qwen3_dmtp import Qwen3DMTPForCausalLM, Qwen3DMTPModel  # noqa: E402
 
 
 def _tiny_model() -> Qwen3DMTPForCausalLM:
@@ -15,6 +26,8 @@ def _tiny_model() -> Qwen3DMTPForCausalLM:
     nn.Module.__init__(wrapper)
     model = Qwen3DMTPModel.__new__(Qwen3DMTPModel)
     nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=4, dflash_config={})
+    wrapper.config = model.config
     model._context_kv_proj = None
     model.embed_tokens = nn.Embedding(32, 4, dtype=torch.bfloat16)
     model.input_embedding_scale = 1.0
@@ -28,13 +41,14 @@ def test_t1_embedding_matches_checkpoint_reference_for_each_request():
     torch.manual_seed(47)
     wrapper = _tiny_model()
     model = wrapper.model
+    model.input_embedding_scale = 0.5
     down = torch.randn(2, 4, dtype=torch.bfloat16)
     up = torch.randn(4, 2, dtype=torch.bfloat16)
     model.load_weights(iter([("mtp_prefix_conditioner.down.weight", down), ("mtp_prefix_conditioner.up.weight", up)]))
     tokens = torch.tensor([[2, 3, 7, 7, 7, 7, 7, 7], [3, 2, 7, 7, 7, 7, 7, 7]])
     predictor = torch.tensor([[5.0, 1.0, -1.0, -5.0], [3.0, -5.0, 0.0, 1.0]], dtype=torch.bfloat16)
-    result = wrapper.embed_dmtp_inputs(tokens, predictor)
-    reference = model.embed_tokens(tokens).clone()
+    result = wrapper.embed_dmtp_inputs(tokens.flatten(), predictor).view(2, 8, 4)
+    reference = model.embed_tokens(tokens) * model.input_embedding_scale
     for row, state in enumerate(predictor):
         normalized = torch.nn.functional.rms_norm(state.float(), (4,), eps=1e-6).bfloat16()
         reference[row, 1] += up @ torch.nn.functional.silu(down @ normalized)
@@ -45,6 +59,23 @@ def test_loader_rejects_checkpoint_with_missing_t1_residual():
     model = _tiny_model().model
     with pytest.raises(ValueError, match=r"mtp_prefix_conditioner\.up\.weight"):
         model.load_weights(iter([("mtp_prefix_conditioner.down.weight", torch.zeros(2, 4))]))
+
+
+def test_upstream_norm_loading_preserves_zero_centered_context_weights():
+    model = _tiny_model().model
+    model.config.dflash_config["hidden_norm_zero_centered_gamma"] = True
+    config = MagicMock()
+    config.quant_config = None
+    config.compilation_config.custom_ops = ["all"]
+    with set_current_vllm_config(config):
+        model.hidden_norm = RMSNorm(4, eps=1e-6)
+    gamma = torch.tensor([0.1, -0.2, 0.3, -0.4])
+    weights = [(name, parameter.detach().clone()) for name, parameter in model.named_parameters()]
+    weights = [(name, gamma if name == "hidden_norm.weight" else tensor) for name, tensor in weights]
+    model.load_weights(iter(weights))
+    hidden = torch.tensor([[1.0, -2.0, 3.0, -4.0]])
+    expected = torch.nn.functional.rms_norm(hidden, (4,), eps=1e-6) * (1 + gamma)
+    torch.testing.assert_close(model.hidden_norm.forward_native(hidden), expected)
 
 
 def test_loader_rejects_qkv_with_k_and_v_but_no_q():

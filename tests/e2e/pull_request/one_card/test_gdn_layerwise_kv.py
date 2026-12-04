@@ -43,7 +43,7 @@ def test_npu_connector_observes_updated_gdn_state_after_compile():
     observed_states = []
 
     def record_ready_state(layer_name, kv_cache_layer, attn_metadata):
-        assert layer_name == ""
+        assert layer_name == model.prefix
         assert kv_cache_layer == []
         assert attn_metadata is forward_context.attn_metadata
         observed_states.append(tuple(state.clone() for state in model.kv_cache))
@@ -85,7 +85,6 @@ def test_npu_connector_observes_updated_gdn_state_after_compile():
         # NPU-only side effects live in the compiled forward on device; stub them
         # so the inductor graph stays fullgraph (no graph break).
         patch("vllm_ascend.attention.gdn.wait_for_kv_layer_from_connector", lambda *a, **k: None),
-        patch("vllm_ascend.attention.gdn.record_attention_compute_start", lambda: None),
     ):
         eager_output = _run_gdn_forward(model, hidden_states, output)
         torch.testing.assert_close(eager_output, hidden_states + 1)

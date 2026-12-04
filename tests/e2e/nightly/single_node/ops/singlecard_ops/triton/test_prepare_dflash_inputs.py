@@ -21,8 +21,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash import speculator as dflash_worker
 
 ACCURACY_CASES = [
     {
-        # A terminal DMTP round still runs eight query rows. Past the limit
-        # those rows must not overwrite any KV in the final physical block.
+        # Terminal DMTP queries past the model limit must not overwrite KV.
         "name": "terminal_dmtp_block",
         "req_lens": [1],
         "position_starts": [60],
@@ -264,6 +263,7 @@ ACCURACY_CASES = [
     },
     {
         "name": "query_position_clamp",
+        # Queries 62 and 63 keep their slots. The three rows past 63 must skip KV writes.
         "req_lens": [2],
         "position_starts": [60],
         "idx_mapping": [1],
@@ -493,10 +493,11 @@ def _build_reference(data, case):
             query_pos = last_valid_pos + 1 + query_off
             ref.input_ids[query_idx] = bonus_token if query_off == 0 else case["parallel_drafting_token_id"]
             ref.query_positions[query_idx] = min(query_pos, max_model_len - 1)
-            ref.query_slot_mapping[query_idx] = (
-                _local_slot(query_pos, block_table[req_idx], block_size, block_stride, cp_rank, cp_size, cp_interleave)
-                if query_pos < max_model_len
-                else PAD_SLOT_ID
+            if query_pos >= max_model_len:
+                ref.query_slot_mapping[query_idx] = PAD_SLOT_ID
+                continue
+            ref.query_slot_mapping[query_idx] = _local_slot(
+                query_pos, block_table[req_idx], block_size, block_stride, cp_rank, cp_size, cp_interleave
             )
 
         for sample_local in range(num_speculative_steps):

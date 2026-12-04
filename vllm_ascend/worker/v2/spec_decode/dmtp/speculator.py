@@ -2,10 +2,13 @@
 from typing import Any
 
 import torch
+from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.spec_decode.dmtp.config import DMTP_BLOCK_SIZE
 
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dmtp.batch import NativeMTPBatch
@@ -32,13 +35,18 @@ class AscendDMTPSpeculator(AscendDFlashSpeculator):
     # Native T1 argmax uses the ordinary tensor-parallel vocabulary shards.
     _lmhead_tp_sample_draft_supported = False
 
+    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        super().__init__(vllm_config, device)
+        # Match upstream's flat embedding contract, including padded graph blocks.
+        num_blocks = max(self.max_num_reqs, self.max_num_tokens // DMTP_BLOCK_SIZE)
+        self._t1_hidden = torch.zeros(num_blocks, self.hidden_size, dtype=self.dtype, device=device)
+        self._t1 = torch.zeros(num_blocks, dtype=torch.long, device=device)
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         self._batched_native = not self.vllm_config.model_config.enforce_eager
         self.native_mtp = NativeMTP.from_target(self.vllm_config, target_model, paged=self._batched_native)
         self._native_caches: dict[int, NativeMTPCache] = {}
-        self._t1_hidden = self.hidden_states.new_zeros(self.max_num_reqs, self.hidden_size)
-        self._t1 = torch.zeros(self.max_num_reqs, dtype=torch.long, device=self.device)
         if self._batched_native:
             self.native_batch = NativeMTPBatch(
                 self.native_mtp, self.max_num_reqs, max(self.max_num_tokens, self.max_num_reqs * self.num_query_per_req)
@@ -98,7 +106,7 @@ class AscendDMTPSpeculator(AscendDFlashSpeculator):
         else:
             self.native_batch.forward(n, t, metadata, self.model, self._t1_hidden, self._t1)
 
-    def add_request(self, req_index: int) -> None:
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         # MRV2 calls this on admission, preemption/recomputation and slot reuse.
         self._native_caches.pop(req_index, None)
 
@@ -226,11 +234,11 @@ class AscendDMTPSpeculator(AscendDFlashSpeculator):
             batch_descriptor=BatchDescriptor(num_tokens=num_tokens_padded),
             is_padding=self.input_buffers.is_padding[:num_tokens_padded],
         ):
-            embeds = self.model.embed_dmtp_inputs(input_ids, self._t1_hidden[: input_ids.shape[0]])
+            embeds = self.model.embed_dmtp_inputs(input_ids.flatten(), self._t1_hidden[: input_ids.shape[0]])
             hidden = self.model(
                 input_ids=None,
                 positions=self.input_buffers.positions[:num_tokens_padded],
-                inputs_embeds=embeds.flatten(0, 1),
+                inputs_embeds=embeds,
             )
         suffix_hidden = hidden.view(-1, width, self.hidden_size)[:num_reqs, 2:]
         candidate_ids, unary = self.model.compute_candidates(suffix_hidden.flatten(0, 1))

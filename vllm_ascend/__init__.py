@@ -63,10 +63,8 @@ def _ensure_global_patch():
     if _GLOBAL_PATCH_APPLIED:
         return
 
-    from vllm_ascend.mrv2_utils import apply_v2_model_runner_config_patch
     from vllm_ascend.utils import adapt_patch
 
-    apply_v2_model_runner_config_patch()
     adapt_patch(is_global_patch=True)
     _GLOBAL_PATCH_APPLIED = True
 
@@ -117,16 +115,6 @@ def register_model():
     from .models import register_model
 
     register_model()
-    # vLLM added the custom-method registry in v0.34. Older deployments
-    # can still load the Ascend plugin and use the existing model adapters.
-    try:
-        from vllm.v1.worker.gpu.spec_decode import speculator_config
-    except ImportError:
-        return
-
-    register_method = getattr(speculator_config, "register_speculative_method", None)
-    if register_method is not None:
-        register_method("dmtp", "vllm_ascend.worker.v2.spec_decode.dmtp.config.AscendDMTPSpeculatorConfig")
 
 
 import vllm_ascend.logger  # noqa: E402, F401

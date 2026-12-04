@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 from contextlib import nullcontext
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
-from vllm_ascend.worker.v2.spec_decode.dmtp import speculator as dmtp
+if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None:
+    pytest.skip("Requires upstream DMTP support from vLLM #71185", allow_module_level=True)
+
+from vllm_ascend.worker.v2.spec_decode.dmtp import speculator as dmtp  # noqa: E402
 
 
 class NativeRecorder:
@@ -66,7 +70,7 @@ def test_native_advances_only_the_verified_prefix_and_splices_prompt_successors(
     )
     assert spec.native_mtp.calls[2:] == [(0, [22, 25], [0, 1], [2, 3]), (1, [13, 14], [4, 5], [3, 4])]
     assert spec._t1[:2].tolist() == [1, 5]
-    spec.add_request(0)
+    spec.add_request(0, SimpleNamespace(req_id="next-request"))
     assert 0 not in spec._native_caches
     with pytest.raises(ValueError, match="prefix length"):
         spec._advance_native(
@@ -104,6 +108,7 @@ def test_generation_conditions_second_row_and_follows_only_six_edges(monkeypatch
     spec = dmtp.AscendDMTPSpeculator.__new__(dmtp.AscendDMTPSpeculator)
     spec.num_query_per_req = 8
     spec.hidden_size = 1
+    spec.top_k = 2
     spec._t1 = torch.tensor([55, 66])
     spec._t1_hidden = torch.tensor([[10.0], [20.0]])
     spec.input_buffers = SimpleNamespace(
@@ -117,9 +122,9 @@ def test_generation_conditions_second_row_and_follows_only_six_edges(monkeypatch
 
     class Draft:
         def embed_dmtp_inputs(self, ids, mtp_hidden):
-            assert ids.tolist() == [[12, 55] + [999] * 6, [34, 66] + [999] * 6]
+            assert ids.tolist() == [12, 55] + [999] * 6 + [34, 66] + [999] * 6
             assert torch.equal(mtp_hidden, spec._t1_hidden)
-            return torch.arange(16).reshape(2, 8, 1).float()
+            return torch.arange(16).reshape(16, 1).float()
 
         def __call__(self, input_ids, positions, inputs_embeds):
             return inputs_embeds

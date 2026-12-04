@@ -3,63 +3,12 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dmtp.config import DMTP_ARCHITECTURE
 
 from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_current_hardware_profile
 
 if TYPE_CHECKING:
-    from vllm.config import SpeculativeConfig, VllmConfig
-
-DMTP_ARCHITECTURE = "DFlash2T1ResidualDraftModel"
-DMTP_PROPOSAL_COUNT = 7
-
-
-class AscendDMTPSpeculatorConfig(DFlashSpeculatorConfig):
-    speculator_class = "vllm_ascend.worker.v2.spec_decode.dmtp.speculator.AscendDMTPSpeculator"
-    supports_watermarking = False
-
-    @classmethod
-    def apply_options(cls, spec: "SpeculativeConfig") -> None:
-        if spec.custom_method != "dmtp":
-            raise ValueError("Specify method='dmtp' for a DMTP checkpoint.")
-        if spec.draft_model_config is None or DMTP_ARCHITECTURE not in spec.draft_model_config.architectures:
-            raise ValueError(f"DMTP requires a {DMTP_ARCHITECTURE} draft checkpoint.")
-        if spec.num_speculative_tokens != DMTP_PROPOSAL_COUNT:
-            raise ValueError("DMTP requires num_speculative_tokens=7 (one native MTP and six DFlash2 proposals).")
-        if spec.draft_sample_method != "greedy" or spec.rejection_sample_method != "standard":
-            raise ValueError("DMTP requires greedy drafting and standard verification.")
-        if spec.enable_adaptive_verification or spec.num_speculative_tokens_per_batch_size is not None:
-            raise ValueError("DMTP does not support adaptive verification or dynamic draft lengths.")
-        target = spec.target_model_config
-        cfg = target.hf_text_config
-        if not (
-            cfg.model_type == "qwen3_5_text"
-            and getattr(cfg, "mtp_num_hidden_layers", 0) == 1
-            and cfg.hidden_size == 5120
-            and cfg.num_hidden_layers == 64
-            and not getattr(cfg, "mtp_use_dedicated_embeddings", False)
-        ):
-            raise ValueError("DMTP requires a Qwen3.6-27B target with one native MTP layer and shared embeddings.")
-        layout = spec.draft_model_config.hf_config.dflash_config
-        required = {
-            "block_size": 8,
-            "known_prefix_tokens": 2,
-            "mtp_t1_residual": True,
-            "mtp_t1_input_slot": 1,
-            "mtp_prefix_rank": 256,
-            "mtp_proposal_token_count": 1,
-            "dflash_proposal_token_count": 6,
-            "target_layer_ids": [0, 15, 30, 45, 60],
-            "block_attention": "bidirectional",
-            "context_kv_boundary": "strictly_before_anchor",
-            "draft_layer_context_windows": [4096] * 5,
-            "hidden_norm_zero_centered_gamma": True,
-        }
-        for name, expected in required.items():
-            if layout.get(name) != expected:
-                raise ValueError(f"Unsupported DMTP checkpoint: expected dflash_config.{name}={expected!r}.")
-        if target.dtype != torch.bfloat16 or target.quantization or spec.draft_model_config.quantization:
-            raise ValueError("DMTP currently requires unquantized BF16 target and draft weights.")
+    from vllm.config import VllmConfig
 
 
 def validate_dmtp_engine_config(config: "VllmConfig") -> None:
@@ -72,6 +21,32 @@ def validate_dmtp_engine_config(config: "VllmConfig") -> None:
         ):
             raise ValueError("Use method='dmtp' with a DMTP draft checkpoint.")
         return
+    if spec.draft_sample_method != "greedy" or spec.rejection_sample_method != "standard":
+        raise ValueError("DMTP requires greedy drafting and standard verification.")
+    if spec.enable_adaptive_verification or spec.num_speculative_tokens_per_batch_size is not None:
+        raise ValueError("DMTP does not support adaptive verification or dynamic draft lengths.")
+    target = spec.target_model_config
+    cfg = target.hf_text_config
+    if not (
+        cfg.model_type == "qwen3_5_text"
+        and getattr(cfg, "mtp_num_hidden_layers", 0) == 1
+        and cfg.hidden_size == 5120
+        and cfg.num_hidden_layers == 64
+        and not getattr(cfg, "mtp_use_dedicated_embeddings", False)
+    ):
+        raise ValueError("DMTP requires a Qwen3.6-27B target with one native MTP layer and shared embeddings.")
+    layout = spec.draft_model_config.hf_config.dflash_config
+    required = {
+        "mtp_prefix_rank": 256,
+        "target_layer_ids": [0, 15, 30, 45, 60],
+        "draft_layer_context_windows": [4096] * 5,
+        "hidden_norm_zero_centered_gamma": True,
+    }
+    for key, expected in required.items():
+        if layout.get(key) != expected:
+            raise ValueError(f"DMTP on Ascend requires dflash_config.{key}={expected!r}.")
+    if target.dtype != torch.bfloat16 or target.quantization or spec.draft_model_config.quantization:
+        raise ValueError("DMTP currently requires unquantized BF16 target and draft weights.")
     if config.scheduler_config.async_scheduling:
         raise ValueError("DMTP requires --no-async-scheduling.")
     if not config.model_config.enforce_eager and find_spec("flash_attn_npu_3") is None:
@@ -81,7 +56,11 @@ def validate_dmtp_engine_config(config: "VllmConfig") -> None:
         and FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
     ):
         raise ValueError("DMTP without --enforce-eager requires hardware supported by the Qwen FA3 backend.")
-    if config.cache_config.cache_dtype not in ("auto", "bfloat16"):
+    if config.cache_config.cache_dtype not in ("auto", "bfloat16") or spec.kv_cache_dtype not in (
+        None,
+        "auto",
+        "bfloat16",
+    ):
         raise ValueError("DMTP currently requires a BF16 KV cache.")
     if config.cache_config.enable_prefix_caching:
         raise ValueError("DMTP requires --no-enable-prefix-caching.")

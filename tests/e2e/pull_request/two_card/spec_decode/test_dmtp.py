@@ -6,6 +6,10 @@ from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner
 
+pytestmark = pytest.mark.skipif(
+    find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None, reason="Requires upstream DMTP support from vLLM #71185"
+)
+
 
 class DMTPBackendCheck:
     def check_dmtp_attention_backends(self):
@@ -55,18 +59,9 @@ class DMTPBackendCheck:
         return self.dmtp_graph_replays
 
 
-@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "aclgraph"])
-def test_qwen36_dmtp_matches_target_greedy(enforce_eager):
-    if not enforce_eager:
-        from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_current_hardware_profile
-
-        if (
-            find_spec("flash_attn_npu_3") is None
-            or FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
-        ):
-            pytest.skip("DMTP ACLGraph requires the Qwen FA3 backend")
+@pytest.fixture(scope="module")
+def target_reference():
     target = "Qwen/Qwen3.6-27B"
-    draft = "Piggy12/Qwen3.6-27B-DMTP"
     prompts = ["The capital of France is", "Continue the sequence of even integers: 2, 4, 6, 8,"]
     sampling = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
     common = dict(
@@ -80,20 +75,38 @@ def test_qwen36_dmtp_matches_target_greedy(enforce_eager):
         enable_prefix_caching=False,
         language_model_only=True,
         max_model_len=3072,
+        max_num_batched_tokens=256,
         max_num_seqs=2,
         disable_log_stats=False,
     )
     with VllmRunner(target, **common) as llm:
         reference = [r.outputs[0].token_ids for r in llm.model.generate(prompts, sampling)]
+    return target, common, prompts, sampling, reference
+
+
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "aclgraph"])
+def test_qwen36_dmtp_matches_target_greedy(target_reference, enforce_eager):
+    if not enforce_eager:
+        from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_current_hardware_profile
+
+        if (
+            find_spec("flash_attn_npu_3") is None
+            or FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
+        ):
+            pytest.skip("DMTP ACLGraph requires the Qwen FA3 backend")
+    target, base_config, prompts, sampling, reference = target_reference
+    common = dict(base_config, enforce_eager=enforce_eager)
     spec = {
         "method": "dmtp",
-        "model": draft,
+        "model": "Piggy12/Qwen3.6-27B-DMTP",
         "revision": "d3d8d02162c64b88a9000735d260ef479825863e",
         "num_speculative_tokens": 7,
     }
-    common["enforce_eager"] = enforce_eager
     if not enforce_eager:
-        common["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [8, 16]}
+        common["compilation_config"] = {
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2],
+        }
     with VllmRunner(target, speculative_config=spec, **common) as llm:
         assert all(llm.model.collective_rpc("check_dmtp_attention_backends"))
         if not enforce_eager:

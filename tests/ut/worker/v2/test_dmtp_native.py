@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 import json
 import sys
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
@@ -9,8 +10,10 @@ import torch
 from safetensors.torch import save_file
 from transformers import Qwen3_5TextConfig
 
-from vllm_ascend.worker.v2.spec_decode.dmtp.batch import NativeMTPBatch
 from vllm_ascend.worker.v2.spec_decode.dmtp.native_mtp import NativeMTP, _NativeMTPWeights
+
+if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is not None:
+    from vllm_ascend.worker.v2.spec_decode.dmtp.batch import NativeMTPBatch
 
 
 def _config():
@@ -108,6 +111,9 @@ def test_paged_native_reserves_room_for_rejected_queries_at_context_limit(max_to
     assert native.kv_pool.shape[1] == 3 * native.blocks_per_req
 
 
+@pytest.mark.skipif(
+    find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None, reason="Requires upstream DMTP support from vLLM #71185"
+)
 @pytest.mark.parametrize("rejected", range(8))
 @torch.inference_mode()
 def test_paged_native_matches_hf_with_rejection_reordering_and_slot_reuse(monkeypatch, rejected):

@@ -5,8 +5,8 @@
 from dataclasses import dataclass
 
 import torch
+from vllm.v1.worker.gpu.spec_decode.dmtp.config import DMTP_NUM_SPECULATIVE_TOKENS
 
-from vllm_ascend.worker.v2.spec_decode.dmtp.config import DMTP_PROPOSAL_COUNT
 from vllm_ascend.worker.v2.spec_decode.dmtp.native_mtp import NATIVE_BLOCK_SIZE, NativeMTP
 
 
@@ -66,16 +66,16 @@ class NativeMTPBatch:
         self.seq_lens[:n].copy_(batch.positions[offsets[:-1]] + offsets[1:] - offsets[:-1])
         self.block_table[:n].copy_(slots[:, None] * self.native.blocks_per_req + self.block_offsets)
         if num_reqs_padded > n:
-            padded_tokens = (num_reqs_padded - n) * (DMTP_PROPOSAL_COUNT + 1)
+            padded_tokens = (num_reqs_padded - n) * (DMTP_NUM_SPECULATIVE_TOKENS + 1)
             self.input_ids[t : t + padded_tokens].zero_()
             self.hidden[t : t + padded_tokens].zero_()
             self.positions[t : t + padded_tokens].fill_(1)
             self.slot_mapping[t : t + padded_tokens].fill_(-1)
             self.last_indices[n:num_reqs_padded].fill_(t)
             self.query_start_loc[n + 1 : num_reqs_padded + 1].copy_(
-                t + self.request_indices[1 : num_reqs_padded - n + 1] * (DMTP_PROPOSAL_COUNT + 1)
+                t + self.request_indices[1 : num_reqs_padded - n + 1] * (DMTP_NUM_SPECULATIVE_TOKENS + 1)
             )
-            self.seq_lens[n:num_reqs_padded].fill_(DMTP_PROPOSAL_COUNT + 1)
+            self.seq_lens[n:num_reqs_padded].fill_(DMTP_NUM_SPECULATIVE_TOKENS + 1)
             self.block_table[n:num_reqs_padded].copy_(self.max_reqs * self.native.blocks_per_req + self.block_offsets)
 
     def prepare_dummy(self, num_reqs, num_tokens):
