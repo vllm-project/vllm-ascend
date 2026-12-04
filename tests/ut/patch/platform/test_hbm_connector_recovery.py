@@ -19,7 +19,7 @@ BACKEND = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/moon
 
 
 def test_receive_can_exit_after_device_stop():
-    prepare = load_method(PD, "MooncakeConnectorWorker", "prepare_hbm_retry")
+    prepare = load_method(PD, "MooncakeConnectorWorker", "release_transfer_resources")
     pending = queue.Queue()
     pending.put("inflight")
     stopped = threading.Event()
@@ -42,7 +42,7 @@ def test_receive_can_exit_after_device_stop():
 
 
 def test_pool_does_not_close_store_with_live_transfer():
-    prepare = load_method(POOL, "BaseKVPoolWorker", "prepare_hbm_retry")
+    prepare = load_method(POOL, "BaseKVPoolWorker", "release_transfer_resources")
     prepare.__globals__["time"] = time
     transfer = Mock()
     transfer.is_alive.return_value = True
@@ -55,8 +55,8 @@ def test_pool_does_not_close_store_with_live_transfer():
 
 def test_pool_close_releases_shared_engine_and_rebinds():
     close = load_method(BACKEND, "MooncakeBackend", "close")
-    prepare = load_method(POOL, "BaseKVPoolWorker", "prepare_hbm_retry")
-    finish = load_method(POOL, "BaseKVPoolWorker", "finish_hbm_retry")
+    prepare = load_method(POOL, "BaseKVPoolWorker", "release_transfer_resources")
+    finish = load_method(POOL, "BaseKVPoolWorker", "restore_transfer_resources")
     restore = load_method(SENTINEL, "WorkerSentinel", "_restore_kv_connector_after_retry")
     prepare.__globals__["time"] = time
     events = []
@@ -82,8 +82,8 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     pool._registered_buffers = [(100, 20)]
     backend.register_buffer = lambda buffers: events.append("pool_buffers")
     pool._start_kv_transfer_threads = lambda: events.append("pool_threads")
-    pool.finish_hbm_retry = lambda: finish(pool)
-    pd = NS(side_channel_host="host", finish_hbm_retry=lambda: events.append("bind_pd"))
+    pool.restore_transfer_resources = lambda: finish(pool)
+    pd = NS(side_channel_host="host", restore_transfer_resources=lambda: events.append("bind_pd"))
     prepare(pool, 1)
     assert backend.store is None
     restore.__globals__.update(global_te=engine_manager, get_ip=lambda: "host")

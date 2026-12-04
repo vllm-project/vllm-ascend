@@ -2010,7 +2010,7 @@ class MooncakeConnectorWorker:
                 raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
             time.sleep(3)
 
-    def prepare_hbm_retry(self, timeout: float) -> None:
+    def release_transfer_resources(self, timeout: float) -> None:
         """Drain interrupted receives and release resources after device stop."""
         recv = self.kv_recv_thread
         if recv is None:
@@ -2023,10 +2023,10 @@ class MooncakeConnectorWorker:
         recv.engine = None
         self.engine = None
         old_port = self.te_rpc_port
-        logger.info("[FT] Mooncake Decode transfer engine released after device stop: port=%s", old_port)
+        logger.info("[FT] Mooncake Decode transfer resources released after device stop: port=%s", old_port)
 
-    def finish_hbm_retry(self) -> None:
-        """Recreate the receive engine and registrations after device restart."""
+    def restore_transfer_resources(self) -> None:
+        """Bind the rebuilt engine, refresh the handshake port and restart receive workers."""
         recv = self.kv_recv_thread
         if recv is None:
             return
@@ -2040,7 +2040,7 @@ class MooncakeConnectorWorker:
         device = next(iter(recv.kv_caches.values()))[0].device
         recv.executor = ThreadPoolExecutor(max_workers=32, initializer=torch.npu.set_device, initargs=(device,))
         logger.info(
-            "[FT] Mooncake Decode transfer engine rebuilt: port=%s regions=%s",
+            "[FT] Mooncake Decode transfer resources restored: port=%s regions=%s",
             self.te_rpc_port,
             len(global_te.registered_buffers),
         )

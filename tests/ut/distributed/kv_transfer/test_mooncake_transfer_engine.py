@@ -98,7 +98,7 @@ class TestGlobalTE(unittest.TestCase):
             old.unregister_memory.return_value = 0
             global_te.unregister_buffer()
             global_te.register_buffer([8192], [1024])
-            self.assertEqual(global_te.release_for_hbm_retry(), [(4096, 512)])
+            self.assertEqual(global_te.release_engine_and_registrations(), [(4096, 512)])
             self.assertFalse(global_te._unregistered_ptrs)
             self.assertEqual(global_te.registered_buffers, [])
             self.assertIs(global_te.get_transfer_engine("localhost", None), new)
@@ -119,7 +119,7 @@ class TestGlobalTE(unittest.TestCase):
                         global_te.get_transfer_engine("localhost", "device0")
                     self.assertIsNone(global_te.transfer_engine)
                     with self.assertRaisesRegex(RuntimeError, "Expected registered"):
-                        global_te.release_for_hbm_retry()
+                        global_te.release_engine_and_registrations()
                     for _ in range(3):
                         with self.assertRaisesRegex(RuntimeError, "Restart the process"):
                             global_te.get_transfer_engine("localhost", "device0")

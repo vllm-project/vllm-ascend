@@ -469,7 +469,7 @@ class BaseKVPoolWorker(ABC):
             if thread.is_alive():
                 thread.join()
 
-    def prepare_hbm_retry(self, timeout: float) -> None:
+    def release_transfer_resources(self, timeout: float) -> None:
         """Stop pool I/O before releasing a store that may share the PD engine."""
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:
@@ -483,7 +483,7 @@ class BaseKVPoolWorker(ABC):
         self.kv_send_thread = self.kv_recv_thread = None
         self._transfer_threads_started = False
 
-    def finish_hbm_retry(self) -> None:
+    def restore_transfer_resources(self) -> None:
         """Rebind pool buffers and threads to the rebuilt backend."""
         self.m_store.ensure_initialized()
         self.m_store.register_buffer(self._registered_buffers)

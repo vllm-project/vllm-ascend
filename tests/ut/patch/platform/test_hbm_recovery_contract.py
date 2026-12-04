@@ -107,7 +107,7 @@ def test_find_decode_transport_after_dummy_failure(pooled, wrapped):
     find_worker = load_method(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_recovery_connector_workers"
     )
-    transport = NS(prepare_hbm_retry=Mock(), kv_recv_thread=object())
+    transport = NS(release_transfer_resources=Mock(), kv_recv_thread=object())
     mooncake = NS(connector_worker=transport)
     connector = NS(sub_connectors=[NS(), mooncake]) if pooled else mooncake
     owner = NS(kv_connector=connector)

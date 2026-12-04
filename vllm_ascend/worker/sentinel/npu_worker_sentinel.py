@@ -230,7 +230,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         workers = []
         for child in getattr(connector, "sub_connectors", (connector,)):
             worker = getattr(child, "connector_worker", None)
-            if hasattr(worker, "prepare_hbm_retry") and (
+            if hasattr(worker, "release_transfer_resources") and (
                 hasattr(worker, "m_store") or worker.kv_recv_thread is not None
             ):
                 workers.append(worker)
@@ -268,10 +268,10 @@ class WorkerSentinel(GPUWorkerSentinel):
             self._recovery_connectors = self._recovery_connector_workers()
             self._stop_device()
             for connector in self._recovery_connectors:
-                connector.prepare_hbm_retry(timeout.total_seconds())
+                connector.release_transfer_resources(timeout.total_seconds())
             self._recovery_regions = []
             if self._recovery_connectors and global_te.transfer_engine is not None:
-                self._recovery_regions = global_te.release_for_hbm_retry()
+                self._recovery_regions = global_te.release_engine_and_registrations()
             self.prefix_reset_required |= self._classify_uce()
             report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
         except HbmUceNonKvFault as exc:
@@ -340,7 +340,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             ptrs, lengths = zip(*self._recovery_regions)
             global_te.register_buffer(list(ptrs), list(lengths))
         for connector in reversed(self._recovery_connectors):
-            connector.finish_hbm_retry()
+            connector.restore_transfer_resources()
         # An interrupted dummy run can disable any V2 connector.
         runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
         if hasattr(runner_connector, "set_disabled"):
