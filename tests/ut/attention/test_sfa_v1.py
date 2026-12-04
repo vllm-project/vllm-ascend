@@ -1052,16 +1052,21 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
 
 class TestAscendSFAImpl(TestBase):
+    def setUp(self):
+        self.impl = self._make_impl()
+
     @patch("vllm.distributed.parallel_state._TP", new_callable=lambda: MagicMock(spec=GroupCoordinator))
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
     @patch("vllm_ascend.attention.sfa_v1.enable_sp")
     @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-    def setUp(
+    def _make_impl(
         self,
         mock_get_ascend_config,
         mock_enable_sp,
         mock_get_current_vllm_config,
         mock_tp,
+        *,
+        projections=None,
     ):
         mock_tp.world_size = 1
         mock_tp.device_group = MagicMock()
@@ -1135,7 +1140,10 @@ class TestAscendSFAImpl(TestBase):
             "layer_name": "model.layers.0",
         }
 
-        self.impl = AscendSFAImpl(
+        if projections is not None:
+            kwargs.update(projections.items())
+
+        return AscendSFAImpl(
             num_heads=num_heads,
             head_size=head_size,
             scale=0.1,
@@ -1146,8 +1154,20 @@ class TestAscendSFAImpl(TestBase):
             logits_soft_cap=None,
             attn_type=None,
             kv_sharing_target_layer_name=None,
+            projections=projections,
             **kwargs,
         )
+
+    def test_constructor_shares_projection_container(self):
+        projections = torch.nn.ModuleDict(
+            {key: torch.nn.Identity() for key in ("q_b_proj", "fused_qkv_a_proj", "o_proj")}
+        )
+        impl = self._make_impl(projections=projections)
+
+        self.assertIs(impl.projections, projections)
+        replacement = torch.nn.Identity()
+        projections["q_b_proj"] = replacement
+        self.assertIs(impl.q_proj, replacement)
 
     def test_kvpp_waits_before_native_and_fused_cache_access(self):
         from vllm_ascend.attention import sfa_v1

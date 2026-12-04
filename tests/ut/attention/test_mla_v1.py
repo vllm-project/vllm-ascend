@@ -15,6 +15,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.mla_projections import MLAProjectionMixin
 from vllm_ascend.attention.mla_v1 import (
     AscendMLABackend,
     AscendMLADecodeMetadata,
@@ -1955,7 +1956,7 @@ class TestAscendMLAImpl(TestBase):
                 self.assertFalse(impl.is_draft_model)
                 self.assertTrue(impl.enable_mlapo)
 
-    def _rebuild_impl(self):
+    def _rebuild_impl(self, *, projections=None):
         """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
         return AscendMLAImpl(
             num_heads=self.impl.num_heads,
@@ -1985,6 +1986,7 @@ class TestAscendMLAImpl(TestBase):
             rotary_emb=self.impl.rotary_emb,
             g_proj=None,
             use_mla_rope=True,
+            projections=projections,
         )
 
     @patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=True)
@@ -3045,7 +3047,7 @@ class TestAscendMLAImpl(TestBase):
             side_effect=lambda *_args: record_event("fused_cache", (result, None))
         )
         self.impl._forward_decode = MagicMock(return_value=torch.ones(2, 2))
-        self.impl.o_proj = MagicMock(side_effect=lambda x, **_kwargs: (x,))
+        self.impl.o_proj = MagicMock(side_effect=lambda x: (x,))
         hidden, output = torch.zeros(2, 4), torch.empty(2, 2)
         metadata = SimpleNamespace(
             external_flashmla=None, num_actual_tokens=2, num_decodes=2, num_prefills=0, num_decode_tokens=2
@@ -3561,30 +3563,63 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(fia_kwargs["query_quant_mode"], 3)
         torch.testing.assert_close(fia_kwargs["dequant_scale_query"].reshape(B, N), dequant_scale_q_nope)
 
-    def test_projection_container_resolution(self):
-        q_proj = torch.nn.Linear(4, 4, bias=False)
-        o_proj = torch.nn.Linear(4, 4, bias=False)
-        replacement = torch.nn.Linear(4, 4, bias=False)
-        container = torch.nn.ModuleDict({"q_proj": q_proj, "o_proj": o_proj})
+    @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
+    def test_constructor_shares_projection_container(self, mock_config):
+        mock_config.return_value = self.impl.vllm_config
+        projections = torch.nn.ModuleDict(
+            {key: torch.nn.Identity() for key in ("q_b_proj", "fused_qkv_a_proj", "o_proj")}
+        )
+        impl = self._rebuild_impl(projections=projections)
 
-        impl = AscendMLAImpl.__new__(AscendMLAImpl)
-        impl.q_lora_rank = None
-        impl._init_projections({"projections": container})
-
-        self.assertIs(impl.q_proj, q_proj)
-        self.assertIs(impl.o_proj, o_proj)
-        self.assertIsNone(impl.g_proj)
-        self.assertNotIn("o_proj", impl.__dict__)
-
-        # The LoRA manager rewrites the shared container in place.
-        container["o_proj"] = replacement
-        self.assertIs(impl.o_proj, replacement)
-
-        # Non-LoRA deployments fall back to a plain dict built from kwargs.
-        impl.q_lora_rank = 8
-        impl._init_projections({"q_b_proj": replacement})
+        self.assertIs(impl.projections, projections)
+        replacement = torch.nn.Identity()
+        projections["q_b_proj"] = replacement
         self.assertIs(impl.q_proj, replacement)
-        self.assertIsNone(impl.o_proj)
+
+
+@pytest.mark.parametrize(
+    "rank,slots,absent",
+    [
+        (
+            None,
+            {"q_proj": "q_proj", "kv_a_proj_with_mqa": "kv_a_proj_with_mqa", "o_proj": "o_proj"},
+            ("fused_qkv_a_proj", "g_proj"),
+        ),
+        (
+            8,
+            {"q_proj": "q_b_proj", "fused_qkv_a_proj": "fused_qkv_a_proj", "o_proj": "o_proj", "g_proj": "g_proj"},
+            ("kv_a_proj_with_mqa",),
+        ),
+    ],
+    ids=["direct-query", "low-rank-query-with-gate"],
+)
+def test_projection_tracks_shared_slot(rank, slots, absent):
+    originals = {slot: torch.nn.Identity() for slot in slots.values()}
+    projections = torch.nn.ModuleDict(originals)
+    impl = MLAProjectionMixin()
+    impl.q_lora_rank = rank
+    impl._init_projections({"projections": projections})
+
+    for attribute, slot in slots.items():
+        assert getattr(impl, attribute) is originals[slot], attribute
+        replacement = torch.nn.Identity()
+        projections[slot] = replacement
+        assert getattr(impl, attribute) is replacement, attribute
+    for attribute in absent:
+        assert getattr(impl, attribute) is None, attribute
+
+
+@pytest.mark.parametrize("rank,query_slot", [(None, "q_proj"), (8, "q_b_proj")])
+def test_projection_resolution_without_shared_container(rank, query_slot):
+    query, output = torch.nn.Identity(), torch.nn.Identity()
+    impl = MLAProjectionMixin()
+    impl.q_lora_rank = rank
+    impl._init_projections({query_slot: query, "o_proj": output, "g_proj": None})
+
+    assert isinstance(impl.projections, dict)
+    assert impl.q_proj is query
+    assert impl.o_proj is output
+    assert impl.g_proj is None
 
 
 def test_mla_nope_decode_preserves_current_kv_contract():
