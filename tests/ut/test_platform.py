@@ -50,6 +50,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
     dsv4_skips_indexer_topk,
+    vllm_version_is,
 )
 
 
@@ -61,7 +62,9 @@ def _dcp_kv_transfer_config(connector, *, block_size=None, interleave=None, lega
             {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
         ]
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3"), enable_sleep_mode=False),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v3"), enable_sleep_mode=False, is_hybrid=False
+        ),
         cache_config=CacheConfig(block_size=block_size),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -109,11 +112,12 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     )
 
     builder = AscendKVCacheConfigBuilder()
-    groups = [
-        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=1, prefix_cacheable=False)),
-        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=768, prefix_cacheable=True)),
-        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=384, prefix_cacheable=True)),
+    layouts = [
+        SimpleNamespace(block_size=1, prefix_cacheable=False),
+        SimpleNamespace(block_size=768, prefix_cacheable=True),
+        SimpleNamespace(block_size=384, prefix_cacheable=True),
     ]
+    groups = [SimpleNamespace(kv_cache_spec=layout) for layout in layouts] if vllm_version_is("0.34.0") else layouts
     local_groups = [groups[1]]
     with (
         patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
@@ -221,6 +225,8 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
     [("fp8", "MooncakeConnectorV2"), ("int8", "MooncakeConnectorV2"), ("fp8", "AscendStoreConnector")],
 )
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
+    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace(model_type="kimi_k31")
@@ -235,10 +241,16 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
         kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
     )
     assert config.cache_config.block_size == 64
-    groups = [SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=768))]
+    layout = SimpleNamespace(block_size=768, prefix_cacheable=True)
+    if vllm_version_is("0.34.0"):
+        groups = [SimpleNamespace(kv_cache_spec=layout)]
+        grouping_method = "paired_sfa_cache_groups"
+    else:
+        groups = [layout]
+        grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        patch("vllm_ascend.core.kv_cache_config_builder.paired_sfa_cache_groups", return_value=groups),
+        patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),
     ):
         _validate_initial_dcp_kv_interleave(config)
         assert config.parallel_config.cp_kv_cache_interleave_size == 1
@@ -522,7 +534,7 @@ def test_visible_device_id_to_physical_device_id():
         CUDAGraphMode.NONE,
     ],
 )
-def test_setup_compile_backend_scopes_kda_splitting_to_piecewise(mode):
+def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
     compilation_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
         cudagraph_mode=mode,
@@ -548,6 +560,7 @@ def test_setup_compile_backend_scopes_kda_splitting_to_piecewise(mode):
     assert "vllm::glm5next_kda_forward" not in compilation_config.splitting_ops
     expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
     assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
+    assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 

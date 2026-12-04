@@ -29,7 +29,9 @@ def test_single_bank_reuses_staging_and_waits_once_per_batch(monkeypatch, window
     monkeypatch.setattr(torch.npu, "synchronize", sync)
     monkeypatch.setattr(torch.npu, "stream", stream)
     monkeypatch.setattr(torch.npu, "Event", event)
-    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.staging.global_te.register_buffer") as register:
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine.global_te.register_buffer"
+    ) as register:
         assert reader.batch_transfer_sync_read("peer", [host.data_ptr()], [0xA00000], [host.nbytes], "r") == 0
     consumed = 0
     expected_reads, expected_copies = [], []
@@ -113,7 +115,9 @@ def test_multibank_waits_before_reuse_and_drains_on_own_stream(monkeypatch, bank
         return 0
 
     reader.engine.batch_transfer_sync_read.side_effect = read
-    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.staging.global_te.register_buffer") as register:
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine.global_te.register_buffer"
+    ) as register:
         assert reader.batch_transfer_sync_read("peer", [host.data_ptr()], [0xA00000], [host.nbytes], "r") == 0
     # Fresh banks start without waiting; reuse waits first; final drain visits every bank.
     assert trace == order
