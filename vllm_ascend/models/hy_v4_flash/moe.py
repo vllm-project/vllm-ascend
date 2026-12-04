@@ -14,16 +14,10 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_decode_batch
+from .attention_ops import is_decode_batch, is_prefill_batch
 from .config import uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64
-
-
-def rounded_moe_add_rms_norm(shared, routed, norm):
-    """Keep the BF16 expert-sum boundary before the native RMSNorm."""
-    combined = shared + routed
-    return torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
 
 
 class _RouterWeightPreparation:
@@ -48,8 +42,9 @@ class _AscendFlashRouterLinearMethod(_RouterWeightPreparation, AscendUnquantized
 
 class FlashGateLinear(GateLinear):
     metadata_layer_name: str | None = None
+    mixed_serving = False
 
-    def enable_prefill_router(self):
+    def enable_prefill_router(self, *, mixed_serving: bool = False):
         method = type(self.quant_method)
         if method is UnquantizedLinearMethod:
             self.quant_method = _FlashRouterLinearMethod()
@@ -57,6 +52,7 @@ class FlashGateLinear(GateLinear):
             self.quant_method = _AscendFlashRouterLinearMethod()
         else:
             return
+        self.mixed_serving = mixed_serving
         self.register_buffer("prefill_router_weight", None, persistent=False)
 
     def forward(self, x: torch.Tensor):
@@ -64,17 +60,21 @@ class FlashGateLinear(GateLinear):
         weight = getattr(self, "prefill_router_weight", None)
         if (
             weight is not None
-            and batch is not None
-            and batch.prefill_reqs
-            and all(batch.prefill_reqs)
             and x.ndim == 2
-            and x.shape[0] >= 128
+            and (
+                batch is not None and any(batch.prefill_reqs)
+                if self.mixed_serving
+                else is_prefill_batch(batch) and x.shape[0] >= 128
+            )
             and x.dtype == torch.bfloat16
             and x.device.type == "npu"
             and weight.device == x.device
             and self.bias is None
             and self.out_dtype == torch.float32
         ):
+            # The FP32 router GEMM on Ascend 950 can round the same input
+            # differently at different packed rows. BF16 checkpoint weights
+            # and activations can use the BF16 GEMM with FP32 output directly.
             return torch.mm(x, weight.t(), out_dtype=torch.float32), None
         if batch is None or len(batch.precise_decode_reqs) < 2 or not all(batch.precise_decode_reqs):
             return super().forward(x)
@@ -104,15 +104,10 @@ class AscendFlashMoE(HYV4FlashMoE):
             params_dtype=torch.float32,
             prefix=f"{prefix}.gate",
         )
-        if self.combine_output_norm is not None and is_950():
-            self.experts.hy4_decode_return_pair = self.combine_output_norm.weight.numel()
-        if (
-            uses_prefill_ops(vllm_config)
-            and vllm_config.model_config.enforce_eager
-            and is_950()
-            and not envs.VLLM_BATCH_INVARIANT
-        ):
-            self.gate.enable_prefill_router()
+        mixed_serving = vllm_config.kv_transfer_config is None
+        eager_producer = uses_prefill_ops(vllm_config) and vllm_config.model_config.enforce_eager
+        if (mixed_serving or eager_producer) and is_950() and not envs.VLLM_BATCH_INVARIANT:
+            self.gate.enable_prefill_router(mixed_serving=mixed_serving)
 
     def forward(self, hidden_states):
         if (
@@ -124,8 +119,11 @@ class AscendFlashMoE(HYV4FlashMoE):
         original_shape = hidden_states.shape
         flat = hidden_states.reshape(-1, original_shape[-1])
         router_logits, _ = self.gate(flat)
-        shared, routed = self.experts(hidden_states=flat, router_logits=router_logits)
-        result = rounded_moe_add_rms_norm(shared, routed, self.combine_output_norm)
+        # The runner combines the expert branches and performs any required TP
+        # reduction before normalization. Keep the BF16 expert-sum boundary.
+        combined = self.experts(hidden_states=flat, router_logits=router_logits)
+        norm = self.combine_output_norm
+        result = torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
         return result.view(original_shape)
 
 

@@ -327,13 +327,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         else:
             shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
 
-        if getattr(self, "hy4_decode_return_pair", 0):
-            from vllm_ascend.models.hy_v4_flash.attention_metadata import get_flash_attention_metadata
-            from vllm_ascend.models.hy_v4_flash.attention_ops import is_decode_batch
-
-            if is_decode_batch(get_flash_attention_metadata()):
-                return shared_output, self.apply_routed_output_transform(fused_output)
-
         # A native transform may accumulate the shared output in its epilogue.
         if shared_output is not None and getattr(self.routed_output_transform, "accumulates_residual", False):
             result = self.apply_routed_output_transform(fused_output, residual=shared_output)

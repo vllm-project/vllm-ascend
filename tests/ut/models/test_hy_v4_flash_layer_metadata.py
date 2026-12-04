@@ -179,6 +179,25 @@ def test_model_binds_each_module_to_owner_and_head_to_last_layer():
     assert head.metadata_layer_name == layers[-1].self_attn.layer_name
 
 
+def test_moe_normalizes_runner_output_for_its_own_decode_batch(layer_context, monkeypatch):
+    layer = moe.AscendFlashMoE.__new__(moe.AscendFlashMoE)
+    torch.nn.Module.__init__(layer)
+    layer.metadata_layer_name = "layers.8.attn"
+    weight = torch.ones(4)
+    layer.combine_output_norm = SimpleNamespace(weight=weight, variance_epsilon=1e-5)
+    hidden = torch.arange(8).view(1, 2, 4).float()
+    flat = hidden.view(2, 4)
+    layer.gate = lambda x: (x, None)
+    combined = flat + 3
+    layer.experts = Mock(return_value=combined)
+    native_norm = Mock(return_value=(combined + 1, None))
+    monkeypatch.setattr(moe, "is_950", lambda: True)
+    monkeypatch.setattr(moe.torch_npu, "npu_rms_norm", native_norm)
+    torch.testing.assert_close(layer(hidden), hidden + 4)
+    assert set(layer.experts.call_args.kwargs) == {"hidden_states", "router_logits"}
+    native_norm.assert_called_once_with(combined, weight, 1e-5)
+
+
 def test_short_graph_checks_all_sparse_groups_and_ignores_other_layers():
     from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
 
