@@ -590,19 +590,21 @@ class RuntimeGuardRareMixin:
             self._drop_rare_feed_entries(entries, reason="queue full")
 
     def _make_coalesced_feed_job(self, entries: list[_RareFeedEntry]):
-        """Job body: one merged D2H, array-build per wave, ONE detector feed."""
+        """Job body: D2H + array-build per wave, then ONE detector feed."""
 
         def _finish_feed_coalesced(entries=entries) -> None:
             arrays = []
             try:
-                try:
-                    slices = self._copy_coalesced_batches_to_host(entries)
-                except Exception:
-                    logger.exception("[runtime_guard: rare_chars] coalesced D2H failed")
-                    slices = []
-                for entry, cpu, cpu_tok in slices:
-                    if entry.n_req <= 0:
+                for entry in entries:
+                    try:
+                        copied = self._copy_rare_batch_to_host(entry.batch)
+                    except Exception:
+                        logger.exception("[runtime_guard: rare_chars] coalesced D2H failed")
+                        copied = None
+                    entry.batch = None
+                    if copied is None or entry.n_req <= 0:
                         continue
+                    cpu, cpu_tok = copied
                     try:
                         arrays.append(
                             self._build_rare_feed_arrays(
@@ -632,102 +634,6 @@ class RuntimeGuardRareMixin:
                     self._reap_finished_requests()
 
         return _finish_feed_coalesced
-
-    def _copy_coalesced_batches_to_host(
-        self, entries: list[_RareFeedEntry]
-    ) -> list[tuple[_RareFeedEntry, Any, Any | None]]:
-        """One pinned allocation + ONE copy event for every buffered wave.
-
-        P12: the per-wave path issued one pinned ``torch.empty``, one copy
-        event, one ``wait_stream``/record/synchronize per wave on the output
-        copy stream (132 per benchmark round). The flush batches all K waves'
-        device tensors into a single contiguous pinned buffer with a single
-        copy event, and hands each wave a slice view — same bytes, 1/K of the
-        stream interactions. Collect events are all stale by flush time, so
-        waiting them is cheap. Entries whose batch has no data are synced and
-        skipped. Batches are consumed (``entry.batch = None``) once copied.
-        """
-        import torch
-        from vllm.v1.worker.gpu.async_utils import stream as copy_stream_ctx
-
-        def _tok_ok(batch: Any, rows: int) -> bool:
-            tok = batch.device_token_ids
-            return (
-                isinstance(tok, torch.Tensor)
-                and int(tok.shape[0]) >= rows
-            )
-
-        live: list[tuple[_RareFeedEntry, Any, int]] = []
-        total_rows = 0
-        tok_rows = 0
-        for entry in entries:
-            batch = entry.batch
-            if batch is None:
-                continue
-            if batch.ready_event is not None:
-                batch.ready_event.synchronize()
-            packed = batch.device_logprobs
-            if packed is None or entry.n_req <= 0 or int(getattr(packed, "shape", (0,))[0]) <= 0:
-                entry.batch = None
-                continue
-            rows = int(packed.shape[0])
-            live.append((entry, batch, rows))
-            total_rows += rows
-            if _tok_ok(batch, rows):
-                tok_rows += rows
-        if not live:
-            return []
-
-        first_packed = live[0][1].device_logprobs
-        buf_shape = (total_rows,) + tuple(first_packed.shape[1:])
-        cpu = torch.empty(buf_shape, dtype=torch.float32, device="cpu", pin_memory=True)
-        cpu_tok = (
-            torch.empty((tok_rows,), dtype=torch.int64, device="cpu", pin_memory=True)
-            if tok_rows > 0
-            else None
-        )
-        runner = self.runner
-        copy_stream = getattr(runner, "output_copy_stream", None)
-        main_stream = getattr(runner, "main_stream", None)
-
-        def _emit() -> list[tuple[_RareFeedEntry, Any, Any | None]]:
-            out: list[tuple[_RareFeedEntry, Any, Any | None]] = []
-            off = 0
-            tok_off = 0
-            for entry, batch, rows in live:
-                tok_slice = None
-                if cpu_tok is not None and _tok_ok(batch, rows):
-                    tok_slice = cpu_tok[tok_off : tok_off + rows]
-                    tok_off += rows
-                out.append((entry, cpu[off : off + rows], tok_slice))
-                off += rows
-                entry.batch = None
-            return out
-
-        if copy_stream is None or main_stream is None:
-            off = 0
-            tok_off = 0
-            for entry, batch, rows in live:
-                cpu[off : off + rows].copy_(batch.device_logprobs)
-                if cpu_tok is not None and _tok_ok(batch, rows):
-                    cpu_tok[tok_off : tok_off + rows].copy_(batch.device_token_ids)
-                    tok_off += rows
-                off += rows
-            return _emit()
-
-        copy_ev = torch.cuda.Event(blocking=True)
-        with copy_stream_ctx(copy_stream, main_stream):
-            off = 0
-            tok_off = 0
-            for entry, batch, rows in live:
-                cpu[off : off + rows].copy_(batch.device_logprobs, non_blocking=True)
-                if cpu_tok is not None and _tok_ok(batch, rows):
-                    cpu_tok[tok_off : tok_off + rows].copy_(batch.device_token_ids, non_blocking=True)
-                    tok_off += rows
-                off += rows
-            copy_ev.record(copy_stream)
-        copy_ev.synchronize()
-        return _emit()
 
     def _build_rare_feed_arrays(
         self,
