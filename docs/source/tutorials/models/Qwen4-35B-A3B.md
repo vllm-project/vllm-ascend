@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B
+# Qwen4-35B-A3B (Experimental)
 
 ## 1 Introduction
 
@@ -11,6 +11,8 @@
 Qwen4-35B-A3B is a multimodal Mixture-of-Experts (MoE) model in the Qwen4 series. Its language model combines Gated DeltaNet (GDN) and Qwen Sparse Attention (QSA), gated residual connections, Position Learning Enhancement (PLE), and a native Multi-Token Prediction (MTP) head, supporting a native 1,048,576-token context window.
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated and PD separation deployment.
+
+`Qwen4-35B-A3B` is currently provided as an initial 0-day experimental adaptation for evaluation and validation rather than a production support commitment. Use the dedicated Qwen4 0-day container image or a `main`-based runtime that includes the `qwen4` tokenizer/parsers and `vllm_ascend` compilation extensions.
 
 !!! warning
 
@@ -29,7 +31,7 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 | `Qwen4-35B-A3B-w4a8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) |
 | `Qwen4-35B-A3B-w4a8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp) |
 
-The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD roles must load the same checkpoint.
+The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
 
 ## 4 Installation
 
@@ -41,7 +43,7 @@ Select the image for your target hardware.
 
 !!! note
 
-    Run Docker on the host. `IMAGE` selects the image; `NAME` is the container name used by `docker exec`. Image versions follow the documentation release; replace the version template when copying raw Markdown.
+    Run Docker on the host. `IMAGE` selects the image; `NAME` is the container name used by `docker exec`. Image versions follow the documentation release; for 0-day testing before a regular release cut, replace `IMAGE` with the published Qwen4 0-day image tag for your hardware (older release images such as `v0.32.0` do not register the `qwen4` parsers).
 
 === "A2 series"
 
@@ -87,6 +89,7 @@ Select the image for your target hardware.
     export NAME=vllm-ascend
 
     docker run --rm \
+      --privileged \
       -e ASCEND_VISIBLE_DEVICES=0-7 \
       --name $NAME \
       --net=host \
@@ -120,7 +123,7 @@ Initialize the CANN and ATB environments in the serving shell as described in th
 Qwen4-35B-A3B uses `cann_ops_transformer` and `vllm_ascend.ops.gbsa` for QSA indexing and block-sparse attention. After installing the CANN ops package for your device and initializing the CANN and ATB environments, run this check in the same shell you will use to start `vllm serve` (inside the serving container for Docker installations):
 
 ```bash
-python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic_block_sparse_attention; print('QSA/GBSA operators are ready')"
+python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic_block_sparse_attention; print('QSA/GBSA Python modules imported')"
 ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
@@ -256,7 +259,7 @@ Before starting:
         --mamba-ssm-cache-dtype bfloat16 \
         --max-model-len 131072 \
         --max-num-seqs 8 \
-        --max-num-batched-tokens 4096 \
+        --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --engram-config '{"cpu_offload":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -606,7 +609,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | API port | 8111 | 8112 |
     | Master port | 29612 | 29613 |
     | Mooncake role / KV port | `kv_producer` / 32000 | `kv_consumer` / 32100 |
-    | Maximum context / sequences / batched tokens | 1010000 / 8 / 4096 | 1010000 / 8 / 4096 |
+    | Maximum context / sequences / batched tokens | 1010000 / 8 / 8192 | 1010000 / 8 / 8192 |
 
     Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`. Set `local_ip` to the serving host address and `<HIXL_LOCAL_COMM_RES_PATH>` to the local HIXL communication resource directory (when using physical devices `2` and `3` as shown below, confirm that `ub_endpoint_npu_2.json` and `ub_endpoint_npu_3.json` are readable under `<HIXL_LOCAL_COMM_RES_PATH>`). Provide sufficient host memory for Engram CPU offload.
 
@@ -644,7 +647,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --mamba-ssm-cache-dtype bfloat16 \
         --max-model-len 1010000 \
         --max-num-seqs 8 \
-        --max-num-batched-tokens 4096 \
+        --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --engram-config '{"cpu_offload":true}' \
         --enforce-eager \
@@ -685,7 +688,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --mamba-ssm-cache-dtype bfloat16 \
         --max-model-len 1010000 \
         --max-num-seqs 8 \
-        --max-num-batched-tokens 4096 \
+        --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --engram-config '{"cpu_offload":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -859,13 +862,13 @@ Use the configuration for your hardware. The table summarizes the deployment con
 | --- | --- | --- | --- | --- | --- | --- |
 | A2 series | Colocated | 0–1 | 2 × 1 × 1 | 1048576 | 32 | 4096 |
 | A3 series | Colocated | 0–7 | 8 × 1 × 1 | 131072 | 8 | 4096 |
-| 950DT products | Colocated | 2 | 1 × 1 × 1 | 131072 | 8 | 4096 |
+| 950DT products | Colocated | 2 | 1 × 1 × 1 | 131072 | 8 | 8192 |
 | A2 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A2 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A3 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A3 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
-| 950DT products | Prefill (basic PD) | 2 | 1 × 1 × 1 | 1010000 | 8 | 4096 |
-| 950DT products | Decode (basic PD) | 3 | 1 × 1 × 1 | 1010000 | 8 | 4096 |
+| 950DT products | Prefill (basic PD) | 2 | 1 × 1 × 1 | 1010000 | 8 | 8192 |
+| 950DT products | Decode (basic PD) | 3 | 1 × 1 × 1 | 1010000 | 8 | 8192 |
 
 ### 9.2 Tuning Guidelines
 
