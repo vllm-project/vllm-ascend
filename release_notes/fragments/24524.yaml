@@ -20,7 +20,9 @@ entries:
       KV intermediates. Dedicated eager Prefill selects fused input preparation
       and W4A8_MXFP routed-expert activation quantization for eligible batches.
       It shares compatible Q/KV projection inputs, widens native C8 attention
-      head groups and reuses repeated Engram rows on mapped BF16 weights.
+      head groups and reuses repeated Engram rows on mapped BF16 and groupwise
+      INT8 tables. CPU-offloaded INT8 Engram weights on eligible Prefill
+      instances are read and dequantized directly on the NPU.
       Eligible DP Prefill ranks select experts before gathering routing data.
       Eligible eager TP1 Prefill overlaps index and output-gate projections
       with attention work and uses fused iHC boundaries and wider attention
