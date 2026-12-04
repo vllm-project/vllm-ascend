@@ -18,7 +18,6 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import import_module
-from inspect import signature
 from pathlib import Path
 
 import torch
@@ -61,9 +60,7 @@ _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
 
 @lru_cache(maxsize=1)
 def _supports_native_2d_recurrent_indices() -> bool:
-    """Require the selected FLA provider's explicit V2 contract, not just fusion."""
-    if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
-        return False
+    """Require the selected FLA provider's V2 state-index contract."""
     try:
         from fla_npu.ops import ascendc
 
@@ -88,8 +85,7 @@ def _supports_native_2d_recurrent_indices() -> bool:
         if resolver is None:
             return False
         op = resolver("npu_recurrent_gated_delta_rule")
-        required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
-        return callable(op) and required.issubset(signature(op).parameters)
+        return callable(op)
     except (ImportError, AttributeError, RuntimeError, TypeError, ValueError, OSError, KeyError, IndexError):
         # Older or unrecognized providers must not receive a 2-D tensor.
         return False

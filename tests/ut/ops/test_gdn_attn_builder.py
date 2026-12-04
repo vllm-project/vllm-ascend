@@ -1637,9 +1637,9 @@ def test_static_trimmed_drafts_preserve_accepted_state(
         "no_manifest",
         "invalid_manifest",
         "legacy_abi",
-        "old_signature",
+        "no_fusion_signature",
+        "missing_launcher",
         "load",
-        "hardware",
         "unknown_provider",
     ],
 )
@@ -1666,9 +1666,14 @@ def test_native_2d_capability_requires_selected_provider_v2_contract(tmp_path, m
             "invalid" if failure == "invalid_manifest" else json.dumps(manifest), encoding="utf-8"
         )
     public = Mock(__module__="overlay.ops.ascendc" if failure != "unknown_provider" else "unknown")
+    launcher = op
+    if failure == "no_fusion_signature":
+        launcher = lambda: None
+    elif failure == "missing_launcher":
+        launcher = None
     provider = SimpleNamespace(
         __file__=None if failure == "no_module_file" else str(tmp_path / "ops" / "ascendc" / "__init__.py"),
-        _get_direct_op=Mock(return_value=(lambda: None) if failure == "old_signature" else op),
+        _get_direct_op=Mock(return_value=launcher),
     )
     if failure == "load":
         provider._get_direct_op.side_effect = RuntimeError("unavailable launcher")
@@ -1680,13 +1685,14 @@ def test_native_2d_capability_requires_selected_provider_v2_contract(tmp_path, m
     monkeypatch.setattr(
         ascend_gdn_attn_builder,
         "get_current_hardware_profile",
-        lambda: SimpleNamespace(supports=lambda _: failure != "hardware"),
+        Mock(side_effect=AssertionError("fusion capability must not gate 2-D indices")),
     )
     probe = ascend_gdn_attn_builder._supports_native_2d_recurrent_indices
     probe.cache_clear()
     try:
-        assert probe() is (failure is None)
-        assert probe() is (failure is None)
+        expected = failure in (None, "no_fusion_signature")
+        assert probe() is expected
+        assert probe() is expected
         if failure is None:
             imported.assert_called_once_with("overlay.ops.ascendc")
             provider._get_direct_op.assert_called_once_with("npu_recurrent_gated_delta_rule")
