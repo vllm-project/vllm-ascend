@@ -37,7 +37,7 @@ def _get_cann_candidate_qli_ops():
     try:
         cann_ops = import_module("cann_ops_transformer.ops")
     except ModuleNotFoundError as exc:
-        if exc.name != "cann_ops_transformer":
+        if exc.name not in ("cann_ops_transformer", "cann_ops_transformer.ops"):
             raise
         return None
 
