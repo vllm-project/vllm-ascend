@@ -1,5 +1,0 @@
-pr: 24448
-entries:
-  - category: bugfix
-    text: >-
-      Fixes a sequence classification accuracy regression for Qwen2.5 models using the Transformers backend on Ascend.
