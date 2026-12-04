@@ -9,7 +9,7 @@ Injection tensors in this class are final weights, unlike upstream logits.
 
 import torch
 from vllm.logger import logger
-from vllm.model_executor.utils import refill_derived
+from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
@@ -27,6 +27,20 @@ class AscendTextGatedResidual(GatedResidual):
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
         self._textgr_gamma = None
+        self._legacy_pad_size = 0
+        pad_size = getattr(self, "pad_size", 0)
+        if self.use_combine and pad_size and not getattr(self.input_mix_weight_down_block_inject, "padding_size", 0):
+            # vLLM <= 0.34.0 (before PR #66784) appends pad_size to output_sizes,
+            # registering a nonexistent shard 2 and counting padding rows in reload.
+            down = self.input_mix_weight_down_block_inject
+            self._legacy_pad_size = pad_size
+            down.shard_ids = (0, 1)
+            set_weight_attrs(
+                down.weight,
+                {"weight_loader_numel": down.weight[:-pad_size].numel()},
+            )
+            if down.weight.device.type != "meta":
+                down.weight.data[-pad_size:].zero_()
         # Must be set before Linear post-load processing; the vendor ABI
         # consumes ND weights, not linear-layer NZ storage.
         if self._textgr_enabled:
@@ -36,6 +50,11 @@ class AscendTextGatedResidual(GatedResidual):
 
     def prepare_textgr_weights(self) -> None:
         """Refresh the derived FP32 norm affine after checkpoint loading or reload."""
+        legacy_pad_size = getattr(self, "_legacy_pad_size", 0)
+        if legacy_pad_size and self.use_combine:
+            down_weight = self.input_mix_weight_down_block_inject.weight
+            if down_weight.device.type != "meta":
+                down_weight.data[-legacy_pad_size:].zero_()
         if not getattr(self, "_textgr_enabled", True):
             return
 
