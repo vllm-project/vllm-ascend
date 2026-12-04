@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend, AscendGDNHostMetadataBackend
 from vllm_ascend.ops.triton.mamba.cached_decode import materialize_cached_gdn_decode
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
@@ -122,36 +123,15 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
     graph_reqs, width = 4, 4
     legacy_spec_fields = {"num_speculative_blocks": 3} if vllm_version_is("0.34.0") else {}
     spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), **legacy_spec_fields)
-    config = SimpleNamespace(
+    config = _make_vllm_config(
+        max_model_len=1024,
+        max_num_batched_tokens=1024,
+        num_heads=8,
         num_speculative_tokens=3,
-        additional_config=None,
-        model_config=SimpleNamespace(
-            max_model_len=1024,
-            hf_text_config=SimpleNamespace(model_type="qwen3_5", linear_attn_config={"num_heads": 8}),
-            get_num_attention_heads=lambda _parallel_config: 8,
-        ),
-        cache_config=SimpleNamespace(
-            mamba_cache_mode=mode,
-            enable_prefix_caching=mode == "align",
-            use_replayssm=False,
-        ),
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-            max_cudagraph_capture_size=None,
-            static_forward_context={},
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=16, max_num_batched_tokens=1024),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
-        speculative_config=SimpleNamespace(
-            num_speculative_tokens=3,
-            max_num_new_slots_for_drafting=0,
-            parallel_drafting=False,
-            enable_adaptive_verification=False,
-            use_eagle_block_drop=lambda: False,
-        ),
-        num_hash_lookahead_tokens=0,
-        use_replayssm_trackers=False,
+        mamba_cache_mode=mode,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
+    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5", linear_attn_config={"num_heads": 8})
     builders = [backend.get_builder_cls()(spec, [f"layer{i}"], config, torch.device("npu")) for i in range(24)]
     table = torch.arange(graph_reqs * (width + 2), dtype=torch.int32, device="npu").view(graph_reqs, width + 2)
     group_tables = [table + i * 1000 for i in range(24)]
