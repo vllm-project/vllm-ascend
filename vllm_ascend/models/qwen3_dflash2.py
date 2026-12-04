@@ -7,9 +7,9 @@ from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -31,13 +31,8 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla
 from vllm_ascend.models.quarot_utils import align_draft_weights, resolve_rotation_path
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
-from vllm_ascend.ops.vocab_parallel_embedding import (
-    VocabParallelMode,
-    gather_lm_head_hidden_states,
-    gather_lm_head_outputs,
-)
-
-_MAX_EXACT_FP32_TOKEN_ID = 1 << 24
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.utils import lmhead_tp_pad_rows
 
 
 def _grouped_conv(
@@ -284,56 +279,6 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         return super().embed_input_ids(input_ids) * self.input_embedding_scale
 
 
-def _maybe_gather_lm_head_hidden_states(
-    hidden_states: torch.Tensor,
-    lm_head: nn.Module,
-    capacity: int,
-) -> torch.Tensor:
-    """Gather request rows only for fine-grained LM-head TP."""
-    if getattr(lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED:
-        return gather_lm_head_hidden_states(hidden_states, capacity)
-    return hidden_states
-
-
-def _gather_lm_head_candidates(
-    values: torch.Tensor,
-    ids: torch.Tensor,
-    lm_head: nn.Module,
-    num_rows: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Collect vocabulary-shard candidates and return each owner's global TopK."""
-    top_k = values.shape[-1]
-    parallel_mode = getattr(lm_head, "parallel_mode", VocabParallelMode.STANDARD)
-    if parallel_mode is VocabParallelMode.REPLICATED or (
-        parallel_mode is VocabParallelMode.STANDARD and get_tensor_model_parallel_world_size() == 1
-    ):
-        return values, ids
-    # Interleave scores and IDs for one exchange when FP32 preserves both.
-    # Larger IDs and FP64 scores retain their own dtype in separate exchanges.
-    packed = (
-        values.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and lm_head.num_embeddings_padded <= _MAX_EXACT_FP32_TOKEN_ID
-    )
-    # Packed scores and IDs complete this TP column's candidates in one exchange.
-    output_gather_group = getattr(lm_head, "output_gather_group", None)
-    if packed:
-        score_dtype = values.dtype
-        pairs = torch.stack((values.float(), ids.float()), dim=-1)
-        pairs = gather_lm_head_outputs(pairs, parallel_mode, output_gather_group)
-        values = pairs[..., 0].to(score_dtype)
-        ids = pairs[..., 1].to(torch.int64)
-    else:
-        values = gather_lm_head_outputs(values, parallel_mode, output_gather_group)
-        ids = gather_lm_head_outputs(ids, parallel_mode, output_gather_group)
-    if parallel_mode is VocabParallelMode.FINE_GRAINED:
-        values, ids = values[:num_rows], ids[:num_rows]
-    # Global TopK over the union of each resident vocabulary shard's TopK.
-    if values.shape[-1] > top_k:
-        values, selected = torch.topk(values, top_k, dim=-1)
-        ids = ids.gather(-1, selected)
-    return values, ids
-
-
 class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
     """DFlash2 decoder layer with a DeepSeek-style MLA draft attention.
 
@@ -461,6 +406,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
         self.final_logit_softcapping = softcap if softcap > 0 else None
+        # Candidates index the selector codebooks, which have the draft's
+        # vocabulary; the target's vocabulary can be larger.
+        self.candidate_logits_processor = LogitsProcessor(
+            min(vllm_config.model_config.get_vocab_size(), self.config.vocab_size),
+            scale=self.output_multiplier,
+            soft_cap=self.final_logit_softcapping,
+        )
         self.lmhead_tp_candidate_capacity = (
             vllm_config.scheduler_config.max_num_seqs * vllm_config.speculative_config.num_speculative_tokens
         )
@@ -485,22 +437,14 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):
             raise ValueError("DFlash2 requires an unquantized target LM head for candidate TopK.")
 
-        selector = self.model.candidate_selector
-        num_rows = hidden_states.shape[0]
-        hidden_states = _maybe_gather_lm_head_hidden_states(
-            hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity
-        )
-        logits = self.lm_head.quant_method.apply(self.lm_head, hidden_states, bias=None)
-        num_pad = self.lm_head.shard_indices.num_org_vocab_padding
-        if num_pad > 0:
-            logits[..., -num_pad:] = -float("inf")
-        values, ids = torch.topk(logits, selector.top_k, dim=-1)
-        ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
-
-        values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)
-
-        values = values.float() * self.output_multiplier
-        if self.final_logit_softcapping is not None:
-            cap = self.final_logit_softcapping
-            values = torch.tanh(values / cap) * cap
-        return ids, values
+        k = self.model.candidate_selector.top_k
+        if getattr(self.lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED:
+            num_rows = hidden_states.shape[0]
+            hidden_states = lmhead_tp_pad_rows(
+                hidden_states,
+                self.lmhead_tp_candidate_capacity,
+                "max_num_seqs * num_speculative_tokens",
+            )
+            ids, values = self.candidate_logits_processor.get_top_k_tokens(self.lm_head, hidden_states, k)
+            return ids[:num_rows], values[:num_rows]
+        return self.candidate_logits_processor.get_top_k_tokens(self.lm_head, hidden_states, k)
