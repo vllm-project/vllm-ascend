@@ -699,13 +699,24 @@ def _make_dsa_gate_projection(g_proj: nn.Module, group: GroupCoordinator, num_he
                 received = torch.empty_like(gate)
                 exchange = dist.all_to_all_single(received, gate, group=group.device_group, async_op=True)
 
-            def finish_gate() -> torch.Tensor:
-                exchange.wait()
+            assert exchange is not None
+            gate_ready = False
+
+            def finish_gate_raw() -> tuple[torch.Tensor, int, int]:
+                nonlocal gate_ready
+                if not gate_ready:
+                    exchange.wait()
+                    gate_ready = True
                 consumer = torch.npu.current_stream()
                 gate.record_stream(consumer)
                 received.record_stream(consumer)
-                return layout.restore_gate(received, capacity)
+                return received, capacity, layout.size
 
+            def finish_gate() -> torch.Tensor:
+                raw, capacity, _ = finish_gate_raw()
+                return layout.restore_gate(raw, capacity)
+
+            finish_gate.raw = finish_gate_raw  # type: ignore[attr-defined]
             return finish_gate
 
         return project_gate
