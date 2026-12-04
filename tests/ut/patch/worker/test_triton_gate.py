@@ -12,6 +12,43 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
+def load_model_registrations():
+    """Load production declarations, forbidding eager model-module imports."""
+    source = REPO_ROOT / "vllm_ascend/models/__init__.py"
+
+    def capture_import(name, *args, **kwargs):
+        if name == "vllm":
+            return SimpleNamespace(ModelRegistry=object())
+        assert not name.startswith("vllm_ascend"), f"Registration imported {name}"
+        return builtins.__import__(name, *args, **kwargs)
+
+    namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    return namespace
+
+
+def load_gate(triton_supported, registrations=None):
+    if registrations is None:
+        registrations = load_model_registrations()["MODEL_REGISTRATIONS"]
+    profile = SimpleNamespace(supports=lambda capability: triton_supported)
+    hardware = SimpleNamespace(
+        HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
+        get_current_hardware_profile=lambda: profile,
+    )
+    source = REPO_ROOT / "vllm_ascend/device/triton_gate.py"
+
+    def capture_import(name, *args, **kwargs):
+        if name == "vllm_ascend.device.hardware_profile":
+            return hardware
+        if name == "vllm_ascend.models":
+            return SimpleNamespace(MODEL_REGISTRATIONS=registrations)
+        return builtins.__import__(name, *args, **kwargs)
+
+    namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    return namespace
+
+
 @pytest.mark.parametrize("standard_patches", [False, True])
 @pytest.mark.parametrize("triton_supported", [False, True])
 def test_worker_patch_selection_and_order(standard_patches, triton_supported):
@@ -59,20 +96,7 @@ def test_worker_patch_selection_and_order(standard_patches, triton_supported):
 )
 @pytest.mark.parametrize("argument_type", [str, list, tuple])
 def test_model_level_gate_rejects_triton_only_architecture(monkeypatch, architecture, argument_type):
-    profile = SimpleNamespace(supports=lambda capability: False)
-    hardware = SimpleNamespace(
-        HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
-        get_current_hardware_profile=lambda: profile,
-    )
-    source = REPO_ROOT / "vllm_ascend/device/triton_gate.py"
-
-    def capture_import(name, *args, **kwargs):
-        if name == "vllm_ascend.device.hardware_profile":
-            return hardware
-        return builtins.__import__(name, *args, **kwargs)
-
-    namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
-    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    namespace = load_gate(False)
     config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture]))
 
     with pytest.raises(ValueError, match="requires Triton-Ascend"):
@@ -85,20 +109,7 @@ def test_model_level_gate_rejects_triton_only_architecture(monkeypatch, architec
 @pytest.mark.parametrize("architecture", ["LlamaForCausalLM", "DeepseekV4ForCausalLM"])
 @pytest.mark.parametrize("triton_supported", [False, True])
 def test_model_level_gate_allows_native_or_supported_architecture(monkeypatch, architecture, triton_supported):
-    profile = SimpleNamespace(supports=lambda capability: triton_supported)
-    hardware = SimpleNamespace(
-        HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
-        get_current_hardware_profile=lambda: profile,
-    )
-    source = REPO_ROOT / "vllm_ascend/device/triton_gate.py"
-
-    def capture_import(name, *args, **kwargs):
-        if name == "vllm_ascend.device.hardware_profile":
-            return hardware
-        return builtins.__import__(name, *args, **kwargs)
-
-    namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
-    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    namespace = load_gate(triton_supported)
     config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture]))
 
     namespace["validate_model_triton_compatibility"](config)
@@ -122,20 +133,7 @@ def test_cold_registry_gate_runs_before_lazy_model_import(triton_supported, regi
                     return info, architecture
             raise ValueError("No model could be inspected")
 
-    profile = SimpleNamespace(supports=lambda capability: triton_supported)
-    hardware = SimpleNamespace(
-        HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
-        get_current_hardware_profile=lambda: profile,
-    )
-    source = REPO_ROOT / "vllm_ascend/device/triton_gate.py"
-
-    def capture_import(name, *args, **kwargs):
-        if name == "vllm_ascend.device.hardware_profile":
-            return hardware
-        return builtins.__import__(name, *args, **kwargs)
-
-    namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
-    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    namespace = load_gate(triton_supported)
     registry = FakeRegistry()
     target = FakeRegistry if registry_as_class else registry
     namespace["install_model_registry_gate"](target)
@@ -170,20 +168,8 @@ def test_cold_registry_gate_runs_before_lazy_model_import(triton_supported, regi
 )
 def test_ordered_registry_gate_keeps_first_success(monkeypatch, architectures, selected, triton_supported):
     """Exercise real selection order without importing registered model modules."""
-    source = REPO_ROOT / "vllm_ascend/device/triton_gate.py"
     inspected = []
-    profile = SimpleNamespace(supports=lambda _: triton_supported)
-
-    def capture_import(name, *args, **kwargs):
-        if name == "vllm_ascend.device.hardware_profile":
-            return SimpleNamespace(
-                HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
-                get_current_hardware_profile=lambda: profile,
-            )
-        return builtins.__import__(name, *args, **kwargs)
-
-    namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
-    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    namespace = load_gate(triton_supported)
 
     class Registry:
         def _try_inspect_model_cls(self, architecture):
@@ -211,3 +197,85 @@ def test_ordered_registry_gate_keeps_first_success(monkeypatch, architectures, s
     namespace["validate_model_triton_compatibility"](config)
     with pytest.raises(ValueError, match="Upstream inspection failed"):
         registry.inspect_model_cls(["MissingModel"], config)
+
+
+@pytest.mark.parametrize("triton_supported", [False, True])
+def test_gate_reads_requirement_for_new_registration(triton_supported):
+    """A new marked model needs no change to a second architecture list."""
+    models = load_model_registrations()
+    registration = models["LazyModelRegistration"]
+    gate = load_gate(
+        triton_supported,
+        {
+            "NewTritonModel": registration("unimported.model:TritonModel", requires_triton=True),
+            "NewNativeModel": registration("unimported.model:NativeModel"),
+        },
+    )
+    validate = gate["validate_architectures_triton_compatibility"]
+    validate(["NewNativeModel", "MissingModel"])
+    if triton_supported:
+        validate("NewTritonModel")
+    else:
+        with pytest.raises(ValueError, match="requires Triton-Ascend.*NewTritonModel"):
+            validate("NewTritonModel")
+    # The old model name is not implicitly blocked by another architecture list.
+    validate("Qwen4ExpForCausalLM")
+
+
+def test_registration_passes_lazy_targets_in_declaration_order():
+    models = load_model_registrations()
+    declarations = models["MODEL_REGISTRATIONS"]
+    calls = []
+    registry = SimpleNamespace(register_model=lambda name, target: calls.append((name, target)))
+    gate_calls = []
+
+    def capture_import(name, *args, **kwargs):
+        assert name == "vllm_ascend.device.triton_gate"
+        return SimpleNamespace(install_model_registry_gate=lambda target: gate_calls.append(target))
+
+    models["ModelRegistry"] = registry
+    models["__builtins__"]["__import__"] = capture_import
+    models["register_model"]()
+
+    assert gate_calls == [registry]
+    assert calls == [(name, entry.model_path) for name, entry in declarations.items()]
+    assert all(isinstance(target, str) for _, target in calls)
+    with pytest.raises(TypeError):
+        declarations["NewModel"] = next(iter(declarations.values()))
+
+
+@pytest.mark.parametrize(
+    "architecture,registration",
+    list(load_model_registrations()["MODEL_REGISTRATIONS"].items()),
+)
+def test_every_registration_requirement_matches_pre_import_gate(architecture, registration):
+    gate = load_gate(False)
+    validate = gate["validate_architectures_triton_compatibility"]
+    if registration.requires_triton:
+        with pytest.raises(ValueError, match=rf"requires Triton-Ascend.*{architecture}"):
+            validate(architecture)
+    else:
+        validate(architecture)
+
+
+@pytest.mark.parametrize("triton_supported", [False, True])
+def test_gate_can_import_before_vllm_registry_initialization(triton_supported):
+    """Platform discovery must not eagerly initialize vLLM's model registry."""
+    imported = []
+    source = REPO_ROOT / "vllm_ascend/device/triton_gate.py"
+
+    def capture_import(name, *args, **kwargs):
+        imported.append(name)
+        if name == "vllm_ascend.device.hardware_profile":
+            return SimpleNamespace(
+                HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
+                get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda _: triton_supported),
+            )
+        assert not name.startswith(("vllm.", "vllm_ascend.models")), "Registry initialized during discovery"
+        return builtins.__import__(name, *args, **kwargs)
+
+    namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    if triton_supported:
+        namespace["validate_architectures_triton_compatibility"]("AnyModel")
+    assert "vllm_ascend.models" not in imported

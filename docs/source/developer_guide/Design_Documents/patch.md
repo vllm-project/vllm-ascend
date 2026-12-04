@@ -86,6 +86,10 @@ worker patch registration, custom-op registration, and kernel warmup. The worker
 bundle imports `patch_ascend_ops` before `patch_triton` on supported hardware
 because the latter overrides the causal-convolution implementation.
 
+Declare `requires_triton=True` beside the lazy target in
+`vllm_ascend.models.MODEL_REGISTRATIONS` for a model whose implementation
+requires Triton. Registration and the shared device gate read these import-free
+requirements from the same metadata; do not maintain a separate architecture list.
 Model registration also installs a gate on vLLM's per-candidate registry
 inspection. Unsupported Triton-only candidates are skipped before their model
 modules can be imported. The upstream registry still selects the first candidate
