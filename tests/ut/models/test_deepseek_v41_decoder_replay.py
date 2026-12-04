@@ -11,8 +11,35 @@ from vllm.config import CUDAGraphMode
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
-from vllm_ascend.models.deepseek_v41.decoder_replay_sp import SPReplayPlan
+from vllm_ascend.models.deepseek_v41.decoder_replay_state import build_replay_exchange_plans
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41LLMForCausalLM, DeepseekV41Model
+
+
+def _replay_test_layers(model):
+    cut = max(model.config.kv_source_layer_ids)
+    topology = model_mod.build_layer_plan(
+        SimpleNamespace(
+            num_hidden_layers=model.end_layer,
+            compress_ratios=[0] * cut + [1] * (model.end_layer - cut),
+            kv_source_layer_ids=[cut],
+            index_source_layer_ids=model.config.index_source_layer_ids,
+            candidate_source_layer_id=model.config.candidate_source_layer_id,
+            engram_layer_ids=[],
+            candidate_topk_blocks=1,
+            candidate_block_size=2,
+            index_topk=2,
+        )
+    )
+
+    layers = []
+    for role in topology.layers:
+        impl = SimpleNamespace(
+            swa_prefix=f"layer{role.layer_idx}.swa",
+            long_kv_source_prefix=f"layer{cut}.long" if role.has_long_context else None,
+            index_k_source_prefix=f"layer{cut}.index" if role.has_long_context else None,
+        )
+        layers.append(SimpleNamespace(self_attn=SimpleNamespace(topology=topology, v41_impl=impl)))
+    return layers
 
 
 @pytest.mark.parametrize(("pcp_size", "prefix_caching"), [(1, True), (2, True), (2, False)])
@@ -21,7 +48,13 @@ from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41LLMForCausalL
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size, pp_size, sequence_parallel):
     model = SimpleNamespace(
-        config=SimpleNamespace(kv_source_layer_ids=[0], sliding_window=2, engram_layer_ids=[]),
+        config=SimpleNamespace(
+            kv_source_layer_ids=[0],
+            index_source_layer_ids=[0],
+            candidate_source_layer_id=0,
+            sliding_window=2,
+            engram_layer_ids=[0],
+        ),
         end_layer=3,
         decoder_replay_start=3,
         use_sequence_parallel=sequence_parallel,
@@ -31,6 +64,7 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
         candidate_lengths_buffer=torch.zeros(8),
         topk_lengths_buffer=torch.zeros(8),
     )
+    model.layers = _replay_test_layers(model)
     config = SimpleNamespace(
         use_v2_model_runner=True,
         cache_config=SimpleNamespace(swa_bounded_replay=True, enable_prefix_caching=prefix_caching),
@@ -52,15 +86,27 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
         return
     assert replay is not None
     assert model.decoder_replay_start == 1
+    assert [id(buf) for buf in replay.row_buffers] == [
+        id(model.topk_indices_buffer),
+        id(model.candidate_indices_buffer),
+        id(model.candidate_lengths_buffer),
+        id(model.topk_lengths_buffer),
+    ]
 
 
 @pytest.mark.parametrize(
-    ("pcp_size", "adaptive", "enabled"),
-    [(1, False, True), (2, False, True), (1, True, False), (2, True, False)],
+    ("pcp_size", "adaptive"),
+    [(1, False), (2, False), (1, True)],
 )
-def test_sp_decoder_replay_requires_host_known_layout(pcp_size, adaptive, enabled):
+def test_sp_decoder_replay_supports_dspark(pcp_size, adaptive):
     model = SimpleNamespace(
-        config=SimpleNamespace(kv_source_layer_ids=[0], sliding_window=128, engram_layer_ids=[]),
+        config=SimpleNamespace(
+            kv_source_layer_ids=[0],
+            index_source_layer_ids=[0, 1],
+            candidate_source_layer_id=0,
+            sliding_window=128,
+            engram_layer_ids=[],
+        ),
         end_layer=3,
         use_sequence_parallel=True,
         _run_replay_layers=lambda *states: states,
@@ -69,6 +115,10 @@ def test_sp_decoder_replay_requires_host_known_layout(pcp_size, adaptive, enable
         candidate_lengths_buffer=torch.empty(8),
         topk_lengths_buffer=torch.empty(8),
     )
+    model.layers = _replay_test_layers(model)
+    cut = model.layers[0]
+    cut.write_kv = lambda *args: None
+    cut.self_attn.v41_impl = SimpleNamespace(swa_prefix="model.layers.0.self_attn.swa_cache")
     config = SimpleNamespace(
         cache_config=SimpleNamespace(swa_bounded_replay=True),
         parallel_config=SimpleNamespace(
@@ -84,9 +134,26 @@ def test_sp_decoder_replay_requires_host_known_layout(pcp_size, adaptive, enable
         lora_config=None,
     )
     replay = replay_mod.make_decoder_replay(model, config)
-    assert (replay is not None) == enabled
-    if enabled:
-        assert replay.sequence_parallel
+    assert replay is not None
+    assert replay.sequence_parallel
+    if pcp_size == 1:
+        assert model.decoder_replay_start == 0
+        assert replay.write_batch_kv is cut.write_kv
+        assert replay.first_swa_prefix == cut.self_attn.v41_impl.swa_prefix
+        assert replay.row_buffers == []
+    else:
+        assert model.decoder_replay_start == 1
+        assert replay.write_batch_kv is None
+        assert replay.pcp_tail_cache_names == {"layer1.swa", "layer2.swa", "layer0.long", "layer0.index"}
+        tail = model.layers[1].self_attn.topology.layers[1:]
+        assert replay.smla_compress_ratios == tuple(dict.fromkeys(role.compress_ratio for role in tail))
+        assert replay.indexer_compress_ratios == {role.compress_ratio for role in tail if role.is_index_source}
+        assert [id(buf) for buf in replay.row_buffers] == [
+            id(model.topk_indices_buffer),
+            id(model.candidate_indices_buffer),
+            id(model.candidate_lengths_buffer),
+            id(model.topk_lengths_buffer),
+        ]
 
 
 def test_packed_replay_compacts_sparse_lengths_with_indices(monkeypatch):
@@ -201,7 +268,7 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
     assert replay.write_batch_kv is cut_writer
     assert replay.first_swa_prefix == first_swa_prefix
     assert replay.first_swa_plan_ratios == (2,)
-    assert replay.smla_plan_ratios == (1,)
+    assert replay.smla_compress_ratios == (1,)
     assert replay.row_buffers == []
 
 
@@ -431,8 +498,8 @@ def test_compiled_entry_reads_each_replay_plan_and_peer_context(compiled_replay_
         case.replay.num_actual_rows = len(rows)
         case.replay.context_factory = decoder_context
         if case.model.use_sequence_parallel:
-            case.replay.sp_plan = SPReplayPlan.build(
-                np.array(offsets), np.array(kept), 6, len(rows), 1, 0, case.replay.rows
+            case.replay.exchange_plans = build_replay_exchange_plans(
+                np.array(offsets), np.insert(np.cumsum(kept), 0, 0), 6, len(rows), 1, 0, case.replay.rows, None
             )
             case.replay.sp_replay_positions = torch.tensor(rows)
             case.replay.sp_replay_input_ids = torch.tensor(rows)
@@ -451,7 +518,7 @@ def test_compiled_entry_reads_each_replay_plan_and_peer_context(compiled_replay_
     # local rows to compact. The same compiled prefix enters the custom op,
     # which resolves the current context rather than the warmup metadata.
     case.replay.rows = None
-    case.replay.sp_plan = None
+    case.replay.exchange_plans = ()
     case.replay.sp_replay_input_ids = None
     output, _ = case.forward()
     torch.testing.assert_close(output, case.embeddings * 24)

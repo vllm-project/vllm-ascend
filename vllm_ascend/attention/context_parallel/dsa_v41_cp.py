@@ -24,8 +24,14 @@ from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Metadata,
     AscendDSAV41MetadataBuilder,
 )
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, is_pcp_enabled, uses_pcp_sharded_layout
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, get_storage_block_size
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    apply_prefill_as_decode_mask,
+    has_requests_to_run_as_prefill,
+    is_pcp_enabled,
+    uses_pcp_sharded_layout,
+)
+from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
@@ -142,7 +148,9 @@ def build_v41_pcp_c2_metadata(
     """Use upstream segment ownership; send chunk ends and each request's ring tail."""
     query_lens = batch.num_scheduled_tokens[: batch.num_reqs]
     query_start_rows = batch.query_start_loc_np[: batch.num_reqs + 1]
-    is_prefilling = batch.is_prefilling_np[: batch.num_reqs]
+    is_prefilling = apply_prefill_as_decode_mask(
+        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+    )[: batch.num_reqs]
     manager = PCPManager.__new__(PCPManager)
     manager.pcp_world_size, manager.dcp_world_size = world, 1
     manager.shard_decode_requests = decode_sharded
@@ -226,16 +234,16 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     local_num_tokens_after_padding: int
     # Maps scheduler token order to the rank-major gathered layout.
     hidden_restore_idx: torch.Tensor
-    c2_metadata: V41PCPC2Metadata
+    c2_metadata: V41PCPC2Metadata | None
 
     @classmethod
     def from_local_metadata(
         cls,
         local: AscendDSAV41Metadata,
-        global_metadata: AscendDSAV41Metadata,
+        global_metadata: AscendDSAV41Metadata | None,
         local_num_tokens_after_padding: int,
         hidden_restore_idx: torch.Tensor,
-        c2_metadata: V41PCPC2Metadata,
+        c2_metadata: V41PCPC2Metadata | None,
     ) -> "AscendDSAV41PCPMetadata":
         values = {field.name: getattr(local, field.name) for field in fields(AscendDSAV41Metadata)}
         values["global_metadata"] = global_metadata
@@ -381,7 +389,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             slot_mapping=slots[:num_tokens].fill_(-1),
             flat_slot_mapping=self._flat_slot_mapping[:num_tokens].fill_(-1),
             compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
-            storage_block_size=get_storage_block_size(self.kv_cache_spec),
+            storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
             cache_kind=self._cache_kind,
@@ -457,6 +465,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build=False,
         num_actual_reqs: int | None = None,
+        *,
+        build_pcp_c2: bool = True,
         **kwargs: Any,
     ) -> AscendDSAV41Metadata:
         pcp_context = common_attn_metadata.pcp_context
@@ -490,7 +500,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             raise ValueError("V4.1 PCP metadata sharing requires matching batch signatures")
         mode = shared.get("mode")
         if mode is None:
-            has_prefill = bool(pcp_context.global_batch.is_prefilling_np.any())
+            has_prefill = has_requests_to_run_as_prefill(pcp_context.global_batch)
             mode = (has_prefill, has_prefill or self._is_decode_sharded)
             shared["mode"] = mode
         has_prefill, needs_global_metadata = mode
@@ -582,7 +592,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         if not needs_global_metadata:
             return local_metadata
         c2_metadata = shared.get("c2_metadata")
-        if c2_metadata is None:
+        if build_pcp_c2 and c2_metadata is None:
             batch = pcp_context.global_batch
             c2_metadata = build_v41_pcp_c2_metadata(
                 batch,
@@ -663,6 +673,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
 
         c2_metadata = local_metadata.swa.c2_metadata
+        assert c2_metadata is not None
         compressor = attn.compressor
         hidden_states_fp32 = hidden_states.float()
         kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)

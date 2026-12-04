@@ -11,7 +11,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu  # noqa: F401
 
-from vllm_ascend.models.deepseek_v41.decoder_replay_sp import SPReplayPlan
+from vllm_ascend.models.deepseek_v41.decoder_replay_layers import _exchange_replay_rows
+from vllm_ascend.models.deepseek_v41.decoder_replay_state import build_replay_exchange_plans
 
 
 def _hccl_replay_worker(rank, init_method):
@@ -32,7 +33,16 @@ def _hccl_replay_worker(rank, init_method):
                 [row for end, count in zip(offsets[1:], kept) for row in range(end - count, end)], dtype=torch.long
             )
             device_rows = torch.nn.functional.pad(rows, (0, compact_width * 2 - len(rows))).to(device)
-            plan = SPReplayPlan.build(offsets, np.array(kept), sum(lengths), compact_width * 2, 2, rank, device_rows)
+            (plan,) = build_replay_exchange_plans(
+                offsets,
+                np.insert(np.cumsum(kept), 0, 0),
+                sum(lengths),
+                compact_width * 2,
+                2,
+                rank,
+                device_rows,
+                dist.group.WORLD,
+            )
             compact_rows = rows[rank * compact_width : (rank + 1) * compact_width]
             local_rows = rows[(rows >= rank * original_width) & (rows < (rank + 1) * original_width)]
             local_rows -= rank * original_width
@@ -46,8 +56,8 @@ def _hccl_replay_worker(rank, init_method):
                 full_mix.view(torch.int32)[:, 1] = 0x7FC01234  # NaN payload
                 shard = slice(rank * original_width, (rank + 1) * original_width)
                 hidden, mix = full_hidden[shard].to(device), full_mix[shard].to(device)
-                compact_hidden, compact_mix = plan.compact(hidden, mix, dist.group.WORLD)
-                restored_hidden, restored_mix = plan.restore(compact_hidden, compact_mix, dist.group.WORLD)
+                compact_hidden, compact_mix = _exchange_replay_rows(plan, [hidden, mix])
+                restored_hidden, restored_mix = _exchange_replay_rows(plan, [compact_hidden, compact_mix], reverse=True)
                 for compact, restored, full, source in (
                     (compact_hidden, restored_hidden, full_hidden, hidden),
                     (compact_mix, restored_mix, full_mix, mix),
