@@ -128,6 +128,45 @@ def test_missing_weights_are_not_cached():
     assert not hasattr(layer, backend._SUPPORTED_ATTR)
 
 
+def test_placement_change_invalidates_the_cached_decision():
+    """动态 EPLB 在判定之后改写专家映射时，缓存必须失效。
+
+    A dynamic-EPLB rewrite after the decision must invalidate the cache: the kernel maps
+    ids linearly, so serving a re-placed layer would read the wrong experts.
+    """
+    layer = _layer()
+    assert backend.is_supported_layer(layer) is True
+    assert getattr(layer, backend._SUPPORTED_ATTR) is True
+
+    # 把映射换成非线性的（模拟运行时重排）。/ Swap in a non-linear map at runtime.
+    layer.ascend_expert_map = _round_robin_map(3)
+
+    assert backend.is_supported_layer(layer) is False
+    assert layer._deep_gemm_supported is False
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda layer: setattr(layer, "ascend_expert_map", _round_robin_map(3)),
+        lambda layer: setattr(layer, "n_physical_experts", 384),
+        lambda layer: setattr(layer, "n_redundant_experts", 8),
+        lambda layer: setattr(layer, "num_local_physical_experts", 48),
+        lambda layer: setattr(layer, "global_redundant_expert_num", 8),
+    ],
+)
+def test_placement_fingerprint_tracks_placement(mutate):
+    """指纹对专家映射身份与物理专家计数敏感，且不触碰 device。
+
+    The fingerprint tracks the map identity and the physical-expert counters, without
+    touching the device.
+    """
+    layer = _layer()
+    before = backend._placement_fingerprint(layer)
+    mutate(layer)
+    assert backend._placement_fingerprint(layer) != before
+
+
 _OK = dict(
     enabled=True,
     fused_mc2=1,

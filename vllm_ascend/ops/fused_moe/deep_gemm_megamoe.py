@@ -39,6 +39,8 @@ MAX_DECODE_TOKENS = 4096
 _WEIGHTS_ATTR = "_deep_gemm_mega_moe_weights"
 _LAYOUT_ATTR = "mega_moe_expert_layout"
 _SUPPORTED_ATTR = "_deep_gemm_supported"
+# 判定依据的专家放置指纹，随缓存一起保存。/ Placement fingerprint stored with the cache.
+_PLACEMENT_FP_ATTR = "_deep_gemm_placement_fingerprint"
 
 # 每个几何一个共享 buffer：多加一个就多一个 HCCL 通信域。
 # One shared buffer per geometry: each extra buffer costs one more HCCL communicator.
@@ -222,6 +224,29 @@ def _linear_placement(layer) -> bool:
         return False
 
 
+def _placement_fingerprint(layer) -> tuple:
+    """专家放置的"代际指纹"：只用 Python 侧可免费读取的事实，不触发 device 同步。
+
+    ``ascend_expert_map`` 是注册 buffer，EPLB 重排会换掉它或改写内容，而缓存的放置
+    判定不会自己失效。指纹在每次 ``apply()`` 里比对，一旦变化就报错而不是读错权重。
+
+    A generation fingerprint of the expert placement, built only from facts that cost
+    nothing to read on the host.  ``ascend_expert_map`` is a registered buffer, and an
+    EPLB rebalance replaces or rewrites it without invalidating a cached decision, so
+    ``apply()`` compares this fingerprint every step and raises instead of reading the
+    wrong experts.
+    """
+    expert_map = getattr(layer, "ascend_expert_map", None)
+    return (
+        id(expert_map),
+        int(getattr(layer, "global_redundant_expert_num", 0) or 0),
+        int(getattr(layer, "n_physical_experts", 0) or 0),
+        int(getattr(layer, "n_redundant_experts", 0) or 0),
+        int(getattr(layer, "num_local_physical_experts", 0) or 0),
+        id(getattr(layer, "_static_logical_to_local_slot", None)),
+    )
+
+
 def _weight_shape_ok(weight, scale, layout: ExpertLayout | None) -> bool:
     """只校验形状与 scale 契约，不解释模型语义。/ Check shapes, not model semantics."""
     if layout is None or not _validate_layout(layout):
@@ -245,10 +270,11 @@ def is_supported_layer(layer) -> bool:
     if getattr(layer, _WEIGHTS_ATTR, None) is not None:
         return True
     # 结果缓存在 layer 上：该判断在 forward 热路径里每步都会调用，而几何与专家映射不变。
-    # Cached on the layer: this is called every step from the forward hot path while
-    # the geometry and the expert map do not change.
+    # 缓存只在"放置指纹"未变时有效，否则重新判定（动态 EPLB 会改写专家映射）。
+    # Cached on the layer, valid only while the placement fingerprint is unchanged:
+    # dynamic EPLB rewrites the expert map, which must force a re-check.
     cached = getattr(layer, _SUPPORTED_ATTR, None)
-    if cached is not None:
+    if cached is not None and getattr(layer, _PLACEMENT_FP_ATTR, None) == _placement_fingerprint(layer):
         return cached
     weight = getattr(layer, "w13_weight", None)
     if weight is None:
@@ -260,6 +286,9 @@ def is_supported_layer(layer) -> bool:
     if supported:
         supported = _linear_placement(layer)
     setattr(layer, _SUPPORTED_ATTR, supported)
+    # 连同判定依据的放置指纹一起缓存，放置变了下一次就会重新判定。
+    # Cache the placement fingerprint with the decision so a placement change re-checks.
+    setattr(layer, _PLACEMENT_FP_ATTR, _placement_fingerprint(layer))
     return supported
 
 
@@ -332,6 +361,10 @@ def build_and_release(layer) -> tuple:
         (tl2[0].to("npu"), tl2[1].to("npu")),
     )
     setattr(layer, _WEIGHTS_ATTR, weights)
+    # 记下转换时的放置指纹：之后若动态 EPLB 改了专家映射，apply() 会据此报错而不是错路由。
+    # Remember the placement at conversion time so apply() can refuse to run after a
+    # dynamic EPLB change instead of mis-routing.
+    setattr(layer, _PLACEMENT_FP_ATTR, _placement_fingerprint(layer))
     logger.info("DeepGEMM MegaMoE: converted layer weights and released the vLLM copy")
     return weights
 
@@ -406,6 +439,17 @@ def apply(comm, fused_experts_input):
 
     layer = fused_experts_input.layer
     if not is_supported_layer(layer):
+        # 转换过却突然判定不支持的唯一情形是专家放置被运行时改掉（动态 EPLB）：此时内核仍按
+        # 线性映射，会读到别的专家的权重，必须报错而不是落回原分支（那些张量已被释放）。
+        # If a converted layer suddenly fails the check, the placement changed at runtime
+        # (dynamic EPLB). The kernel still maps ids linearly, so raise instead of falling
+        # back to stock branches whose tensors were released.
+        if getattr(layer, _WEIGHTS_ATTR, None) is not None:
+            raise RuntimeError(
+                "DeepGEMM MegaMoE: this layer was converted but its expert placement is no "
+                "longer linear, so the kernel would read the wrong expert weights. Dynamic "
+                "expert rebalancing must stay disabled while enable_deep_gemm_megamoe is on."
+            )
         return None
 
     hidden_states = fused_experts_input.hidden_states
