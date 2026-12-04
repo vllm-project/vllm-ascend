@@ -80,18 +80,11 @@ class DeepseekV41Compressor(nn.Module):
             self.c2_projection_weight[: self.width].copy_(self.wgate.weight)
             self.c2_projection_weight[self.width :].copy_(self.wkv.weight)
 
-    def project_c2(self, hidden_states, *, before_matmul):
-        if hidden_states.dtype == torch.bfloat16 and hidden_states.shape[0] in self.c2_projection_rows:
-            from vllm_ascend.models.deepseek_v41.input_projections import c2_project
+    def project_c2(self, hidden_states):
+        from vllm_ascend.models.deepseek_v41.input_projections import c2_project
 
-            before_matmul()
-            score, kv = c2_project(hidden_states, self.c2_projection_weight).split(self.width, dim=-1)
-            return kv, score
-
-        hidden_states_fp32 = hidden_states.float()
-        # Finish the input cast before staging the independent indexer projection.
-        before_matmul()
-        return self.wkv(hidden_states_fp32), self.wgate(hidden_states_fp32)
+        score, kv = c2_project(hidden_states, self.c2_projection_weight).split(self.width, dim=-1)
+        return kv, score
 
     def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
