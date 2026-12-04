@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from .build_cache_test_utils import build_cache_command, run_command
+from .build_cache_test_utils import ENGINE, build_cache_command, run_command
+
+# Bound subprocess hangs without treating shared-runner throughput as lock time.
+LOCK_TEST_PROCESS_TIMEOUT_SECONDS = 30
 
 
 def _builder(tmp_path: Path) -> Path:
@@ -126,6 +132,40 @@ def _read_events(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+@pytest.mark.parametrize("lock_kind", ["entry", "publish", "action"])
+def test_contended_lock_respects_deadline(tmp_path: Path, monkeypatch, lock_kind: str):
+    spec = importlib.util.spec_from_file_location("build_cache_lock_deadline", ENGINE)
+    assert spec is not None and spec.loader is not None
+    engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engine)
+
+    # Advance time deterministically while exercising a real contended flock.
+    # Isolate the clock from pytest and other modules using the time module.
+    clock = SimpleNamespace(
+        monotonic=Mock(side_effect=[0.0, 0.0, 0.05, 0.10, 0.15, 0.20]),
+        sleep=Mock(),
+    )
+    emit_event = Mock()
+    monkeypatch.setattr(engine, "time", clock)
+    monkeypatch.setattr(engine, "_emit_event", emit_event)
+
+    lock_path = tmp_path / "contended.lock"
+    lock = _hold_lock(lock_path)
+    try:
+        with lock_path.open("a+") as stream, pytest.raises(engine._LockTimeoutError) as error:
+            engine._acquire_timed_lock(stream, lock_path, kind=lock_kind, timeout_seconds=0.2)
+    finally:
+        lock.close()
+
+    assert error.value.kind == lock_kind
+    assert error.value.path == lock_path
+    assert error.value.waited_seconds == pytest.approx(0.2)
+    assert clock.sleep.call_count == 4
+    for call in clock.sleep.call_args_list:
+        assert call.args[0] == pytest.approx(0.05)
+    emit_event.assert_called_once_with("lock_timeout", lock=lock_kind, path=str(lock_path), waited_seconds=0.2)
+
+
 def test_entry_lock_timeout_bypasses_cache(tmp_path: Path):
     _, _, _, cache, _, _, _, counter, command = _seed_one(tmp_path)
     manifest = next((cache / "custom_operator").rglob("manifest.json"))
@@ -135,21 +175,19 @@ def test_entry_lock_timeout_bypasses_cache(tmp_path: Path):
     event_log = tmp_path / "events.jsonl"
     lock = _hold_lock(lock_path)
     try:
-        start = time.monotonic()
         bypass = run_command(
             command,
             {
                 "VLLM_ASCEND_BUILD_CACHE_EVENT_LOG": str(event_log),
                 "VLLM_ASCEND_BUILD_CACHE_ENTRY_LOCK_TIMEOUT_SECONDS": "0.2",
             },
+            timeout=LOCK_TEST_PROCESS_TIMEOUT_SECONDS,
         )
-        elapsed = time.monotonic() - start
     finally:
         lock.close()
 
     assert bypass.returncode == 0, bypass.stdout + bypass.stderr
     assert "[build-cache] BYPASS" in bypass.stdout
-    assert elapsed < 2.0
     assert counter.read_text() == "2"
     events = _read_events(event_log)
     timeouts = [e for e in events if e["event"] == "lock_timeout" and e["lock"] == "entry"]
@@ -170,21 +208,19 @@ def test_publication_lock_timeout_fails_fast(tmp_path: Path, lock_kind: str):
         lock_path = state / ".action_locks" / f"{action_hash}.lock"
     lock = _hold_lock(lock_path)
     try:
-        start = time.monotonic()
         failed = run_command(
             command,
             {
                 "VLLM_ASCEND_BUILD_CACHE_EVENT_LOG": str(event_log),
                 f"VLLM_ASCEND_BUILD_CACHE_{lock_kind.upper()}_LOCK_TIMEOUT_SECONDS": "0.2",
             },
+            timeout=LOCK_TEST_PROCESS_TIMEOUT_SECONDS,
         )
-        elapsed = time.monotonic() - start
     finally:
         lock.close()
 
     assert failed.returncode == 75, failed.stdout + failed.stderr
     assert f"[build-cache] ERROR lock timeout kind={lock_kind}" in failed.stdout
-    assert elapsed < 2.0
     assert counter.read_text() == "1"
 
 
