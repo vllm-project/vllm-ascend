@@ -90,6 +90,8 @@ def test_classify_live_kv_storage(kind, monkeypatch):
     npu._get_uce_addr.return_value = entries
 
     monkeypatch.setitem(sys.modules, "torch_npu", NS(npu=npu))
+    logger = Mock()
+    monkeypatch.setitem(sys.modules, "vllm.logger", NS(logger=logger))
     faults = runpy.run_path(str(ROOT / path))
     classify = faults["classify_uce_after_stop"]
     if kind in ("kv", "no_uce"):
@@ -99,6 +101,15 @@ def test_classify_live_kv_storage(kind, monkeypatch):
         with pytest.raises(expected):
             classify(tensors, device)
     assert npu._recovery.update_npu_storage_to_safe.call_count == (2 if kind == "kv" else 0)
+    call = logger.info.call_args if kind in ("kv", "no_uce") else logger.error.call_args
+    message = call.args[0] % call.args[1:]
+    region = {"kv": "kv_cache", "no_uce": "none", "gap": "non_kv", "mixed": "non_kv", "non_pta": "non_kv"}.get(
+        kind, "unknown"
+    )
+    assert f"region={region}" in message
+    if kind != "no_uce":
+        assert f"recoverable={str(kind == 'kv').lower()}" in message
+    assert logger.info.call_count + logger.error.call_count == 1
 
 
 @pytest.mark.parametrize("pooled", [False, True])

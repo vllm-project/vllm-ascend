@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import torch_npu
+from vllm.logger import logger
 
 _UCE_NO_ADDRESS = 0
 _UCE_NON_PTA_MEMORY = 1
@@ -34,11 +35,14 @@ class HbmUceNonKvFault(HbmUceUnrecoverableFault):
 
 def classify_uce_after_stop(kv_caches, device) -> bool:
     """Return whether this device has a KV UCE. Validate every range before marking storage safe."""
+    region = "unknown"
     try:
         status = torch_npu.npu.check_uce_in_memory(device.index)
         if status == _UCE_NO_ADDRESS:
+            logger.info("[FT] HBM UCE classification: device=%s region=none (no UCE address)", device)
             return False
         if status == _UCE_NON_PTA_MEMORY:
+            region = "non_kv"
             raise HbmUceUnrecoverableFault("UCE in non-PTA memory")
         entries = torch_npu.npu._get_uce_addr()
         if not entries:
@@ -69,11 +73,25 @@ def classify_uce_after_stop(kv_caches, device) -> bool:
                     if cursor == end:
                         break
             if cursor != end:
+                region = "non_kv"
                 raise HbmUceNonKvFault(f"UCE range extends outside KV storage at {cursor:#x}")
+        region = "kv_cache"
         for start in affected:
             torch_npu.npu._recovery.update_npu_storage_to_safe(storages[start])
+        logger.info(
+            "[FT] HBM UCE classification: device=%s region=kv_cache recoverable=true ranges=%d storages=%d",
+            device,
+            len(entries),
+            len(affected),
+        )
         return True
-    except HbmUceUnrecoverableFault:
+    except HbmUceUnrecoverableFault as exc:
+        logger.error(
+            "[FT] HBM UCE classification: device=%s region=%s recoverable=false reason=%s", device, region, exc
+        )
         raise
     except Exception as exc:
+        logger.error(
+            "[FT] HBM UCE classification: device=%s region=%s recoverable=false reason=%s", device, region, exc
+        )
         raise HbmUceUnrecoverableFault("Could not classify or mark UCE storage safe") from exc

@@ -287,6 +287,13 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise
 
         decision = _agree_retry(store, rank_key, members, report, timeout)
+        if rank_key == "0/0":
+            logger.info(
+                "[FT] HBM retry decision: request_id=%s classification=%s retry_allowed=%s",
+                ft_request.request_id,
+                decision.decode(),
+                decision in (b"normal", b"kv"),
+            )
         if decision == b"non_kv":
             self._non_kv_repair_attempted = True
             self._restart_device()
