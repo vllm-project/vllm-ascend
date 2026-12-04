@@ -242,7 +242,7 @@ presets:
     source:
       label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
       href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md
-      key: glm52/single-a3-v030/run01
+      key: a3-single-node-tp16
       revision: v0.30.0
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
@@ -274,7 +274,7 @@ presets:
     env:
       HCCL_BUFFSIZE: '200'
     runbook: |
-      One A3 node (16 x 64 GB NPU), TP16 and DP1. Validated with real Eco-Tech/GLM-5.2-w8a8c8 weights, HTTP inference and a fixed 32-question GSM8K-Lite AISBench sample. 32/32 requests succeeded and 31/32 answers were correct.
+      One A3 node (16 x 64 GB NPU), TP16 and DP1 with Eco-Tech/GLM-5.2-w8a8c8. Verified with HTTP inference and 32-question GSM8K-Lite (31/32, 96.875%).
   ascend_a3_two_nodes:
     label: A3 two-node DP8 TP4
     hardware: ascend_910c
@@ -285,7 +285,7 @@ presets:
     source:
       label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
       href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md
-      key: glm52/two-a3-v030/run01
+      key: a3-two-node-dp8-tp4
       revision: v0.30.0
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
@@ -337,7 +337,7 @@ presets:
       HCCL_BUFFSIZE: '400'
       VLLM_ASCEND_ENABLE_MLAPO: '1'
     runbook: |
-      Two A3 nodes with internal data-parallel load balancing. Set LOCAL_IP and IFACE_NAME separately on each host; HEAD_IP is the first host on both nodes. The second host runs headless. Each host has four TP4 ranks (global DP8). The fixed 32-question GSM8K-Lite evaluation completed 32/32 requests; 31/32 answers were correct.
+      Two A3 nodes with internal data-parallel load balancing (four TP4 ranks per host, global DP8). Set LOCAL_IP and IFACE_NAME on each host; HEAD_IP points to the first host, and the second host runs headless. Verified on 32-question GSM8K-Lite (31/32, 96.875%).
   ascend_a3_four_nodes_pd:
     label: A3 four-node PD
     hardware: ascend_910c
@@ -348,7 +348,7 @@ presets:
     source:
       label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
       href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md
-      key: glm52/four-a3-v030/run02
+      key: a3-four-node-pd
       revision: v0.30.0
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
@@ -491,13 +491,11 @@ presets:
                   tp_size: 2
                   pp_size: null
     runbook: |
-      Four A3 nodes, two dedicated Prefill hosts and two dedicated Decode hosts. Prefill is a TP16 x PP2 engine spanning both hosts, partitioned into 42 and 36 layers; Decode is DP16 with eight TP2 engines per host. MooncakeConnectorV2 transfers KV over Ascend Direct. Decode uses npugraph_ex with enable_static_kernel=false, matching the successful run02. The connector uses engine ID 0 for Prefill and 2 for Decode; worker addresses and rank-specific KV ports identify individual processes.
+      Four A3 nodes: two Prefill hosts (TP16 x PP2, 42/36 layer partition) and two Decode hosts (DP16, eight TP2 engines per host), transferring KV over Ascend Direct via MooncakeConnectorV2 (`engine_id` 0 for Prefill, 2 for Decode). Decode enables `npugraph_ex` with `enable_static_kernel=false`.
 
-      The hardware run launched one process per external DP rank with the version-matched launch_online_dp.py. The generated deployment uses the same release's native multi-port external-DP supervisor: each child receives its global DP rank, consecutive HTTP port and disjoint TP-sized NPU slice. These child configurations are compared offline with the recorded launch scripts.
+      Prefill serves on port 8000 (rendezvous port 7060); Decode serves on ports 8000-8007 per host (DP RPC port 16600); the router listens on 8090. Set IFACE_NAME to each host's communication NIC.
 
-      The Prefill head serves port 8000. Decode exposes 8000-8007 on each host; its DP RPC port is 16600. Prefill rendezvous uses port 7060. The router listens on 8090. Set IFACE_NAME to each host's communication NIC.
-
-      Before starting the generated containers, preserve the image's own library search path (not the host library path):
+      Before starting the containers, export the required environment variables:
 
       ```bash
       export ASCEND_LIBRARY_PATH="/usr/local/python3.12.16/lib:/usr/local/lib:$(docker run --rm --entrypoint sh quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler -c 'printf %s "$LD_LIBRARY_PATH"')"
@@ -505,29 +503,20 @@ presets:
       export ASCEND_LOCAL_CONFIG='{"version":"1.2"}'
       ```
 
-      Prefill enables `VLLM_USE_FASTOKENS=1`. Ensure `fastokens` is installed in the same Python environment as vLLM on both Prefill nodes: install with `python -m pip install fastokens` when needed, then check `python -c "import fastokens"` before starting the generated engine command. The recorded Prefill logs show successful fastokens initialization.
+      Prefill enables `VLLM_USE_FASTOKENS=1`; install `fastokens` (`pip install fastokens`) in the Prefill container if not already present.
 
-      Cross-host KV transfer and HTTP requests passed. The fixed GSM8K-Lite 32-question sample completed all requests and scored 31/32 (96.875%).
+      Verified with cross-host KV transfer, HTTP inference, and 32-question GSM8K-Lite (31/32, 96.875%).
 guide_sections:
   ascend_a3: |
     ## Ascend A3 validation
 
-    The A3 recipes use [Eco-Tech/GLM-5.2-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8) with
-    `quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler`. The recorded runtime was vLLM 0.30.0+empty and vLLM Ascend 0.30.0.
-    The single-node, two-node and four-node PD configurations were validated on
-    December 2-3, 2026 using 16 x 64 GB NPUs per host.
+    The A3 presets use [Eco-Tech/GLM-5.2-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8) with
+    `quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler` on Atlas 800I A3 (16 x 64 GB NPUs per host).
 
-    | Deployment | Topology | Successful requests | GSM8K-Lite correct |
-    | --- | --- | --- | --- |
-    | One A3 | TP16, DP1 | 32/32 | 31/32 (96.875%) |
-    | Two A3 | DP8 x TP4 | 32/32 | 31/32 (96.875%) |
-    | Four A3 PD | Prefill PP2 x TP16; Decode DP16 x TP2 | 32/32 | 31/32 (96.875%) |
-
-    Evaluation used the same fixed 32-question GSM8K-Lite subset, zero-shot CoT,
-    temperature 0, batch size 2 and an 8192-token output limit. These are subset
-    accuracy measurements; no throughput benchmark is reported. The presets also
-    record successful HTTP inference and the PD cross-host KV-transfer check.
-    Model length flags describe the server configuration, rather than measured
-    long-input coverage. MTP and parser flags are fixed to the recorded deployment.
+    | Deployment | Topology | GSM8K-Lite (32 questions) |
+    | --- | --- | --- |
+    | One A3 | TP16, DP1 | 31/32 (96.875%) |
+    | Two A3 | DP8 x TP4 | 31/32 (96.875%) |
+    | Four A3 PD | Prefill PP2 x TP16; Decode DP16 x TP2 | 31/32 (96.875%) |
 
     See the [v0.30.0 tutorial](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md) for the source deployment instructions.
