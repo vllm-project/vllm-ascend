@@ -1,0 +1,5 @@
+pr: 24102
+entries:
+  - category: bugfix
+    text: Fixed KV Pool prefix hit rate being structurally zero in stacked PCP+DCP layouts (e.g. MLA models with TP×PCP shards over DCP). Block write ownership now rotates across DCP replica groups (`G = tp_size × pcp_size / dcp_size`) so every pool key has exactly one writer and the BlockStored quorum closes exactly when the duty group reports, eliminating the two-writer race in the previous replicated-write approach. Measured on DeepSeek-V2-Lite TP2/PCP4/DCP4 (8×910B2, memcache): external pool lookup hit rate goes from 0 to full hits, and TTFT on ~28.8k-token prompts drops 44% (1.123s → 0.627s).
+    model: deepseek-v2-lite
