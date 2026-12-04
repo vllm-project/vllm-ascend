@@ -114,7 +114,7 @@ def _validate_layout(layout: ExpertLayout) -> bool:
 
 def is_available() -> bool:
     try:
-        import deep_gemm  # noqa: F401  # type: ignore[import-not-found]
+        import deep_gemm  # noqa: F401
     except ImportError:
         return False
     return True
@@ -318,7 +318,7 @@ def build_and_release(layer) -> tuple:
 
     Convert one layer's experts into the DeepGEMM MegaMoE layout.
     """
-    import deep_gemm  # type: ignore[import-not-found]
+    import deep_gemm
 
     cached = getattr(layer, _WEIGHTS_ATTR, None)
     if cached is not None:
@@ -384,7 +384,7 @@ def _symm_buffer(comm, num_topk: int, max_tokens: int):
         config.intermediate_size,
     )
     if key not in _SYMM_BUFFERS:
-        import deep_gemm  # type: ignore[import-not-found]
+        import deep_gemm
 
         from vllm_ascend.distributed.parallel_state import get_mc2_group
 
@@ -432,7 +432,7 @@ def apply(comm, fused_experts_input):
 
     Run the routed experts through DeepGEMM; returns (out, expert_tokens).
     """
-    import deep_gemm  # type: ignore[import-not-found]
+    import deep_gemm
 
     layer = fused_experts_input.layer
     if not is_supported_layer(layer):
