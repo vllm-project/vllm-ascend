@@ -1,0 +1,8 @@
+pr: 24672
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash reduces sparse indexer metadata launches on A2 and A3 by reusing
+      the schedule across compatible layers during full decode graph replay, including with PCP.
+    model: deepseek-v4.1
+    hardware: [A2, A3]
