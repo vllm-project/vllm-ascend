@@ -1151,8 +1151,12 @@ def _allocate_kv_cache(
     # Match the paired planner's model scope. Generic DeepSeek/GLM SFA groups
     # also contain MLA and indexer specs, but retain independent allocations.
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
+    # ``uses_shared_backing`` marks paired-backing configs built in-process;
+    # keep the ``kimi_k31`` fallback for configs deserialized over Worker IPC.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
+    is_paired_sfa = bool(getattr(kv_cache_config, "uses_shared_backing", False)) or (
+        getattr(hf_config, "model_type", None) == "kimi_k31"
+    )
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 

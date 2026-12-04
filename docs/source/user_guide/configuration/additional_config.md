@@ -77,6 +77,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `selected_kv_config`                | dict | `{}`    | Opt-in TopK-selected Main-KV prefill over synchronous GVA MemCache layerwise `AscendStoreConnector`. See <a href="#selected_kv_config">selected_kv_config</a> for fields and deployment preconditions. |
 
 The details of each configuration option are as follows:
 
@@ -350,6 +351,22 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+<span id="selected_kv_config"></span>**selected_kv_config**
+
+`selected_kv_config` enables model-decoupled TopK-selected Main-KV prefill loading directly from Host-DDR GVA pages into paged HBM on sparse MLA/SFA/DSA attention layers when running synchronous GVA MemCache layerwise `AscendStoreConnector`. Passing a bare numeric value (for example `"selected_kv_config": 0.02`) is accepted as shorthand for `{"enabled": true, "max_query_ratio": 0.02}`.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled` | bool \| None | `False` | Master switch for TopK-selected Main-KV prefill. Automatically set to `True` when `max_query_ratio` or `min_history_tokens` is provided without `enabled: false`. |
+| `max_query_ratio` | float \| int \| None | `0.015` (when enabled) | Upper bound on `Q / (H + Q)` in `[0, 1]` for classifying a cached prefill request as sparse-selected. |
+| `min_history_tokens` | int \| None | `32768` (when enabled) | Exclusive lower bound on cached history tokens (`min_history_tokens < H <= 1048576`) required before omitting full Main-KV SDMA loads. |
+
+**Deployment preconditions**:
+
+- Requires an Atlas A3 (`ascend910_93*`) build with custom AscendC kernels enabled (`enable_custom_op()`).
+- Requires synchronous GVA MemCache layerwise `AscendStoreConnector` (`backend="memcache"`, `use_layerwise=true`, `load_async=false`), `enforce_eager=True`, and `PP=PCP=DCP=1`.
+- Mutually exclusive with speculative decoding, KVPP, HiSparse, `sparse_kv_offload_config`, `enable_kv_nz`, `xlite_graph_config`, and `enable_sleep_mode`.
 
 ### Example
 
