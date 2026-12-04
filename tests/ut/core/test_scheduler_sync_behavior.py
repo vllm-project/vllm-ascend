@@ -498,6 +498,166 @@ def test_dyntra_lb_excludes_confirmed_sync_behind_unready_async_head(policy, mon
     assert list(s.async_kv_waiting) == [fp_req] and s.prepare_dyntra_lb_step() == [fp_req]
 
 
+def _lb_plan(
+    scheduler: Any, *, max_seqs: int = 4, peer: tuple[tuple[int, ...], int] = ((), 0)
+) -> tuple[list[Any], dict[str, Any]]:
+    cands = scheduler.prepare_dyntra_lb_step()
+    blocks = [get_dyntra_lb_request_block_num(scheduler, r) for r in (*scheduler.running, *cands)]
+    mods = DyntraLBDPEngineCoreProc._balance_load([(blocks, len(scheduler.running)), peer], 2, max_num_seqs=max_seqs)[0]
+    scheduler.modifications = mods
+    return cands, mods
+
+
+@pytest.mark.parametrize("cls", _DYNTRA_SCHEDULERS)
+@pytest.mark.parametrize(("num_none_heads", "inflight"), [(1, 2), (2, 1)])
+def test_dyntra_lb_admits_confirmed_sync_behind_none_heads_when_idle(cls, num_none_heads, inflight, monkeypatch):
+    s = _make_scheduler(cls, max_seqs=4, inflight=inflight, lb_prefetch=True)
+    heads = [_req(i, blocks=2, remote=True, arrival=float(i)) for i in range(1, num_none_heads + 1)]
+    tail = _req(num_none_heads + 1, blocks=2, remote=True, arrival=float(num_none_heads + 1))
+    _add(s, *heads, tail)
+    _patch_match(monkeypatch, s, lambda r, n: (0, False) if r is tail else (None, False))
+
+    cands0, mods0 = _lb_plan(s)
+    assert cands0 == [] and mods0["out_blk"] == []
+    out0 = s.schedule()
+    assert out0.total_num_scheduled_tokens == 0 and tail.request_id in s._lb_confirmed_sync_req_ids
+    _step_out(s, out0)
+
+    cands1, mods1 = _lb_plan(s)
+    assert cands1 == [] and mods1["out_blk"] == []
+    out1 = s.schedule()
+    assert out1.num_scheduled_tokens == {tail.request_id: _BLK * 2}
+    assert list(s.async_kv_waiting) == heads and s._admits_inflight_kv_load()
+    _step_out(s, out1, [tail], eos=True)
+    for head in heads:
+        s.finish_requests(head.request_id, RequestStatus.FINISHED_ABORTED)
+    _assert_clean(s)
+
+
+@pytest.mark.parametrize("mode", ["memory", "flip", "reachable"])
+def test_dyntra_lb_two_rank_local_retry_preserves_peer_running(mode, monkeypatch):
+    cap = 2 if mode == "memory" else 1
+    left, right = [
+        _make_scheduler(DyntraLBScheduler, max_seqs=16, max_tokens=2048, inflight=cap, lb_prefetch=True, num_blocks=128)
+        for _ in range(2)
+    ]
+    phase = "warm"
+    parked = _req(50, blocks=112, num_remote_blocks=112, remote=True, arrival=0.0)
+    head1 = _req(1, blocks=32, num_remote_blocks=32, remote=True, arrival=1.0)
+    head2 = _req(2, blocks=2, num_remote_blocks=2, remote=True, arrival=2.0)
+    tails = [_req(i, blocks=1, remote=True, arrival=float(i)) for i in range(3, 17)]
+    heavy = _req(30, blocks=100, arrival=0.0)
+
+    def matches(r: Any, n: int) -> tuple[int | None, bool]:
+        if r is parked:
+            return r.num_prompt_tokens - n, True
+        if r in (head1, head2):
+            return (r.num_prompt_tokens - n, True) if phase == "ready" else (None, False)
+        return (0, False)
+
+    _patch_match(monkeypatch, left, matches)
+    if mode == "memory":
+        left.add_request(parked)
+        _step_out(left, left.schedule())
+        assert parked.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    _add(left, head1, *([head2] if mode == "flip" else []), *tails)
+    right.add_request(heavy)
+
+    def advance() -> tuple[list[Any], list[dict[str, Any]], Any, Any]:
+        participants = (left, right)
+        cands_per_rank = [s.prepare_dyntra_lb_step() for s in participants]
+        state = [
+            ([get_dyntra_lb_request_block_num(s, r) for r in (*s.running, *cands)], len(s.running))
+            for s, cands in zip(participants, cands_per_rank)
+        ]
+        plans = DyntraLBDPEngineCoreProc._balance_load(state, 2, max_num_seqs=16, threshold=5)
+        for s, plan in zip(participants, plans):
+            s.modifications = plan
+        left_out, right_out = left.schedule(), right.schedule()
+        for s, out in ((left, left_out), (right, right_out)):
+            active = [r for r in s.running if r.request_id in out.num_scheduled_tokens]
+            _step_out(s, out, active)
+        return cands_per_rank, plans, left_out, right_out
+
+    advance()
+    assert heavy in right.running and all(t.request_id in left._lb_confirmed_sync_req_ids for t in tails)
+
+    phase = "ready" if mode != "reachable" else "warm"
+    for _ in range(4 if mode == "memory" else 1):
+        cands_per_rank, plans, left_out, right_out = advance()
+        assert cands_per_rank[0] == [] and plans[1]["out_blk"] == []
+        assert heavy in right.running and heavy.request_id not in right._lb_paused_req_ids
+        assert right_out.num_scheduled_tokens == {heavy.request_id: 1}
+        assert left_out.total_num_scheduled_tokens == (len(tails) * _BLK if mode == "reachable" else 0)
+
+
+def test_dyntra_lb_local_retry_gates_and_free_slot_edges(monkeypatch):
+    # 1) Full-slot running request is never swapped out for a tail behind an unready head.
+    s_full = _make_scheduler(DyntraLBScheduler, max_seqs=1, inflight=1, lb_prefetch=True)
+    h0, t0, heavy = (
+        _req(1, blocks=3, remote=True, arrival=1.0),
+        _req(2, blocks=1, remote=True, arrival=2.0),
+        _req(3, blocks=16, arrival=3.0),
+    )
+    _patch_match(monkeypatch, s_full, lambda r, n: (None, False) if r is h0 else (0, False))
+    _add(s_full, h0, t0)
+    _lb_plan(s_full, max_seqs=1, peer=((1,), 1))
+    _step_out(s_full, s_full.schedule())
+    assert t0.request_id in s_full._lb_confirmed_sync_req_ids
+    s_full.add_request(heavy)
+    s_full.prepare_dyntra_lb_step()
+    _step_out(s_full, _lb_step(s_full, admit=[heavy]), [heavy])
+    cands, mods = _lb_plan(s_full, max_seqs=1, peer=((1,), 1))
+    out_full = s_full.schedule()
+    assert cands == [] and mods["out_blk"] == [] and out_full.num_scheduled_tokens == {heavy.request_id: 1}
+    assert heavy in s_full.running and heavy.request_id not in s_full._lb_paused_req_ids
+
+    # 2) Active running + free slots: out_blk pause suppresses local retry; normal step runs both; abort cleans up.
+    s = _make_scheduler(DyntraLBScheduler, max_seqs=4, inflight=1, lb_prefetch=True)
+    active = _req(1, blocks=2, arrival=1.0)
+    head, tail, tail2 = (
+        _req(2, blocks=2, remote=True, arrival=2.0),
+        _req(3, blocks=2, remote=True, arrival=3.0),
+        _req(4, blocks=2, remote=True, arrival=4.0),
+    )
+    _patch_match(monkeypatch, s, lambda r, n: (None, False) if r is head else (0, False))
+    _add(s, active)
+    s.prepare_dyntra_lb_step()
+    _step_out(s, _lb_step(s, admit=[active]), [active])
+    _add(s, head, tail, tail2)
+
+    assert _lb_plan(s)[1]["out_blk"] == []
+    out1 = s.schedule()
+    assert out1.num_scheduled_tokens == {active.request_id: 1}
+    assert {tail.request_id, tail2.request_id}.issubset(s._lb_confirmed_sync_req_ids)
+    _step_out(s, out1, [active])
+
+    # Aborting tail2 removes it from _lb_local_retry_req_ids; out_blk drop suppresses tail local retry.
+    assert s.prepare_dyntra_lb_step() == [] and {tail.request_id, tail2.request_id} == s._lb_local_retry_req_ids
+    s.finish_requests(tail2.request_id, RequestStatus.FINISHED_ABORTED)
+    assert s._lb_local_retry_req_ids == {tail.request_id}
+    out_drop = _lb_step(s, pause=[active], freeze=True)
+    assert out_drop.total_num_scheduled_tokens == 0 and active.request_id in s._lb_paused_req_ids
+
+    # Resume active; next step without out_blk runs both active (decode) and tail (free slot).
+    assert s.prepare_dyntra_lb_step() == [active]
+    _step_out(s, _lb_step(s, admit=[active]), [active])
+    assert _lb_plan(s)[1]["out_blk"] == []
+    out2 = s.schedule()
+    assert out2.num_scheduled_tokens == {active.request_id: 1, tail.request_id: _BLK * 2}
+
+    # 3) Idle rank with sole inflight slot occupied: tail still runs behind unresolved (None, False) head.
+    s2 = _make_scheduler(DyntraLBScheduler, max_seqs=4, inflight=1, lb_prefetch=True)
+    _occupy_inflight_slot(s2, req_id=9)
+    h2, t2 = _req(10, blocks=2, remote=True, arrival=1.0), _req(11, blocks=2, remote=True, arrival=2.0)
+    _patch_match(monkeypatch, s2, lambda r, n: (0, False) if r is t2 else (None, False))
+    _add(s2, h2, t2)
+    assert _lb_plan(s2)[1]["out_blk"] == []
+    _step_out(s2, s2.schedule())
+    assert _lb_plan(s2)[1]["out_blk"] == []
+    assert s2.schedule().num_scheduled_tokens == {t2.request_id: _BLK * 2} and not s2._admits_inflight_kv_load()
+
+
 def test_dyntra_lb_prefetch_moves_requests_from_async_kv_waiting_and_tracks_retry():
     s = _make_scheduler(DyntraLBScheduler, lb_prefetch=True)
     h_req, a_req, w_req = [_req(i, blocks=2, remote=True, arrival=t) for i, t in ((1, 0.5), (2, 1.0), (3, 2.0))]

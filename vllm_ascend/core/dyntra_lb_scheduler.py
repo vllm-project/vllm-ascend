@@ -159,6 +159,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         self._lb_admission_candidates: list[Request] = []
         self._lb_admit_req_ids: set[str] | None = None
         self._lb_confirmed_sync_req_ids: set[str] = set()
+        self._lb_local_retry_req_ids: set[str] = set()
 
     def _waiting_requests_in_schedule_order(self) -> list[Request]:
         # Merge waiting and async_kv_waiting using the same head comparison as
@@ -197,22 +198,26 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 self._handle_blocked_waiting_request(request)
 
     def _run_lb_kv_prefetch(self) -> set[str]:
+        self._lb_local_retry_req_ids.clear()
         if self.connector is None:
             return set()
         if get_max_async_kv_loads_per_step(self.scheduler_config) or self.scheduler_config.max_num_inflight_kv_loads:
             # When an async KV load cap is configured, defer all async load
             # starts to schedule() so per-step and in-flight limits are
             # enforced in one place, and exclude unready async_kv_waiting
-            # requests from LB candidates so _balance_load() will not swap
-            # out running requests for them. Only a contiguous confirmed-sync
-            # prefix at the head of async_kv_waiting is eligible: once an
-            # unready head hits a load cap (take_async_kv=False), schedule()
-            # cannot reach trailing confirmed-sync requests in that queue.
+            # requests from global LB candidates so _balance_load() cannot
+            # pause local or peer running requests for an unreachable tail.
+            # Keep only a contiguous confirmed-sync head prefix in global LB
+            # candidates, and record trailing confirmed-sync requests for
+            # local free-slot retry if schedule() skips past unready heads.
             not_ready_req_ids: set[str] = set()
             blocked_behind_unready = False
             for request in self.async_kv_waiting:
-                if blocked_behind_unready or request.request_id not in self._lb_confirmed_sync_req_ids:
+                if request.request_id not in self._lb_confirmed_sync_req_ids:
                     blocked_behind_unready = True
+                    not_ready_req_ids.add(request.request_id)
+                elif blocked_behind_unready:
+                    self._lb_local_retry_req_ids.add(request.request_id)
                     not_ready_req_ids.add(request.request_id)
             return not_ready_req_ids
         if not self._lb_kv_prefetch_enabled:
@@ -428,6 +433,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
     def _apply_load_balance_modifications(self) -> None:
         self._lb_admit_req_ids = None
         if self.modifications is None:
+            self._lb_local_retry_req_ids.clear()
             self.lb_freeze = False
             return
 
@@ -464,6 +470,9 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             if blk_num in remaining_in:
                 remaining_in.remove(blk_num)
                 admit_req_ids.add(req.request_id)
+        if self._lb_local_retry_req_ids and not out_blks and not self._lb_admission_candidates:
+            admit_req_ids.update(self._lb_local_retry_req_ids)
+        self._lb_local_retry_req_ids.clear()
         self._lb_admit_req_ids = admit_req_ids
 
     def _can_admit_waiting_request(self, request: Request) -> bool:
@@ -555,6 +564,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         self._lb_paused_req_ids.discard(request.request_id)
         self._pending_lb_paused_req_ids.discard(request.request_id)
         self._lb_confirmed_sync_req_ids.discard(request.request_id)
+        self._lb_local_retry_req_ids.discard(request.request_id)
         return super()._free_request(request, delay_free_blocks)
 
 
