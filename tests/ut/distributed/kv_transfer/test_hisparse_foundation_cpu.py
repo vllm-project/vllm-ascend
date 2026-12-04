@@ -827,7 +827,7 @@ def test_c8_overlap_routes_mixed_decode_prefix_then_pure_decode(prefill_mask_bui
         assert selected_topk.flatten().tolist() == [1, 2, 3, 4, -1, -1, -1]
         return query + 200
 
-    impl.ascend_hisparse_cache_handle = NS(swap_in=swap_in)
+    impl.ascend_hisparse_cache_handle = NS(swap_in=swap_in, leader_only=False)
     impl._c8_physical_attention = decode
     impl._try_c8_resident_prefill = prefill
     query = torch.arange(8).view(8, 1, 1)

@@ -92,8 +92,10 @@ inline void resolve_residency(
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
     const int64_t overlap_plan = static_cast<int64_t>(emit_overlap_plan);
     if (emit_overlap_plan) {
+        const bool has_swap = swap_host_t.defined();
+        TORCH_CHECK(has_swap == swap_device_t.defined() && has_swap == swap_counts_t.defined(),
+                    "HiSparse overlap requires all three compact swap outputs together");
         TORCH_CHECK(!is_arch22_soc() && attention_capacity > 0 && attention_t.defined() && !miss_mask_t.defined() &&
-                    !swap_host_t.defined() && !swap_device_t.defined() && !swap_counts_t.defined() &&
                     resolved.is_contiguous() && resolved.scalar_type() == at::kInt &&
                     resolved.dim() == 2 && resolved.size(0) == logical.size(0) &&
                     (resolved.size(1) == topk || is_overlap_bitmap_width(topk, resolved.size(1))),
