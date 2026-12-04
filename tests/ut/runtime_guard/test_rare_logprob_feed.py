@@ -216,13 +216,17 @@ def _coalesce_proc(interval: int):
     p._reap_finished_requests = lambda: None  # type: ignore[method-assign]
     copy_calls: list = []
 
-    def _copy(batch):
-        copy_calls.append(batch)
-        if batch.ready_event is not None:
-            batch.ready_event.synchronize()
-        return object(), None
+    def _copy_coalesced(entries):
+        copy_calls.append(list(entries))
+        out = []
+        for entry in entries:
+            if entry.batch is not None and entry.batch.ready_event is not None:
+                entry.batch.ready_event.synchronize()
+            entry.batch = None
+            out.append((entry, object(), None))
+        return out
 
-    p._copy_rare_batch_to_host = _copy  # type: ignore[method-assign]
+    p._copy_coalesced_batches_to_host = _copy_coalesced  # type: ignore[method-assign]
     return p, feed_calls, copy_calls
 
 
@@ -283,7 +287,9 @@ def test_feed_interval_batches_four_waves_into_one_feed(monkeypatch):
         assert q._q.qsize() == 1  # one job for all four waves
         q._q.join()
 
-        assert len(copy_calls) == 4
+        # P12: one merged-D2H flush call covering all four waves.
+        assert len(copy_calls) == 1
+        assert len(copy_calls[0]) == 4
         assert len(feed_calls) == 1
         kw = feed_calls[0]
         assert list(kw["token_ids"]) == [10, 11, 11, 12, 12, 13, 13, 14]
@@ -402,3 +408,92 @@ def test_detectors_off_purge_drops_coalescing_buffer(monkeypatch):
         assert gap_notes == [["a"]]
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+# ---- P12: merged D2H (one pinned buffer + one copy event per flush) ------
+
+
+def _p12_entries():
+    import torch
+
+    from vllm_ascend.observability.runtime_guard.processor_rare import _RareFeedEntry
+
+    entries = []
+    events = []
+    for w in range(3):
+        ev = MagicMock()
+        events.append(ev)
+        batch = RareLogprobBatch(
+            device_logprobs=torch.tensor(
+                [[float(w), float(w) + 0.5], [float(w) + 1.0, float(w) + 1.5]],
+                dtype=torch.float32,
+            ),
+            device_token_ids=torch.tensor([10 + w, 11 + w], dtype=torch.int64),
+            ready_event=ev,
+        )
+        entries.append(
+            _RareFeedEntry(
+                batch=batch,
+                req_ids=[f"r{w}"],
+                n_req=2,
+                sampled=None,
+                pinned_ids=(f"r{w}",),
+                slots_per_req=1,
+                cu_num_logits=None,
+            )
+        )
+    return entries, events
+
+
+def test_copy_coalesced_batches_single_pinned_buffer():
+    """P12: every wave's device tensors land in ONE host buffer, wave-ordered
+    slices; batches consumed and collect events synced once each."""
+    import torch
+
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace()  # no copy/main stream → serial branch
+
+    entries, events = _p12_entries()
+    out = p._copy_coalesced_batches_to_host(entries)
+
+    assert len(out) == 3
+    # All logprob slices alias one contiguous host buffer (single alloc).
+    assert len({s[1].untyped_storage().data_ptr() for s in out}) == 1
+    assert torch.equal(out[0][1], torch.tensor([[0.0, 0.5], [1.0, 1.5]]))
+    assert torch.equal(out[1][1], torch.tensor([[1.0, 1.5], [2.0, 2.5]]))
+    assert torch.equal(out[2][1], torch.tensor([[2.0, 2.5], [3.0, 3.5]]))
+    # Token slices share their own single buffer, in wave order.
+    assert len({s[2].untyped_storage().data_ptr() for s in out}) == 1
+    assert torch.equal(out[0][2], torch.tensor([10, 11]))
+    assert torch.equal(out[2][2], torch.tensor([12, 13]))
+    # Batches consumed; collect events each synced exactly once.
+    assert all(e.batch is None for e in entries)
+    for ev in events:
+        ev.synchronize.assert_called_once()
+
+
+def test_copy_coalesced_skips_dead_entries():
+    """P12: no-data waves are synced + skipped; all-dead flush returns []."""
+    from vllm_ascend.observability.runtime_guard.processor_rare import _RareFeedEntry
+
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace()
+
+    dead = RareLogprobBatch(device_logprobs=None, ready_event=MagicMock())
+    live = RareLogprobBatch(
+        device_logprobs=__import__("torch").tensor([[1.0, 2.0]]),
+        device_token_ids=__import__("torch").tensor([5]),
+        ready_event=MagicMock(),
+    )
+    entries = [
+        _RareFeedEntry(batch=dead, req_ids=["d"], n_req=1, sampled=None, pinned_ids=("d",), slots_per_req=1, cu_num_logits=None),
+        _RareFeedEntry(batch=live, req_ids=["l"], n_req=1, sampled=None, pinned_ids=("l",), slots_per_req=1, cu_num_logits=None),
+    ]
+    out = p._copy_coalesced_batches_to_host(entries)
+    assert len(out) == 1
+    assert out[0][0].req_ids == ["l"]
+    dead.ready_event.synchronize.assert_called_once()
+    assert entries[0].batch is None
+
+    empty = p._copy_coalesced_batches_to_host([])
+    assert empty == []
