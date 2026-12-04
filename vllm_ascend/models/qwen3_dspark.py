@@ -17,7 +17,7 @@ class AscendQwen3DSparkModel(Qwen3DSparkModel):
 
 
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
-    model_cls = AscendQwen3DSparkModel
+    model_cls: type[Qwen3DSparkModel] = AscendQwen3DSparkModel
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
