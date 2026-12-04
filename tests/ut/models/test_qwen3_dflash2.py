@@ -41,6 +41,7 @@ def build_mla_layer(monkeypatch):
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_text_config=SimpleNamespace(num_hidden_layers=2)),
         compilation_config=SimpleNamespace(static_forward_context={}),
         speculative_config=speculative_config,
+        lora_config=None,
     )
     monkeypatch.setattr(upstream_dflash, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(mla, "get_current_vllm_config", lambda: vllm_config)
