@@ -181,14 +181,16 @@ def resolve_ascend_hisparse_specs(
     resolved_configs = configs or {}
     if vllm_version_is("0.34.0"):
         resolved_specs = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
-    else:
-        resolved_configs = resolve_hisparse_specs(
-            vllm_config,
-            {name: replace(resolved_configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
-            attn_layers,
-        )
-        resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
-    return align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=packed_row_bytes), resolved_configs
+        return align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=packed_row_bytes), resolved_configs
+    resolved_configs = resolve_hisparse_specs(
+        vllm_config,
+        {name: replace(resolved_configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
+        attn_layers,
+    )
+    resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
+    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=packed_row_bytes)
+    resolved_configs = {name: replace(config, spec=aligned_specs[name]) for name, config in resolved_configs.items()}
+    return aligned_specs, resolved_configs
 
 
 def get_hisparse_indexer_specs(
