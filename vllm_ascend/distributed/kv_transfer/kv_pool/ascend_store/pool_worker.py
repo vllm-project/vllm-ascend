@@ -102,6 +102,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.prefill_reuse import SlotBarrier
+from vllm_ascend.distributed.kv_transfer.load_failure_registry import (
+    record_failed_load,
+)
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
@@ -130,6 +134,9 @@ SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 
 
 class KVPoolWorker:
+    prefill_slot_provider: Callable[[], SlotBarrier] | None = None
+    layerwise_prefill_put_writers = 1
+
     # The main class for the cache engine.
 
     def __init__(
@@ -772,6 +779,11 @@ class KVPoolWorker:
             return
 
         if self.use_layerwise:
+            max_get_blocks = self.layerwise_max_transfer_blocks
+            if self.prefill_slot_provider is not None and "layerwise_get_max_transfer_blocks" in self._extra_config:
+                max_get_blocks = self._extra_config["layerwise_get_max_transfer_blocks"]
+                if type(max_get_blocks) is not int or max_get_blocks < 0:
+                    raise ValueError("layerwise_get_max_transfer_blocks must be a non-negative integer")
             self.get_event = threading.Event()
             self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
             self.layer_save_finished_events = [threading.Event() for i in range(self.num_layers)]
@@ -801,6 +813,8 @@ class KVPoolWorker:
                     invalid_block_ids=self._invalid_block_ids,
                     invalid_block_ids_lock=self._invalid_block_ids_lock,
                 )
+                if self.prefill_slot_provider is not None:
+                    self.kv_send_thread.record_prefill_operation = self._record_kv_connector_operation
                 self.kv_send_thread.start()
                 ready_event_sending.wait()
             elif can_save:
@@ -838,7 +852,7 @@ class KVPoolWorker:
                     self.sync_save_events,
                     self.num_layers,
                     self.h2d_stagger_us,
-                    self.layerwise_max_transfer_blocks,
+                    max_get_blocks,
                     self.layerwise_max_transfer_bytes,
                     group_builders=self._build_group_layer_builders(),
                     external_slot_release_waiter=self.external_slot_release_waiter,
@@ -849,7 +863,14 @@ class KVPoolWorker:
                     invalid_block_ids_lock=self._invalid_block_ids_lock,
                     load_abort_event=self._layer_load_aborted,
                     raise_on_transfer_failure=self.layerwise_offload or self.num_kv_cache_groups > 1,
+                    # Mooncake already validates all per-key range GET results.
+                    validate_range_get_results=not (
+                        self.prefill_slot_provider is not None and self.backend_name == "mooncake"
+                    ),
                 )
+                self.kv_recv_thread.prefill_slot_provider = self.prefill_slot_provider
+                if self.prefill_slot_provider is not None:
+                    self.kv_recv_thread.record_prefill_operation = self._record_kv_connector_operation
             else:
                 self.kv_recv_thread = KVCacheStoreKeyLayerRecvingThread(
                     self.m_store,
@@ -1366,8 +1387,13 @@ class KVPoolWorker:
         # The final-layer fence drains this rank only. Readers of replicated
         # KV must also wait for the writer before querying the previous step.
         # Use configuration, never local requests/tasks, to gate the collective.
-        if self.use_layerwise_transfer and self.layerwise_offload and self.tp_size > 1:
+        if self.tp_size > 1 and (
+            (self.use_layerwise_transfer and self.layerwise_offload) or self.prefill_slot_provider is not None
+        ):
             get_tp_group().barrier()
+        if self.prefill_slot_provider is not None:
+            self._release_layerwise_requests_terminal(metadata.released_req_ids)
+            self._retire_prefill_snapshots()
         self.current_layer = 0
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
@@ -1377,6 +1403,14 @@ class KVPoolWorker:
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
         self.process_layer_data(metadata.requests)
+
+    def _retire_prefill_snapshots(self) -> None:
+        tracker = self._layerwise_session_tracker
+        for keys in self._layerwise_key_batches(tracker.collect_private_removals()):
+            try:
+                tracker.forget_private_keys(self.m_store.retire_private_keys(keys))
+            except Exception:
+                logger.exception("Prefill Store could not retire %d private keys", len(keys))
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
         if self.use_layerwise:
@@ -1603,13 +1637,18 @@ class KVPoolWorker:
         group_id: int = 0,
         layer_idx_in_group: int = 0,
     ) -> None:
-        # MLA replicas share a writer; recurrent state is saved by every TP rank.
-        if not self._is_layerwise_save_owner(group_id):
+        save_owner = self._is_layerwise_save_owner(group_id)
+        if not save_owner and not 0 < self.tp_rank < self.layerwise_prefill_put_writers:
             return
         block_size = get_group_block_size(self.grouped_block_size, group_id)
         request_block_ranges = []
         for request in requests:
-            if request.can_save is None or not request.can_save:
+            if request.prefill_history is not None:
+                if any(key is not None for key in request.save_block_keys):
+                    start = request.save_key_block_offset
+                    request_block_ranges.append(LayerBlockRange(request, start, start + len(request.save_block_keys)))
+                continue
+            if not save_owner or not request.can_save:
                 continue
             save_start_block = request.save_start_token // block_size
             group_block_hashes = get_block_hashes(
@@ -1638,6 +1677,9 @@ class KVPoolWorker:
                 )
                 hit_full_blocks = pool_hit_tokens // block_size
                 save_start_block = max(save_start_block, hit_full_blocks)
+            # Pool hits may extend beyond this step's full-block boundary.
+            # Keep an empty full-block range while preserving the partial task.
+            save_start_block = min(save_start_block, save_end_block)
             if partial_block_index is None:
                 partial_block_index = request.partial_block_index
             num_allocated_blocks = (
@@ -2180,7 +2222,6 @@ class KVPoolWorker:
                 request.block_gvas_np = all_group_gvas[0]
                 request.gva_block_offset = 0
         return None
-
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
         for request in requests:
             if self._prepare_load_gvas_for_request([request]) is False:
@@ -2400,7 +2441,59 @@ class KVPoolWorker:
                             invalid_block_ids.append(int(block_ids_by_group[block_indices[index]]))
 
                 if invalid_block_ids:
-                    return False
+                    if self.num_kv_cache_groups == 1:
+                        if leased_keys:
+                            self.m_store.batch_remove_lease(list(dict.fromkeys(leased_keys)))
+                        # The whole load plan for this request is cancelled, so every
+                        # block it would have filled is now invalid on the engine side,
+                        # not just the blocks whose GVA query failed. Report the full
+                        # planned range so the scheduler's failure accounting (and any
+                        # recompute-policy truncation) reflects the true extent.
+                        cancelled_block_ids = set(invalid_block_ids)
+                        if block_ids_by_group is not None:
+                            cancelled_block_ids.update(
+                                block_id
+                                for block_id in block_ids_by_group[load_start_block:full_blocks]
+                                if block_id is not None
+                            )
+                        with self._invalid_block_ids_lock:
+                            self._invalid_block_ids.update(cancelled_block_ids)
+                        # Never save KV computed over an unloaded prefix: the request is
+                        # doomed and the garbage prefix would poison the pool for future
+                        # requests hitting the same content hashes. Record the request so
+                        # the SfaRemoteD2H producer skips its PD push as well.
+                        request.can_save = False
+                        record_failed_load((request.req_id,))
+                        logger.warning(
+                            "load_gvas: req=%s invalid_blocks=%d; canceling load "
+                            "(no save, no PD push); scheduler will fail the request",
+                            request.req_id,
+                            len(cancelled_block_ids),
+                        )
+                        request.load_spec = None
+                        request.load_keys = []
+                        request.load_block_gvas_by_group_np = None
+                        request.load_block_gvas_np = None
+                        all_group_load_gvas = []
+                        all_group_load_keys = []
+                        break
+                    else:
+                        leased_keys_to_release = list(
+                            dict.fromkeys(
+                                [
+                                    *all_group_load_keys,
+                                    *leased_keys,
+                                ]
+                            )
+                        )
+                        if leased_keys_to_release:
+                            self.m_store.batch_remove_lease(leased_keys_to_release)
+                        raise RuntimeError(
+                            "Layerwise multi-group KV load failed and cannot "
+                            "safely fall back to per-block recomputation: "
+                            f"request={request.req_id}, "
+                            f"failed_blocks={invalid_block_ids}"
+                        )
                 all_group_load_keys.extend(leased_keys)
 
                 logger.debug(
@@ -2587,6 +2680,10 @@ class KVPoolWorker:
         else:
             req_ids = self._current_layerwise_last_chunk_req_ids.copy()
             self._release_layerwise_requests_terminal(req_ids)
+            if self.prefill_slot_provider is not None:
+                continuing = self._current_layerwise_request_ids - req_ids
+                self._release_layerwise_requests_for_retry(continuing)
+                req_ids.update(continuing)
         self._current_layerwise_request_ids.difference_update(req_ids)
         self._current_layerwise_last_chunk_req_ids.difference_update(req_ids)
 
@@ -2700,7 +2797,12 @@ class KVPoolWorker:
             key_slots.append((key, request.block_ids[block_index], block_index))
         return key_slots
 
-    def _open_layerwise_get_sessions(self, request_key_slots: list[tuple[ReqMeta, str, int, int | None]]) -> None:
+    def _open_layerwise_get_sessions(
+        self,
+        request_key_slots: list[tuple[ReqMeta, str, int, int | None]],
+        *,
+        fallback_key: Callable[[ReqMeta, str, int], str | None] | None = None,
+    ) -> None:
         if not request_key_slots:
             return
         keys = list(dict.fromkeys(key for _, key, _, _ in request_key_slots))
@@ -2723,14 +2825,38 @@ class KVPoolWorker:
         results_by_key = dict(zip(keys, results, strict=True))
         for key, result in results_by_key.items():
             self._layerwise_session_tracker.record_get_result(key, request_ids_by_key[key], succeeded=result == 0)
+        replacements: dict[tuple[int, int | None], str] = {}
+        if fallback_key is not None and any(results):
+            owners: dict[str, set[str]] = {}
+            for request, key, _, slot in request_key_slots:
+                if results_by_key[key] != 0 and (alternate := fallback_key(request, key, results_by_key[key])):
+                    replacements[id(request), slot] = alternate
+                    owners.setdefault(alternate, set()).add(request.req_id)
+            if owners:
+                alternates = list(owners)
+                try:
+                    alternate_results = self._start_layerwise_get_keys(alternates)
+                except Exception:
+                    self._release_failed_layerwise_get_attempts(owners)
+                    raise
+                for key, result in zip(alternates, alternate_results, strict=True):
+                    results_by_key[key] = result
+                    self._layerwise_session_tracker.record_get_result(key, owners[key], succeeded=result == 0)
         request_load_keys: dict[int, list[str]] = {}
         request_seen_keys: dict[int, set[str]] = {}
         requests_by_id: dict[int, ReqMeta] = {}
         for request, key, block_id, slot in request_key_slots:
             request_identity = id(request)
+            alternate = replacements.get((request_identity, slot)) if replacements else None
             requests_by_id[request_identity] = request
             request_load_keys.setdefault(request_identity, [])
             request_seen_keys.setdefault(request_identity, set())
+            if alternate is not None and results_by_key[alternate] == 0:
+                assert slot is not None
+                request.load_block_keys[slot] = alternate
+                if request.range_tokens and key in request.range_tokens:
+                    request.range_tokens[alternate] = request.range_tokens[key]
+                key = alternate
             if results_by_key[key] == 0:
                 if key not in request_seen_keys[request_identity]:
                     request_load_keys[request_identity].append(key)
@@ -2979,7 +3105,8 @@ class KVPoolWorker:
         else:
             num_local = self.num_layers
         for request in requests:
-            request.store_masks = self._compute_reachable_store_masks(request)
+            if request.prefill_history is None:
+                request.store_masks = self._compute_reachable_store_masks(request)
         group_requests = {}
         if self.use_block_key_layerwise:
             group_requests = self.layerwise_protocol.prepare_layerwise_sessions(self, requests)
@@ -2998,7 +3125,6 @@ class KVPoolWorker:
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
                 )
         self._build_shared_load_data()
-
     def _check_hybrid_load_errors(self) -> None:
         # Memcache reports invalid blocks through the existing scheduler policy.
         if self.use_layerwise_transfer:
@@ -3021,13 +3147,16 @@ class KVPoolWorker:
         """Start current-layer put only once KV is ready at attention entry."""
         if not is_kv_save_role(self.kv_role, self.consumer_is_to_put):
             return
+        self._attention_saved_layers.add(layer_id)
+        self._enqueue_layer_save(layer_id)
+
+    def _enqueue_layer_save(self, layer_id: int) -> None:
         assert self.sync_save_events is not None
         assert self.layer_save_finished_events is not None
         assert self.kv_send_thread is not None
         sync_save_events = self.sync_save_events
         save_finished_events = self.layer_save_finished_events
         send_thread = self.kv_send_thread
-        self._attention_saved_layers.add(layer_id)
         sync_save_events[layer_id].record()
         tasks = self.layer_save_tasks[layer_id]
         if not tasks:
@@ -3036,7 +3165,11 @@ class KVPoolWorker:
         for task in tasks:
             for block_range in task.block_ranges:
                 send_thread.add_stored_request(block_range.request.req_id)
-        send_thread.add_request(tasks)
+        if self.prefill_slot_provider is not None:
+            assert isinstance(send_thread, KVCacheStoreLayerSendingThread)
+            send_thread.add_prefill_save(tasks, self.prefill_slot_provider(), layer_id)
+        else:
+            send_thread.add_request(tasks)
 
     def _finish_attention_window(self) -> None:
         try:
@@ -3096,20 +3229,20 @@ class KVPoolWorker:
             # Errors are still surfaced per layer by wait_for_layer_load.
             self._check_hybrid_load_errors()
 
-    def _submit_ready_layer_loads(self) -> None:
+    def _submit_ready_layer_loads(self, *, restore_only: bool = False) -> None:
         assert self.kv_recv_thread is not None
         recv_thread = self.kv_recv_thread
 
         def submit_layer_load(layer_id: int) -> bool:
             reuse_source = self.prefetch_layer_map.get(layer_id)
-            if not self.layer_load_tasks[layer_id] and reuse_source is None:
+            if not self.layer_load_tasks[layer_id] and reuse_source is None and self.prefill_slot_provider is None:
                 return False
             attention_start_gate = None
-            if self.layer_load_tasks[layer_id] and layer_id != self.current_layer:
+            if not restore_only and self.layer_load_tasks[layer_id] and layer_id != self.current_layer:
                 attention_start_gate = get_attention_compute_start_gate()
             recv_thread.add_request(
                 LayerLoadTask(  # type: ignore[arg-type]
-                    wait_for_save_layer=reuse_source,
+                    wait_for_save_layer=reuse_source if self.prefill_slot_provider is None else None,
                     transfer_tasks=self.layer_load_tasks[layer_id],
                     layer_id=layer_id,
                     attention_start_gate=attention_start_gate,
@@ -3123,7 +3256,21 @@ class KVPoolWorker:
             self.next_layer_to_submit += 1
             submit_layer_load(layer_id)
 
-    def wait_for_layer_load(self) -> None:
+    def restore_prefill_step(self, send_layer: Callable[[int], None]) -> None:
+        if self.prefill_slot_provider is None or self.current_layer != 0 or any(self.layer_save_tasks):
+            raise RuntimeError("Store restore requires a freshly bound layerwise Prefill step")
+        slots = self.prefill_slot_provider()
+        try:
+            for layer in range(self.num_layers):
+                self.wait_for_layer_load(restore_only=True)
+                send_layer(layer)
+                slots.seal(slots.epoch(layer))
+                self.current_layer += 1
+        except Exception as exc:
+            slots.abort(str(exc) or type(exc).__name__)
+            raise
+
+    def wait_for_layer_load(self, *, restore_only: bool = False) -> None:
         if self.current_layer >= self.num_layers:
             return
         assert self.layer_load_finished_events is not None
@@ -3131,21 +3278,27 @@ class KVPoolWorker:
         gate = reset_attention_compute_start_gate()
         try:
             self.kv_recv_thread.raise_if_failed()
-            if getattr(self, "block_key_hybrid", False):
+            if not restore_only and getattr(self, "block_key_hybrid", False):
                 layer_id = self.current_layer
                 # Conv/recurrent state is updated inside attention, after this
                 # entry event. Preserve its post-compute save hook.
                 if layer_id not in self._recurrent_layers:
                     gate.on_start = lambda: self._submit_attention_save(layer_id)
                 gate.on_finish = self._finish_attention_window
-            if getattr(self, "block_key_hybrid", False) and self.next_layer_to_submit <= self.current_layer:
+            if (
+                not restore_only
+                and getattr(self, "block_key_hybrid", False)
+                and self.next_layer_to_submit <= self.current_layer
+            ):
                 # An unprefetched demand load must not race earlier collectives.
                 boundary = torch.npu.Event()
                 boundary.record()
                 boundary.synchronize()
-            self._submit_ready_layer_loads()
+            self._submit_ready_layer_loads(restore_only=restore_only)
             should_wait = (
-                bool(self.layer_load_tasks[self.current_layer]) or self.current_layer in self.prefetch_layer_map
+                self.prefill_slot_provider is not None
+                or bool(self.layer_load_tasks[self.current_layer])
+                or self.current_layer in self.prefetch_layer_map
             )
             if should_wait:
                 while not self.layer_load_finished_events[self.current_layer].wait(timeout=10):
@@ -3156,9 +3309,11 @@ class KVPoolWorker:
                 self.external_slot_release_waiter(self.current_layer)
             if getattr(self, "block_key_hybrid", False):
                 self._check_hybrid_load_errors()
-        except Exception:
+        except Exception as exc:
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
+            if self.prefill_slot_provider is not None:
+                self.prefill_slot_provider().abort(str(exc) or type(exc).__name__)
             if getattr(self, "block_key_hybrid", False):
                 gate.cancel()
                 # Range calls must finish before releasing their get sessions.
@@ -3200,14 +3355,13 @@ class KVPoolWorker:
         send_thread = self.kv_send_thread
         send_thread.raise_if_failed()
         if self.current_layer not in self._attention_saved_layers:
-            self.sync_save_events[self.current_layer].record()
-            if self.layer_save_tasks[self.current_layer]:
-                for task in self.layer_save_tasks[self.current_layer]:
-                    for block_range in task.block_ranges:
-                        send_thread.add_stored_request(block_range.request.req_id)
-                send_thread.add_request(self.layer_save_tasks[self.current_layer])  # type: ignore[arg-type]
-            else:
-                self.layer_save_finished_events[self.current_layer].set()
+            self._enqueue_layer_save(self.current_layer)
+        if self.prefill_slot_provider is not None:
+            slots = self.prefill_slot_provider()
+            # The save hook follows attention. Only waiting to overwrite a
+            # slot needs to synchronize the compute stream with this event.
+            event = torch.npu.current_stream().record_event()
+            slots.seal(slots.epoch(self.current_layer), event.synchronize)
         if self.block_key_hybrid:
             # Recurrent and record-only paths do not exit an attention window.
             self._finish_attention_window()
@@ -3253,7 +3407,7 @@ class KVPoolWorker:
                 while not save_finished_events[layer_id].wait(timeout=10):
                     send_thread.raise_if_failed()
             send_thread.raise_if_failed()
-        reuse_source_layers = set(self.prefetch_layer_map.values())
+        reuse_source_layers = set(self.prefetch_layer_map.values()) if self.prefill_slot_provider is None else set()
         for layer_id in range(num_local):
             if layer_id in reuse_source_layers:
                 continue

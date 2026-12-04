@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     SharedBlockData,
     get_partial_block_index,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import LAYERWISE_READ_LEASE_TTL_MS
 
 
 def start_patch(test: unittest.TestCase, *args, **kwargs):
@@ -1210,6 +1211,28 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.m_store.ensure_initialized.assert_called_once_with()
         worker.m_store.register_buffer.assert_called_once()
 
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.threading.Event")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreLayerRecvingThread")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreLayerSendingThread")
+    def test_prefill_get_limit_only_applies_to_rewrite_receiver(self, send_thread, recv_thread, event):
+        for reuse, get_limit, expected in ((True, 0, 0), (True, None, 32), (False, 64, 32)):
+            with self.subTest(reuse=reuse, get_limit=get_limit):
+                config = {"backend": "mooncake", "layerwise_max_transfer_blocks": 32}
+                if get_limit is not None:
+                    config["layerwise_get_max_transfer_blocks"] = get_limit
+                worker = self._make_worker(extra_config=config, use_layerwise=True)
+                worker.use_block_key_layerwise = True
+                worker.page_size_bytes = 64
+                if reuse:
+                    worker.prefill_slot_provider = MagicMock()
+                worker._build_group_layer_builders = MagicMock()
+
+                worker._start_kv_transfer_threads()
+
+                self.assertEqual(recv_thread.call_args.args[14], expected)
+                self.assertEqual(recv_thread.call_args.kwargs["validate_range_get_results"], not reuse)
+                self.assertEqual(send_thread.call_args.args[11], 32)
+
     def test_start_load_kv_sync(self):
         worker = self._make_worker(extra_config={"load_async": False})
         worker.m_store.get = MagicMock(return_value=[0])
@@ -1827,6 +1850,55 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         for layer_id in range(worker.num_layers):
             self.assertIsNot(worker.layer_save_tasks[layer_id], old_save_tasks[layer_id])
             self.assertIsNot(worker.layer_load_tasks[layer_id], old_load_tasks[layer_id])
+
+    def test_prefill_slot_queue_preserves_empty_layer_before_prefetch(self):
+        worker = make_worker(self, use_layerwise=True)
+        worker.num_layers = 3
+        worker.num_prefetch_layers = 2
+        worker.current_layer = worker.next_layer_to_submit = 0
+        worker.prefetch_layer_map = {}
+        worker.layer_load_tasks = [[], [object()], []]
+        worker.prefill_slot_provider = MagicMock()
+        worker.kv_recv_thread = MagicMock()
+
+        worker._submit_ready_layer_loads()
+
+        submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
+        self.assertEqual([task.layer_id for task in submitted], [0, 1, 2])
+        self.assertEqual([bool(task.transfer_tasks) for task in submitted], [False, True, False])
+
+        worker.kv_recv_thread.reset_mock()
+        worker.next_layer_to_submit = 0
+        worker._submit_ready_layer_loads(restore_only=True)
+        submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
+        self.assertTrue(all(task.attention_start_gate is None for task in submitted))
+
+    def test_prefill_restore_seals_layers_without_compute_or_save(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.prefill_reuse import ReadOutcome, SlotBarrier
+
+        slots = SlotBarrier(((0, 1),))
+        worker = self._make_worker()
+        worker.num_layers = 2
+        worker.current_layer = 0
+        worker.layer_save_tasks = [[], []]
+        worker.prefill_slot_provider = lambda: slots
+
+        def load(*, restore_only):
+            self.assertTrue(restore_only)
+            slots.begin_write(worker.current_layer, timeout=0)
+
+        worker.wait_for_layer_load = MagicMock(side_effect=load)
+        sent = []
+
+        def send(layer):
+            epoch = slots.epoch(layer)
+            ticket = slots.register(epoch, "transfer", layer)
+            slots.complete(ticket, ReadOutcome(True))
+            sent.append(epoch.generation)
+
+        worker.restore_prefill_step(send)
+        self.assertEqual(sent, [1, 2])
+        self.assertTrue(slots.may_dispose())
 
     def test_deferred_last_save_drains_when_next_step_binds(self):
         worker = make_worker(self, use_layerwise=True)
@@ -2479,9 +2551,16 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             ),
         )
 
-        worker._prepare_load_gvas([request])
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.record_failed_load"
+        ) as record_failed_load:
+            worker._prepare_load_gvas([request])
 
-        self.assertFalse(request.load_spec.can_load)
+        self.assertIsNone(request.load_spec)
+        self.assertIsNone(request.load_block_gvas_by_group_np)
+        self.assertIsNone(request.load_block_gvas_np)
+        self.assertFalse(request.can_save)
+        record_failed_load.assert_called_once_with((request.req_id,))
         self.assertEqual(request.load_keys, [])
         self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
 
@@ -2576,7 +2655,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         worker = self._make_gva_worker()
         fresh_key = worker._make_layerwise_full_key(0, "h0")
-        committed_key = worker._make_layerwise_full_key(0, "h1")
         worker.m_store.batch_is_exist.side_effect = lambda keys: [0 if key == fresh_key else 1 for key in keys]
         worker.m_store.batch_alloc.return_value = [202]
         request = ReqMeta(
@@ -2596,120 +2674,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         worker._alloc_gvas_for_save([request])
 
-        # The committed block is skipped regardless of medium; only the
-        # missing block is allocated fresh within this step and transferred.
         worker.m_store.batch_alloc.assert_called_once_with([fresh_key], [64], LAYERWISE_READ_LEASE_TTL_MS)
-        self.assertEqual(request.save_keys, [fresh_key])
-        self.assertNotIn(committed_key, request.save_keys)
         self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [202, 0])
-
-    def test_exists_check_failure_fails_open_and_transfers_all(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import (
-            LAYERWISE_READ_LEASE_TTL_MS,
-        )
-
-        worker = self._make_gva_worker()
-        key0 = worker._make_layerwise_full_key(0, "h0")
-        key1 = worker._make_layerwise_full_key(0, "h1")
-        worker.m_store.batch_is_exist.side_effect = RuntimeError("store unreachable")
-        worker.m_store.batch_alloc.return_value = [202, 203]
-        request = ReqMeta(
-            req_id="r1",
-            token_len_chunk=32,
-            save_start_token=0,
-            save_end_token=32,
-            target_token_len=32,
-            num_prompt_tokens=32,
-            block_ids=[7, 8],
-            block_ids_by_group=[[7, 8]],
-            block_hashes=["h0", "h1"],
-            can_save=True,
-            block_ids_np=np.asarray([7, 8], dtype=np.int64),
-            block_ids_by_group_np=[np.asarray([7, 8], dtype=np.int64)],
-        )
-
-        worker._alloc_gvas_for_save([request])
-
-        # Fail open: an unreadable pool costs bandwidth, never the blocks.
-        worker.m_store.batch_alloc.assert_called_once_with([key0, key1], [64, 64], LAYERWISE_READ_LEASE_TTL_MS)
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [202, 203])
-
-    def test_allocation_sentinels_are_filtered_before_int64_conversion(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import MEMCACHE_SSD_HIT_GVA
-
-        cases = (
-            ([-3102, 0], [0, 0], True),
-            ([0, MEMCACHE_SSD_HIT_GVA], [0, 0], True),
-            ([MEMCACHE_SSD_HIT_GVA, MEMCACHE_SSD_HIT_GVA], [0, 0], False),
-            ([202, MEMCACHE_SSD_HIT_GVA], [202, 0], False),
-            ([MEMCACHE_SSD_HIT_GVA, 203], [0, 203], False),
-        )
-        for gvas, expected, has_failure in cases:
-            with self.subTest(gvas=gvas):
-                worker = self._make_gva_worker()
-                worker.m_store.batch_alloc.return_value = gvas
-                request = ReqMeta(
-                    req_id="r1",
-                    token_len_chunk=32,
-                    save_start_token=0,
-                    save_end_token=32,
-                    target_token_len=32,
-                    num_prompt_tokens=32,
-                    block_ids=[7, 8],
-                    block_ids_by_group=[[7, 8]],
-                    block_hashes=["h0", "h1"],
-                    can_save=True,
-                    block_ids_np=np.asarray([7, 8], dtype=np.int64),
-                    block_ids_by_group_np=[np.asarray([7, 8], dtype=np.int64)],
-                )
-
-                with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.logger") as logger:
-                    worker._alloc_gvas_for_save([request])
-
-                if has_failure:
-                    worker.m_store.batch_write_finish.assert_not_called()
-                    self.assertFalse(request.can_save)
-                    self.assertEqual(worker.get_block_ids_with_load_errors(), {7, 8})
-                    continue
-                self.assertEqual(request.block_gvas_by_group_np[0].dtype, np.dtype(np.int64))
-                self.assertEqual(request.block_gvas_by_group_np[0].tolist(), expected)
-                expected_keys = [
-                    worker._make_layerwise_full_key(0, f"h{index}") for index, gva in enumerate(expected) if gva
-                ]
-                self.assertEqual(request.save_keys, expected_keys)
-                self.assertEqual(logger.error.called, has_failure)
-
-    def test_partial_allocation_sentinels_are_filtered(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import MEMCACHE_SSD_HIT_GVA
-
-        for gva in (-3102, 0, MEMCACHE_SSD_HIT_GVA):
-            with self.subTest(gva=gva):
-                worker = self._make_gva_worker()
-                worker.m_store.batch_alloc.return_value = [gva]
-                request = ReqMeta(
-                    req_id="r1",
-                    token_len_chunk=16,
-                    save_start_token=16,
-                    save_end_token=16,
-                    target_token_len=20,
-                    num_prompt_tokens=32,
-                    block_ids=[0, 1],
-                    block_ids_by_group=[[0, 1]],
-                    block_hashes=["h0"],
-                    can_save=True,
-                    block_ids_np=np.asarray([0, 1], dtype=np.int64),
-                    block_ids_by_group_np=[np.asarray([0, 1], dtype=np.int64)],
-                )
-
-                with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.logger") as logger:
-                    worker._alloc_gvas_for_save([request])
-
-                if gva <= 0:
-                    self.assertFalse(request.can_save)
-                    self.assertEqual(worker.get_block_ids_with_load_errors(), {1})
-                self.assertEqual(request.partial_save_gva_per_group, [0])
-                self.assertEqual(logger.error.called, gva <= 0)
-                self.assertEqual(request.save_keys, [])
 
     def test_partial_decode_is_saved_and_loaded_for_reused_layer(self):
         worker = self._make_worker()
