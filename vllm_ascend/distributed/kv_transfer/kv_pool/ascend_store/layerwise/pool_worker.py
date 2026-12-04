@@ -24,7 +24,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
-    reset_attention_gates,
+    reset_attention_load_gate,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
@@ -151,8 +151,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if self.layerwise_backend is not None and self.layerwise_data_plane is not None
             else None
         )
-        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
-        self.layerwise_max_transfer_bytes = int(extra_config.get("layerwise_max_transfer_bytes", 0))
         # The plane routes the plane-specific parts of each transfer step; it
         # resolves worker helpers at call time, so post-init flag adjustments
         # in tests keep affecting it.
@@ -523,15 +521,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.block_size,
                 self.tp_rank,
-                self.tp_size,
                 self.dcp_size,
                 self.page_size_bytes,
                 ready_event_sending,
                 self.num_layers,
                 self.layer_save_finished_events,
                 self.sync_save_events,
-                self.layerwise_max_transfer_blocks,
-                self.layerwise_max_transfer_bytes,
                 group_builders=self._build_group_layer_builders(),
                 put_started_keys=self._put_started_keys,
                 put_started_keys_lock=self._put_started_keys_lock,
@@ -548,7 +543,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.token_database,
             self.block_size,
             self.tp_rank,
-            self.tp_size,
             self.dcp_size,
             self.page_size_bytes,
             ready_event,
@@ -556,15 +550,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_finished_events,
             self.sync_save_events,
             self.num_layers,
-            self.h2d_stagger_us,
-            self.layerwise_max_transfer_blocks,
-            self.layerwise_max_transfer_bytes,
             group_builders=self._build_group_layer_builders(),
             external_slot_release_waiter=self.external_slot_release_waiter,
             save_failure_checker=(self.kv_send_thread.raise_if_failed if self.kv_send_thread is not None else None),
             invalid_block_ids=self._invalid_block_ids,
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
+            load_session_lock=self._load_session_lock,
         )
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
@@ -608,14 +600,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _copy_dspark_prefix(self, gvas: Any, addrs: Any, sizes: Any, direction: int) -> int:
         assert isinstance(self.kv_recv_thread, KVTransferThread)
-        return self.kv_recv_thread._batch_copy_with_limits(
-            gvas,
-            addrs,
-            sizes,
-            direction,
-            self.layerwise_max_transfer_blocks,
-            self.layerwise_max_transfer_bytes,
-        )
+        return self.kv_recv_thread._batch_copy(gvas, addrs, sizes, direction)
 
     def start_load_kv(self, metadata: AscendConnectorMetadata) -> None:
         # wait_for_layer_load submits loads from tasks prepared at bind.
@@ -677,7 +662,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
-        reset_attention_gates()
+        reset_attention_load_gate()
         if self.use_kvpp:
             assert self.layer_load_finished_events is not None
             for event in self.layer_load_finished_events:
@@ -823,10 +808,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         return full_blocks, get_saved_key
 
-    def _layerwise_key_batches(self, keys: list[str]) -> list[list[str]]:
-        batch_size = self.layerwise_max_transfer_blocks if self.layerwise_max_transfer_blocks > 0 else max(1, len(keys))
-        return [keys[start : start + batch_size] for start in range(0, len(keys), batch_size)]
-
     def _probe_pool_missing_keys(self, keys: list[str], exists, error_context: str) -> list[str]:
         """Batched existence probe returning the keys not yet in the pool.
 
@@ -836,25 +817,21 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         in input order, duplicates preserved; callers deduplicate when the
         probe pattern, not the key list, must stay minimal.
         """
-        missing: list[str] = []
-        for key_batch in self._layerwise_key_batches(keys):
-            try:
-                states = exists(key_batch)
-                if len(states) != len(key_batch):
-                    raise RuntimeError(
-                        f"{error_context} existence check returned unexpected number of states: "
-                        f"expected={len(key_batch)}, actual={len(states)}"
-                    )
-                missing.extend(key for key, state in zip(key_batch, states, strict=True) if int(state) != 1)
-            except Exception as exc:
-                logger.error(
-                    "%s existence check failed keys=%d error=%s; treating all as missing",
-                    error_context,
-                    len(key_batch),
-                    exc,
+        if not keys:
+            return []
+        try:
+            states = exists(keys)
+            if len(states) != len(keys):
+                raise RuntimeError(
+                    f"{error_context} existence check returned unexpected number of states: "
+                    f"expected={len(keys)}, actual={len(states)}"
                 )
-                missing.extend(key_batch)
-        return missing
+            return [key for key, state in zip(keys, states, strict=True) if int(state) != 1]
+        except Exception as exc:
+            logger.error(
+                "%s existence check failed keys=%d error=%s; treating all as missing", error_context, len(keys), exc
+            )
+            return keys
 
     def _filter_pool_existing_keys(self, keys: list[str]) -> list[str]:
         """Drop keys whose block is already readable in the pool.
@@ -884,28 +861,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return self._probe_pool_missing_keys(keys, exists, "Block-key pool")
 
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
-        results: list[int] = []
-        for key_batch in self._layerwise_key_batches(keys):
-            results.extend(
-                require_aligned_batch_results(
-                    "batch_put_start",
-                    key_batch,
-                    self.m_store.batch_put_start(key_batch, [object_size] * len(key_batch)),
-                )
-            )
-        return results
+        if not keys:
+            return []
+        return require_aligned_batch_results(
+            "batch_put_start", keys, self.m_store.batch_put_start(keys, [object_size] * len(keys))
+        )
 
     def _start_layerwise_get_keys(self, keys: list[str]) -> list[int]:
-        results: list[int] = []
-        for key_batch in self._layerwise_key_batches(keys):
-            results.extend(
-                require_aligned_batch_results(
-                    "batch_get_start",
-                    key_batch,
-                    self.m_store.batch_get_start(key_batch),
-                )
-            )
-        return results
+        if not keys:
+            return []
+        return require_aligned_batch_results("batch_get_start", keys, self.m_store.batch_get_start(keys))
 
     def _layerwise_object_size_bytes(self) -> int:
         group_block_len = getattr(self, "group_block_len", {}).get(0, [])
@@ -926,13 +891,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._put_started_keys.difference_update(keys)
 
     def _end_layerwise_load_keys(self, keys: list[str]) -> None:
-        for key_batch in self._layerwise_key_batches(list(dict.fromkeys(keys))):
-            try:
-                result = self.m_store.batch_get_end(key_batch)
-                if result != 0:
-                    logger.error("Layerwise batch_get_end failed keys=%s result=%s", key_batch, result)
-            except Exception as exc:
-                logger.error("Layerwise batch_get_end raised keys=%s error=%s", key_batch, exc)
+        if not keys:
+            return
+        keys = list(dict.fromkeys(keys))
+        try:
+            result = self.m_store.batch_get_end(keys)
+            if result != 0:
+                logger.error("Layerwise batch_get_end failed keys=%s result=%s", keys, result)
+        except Exception as exc:
+            logger.error("Layerwise batch_get_end raised keys=%s error=%s", keys, exc)
 
     def _release_layerwise_requests_for_retry(self, req_ids: set[str]) -> None:
         with self._load_session_lock:
@@ -1595,25 +1562,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.layerwise_offload:
             self._check_hybrid_load_errors()
 
-    def _submit_attention_save(self, layer_id: int) -> None:
-        """Start current-layer put only once KV is ready at attention entry."""
-        if not is_kv_save_role(self.kv_role, self.save_decode_cache):
-            return
-        assert self.sync_save_events is not None
-        assert self.layer_save_finished_events is not None
-        assert self.kv_send_thread is not None
-        save_finished_events = self.layer_save_finished_events
-        send_thread = cast(KVCacheStoreLayerSendingThreadBase, self.kv_send_thread)
-        self._attention_saved_layers.add(layer_id)
-        tasks = self.layer_save_tasks[layer_id]
-        if not tasks:
-            save_finished_events[layer_id].set()
-            return
-        for task in tasks:
-            for block_range in task.block_ranges:
-                send_thread.add_stored_request(block_range.request.req_id)
-        send_thread.add_request(tasks)
-
     def _finish_attention_window(self) -> None:
         try:
             self._drain_attention_transfers()
@@ -1621,6 +1569,26 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._layer_load_aborted.set()
             self._data_plane.finish_sessions()
             raise
+
+    def _submit_layer_save(self, layer_id: int) -> None:
+        """Queue this layer's PUT after its cache writes, without advancing the layer."""
+        if layer_id in self._attention_saved_layers:
+            return
+        assert self.sync_save_events is not None
+        assert self.layer_save_finished_events is not None
+        assert self.kv_send_thread is not None
+        send_thread = cast(KVCacheStoreLayerSendingThreadBase, self.kv_send_thread)
+        send_thread.raise_if_failed()
+        self.sync_save_events[layer_id].record()
+        self._attention_saved_layers.add(layer_id)
+        tasks = self.layer_save_tasks[layer_id]
+        if not tasks:
+            self.layer_save_finished_events[layer_id].set()
+            return
+        for task in tasks:
+            for block_range in task.block_ranges:
+                send_thread.add_stored_request(block_range.request.req_id)
+        send_thread.add_request(tasks)
 
     def _drain_attention_transfers(self, drain_recv: bool | None = None, full: bool = False) -> None:
         """Apply the configured transfer policy at an attention boundary.
@@ -1648,8 +1616,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         including earlier PUTs when the final layer has no save task.
 
         ``full`` drains the selected queues to zero, defaulting to both queues
-        for teardown. Step completion drains writers first, then reuse readers
-        before resetting save completion events.
+        for teardown. Each layer waits for its own GET before compute, so the
+        final layer has already consumed this step's receiver tasks. Step
+        completion only drains writers before resetting save completion events.
         """
         assert self.layerwise_backend is not None
         if full and drain_recv is None:
@@ -1787,22 +1756,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return
         assert self.layer_load_finished_events is not None
         assert self.kv_recv_thread is not None
-        load_gate, save_gate = reset_attention_gates()
+        load_gate = reset_attention_load_gate()
         try:
             self.kv_recv_thread.raise_if_failed()
-            if getattr(self, "block_key_hybrid", False):
-                layer_id = self.current_layer
-                # Conv/recurrent state is updated inside attention, after this
-                # entry event. Preserve its post-compute save hook.
-                if (
-                    layer_id not in self._recurrent_layers
-                    and not self.layerwise_offload
-                    and is_kv_save_role(self.kv_role, self.save_decode_cache)
-                ):
-                    assert self.sync_save_events is not None
-                    save_gate.event = self.sync_save_events[layer_id]
-                    save_gate.on_start = lambda: self._submit_attention_save(layer_id)
-                save_gate.on_finish = self._finish_attention_window
             should_wait = (
                 bool(self.layer_load_tasks[self.current_layer]) or self.current_layer in self.prefetch_layer_map
             )
@@ -1838,7 +1794,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._layer_load_aborted.set()
             if getattr(self, "block_key_hybrid", False):
                 load_gate.cancel()
-                save_gate.cancel()
                 # Range calls must finish before releasing their get sessions.
                 with suppress(Exception):
                     self._drain_attention_transfers(full=True)
@@ -1870,22 +1825,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         if self.current_layer >= num_local:
             return
-        assert self.sync_save_events is not None
-        assert self.layer_save_finished_events is not None
-        assert self.kv_send_thread is not None
-        send_thread = cast(KVCacheStoreLayerSendingThreadBase, self.kv_send_thread)
-        send_thread.raise_if_failed()
-        if self.current_layer not in self._attention_saved_layers:
-            self.sync_save_events[self.current_layer].record()
-            if self.layer_save_tasks[self.current_layer]:
-                for task in self.layer_save_tasks[self.current_layer]:
-                    for block_range in task.block_ranges:
-                        send_thread.add_stored_request(block_range.request.req_id)
-                send_thread.add_request(self.layer_save_tasks[self.current_layer])  # type: ignore[arg-type]
-            else:
-                self.layer_save_finished_events[self.current_layer].set()
+        # Record KV readiness and submit this layer's PUT at the layer end.
+        self._submit_layer_save(self.current_layer)
         if self.block_key_hybrid:
-            # Recurrent and record-only paths do not exit an attention window.
+            # Apply the send backlog policy after this layer's put is enqueued.
             self._finish_attention_window()
         if self.current_layer == num_local - 1:
             if _LW_DEFER_LAST_SAVE and not (self.use_block_key_layerwise and self.layerwise_offload):

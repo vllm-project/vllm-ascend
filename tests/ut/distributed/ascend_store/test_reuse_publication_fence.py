@@ -57,7 +57,7 @@ class TestReusePublicationFence(unittest.TestCase):
                         ),
                         patch.object(module, "get_tp_group", return_value=tp_group),
                         patch.object(module, "get_pcp_group", return_value=pcp_group),
-                        patch.object(module, "reset_attention_gates"),
+                        patch.object(module, "reset_attention_load_gate"),
                     ):
                         metadata = module.AscendConnectorMetadata(set())
                         metadata.requests = requests
