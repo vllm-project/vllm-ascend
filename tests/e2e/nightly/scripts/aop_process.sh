@@ -59,26 +59,34 @@ BISECT_NO_VERIFY_BAD="${19:-}"
 BISECT_FORCE_INITIAL_BUILD="${20:-}"
 BISECT_CONFIG_BASE_PATH="${21:-}"
 
-echo "================================================"
-echo " PROCESS - needs attention"
-echo "   Failure type : ${FT}"
-echo "   Commit age   : ${AGE} days"
-echo "   Runner       : ${RUNNER}"
-echo "   Tests        : ${TESTS:-N/A}"
-echo "   Config       : ${CONFIG:-N/A}"
-echo "   Scene        : ${SCENE}"
-echo "   Bad commit   : ${BAD_COMMIT}"
-echo "   PyTest       : ${PYTEST_SUMMARY:-N/A}"
-echo "   YAML         : ${YAML_SUMMARY:-N/A}"
-echo "================================================"
-
-echo "::group::Failed test details"
-for f in /tmp/test-logs/pytest-driven.log /tmp/test-logs/yaml-test.log /tmp/test-logs/multi-node.log; do
-  if [ -f "$f" ]; then
-    grep -A 10 'FAILED' "$f" || true
+if [ "$FT" = "bisect-only" ]; then
+  if [ -z "$CONFIG" ]; then
+    echo "ERROR: --bisect-only requires a YAML test case"
+    exit 1
   fi
-done
-echo "::endgroup::"
+  echo "Direct bisect for ${CONFIG} (${SCENE})"
+else
+  echo "================================================"
+  echo " PROCESS - needs attention"
+  echo "   Failure type : ${FT}"
+  echo "   Commit age   : ${AGE} days"
+  echo "   Runner       : ${RUNNER}"
+  echo "   Tests        : ${TESTS:-N/A}"
+  echo "   Config       : ${CONFIG:-N/A}"
+  echo "   Scene        : ${SCENE}"
+  echo "   Bad commit   : ${BAD_COMMIT}"
+  echo "   PyTest       : ${PYTEST_SUMMARY:-N/A}"
+  echo "   YAML         : ${YAML_SUMMARY:-N/A}"
+  echo "================================================"
+
+  echo "::group::Failed test details"
+  for f in /tmp/test-logs/pytest-driven.log /tmp/test-logs/yaml-test.log /tmp/test-logs/multi-node.log; do
+    if [ -f "$f" ]; then
+      grep -A 10 'FAILED' "$f" || true
+    fi
+  done
+  echo "::endgroup::"
+fi
 
 # =====================================================
 # Auto bisect

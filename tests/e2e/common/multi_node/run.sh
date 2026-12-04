@@ -4,6 +4,7 @@ set -euo pipefail
 BISECT_SOC="${1:-}"
 MAX_GOOD_AGE_DAYS="${2:-3}"
 BISECT_SCENE="${3:-multi_node}"
+BISECT_ONLY="${4:-false}"
 
 export VLLM_ASCEND_BUILD_CACHE_DIR="/root/.cache/vllm-ascend/csrc-build-cache/${BISECT_SOC:-unknown}/node-${LWS_WORKER_INDEX:-0}"
 
@@ -401,55 +402,7 @@ run_tests_with_log() {
             done
         fi
         if [ ! -f "${LOG_PREFIX}/aop_done" ]; then
-            # Per-run coordination dir under LOG_PREFIX (unique per LWS instance).
-            # The historical fixed default (/root/.cache/nightly_bisect/coord)
-            # lives on the shared PVC, so a leftover or concurrent run's state
-            # there would corrupt this run's barrier protocol.
-            local coord="${COORD_DIR:-${LOG_PREFIX}/nightly_bisect_coord}"
-            if [ -n "${COORD_DIR:-}" ]; then
-                coord="${COORD_DIR}/${LOG_PREFIX##*/}"
-            fi
-            local release="${LOG_PREFIX}/aop_done"
-            mkdir -p "$coord" "$LOG_PREFIX"
-            # Use the same per-run namespace for the leader's join gate.
-            touch "${LOG_PREFIX}/worker_ready_${LWS_WORKER_INDEX}"
-            echo "Worker: signalling ready at ${LOG_PREFIX}/worker_ready_${LWS_WORKER_INDEX}"
-            echo "Worker: joining bisect as worker node (index ${LWS_WORKER_INDEX})..."
-            cd "$WORKSPACE/vllm-ascend"
-            build_bisect_extra_args
-            BISECT_EXTRA_ARGS+=(--run-scoped-coord)
-            # Guard the agent: under `set -e` an uncaught crash would take the
-            # whole pod down silently; instead capture the exit code and keep
-            # the logs collectable.
-            local worker_bisect_rc=0
-            python -m tools.bisect.auto_bisect \
-                --scene multi_node \
-                --config-yaml "${CONFIG_YAML_PATH}" \
-                --bad-commit "${BISECT_BAD_COMMIT:-HEAD}" \
-                --soc "$BISECT_SOC" \
-                --coord-dir "${coord}" \
-                --release-file "${release}" \
-                "${BISECT_EXTRA_ARGS[@]}" || worker_bisect_rc=$?
-            echo "Worker: bisect agent exited (rc=${worker_bisect_rc})"
-            if [ "$worker_bisect_rc" -eq 0 ]; then
-                # Clean exit (DONE received): wait for the leader's release
-                # signal, which appears when its AOP pipeline finishes.
-                local release_timeout_s=300
-                local release_deadline=$((SECONDS + release_timeout_s))
-                while [ ! -f "$release" ]; do
-                    if [ "$SECONDS" -ge "$release_deadline" ]; then
-                        echo "Worker: timed out waiting for leader release after ${release_timeout_s}s"
-                        exit 1
-                    fi
-                    sleep 5
-                done
-                echo "Worker: release signal received, exiting"
-            else
-                # Crashed agent: nothing left to do here -- exit immediately so
-                # the failure stays visible instead of holding the pod (and its
-                # NPUs) in an endless release wait.
-                echo "Worker: bisect agent failed; exiting without waiting for the release signal"
-            fi
+            run_bisect_worker || true
             exit 1
         else
             echo "Worker: leader finished successfully, exiting"
@@ -458,6 +411,59 @@ run_tests_with_log() {
     if [ "$outputs_ret" -ne 0 ]; then
         print_failure "Failed to preserve AISBench outputs"
     fi
+}
+
+run_bisect_worker() {
+    # Per-run coordination dir under LOG_PREFIX (unique per LWS instance).
+    # The historical fixed default (/root/.cache/nightly_bisect/coord)
+    # lives on the shared PVC, so a leftover or concurrent run's state
+    # there would corrupt this run's barrier protocol.
+    local coord="${COORD_DIR:-${LOG_PREFIX}/nightly_bisect_coord}"
+    if [ -n "${COORD_DIR:-}" ]; then
+        coord="${COORD_DIR}/${LOG_PREFIX##*/}"
+    fi
+    local release="${LOG_PREFIX}/aop_done"
+    mkdir -p "$coord" "$LOG_PREFIX" || return 1
+    # Use the same per-run namespace for the leader's join gate.
+    touch "${LOG_PREFIX}/worker_ready_${LWS_WORKER_INDEX}" || return 1
+    echo "Worker: signalling ready at ${LOG_PREFIX}/worker_ready_${LWS_WORKER_INDEX}"
+    echo "Worker: joining bisect as worker node (index ${LWS_WORKER_INDEX})..."
+    cd "$WORKSPACE/vllm-ascend" || return 1
+    build_bisect_extra_args
+    BISECT_EXTRA_ARGS+=(--run-scoped-coord)
+    # Guard the agent: under `set -e` an uncaught crash would take the
+    # whole pod down silently; instead capture the exit code and keep
+    # the logs collectable.
+    local worker_bisect_rc=0
+    python -m tools.bisect.auto_bisect \
+        --scene multi_node \
+        --config-yaml "${CONFIG_YAML_PATH}" \
+        --bad-commit "${BISECT_BAD_COMMIT:-HEAD}" \
+        --soc "$BISECT_SOC" \
+        --coord-dir "${coord}" \
+        --release-file "${release}" \
+        "${BISECT_EXTRA_ARGS[@]}" || worker_bisect_rc=$?
+    echo "Worker: bisect agent exited (rc=${worker_bisect_rc})"
+    if [ "$worker_bisect_rc" -eq 0 ]; then
+        # Clean exit (DONE received): wait for the leader's release
+        # signal, which appears when its AOP pipeline finishes.
+        local release_timeout_s=300
+        local release_deadline=$((SECONDS + release_timeout_s))
+        while [ ! -f "$release" ]; do
+            if [ "$SECONDS" -ge "$release_deadline" ]; then
+                echo "Worker: timed out waiting for leader release after ${release_timeout_s}s"
+                return 1
+            fi
+            sleep 5
+        done
+        echo "Worker: release signal received, exiting"
+    else
+        # Crashed agent: nothing left to do here -- exit immediately so
+        # the failure stays visible instead of holding the pod (and its
+        # NPUs) in an endless release wait.
+        echo "Worker: bisect agent failed; exiting without waiting for the release signal"
+    fi
+    return "$worker_bisect_rc"
 }
 
 # Run AOP decision pipeline on failure: classify → check age → bisect-or-exit
@@ -610,12 +616,19 @@ aop_pipeline() {
         fi
     fi
 
-    # ---- Step 3: Bisect ----
+    run_bisect_master "$case_name" || true
+    echo "=== AOP Pipeline (Pod) - END ==="
+    return 1
+}
+
+run_bisect_master() {
+    local case_name="$1"
+    local table="${GOOD_TABLE:-}"
     echo ""
-    echo "--- [3/3] Run bisect ---"
+    echo "--- Run bisect ---"
     echo "  Scene       : multi_node"
     echo "  Config      : ${CONFIG_YAML_PATH}"
-    echo "  Bad commit  : HEAD"
+    echo "  Bad commit  : ${BISECT_BAD_COMMIT:-HEAD}"
     echo "  Name        : ${case_name}"
     # Per-run coordination dir under LOG_PREFIX (see the worker branch above).
     local coord="${COORD_DIR:-${LOG_PREFIX}/nightly_bisect_coord}"
@@ -643,7 +656,7 @@ aop_pipeline() {
         echo "  WARNING: no worker signalled ready within 60s; the bisect master will abort if none joins"
     fi
 
-    cd "$WORKSPACE/vllm-ascend"
+    cd "$WORKSPACE/vllm-ascend" || return 1
     local bisect_rc=0
     build_bisect_extra_args
     python -m tools.bisect.auto_bisect \
@@ -656,8 +669,23 @@ aop_pipeline() {
         --soc "$BISECT_SOC" \
         "${BISECT_EXTRA_ARGS[@]}" || bisect_rc=$?
     echo "  bisect completed (exit code: ${bisect_rc})"
-    echo "=== AOP Pipeline (Pod) - END ==="
-    return 1
+    return "$bisect_rc"
+}
+
+run_direct_bisect() {
+    kill_npu_processes || true
+    mkdir -p "$LOG_PREFIX"
+    if [ "${LWS_WORKER_INDEX:-}" != "0" ]; then
+        run_bisect_worker
+        return
+    fi
+
+    local case_name="${BENCHMARK_JOB_NAME:-}"
+    case_name="${case_name#"${VLLM_ASCEND_BRANCH:-main}-"}"
+    local bisect_rc=0
+    run_bisect_master "${case_name:-${CONFIG_YAML_PATH%.yaml}}" || bisect_rc=$?
+    touch "${LOG_PREFIX}/aop_done"
+    return "$bisect_rc"
 }
 
 clear_logs() {
@@ -729,7 +757,11 @@ main() {
     show_vllm_info
     show_triton_ascend_info
     cd "$WORKSPACE/vllm-ascend"
-    run_tests_with_log
+    if [ "$BISECT_ONLY" = "true" ]; then
+        run_direct_bisect
+    else
+        run_tests_with_log
+    fi
 }
 
 main "$@"

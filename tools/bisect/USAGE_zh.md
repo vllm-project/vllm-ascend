@@ -58,9 +58,15 @@ PR 上传后,有权限的用户可在 PR 评论:
 
 ```text
 /nightly all --aop_enabled
+/nightly qwen_3_6_27b_w8a8_A3 --a3-560t --bisect-only
 /weekly all --aop_enabled
 /weekly <case-name> --aop_enabled
 ```
+
+`--bisect-only` 支持指定名称的 YAML 用例。单机和多机完成环境准备后直接进入二分，
+跳过独立的 Nightly pytest 和失败分类。二分默认仍验证 good 和 bad 端点。
+good 默认从用例的成功记录读取，可用 `--good-commit` 指定。
+bad 默认使用检出的 PR commit，可用 `--bad-commit` 指定。
 
 评论命令由默认分支上的 workflow 解析,再把 PR SHA 交给 nightly/weekly workflow
 测试。因此 workflow 自身的改动需合入默认分支后才会生效。

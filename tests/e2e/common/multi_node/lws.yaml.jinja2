@@ -105,7 +105,8 @@ spec:
               - |
                 bash /root/.cache/tests/run.sh \
                   "{{ soc_version | default("") }}" \
-                  "{{ max_good_age_days | default("3") }}"
+                  "{{ max_good_age_days | default("3") }}" \
+                  multi_node "{{ bisect_only | default("false") }}"
 {% set soc = soc_version | default("a3") | lower %}
 {% if soc in ["a2","a3"] %}
             resources:
@@ -245,7 +246,8 @@ spec:
               - |
                 bash /root/.cache/tests/run.sh \
                   "{{ soc_version | default("") }}" \
-                  "{{ max_good_age_days | default("3") }}"
+                  "{{ max_good_age_days | default("3") }}" \
+                  multi_node "{{ bisect_only | default("false") }}"
 {% set soc = soc_version | default("a3") | lower %}
 {% if soc in ["a2","a3"] %}
             resources:

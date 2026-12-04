@@ -95,9 +95,16 @@ After opening a PR, an authorized contributor can comment:
 
 ```text
 /nightly all --aop_enabled
+/nightly qwen_3_6_27b_w8a8_A3 --a3-560t --bisect-only
 /weekly all --aop_enabled
 /weekly <case-name> --aop_enabled
 ```
+
+`--bisect-only` skips the initial Nightly pytest and failure classification for
+named YAML cases. Single-node and multi-node jobs still prepare the test
+environment and run the bisect endpoint checks by default. The good endpoint
+comes from the case's good table or `--good-commit`. The bad endpoint defaults
+to the checked-out PR commit and can be set with `--bad-commit`.
 
 The slash-command dispatcher starts the corresponding workflow on `main` and
 passes the PR SHA for the tested code. Consequently, workflow-file changes in a
