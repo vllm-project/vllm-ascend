@@ -1,0 +1,8 @@
+pr: 24609
+entries:
+  - category: feature
+    text: >-
+      Enable Ascend A3 FP32 TileLang GDN RecoverSSM integration for Qwen3.5-397B
+      (auto-selected at layer init when --use-replayssm and MTP3 are active,
+      with automatic Triton fallback and Mooncake persistent conv/checkpoint PD
+      transfer).

@@ -219,6 +219,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 [layers[name] for name in self.layer_names],
                 spec_query_len=self.num_spec + 1,
                 max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+                bind_commit=getattr(layers[self.layer_names[0]], "_gdn_recoverssm_bind_commit", None),
             )
         return self._context
 
