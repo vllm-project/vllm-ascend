@@ -1,0 +1,7 @@
+pr: 24599
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 Flash on Ascend 950 can opt into native FlashMLA target attention with packed SWA and C1/C2
+      KV caches. Set the additional configuration key `flashmla_native_kernel_path` when the bundled runtime
+      and pinned cache-writer components are available.
