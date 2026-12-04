@@ -240,9 +240,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
         # attention layer (including the QSA main owners) pads its page up
-        # to the Mamba page, while Mamba keeps its own page size. The
-        # Qwen4 hybrid planner and the upstream page-size unification then
-        # receive the same geometry the Qwen4 cache planner requires.
+        # to the Mamba page, while Mamba keeps its own page size so upstream
+        # vLLM's page-size unification and KV cache planning can run directly.
         descriptor_native_attn = {
             name
             for name, layer in attn_layers.items()

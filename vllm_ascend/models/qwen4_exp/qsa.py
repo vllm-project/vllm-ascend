@@ -749,7 +749,7 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         pages = spec.block_size // block_size
         pair_bytes = 2 * block_size * spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
-        if spec.page_size_bytes != pages * pair_bytes:
+        if spec.unpadded_page_size_bytes != pages * pair_bytes:
             raise ValueError("QSA manager pages must contain contiguous kernel K/V pairs")
         shape = (num_blocks * pages, spec.num_kv_heads, block_size, spec.head_size)
         return (shape, shape), (spec.dtype, spec.dtype)

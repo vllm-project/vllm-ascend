@@ -19,7 +19,6 @@ def test_packed_groups_leave_eagle_annotation_to_upstream():
     groups = [KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=specs["layer"])]
     with (
         patch.object(kv_cache_config_builder, "is_deepseek_v41_cache", return_value=True),
-        patch.object(kv_cache_config_builder, "get_qwen4_exp_kv_cache_groups", return_value=None),
         patch.object(kv_cache_config_builder, "group_cache_specs", return_value=specs),
         patch.object(kv_cache_config_builder, "make_cache_groups", return_value=groups),
     ):

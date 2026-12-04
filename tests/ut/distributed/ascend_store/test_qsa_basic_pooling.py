@@ -248,16 +248,24 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
     from types import SimpleNamespace
 
     import torch
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     main = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
-    raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16)
-    compressed = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=4, dtype=torch.float16, tokens_per_state=4)
-    gdn = MambaSpec(block_size=128, shapes=((2, 4), (4, 4)), dtypes=(torch.float16, torch.float32))
-    ple = MambaSpec(block_size=128, shapes=((2, 4),), dtypes=(torch.float16,))
+    page_bytes = main.page_size_bytes
+    raw = CircularBufferSpec(
+        block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16, page_size_padded=page_bytes
+    )
+    compressed = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=4, dtype=torch.float16, tokens_per_state=4, page_size_padded=page_bytes
+    )
+    gdn = MambaSpec(
+        block_size=128, shapes=((2, 4), (4, 4)), dtypes=(torch.float16, torch.float32), page_size_padded=page_bytes
+    )
+    ple = MambaSpec(block_size=128, shapes=((2, 4),), dtypes=(torch.float16,), page_size_padded=page_bytes)
     groups = [
         KVCacheGroupSpec(["model.layers.0.self_attn.attn"], main),
         KVCacheGroupSpec(["model.layers.0.self_attn.indexer.raw_key_cache"], raw),
@@ -266,15 +274,19 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
         KVCacheGroupSpec(["model.ple"], ple),
     ]
     blocks = 5
-    config = get_qwen4_exp_kv_cache_config(
+    config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
         SimpleNamespace(
-            cache_config=SimpleNamespace(num_gpu_blocks_override=blocks, prefix_cache_retention_interval=None)
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=None,
+                prefix_cache_retention_interval=None,
+                get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
+            )
         ),
         groups,
-        10**9,
+        blocks,
     )
     assert config is not None
-    descriptors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
+    descriptors = {name: tensor for tensor in config.kv_cache_tensors for name in tensor.layers}
     main_desc = descriptors["model.layers.0.self_attn.attn"]
     raw_desc = descriptors["model.layers.0.self_attn.indexer.raw_key_cache"]
     comp_desc = descriptors["model.layers.0.self_attn.indexer.compressed_key_cache"]

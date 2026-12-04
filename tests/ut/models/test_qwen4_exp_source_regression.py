@@ -87,6 +87,7 @@ def test_qwen4_exp_is_wired_only_through_mrv2() -> None:
     assert "Qwen4ExpModelState" in model_state
     assert "AscendMambaHybridModelState" in model_state
     assert "build_qwen4_kv_cache_layout" not in v2_attn
+    assert not (ROOT / "vllm_ascend/models/qwen4_exp/cache_config.py").exists()
     assert "QSAMetadataBuilder" in v2_attn
     assert "AscendQSABackend" in v2_speculator
     assert 'self.attn_architecture = "QSA"' in v2_speculator
