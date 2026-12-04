@@ -523,7 +523,22 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
-            packed_qkv_beta = torch.cat((qkv, beta), dim=-1)
+            fast_concat_op = getattr(torch.ops._C_ascend, "fast_concat_qkv_beta", None)
+            if (
+                fast_concat_op is not None
+                and qkv.dtype == torch.bfloat16
+                and qkv.dim() == 2
+                and beta.dim() == 2
+                and qkv.shape[0] == beta.shape[0]
+                and qkv.shape[1] > 0
+                and qkv.shape[1] % 16 == 0
+                and beta.shape[1] >= 12
+                and beta.shape[1] % 2 == 0
+                and qkv.shape[1] + beta.shape[1] <= 7680
+            ):
+                packed_qkv_beta = fast_concat_op(qkv.contiguous(), beta.contiguous())
+            else:
+                packed_qkv_beta = torch.cat((qkv, beta), dim=-1)
             if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # The exchange must wait for packing, and can start while G runs on main.
                 qkv_beta_ready = main.record_event()
