@@ -1,0 +1,8 @@
+pr: 24678
+entries:
+  - category: performance
+    text: >-
+      Reduced BF16 Kimi KDA/DSA gate projection latency in Ascend A5 local-TP
+      decode with KN/NZ weights when weight_nz_mode is 2 in additional config.
+      KDA MXFP8 QKV also uses matrix KN/NZ weights for nonzero weight_nz_mode;
+      the QKV latency benefit depends on batch size.

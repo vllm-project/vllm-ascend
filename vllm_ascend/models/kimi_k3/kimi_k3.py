@@ -33,6 +33,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -101,6 +102,7 @@ from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
+from vllm_ascend.ops.linear import AscendKNLinearMethod
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
@@ -167,15 +169,35 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
         return output, output_bias
 
 
+def _prepare_gate_kn_nz(layer: nn.Module) -> None:
+    if (
+        get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        and get_ascend_config().weight_nz_mode == 2
+        and isinstance(layer.quant_method, UnquantizedLinearMethod)
+    ):
+        layer.quant_method = AscendKNLinearMethod()
+
+
 class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
     """Select the Kimi K3 projection path around the Ascend KDA backend."""
 
     def __init__(self, config, vllm_config, prefix: str = "") -> None:
         super().__init__(config, vllm_config, prefix)
+        self._decode_qkv_2d_nz = False
         if self.uses_mixed_projection:
-            # Set before weight loading so fused QKV uses the same NZ GMM
-            # layout as the routed projections.
-            self.in_proj_qkvgfab._single_group_gmm_nz = True
+            method = getattr(self.in_proj_qkvgfab, "quant_method", None)
+            inner_method = getattr(method, "quant_method", method)
+            self._decode_qkv_2d_nz = (
+                getattr(self, "qkv_layout", None) is not None
+                and isinstance(inner_method, AscendW8A8MXFP8DynamicLinearMethod)
+                and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+                and get_ascend_config().weight_nz_mode != 0
+            )
+            # Local projection TP is graph-decode-only. Its QMM can consume a
+            # matrix KN/NZ weight directly, without the eager GMM group axis.
+            self.in_proj_qkvgfab._single_group_gmm_nz = not self._decode_qkv_2d_nz
+        if getattr(self, "qkv_layout", None) is not None:
+            _prepare_gate_kn_nz(self.g_proj)
 
     def _matmul_fused_qkv(
         self,
@@ -183,6 +205,10 @@ class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
     ) -> torch.Tensor:
         if self.in_proj_qkvgfab.quant_method is None:
             raise RuntimeError("KDA fused QKV quantization method is not initialized")
+        if getattr(self, "_decode_qkv_2d_nz", False):
+            # Startup profiling is eager too: do not feed rank-4 NZ matrix
+            # storage to the rank-5 single-group GMM contract in that phase.
+            return self.in_proj_qkvgfab.quant_method.apply(self.in_proj_qkvgfab, qkv_input, bias=None)
         return AscendKimiK3RoutedLinear.apply_projection(self.in_proj_qkvgfab, qkv_input)
 
 
@@ -765,6 +791,7 @@ class AscendKimiDSAAttention(AscendKimiMLAAttention):
                     prefix=f"{prefix}.g_proj",
                 )
             self.impl.g_proj = self.g_proj
+            _prepare_gate_kn_nz(self.g_proj)
 
 
 class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):

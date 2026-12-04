@@ -5,6 +5,7 @@ from typing import Any
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
@@ -15,6 +16,7 @@ from vllm_ascend.ops import linear
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
     AscendDCPGroupColumnParallelLinear,
+    AscendKNLinearMethod,
     AscendMergedColumnParallelLinear,
     AscendQKVParallelLinear,
     AscendReplicatedLinear,
@@ -25,6 +27,38 @@ from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("output_size", [64, 1536])
+def test_kn_projection_values_parameter_identity_and_reload(output_size):
+    weight = torch.randn(output_size, 256, dtype=torch.bfloat16)
+    layer = SimpleNamespace(weight=torch.nn.Parameter(weight.clone(), requires_grad=False))
+    parameter = layer.weight
+    method = AscendKNLinearMethod()
+    x = torch.randn(8, 256, dtype=torch.bfloat16)
+    with (
+        patch.object(method, "_should_pack_kn", return_value=True),
+        patch("torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor.clone()),
+        patch("vllm_ascend.ops.linear.maybe_trans_nz", side_effect=lambda tensor: tensor.clone()),
+    ):
+        method.process_weights_after_loading(layer)
+        pointer = layer._kn_nz_weight_buf.data_ptr()
+        for index in range(4):
+            assert layer.weight is parameter
+            assert layer.weight.shape == weight.shape
+            assert layer.weight.stride(0) == 1
+            assert layer._kn_nz_weight_buf.data_ptr() == pointer
+            torch.testing.assert_close(
+                torch.nn.functional.linear(x, layer.weight), torch.nn.functional.linear(x, weight)
+            )
+            method.process_weights_after_loading(layer)
+            assert layer._kn_nz_weight_buf.data_ptr() == pointer
+            if index < 3:
+                method.restore_weights_for_rl_loading(layer)
+                assert layer.weight.is_contiguous()
+                weight = torch.randn_like(weight)
+                layer.weight.data.copy_(weight)
+                method.process_weights_after_loading(layer)
 
 
 class BaseLinearTest(unittest.TestCase):
