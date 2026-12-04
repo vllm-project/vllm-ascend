@@ -27,6 +27,8 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
 from vllm.distributed import divide, get_tensor_model_parallel_rank
@@ -47,8 +49,51 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
-from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz, vllm_version_is
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    _should_trans_nz,
+    is_internal_npu_format,
+    maybe_trans_nz,
+    vllm_version_is,
+)
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+
+
+def _transposed_weight_view(weight: torch.Tensor) -> torch.Tensor:
+    """Recover the KN matrix, including load-time padding of narrow gates."""
+    output_size, input_size = weight.shape
+    padded_output_size = weight.stride(1)
+    if padded_output_size > output_size and weight.storage_offset() == 0:
+        return weight.as_strided((input_size, padded_output_size), (padded_output_size, 1))
+    return weight.t()
+
+
+def _pack_transposed_nz_weight(layer: nn.Module) -> None:
+    weight = layer.weight.data
+    output_size = weight.shape[0]
+    if not weight.is_contiguous() and weight.stride(0) == 1:
+        weight = torch_npu.npu_format_cast(_transposed_weight_view(weight), ACL_FORMAT_FRACTAL_ND).t()
+        weight = weight[:output_size].contiguous()
+    else:
+        weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
+    alignment = getattr(layer, "output_projection_alignment", 1)
+    padding = -output_size % alignment
+    if padding:
+        weight = F.pad(weight, (0, 0, 0, padding))
+    packed = maybe_trans_nz(weight.t().contiguous())
+    previous = getattr(layer, "_transposed_nz_weight_buf", None)
+    if (
+        previous is not None
+        and previous.shape == packed.shape
+        and previous.dtype == packed.dtype
+        and previous.device == packed.device
+    ):
+        previous.copy_(packed)
+    else:
+        layer._transposed_nz_weight_buf = packed
+    # Keep the checkpoint shape and Parameter object, and retain the buffer
+    # address captured by ACLGraph when weights are reloaded.
+    layer.weight.data = layer._transposed_nz_weight_buf.t()[:output_size]
 
 
 def unquantized_gemm(
@@ -56,6 +101,25 @@ def unquantized_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if (
+        bias is None
+        and weight.dtype == torch.bfloat16
+        and weight.ndim == 2
+        and not weight.is_contiguous()
+        and weight.stride(0) == 1
+    ):
+        transposed_weight = _transposed_weight_view(weight)
+        if (
+            x.device.type == "npu"
+            and x.ndim == 2
+            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        ):
+            # The ordinary MatMulV3 still reserves AIV cores on A5. A list
+            # GMM with one matrix uses AIC only and needs no device group list.
+            output = torch_npu.npu_grouped_matmul(x=[x], weight=[transposed_weight], split_item=0, group_type=-1)[0]
+        else:
+            output = torch.matmul(x, transposed_weight)
+        return output[..., : weight.shape[0]]
     return torch.nn.functional.linear(x, weight, bias)
 
 
@@ -64,6 +128,18 @@ def unquantized_gemm_fake(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if (
+        bias is None
+        and weight.dtype == torch.bfloat16
+        and weight.ndim == 2
+        and not weight.is_contiguous()
+        and weight.stride(0) == 1
+        and weight.stride(1) > weight.shape[0]
+        and weight.storage_offset() == 0
+    ):
+        # Narrow beta is a view of a padded output; preserve its row stride
+        # when compilation infers metadata without running the NPU kernel.
+        return x.new_empty((*x.shape[:-1], weight.stride(1)))[..., : weight.shape[0]]
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
@@ -138,7 +214,18 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
             if not keep_nd_weight:
-                layer.weight.data = maybe_trans_nz(layer.weight.data)
+                if (
+                    getattr(layer, "prefer_transposed_nz", False)
+                    and layer.weight.dtype == torch.bfloat16
+                    and layer.weight.ndim == 2
+                    and layer.weight.device.type == "npu"
+                    and getattr(layer, "bias", None) is None
+                    and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+                    and _should_trans_nz(layer.weight)
+                ):
+                    _pack_transposed_nz_weight(layer)
+                else:
+                    layer.weight.data = maybe_trans_nz(layer.weight.data)
 
     def apply(
         self,
@@ -147,6 +234,15 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
+
+    def restore_weights_for_rl_loading(self, layer: torch.nn.Module) -> None:
+        """Restore checkpoint-shaped ND storage before writing reloaded weights."""
+        packed = getattr(layer, "_transposed_nz_weight_buf", None)
+        if packed is None:
+            return
+        output_size = layer.weight.shape[0]
+        restored = torch_npu.npu_format_cast(packed, ACL_FORMAT_FRACTAL_ND)
+        layer.weight.data = restored.t()[:output_size].contiguous()
 
 
 # TODO(realliujiaxu): Remove this class after linear of vllm supports custom comm group

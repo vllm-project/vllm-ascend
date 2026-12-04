@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
@@ -48,6 +49,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
@@ -62,6 +64,7 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
+_BETA_OUTPUT_ALIGNMENT = 16
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
 
@@ -285,6 +288,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
+        self._overlap_local_tp_projections = (
+            get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            and get_ascend_config().weight_nz_mode == 2
+        )
         fine_tp = getattr(vllm_config, "additional_config", {}).get("finegrained_tp_config", {})
         qkv_size = int(fine_tp.get("qkv_iproj_tensor_parallel_size", 1))
         gate_size = int(fine_tp.get("gproj_tensor_parallel_size", 1))
@@ -346,6 +353,15 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             self.qkv_layout = KDAInputProjectionTPLayout(qkv_group, self.num_heads, self.head_dim)
             self.gate_layout = KDAInputProjectionTPLayout(gate_group, self.num_heads, self.head_dim)
+            if self._overlap_local_tp_projections:
+                # HeadParallelColumnLinear inherits upstream's default method;
+                # bind Ascend processing and dispatch before weights are loaded.
+                for projection in (self.b_proj, self.g_proj):
+                    projection.quant_method = AscendUnquantizedLinearMethod()
+                    projection.prefer_transposed_nz = True
+                # A full output tile keeps the narrow beta projection on AIC
+                # while QKV DynamicQuant uses AIV. Checkpoint shapes stay intact.
+                self.b_proj.output_projection_alignment = _BETA_OUTPUT_ALIGNMENT
         elif uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
@@ -506,9 +522,23 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if gather_work is not None:
             gather_work.wait()
 
-        quantized = self._quantize_fused_qkv(q_hidden)
-        qkv = self._matmul_fused_qkv(quantized)
-        beta = self.b_proj(q_hidden)[0]
+        overlap = getattr(self, "_overlap_local_tp_projections", False)
+        if overlap:
+            gathered_ready = main.record_event()
+            with npu_stream_switch(aux):
+                aux.wait_event(gathered_ready)
+                q_hidden.record_stream(aux)
+                beta = self.b_proj(q_hidden)[0]
+                beta_ready = aux.record_event()
+            quantized = self._quantize_fused_qkv(q_hidden)
+            # QKV GEMM and beta both use AIC; only DynamicQuant overlaps beta.
+            main.wait_event(beta_ready)
+            beta.record_stream(main)
+            qkv = self._matmul_fused_qkv(quantized)
+        else:
+            quantized = self._quantize_fused_qkv(q_hidden)
+            qkv = self._matmul_fused_qkv(quantized)
+            beta = self.b_proj(q_hidden)[0]
         core_out = hidden.new_zeros((1, capacity, self.local_num_heads, self.head_dim))
 
         gate_layout = self.gate_layout
@@ -524,13 +554,29 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
             packed_qkv_beta = torch.cat((qkv, beta), dim=-1)
-            if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
+            if not overlap and getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # The exchange must wait for packing, and can start while G runs on main.
                 qkv_beta_ready = main.record_event()
-        gate = self.g_proj(gate_hidden)[0]
-        if gate_layout.group is not None:
-            gate = gate.contiguous()
-        if packed_qkv_beta is not None:
+        if overlap:
+            # Let the AIC gate cover the exchange and continue alongside the
+            # following AIV convolution, without contending with QKV GEMM.
+            projections_ready = main.record_event()
+            with npu_stream_switch(aux):
+                aux.wait_event(projections_ready)
+                gate_hidden.record_stream(aux)
+                gate = self.g_proj(gate_hidden)[0]
+                if gate_layout.group is not None:
+                    gate = gate.contiguous()
+            if packed_qkv_beta is not None:
+                received = layout.all_to_all(packed_qkv_beta)
+                qkv, beta = layout.restore_qkv_beta(received, capacity)
+            else:
+                beta = beta.unsqueeze(0)
+        else:
+            gate = self.g_proj(gate_hidden)[0]
+            if gate_layout.group is not None:
+                gate = gate.contiguous()
+        if not overlap and packed_qkv_beta is not None:
             if qkv_beta_ready is not None:
                 with npu_stream_switch(aux):
                     aux.wait_event(qkv_beta_ready)
@@ -541,7 +587,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             else:
                 received = layout.all_to_all(packed_qkv_beta)
             qkv, beta = layout.restore_qkv_beta(received, capacity)
-        else:
+        elif not overlap:
             beta = beta.unsqueeze(0)
         forget = forget.view(1, capacity, self.num_heads, self.head_dim)
 
@@ -562,6 +608,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if received_gate is None:
                 # An idle owner still owes its peers their gate shards.
                 launch_gate_exchange()
+        if overlap or gate_layout.group is not None:
             main.wait_stream(aux)
             assert received_gate is not None
             received_gate.record_stream(main)
