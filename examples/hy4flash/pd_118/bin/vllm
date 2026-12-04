@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+# Register the NPU backend before vLLM probes Triton drivers.
+import torch_npu  # noqa: F401
+from vllm.entrypoints.cli.main import main
+
+if __name__ == "__main__":
+    main()

@@ -49,6 +49,7 @@ def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
+    runner._hy4_prefill = None
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -1439,26 +1440,38 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
 
 
 @pytest.mark.parametrize(
-    ("use_pp", "backend_name", "env_buffer_size"),
+    ("use_pp", "backend_name", "env_buffer_size", "hy4_prefill"),
     [
-        pytest.param(False, None, None, id="pp1"),
-        pytest.param(True, "gloo", None, id="gloo"),
-        pytest.param(True, "hccl", None, id="hccl-default-buffer"),
-        pytest.param(True, "hccl", "64", id="hccl-small-buffer"),
-        pytest.param(True, "hccl", "512", id="hccl-large-buffer"),
+        pytest.param(False, None, None, False, id="pp1"),
+        pytest.param(False, None, None, True, id="hy4-prefill"),
+        pytest.param(True, "gloo", None, False, id="gloo"),
+        pytest.param(True, "hccl", None, False, id="hccl-default-buffer"),
+        pytest.param(True, "hccl", "64", False, id="hccl-small-buffer"),
+        pytest.param(True, "hccl", "512", False, id="hccl-large-buffer"),
     ],
 )
-def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_size):
+def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_size, hy4_prefill):
     if env_buffer_size is None:
         monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
     else:
         monkeypatch.setenv("HCCL_BUFFSIZE", env_buffer_size)
 
     vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
     ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
+    input_buffers = "buf"
+    if hy4_prefill:
+        vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
+        vllm_config.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="hy_v4_flash"), enforce_eager=True
+        )
+        vllm_config.speculative_config = None
+        input_buffers = SimpleNamespace(is_padding=torch.zeros(8, dtype=torch.bool))
+        monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.HAS_TRITON", True)
+        monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.is_950", lambda: True)
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1505,7 +1518,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         patch.object(GPUModelRunner, "__init__", parent_init),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
         patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req"),
-        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
+        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value=input_buffers),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
@@ -1524,7 +1537,8 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         runner = NPUModelRunner(vllm_config, torch.device("cpu"))
     assert runner.eplb == "eplb"
     assert runner.req_states == "req"
-    assert runner.input_buffers == "buf"
+    assert runner.input_buffers == input_buffers
+    assert (runner._hy4_prefill is not None) is hy4_prefill
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
@@ -1554,6 +1568,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 @pytest.mark.parametrize("method", ["mtp", "ngram", "ngram_gpu"])
 def test_init_spec_pp_full_graph_and_speculator(method):
     vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )

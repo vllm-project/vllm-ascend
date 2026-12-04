@@ -48,6 +48,8 @@ from ..registry import register_scheme
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+# Maximum number of entries accepted by the fused operator's group_index.
+MAX_SWIGLU_MX_QUANT_GROUPS = 256
 
 
 @register_scheme("W4A8_MXFP", "linear")
@@ -177,6 +179,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        model_config = getattr(vllm_config, "model_config", None)
+        text_config = getattr(model_config, "hf_text_config", None)
+        self.fused_clamped_silu = False
+        if self.group_size == 32 and getattr(text_config, "model_type", None) == "hy_v4_flash":
+            from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
+
+            self.fused_clamped_silu = uses_prefill_ops(vllm_config)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
@@ -431,7 +440,41 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             [layer.w2_weight_scale],
         )
 
+    def _apply_clamped_silu_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
+        if (
+            mlp_compute_input.group_list_type not in (0, 1)
+            or mlp_compute_input.group_list.shape[0] > MAX_SWIGLU_MX_QUANT_GROUPS
+        ):
+            from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
+
+            activated = _unified_apply_activation(mlp_compute_input, hidden_states, self)
+            return self.apply_act_quant(mlp_compute_input, activated)
+
+        # Mode 2 clamps the contiguous gate and up halves before SiLU.
+        # Group mode 0 expects token counts, matching vLLM's group list type 1.
+        hidden_states, out_scale = torch_npu.npu_swiglu_mx_quant(
+            hidden_states,
+            group_index=cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1),
+            group_mode=0,
+            activate_left=True,
+            dst_type=self.act_quant_type,
+            scale_alg=0,
+            swiglu_mode=2,
+            clamp_limit=mlp_compute_input.swiglu_limit,
+            glu_alpha=1.0,
+            glu_bias=0.0,
+        )
+        return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
+
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
+        if (
+            self.fused_clamped_silu
+            and mlp_compute_input.activation == MoEActivation.SILU
+            and mlp_compute_input.swiglu_limit > 0
+        ):
+            hidden_states = self.apply_gmm1(mlp_compute_input)
+            return self._apply_clamped_silu_quant(mlp_compute_input, hidden_states)
+
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
@@ -522,7 +565,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1,
-            scale=w1_scale,
+            scale=None,
+            antiquant_scale=w1_scale,
             per_token_scale=[pertoken_scale],
             bias=None,
             split_item=2,
@@ -530,8 +574,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             group_list=mlp_compute_input.group_list,
             group_list_type=mlp_compute_input.group_list_type,
             output_dtype=torch.bfloat16,
-            scale_dtype=torch_npu.float8_e8m0fnu,
+            scale_dtype=None,
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            x_dtype=torch.float8_e4m3fn,
+            weight_dtype=torch_npu.float4_e2m1fn_x2,
         )[0]
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states

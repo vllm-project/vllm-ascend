@@ -29,6 +29,10 @@ import vllm.envs as envs_vllm
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
+from vllm_ascend.target_prep_masks import (
+    try_write_prefix_mask,
+)
+
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
@@ -950,6 +954,7 @@ class NPUPlatform(Platform):
             _is_decode_only_node,
             get_mc2_mask,
             get_mrv2_in_profile_run,
+            get_mrv2_prefill_mc2_mask,
             select_moe_comm_method,
             use_cann_megamoe,
         )
@@ -1017,11 +1022,14 @@ class NPUPlatform(Platform):
             num_actual_tokens = num_tokens
             # NOTE: token num which need to pad to when mc2
             padded_num_tokens = math.ceil(max_tokens_across_dp / tp_world_size) * tp_world_size
+            if cudagraph_runtime_mode == CUDAGraphMode.NONE:
+                mc2_mask = get_mrv2_prefill_mc2_mask(num_actual_tokens, padded_num_tokens)
             reserved_mc2_mask = get_mc2_mask()
-            if reserved_mc2_mask is not None:
+            if mc2_mask is None and reserved_mc2_mask is not None:
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
-                mc2_mask[:num_actual_tokens] = True
-                mc2_mask[num_actual_tokens:] = False
+                if not try_write_prefix_mask(mc2_mask, num_actual_tokens, True, capturing=capturing):
+                    mc2_mask[:num_actual_tokens] = True
+                    mc2_mask[num_actual_tokens:] = False
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
@@ -1863,6 +1871,20 @@ def _setup_worker_and_scheduler(
                 "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
             )
 
+    # Only the HY4 consumer can restore a sliding window while retaining local
+    # full-attention blocks. Respect explicitly selected schedulers.
+    scheduler = vllm_config.scheduler_config
+    transfer = vllm_config.kv_transfer_config
+    if (
+        scheduler.scheduler_cls is None
+        and transfer is not None
+        and transfer.kv_role == "kv_consumer"
+        and transfer.kv_connector == "MooncakeConnectorV2"
+        and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "hy_v4_flash"
+    ):
+        cls = "FlashPDAsyncScheduler" if scheduler.async_scheduling else "FlashPDScheduler"
+        scheduler.scheduler_cls = f"vllm_ascend.models.hy_v4_flash.scheduler.{cls}"
+
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
 
 
@@ -2474,6 +2496,12 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is not None and model_config is spec.draft_model_config:
         model_config = spec.target_model_config
+    if model_config is not None and model_config.architecture in (
+        "HYV4FlashForCausalLM",
+        "HYV4FlashVLForConditionalGeneration",
+    ):
+        # FlashEngram allocates and validates its own TP-local tables.
+        return
     if model_config is not None and model_config.architecture in (
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",

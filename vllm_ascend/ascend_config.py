@@ -820,6 +820,12 @@ class AscendConfig:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
         if (
             engram_config is not None
+            # FlashEngram supports both private and DP-shared TP-local tables.
+            and getattr(vc.model_config, "architecture", None)
+            not in (
+                "HYV4FlashForCausalLM",
+                "HYV4FlashVLForConditionalGeneration",
+            )
             and getattr(engram_config, "cpu_offload", False)
             and not engram_config.dp_shared_memory
             and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
@@ -2082,6 +2088,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Consumed in derive_and_validate as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.
         "enable_flashcomm1",
+        # Consumed by the HYV4 Flash model and its attention metadata builder.
+        "hy4flash_dfly_dp_graph",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",

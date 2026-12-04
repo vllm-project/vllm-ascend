@@ -1,0 +1,498 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from contextlib import contextmanager
+from copy import copy
+
+import torch
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
+from vllm.distributed.utils import get_pp_indices
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers, is_pp_missing_parameter
+from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM, HYV4Model
+from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashDecoderLayer, HYV4FlashForCausalLM, HYV4FlashModel
+from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
+from vllm.sequence import IntermediateTensors
+
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+
+from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
+from .attention_ops import is_prefill_batch
+from .config import is_decode_consumer, uses_prefill_ops
+from .engram import FlashEngram, FlashNgramHashState
+from .ihc import FlashHCHeadLayer, FlashHCLayer
+from .moe import AscendFlashMoE
+
+FLASHCOMM_950_PEER_BYTES = 768 * 1024
+
+
+class PrefetchedEngramRows:
+    """Wait only for the table read by the consuming layer."""
+
+    def __init__(self, outputs):
+        self.outputs = outputs
+
+    def __getitem__(self, index):
+        rows, ready = self.outputs[index]
+        stream = torch.npu.current_stream(device=rows.device)
+        stream.wait_event(ready)
+        rows.record_stream(stream)
+        return rows
+
+
+def validate_runtime(vllm_config: VllmConfig) -> None:
+    model = vllm_config.model_config
+    config = model.hf_text_config
+    config.validate_flash_config()
+    parallel = vllm_config.parallel_config
+    if parallel.pipeline_parallel_size > 1 and not (
+        model.enforce_eager
+        and uses_prefill_ops(vllm_config)
+        and config.enable_ihc
+        and vllm_config.speculative_config is None
+    ):
+        raise ValueError(
+            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
+        )
+    for field in (
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+    ):
+        if getattr(parallel, field) != 1:
+            raise ValueError(f"HYV4 Flash Ascend requires {field}=1")
+    if parallel.enable_eplb or parallel.enable_dbo:
+        raise ValueError("HYV4 Flash Ascend does not support EPLB or dual batch overlap")
+    if vllm_config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+        raise ValueError("HYV4 Flash Ascend supports eager or FULL_DECODE_ONLY ACL graphs")
+    if model.dtype != torch.bfloat16:
+        raise ValueError("HYV4 Flash Ascend requires BF16 compute")
+    if not FlashAttentionBackend.supports_kv_cache_dtype(vllm_config.cache_config.cache_dtype):
+        raise ValueError("HYV4 Flash Ascend requires BF16 or FP8 KV cache")
+    if model.quantization == "fp8":
+        block = getattr(vllm_config.quant_config, "weight_block_size", None)
+        if tuple(block or ()) != (128, 128):
+            raise ValueError("HYV4 Flash Ascend requires FP8 weights with 128x128 block scales")
+    elif model.quantization == "ascend":
+        description = getattr(vllm_config.quant_config, "quant_description", {})
+        if (
+            not is_950()
+            or description.get("model_quant_type") != "W4A8_MXFP"
+            or description.get("group_size", 32) != 32
+        ):
+            raise ValueError("HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950")
+    elif model.quantization is not None:
+        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or ModelSlim W4A8_MXFP checkpoints")
+    if get_ascend_config().enable_fused_mc2:
+        raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
+    spec = vllm_config.speculative_config
+    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
+        raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
+    # Packed cache pages include IndexPool and position state. Mooncake V2 pull
+    # copies these replicated MLA pages whole, including across unequal TP sizes.
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None and (
+        transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
+    ):
+        raise ValueError("HYV4 Flash Ascend PD requires MooncakeConnectorV2 in pull mode")
+    if vllm_config.lora_config is not None:
+        raise ValueError("HYV4 Flash Ascend does not support LoRA")
+    if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
+        raise ValueError("HYV4 Flash requires a 512-wide MLA latent and 64 rotary dimensions")
+    if not (config.learnable_sink and config.gated_mla and config.gating_type == "elementwise"):
+        raise ValueError("HYV4 Flash requires learned sinks and elementwise MLA gates")
+    if (
+        getattr(config, "gate_lora_rank", None) is not None
+        or getattr(config, "o_lora_rank", None) is not None
+        or getattr(config, "gate_groups", 1) != 1
+        or getattr(config, "o_groups", 1) != 1
+        or getattr(config, "full_nope", False)
+        or not getattr(config, "qk_norm", True)
+        or config.qk_rope_head_dim != config.swa_qk_rope_head_dim
+    ):
+        raise ValueError("HYV4 Flash Ascend requires ungrouped MLA projections and equal rotary widths")
+    for field in ("num_attention_heads", "swa_num_attention_heads"):
+        if getattr(config, field) % parallel.tensor_parallel_size:
+            raise ValueError(f"{field} must be divisible by tensor_parallel_size")
+
+
+class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
+    attention_cls = AscendHYV4FlashAttention
+    hc_layer_cls = FlashHCLayer
+    moe_cls = AscendFlashMoE
+
+    def __init__(
+        self,
+        config,
+        vllm_config,
+        cache_config=None,
+        quant_config=None,
+        prefix="",
+        topk_indices_buffer=None,
+        ihc_sequence_parallel=False,
+    ):
+        torch.nn.Module.__init__(self)
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.layer_idx = int(prefix.rsplit(".", 1)[1])
+        self.enable_ihc = config.enable_ihc
+        self.self_attn = self.attention_cls(
+            vllm_config,
+            config,
+            self.layer_idx,
+            f"{prefix}.self_attn",
+        )
+        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        dense = (config.mlp_layer_types or ())[self.layer_idx] == "dense"
+        mlp_cls = HYV4FlashFeedForward if dense else self.moe_cls
+        self.mlp = mlp_cls(config, quant_config, f"{prefix}.mlp")
+        self.block_type = "feedforward" if dense else "moe"
+        self.hc_attn_layer = self.hc_layer_cls(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
+        self.hc_mlp_layer = self.hc_layer_cls(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
+        self.defer_reduction = False
+        self.ihc_attn_boundary = self.ihc_mlp_boundary = None
+        if self.self_attn.use_cann_prefill:
+            self.hc_attn_layer.configure_prefill_post()
+            self.hc_mlp_layer.configure_prefill_post()
+        if is_decode_consumer(vllm_config):
+            self.hc_attn_layer.configure_decode_post()
+            self.hc_mlp_layer.configure_decode_post()
+        self._configure_sequence_parallel(vllm_config, config)
+
+    def _configure_sequence_parallel(self, vllm_config, config):
+        self.sequence_parallel = vllm_config.parallel_config.use_sequence_parallel_moe and self.block_type == "moe"
+        if self.sequence_parallel:
+            layers = config.mlp_layer_types
+            engram_layers = config.engram_layer_ids or ()
+            index = self.layer_idx
+            pp = get_pp_group()
+            start, end = get_pp_indices(len(layers), pp.rank_in_group, pp.world_size)
+            # Engram consumes full token rows before the decoder layer.
+            # PP also transfers full token rows between stages.
+            self.input_is_sharded = index > start and layers[index - 1] != "dense" and index + 1 not in engram_layers
+            self.keep_output_sharded = (
+                index + 1 < end and layers[index + 1] != "dense" and index + 2 not in engram_layers
+            )
+            self.self_attn.o_proj.reduce_results = False
+            self.self_attn.sequence_parallel_output = True
+            if self.enable_ihc:
+                self.hc_attn_layer.hc_pre.sequence_parallel_input = self.input_is_sharded
+                self.hc_mlp_layer.hc_pre.sequence_parallel_input = True
+
+    def _forward_normal(self, positions, hidden_states, residual):
+        if not self.sequence_parallel:
+            return super()._forward_normal(positions, hidden_states, residual)
+
+        num_tokens = positions.shape[-1]
+        if residual is not None:
+            hidden_states = hidden_states + residual
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        if self.input_is_sharded:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+        else:
+            residual = sp_shard(residual)
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        residual = hidden_states + residual
+        hidden_states = self.mlp(self.post_attention_layernorm(residual))
+        if not self.keep_output_sharded:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+            residual = sp_all_gather(residual)[:num_tokens]
+        return hidden_states, residual
+
+    def _forward_ihc(self, positions, hidden_states):
+        if not self.sequence_parallel:
+            return super()._forward_ihc(positions, hidden_states)
+
+        num_tokens = positions.shape[-1]
+        hidden_states = self.hc_attn_layer.prepare_input(hidden_states)
+        hidden_states, post_gates, residual = self.hc_attn_layer.pre(hidden_states)
+        hidden_states = self.input_layernorm(hidden_states)
+        if self.input_is_sharded:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+        else:
+            residual = sp_shard(residual)
+            post_gates = sp_shard(post_gates)
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        hidden_states = self.hc_attn_layer.post(hidden_states, residual, post_gates)
+
+        hidden_states = self.hc_mlp_layer.prepare_input(hidden_states)
+        hidden_states, post_gates, residual = self.hc_mlp_layer.pre(hidden_states)
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
+        hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)
+        if not self.keep_output_sharded:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+        return hidden_states, None
+
+
+class AscendHYV4FlashModel(HYV4FlashModel):
+    decoder_layer_cls = AscendHYV4FlashDecoderLayer
+    engram_cls = FlashEngram
+    engram_hash_cls = FlashNgramHashState
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        if vllm_config.parallel_config.use_sequence_parallel_moe and get_ascend_device_type() == AscendDeviceType.A5:
+            parallel = vllm_config.parallel_config
+            native_tp2 = parallel.tensor_parallel_size == 2 and parallel.pipeline_parallel_size == 2
+            for group in (get_tp_group(), get_ep_group()):
+                # The dedicated TP2 x PP2 prefill path uses native two-rank
+                # collectives. Keep the payload cap on larger or unqualified groups.
+                group.device_communicator.max_sequence_collective_peer_bytes = (
+                    None
+                    if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
+                    else FLASHCOMM_950_PEER_BYTES
+                )
+        pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
+        HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        if self.enable_ihc and get_pp_group().is_last_rank:
+            self.hc_head = FlashHCHeadLayer(
+                self.config,
+                self.config.hidden_size,
+                self.config.hc_mult,
+                self.config.hc_eps,
+                prefix=f"{prefix}.hc_head",
+            )
+        self.pipeline_parallel = pipeline_parallel
+        self.engram_hash_indices = {
+            layer_id - 1: index
+            for index, layer_id in enumerate(self.config.engram_layer_ids or ())
+            if self.start_layer <= layer_id - 1 < self.end_layer
+        }
+        self._init_stage_engram(vllm_config, prefix)
+        self._bind_layer_metadata()
+        self.uses_dfly = vllm_config.speculative_config is not None
+        self._engram_prefetch_stream = None
+        if self.engram_hash is not None:
+            self.engram_hash.use_fused_prefill = is_950() and uses_prefill_ops(vllm_config)
+
+    def _bind_layer_metadata(self):
+        last_layer_name = None
+        for layer in self.layers:
+            attention = getattr(layer, "self_attn", None)
+            if attention is None:
+                continue
+            layer_name = attention.layer_name
+            last_layer_name = layer_name
+            for hc in (layer.hc_attn_layer, layer.hc_mlp_layer):
+                hc.metadata_layer_name = layer_name
+                if hc.enable_ihc:
+                    hc.hc_pre.metadata_layer_name = layer_name
+            if isinstance(layer.mlp, AscendFlashMoE):
+                layer.mlp.metadata_layer_name = layer_name
+                layer.mlp.gate.metadata_layer_name = layer_name
+            engram = getattr(layer, "engram_layer", None)
+            if engram is not None:
+                engram.metadata_layer_name = layer_name
+        head = getattr(self, "hc_head", None)
+        if isinstance(head, FlashHCHeadLayer):
+            head.metadata_layer_name = last_layer_name
+
+    def _init_stage_engram(self, vllm_config, prefix):
+        config = self.config
+        local_ids = [layer_index + 1 for layer_index in self.engram_hash_indices]
+        self.loaded_parts = {}
+        self.engram_hash = None
+        if local_ids:
+            # Hash seeds and offsets use the global order of Engram layers.
+            self.engram_hash = self.engram_hash_cls(config, dummy=vllm_config.load_config.load_format == "dummy")
+            for layer_id in local_ids:
+                self.layers[layer_id - 1].engram_layer = self.engram_cls(
+                    vllm_config, self.engram_hash.layout, layer_id, f"{prefix}.layers.{layer_id - 1}.engram_layer"
+                )
+        self.token_lookback_depth = config.engram_max_ngram_size - 1 if local_ids else 0
+        # The inherited checkpoint verifier checks every declared Engram layer.
+        # Give it the stage's list without changing the shared model config.
+        self.config = copy(config)
+        self.config.engram_layer_ids = local_ids
+
+    def load_weights(self, weights):
+        if self.pipeline_parallel:
+            weights = ((name, value) for name, value in weights if not is_pp_missing_parameter(name, self))
+        return super().load_weights(weights)
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        lookback_token_ids=None,
+        prepared_engram=None,
+        *,
+        defer_hc_head=False,
+        first_ihc_vocab=False,
+    ):
+        if first_ihc_vocab and input_ids is not None:
+            get_forward_context().additional_kwargs["hy4_first_ihc_token_ids"] = input_ids
+        if (
+            prepared_engram is None
+            and self.engram_hash is not None
+            and self.engram_hash.use_fused_prefill
+            and input_ids is not None
+            and lookback_token_ids is not None
+            and input_ids.device.type == "npu"
+        ):
+            metadata = get_forward_context().attn_metadata
+            layer_name = self.layers[self.start_layer].self_attn.layer_name
+            batch = metadata.get(layer_name) if isinstance(metadata, dict) else None
+            if is_prefill_batch(batch):
+                embeddings = {
+                    index: self.layers[layer].engram_layer.multi_head_embedding
+                    for layer, index in self.engram_hash_indices.items()
+                }
+                if all(embedding.map_host_weight for embedding in embeddings.values()):
+                    prepared_engram = self._prefetch_engram(
+                        input_ids, lookback_token_ids, layer_name, batch, embeddings
+                    )
+        if self.config.engram_layer_ids or self.pipeline_parallel:
+            return self._forward_stage_with_engram(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids,
+                prepared_engram,
+                defer_hc_head,
+            )
+        return HYV4Model.forward(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+
+    def finish_hidden_states(self, hidden):
+        return self.norm(self.hc_head(hidden))
+
+    def _forward_stage_with_engram(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors,
+        inputs_embeds,
+        lookback_token_ids,
+        prepared_engram,
+        defer_hc_head,
+    ):
+        if input_ids is None and prepared_engram is None:
+            raise ValueError("Flash Engram requires original input token IDs")
+        pp = get_pp_group()
+        if pp.is_first_rank:
+            hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
+        else:
+            assert intermediate_tensors is not None
+            hidden = intermediate_tensors["hidden_states"]
+            copy_pp_buffers(intermediate_tensors, self.pp_buffers)
+
+        hashes = rows = None
+        if prepared_engram is not None:
+            hashes, rows = prepared_engram
+        elif self.engram_hash is not None:
+            layer_name = self.layers[self.start_layer].self_attn.layer_name
+            hashes = self._prepare_engram_hashes(input_ids, lookback_token_ids, layer_name)
+        for layer_index in range(self.start_layer, self.end_layer):
+            layer = self.layers[layer_index]
+            if layer_index in self.engram_hash_indices:
+                index = self.engram_hash_indices[layer_index]
+                hidden = layer.hc_attn_layer.prepare_input(hidden)
+                if rows is None:
+                    hidden = layer.engram_layer(hidden, hashes[index])
+                else:
+                    hidden = layer.engram_layer(hidden, hashes[index], embedding_rows=rows[index])
+            hidden, _ = layer(positions, hidden, None)
+        if pp.is_last_rank:
+            return hidden if defer_hc_head else self.finish_hidden_states(hidden)
+        buffers = {name: tensor[: hidden.shape[0]] for name, tensor in self.pp_buffers.items()}
+        return IntermediateTensors({"hidden_states": hidden.flatten(1), **buffers})
+
+    def _prepare_engram_hashes(self, input_ids, lookback, layer_name):
+        hashes = input_ids.new_empty(
+            (len(self.engram_hash.layout.layer_ids), input_ids.numel(), self.engram_hash.offsets.shape[1]),
+            dtype=torch.int32,
+        )
+        self.engram_hash.prepare_hashes_with_output(input_ids, lookback, layer_name, hashes)
+        return hashes
+
+    def _prefetch_engram(self, input_ids, lookback, layer_name, batch, embeddings):
+        if self._engram_prefetch_stream is None:
+            self._engram_prefetch_stream = torch.npu.Stream(device=input_ids.device)
+        stream = self._engram_prefetch_stream
+        compute_stream = torch.npu.current_stream(device=input_ids.device)
+        stream.wait_stream(compute_stream)
+        with torch.npu.stream(stream):
+            hashes = self._prepare_engram_hashes(input_ids, lookback, layer_name)
+            for tensor in (input_ids, lookback, batch.query_start_loc_device):
+                if tensor is not None and tensor.device == input_ids.device:
+                    tensor.record_stream(stream)
+            outputs = {}
+            for index, embedding in embeddings.items():
+                rows = embedding.prefetch_rows(hashes[index])
+                ready = torch.npu.Event()
+                ready.record(stream)
+                outputs[index] = (rows, ready)
+        hashes.record_stream(compute_stream)
+        return hashes, PrefetchedEngramRows(outputs)
+
+    def embed_input_ids(self, input_ids):
+        # Async speculative batches can contain -1 at discarded query slots.
+        return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
+
+
+class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
+    supports_pp = True
+    model_cls = AscendHYV4FlashModel
+    hf_to_vllm_mapper = HYV4FlashForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_prefix={"language_model.model.model.": "model.", "language_model.model.lm_head.": "lm_head."},
+    )
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        validate_runtime(vllm_config)
+        HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        self.token_lookback_depth = self.model.token_lookback_depth
+        self._weight_loading_depth = 0
+        self._seen_weights: set[str] = set()
+        self._loaded_weights: set[str] = set()
+        self._load_config = vllm_config.load_config
+        self._pack_prefill_engram_weights = uses_prefill_ops(vllm_config)
+        self.logits_processor.use_npu_fp32_head = is_950() and is_decode_consumer(vllm_config)
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        lookback_token_ids=None,
+        prepared_engram=None,
+        *,
+        defer_hc_head=False,
+        first_ihc_vocab=False,
+    ):
+        return self.model(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            lookback_token_ids,
+            prepared_engram,
+            defer_hc_head=defer_hc_head,
+            first_ihc_vocab=first_ihc_vocab,
+        )
+
+    @contextmanager
+    def weight_loading_session(self):
+        with super().weight_loading_session():
+            yield
+        if self._weight_loading_depth:
+            return
+        for module in self.model.modules():
+            if isinstance(module, FlashEngram):
+                if self._pack_prefill_engram_weights:
+                    module.pack_prefill_weights()
+                module.pack_decode_weights()
+
+    @staticmethod
+    def get_model_state_cls():
+        from .model_state import FlashModelState
+
+        return FlashModelState

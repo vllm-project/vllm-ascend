@@ -118,6 +118,10 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.platform import QWEN_FA3_TARGETS
+from vllm_ascend.target_prep_masks import (
+    mask_write_host_scope,
+    try_prepare_positions_with_padding,
+)
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -318,6 +322,14 @@ class NPUModelRunner(GPUModelRunner):
             # synthetic-request padding path.
             # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
             self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
+
+        from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
+
+        self._hy4_prefill = None
+        if uses_eager_prefill_fusions(vllm_config):
+            from vllm_ascend.models.hy_v4_flash.prefill import FlashPrefill
+
+            self._hy4_prefill = FlashPrefill(self.max_num_reqs, self.device, self.input_buffers.is_padding)
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
@@ -1002,11 +1014,15 @@ class NPUModelRunner(GPUModelRunner):
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
+        prefill = self._hy4_prefill
+        if prefill is not None and num_tokens == num_tokens_after_padding <= prefill.no_padding.numel():
+            return prefill.no_padding[:num_tokens]
         mask = self.input_buffers.is_padding[:num_tokens_after_padding]
         mask[:num_tokens].fill_(False)
         mask[num_tokens:].fill_(True)
         return mask
 
+    @mask_write_host_scope
     def _prepare_inputs_impl(
         self,
         scheduler_output: SchedulerOutput,
@@ -1032,7 +1048,11 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        skip_cpu_length_wait = self._can_skip_decode_cpu_length_wait(batch_req_state, batch_desc)
+        if skip_cpu_length_wait:
+            self._update_seq_lens_cpu(scheduler_output, req_ids, skip_wait=True)
+        else:
+            self._update_seq_lens_cpu(scheduler_output, req_ids)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1065,9 +1085,14 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+            prefill = self._hy4_prefill
+            if prefill is not None and num_reqs <= prefill.local_positions.numel():
+                cu_num_logits = prefill.logit_offsets[: num_reqs + 1]
+                expanded_local_pos = prefill.local_positions[:num_reqs]
+            else:
+                cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+                expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
             num_draft_tokens_per_req = np.fromiter(
                 (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
@@ -1171,29 +1196,55 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
 
-        # Graph dispatch may classify a PD prompt-tail step as decode, but
-        # its input still comes from all_token_ids rather than sampled tokens.
-        # Keep input preparation tied to the actual prefill progress so the
-        # prompt tail and MTP lookahead are populated even on a decode graph.
-        if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
-            prepare_prefill_inputs(
-                self.input_buffers.input_ids,
-                self.req_states.next_prefill_tokens,
+        hy4_inputs = None
+        if self._hy4_prefill is not None:
+            hy4_inputs = self._hy4_prefill.prepare_batch(
+                self,
+                batch_req_state,
+                batch_desc,
                 idx_mapping,
                 query_start_loc,
-                self.req_states.all_token_ids.gpu,
-                self.req_states.prefill_len.gpu,
-                self.req_states.num_computed_tokens.gpu,
+                draft_tokens=draft_tokens,
+                has_padding=num_reqs != num_reqs_padded or num_tokens != num_tokens_after_padding,
             )
+        padding_mask_prepared = False
+        if hy4_inputs is not None:
+            logits_indices = hy4_inputs.logits_indices
+        else:
+            # Graph dispatch may classify a PD prompt-tail step as decode, but
+            # its input still comes from all_token_ids rather than sampled tokens.
+            # Keep input preparation tied to the actual prefill progress so the
+            # prompt tail and MTP lookahead are populated even on a decode graph.
+            if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
+                prepare_prefill_inputs(
+                    self.input_buffers.input_ids,
+                    self.req_states.next_prefill_tokens,
+                    idx_mapping,
+                    query_start_loc,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.prefill_len.gpu,
+                    self.req_states.num_computed_tokens.gpu,
+                )
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
+            # Prepare positions and seq_lens.
+            padding_mask_prepared = try_prepare_positions_with_padding(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+                self.input_buffers.is_padding,
+                num_tokens,
+                num_tokens_after_padding,
+            )
+            if not padding_mask_prepared:
+                prepare_pos_seq_lens(
+                    idx_mapping,
+                    query_start_loc,
+                    self.req_states.num_computed_tokens.gpu,
+                    self.input_buffers.positions,
+                    self.input_buffers.seq_lens,
+                )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1205,20 +1256,21 @@ class NPUModelRunner(GPUModelRunner):
         # Main computes DCP lengths in the inherited execute_model after PCP
         # partitioning (vLLM #55212).
 
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        if hy4_inputs is None:
+            # Some input token ids are directly read from the last sampled tokens
+            # and draft tokens. Also, get the logits indices to sample tokens from.
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1268,7 +1320,11 @@ class NPUModelRunner(GPUModelRunner):
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
-            is_padding=self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
+            is_padding=(
+                self.input_buffers.is_padding[:num_tokens_after_padding]
+                if padding_mask_prepared
+                else self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
+            ),
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
@@ -1287,6 +1343,11 @@ class NPUModelRunner(GPUModelRunner):
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
 
+        input_batch.hy4_skip_cpu_length_wait = skip_cpu_length_wait
+        # Pass the current batch's request state through the existing model-state
+        # hook; no companion vLLM change or previous-batch state is required.
+        input_batch.hy4_engram_req_states = self.req_states
+        input_batch.hy4_prefill = hy4_inputs
         return input_batch
 
     def prepare_inputs(
@@ -1302,6 +1363,12 @@ class NPUModelRunner(GPUModelRunner):
             # Preserve upstream canvas allocation and its zero bonus tokens.
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+
+    def prepare_attn(self, input_batch: AscendInputBatch):
+        prefill = input_batch.hy4_prefill
+        if prefill is not None and prefill.attention_inputs is not None:
+            return prefill.attention_inputs
+        return super().prepare_attn(input_batch)
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
@@ -1631,22 +1698,61 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.num_computed_tokens_event.record()
 
+    def _can_skip_decode_cpu_length_wait(self, batch_req_state, batch_desc) -> bool:
+        # This decision belongs to the current batch, never the previous replay.
+        spec = self.speculative_config
+        if (
+            spec is None
+            or (getattr(spec, "custom_method", None) or spec.method) != "dfly"
+            or self.speculator is None
+            or self.sync_spec_pp_cpu_counts
+            or self.use_pp
+            or self.pcp_manager is not None
+            or self.dcp_size != 1
+            or self.adaptive_verification is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+            or self._hy4_prefill is not None
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_req_state.has_prefill
+        ):
+            return False
+        can_skip = getattr(self.model_state, "can_skip_decode_cpu_length_wait", None)
+        if not callable(can_skip):
+            return False
+        # Keep build_attn_state's no-cache test valid without reading an
+        # in-flight D2H buffer. This is the scheduler's optimistic CPU mirror.
+        computed = self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+        if not np.all(computed >= batch_req_state.prefill_len_np):
+            return False
+        eligible = can_skip(batch_req_state, batch_desc, self.cudagraph_manager) is True
+        if eligible:
+            logger.info_once("HY4 long FULL Decode skips CPU length wait; D2H snapshot production remains active.")
+        return eligible
+
     def _update_seq_lens_cpu(
         self,
         scheduler_output: SchedulerOutput,
         req_ids: list[str],
+        *,
+        skip_wait: bool = False,
     ):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
-        if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
+        if (
+            not skip_wait
+            and (self.speculator is not None or self.sync_spec_pp_cpu_counts)
+            and not self._can_skip_spec_cpu_length_sync()
+        ):
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self.num_computed_tokens_event.synchronize()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
 
+        # skip_wait also skips reading the in-flight snapshot. Its producer
+        # still runs every step, so a later eager/mixed batch can wait for it.
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
         for i, req_id in enumerate(req_ids):  # type: ignore
@@ -1809,7 +1915,8 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
-        return ModelAclGraphManager(
+        manager_cls = getattr(model_runner.model_state, "aclgraph_manager_cls", ModelAclGraphManager)
+        return manager_cls(
             vllm_config,
             device,
             cudagraph_mode,

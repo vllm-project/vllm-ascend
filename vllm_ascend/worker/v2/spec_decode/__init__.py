@@ -30,7 +30,10 @@ if TYPE_CHECKING:
 
 _NGRAM_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
 
+_FLASH_DFLY_SPECULATOR = "vllm_ascend.models.hy_v4_flash.dfly_speculator.FlashDFlySpeculator"
+
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
+    _FLASH_DFLY_SPECULATOR: _FLASH_DFLY_SPECULATOR,
     _NGRAM_SPECULATOR_QUALNAME: _NGRAM_SPECULATOR_QUALNAME,
     "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator": (
         "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"

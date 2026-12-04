@@ -99,6 +99,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
+from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache, validate_packed_cache_layout
 from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
@@ -1697,6 +1698,27 @@ def allocate_kv_cache_main(
         vllm_config, kv_cache_config, kernel_block_sizes
     )
 
+    if (
+        attn_groups
+        and all(is_hy4_packed_cache(group.kv_cache_spec) for group in attn_groups)
+        and KVPPConfig.from_vllm_config(vllm_config).size == 1
+        and get_layerwise_reuse_layout(kv_cache_config) is None
+    ):
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+        from vllm.v1.worker.utils import allocate_kv_cache
+
+        validate_packed_cache_layout(kv_cache_config, _get_layer_kv_cache_specs(kv_cache_config))
+        # HY4 kernels address contiguous whole pages in [block, head, token, content] order.
+        caches = allocate_kv_cache(
+            kv_cache_config,
+            device,
+            KVCacheLayout.LBHNC,
+            allocate=lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device),
+        )
+        for name, target in shared_layers.items():
+            caches[name] = caches[target]
+        return caches
+
     if model_type == "glm_moe_dsa" and _can_use_glm_unified_kv_cache(
         vllm_config, kv_cache_config, attn_groups, kernel_block_sizes
     ):
@@ -1949,6 +1971,14 @@ def _reshape_kv_cache_v2(
                     get_tensor_model_parallel_rank(),
                     vllm_config,
                     get_ascend_config().sparse_kv_offload_config,
+                )
+                continue
+            if is_hy4_packed_cache(kv_cache_spec):
+                kv_caches[layer_name] = raw_cache.view(kv_cache_spec.dtype).view(
+                    kv_cache_config.num_blocks,
+                    kv_cache_spec.num_kv_heads,
+                    kv_cache_spec.block_size,
+                    kv_cache_spec.head_size,
                 )
                 continue
             if is_hidden_state_cache_spec(kv_cache_spec):

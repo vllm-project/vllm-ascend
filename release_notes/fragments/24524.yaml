@@ -1,0 +1,35 @@
+pr: 24524
+entries:
+  - category: feature
+    text: >-
+      HY4 Flash supports text and vision-language serving on Ascend 950DT with
+      Model Runner V2, FP8 KV caching, Mooncake PD separation and DFly
+      speculative decoding. ModelSlim W4A8_MXFP checkpoints with group size
+      32 use --quantization ascend on both services. Dedicated Prefill supports
+      TP4 and eager TP2/PP2. Use hy4flash_dfly_dp_graph for local TP1/DP
+      draft graph capture with FULL_DECODE_ONLY. Local DP ranks can share a
+      CPU-offloaded Engram table during mapped Prefill lookups.
+    highlight: true
+    model: hy4-flash
+    hardware:
+      - 950DT
+  - category: performance
+    text: >-
+      HY4 Flash PD Decode on Ascend 950DT processes up to eight requests per tile for
+      paged IndexPool selection and compact C8 attention to reduce score and
+      KV intermediates. Dedicated eager Prefill selects fused input preparation
+      and W4A8_MXFP routed-expert activation quantization for eligible batches.
+      It shares compatible Q/KV projection inputs, widens native C8 attention
+      head groups and reuses repeated Engram rows on mapped BF16 weights.
+      Eligible DP Prefill ranks select experts before gathering routing data.
+    model: hy4-flash
+    hardware:
+      - 950DT
+  - category: bugfix
+    text: >-
+      HY4 Flash Decode on Ascend 950DT retains the full sparse index history
+      for live queries when speculative batches end with padding or update
+      more than sixteen index groups at once.
+    model: hy4-flash
+    hardware:
+      - 950DT

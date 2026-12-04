@@ -1,0 +1,1027 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Ascend MLA and IndexPool with cache pages owned by the vLLM scheduler."""
+
+import os
+
+import torch
+import torch_npu
+from torch import nn
+from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.model_loader.weight_utils import make_attention_sink
+from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
+from vllm.triton_utils import HAS_TRITON
+from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
+
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
+from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
+from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
+
+from . import attention_ops as triton_ops
+from .attention_backend import FlashAttentionBackend, FlashAttentionImpl
+from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
+from .attention_metadata import (
+    FIALengthProvider,
+    get_flash_attention_metadata,
+)
+from .attention_metadata import (
+    FlashAttentionMetadata as FlashAttentionMetadata,
+)
+from .attention_ops import (
+    ACL_FORMAT_ND,
+    BF16_QUERY_PROJECTION_LAYER,
+    MAX_FUSED_C8_READ_ROWS,
+    MAX_FUSED_C8_WRITE_TOKENS,
+    POSITION_LANES,
+    _head_bmm,
+    is_decode_batch,
+    is_prefill_batch,
+    mla_attention_probs,
+    native_mla_context,
+    native_rms_norm,
+    uses_decode_fusions,
+)
+from .cache import cache_slots, gather_paged_field, supports_paged_cache_copy, write_packed_cache_rows
+from .compressed_indexer import FlashIndexPool as FlashIndexPool
+from .config import PACKED_CACHE_FORMAT, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
+from .indexpool_ops import INDEX_DIM
+
+logger = init_logger_ascend(__name__)
+
+MAX_NATIVE_PREFILL_ROTARY_ROWS = 16384
+
+
+class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
+    supports_dcp = False
+
+    def __init__(self, vllm_config, config, layer_idx, prefix, *, reuse_target=False):
+        super().__init__()
+        self.use_cann_prefill = uses_prefill_ops(vllm_config) and not reuse_target
+        self._use_fused_prefill_input_projection = not reuse_target and uses_eager_prefill_fusions(vllm_config)
+        self._prefill_input_projection = None
+        self._prefill_shared_input_schemes = None
+        self.use_pd_decode = is_decode_consumer(vllm_config)
+        self._short_indexpool_capture = False
+        self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
+        self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
+        self.decode_index_pages = None
+        self.ops = triton_ops
+        if self.use_cann_prefill:
+            from . import prefill_ops
+
+            self.ops = prefill_ops
+        self.layer_name = f"{prefix}.attn"
+        self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
+        self.window = config.sliding_window
+        self.max_model_len = vllm_config.model_config.max_model_len
+        dim_prefix = "swa_" if self.is_window_layer else ""
+        heads = getattr(config, f"{dim_prefix}num_attention_heads")
+        self.local_heads = heads // get_tensor_model_parallel_world_size()
+        self.nope_dim = getattr(config, f"{dim_prefix}qk_nope_head_dim")
+        self.rope_dim = getattr(config, f"{dim_prefix}qk_rope_head_dim")
+        self.v_dim = getattr(config, f"{dim_prefix}v_head_dim")
+        self.latent_dim = config.kv_lora_rank
+        self.scale = (self.nope_dim + self.rope_dim) ** -0.5
+        self.kv_width = self.latent_dim + self.rope_dim
+        self.use_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8"
+        has_fused_ops = self.use_cann_prefill or HAS_TRITON
+        use_a5_c8 = has_fused_ops and self.use_fp8_cache and get_ascend_device_type() is AscendDeviceType.A5
+        parallel = vllm_config.parallel_config
+        tp2_pipeline_li = (
+            parallel.tensor_parallel_size == 2
+            and parallel.pipeline_parallel_size == 2
+            and parallel.use_sequence_parallel_moe
+        )
+        tp4_li = (
+            parallel.tensor_parallel_size == 4
+            and not parallel.use_sequence_parallel_moe
+            and not vllm_config.additional_config.get("enable_flashcomm1", False)
+            and os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() not in ("1", "true")
+        )
+        self.shard_prefill_li = (
+            self.use_cann_prefill
+            and use_a5_c8
+            and vllm_config.model_config.enforce_eager
+            and parallel.prefill_context_parallel_size == 1
+            and (tp2_pipeline_li or tp4_li)
+        )
+        self.fuse_c8_write = use_a5_c8
+        self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)
+        self.fuse_c8_prefill_window = self.use_cann_prefill and self.fuse_c8_qk
+        self.fuse_prefill_causal_prefix = self.use_cann_prefill and uses_eager_prefill_fusions(vllm_config)
+        self.fuse_indexpool_select = use_a5_c8 and not reuse_target
+        self.share_swa_c8_reads = use_a5_c8
+        self.fuse_swa_q_norm = (
+            self.is_window_layer
+            and not reuse_target
+            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
+        )
+        self.fuse_attn_output_gate = (
+            not reuse_target and has_fused_ops and get_ascend_device_type() is AscendDeviceType.A5
+        )
+        self.overlap_attn_output_gate = not reuse_target and get_ascend_device_type() is AscendDeviceType.A5
+        self.use_eager_prefill_rotary = (
+            self.use_cann_prefill
+            and use_a5_c8
+            and vllm_config.model_config.enforce_eager
+            and hasattr(torch_npu, "npu_apply_rotary_pos_emb")
+        )
+        self.batch_verify_attention = use_a5_c8
+        self.kv_storage_width = C8_ROW_BYTES if self.use_fp8_cache else self.kv_width
+        # Indexer keys and position lanes remain BF16 in either layout.
+        index_element_width = 2 if self.use_fp8_cache else 1
+        index_width = INDEX_DIM + POSITION_LANES
+        self.token_storage_width = self.kv_storage_width + index_width * index_element_width
+        ratio = config.compressed_indexer_compress_ratio
+        # Use the same page size for SWA and sparse layers in this cache group.
+        self.incremental_index_pool = (
+            has_fused_ops and ratio > 0 and INDEX_DIM % ratio == 0 and vllm_config.cache_config.block_size % ratio == 0
+        )
+        self.cache_width = self.token_storage_width
+        if self.incremental_index_pool:
+            self.cache_width += INDEX_DIM // ratio * index_element_width
+        self.kv_cache = torch.empty(0)
+        self.topk_snapshot = None
+        if not reuse_target:
+            cache_layers = vllm_config.compilation_config.static_forward_context
+            if self.layer_name in cache_layers:
+                raise ValueError(f"Duplicate HYV4 Flash cache layer {self.layer_name}")
+            cache_layers[self.layer_name] = self
+
+        quant = vllm_config.quant_config
+        hidden = config.hidden_size
+        self.q_a_proj = ReplicatedLinear(
+            hidden,
+            config.q_lora_rank,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.q_a_proj",
+        )
+        self.kv_a_proj_with_mqa = ReplicatedLinear(
+            hidden,
+            self.kv_width,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.kv_a_proj_with_mqa",
+        )
+        self.q_a_layernorm = RMSNorm(config.q_lora_rank, config.rms_norm_eps)
+        self.kv_a_layernorm = RMSNorm(self.latent_dim, config.rms_norm_eps)
+        self.q_b_proj = ColumnParallelLinear(
+            config.q_lora_rank,
+            heads * (self.nope_dim + self.rope_dim),
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.q_b_proj",
+        )
+        if not reuse_target and layer_idx == BF16_QUERY_PROJECTION_LAYER:
+            # Keep the BF16 reconstruction from the checkpoint's block scales.
+            self.q_b_proj.keep_block_fp8_weight_dense = True
+        self.kv_b_proj = ColumnParallelLinear(
+            self.latent_dim,
+            heads * (self.nope_dim + self.v_dim),
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.kv_b_proj",
+        )
+        # Absorbed MLA reads this projection's weight directly, as in DSV4.1 wo_a.
+        self.kv_b_proj.skip_weight_nz_conversion = True
+        self.register_buffer("_decode_key_projection", None, persistent=False)
+        self.register_buffer("_decode_value_projection", None, persistent=False)
+        self.linear_gate = ColumnParallelLinear(
+            hidden,
+            heads * self.v_dim,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.linear_gate",
+        )
+        self.o_proj = RowParallelLinear(
+            heads * self.v_dim,
+            hidden,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.o_proj",
+        )
+        self.sequence_parallel_output = False
+        rope_parameters = config.rope_parameters if reuse_target else config.rope_for_layer(layer_idx)
+        self.rotary_emb = get_rope(
+            self.rope_dim,
+            max_position=vllm_config.model_config.max_model_len,
+            rope_parameters=rope_parameters,
+            is_neox_style=False,
+        )
+        self._mrope_channel_bits = None
+        if self.use_eager_prefill_rotary and HAS_TRITON and getattr(self.rotary_emb, "mrope_interleaved", False):
+            from .rope import mrope_channel_bits
+
+            self._mrope_channel_bits = mrope_channel_bits(self.rotary_emb.mrope_section)
+        self.indexer = (
+            None
+            if self.is_window_layer or reuse_target
+            else FlashIndexPool(
+                config,
+                quant,
+                rope_parameters,
+                f"{prefix}.indexer",
+                metadata_layer_name=self.layer_name,
+                fuse_fp8_encoding=use_a5_c8,
+                fp8_encoder=self.ops.encode_indexpool_fp8,
+                use_eager_fp8_encoding=(self.use_cann_prefill and use_a5_c8 and vllm_config.model_config.enforce_eager),
+            )
+        )
+        self.learnable_sink_param = make_attention_sink(self.local_heads, torch.float32)
+        self.post_proj_norm = (
+            RMSNorm(hidden, config.rms_norm_eps)
+            if config.sandwich_norm and (self.is_window_layer or not config.dsa_skip_attn_post_norm)
+            else None
+        )
+
+    def get_attn_backend(self):
+        return FlashAttentionBackend
+
+    def get_kv_cache_spec(self, vllm_config):
+        geometry = dict(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=1,
+            head_size=self.cache_width,
+            dtype=torch.uint8 if self.use_fp8_cache else torch.bfloat16,
+        )
+        if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            return HiddenStateCacheSpec(**geometry)
+        if self.is_window_layer:
+            return SlidingWindowMLASpec(
+                **geometry,
+                cache_dtype_str=PACKED_CACHE_FORMAT,
+                sliding_window=self.window,
+                # A P/D consumer can replay the final prefill token.
+                extra_retained_tokens=int(vllm_config.kv_transfer_config is not None),
+            )
+        return MLAAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT)
+
+    def get_kv_cache_config(self, vllm_config):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+
+        spec = self.get_kv_cache_spec(vllm_config)
+        if isinstance(spec, SlidingWindowMLASpec):
+            return SlidingWindowManager.layer_config(
+                spec, sliding_window=spec.sliding_window, extra_retained_tokens=spec.extra_retained_tokens
+            )
+        return FullAttentionManager.layer_config(spec)
+
+    def _project_query(self, hidden_states, q_a=None):
+        if q_a is None:
+            q_a = self.q_a_proj(hidden_states)[0]
+        scheme = getattr(self.q_b_proj.quant_method, "quant_method", None)
+        norm = self.q_a_layernorm
+        if (
+            isinstance(scheme, AscendFp8BlockLinearMethod)
+            and scheme.use_mxfp8
+            and scheme.mxfp8_method.group_size == 32
+            and not any(getattr(self.q_b_proj, "mxfp8_tp_padding", (0, 0)))
+            and q_a.device.type == "npu"
+            and q_a.dtype == norm.weight.dtype == torch.bfloat16
+        ):
+            decode = (
+                is_decode_batch(get_flash_attention_metadata(self.layer_name))
+                and is_950()
+                and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
+            )
+            if decode or (
+                self.fuse_swa_q_norm
+                and q_a.ndim == 2
+                and q_a.numel() > 0
+                and q_a.is_contiguous()
+                and q_a.shape[-1] % 64 == 0
+                and (getattr(norm, "bias", None) is None or not getattr(norm, "bias_loaded", True))
+            ):
+                if not decode:
+                    logger.info_once("HYV4 Flash uses fused SWA query RMSNorm and MXFP8 activation quantization.")
+                quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+                    q_a,
+                    norm.weight,
+                    epsilon=norm.variance_epsilon,
+                    dst_type=torch.float8_e4m3fn,
+                    scale_alg=scheme.mxfp8_method.dynamic_mx_quant_scale_alg,
+                )
+                q_c = None
+                if (
+                    decode
+                    and self.indexer is not None
+                    and not self._short_indexpool_capture
+                    and self.max_model_len > (self.indexer.budget + 1) * self.indexer.ratio
+                ):
+                    q_c = torch_npu.npu_rms_norm(q_a, norm.weight, norm.variance_epsilon)[0]
+                return self.q_b_proj(PreparedLinearInput(quantized, scale, q_a.dtype))[0], q_c
+
+        q_c = self.q_a_layernorm(q_a)
+        return self.q_b_proj(q_c)[0], q_c
+
+    def _can_fuse_output_gate(self, value: torch.Tensor) -> bool:
+        scheme = getattr(self.o_proj.quant_method, "quant_method", None)
+        return (
+            isinstance(scheme, AscendFp8BlockLinearMethod)
+            and scheme.use_mxfp8
+            and scheme.mxfp8_method.group_size == 32
+            and scheme.mxfp8_method.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+            and not any(getattr(self.o_proj, "mxfp8_tp_padding", (0, 0)))
+            and self.o_proj.input_is_parallel
+            and getattr(self.o_proj, "custom_op", None) is None
+            and value.device.type == "npu"
+            and value.dtype == torch.bfloat16
+            and value.ndim == 2
+            and value.numel() > 0
+            and value.shape[-1] % 64 == 0
+        )
+
+    def _project_output_gate(self, hidden_states: torch.Tensor, fuse_gate: bool) -> torch.Tensor:
+        logits = self.linear_gate(hidden_states)[0]
+        return logits if fuse_gate else logits.sigmoid()
+
+    def _rotate_qk(self, positions, q_pe, k_pe):
+        rope = self.rotary_emb
+        if (
+            self.use_eager_prefill_rotary
+            and positions.ndim == 2
+            and positions.shape[0] == 3
+            and getattr(rope, "mrope_interleaved", False)
+            and not rope.is_neox_style
+            and rope.head_size == rope.rotary_dim == self.rope_dim == 64
+            and q_pe.device.type == "npu"
+            and q_pe.dtype == k_pe.dtype == torch.bfloat16
+            and q_pe.shape[1] == self.local_heads * 64
+            and k_pe.shape[1] == 64
+            and 512 <= q_pe.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
+            and positions.shape[1] == q_pe.shape[0]
+        ):
+            context = get_forward_context()
+            metadata = context.attn_metadata
+            batch = metadata.get(self.layer_name) if isinstance(metadata, dict) else None
+            if is_prefill_batch(batch):
+                stream = torch.npu.current_stream(q_pe.device)
+                cache = context.additional_kwargs.setdefault("hy4_prefill_rotary", {})
+                key = (rope, id(positions), q_pe.device, q_pe.dtype, stream.npu_stream)
+                factors = cache.get(key)
+                rows = q_pe.shape[0]
+                if factors is None:
+                    rotary_cache = rope._match_cos_sin_cache_dtype(q_pe)
+                    if (
+                        self._mrope_channel_bits is not None
+                        and rotary_cache.is_contiguous()
+                        and rotary_cache.shape[-1] == 64
+                        and positions.dtype == torch.int64
+                    ):
+                        from .rope import gather_mrope_factors
+
+                        cos, sin = gather_mrope_factors(rotary_cache, positions, self._mrope_channel_bits)
+                    else:
+                        from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
+
+                        cos, sin = rotary_cache[positions].chunk(2, dim=-1)
+                        cos = apply_interleaved_rope(cos, rope.mrope_section)
+                        sin = apply_interleaved_rope(sin, rope.mrope_section)
+                        cos = cos.repeat_interleave(2, dim=-1).view(1, rows, 1, 64)
+                        sin = sin.repeat_interleave(2, dim=-1).view(1, rows, 1, 64)
+                    factors = (positions, cos, sin)
+                    cache[key] = factors
+                q, k = torch_npu.npu_apply_rotary_pos_emb(
+                    q_pe.view(1, rows, self.local_heads, 64),
+                    k_pe.view(1, rows, 1, 64),
+                    factors[1],
+                    factors[2],
+                    layout="BSND",
+                    rotary_mode="interleave",
+                )
+                return q.reshape_as(q_pe), k.reshape_as(k_pe)
+        return rope(positions, q_pe, k_pe)
+
+    def forward(self, positions, hidden_states):
+        needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
+        meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
+        graph_decode = meta is not None and meta.decode_seq_lens is not None
+        full_prefill = (
+            self.use_cann_prefill
+            and meta is not None
+            and not graph_decode
+            and is_prefill_batch(meta)
+            and meta.query_start_loc[0] == 0
+        )
+        q_a = None
+        kv = None
+        if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
+            if self._prefill_input_projection is not None:
+                q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
+            elif self._prefill_shared_input_schemes is not None:
+                q_a, kv = self._project_prefill_shared_input(hidden_states)
+        q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
+        if kv is None:
+            kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+        q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
+        if (
+            full_prefill
+            and meta.query_start_loc[-1] == q.shape[0] > 0
+            and self.use_eager_prefill_rotary
+            and HAS_TRITON
+            and q.device.type == "npu"
+            and q.dtype == kv.dtype == torch.bfloat16
+            and q.is_contiguous()
+            and kv.is_contiguous()
+            and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
+            and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
+        ):
+            q_nope, q_pe, kv_c, k_pe = self.ops.pack_attention_projections(q, kv, self.rope_dim)
+        else:
+            kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
+            q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
+        kv_c = self.kv_a_layernorm(kv_c)
+        q_pe, k_pe = self._rotate_qk(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
+        q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
+        out_shape = (q.shape[0], self.local_heads * self.v_dim)
+        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
+        fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
+        overlap_gate = self.overlap_attn_output_gate and graph_decode and not self.sequence_parallel_output
+        if overlap_gate:
+            logger.info_once("HYV4 Flash overlaps the output gate projection with paged decode attention.")
+            main_stream = torch.npu.current_stream()
+            gate_stream = attention_calculation_stream()
+            gate_stream.wait_stream(main_stream)
+            with npu_stream_switch(gate_stream, enabled=True):
+                hidden_states.record_stream(gate_stream)
+                gate = self._project_output_gate(hidden_states, fuse_gate)
+
+        out = self._forward_paged(
+            hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
+        )
+        if overlap_gate:
+            main_stream.wait_stream(gate_stream)
+            gate.record_stream(main_stream)
+        else:
+            gate = self._project_output_gate(hidden_states, fuse_gate)
+
+        if fuse_gate:
+            native_decode = self.native_decode_attention and is_decode_batch(meta)
+            gated = self._gate_quantized_input(out, gate, native_decode=native_decode)
+        else:
+            gated = out * gate
+        output = self.o_proj(gated)[0]
+        if self.sequence_parallel_output:
+            output = sp_reduce_scatter(output)
+        return self.post_proj_norm(output) if self.post_proj_norm is not None else output
+
+    def _gate_quantized_input(self, value, logits, *, native_decode):
+        """Prepare input for an MXFP8 output projection after gate fusion was selected."""
+        if native_decode:
+            logits = torch_npu.npu_format_cast(logits, ACL_FORMAT_ND).contiguous()
+        elif (
+            logits.dtype != value.dtype
+            or not logits.is_contiguous()
+            or torch_npu.get_npu_format(logits) != ACL_FORMAT_ND
+        ):
+            return value * logits.sigmoid()
+        elif self.use_cann_prefill:
+            logger.info_once("HYV4 Flash uses CANN DynamicMXQuant after the output gate.")
+        else:
+            logger.info_once("HYV4 Flash fuses the output gate and MXFP8 input quantization.")
+        quantized, scale = self.ops.gate_dynamic_mx_quant(value, logits)
+        return PreparedLinearInput(quantized, scale, value.dtype)
+
+    def _forward_paged(
+        self,
+        hidden,
+        q_c,
+        q_nope,
+        q_pe,
+        kv_c,
+        k_pe,
+        positions,
+        out,
+        *,
+        reuse_prefill_output=False,
+    ):
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict) or self.layer_name not in metadata:
+            return out
+        return FlashAttentionImpl.forward_paged(
+            self,
+            metadata[self.layer_name],
+            hidden,
+            q_c,
+            q_nope,
+            q_pe,
+            kv_c,
+            k_pe,
+            positions,
+            out,
+            reuse_prefill_output=reuse_prefill_output,
+        )
+
+    def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph):
+        slots = meta.slot_mapping[:num_tokens]
+        use_fused_write = (
+            self.fuse_c8_write
+            and cache.device.type == "npu"
+            and self.cache_width % torch.int32.itemsize == 0
+            and (
+                num_tokens <= MAX_FUSED_C8_WRITE_TOKENS
+                or (not full_graph and meta.prefill_reqs and all(meta.prefill_reqs))
+            )
+        )
+        keys = index_norm = None
+        if self.indexer is not None:
+            keys = self.indexer.token_key_projection(hidden[:num_tokens])[0]
+            norm = self.indexer.token_key_norm
+            if (
+                HAS_TRITON
+                and use_fused_write
+                and self.use_cann_prefill
+                and self.indexer.use_eager_fp8_encoding
+                and not full_graph
+                and is_prefill_batch(meta)
+                and cache.is_contiguous()
+                and keys.dtype == norm.weight.dtype == torch.bfloat16
+                and keys.is_contiguous()
+                and norm.weight.is_contiguous()
+                and keys.shape == (num_tokens, INDEX_DIM)
+                and 512 <= num_tokens <= 4096
+            ):
+                from .indexpool_ops import token_key_norm_inverse
+
+                index_norm = (norm.weight, token_key_norm_inverse(keys, norm.eps))
+            else:
+                keys = (native_rms_norm(keys, norm) if is_decode_batch(meta) else norm(keys)).bfloat16()
+        if use_fused_write:
+            payload, scales = self._quantize_c8(kv_c[:num_tokens])
+            if index_norm is not None:
+                return self.ops.write_c8_rows(
+                    cache,
+                    slots,
+                    payload,
+                    k_pe[:num_tokens],
+                    scales,
+                    keys,
+                    positions[..., :num_tokens],
+                    index_norm=index_norm,
+                )
+            # Slot writes are independent. Keep the kernel's tile bound when
+            # the scheduler gives this rank a larger prefill batch.
+            for start in range(0, num_tokens, MAX_FUSED_C8_WRITE_TOKENS):
+                stop = min(start + MAX_FUSED_C8_WRITE_TOKENS, num_tokens)
+                self.ops.write_c8_rows(
+                    cache,
+                    slots[start:stop],
+                    payload[start:stop],
+                    k_pe[start:stop],
+                    scales[start:stop],
+                    None if keys is None else keys[start:stop],
+                    positions[..., start:stop],
+                )
+        else:
+            kv = self._pack_kv(kv_c[:num_tokens], k_pe[:num_tokens])
+            write_packed_cache_rows(cache, slots, kv, keys, positions)
+        return keys
+
+    def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
+        # Keep small reads fused, including shared sliding-window histories.
+        # Large decode reads use the existing bulk path; negative indices still
+        # go through its clamp-and-mask handling below.
+        use_bulk_decode_read = (
+            cache.device.type == "npu"
+            and self.use_pd_decode
+            and self.ops is triton_ops
+            and positions.numel() > MAX_FUSED_C8_READ_ROWS
+        )
+        if (
+            self.use_fp8_cache
+            and (self.use_cann_prefill or HAS_TRITON)
+            and cache.device.type == "npu"
+            and cache.shape[-1] % 4 == 0
+            and (mask_padding or positions.numel() <= MAX_FUSED_C8_READ_ROWS)
+            and not use_bulk_decode_read
+        ):
+            return self.ops.gather_c8_rows(cache, block_table, block_size, positions)
+        logical = positions.clamp_min(0) if mask_padding else positions
+        rows = self._gather(cache, block_table, block_size, logical, slice(self.kv_storage_width))
+        rows = dequantize_c8_rows(rows) if self.use_fp8_cache else rows
+        return rows.masked_fill(positions[..., None] < 0, 0) if mask_padding else rows
+
+    def _read_index_rows(self, cache, block_table, block_size, logical, position_ndim):
+        index_columns = slice(self.kv_storage_width, self.token_storage_width)
+        rows = self._gather(cache, block_table, block_size, logical, index_columns)
+        if self.use_fp8_cache:
+            rows = rows.view(torch.bfloat16)
+        coords = rows[:, INDEX_DIM:].contiguous().view(torch.int64)
+        return rows[:, :INDEX_DIM], coords[:, 0] if position_ndim == 1 else coords.T
+
+    def _read_partial_index_group(
+        self,
+        cache,
+        table,
+        block_size,
+        first_token,
+        end_token,
+        position_ndim,
+        *,
+        prefill,
+    ):
+        if (
+            prefill
+            and self.use_cann_prefill
+            and self.use_fp8_cache
+            and 0 <= first_token < end_token <= table.numel() * block_size
+        ):
+            from .cache import read_index_history
+
+            if supports_paged_cache_copy(cache, table, block_size):
+                return read_index_history(
+                    cache,
+                    table,
+                    block_size,
+                    first_token,
+                    end_token - first_token,
+                    self.kv_storage_width,
+                    position_ndim,
+                )
+        logical = torch.arange(first_token, end_token, device=cache.device)
+        return self._read_index_rows(cache, table, block_size, logical, position_ndim)
+
+    def _update_index_pool(self, cache, block_size, meta, keys, positions):
+        ratio = self.indexer.ratio
+        segments = []
+        eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
+        for request, seq_len in enumerate(meta.seq_lens):
+            start, stop = meta.query_start_loc[request : request + 2]
+            if start == stop:
+                continue
+            context_len = seq_len - (stop - start)
+            first_group, end_group = context_len // ratio, seq_len // ratio
+            if first_group == end_group:
+                continue
+            # A partial group starts in the cache and ends in the current batch.
+            first_token = first_group * ratio
+            past = max(0, context_len - first_token)
+            first_new = start + max(0, first_token - context_len)
+            segments.append((request, first_token, past, first_new, (end_group - first_group) * ratio))
+        if not segments:
+            return
+
+        _, _, first_past, first_new, _ = segments[0]
+        shared = eager_prefill and len(segments) == 1 and first_past == 0
+        if (
+            # Limit the mapped path to partial groups. Computing a full shared
+            # factor table on a cache miss can add latency to a no-history batch.
+            eager_prefill
+            and any(past for _, _, past, _, _ in segments)
+            and self.indexer.use_eager_fp8_encoding
+            and self.use_fp8_cache
+            and ratio == 4
+            and self.indexer.rope_dim == 64
+            and keys.shape[1] == INDEX_DIM == 128
+            and keys.dtype is torch.bfloat16
+            and keys.is_contiguous()
+            and keys.device == cache.device == positions.device
+            and positions.dtype == torch.int64
+            and positions.ndim in (1, 2)
+            and (positions.ndim == 1 or (positions.shape[0] == 3 and self.indexer.sections))
+            and sum(count // ratio for _, _, _, _, count in segments) <= 4096
+            and self.kv_storage_width % 8 == 0
+            and cache.storage_offset() % 8 == 0
+            and all(
+                new + count - past <= min(keys.shape[0], positions.shape[-1])
+                and (not past or first + past <= meta.block_table.shape[-1] * block_size)
+                for _, first, past, new, count in segments
+            )
+        ):
+            assemble = supports_paged_cache_copy(cache, meta.block_table[segments[0][0]], block_size)
+        else:
+            assemble = False
+
+        if assemble:
+            from .cache import assemble_index_pool_groups
+
+            raw, group_map, history_positions = assemble_index_pool_groups(
+                cache,
+                meta.block_table,
+                block_size,
+                self.kv_storage_width,
+                keys,
+                positions.ndim,
+                segments,
+            )
+            pooled = self.indexer.encode_keys(
+                raw,
+                history_positions,
+                eager_prefill=True,
+                shared_positions=positions,
+                group_map=group_map,
+                # Layer sidecars record identical positions for these request
+                # tokens within the same KV cache group and forward step.
+                history_context_key=(id(meta.block_table), block_size, tuple(segments)),
+            )
+        else:
+            raw_keys, key_positions = [], []
+            for request, first_token, past, new, rows in segments:
+                end = new + rows - past
+                current_keys, current_positions = keys[new:end], positions[..., new:end]
+                if past:
+                    previous_keys, previous_positions = self._read_partial_index_group(
+                        cache,
+                        meta.block_table[request],
+                        block_size,
+                        first_token,
+                        first_token + past,
+                        positions.ndim,
+                        prefill=eager_prefill,
+                    )
+                    current_keys = torch.cat((previous_keys, current_keys), dim=0)
+                    current_positions = torch.cat((previous_positions, current_positions), dim=-1)
+                raw_keys.append(current_keys)
+                key_positions.append(current_positions)
+            if eager_prefill:
+                raw = raw_keys[0] if len(raw_keys) == 1 else torch.cat(raw_keys)
+                key_pos = key_positions[0] if len(key_positions) == 1 else torch.cat(key_positions, dim=-1)
+                pooled = self.indexer.encode_keys(
+                    raw,
+                    key_pos,
+                    eager_prefill=True,
+                    shared_positions=positions if shared else None,
+                    position_start=first_new if shared else 0,
+                )
+            else:
+                pooled = self.indexer.encode_keys(torch.cat(raw_keys), torch.cat(key_positions, dim=-1))
+
+        offset = 0
+        for request, first_token, _, _, rows in segments:
+            count = rows // ratio
+            self.ops.copy_pool_keys(
+                cache,
+                meta.block_table[request],
+                pooled[offset : offset + count],
+                first_token // ratio,
+                block_size,
+                ratio,
+                write=True,
+            )
+            offset += count
+
+    def _pack_kv(self, latent, rope):
+        if not self.use_fp8_cache:
+            return torch.cat((latent, rope), dim=-1)
+        payload, scales = self._quantize_c8(latent)
+        return pack_c8_components(payload, rope.contiguous(), scales)
+
+    @staticmethod
+    def _quantize_c8(latent):
+        return torch_npu.npu_dynamic_block_quant(
+            latent.contiguous().unsqueeze(1),
+            dst_type=torch.float8_e4m3fn,
+            row_block_size=1,
+            col_block_size=SFA_QSFA_TILE_SIZE,
+        )
+
+    def _kv_b_weights(self):
+        weight = self.kv_b_proj.weight.data
+        if torch_npu.get_npu_format(weight) != ACL_FORMAT_ND:
+            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
+        return weight.reshape(self.local_heads, self.nope_dim + self.v_dim, self.latent_dim).split(
+            (self.nope_dim, self.v_dim), dim=1
+        )
+
+    def _prepare_prefill_input_projection(self):
+        query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
+
+        def mx_scheme(layer):
+            scheme = getattr(layer.quant_method, "quant_method", None)
+            if isinstance(scheme, AscendFp8BlockLinearMethod):
+                return scheme.mxfp8_method if scheme.use_mxfp8 else None
+            return scheme
+
+        schemes = mx_scheme(query), mx_scheme(kv)
+        if not all(
+            isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
+            and scheme.group_size == 32
+            and layer.bias is None
+            and layer.weight.device.type == "npu"
+            and layer.weight.ndim == 2
+            and layer.weight.dtype == torch.float8_e4m3fn
+            and layer.weight_scale.dtype == torch.uint8
+            for layer, scheme in zip((query, kv), schemes)
+        ):
+            return None, None
+
+        q_scheme, kv_scheme = schemes
+        if (
+            q_scheme.dynamic_mx_quant_scale_alg != kv_scheme.dynamic_mx_quant_scale_alg
+            or query.weight.shape[0] != kv.weight.shape[0]
+        ):
+            return None, None
+
+        q_padding = getattr(query, "mxfp8_tp_padding", (0, 0))
+        kv_padding = getattr(kv, "mxfp8_tp_padding", (0, 0))
+        if q_padding != kv_padding:
+            return None, None
+        if any(q_padding):
+            # Keep each projection's weight layout and reuse only the identically padded activation.
+            if any(getattr(layer, "custom_op", None) is not None for layer in (query, kv)):
+                return None, None
+            return None, schemes
+
+        weights = (
+            weight
+            if torch_npu.get_npu_format(weight) == ACL_FORMAT_ND
+            else torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
+            for weight in (query.weight, kv.weight)
+        )
+        packed = torch.cat(tuple(weight.view(torch.uint8) for weight in weights), dim=1).view(torch.float8_e4m3fn)
+        packed = maybe_trans_nz(packed, customize_dtype=torch.float8_e4m3fn)
+        scale = torch.cat((query.weight_scale, kv.weight_scale), dim=1)
+        logger.info_once("HYV4 Flash uses one MXFP8 Prefill projection for Q and KV inputs.")
+        return (packed, scale, q_scheme.dynamic_mx_quant_scale_alg, (query.output_size, kv.output_size)), None
+
+    def _project_prefill_shared_input(self, hidden_states):
+        q_scheme, kv_scheme = self._prefill_shared_input_schemes
+        query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
+        prepared = q_scheme.prepare_input_for_overlap(query, hidden_states)
+        assert prepared is not None
+        return q_scheme.apply(query, prepared), kv_scheme.apply(kv, prepared)
+
+    @staticmethod
+    def _project_prefill_input(hidden_states, prepared):
+        weight, weight_scale, scale_alg, sizes = prepared
+        quantized, scale = torch_npu.npu_dynamic_mx_quant(
+            hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=scale_alg
+        )
+        combined = torch_npu.npu_quant_matmul(
+            quantized,
+            weight,
+            weight_scale,
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            pertoken_scale=scale,
+            pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+            output_dtype=hidden_states.dtype,
+            group_sizes=[1, 1, 32],
+        )
+        q_a, kv = combined.split(sizes, dim=1)
+        return q_a.contiguous(), kv.contiguous()
+
+    def process_weights_after_loading(self):
+        if self._use_fused_prefill_input_projection:
+            self._prefill_input_projection, self._prefill_shared_input_schemes = (
+                self._prepare_prefill_input_projection()
+            )
+        if not (self.use_pd_decode or self.use_cann_prefill) or self.kv_b_proj.weight.device.type != "npu":
+            return
+        wk, wv = self._kv_b_weights()
+        wv = wv.transpose(1, 2)
+        if self._decode_key_projection is None:
+            self._decode_key_projection = wk.contiguous()
+            self._decode_value_projection = wv.contiguous()
+            logger.info_once("HYV4 Flash prepacked KV projection weights.")
+        else:
+            # Captured graphs retain these addresses across weight reloads.
+            self._decode_key_projection.copy_(wk)
+            self._decode_value_projection.copy_(wv)
+
+    def _absorb_query(self, q_nope, q_pe):
+        wk = self._decode_key_projection
+        wv = self._decode_value_projection
+        if wk is None:
+            wk, wv = self._kv_b_weights()
+            wk = wk.contiguous()
+            wv = wv.transpose(1, 2).contiguous()
+        q_latent = _head_bmm(q_nope, wk)
+        return torch.cat((q_latent, q_pe), dim=-1), wv
+
+    def _attend(self, query, selected, kv_selected, wv, out):
+        if self.use_fp8_cache:
+            kv_selected = dequantize_c8_rows(kv_selected)
+        self._attend_decoded(query, selected, kv_selected, wv, out)
+
+    def _fia_length_provider(self, selected, token_start, graph_queries=None):
+        return FIALengthProvider(
+            self.layer_name,
+            token_start,
+            selected.shape[0],
+            selected.shape[1],
+            min(self.window, self.max_model_len) if self.indexer is None else None,
+            self.indexer.ratio if self.indexer is not None else 4,
+            self.indexer.budget if self.indexer is not None else 511,
+            graph_queries,
+        )
+
+    def _attend_decoded(
+        self,
+        query,
+        selected,
+        kv_selected,
+        wv,
+        out=None,
+        *,
+        split_pv=False,
+        scores=None,
+        query_fp32=None,
+        fuse_prefill_logits=False,
+        token_start=0,
+        graph_queries=None,
+    ):
+        if getattr(self, "native_decode_attention", False) and is_decode_batch(
+            get_flash_attention_metadata(self.layer_name)
+        ):
+            context = native_mla_context(
+                query,
+                selected,
+                kv_selected,
+                self.learnable_sink_param,
+                self.scale,
+                scores=scores,
+                query_fp32=query_fp32,
+                length_provider=self._fia_length_provider(selected, token_start, graph_queries),
+                metadata=get_flash_attention_metadata(self.layer_name),
+            )
+            value = _head_bmm(context, wv)
+            if out is None:
+                return value
+            out.copy_(value.reshape_as(out))
+            return
+        attention_query = query if query_fp32 is None else query_fp32
+        if fuse_prefill_logits:
+            from .attention_ops import build_mla_logits
+
+            scores = torch.bmm(attention_query.float(), kv_selected.float().transpose(1, 2))
+            if torch_npu.get_npu_format(scores) != ACL_FORMAT_ND:
+                scores = torch_npu.npu_format_cast(scores, ACL_FORMAT_ND)
+            logits = build_mla_logits(scores, selected, self.learnable_sink_param, self.scale)
+            # Keep the same FP32 softmax and PV reductions as the eager path.
+            probs = logits.softmax(dim=-1)[..., :-1]
+        elif scores is not None:
+            logits = self.ops.build_mla_logits(scores, selected, self.learnable_sink_param, self.scale)
+            # Use the reference FP32 softmax reduction before discarding the sink.
+            probs = logits.softmax(dim=-1)[..., :-1]
+        else:
+            probs = mla_attention_probs(
+                attention_query,
+                kv_selected,
+                selected,
+                self.learnable_sink_param,
+                self.scale,
+            )
+        values = kv_selected[..., : self.latent_dim].float()
+        if split_pv:
+            # The batched FP32 PV kernel changes the 2048-wide reduction order.
+            context = torch.cat([torch.bmm(p, v) for p, v in zip(probs.split(1), values.split(1))])
+        else:
+            context = torch.bmm(probs, values)
+        context = context.to(query.dtype)
+        value = _head_bmm(context, wv)
+        if out is None:
+            return value
+        out.copy_(value.reshape_as(out))
+
+    @staticmethod
+    def _gather(cache, block_table, block_size, positions, columns: slice):
+        start, end, step = columns.indices(cache.shape[-1])
+        if (
+            HAS_TRITON
+            and cache.device.type == "npu"
+            and cache.dtype == torch.uint8
+            and cache.ndim == 2
+            and cache.is_contiguous()
+            and cache.storage_offset() % 4 == 0
+            and cache.shape[-1] % 4 == 0
+            and step == 1
+            and 0 < end - start <= 1024
+            and start % 4 == end % 4 == 0
+            and positions.device == block_table.device == cache.device
+            and positions.dtype in (torch.int32, torch.int64)
+            and block_table.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and block_table.ndim in (1, 2)
+            and block_table.stride(-1) == 1
+            and (block_table.ndim == 1 or (positions.ndim == 2 and positions.shape[0] <= block_table.shape[0]))
+        ):
+            return gather_paged_field(cache, block_table, positions, block_size, start, end)
+        # Gather from dense rows before slicing fields. A column slice of the
+        # full cache can cause torch-npu to materialize every page for each read.
+        slots = cache_slots(block_table, block_size, positions)
+        rows = cache.index_select(0, slots.flatten())[:, columns].contiguous()
+        return rows.view(*positions.shape, rows.shape[-1])

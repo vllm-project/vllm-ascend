@@ -1,0 +1,356 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Contracts for packed C8 and layout-only fusion fallbacks."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_ops
+from vllm_ascend.models.hy_v4_flash import cache as cache_ops
+from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
+from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
+from vllm_ascend.models.hy_v4_flash.rope import pack_rope_inputs
+
+
+@pytest.mark.parametrize("layout", ["dense", "packed"])
+def test_native_fia_adapter_accepts_shared_compaction_layout(layout):
+    from vllm_ascend.models.hy_v4_flash.attention_ops import _fia_kv_inputs
+    from vllm_ascend.models.hy_v4_flash.cache import compact_kv_rows
+
+    selected = torch.tensor([[-1, 3, -1, 7]])
+    values = torch.arange(4 * 576).reshape(1, 4, 576).float()
+    query = torch.zeros(1, 2, 576, dtype=torch.bfloat16)
+    nope, rope = compact_kv_rows(selected, values[:, :, None, :512], values[:, :, None, 512:])
+    mask = torch.tensor([[[[False, False, True, True]]]])
+    if layout == "packed":
+        rows = PackedC8KV(torch.cat((nope[:, :, 0], rope[:, :, 0]), -1).bfloat16(), mask)
+    else:
+        rows = values
+    actual_nope, actual_rope = _fia_kv_inputs(query, selected, rows)
+    torch.testing.assert_close(actual_nope, nope.bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(actual_rope, rope.bfloat16(), rtol=0, atol=0)
+    assert actual_nope.is_contiguous() and actual_rope.is_contiguous()
+
+
+def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import attention_ops
+    from vllm_ascend.models.hy_v4_flash.attention_metadata import FIALengthProvider
+
+    tensor = torch.zeros(1, 2, 576, dtype=torch.bfloat16)
+
+    class NativeQuery:
+        device = SimpleNamespace(type="npu")
+        dtype = tensor.dtype
+        shape = tensor.shape
+
+        def __getitem__(self, index):
+            return tensor[index]
+
+    selected = torch.tensor([[-1, 0, 1, 2]])
+    kv = torch.zeros(1, 4, 576, dtype=torch.float32)
+    metadata = SimpleNamespace(seq_lens=[3], query_start_loc=[0, 1])
+    provider = FIALengthProvider("layer", 0, 1, 4, 512)
+    calls = []
+
+    def native_op(**kwargs):
+        calls.append(kwargs)
+        return torch.ones(1, 1, 2, 512, dtype=torch.bfloat16), torch.zeros(1, 2, 1, 1)
+
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(attention_ops.torch_npu, "npu_fused_infer_attention_score_v2", native_op)
+    monkeypatch.setattr(attention_ops, "fused_sink_context", lambda context, *args: context)
+    result = native_mla_context(
+        NativeQuery(), selected, kv, torch.zeros(2), 1.0, length_provider=provider, metadata=metadata
+    )
+    assert result.shape == (1, 2, 512)
+    assert len(calls) == 1
+    assert calls[0]["actual_seq_kvlen"] == [3]
+    assert calls[0]["key"].dtype == torch.bfloat16
+    assert calls[0]["return_softmax_lse"] is True
+
+
+def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
+    queries, heads, window = 6, 64, 512
+    seq_lens = torch.tensor([0, 3, 2000])
+    live = torch.tensor([[False] * queries, [True] * queries, [True] * 4 + [False] * 2])
+    meta = SimpleNamespace(
+        decode_seq_lens=seq_lens,
+        slot_mapping=torch.where(live.flatten(), 0, -1),
+        block_table=torch.zeros(3, 1, dtype=torch.int32),
+    )
+
+    class NativeQuery:
+        device = torch.device("npu")
+        dtype = torch.bfloat16
+        shape = (3 * queries, heads, 576)
+
+        def __getitem__(self, slots):
+            assert slots == slice(0, 3 * queries)
+            return self
+
+    arange = torch.arange
+    monkeypatch.setattr(torch, "arange", lambda *args, device=None, **kwargs: arange(*args, device="cpu", **kwargs))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    calls = []
+
+    def compact(query, packed, selected, sink, scale):
+        calls.append(selected.clone())
+        assert packed.shape == (3 * queries, window, C8_ROW_BYTES)
+        return torch.ones(3 * queries, heads, 512, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.use_pd_decode = True
+    layer.native_decode_attention = True
+    layer.use_fp8_cache = True
+    layer.share_swa_c8_reads = False
+    layer.indexer = None
+    layer.window = window
+    layer.max_model_len = 4096
+    layer.local_heads = heads
+    layer.learnable_sink_param = torch.zeros(heads)
+    layer.scale = 576**-0.5
+    layer.topk_snapshot = torch.empty(3 * queries, window, dtype=torch.long)
+    layer._gather = lambda cache, table, block_size, positions, columns: torch.zeros(
+        *positions.shape, C8_ROW_BYTES, dtype=torch.uint8
+    )
+    cache = torch.zeros(1, 1000, dtype=torch.uint8)
+    wv = torch.ones(heads, 512, 2, dtype=torch.bfloat16)
+    out = torch.empty(3 * queries, heads * 2, dtype=torch.bfloat16)
+    attention_backend._forward_decode_graph(layer, meta, cache, 64, None, None, None, NativeQuery(), wv, out)
+
+    assert len(calls) == 1
+    torch.testing.assert_close(layer.topk_snapshot, calls[0])
+    assert torch.count_nonzero(out[~live.flatten()]) == 0
+    assert torch.all(out[live.flatten()] == 512)
+    assert torch.all(calls[0][:queries] == -1)
+    torch.testing.assert_close(calls[0][2 * queries - 1, :3], torch.tensor([0, 1, 2]))
+    assert torch.all(calls[0][2 * queries - 1, 3:] == -1)
+
+
+@pytest.mark.parametrize("with_scores", [False, True])
+@pytest.mark.parametrize("empty_row", [False, True])
+def test_packed_c8_keeps_mask_and_precomputed_score_permutation(with_scores, empty_row):
+    generator = torch.Generator().manual_seed(1024)
+    selected = torch.tensor([[-1, 3, -1, 7]])
+    if empty_row:
+        selected.fill_(-1)
+    values = torch.randn(1, 4, 576, generator=generator)
+    mask = torch.tensor([[[[False, False, True, True]]]])
+    if empty_row:
+        mask.fill_(True)
+    values.masked_fill_(mask.reshape(1, 4, 1), 0)
+    dense = torch.zeros_like(values)
+    dense[:, 1::2] = values[:, :2]
+    packed = PackedC8KV(values, mask)
+    query = torch.randn(1, 2, 576, generator=generator)
+    sink = torch.randn(2, generator=generator)
+    scores = torch.randn(1, 2, 4, generator=generator) if with_scores else None
+    kwargs = dict(length_provider=None, metadata=None, scores=scores)
+    expected = native_mla_context(query, selected, dense, sink, 576**-0.5, **kwargs)
+    actual = native_mla_context(query, selected, packed, sink, 576**-0.5, **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_packed_c8_fallback_gathers_strided_rows_and_zeroes_padding():
+    # The second logical page precedes the first in physical memory.
+    latent = torch.arange(4, dtype=torch.float32)[:, None].expand(4, 512).contiguous()
+    rope = (latent[:, :64] + 10).to(torch.bfloat16)
+    scales = torch.full((4, 4), 0.5)
+    payload = torch.cat(
+        (latent.to(torch.float8_e4m3fn).view(torch.uint8), rope.view(torch.uint8), scales.view(torch.uint8)), dim=1
+    )
+    cache = torch.zeros(4, payload.shape[1] * 2, dtype=torch.uint8)[:, ::2]
+    cache.copy_(payload)
+    selected = torch.tensor([[-1, 3, 3, 0], [-1, -1, -1, -1]])
+    rows = cache_ops.gather_compact_c8_packed_rows(cache, torch.tensor([1, 0]), 2, selected)
+    expected = torch.zeros_like(rows.values)
+    expected[0, :3] = torch.cat((latent * 0.5, rope.float()), dim=1)[[1, 1, 2]].bfloat16()
+    torch.testing.assert_close(rows.values, expected, rtol=0, atol=0)
+    assert rows.mask.reshape(2, 4).tolist() == [[False, False, False, True], [True] * 4]
+
+
+def test_packed_c8_rejects_invalid_output_without_launching():
+    cache = torch.empty(1, 656, dtype=torch.uint8)
+    table = torch.zeros(1, dtype=torch.int32)
+    selected = torch.zeros(1, 8, dtype=torch.int32)
+    output = (torch.empty(1, 8, 576, dtype=torch.float64), torch.empty(1, 1, 1, 8, dtype=torch.bool))
+    with pytest.raises(ValueError, match="contiguous BF16 KV"):
+        cache_ops.gather_compact_c8_packed_rows(cache, table, 64, selected, output=output)
+
+
+def test_rope_cpu_inputs_select_original_cat_path():
+    value = torch.zeros(6, 16, 64)
+    phase = torch.zeros(6, 1, 32)
+    assert pack_rope_inputs(value[..., ::2], value[..., 1::2], phase, phase) is None
+
+
+@pytest.mark.parametrize("batch", [1, 3, 7, 8, 9, 16, 17, 31, 32, 64, 128])
+def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch):
+    queries, width, block_size = 6, 4, 4
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.learnable_sink_param = torch.zeros(1)
+    layer.scale = 1.0
+    table = torch.arange(batch - 1, -1, -1, dtype=torch.int32).view(batch, 1)
+    ids = torch.arange(width).expand(batch, queries, width).clone()
+    ids[::3, -1, -2:] = -1
+    query = torch.arange(batch * queries).view(-1, 1, 1)
+    cache = torch.zeros(batch * block_size, C8_ROW_BYTES, dtype=torch.uint8)
+    cache[:, 0] = torch.arange(cache.shape[0]).to(torch.uint8)
+    observed = []
+
+    def compact(q, packed, selected, sink, scale):
+        observed.append(q.shape[0] // queries)
+        return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
+
+    monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
+    got = attention_backend._compact_c8_context(layer, query, cache, table, block_size, ids)
+    last = ids[..., -1].flatten()
+    expected = torch.stack(
+        (
+            query.flatten(),
+            (table.long().flatten().repeat_interleave(queries) * block_size + last.clamp_min(0)).to(torch.uint8),
+            last,
+        ),
+        dim=1,
+    )
+    assert torch.equal(got, expected)
+    assert sum(observed) == batch
+    assert max(observed) <= 8
+
+
+@pytest.mark.parametrize("batch", [1, 3, 8, 9, 16, 17, 32, 64, 128])
+def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch):
+    from vllm_ascend.models.hy_v4_flash import indexpool_ops
+
+    queries = 6
+    rows = torch.arange(batch * queries).view(-1, 1)
+    table = torch.arange(batch, dtype=torch.int32).view(-1, 1)
+    meta = SimpleNamespace(decode_seq_lens=torch.full((batch,), 5120), slot_mapping=rows.flatten(), block_table=table)
+    cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 1000))
+    request_tiles = []
+
+    def select(q, weights, pages, page_table, visible, max_groups):
+        size = page_table.shape[0]
+        request_tiles.append(size)
+        assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
+        assert visible.shape == (size, queries)
+        return q.view(size, queries, 1)
+
+    def compact(layer, q, kv, page_table, block_size, selected):
+        torch.testing.assert_close(selected.view(-1, 1), rows)
+        return selected.view(-1, 1)
+
+    layer = SimpleNamespace(
+        use_pd_decode=True,
+        native_decode_attention=True,
+        use_fp8_cache=True,
+        share_swa_c8_reads=False,
+        indexer=SimpleNamespace(ratio=4, budget=511, num_heads=16, encode_queries=lambda *args, **kwargs: (rows, rows)),
+        window=512,
+        max_model_len=8192,
+        local_heads=32,
+        topk_snapshot=None,
+        fuse_indexpool_select=True,
+        incremental_index_pool=True,
+        decode_index_pages=object(),
+        ops=attention_backend.triton_ops,
+        _short_indexpool_capture=False,
+    )
+    monkeypatch.setattr(attention_backend, "_update_decode_pool", lambda *args: None)
+    monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
+    monkeypatch.setattr(indexpool_ops, "select_pages", select)
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
+    out = torch.empty_like(rows)
+    query = torch.zeros(batch * queries, 1, 576)
+    attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
+    assert request_tiles == [min(8, batch - start) for start in range(0, batch, 8)]
+    assert torch.equal(out, rows)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
+@pytest.mark.parametrize("axes", [0, 1, 3])
+def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
+    tokens = 4
+    slots = torch.tensor([2, -1, 5, -1])
+    payload = torch.arange(tokens * 8).reshape(tokens, 8).to(dtype)
+    keys = torch.arange(tokens * 6).reshape(tokens, 6).bfloat16()[:, ::2] if axes else None
+    positions = torch.arange(tokens) if axes <= 1 else torch.arange(3 * tokens).reshape(3, tokens)
+    cache = torch.full((7, 64), 3, dtype=dtype)
+    expected = cache.clone()
+    for i, slot in enumerate(slots.tolist()):
+        if slot < 0:
+            continue
+        parts = [payload[i].view(torch.uint8)]
+        if keys is not None:
+            coords = positions[i].repeat(3) if axes == 1 else positions[:, i]
+            parts.extend([keys[i].contiguous().view(torch.uint8), coords.contiguous().view(torch.uint8)])
+        row = torch.cat(parts)
+        expected[slot].zero_()
+        expected[slot].view(torch.uint8)[: row.numel()] = row
+    cache_ops.write_packed_cache_rows(cache, slots, payload, keys, positions)
+    assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
+def test_packed_cache_uses_upstream_views_and_preserves_overlays(monkeypatch, dtype):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
+
+    from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+    from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, validate_packed_cache_layout
+    from vllm_ascend.worker.v2 import attn_utils
+
+    geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
+    full = MLAAttentionSpec(**geometry)
+    sliding = SlidingWindowMLASpec(**geometry, sliding_window=8)
+    specs = {"a": full, "b": full, "c": sliding}
+    groups = [
+        KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(full) for name in ("a", "b")}),
+        KVCacheGroup.from_layers({"c": SlidingWindowManager.layer_config(sliding, sliding_window=8)}),
+    ]
+    page = full.page_size_bytes
+    region = 2 * page
+    descriptors = [
+        KVCacheTensor(size=2 * region, layers=names, offset=0, layer_stride=region, block_stride=page)
+        for names in (["a", "b"], ["c"])
+    ]
+    config = KVCacheConfig(num_blocks=2, kv_cache_tensors=descriptors, kv_cache_groups=groups)
+    monkeypatch.setattr(
+        attn_utils,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(kv_transfer_config=None, model_config=SimpleNamespace()),
+    )
+    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
+    # Ascend's aligned allocator may return a slice at a nonzero storage offset.
+    storage = torch.zeros(2 * region + 16, dtype=torch.int8)
+    monkeypatch.setattr(
+        attn_utils, "_allocate_int8_cache_tensor", lambda size, alignment, device: storage[16 : 16 + size]
+    )
+    monkeypatch.setattr(
+        attn_utils,
+        "_resolve_cache_attention_groups",
+        lambda *args: ({}, {"alias": "a"}, [SimpleNamespace(kv_cache_spec=spec) for spec in (full, sliding)]),
+    )
+    views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [4, 4])
+    assert views["alias"] is views["a"]
+    for name, offset in (("a", 0), ("b", region), ("c", 0)):
+        view = views[name]
+        assert view.shape == (2, 1, 4, 8) and view.dtype == dtype and view.is_contiguous()
+        assert view.data_ptr() == storage.data_ptr() + 16 + offset
+    views["c"][1].fill_(2)
+    assert torch.all(views["a"][1] == 2) and not torch.any(views["b"])
+
+    for layers, message in [(["a"], "duplicate"), (["unknown"], "Unexpected"), (["c", "c"], "duplicate")]:
+        descriptors[1].layers = layers
+        with pytest.raises(ValueError, match=message):
+            validate_packed_cache_layout(config, specs)
+    descriptors.pop()
+    with pytest.raises(ValueError, match="cover every layer"):
+        validate_packed_cache_layout(config, specs)
