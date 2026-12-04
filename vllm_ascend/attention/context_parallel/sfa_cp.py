@@ -1419,6 +1419,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         kv_sharing_target_layer_name: str | None,
         **kwargs,
     ):
+        # Resolve the next store in the MRO before the base initializer binds its fast path.
+        self._store_dcp_local_kv = super()._store_parallel_kv
         super().__init__(
             num_heads,
             head_size,
@@ -1780,7 +1782,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        result = super()._store_parallel_kv(
+        result = self._store_dcp_local_kv(
             k_pe,
             k_nope,
             knope_scale,
@@ -1911,7 +1913,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             # its local Q heads/tokens directly. In particular, DSA-CP keeps
             # its token shard local; no Q all-gather, sparse-index remap, LSE,
             # or output all-to-all merge is required.
-            attn_output = DeviceOperator.execute_sparse_flash_attention_process(
+            attn_output = self._call_sfa_kernel(
                 self,
                 ql_nope,
                 q_pe,
