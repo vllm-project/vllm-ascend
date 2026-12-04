@@ -53,7 +53,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.ops.layernorm import AscendRMSNorm
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear, AscendMergedColumnParallelLinear
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.utils import enable_custom_op, is_mtp_layer, should_reuse_topk, vllm_version_is
 from vllm_ascend.worker.v2 import pp_transport
@@ -496,7 +495,7 @@ def _supports_dense_norm_quant(layer, hidden_states):
     )
 
 
-def _maybe_fused_add_rms_norm_quant(norm, hidden_states, residual):
+def _maybe_fused_add_rms_norm_quant(norm, hidden_states, residual, linear):
     """Prepare the dense MLP input with fused add/norm/quant when supported."""
     if (
         hidden_states.ndim != 2
@@ -508,20 +507,7 @@ def _maybe_fused_add_rms_norm_quant(norm, hidden_states, residual):
     ):
         return norm(hidden_states, residual)
 
-    output = torch.ops.npu.npu_add_rms_norm_dynamic_quant(
-        hidden_states,
-        residual,
-        norm.weight,
-        beta=norm.bias,
-        epsilon=norm.variance_epsilon,
-        output_mask=[True, True],
-    )
-    prepared = PreparedLinearInput(
-        quantized=output[0],
-        scale=output[3],
-        output_dtype=hidden_states.dtype,
-    )
-    return prepared, output[2]
+    return norm.forward_fused(hidden_states, residual, linear)
 
 
 def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, llama_4_scaling=None):
@@ -574,6 +560,7 @@ def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, l
         self.post_attention_layernorm,
         hidden_states,
         residual,
+        self.mlp.gate_up_proj,
     )
     if self.use_sequence_parallel_moe:
         hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
