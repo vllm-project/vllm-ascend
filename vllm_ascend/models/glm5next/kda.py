@@ -35,12 +35,18 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.triton.kda.block_verify import (
+    BLOCK_VERIFY_HEAD_COUNTS,
+    BLOCK_VERIFY_WINDOW,
+    KDABlockVerifyWorkspace,
+)
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -485,6 +491,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
         self.recoverssm_records: AscendKDARecords | None = None
+        self.block_verify_workspace: KDABlockVerifyWorkspace | None = None
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
             # Defer it until the worker has selected its device.
@@ -498,6 +505,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 vllm_config.model_config.dtype,
                 self.A_log.device,
             )
+            if (
+                get_ascend_config().enable_kda_recoverssm_block_verify
+                and self.num_spec + 1 == BLOCK_VERIFY_WINDOW
+                and self.pcp_size == 1
+                and self.local_num_heads in BLOCK_VERIFY_HEAD_COUNTS
+                and self.get_state_dtype()[1] == torch.bfloat16
+                and get_current_hardware_profile().supports(HardwareCapability.KDA_RECOVERSSM_BLOCK_VERIFY)
+            ):
+                self.block_verify_workspace = KDABlockVerifyWorkspace.for_worker(
+                    vllm_config.scheduler_config.max_num_seqs, self.local_num_heads, self.A_log.device
+                )
+                logger.info_once("Enabled the A3 KDA RecoverSSM six-token block verify experiment.")
 
         self.g_b_proj = column_linear(
             self.head_dim,
@@ -850,6 +869,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
                     store_raw_gate=records.decay_cache is None,
+                    block_workspace=self.block_verify_workspace,
                 )
             else:
                 spec_output = recurrent_kda(

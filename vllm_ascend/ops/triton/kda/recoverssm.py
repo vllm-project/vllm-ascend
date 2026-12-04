@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.kda.block_verify import KDABlockVerifyWorkspace, launch_kda_block_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
@@ -683,6 +684,7 @@ def kda_recoverssm_verify(
     normalized_key_cache: torch.Tensor | None = None,
     *,
     store_raw_gate: bool = True,
+    block_workspace: KDABlockVerifyWorkspace | None = None,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -756,6 +758,32 @@ def kda_recoverssm_verify(
     ):
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     if total_tokens == 0:
+        return out
+
+    if (
+        block_workspace is not None
+        and decay_cache is None
+        and normalized_key_cache is None
+        and lower_bound is not None
+        and block_workspace.supports(q, k, v, checkpoint_state, batch, spec_query_len, lower_bound)
+    ):
+        launch_kda_block_verify(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            lower_bound,
+            checkpoint_state,
+            correction_cache,
+            kg_cache,
+            query_start_loc,
+            state_indices,
+            out,
+            block_workspace,
+        )
         return out
 
     block_k = triton.next_power_of_2(key_dim)

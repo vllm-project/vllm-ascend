@@ -432,6 +432,22 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 }
 ```
 
+## KDA RecoverSSM block verification
+
+Add `{"enable_kda_recoverssm_block_verify": true}` to the existing
+`--additional-config` JSON to opt into block-form verification for
+GLM-5.3-Flash on Atlas A3. The default is `false`. Requires
+`--use-replayssm`, five speculative tokens, BF16 KDA state, and PCP=1
+on the process using the optimization. It can be enabled on Decode
+alone in P/D disaggregation because the checkpoint and record layouts
+stay compatible.
+
+The implementation keeps one reusable scratch allocation per worker
+for up to 40 requests. Other windows, unsupported head counts or
+state dtypes, and batches with fewer than 128 request-head pairs use
+the existing verification kernel. It supports short and empty rows
+inside an eligible six-token window.
+
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
