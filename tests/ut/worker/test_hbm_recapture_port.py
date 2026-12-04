@@ -3,8 +3,10 @@
 """Exercise recapture ordering and recovery failures with CPU boundaries."""
 
 import ast
+import json
 from collections import namedtuple
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -119,12 +121,67 @@ def test_failed_recapture_keeps_worker_quarantined():
     cls = ns["WorkerSentinel"]
     sentinel = cls.__new__(cls)
     sentinel.worker = NS(rank=0)
-    sentinel.worker_faulted = sentinel._hbm_recovery_pending = True
+    sentinel.worker_faulted = sentinel._graph_recovery_pending = True
     sentinel._prepare_retry = Mock()
     sentinel._restart_device = Mock()
     sentinel._restore_kv_connector_after_retry = Mock()
     with pytest.raises(RuntimeError, match="capture failed"):
         sentinel.retry(NS(instruction="retry", request_id="round"))
-    assert sentinel.worker_faulted and sentinel._hbm_recovery_pending
+    assert sentinel.worker_faulted and sentinel._graph_recovery_pending
     with pytest.raises(RuntimeError, match="engine restart required"):
         sentinel.retry(NS(instruction="scale_down", request_id="next"))
+
+
+@pytest.mark.parametrize(
+    "decision,abort,policy,v2,mode,expected",
+    [
+        (b"normal", False, "recompute", True, MODES.FULL, True),
+        (b"normal", True, "recompute", True, MODES.FULL, False),
+        (b"normal", False, "abort", True, MODES.FULL, False),
+        (b"normal", False, "recompute", False, MODES.FULL, False),
+        (b"normal", False, "recompute", True, MODES.NONE, False),
+        (b"kv", True, "abort", True, MODES.NONE, True),
+        (b"kv", True, "recompute", True, MODES.PIECEWISE, True),
+    ],
+)
+def test_retry_selects_graph_recovery(decision, abort, policy, v2, mode, expected):
+    ns = load_definitions(
+        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py",
+        ["WorkerSentinel"],
+        GPUWorkerSentinel=object,
+        torch=NS(distributed=NS(TCPStore=Mock(), PrefixStore=Mock())),
+        timedelta=timedelta,
+        json=json,
+        CUDAGraphMode=MODES,
+        _agree_retry=Mock(return_value=decision),
+        logger=Mock(),
+    )
+    sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
+    sentinel.worker = NS(
+        rank=0,
+        use_v2_model_runner=v2,
+        model_runner=NS(compilation_config=NS(cudagraph_mode=mode)),
+        parallel_config=NS(
+            world_size=2,
+            fault_tolerance_config=NS(engine_recovery_timeout_sec=60, request_failure_policy=policy),
+        ),
+    )
+    sentinel._graph_recovery_pending = sentinel._non_kv_repair_attempted = False
+    sentinel.prefix_reset_required = False
+    sentinel._recovery_connector_workers = Mock(return_value=[])
+    sentinel._stop_device = Mock()
+    sentinel._classify_uce = Mock(return_value=decision == b"kv")
+    sentinel._prepare_retry(
+        NS(
+            request_id="round",
+            params=dict(
+                recovery_round="round",
+                dp_group_rank=0,
+                dp_group_size=2,
+                dp_master_ip="127.0.0.1",
+                recovery_store_port=1234,
+                abort=abort,
+            ),
+        )
+    )
+    assert sentinel._graph_recovery_pending is expected

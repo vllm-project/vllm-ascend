@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
-from vllm.config import LoadConfig, ModelConfig
+from vllm.config import CUDAGraphMode, LoadConfig, ModelConfig
 from vllm.distributed.eplb.eplb_state import EplbModelState
 from vllm.distributed.parallel_state import (
     get_dp_group,
@@ -61,7 +61,7 @@ _sentinel: "WorkerSentinel | None" = None
 
 
 def raise_if_worker_faulted() -> None:
-    if _sentinel is not None and _sentinel.worker_faulted and not _sentinel._hbm_recovery_pending:
+    if _sentinel is not None and _sentinel.worker_faulted and not _sentinel._graph_recovery_pending:
         raise RuntimeError("Worker faulted while waiting for graph replay")
 
 
@@ -180,7 +180,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._fault_lock = threading.Lock()
         self._unrecoverable_uce = None
         self._non_kv_repair_attempted = False
-        self._hbm_recovery_pending = False
+        self._graph_recovery_pending = False
         self.prefix_reset_required = False
         self._fault_keepalive: list[object] = []
         self._completed_async_outputs: list[object] = []
@@ -259,7 +259,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.worker_faulted = True
         try:
             if (
-                self._hbm_recovery_pending
+                self._graph_recovery_pending
                 or self._non_kv_repair_attempted
                 or getattr(self, "_connector_recovery_started", False)
             ):
@@ -288,10 +288,15 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        self._hbm_recovery_pending = decision == b"kv"
+        self._graph_recovery_pending = decision == b"kv" or (
+            not params.get("abort", False)
+            and self.worker.use_v2_model_runner
+            and parallel.fault_tolerance_config.request_failure_policy == "recompute"
+            and self.worker.model_runner.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        )
 
     def retry(self, ft_request: FaultToleranceRequest):
-        """Restore worker state and recapture graphs for HBM retry."""
+        """Restore worker state and recapture graphs for HBM or retained-request retry."""
         logger.info(
             "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
             ft_request.request_id,
@@ -304,7 +309,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             logger.info("[FT] Retry device restarted: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         else:
             # scale_down must not resume a worker with partially rebuilt graphs.
-            if self._hbm_recovery_pending or self.prefix_reset_required:
+            if self._graph_recovery_pending or self.prefix_reset_required:
                 raise RuntimeError("Previous HBM recovery failed; engine restart required")
             self.reset_device()
         super().retry(ft_request)
@@ -313,9 +318,9 @@ class WorkerSentinel(GPUWorkerSentinel):
             self._restore_kv_connector_after_retry()
             # The flag is agreed across DP/TP, unlike the local UCE status.
             # Every participant must recapture in the same collective order.
-            if self._hbm_recovery_pending:
+            if self._graph_recovery_pending:
                 recover_acl_graphs(self.worker, ft_request.request_id)
-                self._hbm_recovery_pending = False
+                self._graph_recovery_pending = False
         self._connector_recovery_started = False
         self._release_fault_state()
         self.worker_faulted = False

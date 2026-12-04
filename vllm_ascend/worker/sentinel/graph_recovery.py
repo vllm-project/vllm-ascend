@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Rebuild ACL graphs after a coordinated HBM UCE recovery."""
+"""Rebuild ACL graphs after a coordinated worker retry."""
 
 import torch
 from vllm.compilation.monitor import set_cudagraph_capturing_enabled
@@ -54,7 +54,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         for desc in descriptors
     )
 
-    logger.info("[FT] Invalidating V2 ACL graphs after HBM UCE: request_id=%s rank=%s", request_id, worker.rank)
+    logger.info("[FT] Invalidating V2 ACL graphs during retry: request_id=%s rank=%s", request_id, worker.rank)
     with set_current_vllm_config(runner.vllm_config):
         torch.npu.synchronize()
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
