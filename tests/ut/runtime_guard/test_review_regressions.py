@@ -1310,7 +1310,7 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_field
     )
     proc = SimpleNamespace(
         runner=runner,
-        runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path / "kv_cache")),
+        runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path / "kv_cache"), report_save_sensitive_info=lambda: False, report_decode_token_ids=lambda: True, report_max_prompt_token_ids=lambda: 100000, report_max_output_token_ids=lambda: 100000),
         action_executor=SimpleNamespace(
             _kv_reader=KvCacheReader(runner),
             submit_heavy=None,
@@ -1896,7 +1896,7 @@ def test_v19f_multi_job_arm_refunds_when_no_kv_snapshots(tmp_path: Path, monkeyp
         runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
         proc = SimpleNamespace(
             runner=runner,
-            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path), report_save_sensitive_info=lambda: False, report_decode_token_ids=lambda: True, report_max_prompt_token_ids=lambda: 100000, report_max_output_token_ids=lambda: 100000),
             action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
             quota=quota,
         )
@@ -1945,7 +1945,7 @@ def test_v19g_split_drain_arm_refunds_only_once(tmp_path: Path):
         runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
         proc = SimpleNamespace(
             runner=runner,
-            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path), report_save_sensitive_info=lambda: False, report_decode_token_ids=lambda: True, report_max_prompt_token_ids=lambda: 100000, report_max_output_token_ids=lambda: 100000),
             action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
             quota=quota,
             _settled_dump_arms=set(),
@@ -1982,7 +1982,7 @@ def test_v19f2_multi_job_arm_refunds_once_when_no_dump_tree(tmp_path: Path):
         runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
         proc = SimpleNamespace(
             runner=runner,
-            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path), report_save_sensitive_info=lambda: False, report_decode_token_ids=lambda: True, report_max_prompt_token_ids=lambda: 100000, report_max_output_token_ids=lambda: 100000),
             action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
             quota=quota,
         )

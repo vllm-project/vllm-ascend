@@ -28,6 +28,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     kv_dump_wave_dirname,
     parse_dump_arm_wave,
     request_manager_blocks,
+    write_kv_dump_request_info,
     write_kv_dump_skipped,
 )
 from vllm_ascend.observability.runtime_guard.rank_gate import (
@@ -418,6 +419,47 @@ class RuntimeGuardDumpMixin:
                     continue
                 arms[arm_id]["ok"] = True
                 _settle_dump_arm(self, arm_id)
+                if is_tp0:
+                    # Drain-side request_info write: the local manual fire path
+                    # (_maybe_fire_manual_local) bypasses dump_kv action commit,
+                    # so manual dumps never produced request_info.json. Write it
+                    # from the copy-time-verified rows the shards were actually
+                    # dumped from (TP0 only, synchronous like the skip markers).
+                    # Skip when the arm-time commit already produced its richer
+                    # copy (queue/bcast paths) so it is not clobbered.
+                    if not (out_dir.parent / "request_info.json").exists():
+                        try:
+                            rc = self.runtime_config
+                            save_sensitive = bool(rc.report_save_sensitive_info())
+                            decode_ids = bool(rc.report_decode_token_ids())
+                            max_prompt_ids = int(rc.report_max_prompt_token_ids())
+                            max_output_ids = int(rc.report_max_output_token_ids())
+                            write_kv_dump_request_info(
+                                dump_root,
+                                req_id=req_id,
+                                incident_type=incident_type,
+                                detail={
+                                    **(job.get("detail") or {}),
+                                    "block_ids": (rows[0] if rows else []),
+                                },
+                                rank_tag=rank_tag,
+                                wave=wave_i,
+                                block_ids=(rows[0] if rows else None),
+                                manager_block_ids_by_group=rows,
+                                dump_block_table_wave=table_wave,
+                                dump_block_table_end_wave=table_end_wave,
+                                save_sensitive_info=save_sensitive,
+                                decode_token_ids=decode_ids,
+                                max_prompt_token_ids=max_prompt_ids,
+                                max_output_token_ids=max_output_ids,
+                                request_finished_at_dump=finished_at,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "[runtime_guard dump_kv] request_info write failed req_id=%s wave=%s",
+                                req_id,
+                                wave_i,
+                            )
                 logger.info(
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",
