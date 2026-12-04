@@ -409,7 +409,7 @@ def rejection_sample(
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
-    release_lane = vllm_version_is("0.34.0")
+    release_lane = vllm_version_is("0.35.0rc0")
     draft_vocab_size = vocab_size
 
     # Both upstream kernels detect bonus rows using the total logit count.

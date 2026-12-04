@@ -174,7 +174,7 @@ def test_full_draft_residual_preserves_target_only_vocabulary_on_main():
     target_row[0] = 0.0
     target_row[-1] = 1000.0
     draft_logits = torch.tensor([[[float("-inf"), 0.0]]], device=DEVICE)
-    release_lane = vllm_version_is("0.34.0")
+    release_lane = vllm_version_is("0.35.0rc0")
     normalized_target = target_row[: draft_logits.shape[-1]] if release_lane else target_row
     target_lse = torch.logsumexp(normalized_target, dim=0).reshape(1)
     sampled = torch.full((1, 2), -1, dtype=torch.int64, device=DEVICE)
