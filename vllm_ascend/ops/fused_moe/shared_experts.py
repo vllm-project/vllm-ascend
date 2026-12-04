@@ -229,18 +229,18 @@ class AscendSharedExperts:
         if not hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION):
             return
         # The payload family follows the machine's routed MegaMoe contract rather
-        # than a separate capability: A5 keeps the MXFP layouts, A3 (arch22) the
+        # than a separate capability: A5 keeps the MXFP layouts, A2/A3 (arch22) the
         # INT8 A8W8 one.
         supports_mxfp_fusion = hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP)
         if supports_mxfp_fusion:
             self._megamoe_shared_fusion_platform = "A5/MXFP"
         else:
-            # A3 (arch22) INT8 shared fusion, enabled by enable_fused_mc2=3. The
+            # arch22 (A2/A3) INT8 shared fusion, enabled by enable_fused_mc2=3. The
             # arch22 kernel consumes shared_l1/l2 when the INT8 payload uses the
             # routed (in, out) FRACTAL_NZ layout: a per-expert list of 2-D int8
             # weights plus a 1-D per-output-channel uint64 scale, matching the
             # routed-expert INT8 descriptor contract.
-            self._megamoe_shared_fusion_platform = "A3/INT8"
+            self._megamoe_shared_fusion_platform = "arch22 INT8"
         # On A3 the routed experts can be W8A8 or W4A8, while the shared
         # linears must supply W8A8 weights.
         supported_quant_types = (
@@ -449,7 +449,7 @@ class AscendSharedExperts:
         # cannot be expressed by the operator, and publishing it would also
         # skip the standalone forward, so fall back before rebuilding anything.
         platform = getattr(self, "_megamoe_shared_fusion_platform", "A5/MXFP")
-        is_mxfp_platform = platform != "A3/INT8"
+        is_mxfp_platform = platform != "arch22 INT8"
         if weight_dtype in (torch.uint8, torch.float8_e4m3fn) and not is_mxfp_platform:
             self._disable_megamoe_shared_fusion(
                 f"shared-expert weight dtype {weight_dtype} is an MXFP payload, but the "

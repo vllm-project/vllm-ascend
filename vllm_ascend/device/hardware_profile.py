@@ -78,7 +78,7 @@ class HardwareCapability(Enum):
     # The capability states that the platform can run the shared expert inside
     # the operator; which weight/scale family that payload uses is a property of
     # the machine, taken from its routed MegaMoe contract: A5 keeps the MXFP
-    # layouts (CANN_MEGAMOE_MXFP), A3 (arch22) uses the INT8 W8A8 layout. Both
+    # layouts (CANN_MEGAMOE_MXFP), A2 and A3 (arch22) use the INT8 W8A8 layout. Both
     # assume the shared and routed experts share a residual width.
     CANN_MEGAMOE_SHARED_EXPERT_FUSION = auto()
     # Split a mixed chunked-prefill batch into separate prefill and decode FIA calls.
@@ -451,6 +451,10 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 # x_active_mask handling to a convention the A2 operator does
                 # not implement.
                 HardwareCapability.CANN_MEGAMOE,
+                # Same arch22 kernel and INT8 shared payload family as A3, so
+                # A2 can fuse too. Measured coverage so far: Qwen3.8-Flash-Next
+                # (W4A8 routed, W8A8 int8 shared, mixed-int ABI) only.
+                HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             },
         ),
         AscendDeviceType.A3: HardwareProfile(

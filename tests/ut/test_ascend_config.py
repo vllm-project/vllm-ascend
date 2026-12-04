@@ -2228,6 +2228,24 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @_clean_up
     @patch(
         "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A2),
+    )
+    def test_fused_mc2_mode_3_allows_a2_arch22_int8(self, _mock_profile):
+        # A2 runs the same arch22 INT8 shared-expert ABI as A3, so mode 3 must
+        # pass validation there too instead of raising "only supported on ...".
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_fused_mc2=3,
+        )
+        self.assertTrue(config.megamoe_shared_expert_fusion)
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(hidden_size=4096)),
+        )
+        config._validate_megamoe_shared_expert_fusion(vllm_config)
+
+    @_clean_up
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
     def test_fused_mc2_mode_3_rejects_latent_moe(self, _mock_profile):

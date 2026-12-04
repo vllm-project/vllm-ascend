@@ -34,7 +34,7 @@ def _make_runner(quant_type: QuantType) -> AscendSharedExperts:
     runner._megamoe_shared_fusion = shared_experts_module.MegamoeSharedExpertFusion()
     # Mirror the remaining __init__ fields so this helper cannot drift again.
     runner._megamoe_shared_weight_dtype = None
-    runner._megamoe_shared_fusion_platform = "A3/INT8"
+    runner._megamoe_shared_fusion_platform = "arch22 INT8"
     runner._megamoe_shared_weights_disposed = False
     return runner
 
@@ -81,15 +81,22 @@ def cann_mega_moe_abi(monkeypatch, mixed_int_abi):
 
 
 @pytest.mark.parametrize(
-    "quant_type,mixed_int_abi,expected",
+    "device_type,quant_type,mixed_int_abi,expected",
     [
-        pytest.param(QuantType.W8A8, False, True, id="w8a8-legacy-abi"),
-        pytest.param(QuantType.W4A8, False, False, id="w4a8-legacy-abi"),
-        pytest.param(QuantType.W4A8, True, True, id="w4a8-mixed-int-abi"),
+        pytest.param(AscendDeviceType.A3, QuantType.W8A8, False, True, id="a3-w8a8-legacy-abi"),
+        pytest.param(AscendDeviceType.A3, QuantType.W4A8, False, False, id="a3-w4a8-legacy-abi"),
+        pytest.param(AscendDeviceType.A3, QuantType.W4A8, True, True, id="a3-w4a8-mixed-int-abi"),
+        # A2 shares the arch22 kernel with A3, but the only measured A2
+        # configuration so far is Qwen3.8-Flash-Next with W4A8 routed and W8A8
+        # int8 shared experts (mixed-int ABI), so the matrix stays on that cell
+        # instead of implying A2 coverage for the W8A8-routed path.
+        pytest.param(AscendDeviceType.A2, QuantType.W4A8, True, True, id="a2-w4a8-mixed-int-abi"),
     ],
 )
 @pytest.mark.usefixtures("cann_mega_moe_abi")
-def test_setup_a3_shared_expert_fusion(quant_type, expected) -> None:
+def test_setup_arch22_shared_expert_fusion(device_type, quant_type, mixed_int_abi, expected) -> None:
+    # A2 and A3 share the arch22 INT8 shared-expert ABI, so both profiles must
+    # arm and label the fusion identically for the covered cells.
     runner = _make_runner(quant_type)
     runner.layer = SimpleNamespace(gate_up_proj=SimpleNamespace(), down_proj=SimpleNamespace())
     runner.moe_config.tp_group = SimpleNamespace(world_size=1)
@@ -105,13 +112,15 @@ def test_setup_a3_shared_expert_fusion(quant_type, expected) -> None:
         ),
         patch(
             f"{_MODULE}.get_current_hardware_profile",
-            return_value=get_hardware_profile(AscendDeviceType.A3),
+            return_value=get_hardware_profile(device_type),
         ),
     ):
         runner._setup_megamoe_shared_fusion()
 
     assert runner._megamoe_shared_fusion_disabled is not expected
     assert runner._wrap_linear_for_megamoe_fusion.call_count == (2 if expected else 0)
+    if expected:
+        assert runner._megamoe_shared_fusion_platform == "arch22 INT8"
 
 
 def test_collect_rejects_packed_int32_shared_weight() -> None:
