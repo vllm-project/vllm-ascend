@@ -3,6 +3,6 @@ entries:
   - category: performance
     hardware: [A3]
     text: >-
-      Reduced packed INT8 sparse attention latency on A3 by 30.9% to 37.8% for
-      prefill and by 2.5% to 14.9% for full-top-k decode in operator benchmarks.
-      Decode latency varied with sparse input.
+      Reduced packed INT8 sparse attention latency on A3 by 30.1% to 37.9% for
+      prefill and by 1.0% to 39.4% for decode in operator benchmarks.
+      Decode gains depend on the sparse index pattern.
