@@ -262,8 +262,8 @@ def test_prepare_verify_step_meta_boundary_checks(monkeypatch):
         )
 
 
-def test_run_model_verify_flushes_stream_after_triton_pack(monkeypatch):
-    """TileLang direct C++ launch must re-acquire the NPU stream after Triton pack."""
+def test_run_model_verify_launches_pure_tilelang_and_drains_task_queue(monkeypatch):
+    """Pure TileLang Verify launches step_meta, pack, and cube via launch_a3 with TaskQueue drain."""
     from types import SimpleNamespace
 
     from vllm_ascend.ops.tilelang.qwen.gdn_recoverssm import a3 as a3_pkg
@@ -271,30 +271,26 @@ def test_run_model_verify_flushes_stream_after_triton_pack(monkeypatch):
     module, _ = _load_model_verify_kernel(monkeypatch, "_stream_order_test")
     events: list[str] = []
 
-    class _FakePack:
-        def __getitem__(self, grid):
-            def _launch(*args, **kwargs):
-                events.append("triton_pack")
+    def _make_kernel(tag: str):
+        class _FakeAdapter:
+            def _forward_from_prebuild_lib(self, *args, stream=None):
+                events.append(f"{tag}:{stream}")
 
-            return _launch
+        return SimpleNamespace(adapter=_FakeAdapter())
 
-    class _FakeAdapter:
-        def _forward_from_prebuild_lib(self, *args, stream=None):
-            events.append(f"tilelang_cube:{stream}")
-
-    fake_kernel = SimpleNamespace(adapter=_FakeAdapter())
-    stream_calls = iter([101, 202])
+    stream_calls = iter([101, 202, 203, 204])
     fake_npu = SimpleNamespace(
         current_stream=lambda device=None: SimpleNamespace(npu_stream=next(stream_calls)),
         is_current_stream_capturing=lambda: True,
         current_device=lambda: 0,
     )
-    monkeypatch.setattr(module, "pack_model_verify", _FakePack())
-    monkeypatch.setattr(module, "_get_kernel", lambda *args, **kwargs: fake_kernel)
+    monkeypatch.setattr(module, "_get_step_meta_kernel", lambda has_pt: _make_kernel(f"step_meta_pt{int(has_pt)}"))
+    monkeypatch.setattr(module, "_get_pack_kernel", lambda exp: _make_kernel(f"pack_exp{int(exp)}"))
+    monkeypatch.setattr(module, "_get_kernel", lambda *args, **kwargs: _make_kernel("cube"))
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
     fake_torch_npu = SimpleNamespace(
         _C=SimpleNamespace(
-            _npu_getCurrentRawStream=lambda dev: (events.append(f"drain_task_queue:{dev}"), 303)[1]
+            _npu_getCurrentRawStream=lambda dev: (events.append(f"drain:{dev}"), 303)[1]
         )
     )
     monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
@@ -322,4 +318,11 @@ def test_run_model_verify_flushes_stream_after_triton_pack(monkeypatch):
         page_table=None,
         step_meta=None,
     )
-    assert events == ["triton_pack", "drain_task_queue:0", "tilelang_cube:303"]
+    assert events == [
+        "drain:0",
+        "step_meta_pt0:303",
+        "drain:0",
+        "pack_exp0:303",
+        "drain:0",
+        "cube:303",
+    ]

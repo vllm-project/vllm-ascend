@@ -4,10 +4,10 @@
 
 from contextlib import contextmanager
 from functools import lru_cache
+from hashlib import sha256
 from threading import Lock
 
 import torch
-from vllm.triton_utils import tl, triton
 
 from . import launch_a3
 from ._verify_bf16_cube import build_pipeline
@@ -16,185 +16,317 @@ _CUBE_CORES = 24
 _JOBS_PER_ROW = 8
 _PIPELINE_DEPTH = 2
 
+_STEP_META_SOURCE = r"""
+{
+using namespace AscendC;
+if (GetSubBlockIdx() == 0) {
+    auto meta_ub = ascend_ub.GetWithOffset<int32_t>(2052, 0);
+    GlobalTensor<int32_t> starts_g, slots_g, pt_g, meta_g;
+    starts_g.SetGlobalBuffer((__gm__ int32_t*)starts_handle);
+    slots_g.SetGlobalBuffer((__gm__ int32_t*)slots_handle);
+    pt_g.SetGlobalBuffer((__gm__ int32_t*)page_table_handle);
+    meta_g.SetGlobalBuffer((__gm__ int32_t*)meta_handle);
+    const bool use_ub_burst = (rows <= 256);
+    int32_t total = 0;
+    for (int32_t row = 0; row < rows; ++row) {
+        const int32_t begin = starts_g.GetValue(row);
+        const int32_t end = starts_g.GetValue(row + 1);
+        const bool valid = (begin >= 0) && (end <= tokens) && (end > begin) && (end - begin <= 4);
+        const int32_t map_off = (rows + 1 + row) * 4;
+        if (valid) {
+            int32_t page = 0;
+            int32_t clamped = 0;
+            if (@HAS_PAGE_TABLE@) {
+                page = pt_g.GetValue(row * 2);
+                clamped = pt_g.GetValue(row * 2 + 1);
+            } else {
+                page = slots_g.GetValue(row * index_stride);
+                int32_t c = page < 0 ? 0 : (page > pages - 1 ? pages - 1 : page);
+                clamped = c * page_rows;
+            }
+            const int32_t m_off = (1 + total) * 4;
+            if (use_ub_burst) {
+                meta_ub.SetValue(m_off + 0, page);
+                meta_ub.SetValue(m_off + 1, clamped);
+                meta_ub.SetValue(m_off + 2, begin);
+                meta_ub.SetValue(m_off + 3, end);
+                if (write_row_map != 0) {
+                    meta_ub.SetValue(map_off, total);
+                }
+            } else {
+                meta_ub.SetValue(0, page);
+                meta_ub.SetValue(1, clamped);
+                meta_ub.SetValue(2, begin);
+                meta_ub.SetValue(3, end);
+                SetFlag<HardEvent::S_MTE3>(0);
+                WaitFlag<HardEvent::S_MTE3>(0);
+                DataCopyExtParams p = {1, uint32_t(4 * sizeof(int32_t)), 0, 0, 0};
+                DataCopyPad(meta_g[m_off], meta_ub[0], p);
+                SetFlag<HardEvent::MTE3_S>(0);
+                WaitFlag<HardEvent::MTE3_S>(0);
+                if (write_row_map != 0) {
+                    meta_ub.SetValue(0, total);
+                    SetFlag<HardEvent::S_MTE3>(0);
+                    WaitFlag<HardEvent::S_MTE3>(0);
+                    DataCopyExtParams pm = {1, uint32_t(sizeof(int32_t)), 0, 0, 0};
+                    DataCopyPad(meta_g[map_off], meta_ub[0], pm);
+                    SetFlag<HardEvent::MTE3_S>(0);
+                    WaitFlag<HardEvent::MTE3_S>(0);
+                }
+            }
+            ++total;
+        } else if (write_row_map != 0) {
+            if (use_ub_burst) {
+                meta_ub.SetValue(map_off, -1);
+            } else {
+                meta_ub.SetValue(0, -1);
+                SetFlag<HardEvent::S_MTE3>(0);
+                WaitFlag<HardEvent::S_MTE3>(0);
+                DataCopyExtParams pm = {1, uint32_t(sizeof(int32_t)), 0, 0, 0};
+                DataCopyPad(meta_g[map_off], meta_ub[0], pm);
+                SetFlag<HardEvent::MTE3_S>(0);
+                WaitFlag<HardEvent::MTE3_S>(0);
+            }
+        }
+    }
+    meta_ub.SetValue(0, total);
+    SetFlag<HardEvent::S_MTE3>(0);
+    WaitFlag<HardEvent::S_MTE3>(0);
+    if (use_ub_burst) {
+        const int32_t out_elems = (write_row_map != 0 ? (2 * rows + 1) : (rows + 1)) * 4;
+        DataCopyExtParams p = {1, uint32_t(out_elems * sizeof(int32_t)), 0, 0, 0};
+        DataCopyPad(meta_g[0], meta_ub[0], p);
+    } else {
+        DataCopyExtParams p = {1, uint32_t(sizeof(int32_t)), 0, 0, 0};
+        DataCopyPad(meta_g[0], meta_ub[0], p);
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+}
+"""
 
-@triton.jit
-def _scan_valid_rows(Starts, row, TOKENS, ROWS: tl.constexpr, SCAN_BLOCK: tl.constexpr):
-    prior = tl.zeros((), dtype=tl.int32)
-    total = tl.zeros((), dtype=tl.int32)
-    for base in tl.static_range(0, ROWS, SCAN_BLOCK):
-        offs = base + tl.arange(0, SCAN_BLOCK)
-        in_range = offs < ROWS
-        s0 = tl.load(Starts + offs, mask=in_range, other=0)
-        s1 = tl.load(Starts + offs + 1, mask=in_range, other=0)
-        v = in_range & (s0 >= 0) & (s1 <= TOKENS) & (s1 > s0) & (s1 - s0 <= 4)
-        vi = v.to(tl.int32)
-        prior += tl.sum(tl.where(offs < row, vi, 0), axis=0)
-        total += tl.sum(vi, axis=0)
-    return prior, total
+_PACK_VERIFY_SOURCE = r"""
+{
+using namespace AscendC;
+auto qk_bf = ascend_ub.GetWithOffset<bfloat16_t>(1024, 0);
+auto qk_fp = ascend_ub.GetWithOffset<float>(1024, 2048);
+auto reduce_tmp = ascend_ub.GetWithOffset<float>(128, 6144);
+auto norm_tmp = ascend_ub.GetWithOffset<float>(64, 6656);
+auto ab_bf = ascend_ub.GetWithOffset<bfloat16_t>(128, 6912);
+auto ab_fp = ascend_ub.GetWithOffset<float>(128, 7168);
+auto a_vec = ascend_ub.GetWithOffset<float>(16, 7680);
+auto b_vec = ascend_ub.GetWithOffset<float>(16, 7744);
+auto alog_vec = ascend_ub.GetWithOffset<float>(16, 7808);
+auto bias_vec = ascend_ub.GetWithOffset<float>(16, 7872);
+auto x_vec = ascend_ub.GetWithOffset<float>(16, 7936);
+auto sp_vec = ascend_ub.GetWithOffset<float>(16, 8000);
+auto gates_ub = ascend_ub.GetWithOffset<float>(48, 8064);
+auto alog_ub = ascend_ub.GetWithOffset<float>(32, 8256);
+auto bias_ub = ascend_ub.GetWithOffset<float>(32, 8384);
+
+GlobalTensor<bfloat16_t> q_g, k_g, a_g, b_g, packed_g;
+GlobalTensor<float> alog_g, bias_g, gates_g;
+GlobalTensor<int32_t> meta_g;
+q_g.SetGlobalBuffer((__gm__ bfloat16_t*)q_handle);
+k_g.SetGlobalBuffer((__gm__ bfloat16_t*)k_handle);
+a_g.SetGlobalBuffer((__gm__ bfloat16_t*)a_handle);
+b_g.SetGlobalBuffer((__gm__ bfloat16_t*)b_handle);
+alog_g.SetGlobalBuffer((__gm__ float*)alog_handle);
+bias_g.SetGlobalBuffer((__gm__ float*)bias_handle);
+meta_g.SetGlobalBuffer((__gm__ int32_t*)meta_handle);
+packed_g.SetGlobalBuffer((__gm__ bfloat16_t*)packed_handle);
+gates_g.SetGlobalBuffer((__gm__ float*)gates_handle);
+
+#define G2U(dst,src,n,width,stride,Tp) do { \
+  DataCopyExtParams p={uint16_t(n),uint32_t((width)*sizeof(Tp)),uint32_t(((stride)-(width))*sizeof(Tp)),0,0}; \
+  DataCopyPadExtParams<Tp> pad={false,0,0,0}; DataCopyPad((dst),(src),p,pad); } while(0)
+#define U2G(dst,buf,n,width,stride,Tp) do { \
+  DataCopyExtParams p={uint16_t(n),uint32_t((width)*sizeof(Tp)),0,uint32_t(((stride)-(width))*sizeof(Tp)),0}; \
+  DataCopyPad((dst),(buf),p); } while(0)
+#define SYNC(event) do { SetFlag<HardEvent::event>(0); WaitFlag<HardEvent::event>(0); } while(0)
+#define BV() PipeBarrier<PIPE_V>()
+
+const int vid = (GetBlockIdx() / 2) * 2 + GetSubBlockIdx();
+const int total_jobs = meta_g.GetValue(0) * 8;
+if (vid < total_jobs) {
+    Duplicate(alog_ub, 0.0f, 32);
+    Duplicate(bias_ub, 0.0f, 32);
+    BV();
+    SYNC(V_MTE2);
+    G2U(alog_ub, alog_g[0], 1, 24, 24, float);
+    G2U(bias_ub, bias_g[0], 1, 24, 24, float);
+    SYNC(MTE2_V);
+    if (!@PRECOMPUTED_EXP@) {
+        Exp(alog_ub, alog_ub, 32);
+        BV();
+    }
+    SYNC(V_S);
+}
+
+for (int job = vid; job < total_jobs; job += 48) {
+    const int compact_row = job / 8;
+    const int head = job % 8;
+    const int m_off = (1 + compact_row) * 4;
+    const int begin = meta_g.GetValue(m_off + 2);
+    const int end = meta_g.GetValue(m_off + 3);
+    const int count = end - begin;
+
+    Duplicate(qk_bf, bfloat16_t(0), 1024);
+    Duplicate(ab_bf, bfloat16_t(0), 128);
+    BV();
+    SYNC(V_MTE2);
+
+    G2U(qk_bf[0], k_g[int64_t(begin) * k_stride + head * 128], count, 128, k_stride, bfloat16_t);
+    G2U(qk_bf[512], q_g[int64_t(begin) * q_stride + head * 128], count, 128, q_stride, bfloat16_t);
+    for (int t = 0; t < count; ++t) {
+        G2U(ab_bf[t * 16], a_g[int64_t(begin + t) * a_stride + head * 3], 1, 3, 3, bfloat16_t);
+        G2U(ab_bf[64 + t * 16], b_g[int64_t(begin + t) * b_stride + head * 3], 1, 3, 3, bfloat16_t);
+    }
+    SYNC(MTE2_MTE3);
+    U2G(packed_g[int64_t(job) * 1024], qk_bf, 1, 1024, 1024, bfloat16_t);
+
+    SYNC(MTE2_V);
+    Cast(qk_fp, qk_bf, RoundMode::CAST_NONE, 1024);
+    Cast(ab_fp, ab_bf, RoundMode::CAST_NONE, 128);
+    BV();
+    Mul(qk_fp, qk_fp, qk_fp, 1024);
+    BV();
+    for (int p = 0; p < 8; ++p) {
+        ReduceSum(norm_tmp[p * 8], qk_fp[p * 128], reduce_tmp, 128);
+        BV();
+    }
+    Adds(norm_tmp, norm_tmp, 1e-6f, 64);
+    BV();
+    Sqrt(norm_tmp, norm_tmp, 64);
+    Duplicate(reduce_tmp, 1.0f, 64);
+    BV();
+    Div(norm_tmp, reduce_tmp, norm_tmp, 64);
+    BV();
+    SYNC(V_S);
+
+    for (int t = 0; t < 4; ++t) {
+        for (int l = 0; l < 4; ++l) {
+            const int idx = t * 4 + l;
+            const bool act = (t < count) && (l < 3);
+            a_vec.SetValue(idx, act ? ab_fp.GetValue(t * 16 + l) : 0.0f);
+            b_vec.SetValue(idx, act ? ab_fp.GetValue(64 + t * 16 + l) : 0.0f);
+            alog_vec.SetValue(idx, (l < 3) ? alog_ub.GetValue(head * 3 + l) : 1.0f);
+            bias_vec.SetValue(idx, (l < 3) ? bias_ub.GetValue(head * 3 + l) : 0.0f);
+        }
+    }
+    SYNC(S_V);
+
+    Add(x_vec, a_vec, bias_vec, 16);
+    BV();
+    Mins(sp_vec, x_vec, 20.0f, 16);
+    BV();
+    Exp(sp_vec, sp_vec, 16);
+    BV();
+    Adds(sp_vec, sp_vec, 1.0f, 16);
+    BV();
+    Ln(sp_vec, sp_vec, 16);
+    BV();
+    Max(sp_vec, sp_vec, x_vec, 16);
+    BV();
+    Mul(sp_vec, sp_vec, alog_vec, 16);
+    BV();
+    Muls(sp_vec, sp_vec, -1.0f, 16);
+    BV();
+    Exp(gates_ub[0], sp_vec, 16);
+
+    Muls(b_vec, b_vec, -1.0f, 16);
+    BV();
+    Exp(b_vec, b_vec, 16);
+    BV();
+    Adds(b_vec, b_vec, 1.0f, 16);
+    BV();
+    Duplicate(x_vec, 1.0f, 16);
+    BV();
+    Div(gates_ub[16], x_vec, b_vec, 16);
+    BV();
+    SYNC(V_S);
+
+    for (int p = 0; p < 8; ++p) {
+        gates_ub.SetValue(32 + p, norm_tmp.GetValue(p * 8));
+    }
+    SYNC(S_MTE3);
+    U2G(gates_g[int64_t(job) * 48], gates_ub, 1, 48, 48, float);
+    PipeBarrier<PIPE_ALL>();
+}
+
+#undef G2U
+#undef U2G
+#undef SYNC
+#undef BV
+}
+"""
 
 
-@triton.jit
-def build_verify_step_meta_kernel(
-    Starts,
-    Slots,
-    Meta,
-    TOKENS,
-    ROWS: tl.constexpr,
-    INDEX_STRIDE: tl.constexpr,
-    PAGES: tl.constexpr,
-    PAGE_ROWS: tl.constexpr,
-    SCAN_BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    if row >= ROWS:
-        return
-    begin = tl.load(Starts + row)
-    end = tl.load(Starts + row + 1)
-    valid = (begin >= 0) & (end <= TOKENS) & (end > begin) & (end - begin <= 4)
-    compact_row, total_valid = _scan_valid_rows(Starts, row, TOKENS, ROWS, SCAN_BLOCK)
-    if row == 0:
-        tl.store(Meta + 0, total_valid)
-    map_off = (ROWS + 1 + row) * 4
-    if valid:
-        page = tl.load(Slots + row * INDEX_STRIDE)
-        clamped = tl.minimum(tl.maximum(page, 0), PAGES - 1) * PAGE_ROWS
-        m_off = (1 + compact_row) * 4
-        tl.store(Meta + m_off + 0, page)
-        tl.store(Meta + m_off + 1, clamped)
-        tl.store(Meta + m_off + 2, begin)
-        tl.store(Meta + m_off + 3, end)
-        tl.store(Meta + map_off, compact_row)
-    else:
-        tl.store(Meta + map_off, -1)
+@lru_cache(maxsize=2)
+def _get_step_meta_kernel(has_page_table: bool):
+    import tilelang
+    from tilelang import language as T
+
+    code = _STEP_META_SOURCE.replace("@HAS_PAGE_TABLE@", "true" if has_page_table else "false")
+
+    @T.prim_func
+    def build_verify_step_meta(
+        starts: T.Tensor((1,), "int32"),
+        slots: T.Tensor((1,), "int32"),
+        page_table: T.Tensor((1,), "int32"),
+        meta: T.Tensor((1,), "int32"),
+        tokens: T.int32,
+        rows: T.int32,
+        index_stride: T.int32,
+        pages: T.int32,
+        page_rows: T.int32,
+        write_row_map: T.int32,
+    ):
+        with T.Kernel(1, is_npu=True) as (core, sub):  # noqa: SIM117
+            with T.Scope("V"):
+                T._src_code(code)
+
+    sig = sha256(code.encode()).hexdigest()[:12]
+    return tilelang.compile(
+        build_verify_step_meta.with_attr("global_symbol", f"a3_verify_step_meta_pt{int(has_page_table)}_{sig}"),
+        target="ascendc",
+        platform="A3",
+    )
 
 
-@triton.jit
-def pack_model_verify(
-    Q,
-    K,
-    A,
-    B,
-    ALog,
-    Bias,
-    Starts,
-    Packed,
-    Gates,
-    Slots,
-    PageTable,
-    Meta,
-    TOKENS,
-    ROWS: tl.constexpr,
-    Q_STRIDE,
-    K_STRIDE,
-    A_STRIDE,
-    B_STRIDE,
-    JOBS,
-    PRECOMPUTED_EXP: tl.constexpr = False,
-    HAS_PAGE_TABLE: tl.constexpr = False,
-    HAS_STEP_META: tl.constexpr = False,
-    INDEX_STRIDE: tl.constexpr = 1,
-    PAGES: tl.constexpr = 0,
-    PAGE_ROWS: tl.constexpr = 0,
-    SCAN_BLOCK: tl.constexpr = 64,
-):
-    program = tl.program_id(0)
-    tile_jobs = JOBS // 2
-    if program < tile_jobs:
-        pair = program % 4
-        if HAS_STEP_META:
-            compact_row = program // 4
-            total_valid = tl.load(Meta + 0)
-            valid = compact_row < total_valid
-            begin = 0
-            end = 0
-            if valid:
-                m_off = (1 + compact_row) * 4
-                begin = tl.load(Meta + m_off + 2)
-                end = tl.load(Meta + m_off + 3)
-        else:
-            row = program // 4
-            begin = tl.load(Starts + row)
-            end = tl.load(Starts + row + 1)
-            valid = (begin >= 0) & (end <= TOKENS) & (end > begin) & (end - begin <= 4)
-            compact_row = 0
-            if valid:
-                compact_row, _ = _scan_valid_rows(Starts, row, TOKENS, ROWS, SCAN_BLOCK)
-        if valid:
-            out_job = compact_row * 8 + pair * 2
-            plane = tl.arange(0, 8)
-            cols = tl.arange(0, 256)
-            qk_token = begin + plane % 4
-            element = pair * 256 + cols[None, :]
-            qk_active = qk_token < end
-            key = tl.load(K + qk_token[:, None] * K_STRIDE + element, (qk_active & (plane < 4))[:, None], other=0)
-            query = tl.load(Q + qk_token[:, None] * Q_STRIDE + element, (qk_active & (plane >= 4))[:, None], other=0)
-            raw = tl.where(plane[:, None] < 4, key, query)
-            # Permute [8, 256] -> [2, 8, 128] -> [16, 128] in UB for a single contiguous 4 KiB burst store.
-            dense_raw = tl.reshape(tl.permute(tl.reshape(raw, (8, 2, 128)), (1, 0, 2)), (16, 128))
-            rows16 = tl.arange(0, 16)
-            cols128 = tl.arange(0, 128)
-            tl.store(Packed + out_job * 1024 + rows16[:, None] * 128 + cols128[None, :], dense_raw)
-            fp32 = dense_raw.to(tl.float32)
-            norm = tl.reshape(tl.rsqrt(tl.sum(fp32 * fp32, axis=1) + 1e-6), (2, 8))
-            tl.store(Gates + (out_job + tl.arange(0, 2)[:, None]) * 48 + 32 + plane[None, :], norm)
-    else:
-        if HAS_STEP_META:
-            compact_row = program - tile_jobs
-            total_valid = tl.load(Meta + 0)
-            valid = compact_row < total_valid
-            begin = 0
-            end = 0
-            if valid:
-                m_off = (1 + compact_row) * 4
-                begin = tl.load(Meta + m_off + 2)
-                end = tl.load(Meta + m_off + 3)
-        else:
-            row = program - tile_jobs
-            begin = tl.load(Starts + row)
-            end = tl.load(Starts + row + 1)
-            valid = (begin >= 0) & (end <= TOKENS) & (end > begin) & (end - begin <= 4)
-            compact_row, total_valid = _scan_valid_rows(Starts, row, TOKENS, ROWS, SCAN_BLOCK)
-            if row == 0:
-                tl.store(Meta + 0, total_valid)
-            if valid:
-                if HAS_PAGE_TABLE:
-                    page = tl.load(PageTable + row * 2)
-                    clamped = tl.load(PageTable + row * 2 + 1)
-                else:
-                    page = tl.load(Slots + row * INDEX_STRIDE)
-                    clamped = tl.minimum(tl.maximum(page, 0), PAGES - 1) * PAGE_ROWS
-                m_off = (1 + compact_row) * 4
-                tl.store(Meta + m_off + 0, page)
-                tl.store(Meta + m_off + 1, clamped)
-                tl.store(Meta + m_off + 2, begin)
-                tl.store(Meta + m_off + 3, end)
-        if valid:
-            lane = tl.arange(0, 128)
-            gate_head = lane // 16
-            value_head = gate_head * 3 + lane % 4
-            token = begin + lane % 16 // 4
-            active = (token < end) & (lane % 4 < 3)
-            a = tl.load(A + token * A_STRIDE + value_head, active, other=0).to(tl.float32)
-            b = tl.load(B + token * B_STRIDE + value_head, active, other=0).to(tl.float32)
-            bias = tl.load(Bias + value_head, lane % 4 < 3, other=0).to(tl.float32)
-            a_const = tl.load(ALog + value_head, lane % 4 < 3, other=1.0 if PRECOMPUTED_EXP else 0.0).to(tl.float32)
-            if not PRECOMPUTED_EXP:
-                a_const = tl.exp(a_const)
-            x = a + bias
-            softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
-            decay = tl.exp(-a_const * softplus)
-            beta = tl.sigmoid(b)
-            offset = (compact_row * 8 + gate_head) * 48 + lane % 16
-            tl.store(Gates + offset, decay)
-            tl.store(Gates + offset + 16, beta)
+@lru_cache(maxsize=2)
+def _get_pack_kernel(precomputed_exp: bool):
+    import tilelang
+    from tilelang import language as T
 
+    code = _PACK_VERIFY_SOURCE.replace("@PRECOMPUTED_EXP@", "true" if precomputed_exp else "false")
 
-def _scan_block_for_rows(rows: int) -> int:
-    if rows <= 16:
-        return 16
-    if rows <= 64:
-        return 64
-    return 256
+    @T.prim_func
+    def pack_verify(
+        q: T.Tensor((1,), "bfloat16"),
+        k: T.Tensor((1,), "bfloat16"),
+        a: T.Tensor((1,), "bfloat16"),
+        b: T.Tensor((1,), "bfloat16"),
+        alog: T.Tensor((1,), "float32"),
+        bias: T.Tensor((1,), "float32"),
+        meta: T.Tensor((1,), "int32"),
+        packed: T.Tensor((1,), "bfloat16"),
+        gates: T.Tensor((1,), "float32"),
+        q_stride: T.int32,
+        k_stride: T.int32,
+        a_stride: T.int32,
+        b_stride: T.int32,
+    ):
+        with T.Kernel(24, is_npu=True) as (core, sub):  # noqa: SIM117
+            with T.Scope("V"):
+                T._src_code(code)
+
+    sig = sha256(code.encode()).hexdigest()[:12]
+    return tilelang.compile(
+        pack_verify.with_attr("global_symbol", f"a3_verify_pack_exp{int(precomputed_exp)}_{sig}"),
+        target="ascendc",
+        platform="A3",
+    )
 
 
 def prepare_step_meta(
@@ -215,17 +347,18 @@ def prepare_step_meta(
         if rows > 0:
             out[rows + 1 :, 0].fill_(-1)
         return out
-    build_verify_step_meta_kernel[(rows,)](
+    launch_a3(
+        _get_step_meta_kernel(False),
         query_start_loc,
         state_indices,
+        state_indices,
         out,
-        TOKENS=tokens,
-        ROWS=rows,
-        INDEX_STRIDE=state_indices.stride(0),
-        PAGES=pages,
-        PAGE_ROWS=state_stride // 128,
-        SCAN_BLOCK=_scan_block_for_rows(rows),
-        enable_fp_fusion=False,
+        tokens,
+        rows,
+        state_indices.stride(0),
+        pages,
+        state_stride // 128,
+        1,
     )
     return out
 
@@ -318,7 +451,6 @@ def run_model_verify(
 ):
     rows, tokens = state_indices.numel(), q.shape[1]
     pages = checkpoint_state.shape[0]
-    jobs = rows * _JOBS_PER_ROW
     a, b = a.view(tokens, 24), b.view(tokens, 24)
     norm_weight_fp32 = False
     if z is None:
@@ -345,40 +477,40 @@ def run_model_verify(
     capturing = torch.npu.is_current_stream_capturing()
     with _workspace(q.device, stream, rows, capturing) as buffers:
         packed, gates, projection, gram, owned_meta = buffers
-        meta_tensor = owned_meta if step_meta is None else step_meta.view(-1)
-        pack_model_verify[(jobs // 2 + rows,)](
+        if step_meta is None:
+            launch_a3(
+                _get_step_meta_kernel(page_table is not None),
+                query_start_loc,
+                state_indices,
+                state_indices if page_table is None else page_table,
+                owned_meta,
+                tokens,
+                rows,
+                state_indices.stride(0),
+                pages,
+                checkpoint_state.stride(0) // 128,
+                0,
+            )
+            meta_tensor = owned_meta
+        else:
+            meta_tensor = step_meta.view(-1)
+        launch_a3(
+            _get_pack_kernel(exp_a_log is not None),
             q,
             k,
             a,
             b,
             exp_a_log if exp_a_log is not None else A_log,
             dt_bias,
-            query_start_loc,
+            meta_tensor,
             packed,
             gates,
-            state_indices,
-            state_indices if page_table is None else page_table,
-            meta_tensor,
-            TOKENS=tokens,
-            ROWS=rows,
-            Q_STRIDE=q.stride(1),
-            K_STRIDE=k.stride(1),
-            A_STRIDE=a.stride(0),
-            B_STRIDE=b.stride(0),
-            JOBS=jobs,
-            PRECOMPUTED_EXP=exp_a_log is not None,
-            HAS_PAGE_TABLE=page_table is not None,
-            HAS_STEP_META=step_meta is not None,
-            INDEX_STRIDE=state_indices.stride(0),
-            PAGES=pages,
-            PAGE_ROWS=checkpoint_state.stride(0) // 128,
-            SCAN_BLOCK=_scan_block_for_rows(rows),
-            enable_fp_fusion=False,
+            q.stride(1),
+            k.stride(1),
+            a.stride(0),
+            b.stride(0),
         )
         cube_meta = meta_tensor[: (rows + 1) * 4]
-        # Re-acquire the raw stream after Triton pack_model_verify via launch_a3
-        # so torch_npu's async host TaskQueue is drained before the direct C++
-        # TileLang launch (prevents out-of-order ACLGraph capture).
         launch_a3(
             kernel,
             checkpoint_state,
