@@ -17,11 +17,12 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod, _pack_transpos
     reason="MXFP8 KDA projection layouts require Ascend A5",
 )
 @pytest.mark.parametrize("output_size,alignment", [(12, 16), (1536, 1)])
+@pytest.mark.parametrize("batch_size", [pytest.param(48, id="decode"), pytest.param(192, id="speculative-verify")])
 @torch.no_grad()
-def test_bf16_projection_graph_replay_after_reload(output_size, alignment):
+def test_bf16_projection_graph_replay_after_reload(output_size, alignment, batch_size):
     torch.npu.set_device(0)
     weight = torch.randn(output_size, 7168, device="npu", dtype=torch.bfloat16) / 84
-    x = torch.randn(48, 7168, device="npu", dtype=torch.bfloat16)
+    x = torch.randn(batch_size, 7168, device="npu", dtype=torch.bfloat16)
     layer = SimpleNamespace(
         weight=nn.Parameter(weight.clone(), requires_grad=False), output_projection_alignment=alignment
     )
