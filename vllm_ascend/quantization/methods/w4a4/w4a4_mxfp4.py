@@ -31,6 +31,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.quantization.nz import fp4_packed_nz
+from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
 
 from ..base import (
@@ -114,7 +115,12 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
         prefix_padding, suffix_padding = vars(layer).get("mxfp4_tp_padding", (0, 0))
         if prefix_padding or suffix_padding:
             x = F.pad(x, (prefix_padding, suffix_padding), mode="constant", value=0)
-        return torch_npu.npu_dynamic_mx_quant(x, dst_type=torch_npu.float4_e2m1fn_x2, round_mode="round")
+        return torch_npu.npu_dynamic_mx_quant(
+            x,
+            dst_type=torch_npu.float4_e2m1fn_x2,
+            round_mode="round",
+            scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2),
+        )
 
     def prepare_input_for_overlap(
         self,
@@ -447,7 +453,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
         hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-            hidden_states, dst_type=torch_npu.float4_e2m1fn_x2
+            hidden_states,
+            dst_type=torch_npu.float4_e2m1fn_x2,
+            scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2),
         )
         return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 

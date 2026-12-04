@@ -4,6 +4,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+import torch_npu
 from vllm.config import KVTransferConfig
 
 from tests.ut.base import TestBase
@@ -89,6 +91,45 @@ class TestDynamicMxQuantScaleAlg(TestBase):
         mock_current_config.return_value = minimax_config
 
         self.assertEqual(get_dynamic_mx_quant_scale_alg(), 1)
+
+    @patch("vllm.config.get_current_vllm_config", return_value=None)
+    @patch("vllm.forward_context.is_forward_context_available", return_value=False)
+    @patch("vllm_ascend.quantization.utils.get_current_hardware_profile")
+    def test_fp4_scale_alg_selection(self, mock_profile, _mock_fc, _mock_cfg):
+        minimax_cfg = self._config("MiniMaxM3SparseForCausalLM")
+        other_cfg = self._config("DeepseekV3ForCausalLM")
+
+        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_cfg), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_cfg, dst_type=torch.float8_e4m3fn), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_cfg, dst_type=torch_npu.float4_e2m1fn_x2), 2)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(other_cfg, dst_type=torch_npu.float4_e2m1fn_x2), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2), 0)
+
+        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_cfg, dst_type=torch_npu.float4_e2m1fn_x2), 0)
+
+    @patch("vllm.config.get_current_vllm_config")
+    @patch("vllm.forward_context.get_forward_context")
+    @patch("vllm.forward_context.is_forward_context_available", return_value=True)
+    @patch(
+        "vllm_ascend.quantization.utils.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_fp4_forward_context_remaps_one_and_preserves_zero(
+        self,
+        _mock_profile,
+        _mock_fc_avail,
+        mock_fc,
+        mock_cfg,
+    ):
+        mock_cfg.return_value = self._config("MiniMaxM3SparseForCausalLM")
+        mock_fc.return_value.additional_kwargs = {"dynamic_mx_quant_scale_alg": 1}
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2), 2)
+
+        mock_fc.return_value.additional_kwargs = {"dynamic_mx_quant_scale_alg": 0}
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(dst_type=torch.float8_e4m3fn), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2), 0)
 
 
 class TestDetectQuantizationMethod(TestBase):

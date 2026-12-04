@@ -49,15 +49,23 @@ def is_fused_moe_layer(layer: torch.nn.Module) -> bool:
 class DynamicMXQuantScaleAlg(IntEnum):
     MAX_EXPONENT = 0
     CEIL = 1
+    FP4_CEIL = 2
 
 
-def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
+def _remap_scale_alg_for_dst_type(scale_alg: int, dst_type: torch.dtype | int | None) -> int:
+    if scale_alg == DynamicMXQuantScaleAlg.CEIL and dst_type == torch_npu.float4_e2m1fn_x2:
+        return DynamicMXQuantScaleAlg.FP4_CEIL
+    return scale_alg
+
+
+def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type: torch.dtype | int | None = None) -> int:
     """Select the MX scale algorithm used by DynamicMxQuantV3.
 
     ``scale_alg=0`` derives a shared exponent directly from the block's
     maximum absolute value. ``scale_alg=1`` first maps that maximum to the
     destination FP8 range, then rounds the E8M0 scale exponent up to avoid
-    quantization overflow. MiniMax M3 checkpoints require the latter.
+    quantization overflow. MiniMax M3 checkpoints require the latter
+    (``scale_alg=2`` when ``dst_type`` is FP4).
     """
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
         return DynamicMXQuantScaleAlg.MAX_EXPONENT
@@ -68,11 +76,13 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
         if is_forward_context_available():
             scale_alg = get_forward_context().additional_kwargs.get("dynamic_mx_quant_scale_alg")
             if scale_alg is not None:
-                return scale_alg
+                return _remap_scale_alg_for_dst_type(scale_alg, dst_type)
 
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
+        if vllm_config is None:
+            return DynamicMXQuantScaleAlg.MAX_EXPONENT
 
     model_config = vllm_config.model_config
     architectures = getattr(model_config, "architectures", None) or ()
@@ -84,7 +94,7 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
         any(isinstance(architecture, str) and architecture.startswith("MiniMaxM3") for architecture in architectures)
         or model_type == "minimax_m3"
     ):
-        return DynamicMXQuantScaleAlg.CEIL
+        return _remap_scale_alg_for_dst_type(DynamicMXQuantScaleAlg.CEIL, dst_type)
     return DynamicMXQuantScaleAlg.MAX_EXPONENT
 
 
