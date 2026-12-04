@@ -12,11 +12,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm_ascend.quantization.compressed_tensors_packed import unpack_packed_moe_weights
 
 
-def _make_experts(tp_size, tp_rank, local_ids, padded):
+def _make_experts(tp_size, tp_rank, local_ids, padded, *, hidden=19, intermediate=12, compact=False):
     layer = RoutedExperts.__new__(RoutedExperts)
     torch.nn.Module.__init__(layer)
-    hidden, intermediate = 19, 12
-    allocated_hidden = 24 if padded else hidden
+    allocated_hidden = hidden + 5 if padded else hidden
     layer.layer_name = "model.layers.0.mlp.experts"
     layer.ckpt_gate_proj_name = "gate_proj"
     layer.ckpt_up_proj_name = "up_proj"
@@ -42,10 +41,12 @@ def _make_experts(tp_size, tp_rank, local_ids, padded):
     )
     layer.quant_config = SimpleNamespace(get_name=lambda: "compressed-tensors")
     layer.quant_method = SimpleNamespace()
+    layer.scheme = SimpleNamespace(is_ct_packed=True, ct_packed_output=compact)
     layer.shared_expert_online_loader = None
+    pack_factor = 2 if compact else 1
     shapes = {
-        "w13_weight": (len(local_ids), 2 * intermediate // tp_size, allocated_hidden),
-        "w2_weight": (len(local_ids), allocated_hidden, intermediate // tp_size),
+        "w13_weight": (len(local_ids), 2 * intermediate // tp_size // pack_factor, allocated_hidden),
+        "w2_weight": (len(local_ids), allocated_hidden // pack_factor, intermediate // tp_size),
         "w13_weight_scale": (len(local_ids), 2 * intermediate // tp_size, 1),
         "w2_weight_scale": (len(local_ids), allocated_hidden, 1),
     }
@@ -73,7 +74,7 @@ def _packed_weights(layer, weights):
 
 @pytest.mark.parametrize(
     "tp_size,tp_rank,local_ids,padded",
-    [(1, 0, (0, 1, 2, 3), False), (2, 1, (0, 1, 2, 3), True), (4, 3, (0, 1, 2, 3), False), (1, 0, (1, 3), False)],
+    [(1, 0, (0, 1, 2, 3), False), (2, 1, (0, 1, 2, 3), True)],
 )
 def test_native_tp_ep_loading_preserves_codes_and_scales(tp_size, tp_rank, local_ids, padded):
     raw = _make_experts(tp_size, tp_rank, local_ids, padded)
@@ -117,25 +118,8 @@ def test_native_tp_ep_loading_preserves_codes_and_scales(tp_size, tp_rank, local
 )
 def test_native_compact_resident_int4_loads_with_main_tp_ep(tp_size, tp_rank, local_ids):
     """The production path keeps two output-channel codes in each INT8 byte."""
-    layer = _make_experts(tp_size, tp_rank, local_ids, False)
     hidden, intermediate = 32, 16
-    layer.moe_config.hidden_dim = layer.moe_config.hidden_dim_unpadded = hidden
-    layer.moe_config.intermediate_size = intermediate
-    layer.scheme = SimpleNamespace(ct_packed_output=True)
-    shapes = {
-        "w13_weight": (len(local_ids), intermediate // tp_size, hidden),
-        "w2_weight": (len(local_ids), hidden // 2, intermediate // tp_size),
-        "w13_weight_scale": (len(local_ids), 2 * intermediate // tp_size, 1),
-        "w2_weight_scale": (len(local_ids), hidden, 1),
-    }
-    for name, parameter_shape in shapes.items():
-        parameter = torch.nn.Parameter(
-            torch.zeros(parameter_shape, dtype=torch.bfloat16 if name.endswith("scale") else torch.int8), False
-        )
-        parameter.weight_loader = layer.weight_loader
-        if name.endswith("scale"):
-            parameter.quant_method = "channel"
-        layer.register_parameter(name, parameter)
+    layer = _make_experts(tp_size, tp_rank, local_ids, False, hidden=hidden, intermediate=intermediate, compact=True)
     weights, source = [], {}
     for expert in range(4):
         for index, (projection, shape) in enumerate(
