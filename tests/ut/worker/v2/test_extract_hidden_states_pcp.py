@@ -20,8 +20,7 @@ def test_hidden_state_slots_use_only_the_restored_global_batch():
     torch.testing.assert_close(manager.hidden_state_slots(batch), torch.tensor([[10, 11, 12], [20, 21, 22]]))
 
 
-@pytest.mark.parametrize("custom_connector", [False, True])
-def test_validate_config_hidden_state_extraction_with_pcp(custom_connector):
+def _hidden_state_extraction_config():
     config = SimpleNamespace(
         lora_config=None,
         model_config=SimpleNamespace(
@@ -43,12 +42,39 @@ def test_validate_config_hidden_state_extraction_with_pcp(custom_connector):
     config.cache_config = SimpleNamespace(enable_prefix_caching=False)
     config.kv_transfer_config = SimpleNamespace(
         kv_connector="ExampleHiddenStatesConnector",
-        kv_connector_module_path="custom_connector" if custom_connector else None,
+        kv_connector_module_path=None,
         kv_role="kv_producer",
     )
 
-    if custom_connector:
-        with pytest.raises(NotImplementedError, match="built-in ExampleHiddenStatesConnector"):
-            AscendPCPManager.validate_config(config, supports_mm_inputs=False)
-    else:
+    return config
+
+
+def test_validate_config_allows_hidden_state_extraction_with_pcp():
+    AscendPCPManager.validate_config(_hidden_state_extraction_config(), supports_mm_inputs=False)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "diagnostic"),
+    [
+        ("parallel_config", "prefill_context_parallel_size", 4, "prefill_context_parallel_size=4"),
+        ("cache_config", "enable_prefix_caching", True, "enable_prefix_caching=True"),
+        (
+            "kv_transfer_config",
+            "kv_connector_module_path",
+            "custom_connector",
+            "kv_connector_module_path=custom_connector",
+        ),
+    ],
+)
+def test_validate_config_reports_hidden_state_extraction_mismatches(section, field, value, diagnostic):
+    config = _hidden_state_extraction_config()
+    setattr(getattr(config, section), field, value)
+    with pytest.raises(NotImplementedError, match=diagnostic):
+        AscendPCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+def test_validate_config_requires_hidden_state_file_connector():
+    config = _hidden_state_extraction_config()
+    config.kv_transfer_config = None
+    with pytest.raises(NotImplementedError, match="kv_connector=None .*kv_role=None"):
         AscendPCPManager.validate_config(config, supports_mm_inputs=False)

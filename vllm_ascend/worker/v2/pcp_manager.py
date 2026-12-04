@@ -117,6 +117,34 @@ class AscendPCPAttentionContext:
         )
 
 
+def _validate_hidden_state_extraction(config: VllmConfig, supports_mm_inputs: bool) -> None:
+    model = config.model_config
+    parallel = config.parallel_config
+    transfer = config.kv_transfer_config
+
+    requirements = (
+        ("supports_mm_inputs", supports_mm_inputs, False),
+        ("model_type", model.hf_text_config.model_type, "qwen3"),
+        ("dtype", model.dtype, torch.bfloat16),
+        ("quantization", model.quantization, None),
+        ("prefill_context_parallel_size", parallel.prefill_context_parallel_size, 2),
+        ("tensor_parallel_size", parallel.tensor_parallel_size, 1),
+        ("pipeline_parallel_size", parallel.pipeline_parallel_size, 1),
+        ("data_parallel_size", parallel.data_parallel_size, 1),
+        ("decode_context_parallel_size", parallel.decode_context_parallel_size, 1),
+        ("cudagraph_mode", config.compilation_config.cudagraph_mode, CUDAGraphMode.NONE),
+        ("enable_prefix_caching", config.cache_config.enable_prefix_caching, False),
+        ("kv_connector", getattr(transfer, "kv_connector", None), "ExampleHiddenStatesConnector"),
+        ("kv_connector_module_path", getattr(transfer, "kv_connector_module_path", None), None),
+        ("kv_role", getattr(transfer, "kv_role", None), "kv_producer"),
+    )
+    mismatches = [
+        f"{name}={actual!s} (expected {expected!s})" for name, actual, expected in requirements if actual != expected
+    ]
+    if mismatches:
+        raise NotImplementedError("Unsupported PCP hidden-state extraction configuration: " + "; ".join(mismatches))
+
+
 class AscendPCPManager(PCPManager):
     """PCP manager that refreshes Ascend-only local-batch metadata."""
 
@@ -375,36 +403,13 @@ class AscendPCPManager(PCPManager):
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
 
         speculative_config = vllm_config.speculative_config
-        if speculative_config is not None:
-            if speculative_config.method == "extract_hidden_states":
-                parallel = vllm_config.parallel_config
-                transfer = vllm_config.kv_transfer_config
-                if (
-                    supports_mm_inputs
-                    or model_config.hf_text_config.model_type != "qwen3"
-                    or model_config.dtype != torch.bfloat16
-                    or model_config.quantization is not None
-                    or pcp_size != 2
-                    or parallel.tensor_parallel_size != 1
-                    or parallel.pipeline_parallel_size != 1
-                    or parallel.data_parallel_size != 1
-                    or parallel.decode_context_parallel_size != 1
-                    or vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-                    or vllm_config.cache_config.enable_prefix_caching
-                    or transfer is None
-                    or transfer.kv_connector != "ExampleHiddenStatesConnector"
-                    or transfer.kv_connector_module_path is not None
-                    or transfer.kv_role != "kv_producer"
-                ):
-                    raise NotImplementedError(
-                        "PCP hidden-state extraction requires an unquantized BF16 Qwen3 model, "
-                        "PCP=2, TP=PP=DP=DCP=1, eager mode with prefix caching disabled, "
-                        "and the built-in ExampleHiddenStatesConnector as producer."
-                    )
-            elif speculative_config.method not in ("mtp", "eagle3", "dspark", "dflash"):
-                raise NotImplementedError(
-                    "Ascend MRV2 PCP supports speculative decoding only with MTP, Eagle3, DSpark and DFlash."
-                )
+        method = speculative_config.method if speculative_config is not None else None
+        if method == "extract_hidden_states":
+            _validate_hidden_state_extraction(vllm_config, supports_mm_inputs)
+        elif method not in (None, "mtp", "eagle3", "dspark", "dflash"):
+            raise NotImplementedError(
+                "Ascend MRV2 PCP supports speculative decoding only with MTP, Eagle3, DSpark and DFlash."
+            )
 
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         if cudagraph_mode == CUDAGraphMode.FULL:
