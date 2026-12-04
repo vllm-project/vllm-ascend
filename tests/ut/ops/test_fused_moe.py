@@ -1842,7 +1842,11 @@ def test_k3_w4a8_mxfp_multistream_schedule_on_a3_and_a5(monkeypatch, parallel_mo
         "shared_activation",
         "wait_routed_combine_start",
         "shared_down",
-        "wait_routed_finalize_done",
+        *(
+            ["wait_routed_finalize_done"]
+            if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+            else []
+        ),
         "reduce_scatter",
     ]
     main_stream.wait_stream.assert_not_called()
@@ -1918,11 +1922,10 @@ def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(num_tokens):
     tp_group.all_gather.assert_called_once_with(local_hidden_states, dim=0)
 
 
-@pytest.mark.parametrize("num_tokens", [4, 5])
-def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypatch, num_tokens):
+@pytest.mark.parametrize(("num_tokens", "tp_size"), [(4, 2), (5, 2), (32, 16), (40, 16)])
+def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypatch, num_tokens, tp_size):
     """SP-only (TP-sharded weights): all-gather + unpad the shard up front,
     pad + reduce-scatter the full output back to the SP shard layout."""
-    tp_size = 2
     shard_size = (num_tokens + tp_size - 1) // tp_size
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.moe_config = SimpleNamespace(
@@ -1932,26 +1935,33 @@ def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypa
     gathered = torch.randn(shard_size * tp_size, 2)
     all_gather = MagicMock(return_value=gathered)
     reduce_scatter = MagicMock(return_value=torch.zeros(shard_size, 2))
+    pad_rows = MagicMock(wraps=shared_experts_module.pad_rows)
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_all_gather", all_gather)
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "pad_rows", pad_rows)
     monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=num_tokens))
 
     full_input = shared_experts._gather_sp_input(hidden_shard)
     all_gather.assert_called_once_with(hidden_shard, dim=0)
     torch.testing.assert_close(full_input, gathered[:num_tokens])
 
-    full_output = torch.randn(num_tokens, 2)
+    full_output = torch.randn(num_tokens, 2, dtype=torch.bfloat16)
     shared_experts._pad_and_reduce_scatter(full_output)
     reduce_scatter.assert_called_once()
     scattered = reduce_scatter.call_args.args[0]
     assert reduce_scatter.call_args.kwargs["dim"] == 0
     assert scattered.shape[0] == shard_size * tp_size
     torch.testing.assert_close(scattered[:num_tokens], full_output)
-    if num_tokens % tp_size:
+    pad_size = shard_size * tp_size - num_tokens
+    if pad_size:
+        pad_rows.assert_called_once_with(full_output, pad_size)
         torch.testing.assert_close(
             scattered[num_tokens:],
-            torch.zeros(tp_size - num_tokens % tp_size, 2),
+            full_output.new_zeros((pad_size, 2)),
         )
+    else:
+        pad_rows.assert_not_called()
+        assert scattered is full_output
 
 
 @pytest.mark.parametrize(
@@ -2283,7 +2293,7 @@ def test_runner_without_routed_output_transform_does_not_defer_shared_output_joi
     "parallel_mode",
     [SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL],
 )
-def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_waits_for_finalize(
+def test_multistream_reduce_scatter_schedule_after_down_projection(
     monkeypatch,
     parallel_mode,
 ):
@@ -2359,13 +2369,14 @@ def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_wait
 
     assert result is reduced_out
     shared_experts._gather_sp_input.assert_not_called()
-    wait_calls = auxiliary_stream.wait_event.call_args_list
-    assert wait_calls[-2].args[0] is milestones.routed_combine_start
-    assert wait_calls[-1].args[0] is milestones.routed_finalize_done
     assert operation_order == [
         "wait_before_combine",
         "down_projection",
-        "wait_after_routed_finalize",
+        *(
+            ["wait_after_routed_finalize"]
+            if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+            else []
+        ),
         "reduce_scatter",
     ]
     auxiliary_stream.wait_event.assert_any_call(milestones.shared_activation_overlap_start)
