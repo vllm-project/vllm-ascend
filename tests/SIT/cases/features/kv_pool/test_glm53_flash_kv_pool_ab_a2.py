@@ -576,7 +576,24 @@ SSD_SETTLE_SECONDS = 30
 # Target share of the *shared prefix* that should end up tiered down to SSD:
 # production-realistic reads are ~80% fast-tier / ~20% SSD.
 TARGET_SPILL_FRACTION = 0.20
+# Utilization of the DRAM tier that the whole working set is meant to reach, so
+# that eviction crosses exactly once, during the last pressure prefix.
+TARGET_WORKING_SET_PERCENT = 58
 _WORKING_SET_MB = PROMPT_POOL_MB_PER_RANK * (1 + SSD_PRESSURE_PROMPTS)
+# The tier size has to follow the working set, not the other way round. The
+# watermarks below only reproduce the documented band when the tier is sized
+# from the payload; scaling them onto an arbitrarily large tier collapses them.
+# The 2026-12-04 11:33 nightly is that failure: with the 20GB default the
+# formulas yield high=8/low=7, a one-point band of ~205MB on a 20GB tier, so
+# the whole shared prefix (2.9% of the tier) is the LRU victim instead of ~20%
+# of it, and R2 has to come back from the SSD tier alone. Two runs of the same
+# commit then differ by flush timing - 03:08 returned the full 16000 hit tokens,
+# 11:33 returned zero hits over 16393 queries. Derive the tier when the knob is
+# unset (1800MB / 58% -> 3GB, i.e. exactly the 58/54 band the comments below
+# describe) and keep the explicit override for a recalibrated payload.
+if os.environ.get("KV_POOL_GLM53_SSD_DRAM_TIER_GB") is None:
+    SSD_DRAM_TIER_GB = max(1, round(_WORKING_SET_MB * 100 / TARGET_WORKING_SET_PERCENT / 1024))
+    SSD_DRAM_TIER = f"{SSD_DRAM_TIER_GB}GB"
 _SSD_TIER_MB = SSD_DRAM_TIER_GB * 1024
 # Trigger watermark: just below the full working-set utilization, so the
 # crossing happens during the last pressure prefix only. (Defaults:
@@ -595,6 +612,18 @@ MEMCACHE_EVICT_THRESHOLD_LOW = int(
         - max(1, round(TARGET_SPILL_FRACTION * PROMPT_POOL_MB_PER_RANK * 100 / _SSD_TIER_MB)),
     )
 )
+# A payload estimate that no longer matches the model collapses the band the same
+# way a mismatched tier does. Say it once instead of letting a narrow band resurface
+# later as an intermittent zero-hit round.
+if not 40 <= MEMCACHE_EVICT_THRESHOLD_HIGH <= 85 or (MEMCACHE_EVICT_THRESHOLD_HIGH - MEMCACHE_EVICT_THRESHOLD_LOW < 3):
+    print(
+        f"[kv_pool_a2] tier3 sizing WARNING: evict band {MEMCACHE_EVICT_THRESHOLD_HIGH}/"
+        f"{MEMCACHE_EVICT_THRESHOLD_LOW} is outside the intended 40-85% with a >=3 point band "
+        f"(working set {_WORKING_SET_MB}MB against a {_SSD_TIER_MB}MB tier). Recalibrate "
+        "KV_POOL_GLM53_PROMPT_MB_PER_RANK from this model's pool dram_used before trusting a "
+        "tier-3 verdict.",
+        flush=True,
+    )
 # --- End tier-3 sizing derivation -------------------------------------------------------
 
 # Leg-A local-cache policy modes for the hybrid align deviation (see module
@@ -1070,6 +1099,20 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
     hit1 = _round(prompt_a)
     mid = snapshot_metrics(runner)
     r2_seconds = time.perf_counter() - began
+    if mid.delta_hits(before) <= 0:
+        # The 2026-12-04 11:33 nightly failed here with hits=0 over 16393 queries
+        # while the 03:08 run of the same commit hit the full 16000 tokens, and
+        # nothing in the pytest output said which tier the readback came from.
+        # Print the sizing the round actually ran with so a recurrence is
+        # diagnosable without the (uncollected) memcache service log.
+        print(
+            f"[kv_pool_a2] {tag} R2 MISS: pool served no external hit over "
+            f"{mid.delta_queries(before):.0f} queries; tier={_SSD_TIER_MB}MB/rank "
+            f"sizing={MEMCACHE_EVICT_THRESHOLD_HIGH}/{MEMCACHE_EVICT_THRESHOLD_LOW} "
+            f"pressure={SSD_PRESSURE_PROMPTS} settle={SSD_SETTLE_SECONDS}s "
+            f"disk={MEMCACHE_UBSIO_DISK}",
+            flush=True,
+        )
     _assert_hit_exact(before, mid, expected, expected_alt, tag=f"{tag} R2")
     # The pool legs do not assert cold-vs-hit token identity: the recomputed
     # unhit tail runs through a different kernel shape than the cold prefill,
