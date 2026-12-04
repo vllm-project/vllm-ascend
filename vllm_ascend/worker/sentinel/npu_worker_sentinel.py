@@ -180,6 +180,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._unrecoverable_uce = None
         self._non_kv_repair_attempted = False
         self._graph_recovery_pending = False
+        self._retry_hbm_detected = False
         self.prefix_reset_required = False
         self._fault_keepalive: list[object] = []
         self._completed_async_outputs: list[object] = []
@@ -292,14 +293,15 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        self._graph_recovery_pending = decision == b"kv" or (
+        self._retry_hbm_detected = decision == b"kv"
+        self._graph_recovery_pending = self._retry_hbm_detected or (
             not params.get("abort", False)
             and parallel.fault_tolerance_config.request_failure_policy == "recompute"
             and self.worker.model_runner.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         )
 
     def retry(self, ft_request: FaultToleranceRequest):
-        """Restore worker state and recapture graphs for HBM or retained-request retry."""
+        """Restore worker and MC2 state, recapturing graphs only for HBM retry."""
         logger.info(
             "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
             ft_request.request_id,
@@ -321,9 +323,9 @@ class WorkerSentinel(GPUWorkerSentinel):
         if ft_request.instruction == "retry":
             self._restore_kv_connector_after_retry()
             # The flag is agreed across DP/TP, unlike the local UCE status.
-            # Every participant must recapture in the same collective order.
+            # Every participant must restore MC2 in the same collective order.
             if self._graph_recovery_pending:
-                recover_acl_graphs(self.worker, ft_request.request_id)
+                recover_acl_graphs(self.worker, ft_request.request_id, hbm_detected=self._retry_hbm_detected)
                 self._graph_recovery_pending = False
         self._connector_recovery_started = False
         self._release_fault_state()

@@ -15,17 +15,10 @@ from vllm_ascend.distributed.parallel_state import get_mc2_group
 
 
 @torch.inference_mode()
-def recover_acl_graphs(worker, request_id: str) -> None:
-    """Run while all workers remain quarantined, after device recovery and KV cleanup.
-
-    Keep persistent model and KV tensor addresses. Replace the graph pool
-    after dropping graph-owned events, task handles and workspaces;
-    capture_model then rebuilds the original V2 capture plan.
-    Exceptions must reach the existing EngineCore recovery vote.
-    """
+def recover_acl_graphs(worker, request_id: str, *, hbm_detected: bool) -> None:
+    """Restore MC2 for retry; only HBM UCE discards and recaptures ACL graphs."""
     runner = worker.model_runner
-    if runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
-        torch.npu.synchronize()
+    if not hbm_detected or runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
         with set_current_vllm_config(runner.vllm_config):
             _rebuild_mc2_after_recovery(worker, request_id)
         return
@@ -128,7 +121,7 @@ def _rebuild_mc2_after_recovery(worker, request_id: str) -> None:
         raise RuntimeError("HBM UCE recovery could not retire MC2 runtime state")
     group = get_mc2_group()
     # This CPU rendezvous is independent of the device communicator being
-    # replaced. Every participant must have released its old graphs first.
+    # replaced. All participants must be quiesced before replacing MC2.
     torch.distributed.barrier(group=group.cpu_group)
     logger.info("[FT] Rebuilding MC2 communicator: request_id=%s rank=%s", request_id, worker.rank)
     if not group.destroy_hccl():
