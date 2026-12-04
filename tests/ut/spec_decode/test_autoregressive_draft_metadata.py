@@ -26,9 +26,15 @@ def test_gqa_draft_block_table_matches_padded_batch():
         for node in speculator_class.body
         if isinstance(node, ast.FunctionDef) and node.name == "_init_decode_draft_attn_metadatas"
     )
+
+    def active_draft_request_count(speculator: Any, fallback: int) -> int:
+        count = getattr(speculator, "_draft_metadata_num_reqs", None)
+        return fallback if count is None else count
+
     namespace: dict[str, Any] = {
         "Any": Any,
         "copy": copy,
+        "active_draft_request_count": active_draft_request_count,
         "AscendAttentionState": SimpleNamespace(DecodeOnly="decode_only"),
         "BatchExecutionDescriptor": lambda **kwargs: SimpleNamespace(**kwargs),
         "CUDAGraphMode": SimpleNamespace(FULL="full"),
