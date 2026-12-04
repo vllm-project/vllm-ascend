@@ -203,6 +203,21 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
+    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
+        """Submit graph-external metadata producers before a PIECEWISE run.
+
+        This is the one place both the non-breakable PIECEWISE capture pass
+        and the runtime replay go through, with the forward context already
+        carrying the step's batch descriptor. The executor's external-event
+        protocol keys on it, so the producers re-run on the executor stream
+        (outside every captured piece) and the captured in-graph waits see a
+        fresh record on every replay.
+        """
+        metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+        if metadata is not None:
+            metadata.begin_forward()
+        return super().run_pw_graph(model, model_inputs)
+
     def capture(
         self,
         model: nn.Module,
@@ -296,8 +311,21 @@ class ModelWithContext(nn.Module):
 @contextmanager
 def model_capture_wrapper(speculator, is_draft_model_prefill):
     """Context manager to override speculator's model for speculator capturing."""
+    # Draft prefill consumes the target's prepared attention metadata, whose
+    # DSV4.1 resources carry the device-metadata executor. Under the
+    # non-breakable PIECEWISE capture, warmup and capture forwards share one
+    # prepare_attn, so each forward must re-submit and retire the producers
+    # through the target's TargetDeviceMetadata. Draft decode must NOT
+    # receive it: _multi_step_decode builds its own inline metadata, and a
+    # concurrent producer submission would race with that construction.
+    device_metadata = None
+    if is_draft_model_prefill:
+        model_state = getattr(speculator, "model_state", None)
+        device_metadata = getattr(model_state, "device_metadata", None)
     try:
-        speculator.model = ModelWithContext(speculator.model, True, is_draft_model_prefill)
+        speculator.model = ModelWithContext(
+            speculator.model, True, is_draft_model_prefill, device_metadata=device_metadata
+        )
         yield
     finally:
         speculator.model = speculator.model.get_original_model()
