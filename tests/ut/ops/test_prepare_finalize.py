@@ -8,6 +8,7 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
+from vllm_ascend.ascend_forward_context import PCPReplayBroadcast
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     _MC2_RUNNER_PADDING_MASK_KEY,
     PrepareAndFinalizeWithAll2All,
@@ -383,6 +384,50 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_dp_group.reduce_scatter.call_count, 1 if dp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.all_gather.call_count, 3 if pcp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
+
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_pcp_group")
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_pcp_replay_broadcast")
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize._EXTRA_CTX", max_tokens_across_pcp=4)
+    def test_pcp_replay_broadcast_and_reduce_scatter(self, _, get_replay, get_pcp_group):
+        owner = 1
+        self.moe_config.pcp_size = 2
+        self.moe_config.is_sequence_parallel = False
+        get_replay.return_value = PCPReplayBroadcast(owner, torch.tensor([11, 22]))
+        hidden = torch.arange(12, dtype=torch.float32).view(3, 4)
+        logits = torch.arange(6, dtype=torch.float32).view(3, 2)
+        retained = (hidden[:2], logits[:2])
+        group = get_pcp_group.return_value
+        group.world_size = self.moe_config.pcp_size
+        group.reduce_scatter.side_effect = lambda tensor, dim: tensor.chunk(group.world_size, dim=dim)[
+            group.rank_in_group
+        ]
+        layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+
+        padded = torch.zeros((8, 4))
+        padded[4:6] = hidden[:2]
+        for rank in range(group.world_size):
+            with self.subTest(rank=rank):
+                group.reset_mock()
+                group.rank_in_group = rank
+                group.broadcast.side_effect = retained
+
+                prepared = layer.prepare(hidden, logits)
+                torch.testing.assert_close(prepared.hidden_states, retained[0])
+                torch.testing.assert_close(prepared.router_logits, retained[1])
+                group.all_gather.assert_not_called()
+                for call, expected in zip(group.broadcast.call_args_list, retained, strict=True):
+                    self.assertEqual(call.kwargs["src"], owner)
+                    tensor = call.args[0]
+                    if rank == owner:
+                        torch.testing.assert_close(tensor, expected)
+                    else:
+                        self.assertEqual(tensor.shape, expected.shape)
+                        self.assertEqual(tensor.dtype, expected.dtype)
+
+                result = layer.finalize(prepared.hidden_states, reduce_results=False)
+                group.reduce_scatter.assert_called_once()
+                torch.testing.assert_close(group.reduce_scatter.call_args.args[0], padded)
+                torch.testing.assert_close(result, padded.chunk(group.world_size)[rank][: hidden.shape[0]])
 
 
 class TestSequenceParallelPCP(unittest.TestCase):
