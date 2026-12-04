@@ -4,3 +4,5 @@ entries:
     text: Restored later draft positions during fixed-depth multi-step MTP with FULL decode graphs on Ascend 310P.
   - category: performance
     text: Reduced fixed-depth multi-step MTP decode overhead on Ascend 310P with Model Runner V2 and greedy sampling.
+  - category: performance
+    text: Reduced KV page clearing overhead for eligible layouts in multi-step MTP on Ascend 310P.
