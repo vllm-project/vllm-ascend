@@ -56,7 +56,7 @@ support the handoff.
 | Additional config | Type | Default | Behavior |
 | --- | --- | --- | --- |
 | `deepgemm_mega_moe_low_latency` | bool or null | `null` | Select regular (`false`), low latency (`true`) or auto (`null`). |
-| `enable_deepgemm_mega_gate` | bool | `false` | Use BF16 MegaGate with MegaMoE for eligible routing layers. Compatible with each MegaMoE mode. |
+| `enable_deepgemm_mega_gate` | bool | `false` | Use BF16 MegaGate with MegaMoE for eligible routing layers. Compatible with each MegaMoE mode. When forced expert balancing is enabled for profiling, eligible layers retain MegaGate weights and use deterministic balanced expert IDs. |
 | `enable_deepgemm_mhc_fp8_handoff` | bool | `false` | Use native MegaMHC activation quantization with an enabled BF16 MegaGate and DeepGEMM MegaMoE. |
 
 ## How to use

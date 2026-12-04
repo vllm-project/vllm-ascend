@@ -563,7 +563,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     def can_use_mega_gate(self, backend, gate, hidden_states):
         return (
             not _EXTRA_CTX.in_profile_run
-            and not get_ascend_config().enable_force_eplb
             and not self.mix_placement
             and isinstance(self.router, AscendFusedTopKRouter)
             and backend.supports_mega_gate(self, gate, hidden_states)
