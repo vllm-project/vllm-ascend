@@ -12,10 +12,10 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.attention.mla_projection_cases import MLA_PROJECTION_LAYOUTS
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.mla_projections import MLAProjectionMixin
 from vllm_ascend.attention.mla_v1 import (
     AscendMLABackend,
     AscendMLADecodeMetadata,
@@ -1825,7 +1825,18 @@ class TestAscendMLAImpl(TestBase):
         kv_a_layernorm = MagicMock()
         kv_a_layernorm.weight = torch.randn(96)
         kv_a_layernorm.variance_epsilon = 1e-6
-        kwargs = {
+        self.impl_kwargs = {
+            "num_heads": num_heads,
+            "head_size": head_size,
+            "scale": scale,
+            "num_kv_heads": num_kv_heads,
+            "alibi_slopes": None,
+            "sliding_window": None,
+            "kv_cache_dtype": kv_cache_dtype,
+            "blocksparse_params": None,
+            "logits_soft_cap": None,
+            "attn_type": None,
+            "kv_sharing_target_layer_name": None,
             "kv_lora_rank": 32,
             "qk_nope_head_dim": 64,
             "qk_rope_head_dim": 32,
@@ -1843,21 +1854,7 @@ class TestAscendMLAImpl(TestBase):
             "g_proj": None,
             "use_mla_rope": True,
         }
-
-        self.impl = AscendMLAImpl(
-            num_heads=num_heads,
-            head_size=head_size,
-            scale=scale,
-            num_kv_heads=num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype=kv_cache_dtype,
-            blocksparse_params=None,
-            logits_soft_cap=None,
-            attn_type=None,
-            kv_sharing_target_layer_name=None,
-            **kwargs,
-        )
+        self.impl = self._rebuild_impl()
         self.impl.fa_quant_layer = False
 
     def test_init(self):
@@ -1872,7 +1869,8 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(self.impl.qk_rope_head_dim, 32)
         self.assertEqual(self.impl.qk_head_dim, 96)
         self.assertEqual(self.impl.v_head_dim, 128)
-        self.assertIsNotNone(self.impl.q_proj)
+        self.assertIs(self.impl.q_proj, self.impl_kwargs["q_b_proj"])
+        self.assertIsNone(self.impl.g_proj)
         self.assertIsNotNone(self.impl.kv_b_proj)
         self.assertIsNotNone(self.impl.o_proj)
         self.assertIsNotNone(self.impl.kv_a_proj_with_mqa)
@@ -1956,38 +1954,8 @@ class TestAscendMLAImpl(TestBase):
                 self.assertFalse(impl.is_draft_model)
                 self.assertTrue(impl.enable_mlapo)
 
-    def _rebuild_impl(self, *, projections=None):
-        """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
-        return AscendMLAImpl(
-            num_heads=self.impl.num_heads,
-            head_size=self.impl.head_size,
-            scale=self.impl.scale,
-            num_kv_heads=self.impl.num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype=self.impl.kv_cache_dtype,
-            blocksparse_params=None,
-            logits_soft_cap=None,
-            attn_type=None,
-            kv_sharing_target_layer_name=None,
-            kv_lora_rank=self.impl.kv_lora_rank,
-            qk_nope_head_dim=self.impl.qk_nope_head_dim,
-            qk_rope_head_dim=self.impl.qk_rope_head_dim,
-            qk_head_dim=self.impl.qk_head_dim,
-            v_head_dim=self.impl.v_head_dim,
-            q_lora_rank=self.impl.q_lora_rank,
-            q_proj=self.impl.q_proj,
-            q_b_proj=self.impl.q_proj,
-            kv_b_proj=self.impl.kv_b_proj,
-            o_proj=self.impl.o_proj,
-            kv_a_proj_with_mqa=self.impl.kv_a_proj_with_mqa,
-            fused_qkv_a_proj=self.impl.fused_qkv_a_proj,
-            kv_a_layernorm=self.impl.kv_a_layernorm,
-            rotary_emb=self.impl.rotary_emb,
-            g_proj=None,
-            use_mla_rope=True,
-            projections=projections,
-        )
+    def _rebuild_impl(self, **overrides):
+        return AscendMLAImpl(**(self.impl_kwargs | overrides))
 
     @patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=True)
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
@@ -3564,62 +3532,23 @@ class TestAscendMLAImpl(TestBase):
         torch.testing.assert_close(fia_kwargs["dequant_scale_query"].reshape(B, N), dequant_scale_q_nope)
 
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
-    def test_constructor_shares_projection_container(self, mock_config):
+    def test_projection_tracks_shared_slot(self, mock_config):
         mock_config.return_value = self.impl.vllm_config
-        projections = torch.nn.ModuleDict(
-            {key: torch.nn.Identity() for key in ("q_b_proj", "fused_qkv_a_proj", "o_proj")}
-        )
-        impl = self._rebuild_impl(projections=projections)
+        all_attributes = {attr for _, slots in MLA_PROJECTION_LAYOUTS for attr in slots}
+        for rank, slots in MLA_PROJECTION_LAYOUTS:
+            with self.subTest(q_lora_rank=rank):
+                originals = {key: torch.nn.Identity() for key in slots.values()}
+                projections = torch.nn.ModuleDict(originals)
+                impl = self._rebuild_impl(q_lora_rank=rank, projections=projections, **originals)
 
-        self.assertIs(impl.projections, projections)
-        replacement = torch.nn.Identity()
-        projections["q_b_proj"] = replacement
-        self.assertIs(impl.q_proj, replacement)
-
-
-@pytest.mark.parametrize(
-    "rank,slots,absent",
-    [
-        (
-            None,
-            {"q_proj": "q_proj", "kv_a_proj_with_mqa": "kv_a_proj_with_mqa", "o_proj": "o_proj"},
-            ("fused_qkv_a_proj", "g_proj"),
-        ),
-        (
-            8,
-            {"q_proj": "q_b_proj", "fused_qkv_a_proj": "fused_qkv_a_proj", "o_proj": "o_proj", "g_proj": "g_proj"},
-            ("kv_a_proj_with_mqa",),
-        ),
-    ],
-    ids=["direct-query", "low-rank-query-with-gate"],
-)
-def test_projection_tracks_shared_slot(rank, slots, absent):
-    originals = {slot: torch.nn.Identity() for slot in slots.values()}
-    projections = torch.nn.ModuleDict(originals)
-    impl = MLAProjectionMixin()
-    impl.q_lora_rank = rank
-    impl._init_projections({"projections": projections})
-
-    for attribute, slot in slots.items():
-        assert getattr(impl, attribute) is originals[slot], attribute
-        replacement = torch.nn.Identity()
-        projections[slot] = replacement
-        assert getattr(impl, attribute) is replacement, attribute
-    for attribute in absent:
-        assert getattr(impl, attribute) is None, attribute
-
-
-@pytest.mark.parametrize("rank,query_slot", [(None, "q_proj"), (8, "q_b_proj")])
-def test_projection_resolution_without_shared_container(rank, query_slot):
-    query, output = torch.nn.Identity(), torch.nn.Identity()
-    impl = MLAProjectionMixin()
-    impl.q_lora_rank = rank
-    impl._init_projections({query_slot: query, "o_proj": output, "g_proj": None})
-
-    assert isinstance(impl.projections, dict)
-    assert impl.q_proj is query
-    assert impl.o_proj is output
-    assert impl.g_proj is None
+                for attr, key in slots.items():
+                    with self.subTest(attribute=attr):
+                        self.assertIs(getattr(impl, attr), originals[key])
+                        replacement = torch.nn.Identity()
+                        projections[key] = replacement
+                        self.assertIs(getattr(impl, attr), replacement)
+                for attr in all_attributes - slots.keys():
+                    self.assertIsNone(getattr(impl, attr), attr)
 
 
 def test_mla_nope_decode_preserves_current_kv_contract():

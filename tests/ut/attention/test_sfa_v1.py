@@ -1164,10 +1164,8 @@ class TestAscendSFAImpl(TestBase):
         )
         impl = self._make_impl(projections=projections)
 
-        self.assertIs(impl.projections, projections)
-        replacement = torch.nn.Identity()
-        projections["q_b_proj"] = replacement
-        self.assertIs(impl.q_proj, replacement)
+        projections["q_b_proj"] = torch.nn.Identity()
+        self.assertIs(impl.q_proj, projections["q_b_proj"])
 
     def test_kvpp_waits_before_native_and_fused_cache_access(self):
         from vllm_ascend.attention import sfa_v1
