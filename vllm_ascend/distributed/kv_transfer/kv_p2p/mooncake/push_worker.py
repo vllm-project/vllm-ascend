@@ -50,6 +50,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 # Rank tuples are (PP, PCP, TP), matching scheduler handshake keys.
 WorkerRank = tuple[int, int, int]
 _DONE_MAX_WORKERS = 4
+_DONE_EXECUTOR_IDLE_TIMEOUT = 60.0
 
 
 @dataclass
@@ -200,6 +201,13 @@ class SendReqInfo:
     consumer_engine_id: str | None = None
     inference_finished: bool = False
     error: str | None = None
+    done_executor_address: str | None = None
+
+
+@dataclass
+class _DoneExecutor:
+    executor: ThreadPoolExecutor
+    idle_since: float | None = None
 
 
 class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
@@ -227,7 +235,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             }
         self._remote_metadata: SizedDict = SizedDict(max_size=128)
         self._sender_executor: ThreadPoolExecutor | None = None
-        self._done_executors: dict[str, ThreadPoolExecutor] = {}
+        self._done_executors: dict[str, _DoneExecutor] = {}
         self._zmq_context: Context | None = None
 
     @property
@@ -847,7 +855,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         for request_id, state in self._reqs_send_state.items():
             transfers = transfers_by_request.get(request_id, [])
             pending_tokens = pending_by_request.get(request_id, {})
-            executor = None
+            pool = None
             for rank, destination in state.destinations.items():
                 if destination.completion is not None:
                     continue
@@ -861,18 +869,31 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     for layer in destination.required_layers
                 )
                 if state.error or complete:
-                    if executor is None:
+                    if pool is None:
                         # All requests to this decoder share its first worker address.
                         address = state.destinations[min(state.destinations)].transfer_params["completion_address"]
-                        executor = self._done_executors.get(address)
-                        if executor is None:
-                            executor = ThreadPoolExecutor(
-                                max_workers=_DONE_MAX_WORKERS, thread_name_prefix="MooncakePushDone"
+                        pool = self._done_executors.get(address)
+                        if pool is None:
+                            pool = _DoneExecutor(
+                                ThreadPoolExecutor(max_workers=_DONE_MAX_WORKERS, thread_name_prefix="MooncakePushDone")
                             )
-                            self._done_executors[address] = executor
-                    destination.completion = executor.submit(
+                            self._done_executors[address] = pool
+                        state.done_executor_address = address
+                        pool.idle_since = None
+                    destination.completion = pool.executor.submit(
                         self._send_done_after_transfers, destination.transfer_params, state.error, transfers
                     )
+
+    def _retire_idle_done_executors(self, active_addresses: set[str]) -> None:
+        now = time.monotonic()
+        for address, pool in list(self._done_executors.items()):
+            if address in active_addresses:
+                continue
+            if pool.idle_since is None:
+                pool.idle_since = now
+            elif now - pool.idle_since >= _DONE_EXECUTOR_IDLE_TIMEOUT:
+                pool.executor.shutdown(wait=False)
+                del self._done_executors[address]
 
     def _submit_shared_layer_writes(self, shared_names: list[str]) -> None:
         # Wait for D metadata and submit WRITEs while this layer still owns the slot.
@@ -975,6 +996,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self.maybe_raise_thread_error()
         results = KVConnectorTransferResults()
         if self.kv_transfer_config.is_kv_producer:
+            active_addresses: set[str] = set()
             for request_id, send_state in list(self._reqs_send_state.items()):
                 if send_state.inference_finished and all(
                     not dest.pending_layers and dest.completion is not None and dest.completion.done()
@@ -982,6 +1004,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 ):
                     results.finished_sending.add(send_state.local_request_id)
                     del self._reqs_send_state[request_id]
+                elif send_state.done_executor_address is not None:
+                    active_addresses.add(send_state.done_executor_address)
+            if self._done_executors:
+                self._retire_idle_done_executors(active_addresses)
         else:
             while True:
                 try:
@@ -1047,8 +1073,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if self._sender_executor is not None:
             self._sender_executor.shutdown(wait=True)
             self._sender_executor = None
-        for executor in self._done_executors.values():
-            executor.shutdown(wait=True, cancel_futures=True)
+        for pool in self._done_executors.values():
+            pool.executor.shutdown(wait=True, cancel_futures=True)
         self._done_executors.clear()
         if self._zmq_context is not None:
             self._zmq_context.destroy(linger=0)

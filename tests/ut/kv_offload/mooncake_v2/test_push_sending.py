@@ -1099,6 +1099,65 @@ def test_blocked_done_does_not_block_another_decoder(worker, monkeypatch):
     wait_for_completions(worker)
 
 
+def test_done_executor_retires_idle_addresses(worker, monkeypatch):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    idle_timeout = 10.0
+    monkeypatch.setattr(push_worker, "_DONE_EXECUTOR_IDLE_TIMEOUT", idle_timeout, raising=False)
+    now = time.monotonic()
+    monkeypatch.setattr(push_worker, "time", SimpleNamespace(monotonic=lambda: now))
+    entered, release = threading.Event(), threading.Event()
+
+    def done(params, error):
+        if params["request_id"] == "blocked":
+            entered.set()
+            assert release.wait(5)
+        return True
+
+    def submit_done(request_id, address):
+        target = dict(destination_message(), request_id=request_id, completion_address=address)
+        metadata = MooncakeConnectorMetadata()
+        metadata.push_aborted_requests[request_id] = target_params(target)
+        worker.start_load_kv(metadata)
+        worker.wait_for_save()
+        return worker._reqs_send_state[request_id].destinations[(0, 0, 0)].completion
+
+    monkeypatch.setattr(worker, "_send_done", done)
+    busy_address = "tcp://127.0.0.1:9001"
+    try:
+        blocked = submit_done("blocked", busy_address)
+        assert entered.wait(2)
+        queued = submit_done("queued", busy_address)
+        busy_pool = worker._done_executors[busy_address]
+        for port in (9002, 9003, 9004):
+            address = f"tcp://127.0.0.1:{port}"
+            assert submit_done("complete", address).result(timeout=2)
+            assert worker.get_transfer_results().finished_sending == {"complete"}
+            pool = worker._done_executors[address]
+            now += idle_timeout / 2
+            assert submit_done("reused", address).result(timeout=2)
+            assert worker._done_executors[address] is pool
+            assert worker.get_transfer_results().finished_sending == {"reused"}
+            now += idle_timeout / 2
+            worker.get_transfer_results()
+            assert worker._done_executors[address] is pool
+            now += idle_timeout / 2
+            assert not worker.get_transfer_results().finished_sending
+            assert worker._done_executors == {busy_address: busy_pool}
+            with pytest.raises(RuntimeError, match="after shutdown"):
+                pool.executor.submit(lambda: None)
+            assert not blocked.done()
+            assert not queued.done()
+    finally:
+        release.set()
+
+    assert blocked.result(timeout=2)
+    assert queued.result(timeout=2)
+    assert worker.get_transfer_results().finished_sending == {"blocked", "queued"}
+    now += idle_timeout
+    worker.get_transfer_results()
+    assert not worker._done_executors
+
+
 @pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)
 def test_last_layer_flushes_backlog_after_metadata_arrives(worker, monkeypatch):
     release = threading.Event()
