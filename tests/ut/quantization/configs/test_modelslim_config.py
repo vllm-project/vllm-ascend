@@ -426,12 +426,80 @@ class TestAscendModelSlimConfig(TestBase):
     def test_missing_k_eq_v_v_proj_shard_uses_present_shards(self):
         prefix = "model.layers.5.self_attn.qkv_proj"
         fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        for q_suffix in (".weight", ""):
+            for k_suffix in (".weight", ""):
+                for quant_type in ("W8A8_DYNAMIC", "FLOAT"):
+                    with self.subTest(q_suffix=q_suffix, k_suffix=k_suffix, quant_type=quant_type):
+                        quant_description = {
+                            f"model.layers.5.self_attn.q_proj{q_suffix}": quant_type,
+                            f"model.layers.5.self_attn.k_proj{k_suffix}": quant_type,
+                        }
+                        expected = None if quant_type == "FLOAT" else quant_type
+                        self.assertEqual(
+                            get_quant_type_for_layer(quant_description, prefix, fused_mapping, allow_missing_v=True),
+                            expected,
+                        )
+
+    def test_quant_method_only_allows_missing_v_for_gemma4_layers_that_reuse_k(self):
+        prefix = "language_model.model.layers.1.self_attn.qkv_proj"
+        attn_prefix = prefix.removesuffix(".qkv_proj")
+        linear_layer = MagicMock(spec=LinearBase)
+        cases = (
+            ("gemma4", True, "full_attention", True),
+            ("gemma4_text", True, "full_attention", True),
+            ("gemma4", True, "sliding_attention", False),
+            ("gemma4", False, "full_attention", False),
+            ("other_model", True, "full_attention", False),
+        )
+        for suffix in ("", ".weight"):
+            quant_description = {f"{attn_prefix}.{proj}{suffix}": "W8A8_DYNAMIC" for proj in ("q_proj", "k_proj")}
+            config = AscendModelSlimConfig(quant_description)
+            config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+            for model_type, k_eq_v, layer_type, allows_missing_v in cases:
+                with self.subTest(suffix=suffix, model_type=model_type, k_eq_v=k_eq_v, layer_type=layer_type):
+                    vllm_config = SimpleNamespace(
+                        model_config=SimpleNamespace(
+                            hf_config=SimpleNamespace(model_type=model_type),
+                            hf_text_config=SimpleNamespace(
+                                attention_k_eq_v=k_eq_v,
+                                layer_types=["full_attention", layer_type],
+                            ),
+                        ),
+                    )
+                    with (
+                        patch(
+                            "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config",
+                            return_value=vllm_config,
+                        ),
+                        patch("vllm_ascend.quantization.configs.modelslim_config.create_scheme_for_layer") as scheme,
+                        patch("vllm_ascend.quantization.method_adapters.AscendLinearMethod") as linear_method,
+                    ):
+                        if allows_missing_v:
+                            self.assertIs(config.get_quant_method(linear_layer, prefix), linear_method.return_value)
+                            scheme.assert_called_once_with("W8A8_DYNAMIC", prefix, "linear")
+                        else:
+                            with self.assertRaisesRegex(KeyError, "v_proj.weight"):
+                                config.get_quant_method(linear_layer, prefix)
+
+    def test_missing_k_eq_v_v_proj_still_rejects_mixed_quant_types(self):
+        prefix = "model.layers.5.self_attn.qkv_proj"
+        fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
         quant_description = {
-            "model.layers.5.self_attn.q_proj.weight": "W8A8_DYNAMIC",
-            "model.layers.5.self_attn.k_proj.weight": "W8A8_DYNAMIC",
+            "model.layers.5.self_attn.q_proj": "W8A8_DYNAMIC",
+            "model.layers.5.self_attn.k_proj.weight": "FLOAT",
         }
 
-        self.assertEqual(get_quant_type_for_layer(quant_description, prefix, fused_mapping), "W8A8_DYNAMIC")
+        with self.assertRaisesRegex(ValueError, "Not all shards"):
+            get_quant_type_for_layer(quant_description, prefix, fused_mapping, allow_missing_v=True)
+
+    def test_missing_required_bare_packed_shards_still_raise(self):
+        prefix = "model.layers.5.self_attn.qkv_proj"
+        fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        for projection in ("q_proj", "k_proj"):
+            with self.subTest(projection=projection):
+                quant_description = {f"model.layers.5.self_attn.{projection}": "W8A8_DYNAMIC"}
+                with self.assertRaises(KeyError):
+                    get_quant_type_for_layer(quant_description, prefix, fused_mapping, allow_missing_v=True)
 
     def test_missing_required_packed_shard_still_raises(self):
         prefix = "model.layers.5.self_attn.qkv_proj"
