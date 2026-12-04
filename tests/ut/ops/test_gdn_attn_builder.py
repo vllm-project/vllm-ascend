@@ -1625,6 +1625,42 @@ def test_static_trimmed_drafts_preserve_accepted_state(
     )
 
 
+@pytest.mark.parametrize("native_2d_supported", [False, True])
+def test_short_spec_query_preserves_previous_accepted_state_with_native_2d(native_2d_supported):
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        num_speculative_blocks=3,
+        cudagraph_mode=CUDAGraphMode.NONE,
+    )
+    common = create_common_attn_metadata(BatchSpec([64, 64], [4, 2]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(16, dtype=torch.int32).reshape(2, 8) + 10
+    accepted = torch.tensor([1, 3], dtype=torch.int32)
+
+    with patch.object(
+        ascend_gdn_attn_builder,
+        "_supports_native_2d_recurrent_indices",
+        return_value=native_2d_supported,
+    ):
+        metadata = builder.build(
+            0,
+            common,
+            num_accepted_tokens=accepted,
+            num_decode_draft_tokens_cpu=torch.tensor([3, 1], dtype=torch.int32),
+        )
+
+    spec = metadata.spec_decode_metadata
+    assert spec.use_native_2d_state_indices is native_2d_supported
+    assert spec.use_upstream_recurrent is not native_2d_supported
+    assert metadata.spec_state_indices_tensor.shape == (2, 4)
+    assert metadata.spec_state_indices_tensor[1, accepted[1] - 1] == 20
+    if native_2d_supported:
+        assert spec.actual_seq_lengths.tolist() == [0, 4, 2]
+    else:
+        assert spec.actual_seq_lengths is None
+
+
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize(
     "draft_count,host_lens,device_queries,expected_queries,expected_lens",

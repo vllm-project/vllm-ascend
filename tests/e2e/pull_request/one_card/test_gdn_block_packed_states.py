@@ -146,6 +146,69 @@ def _reference_gdn_recurrent(q, k, v, g, beta, state, slots, lengths, accepted):
     return output
 
 
+def test_native_recurrent_2d_slots_with_short_last_query(states):
+    """The previous accepted offset can exceed the current query length."""
+    _, _, ssm, _, _ = states
+    device = ssm.device
+    lengths = [4, 2]
+    accepted = [1, 3]
+    tokens = sum(lengths)
+    block_table = torch.cat(
+        [
+            torch.arange(1, 9, dtype=torch.int32, device=device).reshape(2, 4),
+            torch.zeros((2, 4), dtype=torch.int32, device=device),
+        ],
+        dim=1,
+    )
+    slots = block_table[:, :4]
+    q = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).bfloat16()
+    v = torch.randn((1, tokens, 12, 128), dtype=torch.bfloat16, device=device) * 0.01
+    g = -torch.rand((1, tokens, 12), device=device)
+    beta = torch.rand((1, tokens, 12), dtype=torch.bfloat16, device=device)
+    initial_state = ssm.clone()
+    reference_state = initial_state.clone()
+    expected = _reference_gdn_recurrent(q, k, v, g, beta, reference_state, slots, lengths, accepted)
+    actual_lengths = _build_actual_seq_lengths(torch.tensor([0, 4, 6], dtype=torch.int32, device=device), 2)
+    accepted_gpu = torch.tensor(accepted, dtype=torch.int32, device=device)
+
+    actual = native_recurrent_gated_delta_rule(
+        q[0],
+        k[0],
+        v[0],
+        ssm,
+        g=g[0],
+        beta=beta[0],
+        scale=128**-0.5,
+        actual_seq_lengths=actual_lengths,
+        ssm_state_indices=slots,
+        num_accepted_tokens=accepted_gpu,
+    )
+    torch.testing.assert_close(actual, expected[0], rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(ssm, reference_state, rtol=1e-2, atol=1e-3)
+
+    ssm.copy_(initial_state)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = native_recurrent_gated_delta_rule(
+            q[0],
+            k[0],
+            v[0],
+            ssm,
+            g=g[0],
+            beta=beta[0],
+            scale=128**-0.5,
+            actual_seq_lengths=actual_lengths,
+            ssm_state_indices=slots,
+            num_accepted_tokens=accepted_gpu,
+        )
+    ssm.copy_(initial_state)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(captured, expected[0], rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(ssm, reference_state, rtol=1e-2, atol=1e-3)
+
+
 @pytest.mark.parametrize(
     "states",
     [4, 9, 10, (10, torch.bfloat16)],

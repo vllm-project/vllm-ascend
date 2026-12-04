@@ -15,6 +15,8 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from inspect import signature
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -52,6 +54,24 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
+
+
+@lru_cache(maxsize=1)
+def _supports_native_2d_recurrent_indices() -> bool:
+    """The fused FLA V2 ABI also accepts a strided checkpoint table."""
+    if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+        return False
+    try:
+        from fla_npu.ops import ascendc
+
+        resolver = getattr(ascendc, "_get_direct_op", None)
+        if resolver is None:
+            return False
+        op = resolver("npu_recurrent_gated_delta_rule")
+        required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
+        return callable(op) and required.issubset(signature(op).parameters)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
@@ -184,6 +204,8 @@ class GDNSpecDecodeMetadata:
     # Adaptive graphs must retain the state-table row stride independently
     # of the current query length, including accepted_prev > query_len.
     use_upstream_recurrent: bool = False
+    # V2 can keep the full state table when accepted_prev exceeds query_len.
+    use_native_2d_state_indices: bool = False
     # Adaptive FULL graphs retain padded token tensors as query lengths vary.
     use_upstream_conv: bool = False
 
@@ -657,20 +679,33 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_num_rows = attn_metadata.spec_query_start_loc.size(0) - 1
 
         use_upstream_recurrent = False
+        use_native_2d_state_indices = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
             if getattr(self.speculative_config, "enable_adaptive_verification", False):
                 # Variable query lengths must retain the previous accepted
                 # state offset on every supported adaptive backend.
                 use_upstream_recurrent = True
             else:
+                # A request near max_model_len may query fewer than K + 1
+                # tokens while accepted_prev still points into the full
+                # checkpoint row from the previous step.
+                num_spec_decode_tokens = attn_metadata.num_spec_decode_tokens
+                has_short_spec_query = (
+                    attn_metadata.num_spec_decodes > 0
+                    and num_spec_decode_tokens < attn_metadata.num_spec_decodes * (self.num_spec + 1)
+                )
+                use_native_2d_state_indices = has_short_spec_query and _supports_native_2d_recurrent_indices()
                 # Fixed-length verification only opts into the workaround
                 # on profiles with an observed native numerical failure.
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
                 )
+                if has_short_spec_query and not use_native_2d_state_indices:
+                    use_upstream_recurrent = True
         attn_metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
             use_upstream_recurrent=use_upstream_recurrent,
+            use_native_2d_state_indices=use_native_2d_state_indices and not use_upstream_recurrent,
             use_upstream_conv=bool(
                 self._USE_COMMON_KERNEL_METADATA
                 and self.speculative_config
