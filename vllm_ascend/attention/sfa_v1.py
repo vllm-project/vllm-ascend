@@ -12,6 +12,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLACommonMetadataBuilder
 from vllm.model_executor.utils import replace_parameter
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
@@ -23,7 +24,6 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -1493,12 +1493,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
-                try_fused_k_rope=(
-                    envs.VLLM_ASCEND_MISTRAL_MLA_K_ROPE_FUSION
-                    and getattr(self, "mistral_use_rope", False)
-                    and attn_metadata.num_prefills == 0
-                    and attn_metadata.num_decode_tokens > 0
-                ),
+                try_fused_k_rope=self._use_mistral_decode_fusion(attn_metadata, graph_only=True),
                 use_rope=self.use_rope,
             )
 
@@ -1514,6 +1509,18 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache_mode=cache_mode,
         )
         return None, None
+
+    def _use_mistral_decode_fusion(self, attn_metadata, *, graph_only: bool = False) -> bool:
+        # Keep unvalidated devices on the native path. K RoPE's eager dispatch
+        # costs more than the native op, so only amortize it inside FULL graphs.
+        return (
+            HAS_TRITON
+            and get_current_hardware_profile().supports(HardwareCapability.MISTRAL_BF16_PREPARATION_FUSION)
+            and getattr(self, "mistral_use_rope", False)
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decode_tokens > 0
+            and (not graph_only or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL)
+        )
 
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x):
@@ -2362,11 +2369,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     hidden_states,
                     cos,
                     sin,
-                    try_fused=(
-                        envs.VLLM_ASCEND_MISTRAL_MLA_Q_FUSION
-                        and attn_metadata.num_prefills == 0
-                        and attn_metadata.num_decode_tokens > 0
-                    ),
+                    try_fused=self._use_mistral_decode_fusion(attn_metadata),
                 )
             else:
                 ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)

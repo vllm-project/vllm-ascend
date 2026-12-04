@@ -124,6 +124,9 @@ class HardwareCapability(Enum):
     # installed CANN package provides the fused output and that the index score
     # runs with ``pool_block_size=128``.
     MINIMAX_M3_INDEX_SCORE_TOPK_FUSION = auto()
+    # Validated BF16 SSMax/RoPE preparation for Mistral MLA Q/K and Indexer Q.
+    # Callers still check Triton, batch, graph mode, dtype and layout.
+    MISTRAL_BF16_PREPARATION_FUSION = auto()
     # Select the compatibility grouped-top-k router used by the fused-MoE path.
     FUSED_MOE_COMPATIBILITY = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
@@ -547,6 +550,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.MLAPO_NATIVE_WEIGHTS,
                     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                     HardwareCapability.MINIMAX_M3_INDEX_SCORE_TOPK_FUSION,
+                    HardwareCapability.MISTRAL_BF16_PREPARATION_FUSION,
                     HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                     HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
                     HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,

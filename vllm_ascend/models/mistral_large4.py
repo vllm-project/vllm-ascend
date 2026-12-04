@@ -96,7 +96,6 @@ from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
     refresh_cos_and_sin_cache_interleaved,
 )
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 __all__ = [
     "AscendMistralIndexerBackend",
@@ -485,7 +484,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             and not self.ssmax.fused
             and not self.use_pcp
             and get_current_vllm_config().parallel_config.decode_context_parallel_size == 1
-            and get_ascend_device_type() == AscendDeviceType.A5
+            and get_current_hardware_profile().supports(HardwareCapability.MISTRAL_BF16_PREPARATION_FUSION)
         )
 
     def process_weights_after_loading(self) -> None:
