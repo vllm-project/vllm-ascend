@@ -15,7 +15,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
-from vllm.logger import init_logger
+from vllm.logger import logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import ColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 MX_BLOCK_SIZE = 32
 MC2_MIN_GPU_MEMORY_UTILIZATION = 0.95
 MC2_DSPARK_TOKENS = 8
-logger = init_logger(__name__)
 
 
 def mc2_decode_token_limit(vllm_config: VllmConfig) -> int:
