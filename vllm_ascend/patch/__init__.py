@@ -1524,3 +1524,41 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+# ** File: worker/patch_dummy_weight.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Targets (vLLM v0.34.0 and the verified main pin):
+#       `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
+#       `vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight`
+#   1. NPU dtype/operator compatibility
+#    Why:
+#       FP16-to-FP8 copy_, uint8 masked_fill_, and sub-16-bit floating-point
+#       scalar fill_ are unsupported on NPU. This affects dummy loading only.
+#    How:
+#       Use byte views for scalar/range fills and int8 views for finite FP8
+#       random codes on NPU. Delegate E8M0, packed INT8/UINT8/FP4, other
+#       dtypes, and non-NPU tensors to upstream. No loader method overrides.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/67693
+#       This removes the default FP8 staging copy, but does not cover NPU
+#       operator support. Separate NPU follow-up tracking is pending.
+#    Removal criteria:
+#       All supported vLLM/torch_npu versions initialize default/ranged FP8
+#       and sub-16-bit scalar dummy values on NPU without this wrapper,
+#       verified for finite values and seed determinism on hardware.
+#   2. Preserve pre-initialized/shared parameters (device-independent)
+#    Why:
+#       dummy_weight_value still writes the entire tensor. Engram owners
+#       already initialize and synchronize shared tables; followers must
+#       not overwrite them. Private pre-initialized tables also need no refill.
+#    How:
+#       Honor _ascend_skip_dummy_init before scalar/dtype initialization.
+#       This does not change real-checkpoint loading or inference hot paths.
+#    Related issue:
+#       A separate generic model-loader opt-out issue has not yet been filed;
+#       #67693 covers FP8 initialization, not skip semantics.
+#    Removal criteria:
+#       Once every supported vLLM version has a generic skip-init contract
+#       for regular and online-quantized loading, migrate parameter producers
+#       to it and remove this guard. Verify preserved bytes and owner/follower
+#       initialization, including when dummy_weight_value is also set.
+#
