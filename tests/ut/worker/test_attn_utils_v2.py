@@ -3281,10 +3281,10 @@ def _packed_c8_layout(head_size_v: int = 64):
     return attn_utils.bridge_attention_layout(KVCacheLayerConfig(FullAttentionManager.config(), spec))
 
 
-def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec) -> dict:
+def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend) -> dict:
     attn_module = SimpleNamespace(
         is_draft_layer=False,
-        get_attn_backend=lambda: AscendAttentionBackend,
+        get_attn_backend=lambda: backend,
         **_mock_full_cache(spec),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: {"attn": attn_module})
@@ -3292,8 +3292,10 @@ def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec) -> dict:
 
 
 @pytest.mark.parametrize("head_size_v", [64, 128])
-def test_get_kv_cache_spec_rewrites_c8_mxfp_spec(monkeypatch, head_size_v):
-    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(), _plain_full_attention_spec(head_size_v))["attn"]
+def test_get_kv_cache_spec_uses_c8_mxfp_backend_spec(monkeypatch, head_size_v):
+    spec = _run_get_kv_cache_spec(
+        monkeypatch, _c8_mxfp_vllm_config(), _plain_full_attention_spec(head_size_v), AscendC8MXFPAttentionBackend
+    )["attn"]
 
     assert spec.dtype == torch.float8_e4m3fn
     # Scales are budgeted through state_content_bytes: K + V + E8M0 groups.
@@ -3302,10 +3304,11 @@ def test_get_kv_cache_spec_rewrites_c8_mxfp_spec(monkeypatch, head_size_v):
     assert spec.block_size == 512
 
 
-def test_get_kv_cache_spec_keeps_plain_spec_without_mxfp8(monkeypatch):
-    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(cache_dtype="auto"), _plain_full_attention_spec())[
-        "attn"
-    ]
+@pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8"])
+def test_get_kv_cache_spec_keeps_plain_spec_for_dense_backend(monkeypatch, cache_dtype):
+    spec = _run_get_kv_cache_spec(
+        monkeypatch, _c8_mxfp_vllm_config(cache_dtype), _plain_full_attention_spec(), AscendAttentionBackend
+    )["attn"]
 
     assert spec.dtype == torch.bfloat16
     assert spec.state_content_bytes is None

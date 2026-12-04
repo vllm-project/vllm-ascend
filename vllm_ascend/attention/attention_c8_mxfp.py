@@ -402,6 +402,10 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     128-token logical block layout when reshaping their KV cache.
     """
 
+    @classmethod
+    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
+        return mxfp_cache_spec(spec)
+
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
         if is_pcp_enabled() or is_dcp_enabled():
