@@ -3974,3 +3974,76 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     else:
         expected_hot_stride = src.page_size_bytes // src.block_size
     assert hot.get_block_stride_alignment() == expected_hot_stride
+
+
+def test_hisparse_mla_excluded_from_mamba_page_padding(monkeypatch):
+    """HiSparse source MLAAttentionSpec must not inherit Mamba page_size_padded."""
+    from vllm.config.attention import HiSparseConfig
+    from vllm.v1.kv_cache_interface import SparseCacheRole
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.hisparse import binding as hisparse_binding
+
+    hisparse_spec = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        cache_role=SparseCacheRole.SPARSE,
+    )
+    dense_spec = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    mamba_spec = MambaSpec(
+        block_size=128,
+        shapes=((512, 128),),
+        dtypes=(torch.float32,),
+    )
+    assert mamba_spec.page_size_bytes > hisparse_spec.page_size_bytes > dense_spec.page_size_bytes
+
+    layers = {
+        "layer_0.hisparse_attn": SimpleNamespace(
+            kv_sharing_target_layer_name=None,
+            is_draft_layer=False,
+            get_kv_cache_spec=lambda _cfg: hisparse_spec,
+            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_0.hisparse_attn": hisparse_spec})[
+                "layer_0.hisparse_attn"
+            ],
+            get_attn_backend=lambda: AscendSFABackend,
+        ),
+        "layer_1.dense_attn": SimpleNamespace(
+            kv_sharing_target_layer_name=None,
+            is_draft_layer=False,
+            get_kv_cache_spec=lambda _cfg: dense_spec,
+            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_1.dense_attn": dense_spec})[
+                "layer_1.dense_attn"
+            ],
+            get_attn_backend=lambda: AscendAttentionBackend,
+        ),
+        "layer_2.mamba": SimpleNamespace(
+            kv_sharing_target_layer_name=None,
+            is_draft_layer=False,
+            get_kv_cache_spec=lambda _cfg: mamba_spec,
+            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_2.mamba": mamba_spec})["layer_2.mamba"],
+        ),
+    }
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        attention_config=AttentionConfig(
+            indexer_kv_dtype="auto",
+            hisparse_config=HiSparseConfig(device_buffer_size=2048),
+        ),
+    )
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
+    monkeypatch.setattr(
+        hisparse_binding,
+        "resolve_ascend_hisparse_specs",
+        lambda _cfg, specs, _layers, configs=None: (specs, configs or {}),
+    )
+
+    specs = attn_utils.get_kv_cache_spec(config)
+    assert specs["layer_1.dense_attn"].page_size_padded == mamba_spec.page_size_bytes
+    assert specs["layer_0.hisparse_attn"].page_size_padded is None

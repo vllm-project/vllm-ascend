@@ -272,6 +272,17 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
     assert type(customized) is MLAAttentionSpec
     assert customized.block_stride_alignment == (MultipleOf(PA_BLOCK_ALIGNMENT) if use_c8 else 1)
 
+    if use_c8:
+        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs, customize_hisparse_source_spec
+
+        unaligned = customize_hisparse_source_spec(replace(owner_spec, block_size=8))
+        assert unaligned.block_stride_alignment == 1
+        realigned = align_hisparse_indexer_specs(
+            {"main": replace(unaligned, block_size=128)},
+            packed_row_bytes=C8_ROW_BYTES,
+        )["main"]
+        assert realigned.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
+
     # Non-HiSparse MLA layers (hisparse_cache=None) keep AscendMLAAttentionSpec even when hisparse_config is set.
     dense_impl = AscendMLAImpl.__new__(AscendMLAImpl)
     dense_impl.fa_quant_layer = False
