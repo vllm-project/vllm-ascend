@@ -70,6 +70,10 @@ def test_qwen4_exp_registry_uses_ascend_wrappers() -> None:
             "Qwen4ExpForConditionalGeneration",
             "AscendQwen4ExpForConditionalGeneration",
         ),
+        (
+            "Qwen4MoeForConditionalGeneration",
+            "AscendQwen4ExpForConditionalGeneration",
+        ),
         ("Qwen4ExpMTP", "AscendQwen4ExpMTP"),
     ):
         assert f'"{architecture}"' in registry

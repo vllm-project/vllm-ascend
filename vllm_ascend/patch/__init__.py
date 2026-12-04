@@ -1445,3 +1445,27 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+# ** File: platform/patch_qwen4_moe_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.transformers_utils.config._CONFIG_REGISTRY["qwen4_moe"]`
+#   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP`
+#   3. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
+#    Why:
+#       Qwen4 MoE checkpoints (`Qwen4MoeForConditionalGeneration`,
+#       `model_type="qwen4_moe"`) reuse the Qwen4Exp backbone, QSA, GDN, PLE,
+#       and MTP runtime, but current pinned vLLM/Transformers baselines do not
+#       yet recognize `qwen4_moe` or register `Qwen4MoeForConditionalGeneration`
+#       in `MODELS_CONFIG_MAP` and `DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`.
+#    How:
+#       When absent upstream, register a config adapter returning a genuine
+#       `Qwen4ExpConfig` (preserving Transformers `AutoProcessor`,
+#       `hf_overrides`, and `SpeculativeConfig` MTP resolution), add
+#       `Qwen4MoeForConditionalGeneration` via `setdefault` to
+#       `MODELS_CONFIG_MAP`, and include it in
+#       `DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`.
+#    Future Plan:
+#       Remove this patch once both pinned vLLM baselines natively support
+#       `qwen4_moe` and `Qwen4MoeForConditionalGeneration` (keep the permanent
+#       Ascend model registry and cache/sync mappings in `models/__init__.py`,
+#       `cpu_length_sync.py`, `cache_planner.py`, and `pool_worker.py`).
+#
