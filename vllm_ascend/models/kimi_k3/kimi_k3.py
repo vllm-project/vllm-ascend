@@ -495,24 +495,19 @@ class AscendKimiMoE(nn.Module):
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
-        if (
+        can_defer = (
             defer_shared_add
             and self.routed_output_transform is not None
             and getattr(self.experts, "supports_deferred_shared_add", False)
-        ):
-            final_hidden_states = self.experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                defer_shared_add=True,
-            )
-            if isinstance(final_hidden_states, tuple):
-                shared, routed = final_hidden_states
-                return shared.view(num_tokens, hidden_size), routed.view(num_tokens, hidden_size)
-        else:
-            final_hidden_states = self.experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-            )
+        )
+        final_hidden_states = self.experts(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            **({"defer_shared_add": True} if can_defer else {}),
+        )
+        if can_defer and isinstance(final_hidden_states, tuple):
+            shared, routed = final_hidden_states
+            return shared.view(num_tokens, hidden_size), routed.view(num_tokens, hidden_size)
         return final_hidden_states.view(num_tokens, hidden_size)
 
 

@@ -291,23 +291,7 @@ class AttnResFwdCooperative {
   __aicore__ inline void PreparePrefix(uint32_t token, uint32_t start, uint32_t count) {
     const uint64_t offset = static_cast<uint64_t>(token) * hidden_ + start;
     if (tiling_->fusedAdd == FUSED_EXPERT_ADD) {
-      auto in = ReadRow(addend_, offset, count);
-      CastToFloat(row_, in, count);
-      inQue_.FreeTensor(in);
-      in = ReadRow(expertAddend_, offset, count);
-      CastToFloat(acc_, in, count);
-      inQue_.FreeTensor(in);
-      Add(row_, row_, acc_, count);
-      PipeBarrier<PIPE_V>();
-      // Keep the rounding that the standalone MoE Add performed.
-      CastToBf16(rowBf16_, row_, count);
-      CastToFloat(acc_, rowBf16_, count);
-      in = ReadRow(prefix_, offset, count);
-      CastToFloat(row_, in, count);
-      inQue_.FreeTensor(in);
-      Add(row_, row_, acc_, count);
-      PipeBarrier<PIPE_V>();
-      CastToBf16(rowBf16_, row_, count);
+      PrepareExpertPrefix(inQue_, prefix_, addend_, expertAddend_, offset, count, rowBf16_, row_, acc_);
       WriteRow(prefixOut_, offset, count);
     } else {
       auto in = ReadRow(prefix_, offset, count);

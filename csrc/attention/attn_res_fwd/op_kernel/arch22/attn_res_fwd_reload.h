@@ -44,6 +44,42 @@ struct AttnResFwdInitParams {
     GM_ADDR expertAddend{nullptr};
 };
 
+template <typename D_IN, typename InputQueue>
+__aicore__ inline void LoadRowAsFloat(InputQueue &inQueue, const GlobalTensor<D_IN> &src, uint64_t offset,
+                                     const LocalTensor<float> &dst, uint32_t count)
+{
+    auto in = inQueue.template AllocTensor<D_IN>();
+    DataCopyExtParams copy{1, static_cast<uint32_t>(count * sizeof(D_IN)), 0, 0, 0};
+    DataCopyPadExtParams<D_IN> pad{false, 0, 0, 0};
+    DataCopyPad(in, src[offset], copy, pad);
+    inQueue.EnQue(in);
+    in = inQueue.template DeQue<D_IN>();
+    Cast(dst, in, RoundMode::CAST_NONE, count);
+    PipeBarrier<PIPE_V>();
+    inQueue.FreeTensor(in);
+}
+
+template <typename D_IN, typename InputQueue>
+__aicore__ inline void PrepareExpertPrefix(InputQueue &inQueue, const GlobalTensor<D_IN> &prefix,
+                                            const GlobalTensor<D_IN> &shared, const GlobalTensor<D_IN> &routed,
+                                            uint64_t offset, uint32_t count, const LocalTensor<D_IN> &result,
+                                            const LocalTensor<float> &row, const LocalTensor<float> &scratch)
+{
+    LoadRowAsFloat(inQueue, shared, offset, row, count);
+    LoadRowAsFloat(inQueue, routed, offset, scratch, count);
+    Add(row, row, scratch, count);
+    PipeBarrier<PIPE_V>();
+    // The original MoE add wrote a BF16 temporary before the prefix add.
+    Cast(result, row, RoundMode::CAST_RINT, count);
+    PipeBarrier<PIPE_V>();
+    Cast(scratch, result, RoundMode::CAST_NONE, count);
+    LoadRowAsFloat(inQueue, prefix, offset, row, count);
+    Add(row, row, scratch, count);
+    PipeBarrier<PIPE_V>();
+    Cast(result, row, RoundMode::CAST_RINT, count);
+    PipeBarrier<PIPE_V>();
+}
+
 template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false>
 class AttnResFwdReload {
 public:
@@ -402,49 +438,35 @@ private:
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
         if (tiling_->fusedAdd == FUSED_EXPERT_ADD) {
-            LocalTensor<D_IN> row = CopyInRowSync(addendGm_, offset);
-            Cast(vRow_, row, RoundMode::CAST_NONE, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            FreeInRow(row);
-            row = CopyInRowSync(expertAddendGm_, offset);
+            PrepareExpertPrefix(inQue_, prefixSumGm_, addendGm_, expertAddendGm_, offset, hiddenSize_,
+                                fusedPrefix_, vRow_, outFp32_);
+            WriteFusedPrefix(tokenIdx, offset);
+            return;
+        }
+        CopyInRowEnqueue(prefixSumGm_, offset);
+        if (fuseAdd_) {
+            CopyInRowEnqueue(addendGm_, offset);
+        }
+        LocalTensor<D_IN> row = CopyInRowDeQue();
+        CopyB16Row(fusedPrefix_, row);
+        FreeInRow(row);
+        if (fuseAdd_) {
+            row = CopyInRowDeQue();
+            // Preserve the BF16 rounding boundary after the FP32 addition.
+            Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
             Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
             PipeBarrier<PIPE_V>();
-            FreeInRow(row);
-            Add(vRow_, vRow_, outFp32_, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            // Keep the rounding that the standalone MoE Add performed.
-            Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            Cast(outFp32_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
-            row = CopyInRowSync(prefixSumGm_, offset);
-            Cast(vRow_, row, RoundMode::CAST_NONE, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            FreeInRow(row);
             Add(vRow_, vRow_, outFp32_, hiddenSize_);
             PipeBarrier<PIPE_V>();
             Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
             PipeBarrier<PIPE_V>();
-        } else {
-            CopyInRowEnqueue(prefixSumGm_, offset);
-            if (fuseAdd_) {
-                CopyInRowEnqueue(addendGm_, offset);
-            }
-            LocalTensor<D_IN> row = CopyInRowDeQue();
-            CopyB16Row(fusedPrefix_, row);
             FreeInRow(row);
-            if (fuseAdd_) {
-                row = CopyInRowDeQue();
-                // Preserve the BF16 rounding boundary after the FP32 addition.
-                Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
-                Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
-                PipeBarrier<PIPE_V>();
-                Add(vRow_, vRow_, outFp32_, hiddenSize_);
-                PipeBarrier<PIPE_V>();
-                Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
-                PipeBarrier<PIPE_V>();
-                FreeInRow(row);
-            }
         }
+        WriteFusedPrefix(tokenIdx, offset);
+    }
+
+    __aicore__ inline void WriteFusedPrefix(uint32_t tokenIdx, uint64_t offset)
+    {
         if (!fuseAdd_ && tiling_->blockWriteIdx < 0) {
             return;
         }

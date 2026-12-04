@@ -364,45 +364,31 @@ private:
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
         if (tiling_->fusedAdd == FUSED_EXPERT_ADD) {
-            LocalTensor<D_IN> row = CopyInRow(addendGm_, offset);
-            Cast(vRow_, row, RoundMode::CAST_NONE, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            FreeInRow(row);
-            row = CopyInRow(expertAddendGm_, offset);
+            PrepareExpertPrefix(inQue_, prefixSumGm_, addendGm_, expertAddendGm_, offset, hiddenSize_,
+                                fusedPrefix_, vRow_, outFp32_);
+            WriteFusedPrefix(tokenIdx, offset);
+            return;
+        }
+        LocalTensor<D_IN> row = CopyInRow(prefixSumGm_, offset);
+        CopyB16Row(fusedPrefix_, row);
+        FreeInRow(row);
+        if (fuseAdd_) {
+            row = CopyInRow(addendGm_, offset);
+            // Preserve the BF16 rounding boundary after the FP32 addition.
+            Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
             Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
             PipeBarrier<PIPE_V>();
-            FreeInRow(row);
-            Add(vRow_, vRow_, outFp32_, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            // Keep the rounding that the standalone MoE Add performed.
-            Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            Cast(outFp32_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
-            row = CopyInRow(prefixSumGm_, offset);
-            Cast(vRow_, row, RoundMode::CAST_NONE, hiddenSize_);
-            PipeBarrier<PIPE_V>();
-            FreeInRow(row);
             Add(vRow_, vRow_, outFp32_, hiddenSize_);
             PipeBarrier<PIPE_V>();
             Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
             PipeBarrier<PIPE_V>();
-        } else {
-            LocalTensor<D_IN> row = CopyInRow(prefixSumGm_, offset);
-            CopyB16Row(fusedPrefix_, row);
             FreeInRow(row);
-            if (fuseAdd_) {
-                row = CopyInRow(addendGm_, offset);
-                // Preserve the BF16 rounding boundary after the FP32 addition.
-                Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
-                Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
-                PipeBarrier<PIPE_V>();
-                Add(vRow_, vRow_, outFp32_, hiddenSize_);
-                PipeBarrier<PIPE_V>();
-                Cast(fusedPrefix_, vRow_, RoundMode::CAST_RINT, hiddenSize_);
-                PipeBarrier<PIPE_V>();
-                FreeInRow(row);
-            }
         }
+        WriteFusedPrefix(tokenIdx, offset);
+    }
+
+    __aicore__ inline void WriteFusedPrefix(uint32_t tokenIdx, uint64_t offset)
+    {
         if (!fuseAdd_ && tiling_->blockWriteIdx < 0) {
             return;
         }
