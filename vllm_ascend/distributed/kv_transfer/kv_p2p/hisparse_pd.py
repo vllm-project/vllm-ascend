@@ -43,6 +43,21 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 WriteAddresses = tuple[list[int], list[int], list[int]]
 
 
+def _contiguous_page_ranges(local_ids: Sequence[int], remote_ids: Sequence[int]):
+    """Return the lowest page IDs and page count for each run of matching full pages."""
+    local = np.asarray(local_ids, dtype=np.uint64)
+    remote = np.asarray(remote_ids, dtype=np.uint64)
+    local_steps, remote_steps = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
+    joins = (local_steps == remote_steps) & (np.abs(local_steps) == 1)
+    # Adjacent legal steps in opposite directions would revisit a page.
+    turns = joins[1:] & joins[:-1] & (local_steps[1:] != local_steps[:-1])
+    joins[1:] &= ~turns
+    starts = np.concatenate(([0], np.flatnonzero(~joins) + 1))
+    stops = np.concatenate((starts[1:], [local.size]))
+    low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
+    return local[low], remote[low], (stops - starts).astype(np.uint64)
+
+
 class _HiSparsePullThread(MooncakePullRecvingThread):
     def _append_spec_transfer_addresses(
         self,
@@ -84,9 +99,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             return None
 
         pages_to_reorder: dict[int, tuple[int, int, int]] = {}
-        host_src: list[int] = []
-        host_dst: list[int] = []
-        host_lengths: list[int] = []
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         for (local_index, remote_index), entries in host_layers.items():
@@ -97,15 +109,11 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 peer.kv_caches_base_addr[remote_index],
                 remote_metadata,
                 entries,
-                local_dsts=host_src,
-                remote_srcs=host_dst,
-                lengths=host_lengths,
+                local_chunks=src_list,
+                remote_chunks=dst_list,
+                length_chunks=length_list,
                 pages_to_reorder=pages_to_reorder,
             )
-        if host_src:
-            src_list.append(as_uint64_transfer_array(host_src))
-            dst_list.append(as_uint64_transfer_array(host_dst))
-            length_list.append(as_uint64_transfer_array(host_lengths))
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
 
     def _append_host_layer_reads(
@@ -117,9 +125,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         remote_metadata,
         entries,
         *,
-        local_dsts,
-        remote_srcs,
-        lengths,
+        local_chunks,
+        remote_chunks,
+        length_chunks,
         pages_to_reorder,
     ):
         row_bytes, components = self._host_pull_components(
@@ -127,13 +135,40 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         )
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
+        page_bytes = spec.block_size * row_bytes
+        can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
+        local_dsts: list[int] = []
+        remote_srcs: list[int] = []
+        lengths: list[int] = []
         for _, local_blocks, remote_blocks in entries:
+            if can_coalesce:
+                if len(local_blocks) != len(remote_blocks):
+                    raise ValueError("HiSparse Pull requires matching local and remote block counts")
+                if not local_blocks:
+                    continue
+                remote_base, remote_stride, _, _ = components[0]
+                self._append_block_transfer_addresses(
+                    _contiguous_page_ranges(local_blocks, remote_blocks),
+                    local_base,
+                    remote_base,
+                    local_stride,
+                    remote_stride,
+                    page_bytes,
+                    local_chunks,
+                    remote_chunks,
+                    length_chunks,
+                )
+                continue
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
                 if self._append_host_page_reads(
                     local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
                 ):
                     pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2])
+        if lengths:
+            local_chunks.append(as_uint64_transfer_array(local_dsts))
+            remote_chunks.append(as_uint64_transfer_array(remote_srcs))
+            length_chunks.append(as_uint64_transfer_array(lengths))
 
     @staticmethod
     def _append_host_page_reads(
@@ -485,18 +520,12 @@ def _full_push_ranges(
     """Vectorize whole-page descriptors, including descending physical allocations."""
     src_base, src_stride = source
     dst_base, dst_stride = destination
-    local = np.fromiter(local_ids, dtype=np.uint64)
-    remote = np.fromiter(remote_ids, dtype=np.uint64)
     if src_stride == dst_stride == page_bytes:
-        p_step, d_step = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
-        join = (p_step == d_step) & (np.abs(p_step) == 1)
-        join[1:] &= (p_step[1:] == p_step[:-1]) | ~join[:-1]
-        starts = np.concatenate(([0], np.flatnonzero(~join) + 1))
-        stops = np.concatenate((starts[1:], [len(local)]))
-        low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
-        local, remote = local[low], remote[low]
-        sizes = (stops - starts) * page_bytes
+        local, remote, counts = _contiguous_page_ranges(local_ids, remote_ids)
+        sizes = counts * page_bytes
     else:
+        local = np.fromiter(local_ids, dtype=np.uint64)
+        remote = np.fromiter(remote_ids, dtype=np.uint64)
         sizes = np.full(len(local), page_bytes, dtype=np.int64)
     sources = np.uint64(src_base) + local * np.uint64(src_stride)
     destinations = np.uint64(dst_base) + remote * np.uint64(dst_stride)
