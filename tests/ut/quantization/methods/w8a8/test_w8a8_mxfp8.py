@@ -499,6 +499,18 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.addCleanup(mega_moe.stop)
         mega_moe.start()
 
+    @patch("vllm_ascend.quantization.methods.base.get_dynamic_mx_quant_scale_alg", return_value=1)
+    @patch("torch_npu.npu_dynamic_mx_quant")
+    def test_gmm1_input_quantization_uses_forward_scale_alg(self, mock_quant, mock_scale_alg):
+        self.scheme._dynamic_mx_quant_scale_alg = 0
+        hidden_states = torch.empty(4, self.hidden_size, dtype=torch.bfloat16)
+        mock_quant.return_value = (torch.empty_like(hidden_states), torch.empty(4, 2, 2, dtype=torch.uint8))
+
+        self.scheme._quant_hidden_states(hidden_states)
+
+        mock_scale_alg.assert_called_once_with(dst_type=torch.float8_e4m3fn)
+        mock_quant.assert_called_once_with(hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=1)
+
     def test_expert_lists_follow_upstream_eplb_configuration(self):
         for enable_eplb in (False, True):
             expected = enable_eplb

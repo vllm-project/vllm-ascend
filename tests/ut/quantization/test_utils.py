@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch_npu
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, set_current_vllm_config
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import FAKQUANT_CONFIG, W8A8_CONFIG
@@ -49,7 +49,7 @@ class TestDynamicMxQuantScaleAlg(TestBase):
         "vllm_ascend.quantization.utils.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
-    @patch("vllm.config.get_current_vllm_config")
+    @patch("vllm.config.get_current_vllm_config_or_none")
     def test_uses_current_vllm_config_when_config_is_omitted(self, mock_current_config, _mock_profile):
         minimax_config = self._config(None, model_type="minimax_m3")
         mock_current_config.return_value = minimax_config
@@ -72,7 +72,7 @@ class TestDynamicMxQuantScaleAlg(TestBase):
 
         self.assertEqual(get_dynamic_mx_quant_scale_alg(), 1)
 
-    @patch("vllm.config.get_current_vllm_config")
+    @patch("vllm.config.get_current_vllm_config_or_none")
     @patch("vllm.forward_context.get_forward_context")
     @patch("vllm.forward_context.is_forward_context_available", return_value=True)
     @patch(
@@ -92,10 +92,8 @@ class TestDynamicMxQuantScaleAlg(TestBase):
 
         self.assertEqual(get_dynamic_mx_quant_scale_alg(), 1)
 
-    @patch("vllm.config.get_current_vllm_config", return_value=None)
-    @patch("vllm.forward_context.is_forward_context_available", return_value=False)
     @patch("vllm_ascend.quantization.utils.get_current_hardware_profile")
-    def test_fp4_scale_alg_selection(self, mock_profile, _mock_fc, _mock_cfg):
+    def test_fp4_scale_alg_selection(self, mock_profile):
         minimax_cfg = self._config("MiniMaxM3SparseForCausalLM")
         other_cfg = self._config("DeepseekV3ForCausalLM")
 
@@ -104,12 +102,22 @@ class TestDynamicMxQuantScaleAlg(TestBase):
         self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_cfg, dst_type=torch.float8_e4m3fn), 1)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_cfg, dst_type=torch_npu.float4_e2m1fn_x2), 2)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(other_cfg, dst_type=torch_npu.float4_e2m1fn_x2), 0)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2), 0)
 
         mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_cfg, dst_type=torch_npu.float4_e2m1fn_x2), 0)
 
-    @patch("vllm.config.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.utils.logger.warning_once")
+    @patch("vllm.forward_context.is_forward_context_available", return_value=False)
+    @patch(
+        "vllm_ascend.quantization.utils.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_missing_current_config_falls_back_and_warns(self, _mock_profile, _mock_fc, mock_warning):
+        with set_current_vllm_config(None):
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2), 0)
+        mock_warning.assert_called_once()
+
+    @patch("vllm.config.get_current_vllm_config_or_none")
     @patch("vllm.forward_context.get_forward_context")
     @patch("vllm.forward_context.is_forward_context_available", return_value=True)
     @patch(

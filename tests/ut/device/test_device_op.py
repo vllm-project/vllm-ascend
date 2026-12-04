@@ -657,7 +657,7 @@ def test_a5_npu_dynamic_quant_passes_scale_alg_for_mxfp(act_quant_type, arch, ex
     raw_scale = torch.empty(2, 2, dtype=torch.uint8)
     with (
         mock.patch("vllm.forward_context.is_forward_context_available", return_value=False),
-        mock.patch("vllm.config.get_current_vllm_config", return_value=cfg),
+        mock.patch("vllm.config.get_current_vllm_config_or_none", return_value=cfg),
         mock.patch(
             "vllm_ascend.quantization.utils.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),

@@ -365,6 +365,8 @@ class AscendMoEScheme(ABC):
         self,
         hidden_states: torch.Tensor,
         dynamic_scale: torch.Tensor = None,
+        *,
+        scale_alg: int | None = None,
     ) -> torch.Tensor:
         if self.quant_type in [QuantType.W4A16, QuantType.W4A16MXFP]:
             # A16 quantization doesn't need to quant hidden_states
@@ -382,7 +384,6 @@ class AscendMoEScheme(ABC):
         if dynamic_scale is None:
             # When hidden_states haven't been quanted, we need to quant hidden_states.
             if use_mxfp_quant:
-                scale_alg = getattr(self, "_dynamic_mx_quant_scale_alg", None)
                 if scale_alg is None:
                     scale_alg = get_dynamic_mx_quant_scale_alg(dst_type=self.act_quant_type)
                 hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(

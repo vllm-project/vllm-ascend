@@ -397,7 +397,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         input_hidden_states = mlp_compute_input.hidden_states
         requantized_input = mlp_compute_input.dynamic_scale is None
-        hidden_states, pertoken_scale = self._quant_hidden_states(input_hidden_states, mlp_compute_input.dynamic_scale)
+        hidden_states, pertoken_scale = self._quant_hidden_states(
+            input_hidden_states, mlp_compute_input.dynamic_scale, scale_alg=self._dynamic_mx_quant_scale_alg
+        )
         # Dynamic MXFP quantization produces a new FP4 activation tensor. The
         # original BF16 input is no longer consumed by GMM1, so release it
         # before launching GMM1 to avoid inflating the profile-run peak.
@@ -428,7 +430,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
         input_hidden_states = mlp_compute_input.hidden_states
         requantized_input = mlp_compute_input.dynamic_scale is None
-        hidden_states, pertoken_scale = self._quant_hidden_states(input_hidden_states, mlp_compute_input.dynamic_scale)
+        hidden_states, pertoken_scale = self._quant_hidden_states(
+            input_hidden_states, mlp_compute_input.dynamic_scale, scale_alg=self._dynamic_mx_quant_scale_alg
+        )
         # Keep the same input lifetime as the pre-refactor quant_apply_mlp:
         # once local dynamic quantization has produced a separate FP4 tensor,
         # the BF16 source must not overlap with the GMM1 allocation.

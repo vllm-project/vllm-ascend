@@ -78,9 +78,9 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type: torch.dtype | int
             if scale_alg is not None:
                 return _remap_scale_alg_for_dst_type(scale_alg, dst_type)
 
-        from vllm.config import get_current_vllm_config
+        from vllm.config import get_current_vllm_config_or_none
 
-        vllm_config = get_current_vllm_config()
+        vllm_config = get_current_vllm_config_or_none()
         if vllm_config is None:
             logger.warning_once(
                 "Current vllm_config is unavailable when resolving dynamic_mx_quant scale_alg; "
