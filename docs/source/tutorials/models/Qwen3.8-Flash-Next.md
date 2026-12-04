@@ -22,6 +22,8 @@ Qwen3.8-Flash-Next (experimental) was first supported in `vllm-ascend:v0.26.0rc`
 
 See [supported features](../../user_guide/support_matrix/supported_features.md) for feature availability and the [Feature Guide](../../user_guide/feature_guide/index.md) for configuration details.
 
+To shard the QSA cache on a PD prefill worker, set `--decode-context-parallel-size` equal to `--prefill-context-parallel-size`. For example, setting both to `2` shards the cache across the two PCP ranks. Prefill and decode gather the compressed keys before TopK selection and gather the main K/V before attention. Choose a KV cache interleave divisible by the compression ratio. With `--cp-kv-cache-interleave-size 128` and 4:1 compression, each 128-token stripe and its 32 compressed keys share an owner. This DCP path uses request-dependent collectives and runs outside full attention graph capture.
+
 ## 3 Prerequisites
 
 ### 3.1 Model Weight
