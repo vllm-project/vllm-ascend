@@ -1,0 +1,4 @@
+pr: 21518
+entries:
+  - category: performance
+    text: Integrated the DFlash/DSpark `prepare_dflash_inputs` kernel with the Ascend JIT warmup framework, eliminating multi-second host-side Triton recompilation stalls that previously triggered on the first encounter of each tile-width bucket during serving (see #20334); `block_table_stride` is marked `do_not_specialize` so the specialization key stays a closed set; the dynamic tile width is preserved for small-context efficiency; no steady-state performance regression was observed in service-level A/B testing.

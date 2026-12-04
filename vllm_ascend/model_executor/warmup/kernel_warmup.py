@@ -114,6 +114,62 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     return registered
 
 
+def _register_dspark_prepare_inputs_warmup(worker: NPUWorker) -> int:
+    """Late-register the DFlash prepare-inputs kernel for the DSpark drafter.
+
+    The tile width is the only specialization dimension that varies after
+    startup; ``get_warmup_keys`` expands it over all power-of-two buckets up to
+    ``_MAX_CONTEXT_BLOCK_SIZE``, so no width is compiled for the first time
+    during serving (see #20334). The block-table stride is
+    ``do_not_specialize``d on the kernel and therefore not part of the key.
+    """
+    runner = worker.model_runner
+    if not hasattr(runner, "jit_warmup_registry"):
+        return 0
+
+    speculator = getattr(runner, "speculator", None)
+    if speculator is None or not hasattr(speculator, "attn_groups"):
+        return 0
+
+    spec_config = getattr(runner, "speculative_config", None)
+    if spec_config is None:
+        return 0
+
+    # Kimi-K3-style DSpark: one query per speculative step plus the anchor.
+    num_speculative_steps = int(getattr(spec_config, "num_speculative_tokens", 3))
+    num_query_per_req = num_speculative_steps + 1
+
+    from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import (
+        register_dflash_prepare_inputs_warmup,
+    )
+
+    registered = 0
+    with runner.jit_warmup_registry.activate():
+        # All draft groups share the same prepare-inputs kernel; register once.
+        # Per-group cp/kv parameters would add per-group keys; the current
+        # DSpark path keeps them uniform across draft groups.
+        try:
+            registered += int(
+                register_dflash_prepare_inputs_warmup(
+                    block_size=runner.input_batch.block_size,
+                    cp_size=int(getattr(spec_config, "cp_size", 1)),
+                    cp_interleave=int(getattr(spec_config, "cp_interleave", 1)),
+                    parallel_drafting_token_id=int(getattr(spec_config, "parallel_drafting_token_id", 151669)),
+                    num_query_per_req=num_query_per_req,
+                    num_speculative_steps=num_speculative_steps,
+                    max_num_reqs=runner.input_batch.max_num_reqs,
+                    max_num_tokens=runner.input_batch.max_num_tokens,
+                    max_model_len=runner.input_batch.max_model_len,
+                    sample_from_anchor=False,
+                    kv_cache_block_size=runner.input_batch.block_size,
+                )
+            )
+        except (AttributeError, TypeError):
+            # Configuration not yet final for this drafter; skip registration.
+            return 0
+    return registered
+
+
 def _register_dcp_warmup(worker: NPUWorker) -> None:
     """Bind target and draft attention owners after their group/layout setup."""
     from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
@@ -208,11 +264,15 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
     _register_dcp_warmup(worker)
     dspark_registered = _register_dspark_swa_indices_warmup(worker)
+    dflash_registered = _register_dspark_prepare_inputs_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or dflash_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: "
+            "%d dspark group(s), %d dflash prepare-inputs group(s), "
+            "%d non-Ascend registration(s) pruned.",
             dspark_registered,
+            dflash_registered,
             pruned,
         )
 
