@@ -25,9 +25,11 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_guard.dump import (
     REQUEST_FINISHED_AT_DUMP_KEY,
     KvCacheReader,
+    group0_pages,
     kv_dump_wave_dirname,
     parse_dump_arm_wave,
     request_manager_blocks,
+    write_kv_dump_request_info,
     write_kv_dump_skipped,
 )
 from vllm_ascend.observability.runtime_guard.rank_gate import (
@@ -43,6 +45,9 @@ logger = init_logger_ascend(__name__)
 # Cross-drain memory for dump arms (bounded; eviction only loses protection
 # for very old arms — refunds land in the same drain or the next one).
 _SETTLED_DUMP_ARMS_MAX = 1024
+# Heavy-save fallback: when the ActionQueue stays full, split a batch into
+# chunks of this many shards so at most one chunk is lost, not the whole batch.
+_DUMP_SAVE_CHUNK_SHARDS = 32
 
 
 def _settle_dump_arm(proc: Any, arm_id: str) -> None:
@@ -125,11 +130,12 @@ class RuntimeGuardDumpMixin:
 
         One arm = one ``try_consume`` at ``DumpKvAction.prepare`` time (all jobs
         of an arm share ``arm_id``). Used when jobs are discarded before drain
-        (hot-disable / bus failure) so no dump directory was created. Once drain
-        creates the dump tree (or a skip marker), ``_run_kv_dumps`` keeps the
-        consume even if D2H fails. Quota lives on the arming rank (action
-        leader = last-PP TP0), so other ranks must not refund. Also releases
-        ``dump_jobs`` pins for dropped reqs.
+        (hot-disable / bus failure) so no dump directory was created. Once a
+        drain produces at least one KV snapshot (or a partial D2H),
+        ``_run_kv_dumps`` keeps the consume; a drain that only creates the dump
+        tree or a skip marker (``produced == 0``) refunds the unit. Quota lives
+        on the arming rank (action leader = last-PP TP0), so other ranks must
+        not refund. Also releases ``dump_jobs`` pins for dropped reqs.
         """
         from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
@@ -345,8 +351,8 @@ class RuntimeGuardDumpMixin:
                     # Queue full: degrade to bounded chunks so at most a chunk
                     # is lost instead of the whole batch.
                     queued_any = False
-                    for i in range(0, len(shards), 32):
-                        chunk = shards[i : i + 32]
+                    for i in range(0, len(shards), _DUMP_SAVE_CHUNK_SHARDS):
+                        chunk = shards[i : i + _DUMP_SAVE_CHUNK_SHARDS]
                         if submit(lambda c=chunk, f=_flush: f(c)):
                             queued_any = True
                         else:
@@ -418,6 +424,53 @@ class RuntimeGuardDumpMixin:
                     continue
                 arms[arm_id]["ok"] = True
                 _settle_dump_arm(self, arm_id)
+                if is_tp0:
+                    # Drain-side request_info write: the local manual fire path
+                    # (_maybe_fire_manual_local) bypasses dump_kv action commit,
+                    # so manual dumps never produced request_info.json. Write it
+                    # from the copy-time-verified rows the shards were actually
+                    # dumped from (TP0 only, synchronous like the skip markers).
+                    # Skip when the arm-time commit already produced its richer
+                    # copy (queue/bcast paths) so it is not clobbered.
+                    if not (out_dir.parent / "request_info.json").exists():
+                        try:
+                            rc = self.runtime_config
+                            save_sensitive = bool(rc.report_save_sensitive_info())
+                            decode_ids = bool(rc.report_decode_token_ids())
+                            max_prompt_ids = int(rc.report_max_prompt_token_ids())
+                            max_output_ids = int(rc.report_max_output_token_ids())
+                            # Match the arm-time writer and the .pt shards:
+                            # block_ids are group-0 kernel pages (the manager
+                            # row expanded by blocks_per_kv_block), not
+                            # scheduler ids, or offline alignment mixes the
+                            # two id spaces when R > 1.
+                            pages = group0_pages(self.runner, rows)
+                            write_kv_dump_request_info(
+                                dump_root,
+                                req_id=req_id,
+                                incident_type=incident_type,
+                                detail={
+                                    **(job.get("detail") or {}),
+                                    "block_ids": pages,
+                                },
+                                rank_tag=rank_tag,
+                                wave=wave_i,
+                                block_ids=(pages if rows else None),
+                                manager_block_ids_by_group=rows,
+                                dump_block_table_wave=table_wave,
+                                dump_block_table_end_wave=table_end_wave,
+                                save_sensitive_info=save_sensitive,
+                                decode_token_ids=decode_ids,
+                                max_prompt_token_ids=max_prompt_ids,
+                                max_output_token_ids=max_output_ids,
+                                request_finished_at_dump=finished_at,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "[runtime_guard dump_kv] request_info write failed req_id=%s wave=%s",
+                                req_id,
+                                wave_i,
+                            )
                 logger.info(
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",

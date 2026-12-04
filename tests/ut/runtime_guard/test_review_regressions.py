@@ -1310,7 +1310,13 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_field
     )
     proc = SimpleNamespace(
         runner=runner,
-        runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path / "kv_cache")),
+        runtime_config=SimpleNamespace(
+            dump_root=lambda: str(tmp_path / "kv_cache"),
+            report_save_sensitive_info=lambda: False,
+            report_decode_token_ids=lambda: True,
+            report_max_prompt_token_ids=lambda: 100000,
+            report_max_output_token_ids=lambda: 100000,
+        ),
         action_executor=SimpleNamespace(
             _kv_reader=KvCacheReader(runner),
             submit_heavy=None,
@@ -1896,7 +1902,13 @@ def test_v19f_multi_job_arm_refunds_when_no_kv_snapshots(tmp_path: Path, monkeyp
         runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
         proc = SimpleNamespace(
             runner=runner,
-            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            runtime_config=SimpleNamespace(
+                dump_root=lambda: str(tmp_path),
+                report_save_sensitive_info=lambda: False,
+                report_decode_token_ids=lambda: True,
+                report_max_prompt_token_ids=lambda: 100000,
+                report_max_output_token_ids=lambda: 100000,
+            ),
             action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
             quota=quota,
         )
@@ -1945,7 +1957,13 @@ def test_v19g_split_drain_arm_refunds_only_once(tmp_path: Path):
         runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
         proc = SimpleNamespace(
             runner=runner,
-            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            runtime_config=SimpleNamespace(
+                dump_root=lambda: str(tmp_path),
+                report_save_sensitive_info=lambda: False,
+                report_decode_token_ids=lambda: True,
+                report_max_prompt_token_ids=lambda: 100000,
+                report_max_output_token_ids=lambda: 100000,
+            ),
             action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
             quota=quota,
             _settled_dump_arms=set(),
@@ -1982,7 +2000,13 @@ def test_v19f2_multi_job_arm_refunds_once_when_no_dump_tree(tmp_path: Path):
         runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
         proc = SimpleNamespace(
             runner=runner,
-            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            runtime_config=SimpleNamespace(
+                dump_root=lambda: str(tmp_path),
+                report_save_sensitive_info=lambda: False,
+                report_decode_token_ids=lambda: True,
+                report_max_prompt_token_ids=lambda: 100000,
+                report_max_output_token_ids=lambda: 100000,
+            ),
             action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
             quota=quota,
         )
@@ -2873,3 +2897,88 @@ def test_v30d_refresh_skips_unchanged_config_version():
     det.refresh_from_config()
     assert det.enabled is False
     assert det._applied_config_version == 2.0
+
+
+# ------------------------------------------- V31a (AI review F002)
+
+
+def test_v31a_derive_blocks_per_kv_block_resolves_attn_alias_layers():
+    """.attn-wrapped layer names must hit the per-layer KV spec.
+
+    A heterogeneous group keys ``kv_cache_specs`` by config layer names; the
+    forward-context name (``...self_attn.attn``) missed the lookup and fell
+    back to the group spec, which cannot answer ``num_states`` — the dump
+    then degraded to R=1 with ``expansion_unknown`` and kept
+    manager-granularity pages for compressed/C8 layouts.
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _derive_blocks_per_kv_block
+
+    layer_spec = SimpleNamespace(num_states=256, block_size=128)
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    layer_names=["model.layers.0.self_attn"],
+                    kv_cache_spec=SimpleNamespace(kv_cache_specs={"model.layers.0.self_attn": layer_spec}),
+                )
+            ]
+        ),
+        kernel_block_sizes=[128],
+    )
+    assert _derive_blocks_per_kv_block(runner, 0, "model.layers.0.self_attn") == (2, False)
+    assert _derive_blocks_per_kv_block(runner, 0, "model.layers.0.self_attn.attn") == (2, False)
+
+
+# ------------------------------------------- V31b (AI review F001)
+
+
+def test_v31b_drain_request_info_block_ids_match_shard_kernel_pages(tmp_path: Path):
+    """Drain-written request_info.block_ids must be kernel pages like the .pt.
+
+    The local manual fire path froze the manager (scheduler) row into
+    ``block_ids``; with ``blocks_per_kv_block > 1`` the shards record
+    physical pages while request_info recorded scheduler ids, so offline
+    alignment selected the wrong page range.
+    """
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    cache = torch.randn(2, 4, 1, 8)
+    runner = SimpleNamespace(
+        kv_caches={"L0": cache},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["L0"])],
+        ),
+        requests={"r1": SimpleNamespace(block_ids=([0],))},
+        # Manager row [0] expands to kernel pages [0, 1].
+        block_tables=SimpleNamespace(blocks_per_kv_block=[2]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
+        tp_rank=0,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    proc = SimpleNamespace(
+        runner=runner,
+        runtime_config=SimpleNamespace(
+            dump_root=lambda: str(tmp_path / "kv_cache"),
+            report_save_sensitive_info=lambda: False,
+            report_decode_token_ids=lambda: True,
+            report_max_prompt_token_ids=lambda: 100000,
+            report_max_output_token_ids=lambda: 100000,
+        ),
+        action_executor=SimpleNamespace(_kv_reader=KvCacheReader(runner), submit_heavy=None),
+        quota=MagicMock(),
+        wave_tracker=SimpleNamespace(current_wave=lambda: 2),
+    )
+    # Local manual fire: no arm-time commit, rows resolved from live state.
+    RuntimeGuardProcessor._run_kv_dumps(proc, [{"req_id": "r1", "incident_type": "manual_trigger"}])
+    wave_dir = tmp_path / "kv_cache" / "manual_trigger" / "r1" / "wave_unknown"
+    shard = torch.load(next(wave_dir.rglob("*.pt")), weights_only=True)
+    info = json.loads((wave_dir / "request_info.json").read_text(encoding="utf-8"))
+    assert shard["block_ids"] == [0, 1]
+    assert info["block_ids"] == shard["block_ids"]
+    assert info["detail"]["block_ids"] == shard["block_ids"]
+    assert info["manager_block_ids_by_group"] == [[0]]
