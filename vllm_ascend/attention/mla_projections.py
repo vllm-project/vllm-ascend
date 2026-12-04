@@ -49,16 +49,18 @@ class MLAProjectionMixin:
 
     def __getattr__(self, name: str) -> Any:
         keys = self.__dict__.get("_projection_keys")
-        if keys is None or name not in keys:
-            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
-        try:
-            return self.projections[keys[name]]
-        except KeyError:
-            return None
+        if keys is not None and name in keys:
+            try:
+                return self.projections[keys[name]]
+            except KeyError:
+                return None
+        if hasattr(super(), "__getattr__"):
+            return super().__getattr__(name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def __setattr__(self, name: str, value: Any) -> None:
         keys = self.__dict__.get("_projection_keys")
         if keys is not None and name in keys:
             self.projections[keys[name]] = value
         else:
-            object.__setattr__(self, name, value)
+            super().__setattr__(name, value)
