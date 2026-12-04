@@ -254,12 +254,7 @@ class FlashDFlySpeculator(DraftModelSpeculator):
         self._prepare_query_reference(inputs, num_reqs, padded_batch)
 
     def _prepare_query_reference(self, inputs, num_reqs, padded_batch):
-        """Torch adaptation of upstream HYV4 DFly's input preparation reference.
-
-        Source: vLLM 4fd24951, common/dfly_inputs.py and its preparation tests.
-        Preparation stays eager on NPU; the installed vLLM 0.33 lacks that
-        upstream module. Greedy drafting needs no copied sampling distribution.
-        """
+        """Prepare a greedy C8 draft block when fused preparation is unavailable."""
         width = self.num_query_per_req
         count = padded_batch * width
         ids = self.input_buffers.input_ids[:count].view(padded_batch, width)

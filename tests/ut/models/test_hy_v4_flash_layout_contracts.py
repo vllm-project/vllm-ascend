@@ -10,9 +10,9 @@ import torch
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash import attention, attention_decode, c8_attention
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
+from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
 from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
-from vllm_ascend.models.hy_v4_flash.fia_lengths import PackedC8KV
-from vllm_ascend.models.hy_v4_flash.rope_layout import pack_rope_inputs
+from vllm_ascend.models.hy_v4_flash.rope import pack_rope_inputs
 
 
 @pytest.mark.parametrize("layout", ["dense", "packed"])
@@ -37,7 +37,7 @@ def test_native_fia_adapter_accepts_shared_compaction_layout(layout):
 
 def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypatch):
     from vllm_ascend.models.hy_v4_flash import attention_ops
-    from vllm_ascend.models.hy_v4_flash.fia_lengths import FIALengthProvider
+    from vllm_ascend.models.hy_v4_flash.attention_metadata import FIALengthProvider
 
     tensor = torch.zeros(1, 2, 576, dtype=torch.bfloat16)
 

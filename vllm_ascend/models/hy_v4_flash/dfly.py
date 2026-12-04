@@ -9,13 +9,9 @@ import torch_npu
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import (
-    MergedColumnParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.models.hy_v4.nvidia.dfly import HYV4DFlyForCausalLM, HYV4DFlyFusion, HYV4DFlyHiddenCorrection
 from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -32,7 +28,7 @@ from .dfly_ops import compact_draft_c8_rows, dual_rms_concat, gated_residual, ro
 
 logger = init_logger_ascend(__name__)
 
-CHECKPOINT_PREFIX = "model.dfly_layers."
+CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
 MODEL_PREFIX = "dfly"
 FP8 = torch.float8_e4m3fn
 # Bound the temporary gathered KV and FP32 value tensors for wide draft graphs.
@@ -227,33 +223,13 @@ class DFlyLayer(HYV4DecoderLayer):
         )
 
 
-class DFlyFusion(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        hidden = config.hidden_size
-        self.enorm = RMSNorm(hidden, config.rms_norm_eps)
-        self.hnorm = RMSNorm(hidden, config.rms_norm_eps)
-        self.eh_proj = ReplicatedLinear(2 * hidden, hidden, bias=False, prefix=f"{MODEL_PREFIX}.mtp_fusion.eh_proj")
-        self.gate = nn.Parameter(torch.empty(hidden), requires_grad=False)
-
+class DFlyFusion(HYV4DFlyFusion):
     def forward(self, anchor, hidden):
         fused, _ = self.eh_proj(dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
         return gated_residual(anchor, fused, self.gate)
 
 
-class DFlyHiddenCorrection(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        hidden = config.hidden_size
-        width = config.hidden_correction_intermediate_size
-        prefix = f"{MODEL_PREFIX}.hidden_correction"
-        self.hidden_norm = RMSNorm(hidden, config.rms_norm_eps)
-        self.embed_norm = RMSNorm(hidden, config.rms_norm_eps)
-        self.gate_up_proj = MergedColumnParallelLinear(
-            2 * hidden, [width, width], bias=False, prefix=f"{prefix}.gate_up_proj"
-        )
-        self.down_proj = RowParallelLinear(width, hidden, bias=False, prefix=f"{prefix}.down_proj")
-
+class DFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
     def forward(self, hidden, previous_embed):
         combined = dual_rms_concat(hidden, previous_embed, self.hidden_norm, self.embed_norm)
         gate_up, _ = self.gate_up_proj(combined)
@@ -276,8 +252,8 @@ class FlashDFlyDraft(nn.Module):
         self.layers = nn.ModuleList(DFlyLayer(vllm_config, config, i) for i in range(config.num_hidden_layers))
         logger.info("HYV4 DFly always uses residual AddRMSNorm for %d layers and final norm", len(self.layers))
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.mtp_fusion = DFlyFusion(config)
-        self.hidden_correction = DFlyHiddenCorrection(config)
+        self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion")
+        self.hidden_correction = DFlyHiddenCorrection(config, prefix=f"{MODEL_PREFIX}.hidden_correction")
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
         transfer = vllm_config.kv_transfer_config
@@ -294,7 +270,7 @@ class FlashDFlyDraft(nn.Module):
 
     @staticmethod
     def is_unused_checkpoint_weight(name):
-        return not name.startswith(CHECKPOINT_PREFIX) or name.startswith(f"{CHECKPOINT_PREFIX}confidence_head.")
+        return HYV4DFlyForCausalLM.is_unused_checkpoint_weight(name)
 
     def _materialize_mlp(self, width):
         if width < 1 or width % get_tensor_model_parallel_world_size():

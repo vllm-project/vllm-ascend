@@ -3,8 +3,6 @@
 """Ascend MLA and IndexPool with cache pages owned by the vLLM scheduler."""
 
 import os
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import ClassVar
 
 import torch
@@ -52,10 +50,15 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
 
-from . import ops as triton_ops
+from . import attention_ops as triton_ops
 from .attention_decode import DecodeAttentionMixin
 from .attention_eager import EagerAttentionMixin
-from .attention_metadata import FlashAttentionMetadata, get_flash_attention_metadata
+from .attention_metadata import (
+    FIALengthProvider,
+    FlashAttentionMetadata,
+    flash_request_fields,
+    get_flash_attention_metadata,
+)
 from .attention_ops import (
     ACL_FORMAT_ND,
     BF16_QUERY_PROJECTION_LAYER,
@@ -69,6 +72,7 @@ from .attention_ops import (
     native_rms_norm,
     uses_decode_fusions,
 )
+from .cache import supports_paged_cache_copy
 from .cache_config import PACKED_CACHE_FORMAT
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
 from .index_pool import FlashIndexPool as FlashIndexPool
@@ -76,41 +80,6 @@ from .index_pool import FlashIndexPool as FlashIndexPool
 logger = init_logger_ascend(__name__)
 
 MAX_NATIVE_PREFILL_ROTARY_ROWS = 16384
-
-
-_metadata_batch_fields: ContextVar[dict | None] = ContextVar("hy4_metadata_batch_fields", default=None)
-
-
-@contextmanager
-def flash_metadata_batch():
-    """Share immutable request fields only during one synchronous metadata build.
-
-    Cache groups retain independent metadata objects and device/cache views.
-    Retained tensor references prevent identity reuse; resetting in finally
-    prevents reuse across requests, batches, capture, failures, or workers.
-    """
-    token = _metadata_batch_fields.set({})
-    try:
-        yield
-    finally:
-        _metadata_batch_fields.reset(token)
-
-
-def _flash_request_fields(meta, precise_decode):
-    is_prefilling = getattr(meta, "is_prefilling", None)
-    sources = (meta.query_start_loc_cpu, meta.seq_lens_cpu, is_prefilling)
-    cache = _metadata_batch_fields.get()
-    key = (meta.num_reqs, precise_decode, *(id(source) for source in sources))
-    if cache is not None and key in cache:
-        return cache[key][1]
-    query_starts = tuple(meta.query_start_loc_cpu[: meta.num_reqs + 1].tolist())
-    seq_lens = tuple(meta.seq_lens_cpu[: meta.num_reqs].tolist())
-    prefill_reqs = tuple(is_prefilling[: meta.num_reqs].tolist()) if is_prefilling is not None else ()
-    precise_decode_reqs = tuple(not prefill for prefill in prefill_reqs) if precise_decode else ()
-    fields = (query_starts, seq_lens, precise_decode_reqs, prefill_reqs)
-    if cache is not None:
-        cache[key] = (sources, fields)
-    return fields
 
 
 class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
@@ -122,7 +91,7 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         meta = common_attn_metadata
-        query_starts, seq_lens, precise_decode_reqs, prefill_reqs = _flash_request_fields(meta, self.precise_decode)
+        query_starts, seq_lens, precise_decode_reqs, prefill_reqs = flash_request_fields(meta, self.precise_decode)
         return FlashAttentionMetadata(
             query_starts,
             seq_lens,
@@ -326,7 +295,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         )
         self._mrope_channel_bits = None
         if self.use_eager_prefill_rotary and HAS_TRITON and getattr(self.rotary_emb, "mrope_interleaved", False):
-            from .prefill_ops.fusions import mrope_channel_bits
+            from .rope import mrope_channel_bits
 
             self._mrope_channel_bits = mrope_channel_bits(self.rotary_emb.mrope_section)
         self.indexer = (
@@ -498,7 +467,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                         and rotary_cache.shape[-1] == 64
                         and positions.dtype == torch.int64
                     ):
-                        from .prefill_ops.fusions import gather_mrope_factors
+                        from .rope import gather_mrope_factors
 
                         cos, sin = gather_mrope_factors(rotary_cache, positions, self._mrope_channel_bits)
                     else:
@@ -630,7 +599,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
             and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
         ):
-            from .prefill_ops.fusions import pack_attention_projections
+            from .prefill_ops import pack_attention_projections
 
             q_nope, q_pe, kv_c, k_pe = pack_attention_projections(q, kv, self.rope_dim)
         else:
@@ -810,7 +779,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 and keys.shape == (num_tokens, INDEX_DIM)
                 and 512 <= num_tokens <= 4096
             ):
-                from .prefill_ops.indexer import token_key_norm_inverse
+                from .indexer_prefill import token_key_norm_inverse
 
                 index_norm = (norm.weight, token_key_norm_inverse(keys, norm.eps))
             else:
@@ -907,8 +876,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             and self.use_fp8_cache
             and 0 <= first_token < end_token <= table.numel() * block_size
         ):
-            from .prefill_ops.cache import supports_paged_cache_copy
-            from .prefill_ops.indexer import read_index_history
+            from .indexer_prefill import read_index_history
 
             if supports_paged_cache_copy(cache, table, block_size):
                 return read_index_history(
@@ -970,14 +938,12 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 for _, first, past, new, count in segments
             )
         ):
-            from .prefill_ops.cache import supports_paged_cache_copy
-
             assemble = supports_paged_cache_copy(cache, meta.block_table[segments[0][0]], block_size)
         else:
             assemble = False
 
         if assemble:
-            from .prefill_ops.indexer import assemble_index_pool_groups
+            from .indexer_prefill import assemble_index_pool_groups
 
             raw, group_map, history_positions = assemble_index_pool_groups(
                 cache,
@@ -1178,8 +1144,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self._attend_decoded(query, selected, kv_selected, wv, out)
 
     def _fia_length_provider(self, selected, token_start, graph_queries=None):
-        from .fia_lengths import FIALengthProvider
-
         return FIALengthProvider(
             self.layer_name,
             token_start,

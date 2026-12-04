@@ -596,7 +596,7 @@ def merge_group_rows(groups, sentinel, offsets, tail, ratio, *, consume_groups=F
     if use_float_sort:
         # Legal LI group IDs are below sentinel and remain exact in FP32.
         if HAS_TRITON and groups.is_contiguous():
-            from .prefill_ops.indexer import mask_group_ids
+            from .indexer_prefill import mask_group_ids
 
             sortable = mask_group_ids(groups, sentinel, torch.float32)
         else:
@@ -608,7 +608,7 @@ def merge_group_rows(groups, sentinel, offsets, tail, ratio, *, consume_groups=F
     else:
         ordered = groups.masked_fill(groups < 0, sentinel).sort(dim=-1).values
     if use_fused:
-        from .prefill_ops.indexer import expand_sorted_group_ids
+        from .indexer_prefill import expand_sorted_group_ids
 
         return expand_sorted_group_ids(ordered, sentinel, tail)
     history = expand_blocks(ordered.to(groups.dtype), offsets, ratio)
@@ -683,7 +683,7 @@ def prepare_tail(positions):
         and positions.is_contiguous()
         and positions.dtype in (torch.int32, torch.int64)
     ):
-        from .prefill_ops.indexer import build_li_tail
+        from .indexer_prefill import build_li_tail
 
         return build_li_tail(positions)
     stream = torch.npu.current_stream(positions.device)

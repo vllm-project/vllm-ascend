@@ -397,7 +397,7 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
 def test_pack_prefill_attention_projections_with_tp1_heads(heads):
     if not c8_attention.HAS_TRITON or not c8_attention.is_950():
         pytest.skip("requires Ascend 950 Triton")
-    from vllm_ascend.models.hy_v4_flash.prefill_ops.fusions import pack_attention_projections
+    from vllm_ascend.models.hy_v4_flash.prefill_ops import pack_attention_projections
 
     generator = torch.Generator().manual_seed(27)
     rows = 515

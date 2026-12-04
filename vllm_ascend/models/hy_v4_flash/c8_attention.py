@@ -141,7 +141,7 @@ C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
     if HAS_TRITON and 0 < num_pages <= block_table.numel():
-        from .prefill_ops.cache import copy_paged_cache_lanes, supports_paged_cache_copy
+        from .cache import copy_paged_cache_lanes, supports_paged_cache_copy
 
         if supports_paged_cache_copy(cache, block_table, block_size):
             packed = copy_paged_cache_lanes(cache, block_table, num_pages * block_size, 0, C8_ROW_BYTES)

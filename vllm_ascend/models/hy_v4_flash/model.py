@@ -220,7 +220,6 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
 
 class AscendHYV4FlashModel(HYV4FlashModel):
     decoder_layer_cls = AscendHYV4FlashDecoderLayer
-    hc_head_cls = FlashHCHeadLayer
     engram_cls = FlashEngram
     engram_hash_cls = FlashNgramHashState
 

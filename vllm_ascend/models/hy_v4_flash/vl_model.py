@@ -28,10 +28,6 @@ from .model import AscendHYV4FlashForCausalLM, validate_runtime
 )
 class HYV4FlashVLForConditionalGeneration(UpstreamFlashVL):
     supports_pp = True
-    packed_modules_mapping = {
-        **AscendHYV4FlashForCausalLM.packed_modules_mapping,
-        "qkv": ["q_proj", "k_proj", "v_proj"],
-    }
     # Apply the same indexer rename to checkpoint tensors and the FP8 exclusions.
     hf_to_vllm_mapper = UpstreamFlashVL.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_substr={".compressed_indexer.": ".indexer."},

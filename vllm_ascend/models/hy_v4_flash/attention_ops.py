@@ -10,7 +10,13 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
 
+from .attention_metadata import PackedC8KV
+from .cache import gather_c8_qk as gather_c8_qk
+from .cache import gather_c8_rows as gather_c8_rows
+from .cache import write_c8_rows as write_c8_rows
 from .config import uses_prefill_ops
+from .indexer import copy_pool_keys as copy_pool_keys
+from .indexer import encode_indexpool_fp8 as encode_indexpool_fp8
 
 ACL_FORMAT_ND = 2
 BF16_QUERY_PROJECTION_LAYER = 1
@@ -285,7 +291,6 @@ def native_rms_norm(value, norm):
 def _fia_kv_inputs(query, selected, kv):
     """Adapt legacy and stable-packed C8 layouts to the original FIA ABI."""
     from .cache import compact_kv_rows
-    from .fia_lengths import PackedC8KV
 
     if isinstance(kv, PackedC8KV):
         keys = kv.values.to(query.dtype)
@@ -369,7 +374,6 @@ def _reference_mla_context(
     query, selected, kv, sink, scale, *, length_provider, metadata, scores=None, query_fp32=None
 ):
     """CPU reference only; the NPU runtime uses CANN FIA."""
-    from .fia_lengths import PackedC8KV
 
     invalid_mask = None
     if isinstance(kv, PackedC8KV):
@@ -398,7 +402,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
     """Map HY4's even/odd input to CANN half layout and retain its output order."""
     layout = None
     if fuse_layout:
-        from .rope_layout import pack_rope_inputs
+        from .rope import pack_rope_inputs
 
         layout = pack_rope_inputs(even, odd, cos, sin)
     if layout is None:

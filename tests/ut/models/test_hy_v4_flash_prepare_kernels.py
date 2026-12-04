@@ -11,7 +11,7 @@ from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
 from vllm_ascend.models.hy_v4_flash import dfly_ops as dfly_ops
 from vllm_ascend.models.hy_v4_flash import dfly_speculator
-from vllm_ascend.models.hy_v4_flash.fia_lengths import PackedC8KV
+from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
 
 pytestmark = pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter")
 
