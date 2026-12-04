@@ -479,19 +479,11 @@ def _supports_dense_norm_quant(layer, hidden_states):
         return False
     projection = layer.mlp.gate_up_proj
     adapter = getattr(projection, "quant_method", None)
-    scheme = getattr(adapter, "quant_method", None)
     return (
         type(projection) in (MergedColumnParallelLinear, AscendMergedColumnParallelLinear)
         and type(adapter) is AscendLinearMethod
-        and type(scheme) is AscendW8A8DynamicLinearMethod
-        and scheme.act_quant_type == torch.int8
-        and not getattr(projection, "requires_unquantized_input", False)
-        and getattr(projection, "custom_op", None) is None
-        and not layer.use_sequence_parallel_moe
         and hidden_states.dtype == torch.bfloat16
         and isinstance(layer.post_attention_layernorm, AscendRMSNorm)
-        and enable_custom_op()
-        and get_current_hardware_profile().supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
     )
 
 
@@ -542,8 +534,7 @@ def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, l
 
     # Fully Connected
     if (
-        hidden_states.ndim == 2
-        and hidden_states.dtype == torch.bfloat16
+        hidden_states.dtype == torch.bfloat16
         and residual.dtype == hidden_states.dtype
         and hidden_states.shape == residual.shape
         and hidden_states.is_contiguous()
