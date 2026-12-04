@@ -537,16 +537,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
     ):
-        if getattr(self.out_proj, "pcp_group", None) is not None:
-            out = torch.empty_like(hidden_states)
-            torch.ops.vllm.recurrent_pcp_forward_with_output(hidden_states, out, self.prefix)
-        else:
-            out = self._forward_projections(hidden_states)
+        pcp_group = getattr(self.out_proj, "pcp_group", None)
+        if pcp_group is not None:
+            hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
+        out = self._forward_projections(hidden_states)
         if output is not None:
             output[: out.shape[0]] = out
         return out
 
-    def _forward_projections(self, hidden_states: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
+    def _forward_projections(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """
         Forward pass with three parts:
         1. Input projection

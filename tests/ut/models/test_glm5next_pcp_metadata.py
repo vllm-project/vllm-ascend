@@ -15,11 +15,11 @@ from vllm_ascend.models.glm5next.recoverssm_metadata import (
     Glm5NextRecoverSSMMetadataBuilder,
 )
 from vllm_ascend.ops import recurrent_pcp
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPGLMMetadataBuilderMixin, PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
-def _make_permutation_builder(builder_cls=PCPRecurrentMetadataBuilderMixin):
+def _make_permutation_builder(builder_cls=PCPGLMMetadataBuilderMixin):
     builder = builder_cls.__new__(builder_cls)
     builder.pcp_size = 2
     builder._is_pcp_decode_sharded = True
@@ -74,17 +74,31 @@ def test_glm_metadata_refreshes_capture_indices_without_mutating_pcp(
     assert live_context.padded_gather_idx is source
 
 
-@pytest.mark.parametrize("invalid", ["missing-layout", "empty-local"])
+@pytest.mark.parametrize("invalid", ["missing-layout", "short-layout", "long-layout", "empty-local"])
 def test_glm_metadata_rejects_invalid_permutations(invalid, monkeypatch):
     monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = _make_permutation_builder()
     context = _make_permutation_context(2, 4)
     if invalid == "missing-layout":
         context.global_batch.is_dummy = False
+    elif invalid in ("short-layout", "long-layout"):
+        context.global_batch.is_dummy = False
+        count = 3 if invalid == "short-layout" else 5
+        context = replace(context, padded_gather_idx=torch.arange(count))
     else:
         context = replace(context, local_num_tokens=0)
     with pytest.raises(ValueError, match="Recurrent PCP"):
         builder._attach_pcp(SimpleNamespace(pcp_context=context), context)
+
+
+def test_local_selection_builder_does_not_stage_packed_output(monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    builder = _make_permutation_builder(PCPRecurrentMetadataBuilderMixin)
+    del builder._pcp_gather_indices
+    context = replace(_make_permutation_context(2, 4), padded_gather_idx=torch.tensor([0, 2, 1]))
+    metadata = builder._attach_pcp(SimpleNamespace(), context)
+    assert metadata.pcp_local_idx.tolist() == [0, 1]
+    assert not hasattr(metadata, "pcp_output_indices")
 
 
 @pytest.mark.parametrize(

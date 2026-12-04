@@ -4,8 +4,8 @@
 
 from copy import copy
 
+import torch
 from vllm.distributed import divide, get_pcp_group, get_tp_group
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import BlockQuantScaleParameter
@@ -115,12 +115,16 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
 
     def _zero_legacy_padding(self, param) -> None:
         # The v0.34.0 merged loader leaves padding to its caller.
-        if self._legacy_padding_size and param is self.weight:
+        if self._legacy_padding_size and (param is self.weight or param is self.bias):
             param.data[-self._legacy_padding_size :].zero_()
 
 
 class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
-    """A merged projection with selected checkpoint shards replicated on every rank."""
+    """Replicate selected checkpoint shards across the effective projection group.
+
+    Sharded FP8 checkpoint tensors use rank-aligned blocks, or a single
+    output scale shared by all ranks when ``replicate_small_block_scales`` is enabled.
+    """
 
     tp_rank: int
 
@@ -140,6 +144,8 @@ class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
         for shard_id in self.replicated_shard_ids:
             output_sizes[shard_id] *= tp_size
         super().__init__(input_size, output_sizes, **kwargs)
+        if tp_size != self.tp_size:
+            raise ValueError(f"Replicated shard TP size {tp_size} does not match projection group size {self.tp_size}")
 
     def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
         self._load_replicated_shard(super().weight_loader, param, loaded_weight, loaded_shard_id)
@@ -148,15 +154,19 @@ class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
         self._load_replicated_shard(super().weight_loader_v2, param, loaded_weight, loaded_shard_id)
 
     def _load_replicated_shard(self, loader, param, loaded_weight, shard_id) -> None:
-        # A quantization block may span several rank-local weight shards.
-        replicate_block_scale = (
-            self.replicate_small_block_scales
-            and isinstance(param, BlockQuantScaleParameter)
-            and loaded_weight.shape[param.output_dim] < self.tp_size
-        )
-        if shard_id not in self.replicated_shard_ids and not replicate_block_scale:
-            loader(param, loaded_weight, shard_id)
-            return
+        if shard_id not in self.replicated_shard_ids:
+            if not self.replicate_small_block_scales or not isinstance(param, BlockQuantScaleParameter):
+                loader(param, loaded_weight, shard_id)
+                return
+            blocks = loaded_weight.shape[param.output_dim]
+            if blocks > 0 and blocks % self.tp_size == 0:
+                loader(param, loaded_weight, shard_id)
+                return
+            if blocks != 1:
+                raise ValueError(
+                    f"FP8 shard {shard_id} has {blocks} output scale blocks for {self.tp_size} ranks. "
+                    "Expected one shared block or an equal number of blocks per rank."
+                )
         # Read the shared checkpoint slice into the current rank's parameter.
         rank = self.tp_rank
         param_rank = getattr(param, "tp_rank", None)
@@ -199,17 +209,21 @@ class HeadParallelRowLinear(RowParallelLinear):
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
-        if self.pcp_output_layer_name is not None:
-            metadata = (get_forward_context().attn_metadata or {}).get(self.pcp_output_layer_name)
-            pcp_output_indices = getattr(metadata, "pcp_output_indices", None)
         # Sequence parallelism defers only TP reduction to the decoder.
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
-            output = reduce_recurrent_pcp_projection(output, self.pcp_group, pcp_output_indices)
-        if self.reduce_results and self.tp_group.world_size > 1:
-            if self.pcp_group is None and pcp_output_indices is not None:
-                output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.tp_group.all_reduce(output)
+        reduce_tp = self.reduce_results and self.tp_group.world_size > 1
+        if self.pcp_output_layer_name is not None:
+            local_rows = output.shape[0] // self.pcp_group.world_size
+            local_output = output.new_empty((local_rows, output.shape[1]))
+            torch.ops.vllm.recurrent_pcp_reduce_output(output, local_output, reduce_tp, self.pcp_output_layer_name)
+            output = local_output
+        else:
+            if self.pcp_group is not None and self.pcp_group.world_size > 1:
+                output = reduce_recurrent_pcp_projection(output, self.pcp_group, pcp_output_indices)
+            if reduce_tp:
+                if self.pcp_group is None and pcp_output_indices is not None:
+                    output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+                else:
+                    output = self.tp_group.all_reduce(output)
         if not self.return_bias:
             return output
         return output, self.bias if self.skip_bias_add else None

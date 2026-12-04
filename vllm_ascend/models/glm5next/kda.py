@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -44,7 +44,7 @@ from vllm_ascend.ops.head_parallel import (
     load_head_shard,
 )
 from vllm_ascend.ops.recurrent_pcp import (
-    PCPRecurrentMetadataBuilderMixin,
+    PCPGLMMetadataBuilderMixin,
     finish_recurrent_pcp_output,
     gather_recurrent_pcp_tokens,
 )
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
-class Glm5NextGDNHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+class Glm5NextGDNHostMetadataBuilder(PCPGLMMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     pass
 
 
@@ -355,18 +355,23 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return torch.ops.vllm.glm5next_kda_forward(hidden_states, self.prefix)
 
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
-        attn_metadata_raw = get_forward_context().attn_metadata
+        forward_context = get_forward_context()
+        attn_metadata_raw = forward_context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
-        gather_pcp_tokens = getattr(attn_metadata, "pcp_needs_token_gather", False)
+        gather_pcp_tokens = False
         local_num_tokens = hidden_states.size(0)
-        if gather_pcp_tokens:
+        if attn_metadata is not None and getattr(attn_metadata, "pcp_needs_token_gather", False):
+            gather_pcp_tokens = True
             # Restore both split prefills and single-owner decodes to global
             # request order. Every rank must advance its KDA state, including
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
-            hidden_states = gather_recurrent_pcp_tokens(
-                hidden_states, self.pcp_group, attn_metadata.pcp_restore_idx, attn_metadata.pcp_restore_mask
-            )
+            restore_idx = attn_metadata.pcp_restore_idx
+            restore_mask = attn_metadata.pcp_restore_mask
+            if forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE:
+                restore_idx = restore_idx[: attn_metadata.pcp_num_restored_tokens]
+                restore_mask = None
+            hidden_states = gather_recurrent_pcp_tokens(hidden_states, self.pcp_group, restore_idx, restore_mask)
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -426,7 +431,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             output = self.o_proj(core_attn_out, pcp_output_indices=output_indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-            if self.projection_tp is not None:
+            if self.projection_tp is not None and not gather_pcp_tokens:
                 output = output[:local_num_tokens]
         local_output = finish_recurrent_pcp_output(
             output, attn_metadata, select_rows=gather_pcp_tokens and not reduce_scatter, out=output_buffer

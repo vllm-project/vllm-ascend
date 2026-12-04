@@ -61,21 +61,18 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
     gathered = torch.tensor([[r, r + 8 if r < 7 else -1] for r in range(8)]).float().reshape(-1, 1)
     group.all_gather = lambda x, dim: gathered
 
-    def project(hidden, positions):
-        torch.testing.assert_close(hidden[:15, 0], torch.arange(15).float())
-        assert hidden[15, 0] == 0
-        return (hidden[metadata.pcp_output_indices] * 10 + 1).chunk(8)[rank]
-
-    forward = SimpleNamespace(
-        attn_metadata={"kda": metadata}, no_compile_layers={"kda": SimpleNamespace(_forward_projections=project)}
-    )
+    group.reduce_scatter = lambda values, dim: values.chunk(8, dim=dim)[rank]
+    forward = SimpleNamespace(attn_metadata={"kda": metadata})
     with (
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
     ):
         local = gathered[2 * rank : 2 * rank + 2]
         output = torch.empty_like(local)
-        recurrent_pcp.recurrent_pcp_forward_with_output(local, output, "kda")
+        hidden = recurrent_pcp.pcp_gather_tokens(local, 8, "kda")
+        torch.testing.assert_close(hidden[:15, 0], torch.arange(15).float())
+        assert hidden[15, 0] == 0
+        recurrent_pcp.recurrent_pcp_reduce_output(hidden * 10 + 1, output, False, "kda")
     expected = layout.chunk(8)[rank].float() * 10 + 1
     if rank == 7:
         expected[1] = 0

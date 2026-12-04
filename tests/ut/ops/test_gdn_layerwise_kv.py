@@ -34,7 +34,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNPrefillMetadata,
     _build_non_spec_chunked_prefill_metadata,
 )
-from vllm_ascend.ops import head_parallel, recurrent_pcp
+from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
 
@@ -155,10 +155,8 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         patch.object(torch.ops.vllm, "qwen_gdn_attention_core", side_effect=core),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward_context),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
-        patch.object(head_parallel, "get_forward_context", return_value=forward_context),
-        patch.object(
-            torch.ops.vllm, "recurrent_pcp_forward_with_output", recurrent_pcp.recurrent_pcp_forward_with_output
-        ),
+        patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
+        patch.object(torch.ops.vllm, "recurrent_pcp_reduce_output", recurrent_pcp.recurrent_pcp_reduce_output),
     ):
         result = model(local_hidden, output)
 

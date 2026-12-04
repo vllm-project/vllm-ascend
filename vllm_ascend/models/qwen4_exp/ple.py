@@ -304,11 +304,10 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                     )
                 conv_state = conv_state[:, -state_capacity:, :]
             local_mask = getattr(layer_attn_metadata, "pcp_local_mask", None)
-            use_pcp = local_mask is not None
             gather_tokens = getattr(layer_attn_metadata, "pcp_needs_token_gather", False)
             conv_inputs = inputs
             conv_residual = residual
-            if use_pcp:
+            if local_mask is not None:
                 if gather_tokens:
                     conv_inputs = pcp_gather_tokens(inputs, get_pcp_group().world_size, self.prefix)
                 else:
@@ -317,12 +316,12 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
             self._short_conv_dilated_dispatch(
                 inputs=conv_inputs,
                 residual=conv_residual,
-                outer_residual=None if use_pcp else outer_residual,
+                outer_residual=None if local_mask is not None else outer_residual,
                 metadata=layer_attn_metadata,
                 conv_state=conv_state,
                 conv_weights=conv_weights.to(dtype=inputs.dtype),
             )
-            if use_pcp:
+            if local_mask is not None:
                 residual.add_(
                     finish_recurrent_pcp_output(conv_residual, layer_attn_metadata, select_rows=gather_tokens)
                 )

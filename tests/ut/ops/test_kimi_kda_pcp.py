@@ -133,9 +133,19 @@ def test_kda_input_projection_replicates_small_block_scales(loader):
     torch.testing.assert_close(scale[5:], beta_scale)
     assert projection.tp_rank == scale.tp_rank == 7
 
+    with pytest.raises(ValueError, match="2 output scale blocks for 8 ranks"):
+        load_weight(scale, q_scale[:2], 0)
+
     beta_weight = torch.arange(96, dtype=projection.weight.dtype)[:, None].expand(-1, block_size)
     load_weight(projection.weight, beta_weight, 5)
     torch.testing.assert_close(projection.weight[5 * block_size : 5 * block_size + 12], beta_weight[84:])
+
+
+def test_replicated_projection_rejects_mismatched_parallel_size():
+    tp = SimpleNamespace(world_size=2, rank_in_group=0)
+    pcp = SimpleNamespace(world_size=2, rank_in_group=0)
+    with parallel_groups(tp, pcp), pytest.raises(ValueError, match="does not match projection group size 4"):
+        KimiKDAInputParallelLinear(8, [32] * 4 + [4, 8], 8, bias=False)
 
 
 @pytest.mark.parametrize(("head_dim", "quant_algo", "padding"), [(4, None, 10), (14, None, 0), (4, "FP8_PB_WO", 90)])
@@ -278,35 +288,36 @@ def test_pcp_causal_order_decode_sharding_and_padding(
     local_mapping = context.padded_gather_idx.chunk(2)[rank]
     context = replace(context, local_token_indices=local_mapping[local_input[:, 0] >= 0])
     metadata = builder._attach_pcp(SimpleNamespace(), context)
-    group = SimpleNamespace(rank_in_group=rank, all_gather=Mock(return_value=gathered))
+    group = SimpleNamespace(
+        rank_in_group=rank,
+        all_gather=Mock(return_value=gathered),
+        all_reduce=Mock(side_effect=lambda rows: rows),
+        reduce_scatter=Mock(side_effect=lambda rows, dim: rows.chunk(2, dim=dim)[rank]),
+    )
     positions = torch.arange(local_tokens)
 
     def project(hidden, passed_positions):
         assert passed_positions is positions
-        if metadata.pcp_needs_token_gather:
-            expected = torch.zeros_like(gathered)
-            expected[: len(restore)] = gathered[restore]
-        else:
-            expected = local_input
+        expected = torch.zeros_like(gathered)
+        expected[: len(restore)] = gathered[restore]
         torch.testing.assert_close(hidden, expected)
-        projected = hidden * 10 + 1
-        if use_reduce_scatter:
-            projected = projected[metadata.pcp_output_indices].chunk(2)[rank]
-        return projected
+        output = torch.empty_like(local_input)
+        recurrent_pcp.recurrent_pcp_reduce_output(hidden * 10 + 1, output, False, "kda")
+        return output
 
     layer = SimpleNamespace(qkv_layout=None, pcp_size=2, prefix="kda", _forward_projections=project)
     forward = SimpleNamespace(attn_metadata={"kda": metadata}, no_compile_layers={"kda": layer})
     with (
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
-        patch.object(
-            torch.ops.vllm, "recurrent_pcp_forward_with_output", recurrent_pcp.recurrent_pcp_forward_with_output
-        ),
+        patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
     ):
         result = AscendKimiK3DeltaAttention.forward(layer, local_input, positions)
-    assert group.all_gather.call_count == int(any(prefills) or shard_decode)
+    group.all_gather.assert_called_once()
+    assert group.reduce_scatter.call_count == int(use_reduce_scatter)
+    assert group.all_reduce.call_count == int(not use_reduce_scatter)
     assert (metadata.pcp_output_indices is not None) == use_reduce_scatter
-    expected = gathered[restore][mapping].chunk(2)[rank] if metadata.pcp_needs_token_gather else local_input
+    expected = gathered[restore][mapping].chunk(2)[rank]
     torch.testing.assert_close(result, (expected * 10 + 1).masked_fill(local_input < 0, 0))
 
 
@@ -367,7 +378,7 @@ def test_pcp_fake_ops_keep_shapes_traceable():
         global_tokens = torch.ops.vllm.pcp_gather_tokens(local, 2, "kda")
         assert global_tokens.shape == (14, 32)
         output = torch.empty_like(local)
-        assert torch.ops.vllm.recurrent_pcp_forward_with_output(local, output, "kda") is None
+        assert torch.ops.vllm.recurrent_pcp_reduce_output(global_tokens, output, False, "kda") is None
         assert output.shape == local.shape
 
 

@@ -181,6 +181,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     metadata = SimpleNamespace(
         pcp_context=pcp_context if pcp_size > 1 else None,
         pcp_needs_token_gather=gathers_pcp,
+        pcp_num_restored_tokens=len(restore),
         pcp_restore_idx=torch.tensor(restore + [0] * (len(mapping) - len(restore))),
         pcp_restore_mask=torch.arange(len(mapping)) < len(restore),
         pcp_local_idx=pcp_context.padded_gather_idx.chunk(2)[pcp_rank],
@@ -190,7 +191,13 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     monkeypatch.setattr(
         model_kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"layer": metadata}, no_compile_layers={"layer": layer}),
+        lambda: SimpleNamespace(
+            attn_metadata={"layer": metadata},
+            no_compile_layers={"layer": layer},
+            cudagraph_runtime_mode=model_kda.CUDAGraphMode.PIECEWISE
+            if needs_output_buffer
+            else model_kda.CUDAGraphMode.NONE,
+        ),
     )
     gathered = torch.tensor(gathered_rows, dtype=torch.float32)[:, None].expand(-1, 2).clone()
     pcp_group = SimpleNamespace(
@@ -210,8 +217,9 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     local_input = gathered[pcp_rank * 4 : (pcp_rank + 1) * 4]
     output = layer(local_input, torch.arange(4))
 
+    projected_rows = len(mapping) if needs_output_buffer else len(restore)
     assert seen == (
-        list(range(len(restore))) + [0] * (len(mapping) - len(restore)) if gathers_pcp else local_input[:, 0].tolist()
+        list(range(len(restore))) + [0] * (projected_rows - len(restore)) if gathers_pcp else local_input[:, 0].tolist()
     )
     expected = mapping[pcp_rank * 4 : (pcp_rank + 1) * 4] if gathers_pcp else local_input[:, 0].tolist()
     if gathers_pcp:
@@ -222,7 +230,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         assert projection.pcp_group.reduce_scatter.call_count == int(use_reduce_scatter)
         assert projection.pcp_group.all_reduce.call_count == int(pcp_size > 1 and not use_reduce_scatter)
         if mixed and pcp_size > 1 and not decode_sharded:
-            assert projection.pcp_group.all_reduce.call_args.args[0].shape[0] == 8
+            assert projection.pcp_group.all_reduce.call_args.args[0].shape[0] == projected_rows
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -239,15 +247,14 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
     metadata = SimpleNamespace(pcp_needs_token_gather=True, pcp_output_indices=None)
-    context = SimpleNamespace(attn_metadata={"layer": metadata})
+    context = SimpleNamespace(attn_metadata={"layer": metadata}, cudagraph_runtime_mode=model_kda.CUDAGraphMode.NONE)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
 
     def recurrent(qkv_proj_states, g1, beta, core_attn_out):
         # A CPU recurrence makes stale or misordered request state observable;
         # the device convolution and KDA kernels are outside this routing test.
-        assert qkv_proj_states.shape[0] == metadata.pcp_restore_idx.numel()
-        assert torch.count_nonzero(qkv_proj_states[len(metadata.request_ids) :]) == 0
+        assert qkv_proj_states.shape[0] == len(metadata.request_ids)
         core_attn_out.zero_()
         for row, req in enumerate(metadata.request_ids):
             state[req] = state.get(req, 0) + qkv_proj_states[row, 0].item()
@@ -261,6 +268,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     ]
     for requests, values, mapping, restore, expected_global in steps:
         metadata.request_ids = requests
+        metadata.pcp_num_restored_tokens = len(restore)
         metadata.pcp_context = SimpleNamespace(
             global_batch=SimpleNamespace(
                 is_prefilling_np=torch.zeros(len(requests), dtype=torch.bool), has_prefill=False
