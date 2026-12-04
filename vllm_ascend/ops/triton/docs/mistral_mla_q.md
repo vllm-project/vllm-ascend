@@ -6,23 +6,24 @@
   for Mistral Large 4 BF16 decode. Unsupported inputs return `None` so the
   attention implementation can use its ordinary path.
 - **Formula**: with BF16 rounding `R`, SSMax is
-  `scale = R(R(log(position + 1) * slope) + bias)`. The content output is
+  `scale = R(R(R(log(position + 1)) * R(slope)) + R(bias))`. The content output is
   `R(q_content * scale)`. The RoPE output first rounds the rotated raw query,
   then applies and rounds SSMax: `R(R(RoPE(q_rope)) * scale)`.
 - **Algorithm flow**: one program handles one token/head pair. It scales the
   64 content values, rotates 32 adjacent query pairs, rounds the rotation,
   scales the rotated values, and writes the two 32-value halves separately.
-- **Supported modes**: NPU BF16 decode. The existing device regression test is
-  restricted to A5; execution on other Ascend devices has not been validated
-  by this change. CUDA is not accepted by the production wrapper.
+- **Supported modes**: NPU BF16 decode. Production enables the fusion on A5
+  with Triton available; other devices retain the native preparation path.
+  The wrapper itself has no chip-specific restriction. A5 arithmetic is
+  validated; A2/A3 kernel execution remains unverified. CUDA is not accepted.
 
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `query` | Input | Raw projected query, `[tokens, heads, 128]` | BF16 | Contiguous |
-| `log_positions` | Input | One log position per token | Floating point | Contiguous `[tokens]` |
-| `weight`, `bias` | Input | SSMax slope and intercept, one per head | Floating point | Contiguous `[heads]` |
+| `log_positions` | Input | One log position per token | BF16/FP32 | Contiguous `[tokens]` |
+| `weight`, `bias` | Input | SSMax slope and intercept, one per head | BF16/FP32 | Contiguous `[heads]` |
 | `cos`, `sin` | Input | Gathered RoPE tables, with the frequency half repeated | BF16 | `[tokens, 1, 1, 64]`, last stride 1 |
 | Return value 0 | Output | Scaled content lane | BF16 | Contiguous `[tokens, heads, 64]` |
 | Return value 1 | Output | Rotated and scaled query, in split-half layout | BF16 | Contiguous `[tokens, heads, 64]` |
@@ -34,6 +35,12 @@
 - This operator handles the 64-content/64-RoPE layout. NoPE layers use the
   ordinary attention path and are not rotated.
 - The wrapper allocates both outputs and does not modify its inputs.
+- Inputs contain finite values. Callers provide floating-point SSMax inputs;
+  BF16 and FP32 are the tested scalar dtypes. Query/rotary layout, shape and
+  device checks select the existing fallback before launch.
+- Caller: `AscendSFAImpl._mistral_q_proj_and_k_up_proj` in
+  `attention/sfa_v1.py`. Eligible Mistral decode queries use this preparation
+  automatically; there is no separate fusion switch.
 - Cosine/sine row strides and the head count specialize the JIT kernel. Token
   count changes the launch grid. There is no autotuning or new warmup policy.
 - RoPE must precede SSMax for the target Attention query. The Indexer has a
@@ -44,7 +51,7 @@
 ## Origin and Differences
 
 - **Origin**: Mistral Large 4 query preparation and the upstream
-  [RoPE/SSMax implementation](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/mistral/amd/ops/ssmax.py).
+  [SSMax reference](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/models/mistral/amd/ssmax.py).
 - **Differences**: the query/key projection and key rotation remain outside
   this operator. The output RoPE lane uses Ascend's split-half layout instead
   of the upstream interleaved layout. Both layouts represent the same paired
@@ -54,8 +61,13 @@
 
 ## Test Cases
 
-The existing Ascend test compares both outputs against RoPE followed by SSMax,
-including the unsupported nine-token fallback:
+The retained original test compares both outputs exactly against RoPE followed
+by upstream SSMax, including the unsupported nine-token fallback. Additional
+cases cover local head counts 8/16/32/64 and the one-head boundary, BF16/FP32
+scaling inputs, padded table row strides, input immutability and invalid inputs.
+These arithmetic cases apply both BF16 criteria: at least 99% of elements within
+`atol=rtol=2**-6`, and maximum absolute error at most 1.
+Graph replay cases update query, key and log-position inputs between replays.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_decode_fusions.py
@@ -63,8 +75,8 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_
 
 Target query ordering, NoPE behavior, SSMax enabled and disabled, and
 graph-padding rows are covered by `tests/ut/models/test_mistral_large4.py`.
-NPU kernels, full-model accuracy, and end-to-end performance still require
-Ascend validation.
+Full-model accuracy and end-to-end performance require separate Ascend
+validation; single-operator tests do not establish those results.
 
 ## Example
 
@@ -75,3 +87,9 @@ prepared = try_ssmax_split_rope(query, log_positions, slope, bias, cos, sin)
 if prepared is not None:
     q_content, q_rope = prepared
 ```
+
+## Validation evidence
+
+See the [preparation validation report](mistral_preparation_validation.md) for
+device coverage, graph replay, historical performance, JIT analysis,
+service-log observations and their limits.

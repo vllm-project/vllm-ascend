@@ -51,3 +51,23 @@ For Mistral Large 4 diagnosis, set `enable_mistral_moe_sp` to `false` in
 FlashComm1 attention and normalization layout. It defaults to `true` and has
 no effect when FlashComm1 is off. This allows isolating MoE SP from the other
 FlashComm1 changes before comparing accuracy and performance.
+
+## Triton query and key preparation
+
+On Ascend 950 with Triton available, compatible BF16 Mistral decode batches
+automatically use fused MLA query preparation. Key RoPE uses fusion only in
+FULL decode graphs; eager and PIECEWISE execution retain native key RoPE.
+The legacy `VLLM_ASCEND_MISTRAL_MLA_Q_FUSION` and
+`VLLM_ASCEND_MISTRAL_MLA_K_ROPE_FUSION` environment variables are no longer
+required. Other hardware keeps native MLA query and key preparation.
+
+FP8 Indexer query preparation is selected automatically when SSMax, local
+head layout and PCP/DCP compatibility checks pass. It can also apply to
+prefill with PCP=1; the MLA query/key fusions require pure decode batches.
+These choices follow the hardware profile and introduce no new configuration.
+
+The FlashMLA draft metadata path uses its existing Torch implementation.
+
+The [Triton operator inventory](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/README.md)
+links the MLA query, key RoPE and Indexer query operator documents, including
+their shapes, references, side effects and test commands.
