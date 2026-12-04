@@ -2,12 +2,17 @@
 
 set -eu
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+model=${HY4_MODEL_PATH:-}
+if [[ $# -gt 0 && $1 != -* ]]; then
+  model=$1
+  shift
+fi
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-1024}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export VLLM_LOGGING_LEVEL="${VLLM_LOGGING_LEVEL:-INFO}"
 export VLLM_USE_V2_MODEL_RUNNER=1
 
-exec python3 "$script_dir/pd_118/bin/vllm" serve "${HY4_MODEL_PATH:?Set HY4_MODEL_PATH to the checkpoint directory}" \
+exec python3 "$script_dir/pd_118/bin/vllm" serve "${model:?Pass a checkpoint directory or set HY4_MODEL_PATH}" \
   --host 127.0.0.1 --port 8000 \
   --tensor-parallel-size 8 --enable-expert-parallel \
   --served-model-name hy4-flash --trust-remote-code \
