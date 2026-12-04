@@ -61,6 +61,7 @@ def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: 
     kd_elems = num_kv_heads * block_size
     return kv_elems, kd_elems, kv_elems
 
+
 def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) -> int:
     """Bytes per paged packet: K + V INT8 payloads plus the FP32 K descale."""
 
@@ -430,9 +431,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         seqused_kv = seqused_kv[:batch_size]
         # The metadata op and the main call must see the same geometry
         # (lengths, heads, mask, layouts); both consume these slices.
-        paged_metadata = self._step_paged_metadata(
-            attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode
-        )
+        paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
 
         attn_out, _ = quant_flash_attn(
             q_int8,
