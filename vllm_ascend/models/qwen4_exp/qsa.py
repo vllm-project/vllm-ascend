@@ -830,7 +830,7 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
     in with ``--block-size`` on every role and picked a multiple of the
     512-token compressed-key page.
     """
-    if vllm_config is None or vllm_config.kv_transfer_config is None:
+    if vllm_config is None or getattr(vllm_config, "kv_transfer_config", None) is None:
         return True
     cache_config = vllm_config.cache_config
     return bool(cache_config is not None and getattr(cache_config, "user_specified_block_size", False))

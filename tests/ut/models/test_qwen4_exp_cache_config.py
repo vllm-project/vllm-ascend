@@ -1115,6 +1115,28 @@ def test_compressed_qsa_large_pages_require_explicit_block_size_under_kv_transfe
         assert layer.get_attn_backend() is expected_backend
 
 
+def test_large_page_gate_accepts_config_without_kv_transfer_field() -> None:
+    # Upstream UT fixtures build SimpleNamespace configs that only carry
+    # cache_config and compilation_config; a missing kv_transfer_config must
+    # read as "no KV transfer" instead of raising AttributeError.
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=1024),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    cache = qsa.AscendQSACompressedKeyCache(
+        head_size=32,
+        dtype=torch.bfloat16,
+        prefix="model.layers.0.self_attn.indexer.compressed_key_cache",
+        cache_config=vllm_config.cache_config,
+        compress_ratio=4,
+        vllm_config=vllm_config,
+    )
+    assert cache.large_indexer_pages is True
+    assert cache.get_attn_backend() is qsa.AscendQSACompressedKeyBackend
+
+
 @pytest.mark.parametrize(
     ("manager_block_size", "expected_group_block_size", "expected_main_factor", "expected_compressed_factor"),
     [
