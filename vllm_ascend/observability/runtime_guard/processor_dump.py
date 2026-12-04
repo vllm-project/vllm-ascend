@@ -25,6 +25,7 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_guard.dump import (
     REQUEST_FINISHED_AT_DUMP_KEY,
     KvCacheReader,
+    group0_pages,
     kv_dump_wave_dirname,
     parse_dump_arm_wave,
     request_manager_blocks,
@@ -44,6 +45,9 @@ logger = init_logger_ascend(__name__)
 # Cross-drain memory for dump arms (bounded; eviction only loses protection
 # for very old arms — refunds land in the same drain or the next one).
 _SETTLED_DUMP_ARMS_MAX = 1024
+# Heavy-save fallback: when the ActionQueue stays full, split a batch into
+# chunks of this many shards so at most one chunk is lost, not the whole batch.
+_DUMP_SAVE_CHUNK_SHARDS = 32
 
 
 def _settle_dump_arm(proc: Any, arm_id: str) -> None:
@@ -347,8 +351,8 @@ class RuntimeGuardDumpMixin:
                     # Queue full: degrade to bounded chunks so at most a chunk
                     # is lost instead of the whole batch.
                     queued_any = False
-                    for i in range(0, len(shards), 32):
-                        chunk = shards[i : i + 32]
+                    for i in range(0, len(shards), _DUMP_SAVE_CHUNK_SHARDS):
+                        chunk = shards[i : i + _DUMP_SAVE_CHUNK_SHARDS]
                         if submit(lambda c=chunk, f=_flush: f(c)):
                             queued_any = True
                         else:
@@ -435,17 +439,23 @@ class RuntimeGuardDumpMixin:
                             decode_ids = bool(rc.report_decode_token_ids())
                             max_prompt_ids = int(rc.report_max_prompt_token_ids())
                             max_output_ids = int(rc.report_max_output_token_ids())
+                            # Match the arm-time writer and the .pt shards:
+                            # block_ids are group-0 kernel pages (the manager
+                            # row expanded by blocks_per_kv_block), not
+                            # scheduler ids, or offline alignment mixes the
+                            # two id spaces when R > 1.
+                            pages = group0_pages(self.runner, rows)
                             write_kv_dump_request_info(
                                 dump_root,
                                 req_id=req_id,
                                 incident_type=incident_type,
                                 detail={
                                     **(job.get("detail") or {}),
-                                    "block_ids": (rows[0] if rows else []),
+                                    "block_ids": pages,
                                 },
                                 rank_tag=rank_tag,
                                 wave=wave_i,
-                                block_ids=(rows[0] if rows else None),
+                                block_ids=(pages if rows else None),
                                 manager_block_ids_by_group=rows,
                                 dump_block_table_wave=table_wave,
                                 dump_block_table_end_wave=table_end_wave,
