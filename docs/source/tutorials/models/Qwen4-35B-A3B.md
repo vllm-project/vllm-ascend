@@ -376,6 +376,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enforce-eager \
+        --enable-expert-parallel \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
@@ -423,12 +424,12 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
         --pipeline-parallel-size 1 \
+        --enable-expert-parallel \
         --block-size 1024 \
         --max-model-len 1048576 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
-        --no-enable-prefix-caching \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
@@ -592,7 +593,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
-        --no-enable-prefix-caching \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
@@ -770,15 +770,15 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 **A2 series key parameters:**
 
-- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
-- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching (`--no-enable-prefix-caching`) and uses `FULL_DECODE_ONLY`.
+- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
+- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY`.
 - Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 **A3 series key parameters:**
 
-- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
-- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching (`--no-enable-prefix-caching`) and uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]`.
+- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
+- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]`.
 - Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert DP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
