@@ -4,11 +4,12 @@
   every changed document under `docs/source/tutorials/models/`, except
   navigation pages such as `index.md`, which have no chapter or parameter
   requirements. Read
-  `upstream/skills/模型教程/model-tutorials-evaluator/SKILL.md`, its
-  `references/模板符合度检查清单.md`, and the templates it names
-  (`../templates/Model-Deployment-Tutorial-Template.md`,
-  `../templates/template-supplement.md`,
-  `../templates/vllm_ascend_params_summary.md`). Check the 14 required chapters and
+  `upstream/model-tutorials-evaluator/SKILL.md`, its
+  `upstream/model-tutorials-evaluator/references/模板符合度检查清单.md`, and the
+  templates it names
+  (`upstream/templates/Model-Deployment-Tutorial-Template.md`,
+  `upstream/templates/template-supplement.md`,
+  `upstream/templates/vllm_ascend_params_summary.md`). Check the 14 required chapters and
   the 2 conditional optional chapters (3.2 multi-node communication, 5.3 special
   deployment mode), the parameter constraints from
   `vllm_ascend_params_summary.md`, and the Sphinx/MkDocs syntax constraints. Cite
