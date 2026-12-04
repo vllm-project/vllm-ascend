@@ -661,9 +661,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _can_use_paged_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths) -> bool:
         num_prefill_tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
         if self.qk_rope_head_dim:
-            valid_rows = query_rope is not None and min(
-                query.shape[0], query_rope.shape[0], logical_topk.shape[0]
-            ) >= num_prefill_tokens
+            valid_rows = (
+                query_rope is not None
+                and min(query.shape[0], query_rope.shape[0], logical_topk.shape[0]) >= num_prefill_tokens
+            )
         else:
             # The NoPE fast path is qualified only without padded prefill rows.
             valid_rows = query.shape[0] == logical_topk.shape[0] == num_prefill_tokens
