@@ -102,7 +102,7 @@ class MemoryGVAStore:
         self.published.update(key for key, result in zip(keys, results, strict=True) if result == 0)
         return [0] * len(keys)
 
-    def batch_get_key_info(self, keys, *, for_load=False):
+    def batch_get_key_info(self, keys):
         return [
             SimpleNamespace(gva_list=lambda k=key: [self.objects[k][0]], size=lambda k=key: self.objects[k][1])
             if key in self.published
