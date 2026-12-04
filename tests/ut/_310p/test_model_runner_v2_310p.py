@@ -14,6 +14,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
+import vllm_ascend._310p.worker.v2.model_state as model_state_module
 from vllm_ascend._310p.worker.v2.block_table import Ascend310PBlockTables
 from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
 from vllm_ascend._310p.worker.v2.model_state import (
@@ -22,6 +23,8 @@ from vllm_ascend._310p.worker.v2.model_state import (
 )
 from vllm_ascend._310p.worker.v2.rejection_sampler import RejectionSampler310V2
 from vllm_ascend._310p.worker.v2.sampler import Ascend310PSampler
+from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
+from vllm_ascend._310p.worker.v2.spec_utils import set_async_mtp_commit
 from vllm_ascend._310p.worker.v2.states import Ascend310PStagedWriteTensor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -103,6 +106,119 @@ def test_config_accepts_prefix_caching() -> None:
 
 def test_config_accepts_tensor_parallelism() -> None:
     NPUModelRunner310V2._validate_config(_make_vllm_config())
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+@pytest.mark.parametrize("draft_count", [0, 1, 2, 3])
+def test_dynamic_mtp_commits_mamba_state_before_narrower_query(monkeypatch, prefix_caching, draft_count):
+    monkeypatch.setattr(Ascend310PMambaHybridModelState, "mamba_prefix_caching", prefix_caching)
+    monkeypatch.setattr(model_state_module, "is_conv_state_dim_first", lambda: True)
+    state = object.__new__(Ascend310PMambaHybridModelState)
+    state._num_accepted_tokens_cpu = np.array([1, 4], dtype=np.int32)
+    conv = torch.arange(10 * 2 * 6).reshape(10, 2, 6)
+    ssm = torch.arange(10 * 2).reshape(10, 2)
+    state._mamba_group_ids = [0]
+    state._mamba_copy_funcs_by_group = {0: (torch.conv1d, torch.clone)}
+    state._get_mamba_group_info = Mock(return_value=([0], SimpleNamespace(block_size=16)))
+    state.vllm_config = SimpleNamespace(
+        num_speculative_tokens=3,
+        compilation_config=SimpleNamespace(static_forward_context={"gdn": SimpleNamespace(kv_cache=(conv, ssm))}),
+    )
+    kv_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["gdn"])])
+    if prefix_caching:
+        state._mamba_state_idx_cpu = np.array([0, 1], dtype=np.int32)
+    base_block = 4 if prefix_caching else 3
+    input_batch = SimpleNamespace(
+        num_reqs=1,
+        idx_mapping_np=np.array([1], dtype=np.int32),
+        num_scheduled_tokens=np.array([draft_count + 1], dtype=np.int32),
+        num_draft_tokens_per_req=np.array([draft_count], dtype=np.int32),
+        block_tables_np=(np.array([[3, 4, 5, 6, 7]]),),
+        num_computed_tokens_np=np.array([20 if prefix_caching else 10]),
+    )
+    conv_before = conv.clone()
+    ssm_before = ssm.clone()
+
+    state.preprocess_state(input_batch, (), kv_config, None)
+
+    if draft_count < 3:
+        conv_before[base_block, ..., :3] = conv_before[base_block, ..., 3:].clone()
+        ssm_before[base_block] = ssm_before[base_block + 3]
+    torch.testing.assert_close(conv, conv_before)
+    torch.testing.assert_close(ssm, ssm_before)
+    assert state._num_accepted_tokens_cpu.tolist() == [1, 1 if draft_count < 3 else 4]
+
+
+@pytest.mark.parametrize("draft_count", [1, 2])
+def test_dynamic_mtp_full_padding_uses_active_query_width(monkeypatch, draft_count):
+    state = object.__new__(Ascend310PMambaHybridModelState)
+    state.device = torch.device("cpu")
+    state.model_config = SimpleNamespace(max_model_len=128)
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=3)
+    state._num_accepted_tokens_cpu = np.array([1, 2])
+    state._accepted_tokens_staging = torch.empty(4, dtype=torch.int32)
+    state._accepted_tokens_staging_np = state._accepted_tokens_staging.numpy()
+    state._capture_seq_lens_by_ptr = {}
+    query_len = draft_count + 1
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=2 * query_len,
+        num_tokens_after_padding=4 * query_len,
+        idx_mapping_np=np.array([0, 1]),
+        is_prefilling_np=np.array([False, False]),
+        num_scheduled_tokens=np.array([query_len, query_len]),
+        num_draft_tokens_per_req=np.array([draft_count, draft_count]),
+        query_start_loc_np=np.arange(5, dtype=np.int32) * query_len,
+        query_start_loc=torch.arange(5, dtype=torch.int32) * query_len,
+        seq_lens_np=np.array([20, 30, 0, 0]),
+        seq_lens=torch.tensor([20, 30, 0, 0]),
+        dcp_local_seq_lens=None,
+        positions=None,
+        attn_state=None,
+    )
+    build_metadata = Mock(return_value={})
+    monkeypatch.setattr(model_state_module, "build_attn_metadata", build_metadata)
+    state.prepare_attn(input_batch, CUDAGraphMode.FULL, (), torch.empty(0), [], None)
+
+    metadata = build_metadata.call_args.kwargs
+    assert metadata["num_actual_reqs"] == 2
+    mamba_metadata = metadata["model_specific_attn_metadata"]
+    assert mamba_metadata.num_decode_draft_tokens_cpu.tolist() == [draft_count] * 4
+    assert mamba_metadata.num_accepted_tokens.tolist() == [1, 2, 1, 1]
+
+
+def test_sample_tokens_clears_mirror_published_by_deferred_commit(monkeypatch):
+    runner = object.__new__(NPUModelRunner310V2)
+    speculator = object.__new__(AscendMTPSpeculator310)
+    speculator.use_dcp = False
+    speculator._last_num_rejected_cpu = torch.tensor([3])
+    runner.speculator = speculator
+    runner.num_speculative_steps = 1
+    runner.pp_handler = runner.pcp_manager = None
+    runner.model_state = SimpleNamespace(recoverssm=None)
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=1, num_tokens=2, idx_mapping_np=np.array([0])),
+        num_spec_tokens_to_schedule=1,
+    )
+    output = object()
+
+    def publish_rejections():
+        speculator._last_num_rejected_cpu = torch.tensor([1])
+
+    commit = Mock(side_effect=publish_rejections)
+
+    def sample_tokens(self, grammar_output):
+        assert self._async_mtp_eligible
+        assert self.speculator._last_num_rejected_cpu is None
+        # K=1 returns from propose without consuming the deferred callback.
+        set_async_mtp_commit(commit)
+        return output
+
+    monkeypatch.setattr(NPUModelRunner, "sample_tokens", sample_tokens)
+    assert runner.sample_tokens(None) is output
+    commit.assert_called_once_with()
+    assert speculator._last_num_rejected_cpu is None
 
 
 @pytest.mark.parametrize(

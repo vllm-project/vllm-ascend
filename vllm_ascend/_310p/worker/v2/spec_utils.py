@@ -643,6 +643,8 @@ def update_draft_inputs_cpu(
     max_model_len: int,
     num_speculative_steps: int,
     advance_draft_positions: bool = True,
+    *,
+    num_tokens_padded: int | None = None,
 ) -> None:
     """Update draft buffers for the next step using on-device ops where possible.
 
@@ -659,7 +661,10 @@ def update_draft_inputs_cpu(
         return
     # Align with Triton: advance sampling key before preparing next draft inputs.
     sample_src_positions[:num_reqs].add_(1)
-    input_buffers.input_ids[:num_reqs].copy_(tokens)
+    input_ids = input_buffers.input_ids
+    copy_prefix_310p(input_ids, tokens, cached_offsets(input_ids.device, input_ids.shape[0]))
+    if num_tokens_padded is not None and num_tokens_padded > num_reqs:
+        input_ids[num_reqs:num_tokens_padded].zero_()
     next_input_hidden_states[:num_reqs].copy_(hidden_states[:num_reqs])
     if advance_draft_positions:
         pos = input_buffers.positions[:num_reqs]

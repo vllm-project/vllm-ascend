@@ -307,15 +307,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         for_capture: bool = False,
         ubatch_idx: int = 0,
     ) -> dict[str, Any]:
-        """310P hybrid FULL: correct actual/padded token counts + uniform SpecDecoding pads.
-
-        Upstream ``AscendMambaHybridModelState.prepare_attn`` passes only
-        ``num_tokens`` (padded under FULL), so GDN treats pad tokens as actual.
-        Pad rows also get ``draft_tokens=-1``, which turns a uniform SpecDecoding
-        FULL batch into mixed Spec+Prefill — diverging from the captured uniform
-        graph. Mirror AscendModelState's actual/padded split and keep pad rows on
-        the SpecDecoding path (draft=K, accepted=1), with pad accepted=1.
-        """
+        """Pass actual/padded counts separately and match the active FULL query width."""
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
         if for_capture:
             self._record_capture_seq_lens(input_batch.seq_lens)
@@ -355,16 +347,12 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
                     num_draft_tokens_per_req,
                     -1,
                 )
-                # Align with upstream #15707: only promote pad rows to Spec when
-                # every real request is SpecDecoding and pad query lens == 1+K.
-                # Also keep pad rows Spec when attn_state is already SpecDecoding
-                # (310P target FULL capture / concurrent pad).
-                if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > num_actual_reqs:
-                    expected_query_len = int(self.vllm_config.num_speculative_tokens) + 1
+                if cudagraph_mode == CUDAGraphMode.FULL and 0 < num_actual_reqs < num_reqs and spec_decode_mask.all():
+                    # Dynamic MTP can replay a narrower graph than the configured maximum.
+                    query_lens = input_batch.num_scheduled_tokens
+                    expected_query_len = query_lens[0]
                     padded_query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[num_actual_reqs:]
-                    attn_state = input_batch.attn_state
-                    is_spec = attn_state is not None and getattr(attn_state, "name", "") == "SpecDecoding"
-                    if (spec_decode_mask.all() or is_spec) and np.all(padded_query_lens == expected_query_len):
+                    if np.all(query_lens == expected_query_len) and np.all(padded_query_lens == expected_query_len):
                         num_decode_draft_tokens_np[num_actual_reqs:] = padded_query_lens - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
@@ -411,39 +399,51 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         kv_cache_config: KVCacheConfig,
         num_computed_tokens: torch.Tensor,
     ) -> None:
-        """Plan align transition on CPU; issue only required NPU state copies."""
+        """Migrate accepted GDN state before a page change or a narrower query."""
         del block_tables, num_computed_tokens
-        if not self.mamba_prefix_caching:
+        prefix_caching = self.mamba_prefix_caching
+        if input_batch.num_reqs == 0 or (not prefix_caching and self.vllm_config.num_speculative_tokens == 0):
             return
-        num_reqs = input_batch.num_reqs
-        if num_reqs == 0:
+        req_indices = input_batch.idx_mapping_np
+        query_lens = input_batch.num_scheduled_tokens
+        accepted = self._num_accepted_tokens_cpu[req_indices]
+        commit_state = (req_indices >= 0) & (accepted > 1)
+        draft_counts = input_batch.num_draft_tokens_per_req
+        if draft_counts is not None:
+            spec_decode = (draft_counts > 0) & (query_lens == draft_counts + 1)
+            # Ordinary decode reads column zero within its state window.
+            # Spec decode can only address as many state slots as query tokens.
+            commit_state &= ~spec_decode | (accepted > query_lens)
+        if not prefix_caching and not commit_state.any():
             return
 
-        mamba_group_ids, mamba_spec = self._get_mamba_group_info(kv_cache_config)
+        _, mamba_spec = self._get_mamba_group_info(kv_cache_config)
         self._ensure_mamba_copy_funcs_cpu(kv_cache_config)
         block_tables_np = input_batch.block_tables_np
         if block_tables_np is None:
             raise RuntimeError("310P CPU-first Mamba preparation requires CPU block tables.")
+        if not prefix_caching:
+            for batch_idx in np.flatnonzero(commit_state):
+                self._copy_mamba_state_from_cpu_plan(
+                    kv_cache_config, block_tables_np, int(batch_idx), 0, 0, int(accepted[batch_idx]) - 1
+                )
+                self._num_accepted_tokens_cpu[req_indices[batch_idx]] = 1
+            return
+
         self._current_mamba_block_tables_np = block_tables_np
-        self._current_mamba_idx_mapping_np = input_batch.idx_mapping_np.copy()
+        self._current_mamba_idx_mapping_np = req_indices.copy()
         self._current_mamba_kv_cache_config = kv_cache_config
 
-        for batch_idx, req_idx_value in enumerate(input_batch.idx_mapping_np):
+        for batch_idx, req_idx_value in enumerate(req_indices):
             req_idx = int(req_idx_value)
+            if req_idx < 0:
+                continue
             old_state_idx = int(self._mamba_state_idx_cpu[req_idx])
-            token_bias = max(int(self._num_accepted_tokens_cpu[req_idx]) - 1, 0)
-            computed_after = int(input_batch.num_computed_tokens_np[batch_idx]) + int(
-                input_batch.query_start_loc_np[batch_idx + 1] - input_batch.query_start_loc_np[batch_idx]
-            )
+            token_bias = max(int(accepted[batch_idx]) - 1, 0)
+            computed_after = int(input_batch.num_computed_tokens_np[batch_idx]) + int(query_lens[batch_idx])
             new_state_idx = (computed_after + mamba_spec.block_size - 1) // mamba_spec.block_size - 1
             self._mamba_state_idx_cpu[req_idx] = new_state_idx
-            # Non-speculative decode reads the base state slot directly.
-            # Commit the last accepted state when the previous verify selected
-            # a later slot, even if the aligned KV block did not change.
-            draft_counts = input_batch.num_draft_tokens_per_req
-            has_drafts = draft_counts is not None and draft_counts[batch_idx] > 0
-            commit_accepted_state = token_bias > 0 and not has_drafts
-            if old_state_idx >= 0 and (old_state_idx != new_state_idx or commit_accepted_state):
+            if old_state_idx >= 0 and (old_state_idx != new_state_idx or commit_state[batch_idx]):
                 self._copy_mamba_state_from_cpu_plan(
                     kv_cache_config,
                     block_tables_np,
