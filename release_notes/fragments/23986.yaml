@@ -8,3 +8,7 @@ entries:
     text: >-
       GLM-5.3-Flash prefill with tensor-parallel Indexer row sharding can prepare
       the next step while the NPU finishes the previous step's queued work.
+  - category: performance
+    text: >-
+      Reduced host work before layerwise MemCache transfers by preparing cache-block selections
+      while other ranks finish the previous step's writes.

@@ -657,14 +657,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self._drain_deferred_last_save()
-        # The final-layer fence drains this rank only. Readers of replicated
-        # KV must also wait for the writer before querying the previous step.
-        # Use configuration, never local requests/tasks, to gate the collective.
-        if self.layerwise_offload:
-            if self.tp_size > 1:
-                get_tp_group().barrier()
-            if self.pcp_size > 1:
-                get_pcp_group().barrier()
+        try:
+            store_masks = [self._compute_reachable_store_masks(request) for request in metadata.requests]
+        finally:
+            # Every rank must reach the publication barrier even when local
+            # mask preparation fails.
+            if self.layerwise_offload:
+                if self.tp_size > 1:
+                    get_tp_group().barrier()
+                if self.pcp_size > 1:
+                    get_pcp_group().barrier()
         self.current_layer = 0
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
@@ -679,7 +681,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
         self._snapshot_batch_id = metadata.snapshot_batch_id
-        self.process_layer_data(metadata.requests)
+        self.process_layer_data(metadata.requests, store_masks=store_masks)
 
     def _is_layerwise_save_leader(self) -> bool:
         """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.
@@ -1249,6 +1251,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 and (self.layerwise_offload or request.save_end_token % self.cache_transfer_granularity == 0)
                 and 0 < request.target_token_len < request.num_prompt_tokens
             )
+            if request.block_ids_by_group_np is not None:
+                block_ids_array = request.block_ids_by_group_np[group_id]
+                present = min(num_blocks, len(block_ids_array))
+                reachable: np.ndarray = np.zeros(num_blocks, dtype=np.bool_)
+                if original_mask is None:
+                    reachable[:present] = True
+                else:
+                    mask_end = min(present, len(original_mask))
+                    reachable[:mask_end] = original_mask[:mask_end]
+                    if chunk_checkpoint and num_blocks == present:
+                        reachable[num_blocks - 1] = True
+                reachable[:present] &= block_ids_array[:present] != 0
+                result[group_id] = cast(Sequence[bool], reachable)
+                continue
             result[group_id] = [
                 index < len(block_ids)
                 and block_ids[index] != 0
@@ -1532,7 +1548,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         self._wait_for_final_layer_save(num_local)
 
-    def process_layer_data(self, requests: list[ReqMeta]) -> None:
+    def process_layer_data(
+        self, requests: list[ReqMeta], *, store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None
+    ) -> None:
         self._masked_runs_cache.clear()
         # Keep this method safe for direct callers as well as metadata binding.
         # Worker threads may still own the lists from the preceding step.
@@ -1546,8 +1564,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = getattr(self, "layerwise_key_layers", 0) or self.num_layers
         else:
             num_local = self.num_layers
-        for request in requests:
-            request.store_masks = self._compute_reachable_store_masks(request)
+        if store_masks is None:
+            store_masks = [self._compute_reachable_store_masks(request) for request in requests]
+        for request, masks in zip(requests, store_masks, strict=True):
+            request.store_masks = masks
         group_requests = self._data_plane.prepare_sessions(requests)
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
