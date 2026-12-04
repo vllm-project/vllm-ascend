@@ -76,14 +76,12 @@ class MembPullSendingThread(threading.Thread):
         *,
         ready_event: threading.Event,
         state: ProducerSendState,
-        device_id: int,
     ) -> None:
         super().__init__(daemon=True, name="SfaPDMembPullSendingThread")
         self.timeout = 100.0
         self._mf_meta_sent_paths: set[str] = set()
         self._peer_engine_ids: dict[str, str | None] = {}
         self._state = state
-        self.device_id = device_id
         self.last_layer_idx = state.last_layer_idx
         self.ready_event = ready_event
         self.send_queue: queue.Queue[SendTask] = queue.Queue()
@@ -156,7 +154,10 @@ class MembPullSendingThread(threading.Thread):
 
     def run(self) -> None:
         try:
-            torch.npu.set_device(self.device_id)
+            from vllm.distributed import get_world_group
+
+            local_rank = get_world_group().local_rank
+            torch.npu.set_device(torch.device(f"npu:{local_rank}"))
         except BaseException as error:
             self.startup_error = error
             logger.error("MembPull send thread failed to initialize its NPU device: %s", error)
@@ -166,7 +167,7 @@ class MembPullSendingThread(threading.Thread):
         self.ready_event.set()
 
         encoder = msgspec.msgpack.Encoder()
-        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
+        decoder = msgspec.msgpack.Decoder(type=tuple)
         thread_error = None
         try:
             while not self._stopped:
@@ -490,7 +491,7 @@ class MembPullSendingThread(threading.Thread):
                 if self._state.producer_pp_size > 1:
                     raise RuntimeError("SFAPD producer PP>1 requires a PP-aware D; received a legacy MF_META ACK")
             elif len(payload) == 1:
-                reply: tuple = msgspec.msgpack.Decoder(type=tuple).decode(payload[0])
+                reply = msgspec.msgpack.Decoder(type=tuple).decode(payload[0])
                 if reply != (MF_META_ACK, SFAPD_PROTOCOL_VERSION):
                     raise RuntimeError(f"MembPull P MF_META got unexpected reply: {reply!r}")
             else:

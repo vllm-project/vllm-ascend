@@ -1,4 +1,0 @@
-pr: 20205
-entries:
-  - category: feature
-    text: Added support for updating speculative draft model weights through HCCL weight-transfer sessions.

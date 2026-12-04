@@ -14,41 +14,16 @@ from vllm_ascend.patch.worker import patch_qwen3_5
     not hasattr(patch_qwen3_5, "_gdn_init_with_packed_weight"),
     reason="The 310P branch intentionally does not install packed GDN weights.",
 )
-@pytest.mark.parametrize("checkpoint_enabled", [False, True])
-def test_standard_gdn_constructor_registers_packed_weight_after_base_init(checkpoint_enabled: bool):
+def test_standard_gdn_constructor_registers_packed_weight_after_base_init():
     def fake_original_init(layer, *args, **kwargs):
         del args, kwargs
         torch.nn.Module.__init__(layer)
         layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
-        # Match the packed Qwen3.5 layout set by the real base constructor.
-        layer.gqa_interleaved_layout = False
-        layer.key_dim = 2048
-        layer.value_dim = 4096
-        layer.num_v_heads = 32
-        layer.head_v_dim = 128
-        layer.tp_size = 2
-        layer.in_proj_ba = SimpleNamespace(params_dtype=torch.bfloat16)
-        layer.out_proj = SimpleNamespace()
-        # The real base constructor sets this before checkpoint initialization.
-        # This packed-weight test uses the non-checkpoint cache mode.
-        layer.vllm_config = SimpleNamespace(
-            model_config=layer.model_config,
-            cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none", use_replayssm=False),
-            speculative_config=None,
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
-            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
-        )
         layer.conv1d = torch.nn.Module()
         layer.conv1d.weight = torch.nn.Parameter(torch.empty(6, 1, 4))
         layer.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda _layer: None)
 
-    with (
-        patch.object(patch_qwen3_5, "_GDN_ORIGINAL_INIT", fake_original_init),
-        patch(
-            "vllm_ascend.ops.gdn_checkpoint.get_ascend_config",
-            return_value=SimpleNamespace(gdn_internal_prefill_checkpoints=checkpoint_enabled),
-        ),
-    ):
+    with patch.object(patch_qwen3_5, "_GDN_ORIGINAL_INIT", fake_original_init):
         layer = object.__new__(patch_qwen3_5._GDN_PATCH_TARGET)
         patch_qwen3_5._gdn_init_with_packed_weight(layer)
 
@@ -57,7 +32,6 @@ def test_standard_gdn_constructor_registers_packed_weight_after_base_init(checkp
     assert packed.shape == (4, 6)
     assert packed.dtype == torch.bfloat16
     assert not packed.requires_grad
-    assert not getattr(layer, "_ascend_internal_checkpoint_enabled", False)
 
 
 def test_qwen3_5_text_attention_uses_standard_rope():

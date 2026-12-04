@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -31,15 +30,6 @@ from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGra
 
 from vllm_ascend.utils import weak_ref_tensors
 
-_ENCODER_SUPPORTS_CAPTURE_AXES = (
-    "axis_keys" in inspect.signature(EncoderCudaGraphManager._capture_budget_graph).parameters
-)
-# The verified vLLM commit and v0.34.0 predate cumulative-buffer padding.
-_ENCODER_SUPPORTS_PADDING_LOGIC = hasattr(EncoderCudaGraphManager, "_get_padding_logic")
-
-CaptureAxisKeys = tuple[Hashable, ...]
-EncoderGraphKey = tuple[str, int] | tuple[str, int, CaptureAxisKeys]
-
 # ---------------------------------------------------------------------------
 # Per–encoder-budget ACL graph bookkeeping (ViT FIA tasks)
 # ---------------------------------------------------------------------------
@@ -47,55 +37,29 @@ EncoderGraphKey = tuple[str, int] | tuple[str, int, CaptureAxisKeys]
 
 @dataclass
 class EncoderGraphParams:
-    """FIA graph-task state keyed by encoder path, budget, and optional capture axes."""
+    """Mirrors :class:`vllm_ascend.compilation.acl_graph.GraphParams` but keyed by encoder token budget."""
 
-    events: dict[EncoderGraphKey, list[torch.npu.ExternalEvent]] = field(default_factory=dict)
-    workspaces: dict[EncoderGraphKey, torch.Tensor | None] = field(default_factory=dict)
-    handles: dict[EncoderGraphKey, list[Any]] = field(default_factory=dict)
+    # TODO: Fully support upstream dual-path encoder graph on Ascend. The
+    # current FIA bookkeeping is keyed only by token_budget; dual-path models
+    # need graph params separated by (path, token_budget).
+    events: dict[int, list[torch.npu.ExternalEvent]] = field(default_factory=dict)
+    workspaces: dict[int, torch.Tensor | None] = field(default_factory=dict)
+    handles: dict[int, list[Any]] = field(default_factory=dict)
     # Flattened per-forward insertion order (one entry per ViT block invocation).
-    attn_params: dict[EncoderGraphKey, list[tuple]] = field(default_factory=dict)
+    attn_params: dict[int, list[tuple]] = field(default_factory=dict)
 
 
 _encoder_graph_params: EncoderGraphParams | None = None
 
 
-def _graph_key(
-    token_budget: int,
-    path: str = "default",
-    axis_keys: CaptureAxisKeys = (),
-) -> EncoderGraphKey:
-    return (path, token_budget, axis_keys) if axis_keys else (path, token_budget)
-
-
-def _ensure_graph_params(key: EncoderGraphKey) -> None:
-    params = get_encoder_graph_params()
-    if params is None:
-        raise RuntimeError("Encoder graph parameters must be initialized before capture.")
-    params.events.setdefault(key, [])
-    params.workspaces.setdefault(key, None)
-    params.handles.setdefault(key, [])
-    params.attn_params.setdefault(key, [])
-
-
-def set_encoder_graph_params(
-    path_token_budgets: dict[str, list[int]] | list[int],
-) -> None:
+def set_encoder_graph_params(token_budgets: list[int]) -> None:
     global _encoder_graph_params
-    # Accept the old list form for callers outside this module while keeping
-    # independent FIA state for every upstream encoder graph path.
-    if isinstance(path_token_budgets, list):
-        path_token_budgets = {"default": path_token_budgets}
-    keys = {
-        _graph_key(token_budget, path)
-        for path, budgets in path_token_budgets.items()
-        for token_budget in budgets
-        if token_budget > 0
-    }
+    budgets_sorted_unique = sorted(token_budgets)
     _encoder_graph_params = EncoderGraphParams(
-        events={key: [] for key in sorted(keys)},
-        workspaces={key: None for key in sorted(keys)},
-        handles={key: [] for key in sorted(keys)},
-        attn_params={key: [] for key in sorted(keys)},
+        events={b: [] for b in budgets_sorted_unique},
+        workspaces={b: None for b in budgets_sorted_unique},
+        handles={b: [] for b in budgets_sorted_unique},
+        attn_params={b: [] for b in budgets_sorted_unique},
     )
 
 
@@ -103,15 +67,10 @@ def get_encoder_graph_params() -> EncoderGraphParams | None:
     return _encoder_graph_params
 
 
-def update_encoder_graph_workspace(
-    token_budget: int,
-    workspace: torch.Tensor,
-    path: str = "default",
-    axis_keys: CaptureAxisKeys = (),
-) -> None:
+def update_encoder_graph_workspace(token_budget: int, workspace: torch.Tensor) -> None:
     if _encoder_graph_params is None:
         return
-    _encoder_graph_params.workspaces[_graph_key(token_budget, path, axis_keys)] = workspace
+    _encoder_graph_params.workspaces[token_budget] = workspace
 
 
 # ---------------------------------------------------------------------------
@@ -128,8 +87,6 @@ class EncoderForwardContext:
     """
 
     token_budget: int | None = None
-    path: str = "default"
-    axis_keys: CaptureAxisKeys = ()
     capturing: bool = False
     cu_seqlens_cpu: torch.Tensor | None = None
 
@@ -145,8 +102,6 @@ def _reset_encoder_forward_context() -> None:
     """Clear replay-time host length fields."""
 
     _context.token_budget = None
-    _context.path = "default"
-    _context.axis_keys = ()
     _context.capturing = False
     _context.cu_seqlens_cpu = None
 
@@ -156,8 +111,6 @@ def set_encoder_forward_context(
     token_budget: int,
     capturing: bool,
     *,
-    path: str = "default",
-    axis_keys: CaptureAxisKeys = (),
     cu_seqlens_cpu: torch.Tensor | None = None,
 ):
     """Enter encoder graph replay (FIA host args): callers must pass lengths each time.
@@ -167,8 +120,6 @@ def set_encoder_forward_context(
     """
 
     _context.token_budget = token_budget
-    _context.path = path
-    _context.axis_keys = axis_keys
     _context.capturing = capturing
     _context.cu_seqlens_cpu = cu_seqlens_cpu
     try:
@@ -227,8 +178,6 @@ def maybe_compute_actual_seq_lengths(
 def update_encoder_graph_params(
     update_stream: torch.npu.Stream,
     token_budget: int,
-    path: str = "default",
-    axis_keys: CaptureAxisKeys = (),
 ) -> None:
     """Re-bind fused infer attention host tensors inside the encoder NPUGraph (parallel to LLM path).
 
@@ -238,29 +187,21 @@ def update_encoder_graph_params(
     """
 
     params = get_encoder_graph_params()
-    graph_key = _graph_key(token_budget, path, axis_keys)
-    if params is None or graph_key not in params.handles:
+    if params is None or token_budget not in params.handles:
         return
 
-    handles = params.handles[graph_key]
-    events = params.events[graph_key]
-    attn_blocks = params.attn_params[graph_key]
-    workspace = params.workspaces.get(graph_key)
+    handles = params.handles[token_budget]
+    events = params.events[token_budget]
+    attn_blocks = params.attn_params[token_budget]
+    workspace = params.workspaces.get(token_budget)
 
     if len(handles) != len(events) or len(handles) != len(attn_blocks):
         raise RuntimeError(
             "Encoder graph bookkeeping is inconsistent: "
-            f"path={path!r} budget={token_budget} handles={len(handles)} "
+            f"budget={token_budget} handles={len(handles)} "
             f"events={len(events)} attn_blocks={len(attn_blocks)}"
         )
 
-    cu_seqlens_cpu = get_encoder_forward_context().cu_seqlens_cpu
-    if cu_seqlens_cpu is None:
-        if handles:
-            raise RuntimeError(f"Missing replay cu_seqlens for encoder graph path={path!r} budget={token_budget}")
-        return
-
-    actual_seq_lengths_cache: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
     with torch.npu.stream(update_stream):
         for handle, event, packed in zip(handles, events, attn_blocks):
             (
@@ -279,17 +220,14 @@ def update_encoder_graph_params(
 
             num_query_tokens = query.shape[0]
             num_kv_tokens = key.shape[0]
-            shape_key = (num_query_tokens, num_kv_tokens)
-            actual_seq_lengths = actual_seq_lengths_cache.get(shape_key)
-            if actual_seq_lengths is None:
-                actual_seq_lengths = maybe_compute_actual_seq_lengths(
-                    cu_seqlens_cpu,
-                    num_query_tokens,
-                    num_kv_tokens,
-                    cudagraph_mm_encoder=True,
-                )
-                actual_seq_lengths_cache[shape_key] = actual_seq_lengths
-            actual_seq_lengths_q, actual_seq_lengths_kv = actual_seq_lengths
+            cu_seqlens_cpu = get_encoder_forward_context().cu_seqlens_cpu
+
+            actual_seq_lengths_q, actual_seq_lengths_kv = maybe_compute_actual_seq_lengths(
+                cu_seqlens_cpu,
+                num_query_tokens,
+                num_kv_tokens,
+                cudagraph_mm_encoder=True,
+            )
 
             torch.npu.graph_task_update_begin(update_stream, handle)
             torch_npu.npu_fused_infer_attention_score.out(
@@ -321,144 +259,93 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Keep the upstream lifecycle invariant used by EncoderRunner:
-        # graph_pool is None until capture has completed/started.
-        self.graph_pool = None
+        self.graph_pool = current_platform.get_global_graph_pool()
         self.update_stream: torch.npu.Stream | None = None
 
     def capture(self, graph_pool: Any | None = None):
-        encoder_graph_pool = graph_pool if graph_pool is not None else current_platform.get_global_graph_pool()
+        encoder_graph_pool = graph_pool if graph_pool is not None else self.graph_pool
         self.graph_pool = encoder_graph_pool
 
-        set_encoder_graph_params(self.path_token_budgets)
-        try:
-            super().capture(graph_pool=encoder_graph_pool)
-            weak_ref_workspaces()
-        except Exception:
-            self.clear()
-            raise
+        set_encoder_graph_params(self.token_budgets)
 
-    def _capture_budget_graph(self, token_budget: int, path: str = "default", axis_keys: CaptureAxisKeys = ()):
-        _ensure_graph_params(_graph_key(token_budget, path, axis_keys))
+        super().capture(graph_pool=encoder_graph_pool)
 
-        # Every frame yields at least one token, so a batch that fits the
-        # budget has at most token_budget frames.
-        max_frames_per_batch = min(self.max_frames_per_batch, token_budget)
+        weak_ref_workspaces()
+
+    def _capture_budget_graph(self, token_budget: int, path: str = "default", axis_keys: tuple[Hashable, ...] = ()):
+        if axis_keys:
+            raise NotImplementedError("Encoder ACL graphs with capture axes are not supported.")
+
         logger.debug(
             "Capturing encoder aclgraph for budget=%d, max_batch_size=%d, max_frames_per_batch=%d",
             token_budget,
             self.max_batch_size,
-            max_frames_per_batch,
+            self.max_frames_per_batch,
         )
 
-        capture_args = (
+        capture_inputs = self.model.prepare_encoder_cudagraph_capture_inputs(
             token_budget,
             self.max_batch_size,
-            max_frames_per_batch,
+            self.max_frames_per_batch,
             self.device,
             self.dtype,
             path,
         )
-        capture_inputs = self.model.prepare_encoder_cudagraph_capture_inputs(
-            *capture_args,
-            *((axis_keys,) if _ENCODER_SUPPORTS_CAPTURE_AXES else ()),
-        )
 
         values = capture_inputs.values
-        # The base capture loop visits budgets largest-first.
-        share_key = (path, axis_keys)
-        shared = self._shared_input_buffers.get(share_key)
-        if shared is None:
-            self._shared_input_buffers[share_key] = values
-        else:
-            values = self._share_prefix_compatible(values, shared)
-            self._shared_input_keys.setdefault(share_key, set()).update(
-                key for key, buf in values.items() if buf is not capture_inputs.values[key]
-            )
-
-        # Probe eagerly: recording FIA tasks here would pollute the handles
-        # belonging to the actual graph capture below.
-        with torch.inference_mode():
-            output = self.model.encoder_cudagraph_forward(dict(values), path=path)
-            shared_out = self._shared_output_buffers.get(share_key)
-            if shared_out is None or output.shape[0] > shared_out.shape[0]:
-                shared_out = torch.empty_like(output)
-                self._shared_output_buffers[share_key] = shared_out
-            output_buffer = shared_out[: output.shape[0]]
 
         graph = torch.npu.NPUGraph()
         with (
-            set_encoder_forward_context(token_budget, True, path=path, axis_keys=axis_keys),
+            set_encoder_forward_context(token_budget, True),
             torch.inference_mode(),
             torch.npu.graph(graph, self.graph_pool),
         ):
-            output = self.model.encoder_cudagraph_forward(dict(values), path=path)
-            output_buffer.copy_(output)
+            output = weak_ref_tensors(self.model.encoder_cudagraph_forward(dict(values), path=path))
 
         graph_meta = BudgetGraphMetadata(
             token_budget=token_budget,
             max_batch_size=self.max_batch_size,
-            max_frames_per_batch=max_frames_per_batch,
+            max_frames_per_batch=self.max_frames_per_batch,
             graph=graph,
             input_buffers=values,
-            # Unlike graph-pool intermediates, this allocation lives outside
-            # the graph pool and must remain strongly referenced (see #16794).
-            output_buffer=output_buffer,
-            **({"axis_keys": axis_keys} if _ENCODER_SUPPORTS_CAPTURE_AXES else {}),
+            output_buffer=weak_ref_tensors(output),
         )
         graph_set = self._get_graph_set(path)
-        graph_map_key = token_budget if not axis_keys else (token_budget, axis_keys)
-        graph_set[graph_map_key] = graph_meta
+        graph_set[token_budget] = graph_meta
 
     def _run_budget_graph(
         self,
         mm_kwargs: dict[str, Any],
         token_budget: int,
         path: str = "default",
-        axis_keys: CaptureAxisKeys = (),
+        axis_keys: tuple[Hashable, ...] = (),
     ) -> torch.Tensor | None:
+        if axis_keys:
+            raise NotImplementedError("Encoder ACL graphs with capture axes are not supported.")
+
         num_items = len(self._get_item_specs(mm_kwargs))
         graph_set = self._get_graph_set(path)
-        graph_map_key = token_budget if not axis_keys else (token_budget, axis_keys)
-        if graph_map_key not in graph_set:
+        if token_budget not in graph_set:
             self.graph_misses += num_items
             return None
-        graph_meta = graph_set[graph_map_key]
+        graph_meta = graph_set[token_budget]
 
         replay = self.model.prepare_encoder_cudagraph_replay_buffers(
             mm_kwargs,
             self.max_batch_size,
-            graph_meta.max_frames_per_batch,
+            self.max_frames_per_batch,
             path,
         )
-        # Check replay capacity before copying buffers.
-        if any(
-            src is not None and src.ndim > 0 and src.shape[0] > buf.shape[0]
-            for key, buf in graph_meta.input_buffers.items()
-            for src in (replay.values.get(key),)
-        ):
-            self.graph_misses += num_items
-            with torch.inference_mode():
-                return self.model.encoder_eager_forward(mm_kwargs, path=path)
+        buffer_items = graph_meta.input_buffers.items()
 
-        shared_keys = self._shared_input_keys.get((path, axis_keys), ())
-        for key, buf in graph_meta.input_buffers.items():
+        for key, buf in buffer_items:
             src = replay.values.get(key)
             if src is None:
-                if key in shared_keys:
-                    raise RuntimeError(
-                        f"Encoder ACL graph buffer {key!r} is shared across token budgets; "
-                        "replay must provide its values."
-                    )
                 continue
             if src.ndim == 0:
                 buf.copy_(src)
             else:
-                padding_logic = (
-                    self._get_padding_logic(self.config, key)
-                    if _ENCODER_SUPPORTS_PADDING_LOGIC
-                    else self.config.padding_logics.get(key, self._copy_padded_buffer)
-                )
+                padding_logic = self.config.padding_logics.get(key, self._copy_padded_buffer)
                 padding_logic(buf, src)
 
         cu_seqlens = graph_meta.input_buffers.get("cu_seqlens")
@@ -467,33 +354,18 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
         update_stream = self.update_stream
         if update_stream is None:
             update_stream = torch.npu.Stream()
-            self.update_stream = update_stream
 
-        # Input buffers are populated on the current stream. The side stream
-        # that updates FIA graph tasks must not race those copies (or an earlier
-        # replay) before the graph is launched.
-        update_stream.wait_stream(torch.npu.current_stream())
         graph_meta.graph.replay()
 
         with set_encoder_forward_context(
             token_budget,
             False,
-            path=path,
-            axis_keys=axis_keys,
             cu_seqlens_cpu=cu_seqlens_cpu,
         ):
-            update_encoder_graph_params(update_stream, token_budget, path=path, axis_keys=axis_keys)
+            update_encoder_graph_params(update_stream, token_budget)
 
         self.graph_hits += num_items
         return graph_meta.output_buffer
-
-    def clear(self) -> None:
-        """Release graph-owned tensors and reset the FIA replay state."""
-        global _encoder_graph_params
-        super().clear()
-        _encoder_graph_params = None
-        _reset_encoder_forward_context()
-        self.update_stream = None
 
 
 def weak_ref_workspaces() -> None:

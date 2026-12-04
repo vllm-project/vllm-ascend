@@ -1,15 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
 from vllm.config import VllmConfig
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, UniformTypeKVCacheSpecs
 
-from vllm_ascend.core.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.core.kv_cache_placement import (
     KVPP_SCRATCH_BUFFER_COUNT,
     build_kvpp_layer_layout,
@@ -28,7 +21,7 @@ def _allocate_kvpp_buffer(size: int, device: torch.device) -> torch.Tensor:
 def get_kvpp_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
     specs: dict[str, KVCacheSpec] = {}
     for group in kv_cache_config.kv_cache_groups:
-        spec = get_group_layout(group)
+        spec = group.kv_cache_spec
         for name in group.layer_names:
             specs[name] = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
     return specs

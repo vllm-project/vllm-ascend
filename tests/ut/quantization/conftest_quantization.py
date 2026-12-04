@@ -93,9 +93,7 @@ def create_mock_vllm_config(
     mock_config.quant_config = Mock(quant_description=quant_description)
     mock_config.model_config = Mock(
         dtype=model_dtype,
-        architectures=[],
         hf_config=Mock(model_type=None),
-        hf_text_config=Mock(model_type=None),
         enforce_eager=enforce_eager,
     )
 
@@ -123,8 +121,12 @@ def create_mock_vllm_config(
     return mock_config
 
 
-def create_mock_ascend_config():
-    return Mock()
+def create_mock_ascend_config(
+    dynamic_eplb=False,
+):
+    mock_config = Mock()
+    mock_config.eplb_config = Mock(dynamic_eplb=dynamic_eplb)
+    return mock_config
 
 
 def create_moe_layer(

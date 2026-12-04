@@ -200,7 +200,7 @@ class MembPullReadThread(threading.Thread):
                 return
             finally:
                 self.ready_event.set()
-            decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
+            decoder = msgspec.msgpack.Decoder(type=tuple)
             encoder = msgspec.msgpack.Encoder()
             while not self._stop_event.is_set():
                 try:

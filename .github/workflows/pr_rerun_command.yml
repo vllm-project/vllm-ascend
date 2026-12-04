@@ -34,7 +34,7 @@ permissions:
 jobs:
   rerun:
     name: Re-run failed CI jobs
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-amd64-cpu-4-hk
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
     outputs:
@@ -112,15 +112,9 @@ jobs:
             exit 0
           fi
 
-          # Normalize E2E run titles to a stable workflow name before deduplication.
-          # Keep only the latest run per workflow name (by run ID).
-          # Filter ignored-label E2E runs before dedup so they cannot shadow
-          # the real failed CI run for this commit.
+          # Dedup: keep only the latest run per workflow name (by run ID)
           CANDIDATE_RUNS=$(echo "$RUNS" | jq -r '
-            [.workflow_runs[]
-              | select(.path != ".github/workflows/pr_test.yaml" or (((.display_title // "") | startswith("E2E (ignored label): ")) | not))
-              | {id: .id, name: (if .path == ".github/workflows/pr_test.yaml" then "E2E" else .name end),
-                 status: .status, conclusion: .conclusion, event: .event}] |
+            [.workflow_runs[] | {id: .id, name: .name, status: .status, conclusion: .conclusion, event: .event}] |
             group_by(.name) |
             map(max_by(.id)) |
             .[] | "\(.id)|\(.name)|\(.status)|\(.conclusion // "null")|\(.event)"')

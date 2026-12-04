@@ -1,5 +1,0 @@
-pr: 23776
-entries:
-  - category: bugfix
-    text: Fixed a MegaMoe capacity error after DeepSeek V4.1 prefix-cache hits when bounded SWA replay and prefill context parallelism are enabled.
-    model: deepseek-v4.1

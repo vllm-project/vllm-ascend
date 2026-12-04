@@ -28,10 +28,6 @@ from vllm_ascend.attention.dsa_v1 import (
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.turboquant import SLOT_BYTES, is_turboquant
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 
 def get_dsv4_block_sizes(use_a5_bf16_kv: bool = False):
@@ -135,23 +131,6 @@ class DSAAttention(nn.Module, AttentionLayerBase):
         else:
             self.attn_backend = AscendDSASWABackend
 
-        # These layers assign their backend here instead of asking the platform
-        # selector, so they never reach ``get_attn_backend_cls``. Ask the backend the
-        # same question it answers there.
-        if not self.attn_backend.supports_kv_cache_dtype(kv_cache_dtype):
-            # List what this backend accepts *here*: the device narrows the declared
-            # set, and naming a dtype that was just refused would contradict it.
-            supported = sorted(
-                dtype
-                for dtype in self.attn_backend.supported_kv_cache_dtypes
-                if self.attn_backend.supports_kv_cache_dtype(dtype)
-            )
-            hint = f" Supported kv_cache_dtype values: {', '.join(supported)}." if supported else ""
-            raise ValueError(
-                f"KV cache dtype {kv_cache_dtype!r} is not supported by the attention "
-                f"backend {self.attn_backend.__name__}. Reasons: kv_cache_dtype not supported.{hint}"
-            )
-
         # NOTE(zxr): vllm_is_batch_invariant is delete during updating to v0.20.1
         if (
             cache_config is not None
@@ -191,7 +170,6 @@ class DSAAttention(nn.Module, AttentionLayerBase):
         ]
         self.kv_cache_dtype = kv_cache_dtype
 
-        self.act_dtype = torch.get_default_dtype()
         self.use_sparse = True
 
     def forward(
@@ -203,23 +181,12 @@ class DSAAttention(nn.Module, AttentionLayerBase):
     ) -> torch.Tensor:
         return q
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None):
-        # #57678 calls attention hooks without arguments on main.
-        if act_dtype is None:
-            act_dtype = self.act_dtype
+    def process_weights_after_loading(self, act_dtype: torch.dtype):
         if hasattr(self.impl, "process_weights_after_loading"):
             self.impl.process_weights_after_loading(act_dtype)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
-
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            spec = self.get_kv_cache_spec(vllm_config)
-            if spec is None:
-                return None
-            return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         if self.compress_ratio <= 1:  # SWA part. Allocated separately as DeepseekV4SWACache.
@@ -233,16 +200,19 @@ class DSAAttention(nn.Module, AttentionLayerBase):
         cached_head_size = self.head_size + 96 if has_compressed_cache and not use_bf16_kv else self.head_size
         if is_turboquant(vllm_config) and self.compress_ratio == 4:
             cached_head_size = SLOT_BYTES
-        num_states = dsv4_block_sizes(vllm_config)[vllm_config.cache_config.block_size][0][0]
+        storage_block_size = dsv4_block_sizes(vllm_config)[vllm_config.cache_config.block_size][0][0]
+        # vLLM #51718 replaced MLAAttentionSpec.compress_ratio with
+        # AttentionSpec.tokens_per_state on main.
+        ratio_kwargs: dict[str, Any] = {"tokens_per_state": self.compress_ratio}
         return AscendMLAAttentionSpec(
             # The scheduler operates in raw-token units. Ascend kernels keep
-            # using the compressed page exposed by num_states.
-            block_size=num_states * self.compress_ratio,
-            num_query_heads=self.n_local_heads,
+            # using the compressed page exposed by storage_block_size.
+            block_size=storage_block_size * self.compress_ratio,
+            num_heads=self.n_local_heads,
             num_kv_heads=1,
             head_size=cached_head_size,
             dtype=kv_cache_dtype,
             model_version="deepseek_v4",
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
-            tokens_per_state=self.compress_ratio,
+            **ratio_kwargs,
         )

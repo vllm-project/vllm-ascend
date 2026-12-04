@@ -53,40 +53,17 @@ json2args() {
   echo "$args"
 }
 
-stop_benchmark_server() {
-  local server_pid=$1
-  local attempt
-
-  kill -TERM -- "-$server_pid" 2>/dev/null || true
-  for ((attempt = 0; attempt < 50; attempt++)); do
-    if ! kill -0 -- "-$server_pid" 2>/dev/null; then
-      break
-    fi
-    sleep 0.1
-  done
-  if kill -0 -- "-$server_pid" 2>/dev/null; then
-    kill -KILL -- "-$server_pid" 2>/dev/null || true
-  fi
-  wait "$server_pid" 2>/dev/null || true
-}
-
 wait_for_server() {
-  local server_pid=$1
-  local server_port=$2
   local waited=0
   local timeout_sec=1200
 
   while (( waited < timeout_sec )); do
-    if ! kill -0 "$server_pid" 2>/dev/null; then
-      echo "vLLM server exited before becoming healthy." >&2
-      return 1
-    fi
-    if curl --fail --silent --max-time 1 "http://localhost:${server_port}/health" > /dev/null; then
+    if curl -s -X GET localhost:8000/health > /dev/null; then
       return 0
     fi
     echo "Waiting for vllm server to start..."
     sleep 1
-    ((++waited))
+    ((waited++))
   done
 
   echo "Timeout waiting for server"
@@ -231,8 +208,6 @@ run_serving_tests() {
     # get client and server arguments
     server_params=$(echo "$params" | jq -r '.server_parameters')
     client_params=$(echo "$params" | jq -r '.client_parameters')
-    local server_port
-    server_port=$(jq -r '.port // 8000' <<< "$server_params")
     server_args=$(json2args "$server_params")
     client_args=$(json2args "$client_params")
     qps_list=$(echo "$params" | jq -r '.qps_list')
@@ -254,18 +229,16 @@ run_serving_tests() {
     # run the server
     echo "Running test case $test_name"
     echo "Server command: $server_command"
-    setsid bash -c "exec $server_command" &
+    bash -c "$server_command" &
     server_pid=$!
 
     # wait until the server is alive
-    if wait_for_server "$server_pid" "$server_port"; then
+    if wait_for_server; then
       echo ""
       echo "vllm server is up and running."
     else
       echo ""
-      echo "vLLM server failed readiness; aborting benchmark $test_name." >&2
-      stop_benchmark_server "$server_pid"
-      return 1
+      echo "vllm failed to start within the timeout period."
     fi
 
     # iterate over different QPS

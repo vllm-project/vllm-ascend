@@ -1,4 +1,0 @@
-pr: 24136
-entries:
-  - category: documentation
-    text: Added a structured decision models guide with verified vLLM revisions, Ascend hardware, and a Clef-Omni serving example.

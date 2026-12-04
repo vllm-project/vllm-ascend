@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import os
-import time
 from typing import Any
 from unittest.mock import patch
 
@@ -35,11 +34,7 @@ EXPECTED_ANSWER_PREFIXES = [
     ("January",),
 ]
 ASYNC_EPLB_CYCLE_CHUNK_TOKENS = 32
-# One asynchronous cycle first computes the new placement and then commits one
-# of this model's 48 MoE layers per forward step. A decode step takes only a few
-# milliseconds, so a fixed number of chunks can run out before the placement
-# alone is ready. Bound the wait by wall-clock time instead.
-ASYNC_EPLB_CYCLE_TIMEOUT_SECONDS = 120.0
+ASYNC_EPLB_CYCLE_MAX_CHUNKS = 12
 
 
 def _assert_expected_answers(outputs, name: str) -> None:
@@ -105,8 +100,9 @@ def _run_dp2_tp2(capfd: pytest.CaptureFixture[str]):
         outputs = runner.generate_greedy(PROMPTS, max_tokens=16)
         captured = capfd.readouterr()
         captured_output += captured.out + captured.err
-        deadline = time.monotonic() + ASYNC_EPLB_CYCLE_TIMEOUT_SECONDS
-        while ASYNC_EPLB_CYCLE_COMMITTED_LOG not in captured_output and time.monotonic() < deadline:
+        for _ in range(ASYNC_EPLB_CYCLE_MAX_CHUNKS):
+            if ASYNC_EPLB_CYCLE_COMMITTED_LOG in captured_output:
+                break
             # The upstream async worker commits one of this model's 48 MoE
             # layers per forward step. Decode in bounded chunks so weight
             # transfers have time to finish, stopping as soon as the cycle is
@@ -137,6 +133,7 @@ def _run_dp2_tp2(capfd: pytest.CaptureFixture[str]):
 @patch.dict(
     os.environ,
     {
+        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_LOGGING_LEVEL": "INFO",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "1024",

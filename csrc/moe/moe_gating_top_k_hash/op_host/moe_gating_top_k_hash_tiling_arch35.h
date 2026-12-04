@@ -45,7 +45,6 @@ const static int64_t BIAS_INPUT_INDEX = 1;
 const static int64_t INPUT_IDS_INPUT_INDEX = 2;
 const static int64_t TID_TO_EID_INPUT_INDEX = 3;
 const static int64_t BIAS_VL_INPUT_INDEX = 4;
-const static int64_t ROUTING_TABLE_INPUT_INDEX = 5;
 const static int64_t Y_OUTPUT_INDEX = 0;
 const static int64_t EXPERT_IDX_OUTPUT_INDEX = 1;
 const static int64_t OUT_OUTPUT_INDEX = 2;
@@ -270,20 +269,8 @@ ge::graphStatus MoeGatingTopKHashTilingRegbase::CheckAttr()
              groupExpertCount, groupSelectMode_),
         return ge::GRAPH_FAILED);
 
-    OPS_ERR_IF((normType_ == NORM_TYPE_SOFTMAX || normType_ == NORM_TYPE_SIGMOID) &&
-                   (renorm_ == 1 || moeGatingTopKTilingData_.get_routingTableRows() > 0) &&
-                   (inputIdsShape_ != nullptr || tid2eidShape_ != nullptr || addBiasVl_),
-               OPS_LOG_E(context_, "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs"),
-               return ge::GRAPH_FAILED);
-
-    OPS_ERR_IF(moeGatingTopKTilingData_.get_routingTableRows() > 0 &&
-                   normType_ == NORM_TYPE_SOFTPLUS && groupCount_ != 1,
-               OPS_LOG_E(context_, "Fused EPLB mapping requires ungrouped sqrtsoftplus routing"),
-               return ge::GRAPH_FAILED);
-
-    OPS_ERR_IF(renorm_ != RENORM_NO &&
-                   !(renorm_ == 1 && (normType_ == NORM_TYPE_SOFTMAX || normType_ == NORM_TYPE_SIGMOID)),
-                OPS_LOG_E(context_, "renorm must be 0, or 1 for softmax/sigmoid"),
+    OPS_ERR_IF(renorm_ != RENORM_NO,
+                OPS_LOG_E(context_, "renorm is: %ld, but currently only support %ld.", renorm_, RENORM_NO),
                 return ge::GRAPH_FAILED);
 
     OPS_ERR_IF(normType_ != NORM_TYPE_SOFTMAX && normType_ != NORM_TYPE_SIGMOID && normType_ != NORM_TYPE_SOFTPLUS,
@@ -309,18 +296,6 @@ ge::graphStatus MoeGatingTopKHashTilingRegbase::GetShapeAttrsInfo()
     tid2eidShape_ = tid2eidShapePtr == nullptr ? nullptr : &tid2eidShapePtr->GetStorageShape();
     auto biasVlShapePtr = context_->GetOptionalInputShape(BIAS_VL_INPUT_INDEX);
     biasVlShape_ = biasVlShapePtr == nullptr ? nullptr : &biasVlShapePtr->GetStorageShape();
-
-    auto routingShape = context_->GetOptionalInputShape(ROUTING_TABLE_INPUT_INDEX);
-    moeGatingTopKTilingData_.set_routingTableRows(0);
-    if (routingShape != nullptr) {
-        const auto& shape = routingShape->GetStorageShape();
-        OPS_ERR_IF(shape.GetDimNum() != 2 || shape.GetDim(0) <= 0 ||
-                       shape.GetDim(1) != xShape_->GetDim(1),
-                   OPS_LOG_E(context_, "Invalid EPLB routing table shape"), return ge::GRAPH_FAILED);
-        OPS_ERR_IF(context_->GetOptionalInputDesc(ROUTING_TABLE_INPUT_INDEX)->GetDataType() != ge::DT_INT32,
-                   OPS_LOG_E(context_, "EPLB routing table must be int32"), return ge::GRAPH_FAILED);
-        moeGatingTopKTilingData_.set_routingTableRows(shape.GetDim(0));
-    }
 
     // 获取输出shape
     auto yShapePtr = context_->GetOutputShape(Y_OUTPUT_INDEX);

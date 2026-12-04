@@ -1,4 +1,0 @@
-pr: 23826
-entries:
-  - category: bugfix
-    text: GLM DSpARK drafts now use the configured checkpoint revision when resolving the draft architecture.

@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import os
+from unittest.mock import patch
 
 import pytest
 from vllm import SamplingParams
@@ -47,6 +49,7 @@ DSPARK_MODELS = ["deepseek-ai/dspark_qwen3_8b_block7"]
         ),
     ],
 )
+@patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "1"})
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dspark_spec_decoding(
     model: str,
@@ -100,6 +103,7 @@ def test_dspark_spec_decoding(
 @pytest.mark.parametrize("dspark_model", DSPARK_MODELS)
 @pytest.mark.parametrize("max_tokens", [64])
 @pytest.mark.parametrize("enforce_eager", [False])
+@patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "1"})
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dspark_probabilistic_spec_decoding(
     model: str,

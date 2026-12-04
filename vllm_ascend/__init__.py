@@ -78,27 +78,19 @@ def register():
 def register_connector():
     _ensure_global_patch()
 
-    from vllm_ascend.distributed.ec_transfer import (
-        register_connector as register_ec_connector,
-    )
-    from vllm_ascend.distributed.kv_transfer import (
-        register_connector as register_kv_connector,
-    )
+    from vllm_ascend.distributed.kv_transfer import register_connector
     from vllm_ascend.distributed.weight_transfer import register_engine
 
-    register_kv_connector()
-    register_ec_connector()
+    register_connector()
     register_engine()
 
 
 def register_model_loader():
     _ensure_global_patch()
 
-    from .model_loader.bigtensorloader import register_bigtensor_loader
     from .model_loader.netloader import register_netloader
     from .model_loader.rfork import register_rforkloader
 
-    register_bigtensor_loader()
     register_netloader()
     register_rforkloader()
 

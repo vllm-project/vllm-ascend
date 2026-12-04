@@ -46,8 +46,6 @@ import pytest
 import torch
 from einops import rearrange
 
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.mamba.lightning_attn import (
     AscendLightningAttentionKernel,
     lightning_attention_npu,
@@ -340,19 +338,24 @@ def _get_tolerances(dtype):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("b", "h", "n", "d", "e", "dtype"),
     [
         pytest.param(*case, id=f"b{case[0]}-h{case[1]}-n{case[2]}-d{case[3]}-e{case[4]}-{str(case[5]).split('.')[-1]}")
         for case in [
-            # Partial tail and the exact 256-token block boundary.
+            # Small seq, basic sanity
+            (1, 4, 32, 128, 64, torch.bfloat16),
+            # n < BLOCK (256), not aligned
             (1, 4, 100, 128, 128, torch.bfloat16),
+            # float16 dtype
             (1, 4, 256, 128, 128, torch.float16),
-            # Preserve FP32 and the smaller head width with unequal value dimension.
+            # float32 dtype
             (1, 4, 128, 128, 128, torch.float32),
+            # batch > 1
+            (2, 4, 128, 128, 64, torch.bfloat16),
+            # d = 64 (smaller head dim)
+            (1, 4, 128, 64, 64, torch.bfloat16),
+            # e != d
             (1, 4, 128, 64, 128, torch.bfloat16),
         ]
     ],
@@ -393,9 +396,6 @@ def test_lightning_attention_npu_single_chunk(b, h, n, d, e, dtype):
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("b", "h", "n", "d", "e", "dtype"),
     [
@@ -445,9 +445,6 @@ def test_lightning_attention_npu_single_chunk_with_kv_history(b, h, n, d, e, dty
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("b", "h", "n", "d", "e", "dtype"),
     [
@@ -511,9 +508,6 @@ def test_lightning_attention_npu_multi_block(b, h, n, d, e, dtype):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("b", "h", "n", "d", "e", "dtype"),
     [
@@ -566,9 +560,6 @@ def test_lightning_attention_npu(b, h, n, d, e, dtype):
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("b", "h", "n", "d", "e", "dtype"),
     [
@@ -619,9 +610,6 @@ def test_lightning_attention_npu_with_kv_history(b, h, n, d, e, dtype):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("h", "n", "d", "e", "dtype"),
     [
@@ -677,9 +665,6 @@ def test_ascend_lightning_attention_kernel_prefix(h, n, d, e, dtype):
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("h", "n", "d", "e", "dtype"),
     [
@@ -729,9 +714,6 @@ def test_ascend_lightning_attention_kernel_prefix_with_history(h, n, d, e, dtype
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 @pytest.mark.parametrize(
     ("h", "n", "d", "e"),
     [
@@ -780,9 +762,6 @@ def test_ascend_lightning_attention_kernel_prefix_multi_block(h, n, d, e):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 def test_lightning_attention_npu_output_shapes():
     """Verify output tensor shapes match expected shapes."""
     torch.manual_seed(42)
@@ -805,9 +784,6 @@ def test_lightning_attention_npu_output_shapes():
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 def test_ascend_kernel_prefix_output_shape():
     """Verify AscendLightningAttentionKernel.jit_linear_forward_prefix output shape."""
     torch.manual_seed(42)
@@ -831,9 +807,6 @@ def test_ascend_kernel_prefix_output_shape():
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 def test_lightning_attention_output_no_nan():
     """Verify the output does not contain NaN or Inf values."""
     torch.manual_seed(42)
@@ -856,9 +829,6 @@ def test_lightning_attention_output_no_nan():
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 def test_lightning_attention_causal_property():
     """Verify causal property: output at position t should not depend on
     keys/values at positions > t.
@@ -901,9 +871,6 @@ def test_lightning_attention_causal_property():
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
 def test_lightning_attention_decay_effect():
     """Verify that different decay rates produce different outputs.
 

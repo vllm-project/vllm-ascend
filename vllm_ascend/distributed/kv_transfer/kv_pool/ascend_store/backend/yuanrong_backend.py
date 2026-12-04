@@ -9,11 +9,6 @@ from vllm.logger import logger
 from vllm.utils.network_utils import split_host_port
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
-    BufferDescriptor,
-    MemoryLocation,
-    buffer_arrays,
-)
 
 
 @dataclass
@@ -117,10 +112,8 @@ class YuanrongBackend(Backend):
     def create_scheduler_client(cls, parallel_config: ParallelConfig):
         return cls(parallel_config, enable_data_plane=False)
 
-    def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
-        if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
-            raise ValueError("Yuanrong does not support Host pool buffers")
-        self._registered_buffers = buffer_arrays(buffers)
+    def register_buffer(self, ptrs: list[int], lengths: list[int]):
+        self._registered_buffers = (list(ptrs), list(lengths))
         self._register_buffers_if_needed()
 
     def _register_buffers_if_needed(self):
@@ -146,16 +139,7 @@ class YuanrongBackend(Backend):
             )
             return [0] * len(keys)
 
-    def get(
-        self,
-        keys: list[str],
-        addrs: list[list[int]],
-        sizes: list[list[int]],
-        *,
-        memory_location: MemoryLocation | None = None,
-    ) -> list[int] | None:
-        if memory_location is MemoryLocation.HOST:
-            raise ValueError("Yuanrong does not support Host pool transfers")
+    def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> list[int] | None:
         assert self.store is not None
         failed_keys_for_log = keys
         try:
@@ -180,21 +164,11 @@ class YuanrongBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", failed_keys_for_log)
             return None
 
-    def put(
-        self,
-        keys: list[str],
-        addrs: list[list[int]],
-        sizes: list[list[int]],
-        *,
-        memory_location: MemoryLocation | None = None,
-    ) -> bool:
-        if memory_location is MemoryLocation.HOST:
-            raise ValueError("Yuanrong does not support Host pool transfers")
+    def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
         assert self.store is not None
         failed_keys_for_log = keys
         try:
             self.store.mset_d2h_from_multi_buffers(keys, addrs, sizes, self._ds_set_param)
-            return True
         except Exception as exc:
             logger.error(
                 "Failed to put %d keys out of %d. type=%s, error=%s. Check network and yuanrong service.",
@@ -204,4 +178,3 @@ class YuanrongBackend(Backend):
                 exc,
             )
             logger.debug("Failed to put key details. keys=%s", failed_keys_for_log)
-            return False

@@ -9,9 +9,8 @@ from unittest.mock import Mock, patch
 import msgspec
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
@@ -30,7 +29,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_kv import (
     build_draft_kv_metadata,
     build_draft_kv_read_batches,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def _descriptor(request_id="request", generation="allocation-1", prompt_tokens=6):
@@ -83,68 +81,36 @@ def test_scheduler_does_not_require_dspark_groups_on_legacy_paths(method):
 def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
-    from vllm_ascend.core import kv_cache_config_builder
+    from vllm_ascend.patch.platform import patch_kv_cache_utils
 
     host_spec = AscendMLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
-    draft_spec = replace(host_spec, store_on_host=False, is_draft=True)
+    draft_spec = replace(host_spec, store_on_host=False)
     uniform = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs={"target": host_spec, "draft": draft_spec})
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["target", "draft"], kv_cache_spec=uniform)],
     )
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        speculative_config=SimpleNamespace(method="dspark"),
-        kv_transfer_config=None,
-    )
-    if vllm_version_is("0.34.0"):
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr(
-                kv_cache_config_builder.DefaultKVCacheConfigBuilder,
-                "get_kv_cache_config_from_groups",
-                lambda *a, **k: config,
-            )
-            monkeypatch.setattr(kv_cache_config_builder, "is_deepseek_v41_cache", lambda *a, **k: False)
-            monkeypatch.setattr(kv_cache_config_builder, "_get_glm5_next_cache_layout", lambda *a, **k: None)
-            monkeypatch.setattr(kv_cache_config_builder, "_is_deepseek_v4_groups", lambda *a, **k: False)
-            physical = kv_cache_config_builder.get_ascend_kv_cache_config_from_groups(
-                vllm_config, config.kv_cache_groups, 1
-            )
-        assert physical.kv_cache_groups[0].kv_cache_spec is uniform
-    else:
-        from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        from tests.ut.kvpp_utils import make_layer_cache_configs
-        from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-        layers = make_layer_cache_configs(uniform.kv_cache_specs)
-        group = KVCacheGroup.from_layers(layers)
-        builder = AscendKVCacheConfigBuilder()
-        with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
-            groups = builder.get_kv_cache_groups(vllm_config, layers)
-        with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
-            physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)
-        assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
+    vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark"), kv_transfer_config=None)
+    with (
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        monkeypatch.setattr(patch_kv_cache_utils, "_orig_get_kv_cache_config_from_groups", lambda *a, **k: config)
+        monkeypatch.setattr(patch_kv_cache_utils, "is_deepseek_v41_cache", lambda *a, **k: False)
+        monkeypatch.setattr(patch_kv_cache_utils, "_get_glm5_next_cache_layout", lambda *a, **k: None)
+        monkeypatch.setattr(patch_kv_cache_utils, "_is_deepseek_v4_groups", lambda *a, **k: False)
+        physical = patch_kv_cache_utils._ascend_get_kv_cache_config_from_groups(vllm_config, config.kv_cache_groups, 1)
     assert physical.dspark_context_group_ids == (0,)
-    assert physical.dspark_draft_only_group_ids == ()
     scheduler_config = generate_scheduler_kv_cache_config([physical])
-    scheduler_group = scheduler_config.kv_cache_groups[0]
-    if vllm_version_is("0.34.0"):
-        assert scheduler_group.kv_cache_spec.store_on_host is True
-    else:
-        assert scheduler_group.kv_cache_specs["target"].store_on_host is True
-        assert scheduler_group.kv_cache_specs["draft"].store_on_host is False
+    assert scheduler_config.kv_cache_groups[0].kv_cache_spec.store_on_host is True
     assert scheduler_config.dspark_context_group_ids == (0,)
-    assert scheduler_config.dspark_draft_only_group_ids == ()
     scheduler = _context_scheduler(draft_spec)
     scheduler.kv_cache_config = scheduler_config
     scheduler.main_group_idx = scheduler.indexer_group_idx = 0
     assert scheduler._find_dspark_context_groups() == (0,)
+    assert physical.kv_cache_groups[0].kv_cache_spec is uniform
     assert resident_mla_context_group_ids(physical.kv_cache_groups) == (0,)
 
 
@@ -691,11 +657,15 @@ def test_p_runner_excludes_persistent_draft_from_target_scratch_plan(monkeypatch
     register = Mock()
     monkeypatch.setattr(module, "configure_dspark_kv_transfer", register)
 
-    def check_plan(config):
-        assert config is not original
-        register.assert_called_once_with(runner.vllm_config, runner.speculator, config, is_last_pp_rank=True)
-        return SimpleNamespace(reused_cache_names={"draft.layers.0.attn"})
+    class PlanReached(Exception):
+        pass
 
-    monkeypatch.setattr(module, "get_layerwise_reuse_layout", check_plan)
-    with pytest.raises(ValueError, match="Persistent draft caches cannot rotate"):
+    def check_plan(config, runtime, *, excluded_layer_names):
+        assert config is not original and runtime is runner.vllm_config
+        register.assert_called_once_with(runtime, runner.speculator, config, is_last_pp_rank=True)
+        assert excluded_layer_names == {"draft.layers.0.attn"}
+        raise PlanReached
+
+    monkeypatch.setattr(module, "apply_layerwise_kv_cache_plan", check_plan)
+    with pytest.raises(PlanReached):
         runner.initialize_kv_cache(original)

@@ -21,15 +21,17 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.base import TestBase
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import (
     ShortRequestFirstRequestQueue,
 )
-from vllm_ascend.utils import vllm_version_is
 
 MODEL = "Qwen3-0.6B"
 MAX_NUM_BATCHED_TOKENS = 10000
@@ -78,9 +80,6 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
         model_config.hf_text_config = MagicMock()
         model_config.hf_text_config.is_encoder_decoder = False
         model_config.hf_text_config.model_type = "qwen3"
-        # vLLM main reads this in ModelConfig.supports_multimodal_inputs; the
-        # patched __post_init__ no longer initializes it.
-        model_config.runner_type = "generate"
 
         cache_config = CacheConfig(
             block_size=BLOCK_SIZE,
@@ -116,7 +115,7 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             block_size=BLOCK_SIZE,
-            **{"log_stats" if vllm_version_is("0.34.0") else "collect_stats": True},
+            log_stats=True,
             structured_output_manager=MagicMock(spec=StructuredOutputManager),
         )
 

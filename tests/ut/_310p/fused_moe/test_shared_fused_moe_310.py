@@ -58,7 +58,7 @@ def test_routed_experts_310_uses_parent_unquantized_method_during_init(monkeypat
         specialized_method_factory,
     )
 
-    routed_experts = AscendRoutedExperts310(n_shared_experts=3)
+    routed_experts = AscendRoutedExperts310(tid2eid="tid2eid", n_shared_experts=3)
 
     assert routed_experts.quant_method is specialized_method
     specialized_method_factory.assert_called_once_with(moe_config)
@@ -88,8 +88,9 @@ def test_routed_experts_310_replaces_only_unquantized_method_after_parent_init(m
         specialized_method_factory,
     )
 
-    routed_experts = AscendRoutedExperts310(n_shared_experts=3)
+    routed_experts = AscendRoutedExperts310(tid2eid="tid2eid", n_shared_experts=3)
 
+    assert init_kwargs["tid2eid"] == "tid2eid"
     assert init_kwargs["n_shared_experts"] == 3
     if quant_config is None:
         assert routed_experts.quant_method is specialized_method
@@ -99,14 +100,13 @@ def test_routed_experts_310_replaces_only_unquantized_method_after_parent_init(m
         specialized_method_factory.assert_not_called()
 
 
-@pytest.mark.parametrize("with_shared_experts", [False, True])
-def test_runner_310_installs_specialized_comm(with_shared_experts):
+def test_runner_310_installs_specialized_comm():
     runner = _build_runner()
     moe_config = MagicMock()
     runner.moe_config = moe_config
     runner.gate = None
     routed_experts = SimpleNamespace(quant_config=None, quant_method=None)
-    runner.ascend_shared_experts = SimpleNamespace(multistream_overlap=True) if with_shared_experts else None
+    runner.ascend_shared_experts = SimpleNamespace(multistream_overlap=True)
     upstream_forward_entry = object()
     runner._select_forward = MagicMock(return_value=upstream_forward_entry)
     comm_method = object()
@@ -114,7 +114,6 @@ def test_runner_310_installs_specialized_comm(with_shared_experts):
     with (
         patch.object(AscendMoERunner, "__init__", return_value=None) as parent_init,
         patch.object(fused_moe_310_module, "AllGatherCommImpl310", return_value=comm_method),
-        patch.object(fused_moe_310_module, "configure_shared_experts_310") as configure,
         patch.dict(fused_moe_310_module._MoECommMethods, clear=False),
     ):
         AscendMoERunner310.__init__(
@@ -126,13 +125,9 @@ def test_runner_310_installs_specialized_comm(with_shared_experts):
         )
 
         assert routed_experts.quant_method is None
-        if with_shared_experts:
-            assert runner.ascend_shared_experts is not None
-            assert runner.ascend_shared_experts.multistream_overlap is True
-            configure.assert_called_once_with(runner.ascend_shared_experts)
-        else:
-            configure.assert_not_called()
-        runner._select_forward.assert_not_called()
+        assert runner.ascend_shared_experts.multistream_overlap is False
+        assert runner._forward_entry is upstream_forward_entry
+        runner._select_forward.assert_called_once_with()
         key = fused_moe_310_module._moe_config_key(MoECommType.ALLGATHER, moe_config)
         assert fused_moe_310_module._MoECommMethods[key] is comm_method
         parent_init.assert_called_once()
@@ -172,6 +167,7 @@ def test_unquantized_apply_310_uses_preselected_experts():
         global_redundant_expert_num=0,
         ascend_mc2_mask=None,
         apply_router_weight_on_input=True,
+        log2phy=None,
         ascend_pertoken_scale=None,
         activation="silu",
         swiglu_limit=0.0,

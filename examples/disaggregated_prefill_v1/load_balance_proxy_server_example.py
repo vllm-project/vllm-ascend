@@ -116,7 +116,6 @@ import argparse
 import asyncio
 import base64
 import functools
-import hashlib
 import heapq
 import ipaddress
 import json
@@ -127,115 +126,16 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, cast
 
 import httpx
-import regex as re
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-
-SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
-
-
-class SSEFrame(NamedTuple):
-    payload: dict | None
-    is_sse: bool
-    raw: bytes
-
-
-class SSEFrameParser:
-    def __init__(self) -> None:
-        self._buffer = bytearray()
-        self._is_sse: bool | None = None
-        self._done = False
-
-    @property
-    def pending(self) -> bytes:
-        return bytes(self._buffer)
-
-    def feed(self, chunk: bytes) -> list[SSEFrame]:
-        if self._done:
-            return []
-        self._buffer.extend(chunk)
-        if self._is_sse is None:
-            prefix = self._buffer.lstrip()
-            if not prefix:
-                return []
-            # JSON responses start with an object/array. All other prefixes
-            # may be partial SSE field names (data, event, id, or a comment).
-            self._is_sse = prefix[:1] not in (b"{", b"[")
-        if not self._is_sse:
-            return []
-
-        frames = []
-        start = 0
-        while match := SSE_FRAME_SEPARATOR.search(self._buffer, start):
-            raw = bytes(self._buffer[start : match.end()])
-            start = match.end()
-            frame = self._decode_frame(raw)
-            if frame is not None:
-                frames.append(frame)
-            if self._done:
-                self._buffer.clear()
-                return frames
-        # Compact once per network chunk, rather than copying the remaining
-        # buffer for every frame in a coalesced read.
-        if start:
-            del self._buffer[:start]
-        return frames
-
-    def flush(self) -> SSEFrame | None:
-        raw = bytes(self._buffer)
-        self._buffer.clear()
-        if not raw.strip():
-            return None
-        if not self._is_sse:
-            payload = json.loads(raw)
-            if not isinstance(payload, dict):
-                raise ValueError("Decoder response must be a JSON object")
-            return SSEFrame(payload, False, raw)
-        # Preserve the existing tolerance for a valid final event without a
-        # blank line, but never expose a partial JSON event to the client.
-        return self._decode_frame(raw.rstrip(b"\r\n") + b"\n\n")
-
-    def _decode_frame(self, raw: bytes) -> SSEFrame | None:
-        data = []
-        for line in raw.splitlines():
-            if line.startswith(b"data:"):
-                value = line[5:]
-                data.append(value[1:] if value.startswith(b" ") else value)
-        if not data:
-            return SSEFrame(None, True, raw)
-        value = b"\n".join(data).strip()
-        if value == b"[DONE]":
-            self._done = True
-            return SSEFrame(None, True, raw)
-        try:
-            payload = json.loads(value)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return None
-        if not isinstance(payload, dict):
-            return None
-        return SSEFrame(payload, True, raw)
-
-
-async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGenerator[SSEFrame, None]:
-    """Yield complete events, and flush non-streaming JSON at clean EOF only."""
-    parser = SSEFrameParser()
-    async with aclosing(source):
-        async for chunk in source:
-            for frame in parser.feed(chunk):
-                yield frame
-        final_frame = parser.flush()
-        if final_frame is not None:
-            yield final_frame
-
 
 logger = logging.getLogger(__name__)
 
@@ -325,22 +225,6 @@ def setup_logging(log_level: str) -> None:
         force=True,
     )
     logger.setLevel(getattr(logging, log_level.upper()))
-
-
-def conversation_affinity_key(req_data: dict) -> str | None:
-    """Identify a conversation without hashing its growing message history."""
-    user = req_data.get("user")
-    if isinstance(user, str) and user:
-        identity = [req_data.get("model"), "session", user]
-    else:
-        messages = req_data.get("messages") or []
-        first_user_index = next((i for i, message in enumerate(messages) if message.get("role") == "user"), None)
-        if first_user_index is None:
-            return None
-        instructions = [m for m in messages[:first_user_index] if m.get("role") in ("system", "developer")]
-        identity = [req_data.get("model"), instructions, messages[first_user_index]]
-    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def next_req_id() -> str:
@@ -501,22 +385,8 @@ class SharedProxyScheduler:
         *,
         active_tokens: bool = False,
         kv_cache: bool = False,
-        affinity_key: str | None = None,
     ) -> dict[str, Any]:
-        if affinity_key and role is ServerRole.PREFILL:
-            pool = self._pool(role)
-            candidates = pool.servers.keys() - pool.tainted
-            if not candidates:
-                raise RuntimeError("No available prefill servers for session affinity")
-            # Rendezvous hashing is stable across workers/restarts and only
-            # remaps conversations whose chosen endpoint is removed.
-            key = max(
-                candidates,
-                key=lambda k: (hashlib.sha256((affinity_key + "\0" + k).encode("utf-8")).digest(), k),
-            )
-            logger.debug("Prefill affinity key=%s backend=%s", affinity_key[:16], key)
-        else:
-            key = self._pop_valid(role)
+        key = self._pop_valid(role)
         entry = self._pool(role).servers[key]
         if active_tokens:
             entry.active_tokens += load
@@ -543,17 +413,17 @@ class SharedProxyScheduler:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
         self._push_heap(role, key)
 
-    def begin_request(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
+    def begin_request(self, load: float) -> dict[str, Any]:
         """Pick a prefiller, reserve KV pressure, and count this as an active request."""
         with self._lock:
-            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
+            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
             self.request_num += 1
             return picked
 
-    def reserve_prefill_kv(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
+    def reserve_prefill_kv(self, load: float) -> dict[str, Any]:
         """Pick a prefiller for recompute without bumping the active request count."""
         with self._lock:
-            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
+            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
 
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
@@ -806,11 +676,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--decoder-ports", type=int, nargs="+", default=[8002])
-    parser.add_argument(
-        "--enable-prefill-affinity",
-        action="store_true",
-        help="Route conversations to stable prefill endpoints to reuse prefix cache; decode remains load balanced.",
-    )
     parser.add_argument("--max-retries", type=int, default=3, help="Maximum number of retries for HTTP requests")
     parser.add_argument(
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
@@ -1007,9 +872,6 @@ async def stream_service_response(
 ):
     headers = auth_headers(request_id)
     max_attempts = max(1, max_retries)
-    req_data = req_data.copy()
-    if not req_data.get("stream", False):
-        req_data.pop("stream_options", None)
     for attempt in range(1, max_attempts + 1):
         first_chunk_sent = False
         try:
@@ -1091,10 +953,7 @@ async def assign_instances(
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    if args.enable_prefill_affinity:
-        prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
-    else:
-        prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    prefiller = await runtime.schedule(pick_prefill, prefiller_score)
     prefiller_key = prefiller["key"]
 
     try:
@@ -1164,11 +1023,10 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
     returned with the real HTTP status; this replays that chunk so the client
     still receives the full stream.
     """
-    async with aclosing(gen):
-        if first_chunk:
-            yield first_chunk
-        async for chunk in gen:
-            yield chunk
+    if first_chunk:
+        yield first_chunk
+    async for chunk in gen:
+        yield chunk
 
 
 async def handle_completions_impl(api: str, request: Request):
@@ -1177,8 +1035,6 @@ async def handle_completions_impl(api: str, request: Request):
     request_released = False
     try:
         req_data = await request.json()
-        if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
-            req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
             req_data["request_id"] = request_id
         req_body = await request.body()
@@ -1186,10 +1042,6 @@ async def handle_completions_impl(api: str, request: Request):
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
-        # A streaming frame may carry several tokens (--stream-interval > 1),
-        # while the non-streaming count comes from usage.completion_tokens, so
-        # the unit is spelled out in the log field name.
-        completion_count = "completion_frames" if stream_flag else "completion_tokens"
 
         if "prompt" in req_data:
             origin_prompt = req_data["prompt"]
@@ -1280,88 +1132,77 @@ async def handle_completions_impl(api: str, request: Request):
                             max_retries=args.max_retries,
                             base_delay=args.retry_delay,
                         )
-                    async with aclosing(iter_response_frames(gen)) as frames:
-                        async for frame in frames:
-                            if not released_kv and frame.raw:
-                                await release_prefill_kv_once()
-                            if frame.payload is None:
-                                if stream_flag:
-                                    yield frame.raw
-                                continue
-                            chunk_json = frame.payload
-                            is_sse = frame.is_sse
-                            choices = chunk_json.get("choices", [])
-                            # A frame is re-encoded only when the proxy has to
-                            # rewrite its payload (cached-token injection, or
-                            # the non-streaming reply). Otherwise the original
-                            # bytes are forwarded unchanged.
-                            out_chunk = frame.raw
-                            if not choices:
-                                if update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens):
-                                    out_chunk = encode_response_chunk(chunk_json, is_sse)
-                                yield out_chunk
-                                continue
-                            if not stream_flag:
-                                out_chunk = encode_response_chunk(chunk_json, is_sse)
+                    async for chunk in gen:
+                        if not released_kv and chunk:
+                            await release_prefill_kv_once()
+                        try:
+                            chunk_str = chunk.decode("utf-8").strip()
+                        except UnicodeDecodeError:
+                            logger.debug("Skipping chunk: %s", chunk)
+                            yield chunk
+                            continue
+                        if not chunk_str:
+                            continue
+                        is_sse = chunk_str.startswith("data: ")
+                        if is_sse:
+                            chunk_str = chunk_str[len("data: ") :]
+                        try:
+                            chunk_json = json.loads(chunk_str)
+                        except json.JSONDecodeError:
+                            logger.debug("Skipping chunk: %s", chunk_str)
+                            yield chunk
+                            continue
+                        choices = chunk_json.get("choices", [])
+                        if not choices or not stream_flag:
+                            if update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens):
+                                chunk = encode_response_chunk(chunk_json, is_sse)
+                                if not choices:
+                                    yield chunk
+                                    continue
 
-                            choice = choices[0]
-                            delta = choice.get("delta") or {}
-                            message = choice.get("message") or {}
-                            content = delta.get("content") or message.get("content") or choice.get("text") or ""
-                            generated_token += content
+                        choice = choices[0]
+                        delta = choice.get("delta") or {}
+                        message = choice.get("message") or {}
+                        content = delta.get("content") or message.get("content") or choice.get("text") or ""
+                        generated_token += content
 
-                            stop_reason = choice.get("stop_reason")
-                            usage = chunk_json.get("usage", {})
-                            completion_tokens = (
-                                (completion_tokens + 1)
-                                if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens", 0))
+                        stop_reason = choice.get("stop_reason")
+                        usage = chunk_json.get("usage", {})
+                        completion_tokens = (
+                            (completion_tokens + 1)
+                            if stream_flag
+                            else (completion_tokens + usage.get("completion_tokens", 0))
+                        )
+                        if stop_reason == "recomputed":
+                            retry = True
+                            retry_count += 1
+                            if chat_flag:
+                                messages[0]["content"] = (
+                                    origin_prompt
+                                    + ([{"type": "text", "text": generated_token}] if generated_token else [])
+                                    if isinstance(origin_prompt, list)
+                                    else (origin_prompt or "") + generated_token
+                                )
+                            else:
+                                req_data["prompt"] = origin_prompt + generated_token
+                            req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                            tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
+                            instance_info = await reassign_instances(
+                                api,
+                                req_data,
+                                tmp_request_length,
+                                instance_info,
+                                previous_prefiller_kv_released=released_kv,
                             )
-                            if stop_reason == "recomputed":
-                                retry = True
-                                retry_count += 1
-                                previous_request_id = instance_info.request_id
-                                previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
-                                if chat_flag:
-                                    messages[0]["content"] = (
-                                        origin_prompt
-                                        + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                        if isinstance(origin_prompt, list)
-                                        else (origin_prompt or "") + generated_token
-                                    )
-                                else:
-                                    req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                                tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
-                                instance_info = await reassign_instances(
-                                    api,
-                                    req_data,
-                                    tmp_request_length,
-                                    instance_info,
-                                    previous_prefiller_kv_released=released_kv,
-                                )
-                                released_kv = False
-                                logger.info(
-                                    "[PD-RECOMPUTE] request goes back to P: request_id=%s->%s, prefiller=%s, "
-                                    "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
-                                    previous_request_id,
-                                    instance_info.request_id,
-                                    instance_info.prefiller_key,
-                                    retry_count,
-                                    len(generated_token),
-                                    completion_count,
-                                    completion_tokens,
-                                    previous_max_tokens,
-                                    req_data["max_tokens"],
-                                )
-                                break
-                            if retry_count > 0 and not stream_flag:
-                                if chat_flag:
-                                    choice["message"]["content"] = generated_token
-                                else:
-                                    choice["text"] = generated_token
-                                out_chunk = encode_response_chunk(chunk_json, is_sse)
-                            yield out_chunk
+                            released_kv = False
+                            break
+                        if retry_count > 0 and not stream_flag:
+                            if chat_flag:
+                                choice["message"]["content"] = generated_token
+                            else:
+                                choice["text"] = generated_token
+                            chunk = encode_response_chunk(chunk_json, is_sse)
+                        yield chunk
             except asyncio.CancelledError:
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",

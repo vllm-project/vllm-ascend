@@ -17,25 +17,18 @@ from vllm.v1.core.kv_cache_coordinator import (
     KVCacheCoordinator,
     get_kv_cache_coordinator,
 )
-from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size, resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    MambaSpec,
-)
+from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec, UniformTypeKVCacheSpecs
 from vllm.v1.outputs import KVConnectorOutput
 
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import (
     MambaConvLoadMeta,
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -107,22 +100,18 @@ class PreemptOffloadScheduler:
         )
 
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-        self.dcp_world_size = dcp_world_size
+        pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
+        assert dcp_world_size == 1 and pcp_world_size == 1
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
             max_in_flight_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
-            **(
-                {"use_eagle": False}
-                if vllm_version_is("0.34.0")
-                else {"num_hash_lookahead_tokens": vllm_config.num_hash_lookahead_tokens}
-            ),
+            use_eagle=False,
             enable_caching=self.enable_offload_prefix_caching,
             enable_kv_cache_events=self.enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
-            # PCP expands the workers, not each worker's local KV token span.
-            pcp_world_size=1,
+            pcp_world_size=pcp_world_size,
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
@@ -147,24 +136,24 @@ class PreemptOffloadScheduler:
     def _get_group_is_sliding_window(kv_cache_config: "KVCacheConfig") -> list[bool]:
         group_is_sliding_window: list[bool] = []
         for group in kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
                 group_is_sliding_window.append(
-                    any(isinstance(spec, SlidingWindowSpec) for spec in get_group_layout(group).kv_cache_specs.values())
+                    any(isinstance(spec, SlidingWindowSpec) for spec in group.kv_cache_spec.kv_cache_specs.values())
                 )
             else:
-                group_is_sliding_window.append(isinstance(get_group_layout(group), SlidingWindowSpec))
+                group_is_sliding_window.append(isinstance(group.kv_cache_spec, SlidingWindowSpec))
         return group_is_sliding_window
 
     @staticmethod
     def _get_group_is_mamba(kv_cache_config: "KVCacheConfig") -> list[bool]:
         group_is_mamba: list[bool] = []
         for group in kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
                 group_is_mamba.append(
-                    any(isinstance(spec, MambaSpec) for spec in get_group_layout(group).kv_cache_specs.values())
+                    any(isinstance(spec, MambaSpec) for spec in group.kv_cache_spec.kv_cache_specs.values())
                 )
             else:
-                group_is_mamba.append(isinstance(get_group_layout(group), MambaSpec))
+                group_is_mamba.append(isinstance(group.kv_cache_spec, MambaSpec))
         return group_is_mamba
 
     @staticmethod
@@ -178,9 +167,9 @@ class PreemptOffloadScheduler:
         group_has_mamba_conv: list[bool] = []
         for group in kv_cache_config.kv_cache_groups:
             specs = (
-                get_group_layout(group).kv_cache_specs.values()
-                if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs)
-                else (get_group_layout(group),)
+                group.kv_cache_spec.kv_cache_specs.values()
+                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+                else (group.kv_cache_spec,)
             )
             group_has_mamba_conv.append(
                 any(isinstance(spec, MambaSpec) and spec.mamba_type in conv_backends for spec in specs)
@@ -330,9 +319,8 @@ class PreemptOffloadScheduler:
                         gpu_blocks.append(gpu_block)
                         effective_hashes.append(None)
             else:
-                group_layout = get_group_layout(kv_cache_groups[g])
-                group_block_size = resolve_dcp_kv_block_size(group_layout, self.dcp_world_size)
-                is_circular = is_circular_kv_cache_spec(group_layout)
+                group_block_size = kv_cache_groups[g].kv_cache_spec.block_size
+                is_circular = is_circular_kv_cache_spec(kv_cache_groups[g].kv_cache_spec)
                 # A ring owns one private block, independent of token position.
                 if is_circular and (len(group_gpu_ids) != 1 or group_gpu_ids[0] <= 0):
                     raise RuntimeError(f"Invalid circular cache blocks for {req_id}: {group_gpu_ids}")
@@ -481,7 +469,6 @@ class PreemptOffloadScheduler:
         cpu_block_ids: list[int] = []
         mamba_conv_loads: list[MambaConvLoadMeta] = []
         for g, group_cpu_ids in enumerate(state.cpu_block_ids):
-            group_layout = get_group_layout(self.cpu_kv_cache_config.kv_cache_groups[g])
             if self._group_is_mamba[g]:
                 accept_token_idx = self.num_spec_tokens - (state.num_computed_tokens - request.num_tokens + 1)
                 group_gpu_ids = block_ids_by_group[g]
@@ -506,7 +493,7 @@ class PreemptOffloadScheduler:
                 # separate accepted-token shift. If postprocess_mamba already
                 # crossed a cache boundary, only the residual in-block shift
                 # remains to be applied during resume.
-                mamba_block_size = group_layout.block_size
+                mamba_block_size = self.cpu_kv_cache_config.kv_cache_groups[g].kv_cache_spec.block_size
                 num_tokens_running_state = request.num_tokens - 1 - accept_token_idx
                 accepted_state_position = request.num_tokens - 1
                 aligned_accepted_state_position = (accepted_state_position // mamba_block_size) * mamba_block_size
@@ -528,7 +515,7 @@ class PreemptOffloadScheduler:
                         source_offset=conv_source_offset,
                     )
                 )
-            elif is_circular_kv_cache_spec(group_layout):
+            elif is_circular_kv_cache_spec(self.cpu_kv_cache_config.kv_cache_groups[g].kv_cache_spec):
                 # Reuse the ordinary block transfer, but always restore slot 0.
                 group_gpu_ids = block_ids_by_group[g]
                 if len(group_cpu_ids) != 1 or len(group_gpu_ids) != 1 or group_cpu_ids[0] <= 0 or group_gpu_ids[0] <= 0:
@@ -539,7 +526,7 @@ class PreemptOffloadScheduler:
                 cpu_block_ids.append(group_cpu_ids[0])
                 gpu_block_ids.append(group_gpu_ids[0])
             else:
-                group_block_size = resolve_dcp_kv_block_size(group_layout, self.dcp_world_size)
+                group_block_size = self.cpu_kv_cache_config.kv_cache_groups[g].kv_cache_spec.block_size
                 start_block = load_start_tokens // group_block_size
                 end_block = min(
                     len(group_cpu_ids),

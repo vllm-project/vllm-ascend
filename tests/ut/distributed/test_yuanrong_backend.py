@@ -24,7 +24,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_b
     YuanrongBackend,
     YuanrongConfig,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
 
 def test_yuanrong_put_does_not_require_exists_check():
@@ -42,15 +41,14 @@ def _make_backend():
     return backend
 
 
-@pytest.mark.parametrize("memory_location", [None, MemoryLocation.DEVICE])
-def test_get_and_put_use_multi_buffer_apis(memory_location):
+def test_get_and_put_use_multi_buffer_apis():
     backend = _make_backend()
     keys = ["Qwen2.5-7B@pcp0@dcp0@head_or_tp_rank:0@pp_rank:0@abcdef"]
     addrs = [[100, 200]]
     sizes = [[10, 20]]
 
-    assert backend.get(keys, addrs, sizes, memory_location=memory_location) == [0]
-    backend.put(keys, addrs, sizes, memory_location=memory_location)
+    assert backend.get(keys, addrs, sizes) == [0]
+    backend.put(keys, addrs, sizes)
 
     backend.store.mget_h2d_from_multi_buffers.assert_called_once_with(keys, addrs, sizes, 1234)
     backend.store.mset_d2h_from_multi_buffers.assert_called_once_with(keys, addrs, sizes, backend._ds_set_param)
@@ -244,7 +242,7 @@ def test_dev_mem_pregister_disabled_by_default(tmp_path, monkeypatch):
 def test_dev_mem_pregister_enabled_triggers_registration(tmp_path, monkeypatch):
     backend = _make_full_backend(tmp_path, monkeypatch, enable_dev_mem_pregister=True)
     assert backend._needs_dev_mem_pregister is True
-    backend.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
+    backend.register_buffer([100], [200])
     backend.store.pre_register_device_memory.assert_called_once_with([100], [200])
 
 
@@ -252,7 +250,7 @@ def test_dev_mem_pregister_skipped_when_fabric_mem(tmp_path, monkeypatch):
     # FabricMem mode still skips pre-registration even if the toggle is on.
     backend = _make_full_backend(tmp_path, monkeypatch, enable_dev_mem_pregister=True, enable_fabric_mem=True)
     assert backend._needs_dev_mem_pregister is False
-    backend.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
+    backend.register_buffer([100], [200])
     backend.store.pre_register_device_memory.assert_not_called()
 
 
@@ -262,5 +260,5 @@ def test_dev_mem_pregister_skipped_for_p2p_transfer(tmp_path, monkeypatch):
         tmp_path, monkeypatch, enable_dev_mem_pregister=True, remote_h2d_transport_backend="P2P_TRANSFER"
     )
     assert backend._needs_dev_mem_pregister is False
-    backend.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
+    backend.register_buffer([100], [200])
     backend.store.pre_register_device_memory.assert_not_called()

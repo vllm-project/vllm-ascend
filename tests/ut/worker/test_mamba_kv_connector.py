@@ -10,8 +10,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector
 
 
 @pytest.mark.parametrize("sync_load", [True, False])
-@pytest.mark.parametrize("non_aggregating_parent", [True, False])
-def test_bulk_copy_reads_state_after_pre_forward(monkeypatch, sync_load, non_aggregating_parent):
+def test_bulk_copy_reads_state_after_pre_forward(monkeypatch, sync_load):
     """A remote load must update the source before it is copied for forward."""
     from vllm_ascend.worker.v2.model_states import mamba_hybrid
     from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
@@ -30,7 +29,6 @@ def test_bulk_copy_reads_state_after_pre_forward(monkeypatch, sync_load, non_agg
     state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
     state.__dict__.update(
         _align_mode=True,
-        prefix_caching=True,
         _pending_bulk_copy=None,
         _mamba_state_idx_gpu=None,
         _mamba_src_col_gpu=None,
@@ -43,13 +41,14 @@ def test_bulk_copy_reads_state_after_pre_forward(monkeypatch, sync_load, non_agg
     )
     monkeypatch.setattr(mamba_hybrid, "preprocess_mamba_align_fused_kernel", DecisionKernel())
     monkeypatch.setattr(mamba_hybrid, "has_kv_transfer_group", lambda: True)
-    child = SimpleNamespace(requires_mamba_state_copy_after_load=True)
-    connector_group = SimpleNamespace(sub_connectors=[child]) if non_aggregating_parent else child
-    monkeypatch.setattr(mamba_hybrid, "get_kv_transfer_group", lambda: connector_group)
+    monkeypatch.setattr(
+        mamba_hybrid,
+        "get_kv_transfer_group",
+        lambda: SimpleNamespace(requires_mamba_state_copy_after_load=True),
+    )
     batch = SimpleNamespace(num_reqs=1, idx_mapping=None, query_start_loc=None)
     AscendMambaHybridModelState.preprocess_state(state, batch, (), None, None)
     assert events == ["decision"]
-    assert state._pending_bulk_copy is not None
 
     def load(scheduler_output, **kwargs):
         events.append("pre_forward")
@@ -104,7 +103,6 @@ def test_connector_lifecycle_is_forwarded():
     inner = SimpleNamespace(
         pre_forward=Mock(),
         finish_forward=Mock(),
-        finalize_step=Mock(),
         post_forward=Mock(return_value=output),
         no_forward=Mock(return_value=output),
         set_disabled=Mock(),
@@ -113,51 +111,17 @@ def test_connector_lifecycle_is_forwarded():
     copy = Mock()
     wrapped = MambaCopyKVConnector(inner, copy)
     wrapped.finish_forward()
-    wrapped.finalize_step()
     assert wrapped.post_forward({"done"}, wait_for_save=False) is output
     tokenless_step = object()
     assert wrapped.no_forward(tokenless_step) is output
     wrapped.set_disabled(True)
     wrapped.reset_capture_state()
     inner.finish_forward.assert_called_once_with()
-    inner.finalize_step.assert_called_once_with()
     inner.post_forward.assert_called_once_with({"done"}, wait_for_save=False)
     inner.no_forward.assert_called_once_with(tokenless_step)
     inner.set_disabled.assert_called_once_with(True)
     inner.reset_capture_state.assert_called_once_with()
     copy.assert_not_called()
-
-
-def test_mtp_deferred_finalize_saves_after_draft():
-    events = []
-    output = object()
-
-    class Inner:
-        def post_forward(self, finished_req_ids, defer_finalize=False):
-            assert finished_req_ids == {"done"}
-            assert defer_finalize
-            events.append("collect_results")
-            return output
-
-        def finalize_step(self):
-            events.append("save_and_clear_metadata")
-
-    copy = Mock()
-    wrapped = MambaCopyKVConnector(Inner(), copy)
-    assert wrapped.post_forward({"done"}, defer_finalize=True) is output
-    assert events == ["collect_results"]
-    events.append("draft")
-    wrapped.finalize_step()
-    assert events == ["collect_results", "draft", "save_and_clear_metadata"]
-    copy.assert_not_called()
-
-
-def test_finalize_step_propagates_save_failure():
-    inner = SimpleNamespace(finalize_step=Mock(side_effect=RuntimeError("save failed")))
-    wrapped = MambaCopyKVConnector(inner, Mock())
-    with pytest.raises(RuntimeError, match="save failed"):
-        wrapped.finalize_step()
-    inner.finalize_step.assert_called_once_with()
 
 
 def test_wrappers_keep_runner_state_independent():

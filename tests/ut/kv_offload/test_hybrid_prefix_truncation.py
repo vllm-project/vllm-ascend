@@ -10,13 +10,13 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.kv_cache_interface import CircularBufferSpec, KVCacheConfig, KVCacheGroupSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 
@@ -56,7 +56,6 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, mon
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
-    plan.hash_block_size = hash_size
     scheduler = Scheduler(
         config, plan, StructuredOutputManager(config), block_size=block_size, hash_block_size=hash_size
     )
@@ -67,11 +66,9 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, mon
             prompt_token_ids=list(range(length)),
             pooling_params=None,
             sampling_params=SamplingParams(max_tokens=1, extra_args={"kv_transfer_params": {"do_remote_decode": True}}),
-            block_hasher=get_request_block_hasher(hash_size, sha256, config.num_hash_lookahead_tokens),
+            block_hasher=get_request_block_hasher(hash_size, sha256),
         )
-        expected_hashes = request.block_hashes[: max(0, length - 1 - config.num_hash_lookahead_tokens) // hash_size]
         scheduler.add_request(request)
-        assert request.block_hashes == expected_hashes
         starts = []
         for _ in range(12):
             output = scheduler.schedule()

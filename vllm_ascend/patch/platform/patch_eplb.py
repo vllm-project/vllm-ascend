@@ -5,7 +5,6 @@
 
 from collections.abc import Sequence
 from contextlib import nullcontext
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
 from inspect import signature
@@ -22,10 +21,6 @@ from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
 from vllm.distributed.eplb import eplb_state as _eplb_state
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
-from vllm.model_executor.model_loader import base_loader as _base_loader
-from vllm.model_executor.model_loader import default_loader as _default_loader
-from vllm.model_executor.model_loader import ep_weight_filter as _ep_weight_filter
-from vllm.model_executor.model_loader import utils as _loader_utils
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -40,19 +35,13 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     refresh_model_routing_tables,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
-from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
-from vllm_ascend.utils import vllm_version_is
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
 # target on its per-model communicator until the last workspace commit.
 _EXPLICIT_TRANSFER_TARGET_ATTR = "_vllm_ascend_explicit_transfer_target"
 _ASCEND_EPLB_POLICIES = ("default", "stair")
-# Sentinel telling build_expert_params_mapping to omit redundant weight aliases
-# when static EPLB maps logical expert IDs directly to local slots.
-_STATIC_EXPERT_MAPPING_EP_SIZE = -1
-_STATIC_FILTER_IDS: ContextVar[set[int] | None] = ContextVar("vllm_ascend_static_eplb_filter_ids", default=None)
 
 
 @dataclass
@@ -94,9 +83,6 @@ class _CudaAlikeEplbPlatformProxy:
 
     def is_cuda_alike(self) -> bool:
         return _is_npu_platform(self._platform) or self._platform.is_cuda_alike()
-
-    def supports_eplb(self) -> bool:
-        return _is_npu_platform(self._platform) or self._platform.supports_eplb()
 
     def __getattr__(self, name):
         return getattr(self._platform, name)
@@ -225,8 +211,8 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     it group-wide because HIXL engines only interoperate over one CANN line
     protocol and the transfer path must agree on every rank. An explicit
     ``communicator`` setting (no marker) skips the consensus entirely.
-    Falls back to torch_gloo â€” clamping the STAIR transfer limits the user
-    left unset â€” when any rank lacks a usable HIXL binding or when the
+    Falls back to torch_gloo — clamping the STAIR transfer limits the user
+    left unset — when any rank lacks a usable HIXL binding or when the
     binding classes differ between ranks.
     """
     eplb_config = parallel_config.eplb_config
@@ -253,24 +239,6 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     return _clamp_stair_limits_for_gloo_fallback(ascend_eplb_config)
 
 
-def select_provisional_eplb_communicator(eplb_config) -> None:
-    binding, reason = _probe_local_hixl_binding()
-    if binding != "none":
-        eplb_config.communicator = "hixl"
-        logger.info(
-            "Ascend EPLB provisionally selected hixl (%s binding); pending group-wide consensus at worker init.",
-            binding,
-        )
-    else:
-        eplb_config.communicator = "torch_gloo"
-        logger.info(
-            "Ascend EPLB provisionally selected torch_gloo: HIXL is unavailable (%s); "
-            "pending group-wide consensus at worker init.",
-            reason,
-        )
-    _mark_auto_selected(eplb_config)
-
-
 def _patch_parallel_config() -> None:
     platform = _parallel_config.current_platform
     if not isinstance(platform, _CudaAlikeEplbPlatformProxy):
@@ -289,7 +257,22 @@ def _patch_parallel_config() -> None:
         ):
             # Provisional per-process decision; must precede the upstream
             # auto-selection below so it is not preempted by nixl/gloo.
-            select_provisional_eplb_communicator(config.eplb_config)
+            binding, reason = _probe_local_hixl_binding()
+            if binding != "none":
+                config.eplb_config.communicator = "hixl"
+                logger.info(
+                    "Ascend EPLB provisionally selected hixl (%s binding); "
+                    "pending group-wide consensus at worker init.",
+                    binding,
+                )
+            else:
+                config.eplb_config.communicator = "torch_gloo"
+                logger.info(
+                    "Ascend EPLB provisionally selected torch_gloo: HIXL is unavailable (%s); "
+                    "pending group-wide consensus at worker init.",
+                    reason,
+                )
+            _mark_auto_selected(config.eplb_config)
         original_post_init(config)
 
     setattr(_post_init, _PATCH_MARKER, True)
@@ -319,16 +302,16 @@ def _patch_eplb_policy_config() -> None:
             return original_validator(config)
         config.policy = "default"
         try:
-            return original_validator(config)
+            validated = original_validator(config)
         finally:
             config.policy = "stair"
-
-    validator.func = _validate_with_stair
+        return validated
 
     _parallel_config.EPLBPolicyOption = policy_type  # type: ignore[misc]
     config_cls.__annotations__["policy"] = policy_type
     policy_field.type = policy_type
     policy_field.default = "stair"
+    validator.func = _validate_with_stair
 
 
 def _patch_eplb_communicator_config() -> None:
@@ -362,12 +345,6 @@ def _wrap_communicator_factory(original_factory):
         if backend == "torch_gloo":
             return AscendGlooEplbCommunicator(
                 cpu_group=bound.arguments["group_coordinator"].cpu_group,
-                # Host staging has to rebuild an NZ source for each receive
-                # destination, which needs the cast behind the buffer it
-                # receives into. The weights come along to validate that every
-                # layer agrees with those shared buffers.
-                expert_buffer=bound.arguments["expert_buffer"],
-                all_expert_weights=bound.arguments["expert_weights"],
             )
         if backend == "hixl":
             return AscendHixlEplbCommunicator(
@@ -431,35 +408,19 @@ def _with_expert_mapping_ep_size(original, ep_size_getter):
 
 def _patch_initial_expert_layout() -> None:
     build_map = _eplb_state.EplbState.build_initial_global_physical_to_logical_map
-    if "ep_size" not in signature(build_map).parameters:
-        _eplb_state.EplbState.build_initial_global_physical_to_logical_map = staticmethod(
-            _build_distributed_initial_expert_map
-        )
+    if "ep_size" in signature(build_map).parameters:
+        return
+    _eplb_state.EplbState.build_initial_global_physical_to_logical_map = staticmethod(
+        _build_distributed_initial_expert_map
+    )
     routed_experts = _routed_experts.RoutedExperts
-
-    original_build = routed_experts.build_expert_params_mapping
-    if not getattr(original_build, _PATCH_MARKER, False):
-        build_signature = signature(original_build)
-
-        @wraps(original_build)
-        def _build_expert_params_mapping(*args, **kwargs):
-            if EXPERT_MAPPING_EP_SIZE.get() == _STATIC_EXPERT_MAPPING_EP_SIZE:
-                bound = build_signature.bind(*args, **kwargs)
-                bound.arguments["num_redundant_experts"] = 0
-                return original_build(*bound.args, **bound.kwargs)
-            return original_build(*args, **kwargs)
-
-        setattr(_build_expert_params_mapping, _PATCH_MARKER, True)
-        routed_experts.build_expert_params_mapping = staticmethod(_build_expert_params_mapping)
 
     original_get = routed_experts.get_expert_mapping
     if not getattr(original_get, _PATCH_MARKER, False):
         routed_experts.get_expert_mapping = _with_expert_mapping_ep_size(
             original_get,
             lambda self, *_args, **_kwargs: (
-                _STATIC_EXPERT_MAPPING_EP_SIZE
-                if getattr(self, "_static_logical_to_local_slot", None) is not None
-                else self.moe_config.ep_size
+                self.moe_config.ep_size if getattr(self, "_use_v2_model_runner", False) else 1
             ),
         )
 
@@ -469,13 +430,14 @@ def _patch_initial_expert_layout() -> None:
 
         def model_ep_size(*args, **kwargs):
             bound = make_signature.bind(*args, **kwargs)
-            model = bound.arguments["model"]
-            modules = [module for module in model.modules() if isinstance(module, routed_experts)]
-            if any(getattr(module, "_static_logical_to_local_slot", None) is not None for module in modules):
-                return _STATIC_EXPERT_MAPPING_EP_SIZE
             if not bound.arguments.get("num_redundant_experts", 0):
                 return 1
-            ep_sizes = {module.moe_config.ep_size for module in modules}
+            model = bound.arguments["model"]
+            ep_sizes = {
+                module.moe_config.ep_size
+                for module in model.modules()
+                if isinstance(module, routed_experts) and getattr(module, "_use_v2_model_runner", False)
+            }
             if len(ep_sizes) > 1:
                 raise RuntimeError("MRV2 redundant expert loading requires one EP size")
             return ep_sizes.pop() if ep_sizes else 1
@@ -612,13 +574,11 @@ def _wrap_async_worker(original_worker):
     transfer_stream_parameter = "stream" if "stream" in transfer_signature.parameters else "cuda_stream"
 
     def _run(state, stream, is_profile):
-        rank = _async_worker.get_eplb_group().device_group.rank()
         while state.wait_for_rearrangement(stream):
             eplb_group = _async_worker.get_eplb_group().device_group
             eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
             for model_state in state.model_states.values():
                 model_state.communicator.set_stream(stream)
-                previous_consumed_event = None
                 with stream if stream is not None else nullcontext():
                     old_mapping = model_state.physical_to_logical_map.cpu()
                 new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
@@ -645,9 +605,6 @@ def _wrap_async_worker(original_worker):
                     assert model_state.pending_result is None
                     continue
 
-                # Pinning may replace the tensor, and the foreground clears the
-                # communicator's target before acknowledging the last result.
-                cycle_target = new_mapping
                 new_mapping, new_logical_map, new_replica_count = _prepare_commit_maps(
                     model_state,
                     new_mapping,
@@ -670,14 +627,7 @@ def _wrap_async_worker(original_worker):
                         "layer_idx": layer_idx,
                         transfer_stream_parameter: stream,
                     }
-                    communicator = model_state.communicator
-                    if isinstance(communicator, AscendHixlEplbCommunicator):
-                        communicator.set_consumed_event(previous_consumed_event)
-                    try:
-                        metadata = _async_worker.transfer_layer(**transfer_kwargs)
-                    finally:
-                        if isinstance(communicator, AscendHixlEplbCommunicator):
-                            communicator.set_consumed_event(None)
+                    metadata = _async_worker.transfer_layer(**transfer_kwargs)
                     with gpu_sync_allowed():
                         stream.synchronize()
                     consumed_event = _async_worker.CpuGpuEvent()
@@ -692,53 +642,6 @@ def _wrap_async_worker(original_worker):
                     )
                     consumed_event.wait(stream=stream)
                     assert model_state.pending_result is None
-                    if isinstance(communicator, AscendHixlEplbCommunicator):
-                        # record() replaces the underlying event. Capture it only
-                        # after wait() has observed the foreground acknowledgement.
-                        previous_consumed_event = consumed_event._event
-                    if index == len(changed_layers) - 1:
-                        # On both supported lanes, the last workspace move may
-                        # use upstream's helper instead of the wrapped commit
-                        # path, so report completion from this worker.
-                        if rank == 0:
-                            if not _has_explicit_sources(cycle_target):
-                                logger.info(
-                                    "%s: model=%s",
-                                    ASYNC_EPLB_CYCLE_COMMITTED_LOG,
-                                    model_state.model_name,
-                                )
-                            else:
-                                source_ranks = np.asarray(cycle_target.source_rank_ids)
-                                destination_ranks = np.arange(source_ranks.shape[-2])[None, :, None]
-                                rank_transfers = np.count_nonzero(source_ranks != destination_ranks)
-                                imbalance = getattr(cycle_target, "predicted_imbalance_summary", None)
-                                rank_node_ids = getattr(cycle_target, "rank_node_ids", None)
-                                if imbalance is None or rank_node_ids is None:
-                                    logger.info(
-                                        "%s: model=%s rank_transfers=%d",
-                                        ASYNC_EPLB_CYCLE_COMMITTED_LOG,
-                                        model_state.model_name,
-                                        rank_transfers,
-                                    )
-                                else:
-                                    rank_node_ids = np.asarray(rank_node_ids)
-                                    cross_node_transfers = np.count_nonzero(
-                                        rank_node_ids[source_ranks] != rank_node_ids[destination_ranks]
-                                    )
-                                    mean_before, p95_before, mean_after, p95_after = imbalance
-                                    logger.info(
-                                        "%s: model=%s mean=%.4f->%.4f p95=%.4f->%.4f changed_layers=%d "
-                                        "rank_transfers=%d cross_node_transfers=%d",
-                                        ASYNC_EPLB_CYCLE_COMMITTED_LOG,
-                                        model_state.model_name,
-                                        mean_before,
-                                        mean_after,
-                                        p95_before,
-                                        p95_after,
-                                        len(changed_layers),
-                                        rank_transfers,
-                                        cross_node_transfers,
-                                    )
 
     @wraps(original_worker)
     def _transfer_run_periodically(*args, **kwargs):
@@ -850,15 +753,15 @@ def _patch_changed_layer_transfer() -> None:
         _async_worker.transfer_run_periodically = _wrap_async_worker(original_worker)
 
 
-def _wrap_move_to_workspace(original_move, model_state_parameter: str = "model_state"):
+def _wrap_move_to_workspace(original_move):
     move_signature = signature(original_move)
-    if not {model_state_parameter, "ep_rank"}.issubset(move_signature.parameters):
+    if not {"model_state", "ep_rank"}.issubset(move_signature.parameters):
         raise RuntimeError("Unsupported vLLM EPLB contract: async workspace move signature changed.")
 
     @wraps(original_move)
     def _move_to_workspace(*args, **kwargs):
         bound = move_signature.bind(*args, **kwargs)
-        model_state = bound.arguments[model_state_parameter]
+        model_state = bound.arguments["model_state"]
         pending_result = model_state.pending_result
         layer_idx = pending_result.layer_idx if pending_result is not None else None
         is_last_result = (
@@ -889,19 +792,51 @@ def _wrap_move_to_workspace(original_move, model_state_parameter: str = "model_s
                 result = original_move(*bound.args, **bound.kwargs)
             if layer_idx is not None:
                 refresh_model_routing_tables(model_state, layer_idx)
-                export_map = getattr(model_state, "_placement_export_map", None)
-                committed_layer_map = getattr(pending_result, "new_physical_to_logical_map", None)
-                if export_map is not None and committed_layer_map is not None:
-                    export_map[layer_idx].copy_(committed_layer_map)
-                    on_committed = getattr(model_state, "_on_placement_layer_committed", None)
-                    if on_committed is not None:
-                        on_committed()
                 if full_target is not None and hasattr(full_target, "predicted_mean_ratios"):
                     predicted_ratio = full_target.predicted_mean_ratios[layer_idx]
                     if np.isfinite(predicted_ratio):
                         model_state._last_committed_mean_ratios[layer_idx] = predicted_ratio
             if is_last_result:
                 _clear_transfer_target(model_state.communicator)
+                if bound.arguments["ep_rank"] == 0:
+                    if full_target is None:
+                        logger.info(
+                            "%s: model=%s",
+                            ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+                            model_state.model_name,
+                        )
+                    else:
+                        source_ranks = np.asarray(full_target.source_rank_ids)
+                        destination_ranks = np.arange(source_ranks.shape[-2])[None, :, None]
+                        rank_transfers = np.count_nonzero(source_ranks != destination_ranks)
+                        imbalance = getattr(full_target, "predicted_imbalance_summary", None)
+                        rank_node_ids = getattr(full_target, "rank_node_ids", None)
+                        if imbalance is None or rank_node_ids is None:
+                            logger.info(
+                                "%s: model=%s rank_transfers=%d",
+                                ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+                                model_state.model_name,
+                                rank_transfers,
+                            )
+                        else:
+                            rank_node_ids = np.asarray(rank_node_ids)
+                            cross_node_transfers = np.count_nonzero(
+                                rank_node_ids[source_ranks] != rank_node_ids[destination_ranks]
+                            )
+                            mean_before, p95_before, mean_after, p95_after = imbalance
+                            logger.info(
+                                "%s: model=%s mean=%.4f->%.4f p95=%.4f->%.4f changed_layers=%d "
+                                "rank_transfers=%d cross_node_transfers=%d",
+                                ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+                                model_state.model_name,
+                                mean_before,
+                                mean_after,
+                                p95_before,
+                                p95_after,
+                                full_target.changed_layer_count,
+                                rank_transfers,
+                                cross_node_transfers,
+                            )
                 hixl_timings = getattr(model_state.communicator, "_eplb_hixl_phase_timings", [])
                 if hixl_timings and bound.arguments["ep_rank"] == 0:
                     logger.info(
@@ -935,94 +870,17 @@ def _wrap_move_to_workspace(original_move, model_state_parameter: str = "model_s
     return _move_to_workspace
 
 
-def _patch_static_weight_loading() -> None:
-    original_init = _loader_utils.initialize_model
-    if not getattr(original_init, _PATCH_MARKER, False):
-        init_signature = signature(original_init)
-
-        @wraps(original_init)
-        def _initialize_model(*args, **kwargs):
-            controller = ACTIVE_STATIC_CONTROLLER.get()
-            if controller is None:
-                return original_init(*args, **kwargs)
-            token = ACTIVE_STATIC_CONTROLLER.set(None)
-            try:
-                model = original_init(*args, **kwargs)
-            finally:
-                ACTIVE_STATIC_CONTROLLER.reset(token)
-            bound = init_signature.bind(*args, **kwargs)
-            bound.apply_defaults()
-            vllm_config = bound.arguments["vllm_config"]
-            model_config = bound.arguments["model_config"] or vllm_config.model_config
-            controller.bind_model_for_static_load(model, vllm_config, model_config)
-            return model
-
-        setattr(_initialize_model, _PATCH_MARKER, True)
-        _loader_utils.initialize_model = _initialize_model
-        _base_loader.initialize_model = _initialize_model
-
-    default_cls = _default_loader.DefaultModelLoader
-    original_filter = getattr(default_cls, "_init_ep_weight_filter", None)
-    if original_filter is not None and not getattr(original_filter, _PATCH_MARKER, False):
-
-        @wraps(original_filter)
-        def _init_ep_weight_filter(self, model, model_config):
-            slots = [s for m in model.modules() if (s := getattr(m, "_static_logical_to_local_slot", None)) is not None]
-            if not slots:
-                return original_filter(self, model, model_config)
-            token = _STATIC_FILTER_IDS.set({eid for s in slots for eid in s})
-            try:
-                return original_filter(self, model, model_config)
-            finally:
-                _STATIC_FILTER_IDS.reset(token)
-
-        setattr(_init_ep_weight_filter, _PATCH_MARKER, True)
-        default_cls._init_ep_weight_filter = _init_ep_weight_filter  # type: ignore[method-assign]
-
-    original_compute = _ep_weight_filter.compute_eplb_local_expert_ids
-    if not getattr(original_compute, _PATCH_MARKER, False):
-
-        @wraps(original_compute)
-        def _compute_eplb_local_expert_ids(num_experts, num_redundant_experts, ep_size, ep_rank):
-            static_ids = _STATIC_FILTER_IDS.get()
-            if static_ids is not None:
-                return static_ids if ep_size > 1 else None
-            token = EXPERT_MAPPING_EP_SIZE.set(ep_size)
-            try:
-                return original_compute(num_experts, num_redundant_experts, ep_size, ep_rank)
-            finally:
-                EXPERT_MAPPING_EP_SIZE.reset(token)
-
-        setattr(_compute_eplb_local_expert_ids, _PATCH_MARKER, True)
-        _ep_weight_filter.compute_eplb_local_expert_ids = _compute_eplb_local_expert_ids
-        _default_loader.compute_eplb_local_expert_ids = _compute_eplb_local_expert_ids
-
-
 def _patch_async_move_to_workspace() -> None:
-    if vllm_version_is("0.34.0"):
-        original_move = _eplb_state._move_to_workspace
-        if not getattr(original_move, _PATCH_MARKER, False):
-            _eplb_state._move_to_workspace = _wrap_move_to_workspace(original_move)
-        return
-
-    base_state = _eplb_state.EplbState.model_state_cls
-    if getattr(base_state._move_to_workspace, _PATCH_MARKER, False):
-        return
-
-    class AscendEplbModelState(_eplb_state.EplbModelState):
-        # Ascend attaches routing and transfer bookkeeping to each model.
-        _move_to_workspace = _wrap_move_to_workspace(base_state._move_to_workspace, model_state_parameter="self")
-
-    _eplb_state.EplbState.model_state_cls = AscendEplbModelState
+    original_move = _eplb_state._move_to_workspace
+    if not getattr(original_move, _PATCH_MARKER, False):
+        _eplb_state._move_to_workspace = _wrap_move_to_workspace(original_move)
 
 
-if vllm_version_is("0.34.0"):
-    _patch_eplb_policy_config()
-    _patch_eplb_communicator_config()
-    _patch_parallel_config()
+_patch_eplb_policy_config()
+_patch_eplb_communicator_config()
+_patch_parallel_config()
 _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()
 _patch_changed_layer_transfer()
 _patch_async_move_to_workspace()
-_patch_static_weight_loading()

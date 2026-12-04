@@ -28,7 +28,6 @@ def _make_impl(impl_cls=AscendAttentionBackendImpl):
     impl.key_cache = None
     impl.value_cache = None
     impl.sliding_window = None
-    impl._non_causal_swa_attn_mask = None
     impl.sinks = None
     impl.enable_c8_quant = False
     impl._use_max_workspace_for_fia_graph = False
@@ -40,7 +39,6 @@ def _make_metadata(state=AscendAttentionState.PrefillNoCache):
     return SimpleNamespace(
         attn_state=state,
         actual_seq_lengths_q=[3],
-        max_query_len=3,
         seq_lens=torch.tensor([3], dtype=torch.int32),
         seq_lens_list=[3],
         block_tables=torch.tensor([[0]], dtype=torch.int32),
@@ -144,9 +142,6 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
 
     selected_fia.assert_called_once()
     kwargs = selected_fia.call_args.kwargs
-    if branch == "non_causal":
-        assert kwargs["sparse_mode"] == 0
-        assert "atten_mask" not in kwargs
     assert kwargs["block_table"] is None
     assert kwargs["actual_seq_lengths_kv"] == ([5] if cross_attention else [3])
     for name, original in (("key", key), ("value", value)):
@@ -155,26 +150,6 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
         assert (kwargs[name].data_ptr() == original.data_ptr()) == contiguous
     assert result is output
     torch.testing.assert_close(output, torch.ones_like(query))
-
-
-@pytest.mark.parametrize("window,expected_mode,expected_tokens", [(None, 0, attn_module.SWA_INT_MAX), (3, 4, 2)])
-def test_non_causal_fia_mask_params(window, expected_mode, expected_tokens):
-    impl = _make_impl()
-    impl.sliding_window = window
-    metadata = _make_metadata()
-    metadata.causal = False
-    mask = object()
-    builder = SimpleNamespace(get_splitfuse_attn_mask=lambda: mask)
-    with patch.object(attn_module, "AttentionMaskBuilder", return_value=builder) as builder_cls:
-        actual = impl._get_fia_mask_params(metadata, torch.device("cpu"))
-        repeated = impl._get_fia_mask_params(metadata, torch.device("cpu"))
-
-    assert actual == (mask if window is not None else None, expected_mode, expected_tokens, expected_tokens)
-    assert repeated == actual
-    if window is None:
-        builder_cls.assert_not_called()
-    else:
-        builder_cls.assert_called_once()
 
 
 @pytest.mark.parametrize("v2", [False, True])
@@ -302,9 +277,15 @@ def test_c8_fused_non_pa_prefill_receives_contiguous_kv(contiguous):
 def test_graph_provider_preserves_captured_pa_mode(sliding_window, is_draft_model, state, is_non_pa):
     metadata = _make_metadata(state)
     provider = FIAParamProvider("layer", sliding_window, is_draft_model, is_non_pa=is_non_pa)
+    captured_block_table = None if is_non_pa else torch.tensor([[1]], dtype=torch.int32)
 
     params = provider.resolve({"layer": metadata})
 
     assert params["actual_seq_lengths"] is metadata.actual_seq_lengths_q
     assert params["actual_seq_lengths_kv"] is metadata.seq_lens_list
-    assert params["block_table"] is (None if is_non_pa else metadata.block_tables)
+    runtime_kwargs = {"block_table": captured_block_table, **params}
+    if sliding_window and not is_draft_model:
+        assert "block_table" not in params
+        assert runtime_kwargs["block_table"] is captured_block_table
+    else:
+        assert runtime_kwargs["block_table"] is (None if is_non_pa else metadata.block_tables)

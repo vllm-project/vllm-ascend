@@ -27,7 +27,6 @@ import os
 from collections.abc import Callable
 from copy import deepcopy
 from functools import wraps
-from types import MethodType
 from typing import Any, Optional
 
 import regex as re
@@ -47,7 +46,6 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
     calc_split_factor,
-    is_hif8_c8_kv_quant,
 )
 
 from ..methods import get_scheme_class
@@ -76,56 +74,15 @@ _MXFP_C8_UNUSED_FA_SUFFIXES = (
     ".fa_q.offset",
     ".fa_k.offset",
 )
-_HIF8_C8_LAYER_QUANT_TYPE = "QK_HIF8_PER_TENSOR"
-
-
-def _map_modelslim_moe_weight_name(weight_name: str) -> str:
-    """Rewrite a ModelSlim MoE scale-bias name to the upstream scale path."""
-    prefix, separator, param_name = weight_name.rpartition(".")
-    mapped_name = _MOE_WEIGHT_LOADER_NAME_MAP.get(param_name, param_name)
-    return f"{prefix}{separator}{mapped_name}"
 
 
 def _make_modelslim_moe_weight_loader(
     weight_loader: Callable[..., bool | None],
 ) -> Callable[..., bool | None]:
-    """Map ModelSlim MoE scale-bias names to the upstream scale path.
+    """Map ModelSlim MoE scale-bias names to the upstream scale path."""
 
-    When ``weight_loader`` is a bound method, the mapped loader is bound to the
-    same owning layer instead of closing over the bound method. vLLM copies
-    parameter attributes into ``LAYERWISE_INFO`` reload metadata while building
-    the meta tensors, and ``sanitize_layer_refs`` only breaks the
-    ``metadata -> tensor -> weight_loader -> layer`` cycle for attributes that
-    are bound methods of that layer. A plain closure keeps the discarded layer
-    (and its real weights) alive through its closure/``__wrapped__`` cell.
-    """
-    if not isinstance(weight_loader, MethodType):
-        # Preserve the existing interface for callables without a bound owner.
-        @wraps(weight_loader)
-        def plain_weight_loader(
-            param: torch.nn.Parameter,
-            loaded_weight: torch.Tensor,
-            weight_name: str,
-            shard_id: str,
-            expert_id: int,
-            return_success: bool = False,
-        ) -> bool | None:
-            return weight_loader(
-                param=param,
-                loaded_weight=loaded_weight,
-                weight_name=_map_modelslim_moe_weight_name(weight_name),
-                shard_id=shard_id,
-                expert_id=expert_id,
-                return_success=return_success,
-            )
-
-        return plain_weight_loader
-
-    owner = weight_loader.__self__
-    unbound_loader = weight_loader.__func__
-
+    @wraps(weight_loader)
     def modelslim_moe_weight_loader(
-        self: Any,
         param: torch.nn.Parameter,
         loaded_weight: torch.Tensor,
         weight_name: str,
@@ -133,32 +90,19 @@ def _make_modelslim_moe_weight_loader(
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
-        return unbound_loader(
-            self,
+        prefix, separator, param_name = weight_name.rpartition(".")
+        mapped_name = _MOE_WEIGHT_LOADER_NAME_MAP.get(param_name, param_name)
+        mapped_weight_name = f"{prefix}{separator}{mapped_name}"
+        return weight_loader(
             param=param,
             loaded_weight=loaded_weight,
-            weight_name=_map_modelslim_moe_weight_name(weight_name),
+            weight_name=mapped_weight_name,
             shard_id=shard_id,
             expert_id=expert_id,
             return_success=return_success,
         )
 
-    # Copy the metadata by hand: `functools.wraps` would also set
-    # `__wrapped__` to the bound method and reintroduce the layer reference.
-    # Preserve its `__dict__` merge semantics for loader flags such as
-    # `supports_moe_loading` without retaining the bound method.
-    modelslim_moe_weight_loader.__module__ = getattr(
-        unbound_loader, "__module__", modelslim_moe_weight_loader.__module__
-    )
-    modelslim_moe_weight_loader.__name__ = getattr(unbound_loader, "__name__", modelslim_moe_weight_loader.__name__)
-    modelslim_moe_weight_loader.__qualname__ = getattr(
-        unbound_loader, "__qualname__", modelslim_moe_weight_loader.__qualname__
-    )
-    modelslim_moe_weight_loader.__doc__ = getattr(unbound_loader, "__doc__", None)
-    modelslim_moe_weight_loader.__annotations__ = getattr(unbound_loader, "__annotations__", {})
-    modelslim_moe_weight_loader.__dict__.update(getattr(unbound_loader, "__dict__", {}))
-
-    return MethodType(modelslim_moe_weight_loader, owner)
+    return modelslim_moe_weight_loader
 
 
 # The config filename that ModelSlim generates after quantizing a model.
@@ -221,18 +165,6 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
             "up_proj",
         ],
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
-    },
-    # ModelSlim Step5 checkpoints store the routed-expert projections fused
-    # across all experts as "moe.{gate,up,down}_proj" (no "experts.E."
-    # infix), so the FusedMoE "experts" container resolves its shards
-    # directly against those keys.  The rest of the fused layout
-    # (qkv_proj/qkvg_proj/qkv_indexer_proj/gate_up_proj) is seeded from the
-    # model's own STEP5_PACKED_MODULES_MAPPING.
-    "step5": {
-        "experts": ["gate_proj", "up_proj", "down_proj"],
-    },
-    "step5_vl": {
-        "experts": ["gate_proj", "up_proj", "down_proj"],
     },
 }
 
@@ -300,12 +232,6 @@ QUANT_MODEL_SUBSTR_MAPPINGS = {
     "step3p5_mtp": {
         ".mtp_block.": ".",
     },
-    # Same for the step5 MTP draft: the module tree nests the decoder block
-    # under ".mtp_block." while the checkpoint keys it without that infix
-    # (e.g. "model.layers.93.self_attn.q_proj.weight").
-    "step5_mtp": {
-        ".mtp_block.": ".",
-    },
     # GLM-5 MTP nests the decoder under ``mtp_block`` while the ModelSlim
     # description retains checkpoint-style names.
     "glm5_next_mtp": {
@@ -337,50 +263,6 @@ def _is_missing_v_shard(shard_key: str, quant_description: dict[str, Any]) -> bo
     return f"{shard_prefix}q_proj.weight" in quant_description and f"{shard_prefix}k_proj.weight" in quant_description
 
 
-def _find_quant_description_key(quant_description: dict[str, Any], prefix: str) -> str | None:
-    """Return the weight or bare ModelSlim entry for ``prefix``."""
-    weight_key = prefix + ".weight"
-    if weight_key in quant_description:
-        return weight_key
-    if prefix in quant_description:
-        return prefix
-    return None
-
-
-def _resolve_fused_packed_shard_keys(
-    quant_description: dict[str, Any],
-    prefix: str,
-    shard_prefixes: list[str],
-) -> list[str] | None:
-    """Resolve descriptions that keep a runtime packed module fused.
-
-    ModelSlim may describe a packed runtime module directly. Routed experts
-    may also keep gate/up fused while vLLM exposes split logical shards. Only
-    use these entries when none of the normal expanded shard entries exists;
-    callers reject partially mixed descriptions.
-    """
-    direct_key = _find_quant_description_key(quant_description, prefix)
-    if direct_key is not None:
-        return [direct_key]
-
-    if prefix.rpartition(".")[-1] != "experts":
-        return None
-
-    expected_suffixes = {
-        shard_prefix.removeprefix(prefix + ".").partition(".")[-1]
-        for shard_prefix in shard_prefixes
-        if shard_prefix.startswith(prefix + ".")
-    }
-    if not {"gate_proj", "up_proj", "down_proj"}.issubset(expected_suffixes):
-        return None
-
-    gate_up_key = _find_quant_description_key(quant_description, f"{prefix}.gate_up_proj")
-    down_key = _find_quant_description_key(quant_description, f"{prefix}.down_proj")
-    if gate_up_key is None or down_key is None:
-        return None
-    return [gate_up_key, down_key]
-
-
 def get_quant_type_for_layer(
     quant_description: dict[str, Any],
     prefix: str,
@@ -410,35 +292,14 @@ def get_quant_type_for_layer(
         shard_prefixes = [
             prefix.removesuffix(proj_name) + shard_proj_name for shard_proj_name in packed_modules_mapping[proj_name]
         ]
-        if prefix_mapper is not None:
-            prefix = prefix_mapper(prefix)
-            shard_prefixes = [prefix_mapper(shard_prefix) for shard_prefix in shard_prefixes]
-        shard_keys = [_find_quant_description_key(quant_description, shard_prefix) for shard_prefix in shard_prefixes]
-        missing_v_shards = [
-            key is None and _is_missing_v_shard(shard_prefix + ".weight", quant_description)
-            for key, shard_prefix in zip(shard_keys, shard_prefixes)
-        ]
-        normal_keys = [key for key in shard_keys if key is not None]
-        missing_normal_shards = [
-            shard_prefix
-            for key, shard_prefix, missing_v in zip(shard_keys, shard_prefixes, missing_v_shards)
-            if key is None and not missing_v
-        ]
-
-        if missing_normal_shards:
-            # Never combine a partial normal description with fused aliases;
-            # that would hide malformed or mixed quantization metadata.
-            if normal_keys:
-                raise KeyError(missing_normal_shards[0] + ".weight")
-            fused_keys = _resolve_fused_packed_shard_keys(quant_description, prefix, shard_prefixes)
-            if fused_keys is None:
-                raise KeyError(missing_normal_shards[0] + ".weight")
-            shard_keys_to_check = fused_keys
-        else:
-            # Only Gemma4 k_eq_v is allowed to omit v_proj.
-            shard_keys_to_check = normal_keys
-
-        for shard_key in shard_keys_to_check:
+        for shard_prefix in shard_prefixes:
+            if prefix_mapper is not None:
+                shard_prefix = prefix_mapper(shard_prefix)
+            shard_key = shard_prefix + ".weight"
+            # Only Gemma4 k_eq_v is allowed to omit v_proj; other missing
+            # shards fall through to the original dictionary lookup below.
+            if shard_key not in quant_description and _is_missing_v_shard(shard_key, quant_description):
+                continue
             shard_quant_type = quant_description[shard_key]
 
             if quant_type is None:
@@ -454,8 +315,7 @@ def get_quant_type_for_layer(
     else:
         if prefix_mapper is not None:
             prefix = prefix_mapper(prefix)
-        quant_key = _find_quant_description_key(quant_description, prefix)
-        quant_type = quant_description.get(quant_key) if quant_key is not None else None
+        quant_type = quant_description.get(prefix + ".weight")
     return quant_type if quant_type != "FLOAT" else None
 
 
@@ -601,7 +461,7 @@ class AscendModelSlimConfig(QuantizationConfig):
     def get_cache_scale_mapper(self) -> "WeightsMapper":
         """Upstream use staticmethod, but we need to use instance attribute"""
         suffix_map: dict[str, str | None] = {}
-        regex_map: dict[re.Pattern[str], str | None] = {}
+        regex_map = {}
         if self._has_mxfp_c8_recipe and not self.enable_mxfp_c8_quant:
             logger.warning_once(
                 "[quantization] The checkpoint carries an MXFP8 KV recipe, but "
@@ -635,22 +495,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             # The remaining FAKQuant legacy tensors have no MXFP8 consumer.
             suffix_map[".fa_v.offset"] = None
             suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
-        if self.hif8_quant_layers:
-            # The HIF8 recipe's symmetric per-tensor fa scales only have a
-            # consumer (the HIF8 scheme) when hif8 is the selected cache
-            # dtype. Under hif8, keep fa_q/fa_k.scale for the scheme and drop
-            # the FAKQuant leftovers the export does not carry anyway
-            # (offsets, fa_v.scale); under any other dtype the full-attention
-            # layers stay unquantized, so the whole fa_* family is dropped.
-            hif8_layer_ids = "|".join(sorted(str(i) for i in self.hif8_quant_layers))
-            fa_drop = r"[qkv]\.offset|v\.scale" if self.enable_hif8_c8_quant else r"[qkv]\.(?:scale|offset)"
-            regex_map[
-                re.compile(
-                    rf"\.layers\.(?:{hif8_layer_ids})\.(?:mtp_block\.)?self_attn"
-                    rf"(?:\.mla_attn\.mla_attn)?\.fa_(?:{fa_drop})$"
-                )
-            ] = None
-        if self.enable_fa_quant or self.hif8_quant_layers:
+        if self.enable_fa_quant:
             # Some models (e.g., Kimi-K2.6) have a nested module and call AutoWeightsLoader twice, to avoid double
             # mapping, we use regex mapping.
             regex_map.update(
@@ -694,30 +539,14 @@ class AscendModelSlimConfig(QuantizationConfig):
         gate_types = {quant_types[name] for name in ("g_proj", "f_a_proj", "b_proj")}
         return len(qkv_types) == 1 and None not in qkv_types and qkv_types != {"FLOAT"} and gate_types == {"FLOAT"}
 
-    def uses_kimi_k3_mixed_mla_projection(self, prefix: str) -> bool:
-        """Keep differently quantized MLA output gates out of the Q/KV pack."""
-        quant_types = []
-        for name in ("q_a_proj", "kv_a_proj_with_mqa", "g_proj"):
-            shard_prefix = self.quant_prefix_mapper("kimi_k3", f"{prefix}.{name}")
-            key = _find_quant_description_key(self.quant_description, shard_prefix)
-            quant_types.append(self.quant_description.get(key) if key is not None else None)
-        # Missing descriptions retain the ordinary packed-layer validation.
-        return None not in quant_types and quant_types[0] == quant_types[1] and quant_types[0] != quant_types[2]
-
     def _has_quant_weight(self, prefix: str) -> bool:
-        if _find_quant_description_key(self.quant_description, prefix) is not None:
-            return True
         proj_name = prefix.split(".")[-1]
         if proj_name in self.packed_modules_mapping:
             return all(
-                _find_quant_description_key(
-                    self.quant_description,
-                    prefix.removesuffix(proj_name) + shard_proj_name,
-                )
-                is not None
+                f"{prefix.removesuffix(proj_name) + shard_proj_name}.weight" in self.quant_description
                 for shard_proj_name in self.packed_modules_mapping[proj_name]
             )
-        return False
+        return f"{prefix}.weight" in self.quant_description
 
     def quant_prefix_mapper(self, model_type: str, prefix: str) -> str:
         self.model_type = model_type
@@ -819,9 +648,6 @@ class AscendModelSlimConfig(QuantizationConfig):
                 }
             )
             self.packed_modules_mapping.update(mapping)
-        elif model_type == "kimi_k3_mtp":
-            # MTP uses the same MLA pair without the target's KDA mappings.
-            self.packed_modules_mapping["fused_qkv_a_proj"] = ["q_a_proj", "kv_a_proj_with_mqa"]
         if "experts" not in self.packed_modules_mapping:
             shard_names: set[str] = set()
             for key in self.quant_description:
@@ -831,7 +657,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             if shard_names:
                 self.packed_modules_mapping["experts"] = [f"experts.0.{name}" for name in sorted(shard_names)]
 
-    def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> Optional["QuantizeMethodBase"]:
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str, tid2eid=None) -> Optional["QuantizeMethodBase"]:
         from ..method_adapters import (
             AscendEmbeddingMethod,
             AscendFusedMoEMethod,
@@ -866,23 +692,10 @@ class AscendModelSlimConfig(QuantizationConfig):
         if model_type in ("kimi_k3", "kimi_linear") and self.uses_kimi_k3_mixed_kda_projection(prefix):
             quant_type = None
         else:
-            packed_modules_mapping = self.packed_modules_mapping
-            if (
-                model_type in ("kimi_k3", "kimi_linear", "kimi_k3_mtp")
-                and runtime_prefix.endswith(".fused_qkv_a_proj")
-                and len(getattr(layer, "output_sizes", ())) == 3
-            ):
-                # AMD Kimi includes a third gate shard under the same name as
-                # the two-shard draft projection. Validate the actual layout
-                # without changing the shared mapping used by ungated layers.
-                packed_modules_mapping = {
-                    **packed_modules_mapping,
-                    "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa", "g_proj"],
-                }
             quant_type = get_quant_type_for_layer(
                 self.quant_description,
                 runtime_prefix,
-                packed_modules_mapping,
+                self.packed_modules_mapping,
                 prefix_mapper=lambda name: self.quant_prefix_mapper(model_type, name),
             )
 
@@ -893,12 +706,7 @@ class AscendModelSlimConfig(QuantizationConfig):
 
                 logger.debug("Select AscendUnquantizedLinearMethod for %s (layer=%s)", prefix, "LinearBase")
                 return AscendUnquantizedLinearMethod()
-            layer_type = (
-                "ds_linear"
-                if model_type in ("deepseek_v4", "deepseek_v41") and quant_type == "W8A8_MXFP8"
-                else "linear"
-            )
-            scheme = create_scheme_for_layer(quant_type, prefix, layer_type)
+            scheme = create_scheme_for_layer(quant_type, prefix, "linear")
             logger.debug("Select AscendLinearMethod for %s (layer=%s)", prefix, "LinearBase")
             return AscendLinearMethod(scheme)
 
@@ -906,16 +714,19 @@ class AscendModelSlimConfig(QuantizationConfig):
             if self.is_fa_quant_layer(prefix):
                 fa_quant_type = self.quant_description["fa_quant_type"]
                 scheme = create_scheme_for_layer(fa_quant_type, prefix, "attention")
+                logger.debug("Select AscendKVCacheMethod for %s (layer=%s)", prefix, "AttentionLayerBase[fa]")
             elif self.is_indexer_quant_layer(prefix):
                 # This is a support for revert quantization layers from int8 to float.
                 quant_type = self.quant_description.get(f"{prefix}.indexer.quant_type")
                 if quant_type is None:
                     quant_type = self.quant_description["indexer_quant_type"]
                 scheme = create_scheme_for_layer(quant_type, prefix, "attention")
+                logger.debug("Select AscendKVCacheMethod for %s (layer=%s)", prefix, "AttentionLayerBase[indexer]")
             elif self.is_c8_quant_layer(prefix):
                 from ..methods.kv_cache.kv_c8 import AscendC8KVCacheAttentionMethod
 
                 scheme = AscendC8KVCacheAttentionMethod(self.quant_description, prefix)
+                logger.debug("Select AscendKVCacheMethod(C8) for %s (layer=%s)", prefix, "AttentionLayerBase[C8]")
             elif self.enable_mxfp_c8_quant and self._is_full_attention_layer(layer):
                 if self._has_mxfp_c8_recipe is False:
                     logger.warning_once(
@@ -927,12 +738,12 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from ..methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 
                 scheme = AscendC8MXFPKVCacheAttentionMethod(self.quant_description, prefix)
-            elif self.is_hif8_quant_layer(runtime_prefix):
-                scheme = create_scheme_for_layer(_HIF8_C8_LAYER_QUANT_TYPE, prefix, "attention")
+                logger.debug(
+                    "Select AscendKVCacheMethod(C8-MXFP) for %s (layer=%s)", prefix, "AttentionLayerBase[C8-MXFP]"
+                )
             else:
                 # Unquantized attention layer
                 return None
-            logger.debug("Select AscendKVCacheMethod for %s (layer=%s)", prefix, type(scheme).__name__)
             return AscendKVCacheMethod(scheme)
 
         elif is_fused_moe_layer(layer):
@@ -948,7 +759,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             layer.weight_loader = _make_modelslim_moe_weight_loader(layer.weight_loader)
             scheme = create_scheme_for_layer(quant_type, prefix, "moe")
             logger.debug("Select AscendFusedMoEMethod for %s (layer=%s)", prefix, "FusedMoE")
-            return AscendFusedMoEMethod(scheme, layer.moe_config)
+            return AscendFusedMoEMethod(scheme, layer.moe_config, tid2eid)
         elif isinstance(layer, VocabParallelEmbedding):
             if quant_type is None:
                 logger.debug("Select UnquantizedEmbeddingMethod for %s (layer=%s)", prefix, "VocabParallelEmbedding")
@@ -963,13 +774,6 @@ class AscendModelSlimConfig(QuantizationConfig):
         if self.enable_fa_quant:
             layer_id_str = "".join(re.findall(r"\.(\d+)\.", prefix))
             if layer_id_str.isdigit() and int(layer_id_str) in self.kvcache_quant_layers:
-                return True
-        return False
-
-    def is_hif8_quant_layer(self, prefix) -> bool:
-        if self.enable_hif8_c8_quant:
-            layer_id_str = "".join(re.findall(r"\.(\d+)\.", prefix))
-            if layer_id_str.isdigit() and int(layer_id_str) in self.hif8_quant_layers:
                 return True
         return False
 
@@ -1254,14 +1058,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         kv_quant_type = self.quant_description.get("kv_cache_type", "")
         self.enable_c8_quant = kv_quant_type == "C8"
         self.c8_quant_layers = []
-        # Construction can happen outside a set_current_vllm_config context
-        # is_hif8_c8_kv_quant tolerates the None config, and the validation
-        # below only runs once the dtype has actually selected hif8.
-        vllm_config = get_current_vllm_config_or_none()
-        self.enable_hif8_c8_quant = is_hif8_c8_kv_quant(vllm_config)
-        self.hif8_quant_layers = []
-
-        if self.enable_fa_quant or self.enable_indexer_quant or self.enable_c8_quant or self.enable_hif8_c8_quant:
+        if self.enable_fa_quant or self.enable_indexer_quant or self.enable_c8_quant:
             for key in self.quant_description:
                 _id = "".join(re.findall(r"\.(\d+)\.", key))
                 if "fa_k.scale" in key:
@@ -1270,18 +1067,3 @@ class AscendModelSlimConfig(QuantizationConfig):
                     self.indexer_quant_layers.append(int(_id))
                 if "k_proj.kv_cache_scale" in key:
                     self.c8_quant_layers.append(int(_id))
-                if key.endswith(".quant_type") and self.quant_description[key] == _HIF8_C8_LAYER_QUANT_TYPE:
-                    self.hif8_quant_layers.append(int(_id))
-
-        if self.enable_hif8_c8_quant and self.quant_description:
-            from ..methods.kv_cache.hif8_c8 import validate_sparse_sfa_hif8
-
-            validate_sparse_sfa_hif8(vllm_config, self.hif8_quant_layers)
-        # TODO: enable_fa_quant is currently tied to MLA C8. Refactor later so that
-        #  C8 quantization is determined uniformly from `quant_type`.
-        if self.hif8_quant_layers and self.enable_fa_quant:
-            logger.info_once(
-                "[quantization] fa_quant_type=%s is declared alongside HIF8 layer recipes; ignoring FAKQuant.",
-                fa_quant_type,
-            )
-            self.enable_fa_quant = False

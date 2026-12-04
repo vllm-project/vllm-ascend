@@ -39,17 +39,11 @@ import inspect
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
-
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
 )
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
-    _using_kv_store,
 )
 
 _EXPECTED_PARAMETERS = (
@@ -106,16 +100,13 @@ def _mamba_block_aligned_split(
     the split off would only erase cacheable hit length.
     """
     kv_transfer_config = self.vllm_config.kv_transfer_config
-    # Extra verifier or asynchronous output rows need an unsplit window.
-    # Ordinary prefills must still stop at reusable checkpoints.
-    num_computed_tokens = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
-    remaining_tokens = max(request.num_tokens - num_computed_tokens, 0)
-    if (
-        kv_transfer_config is not None
-        and kv_transfer_config.is_kv_consumer
-        and num_computed_tokens > 0
-        and num_new_tokens > remaining_tokens
-    ):
+    # A consumer only needs the unsplit verifier window after some prefix has
+    # already been computed locally or loaded from the connector.  ``kv_both``
+    # also handles cold prefills; bypassing alignment for those requests means
+    # no reusable Mamba state is ever materialized, so neither HBM nor the KV
+    # pool can cache the prefix.
+    has_computed_prefix = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens > 0
+    if kv_transfer_config is not None and kv_transfer_config.is_kv_consumer and has_computed_prefix:
         return num_new_tokens
 
     # Pure PD prefill producer or standalone instance: suppress the EAGLE
@@ -123,19 +114,15 @@ def _mamba_block_aligned_split(
     # early-return path below must observe it too (it previously ran under
     # a temporary bit clear from the outer producer wrapper).
     if _get_sparse_index_kpool(self.vllm_config.model_config) is not None:
+        num_computed_tokens = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
         if num_computed_tokens < max(
             request.num_prompt_tokens,
             request.num_tokens - 1,
         ):
             block_size = self.block_size
-            if vllm_version_is("0.34.0"):
-                last_cache_position = request.num_tokens - request.num_tokens % block_size
-                if self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
-                    last_cache_position = max(last_cache_position - block_size, 0)
-            else:
-                last_cache_position = get_reusable_prefix_length(
-                    request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=block_size
-                )
+            last_cache_position = request.num_tokens - request.num_tokens % block_size
+            if self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
+                last_cache_position = max(last_cache_position - block_size, 0)
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
@@ -143,19 +130,9 @@ def _mamba_block_aligned_split(
                     num_new_tokens = chunked_tokens
             elif num_computed_tokens < last_cache_position < scheduled_end:
                 num_new_tokens = last_cache_position - num_computed_tokens
-
-            # AscendStore looks up complete, verified prompt pages for a
-            # sparse-index hybrid. The speculative scheduler can stop one
-            # page earlier, then skip over the pool's replay boundary. End
-            # an ordinary prefill chunk there to materialize the actual
-            # recurrent checkpoint before its scratch slot is relocated.
-            if getattr(kv_transfer_config, "kv_role", None) == "kv_both" and _using_kv_store(self.vllm_config):
-                replay_boundary = max(request.num_prompt_tokens - 1, 0) // block_size * block_size
-                if num_computed_tokens < replay_boundary < num_computed_tokens + num_new_tokens:
-                    num_new_tokens = replay_boundary - num_computed_tokens
         return num_new_tokens
 
-    if not vllm_version_is("0.34.0") or not _skips_eagle_block_drop(kv_transfer_config):
+    if not _skips_eagle_block_drop(kv_transfer_config):
         return _original_mamba_block_aligned_split(
             self,
             request,
@@ -172,31 +149,13 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        result = _original_mamba_block_aligned_split(
+        return _original_mamba_block_aligned_split(
             self,
             request,
             num_new_tokens,
             num_new_local_computed_tokens,
             num_external_computed_tokens,
         )
-        # A resend must recompute its last input token for logits. When the
-        # prompt ends exactly on a state-page boundary, its reusable state is
-        # therefore one page earlier. Materialize that checkpoint before the
-        # final chunk; retaining only the terminal state makes the first hot
-        # replay miss every Mamba group. PD crops one token before scheduling,
-        # so this also covers API prompts of k * block_size + 1 tokens.
-        block_size = self.cache_config.block_size
-        if (
-            getattr(self.cache_config, "enable_prefix_caching", True)
-            and self.hash_block_size == block_size
-            and not getattr(self, "mamba_has_prefill_checkpoint_blocks", False)
-            and request.num_prompt_tokens % block_size == 0
-        ):
-            start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
-            replay_boundary = max(request.num_prompt_tokens - block_size, 0)
-            if start < replay_boundary < start + result:
-                result = replay_boundary - start
-        return result
     finally:
         for name, value in original_drop_values.items():
             setattr(self, name, value)

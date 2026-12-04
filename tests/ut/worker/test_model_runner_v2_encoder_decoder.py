@@ -13,7 +13,6 @@ from vllm.v1.worker.gpu.model_states.encoder_decoder import (
 
 import vllm_ascend.worker.v2.model_states as model_states
 import vllm_ascend.worker.v2.model_states.encoder_decoder as encoder_decoder
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_states.encoder_decoder import (
     AscendEncoderDecoderModelState,
 )
@@ -101,9 +100,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
     expected_num_input_tokens,
 ):
     state = AscendEncoderDecoderModelState.__new__(AscendEncoderDecoderModelState)
-    # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
-    # model_config.
-    state.model_config = SimpleNamespace(max_model_len=32)
+    state.max_model_len = 32
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=2,
         cp_kv_cache_interleave_size=1,
@@ -140,7 +137,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
     attn_groups = [[SimpleNamespace()]]
     block_tables = (torch.zeros((4, 1), dtype=torch.int32),)
     slot_mappings = torch.zeros((1, 8), dtype=torch.int32)
-    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace()])
+    kv_cache_config = SimpleNamespace()
 
     result = state.prepare_attn(
         input_batch=input_batch,
@@ -155,7 +152,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
     assert state.attn_metadata is expected_metadata
     state._get_encoder_seq_lens.assert_called_once_with(
         input_batch.req_ids,
-        attn_groups if vllm_version_is("0.34.0") else kv_cache_config.kv_cache_groups,
+        attn_groups,
         False,
         expected_num_reqs,
     )

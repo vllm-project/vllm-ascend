@@ -700,16 +700,8 @@ function(add_bin_compile_target)
                 TILINGKEY_PAR_COMPILE=1
                 BIN_FILENAME_HASHED=1
             )
-            set(_CACHE_COMMAND_ENV)
             if (ENABLE_OPS_HOST OR ENABLE_HOST_TILING)
-                # Normalize the generated OPP root with the command. Its host
-                # definitions are already covered by the operator source hash.
-                set(_CACHE_COMMAND_ENV env ASCEND_CUSTOM_OPP_PATH=${CUSTOM_DIR})
-            endif()
-
-            set(_CACHE_EXCLUDES "*.md" "*.rst" "README" "docs" "docs/**")
-            if (NOT ENABLE_TEST AND NOT BENCHMARK)
-                list(APPEND _CACHE_EXCLUDES "tests" "tests/**")
+                list(APPEND _CACHE_SET_ENV ASCEND_CUSTOM_OPP_PATH=${CUSTOM_DIR})
             endif()
 
             # Compile every action into a private directory. Multiple
@@ -745,10 +737,9 @@ function(add_bin_compile_target)
                 RECIPE_FILE ${bin_script}
                 ENVIRONMENT_PROFILE ascendc
                 ENVIRONMENT_FILE ${_CACHE_ENVIRONMENT_FILES}
-                NORMALIZE_PATH ${ASCEND_CANN_PACKAGE_PATH} ${CUSTOM_DIR}
-                EXCLUDE ${_CACHE_EXCLUDES}
+                NORMALIZE_PATH ${ASCEND_CANN_PACKAGE_PATH}
                 SET_ENV ${_CACHE_SET_ENV}
-                COMMAND ${_CACHE_COMMAND_ENV} bash ${bin_script} ${OP_SRC_OUT_DIR}/${op_type}.py ${_CACHE_ACTION_STAGE_DIR}
+                COMMAND bash ${bin_script} ${OP_SRC_OUT_DIR}/${op_type}.py ${_CACHE_ACTION_STAGE_DIR}
             )
 
             if(CMAKE_GENERATOR MATCHES "Unix Makefiles")
