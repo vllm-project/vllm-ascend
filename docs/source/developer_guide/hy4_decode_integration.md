@@ -49,6 +49,21 @@ The KV cache retains HY4's native packed FP8 C8 layout and Mooncake transfer
 contract. DFly loads the checkpoint's quantization description before mapping
 its layer names, so a model-wide W4 recipe does not quantize `FLOAT` draft layers.
 
+## Upstream integration
+
+The text model uses the vLLM HY4 Flash checkpoint mapper and shard loader.
+IndexPool stores the FP32 value and gate projections in the two halves of
+`key_projection.weight`. Prefill reads the halves separately and Decode
+passes the packed weight to its pooling kernel. The language model packs
+Engram weights after the outermost loading session validates all shards,
+including when a VL checkpoint interleaves text and vision weights.
+
+The Ascend worker supplies the aligned backing allocation for the packed KV
+cache. vLLM builds the per-layer views from the cache descriptors. Ascend
+checks the contiguous page layout required by C8 kernels and Mooncake.
+The eager Prefill input and sampling kernels live in
+`vllm_ascend/models/hy_v4_flash/prefill.py`.
+
 ## Mixed serving
 
 The single-service launcher starts one scheduler and uses local KV for both

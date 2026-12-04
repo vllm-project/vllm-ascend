@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
 from copy import copy
 
 import torch
@@ -11,7 +12,6 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM, HYV4Model
-from vllm.models.hy_v4.weight_utils import HYV4_MLP_MAPPER
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashDecoderLayer, HYV4FlashForCausalLM, HYV4FlashModel
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
 from vllm.sequence import IntermediateTensors
@@ -103,8 +103,6 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         raise ValueError("HYV4 Flash Ascend does not support LoRA")
     if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
         raise ValueError("HYV4 Flash requires a 512-wide MLA latent and 64 rotary dimensions")
-    if config.engram_layer_ids and not config.enable_ihc:
-        raise ValueError("HYV4 Flash Engram requires iHC")
     if not (config.learnable_sink and config.gated_mla and config.gating_type == "elementwise"):
         raise ValueError("HYV4 Flash requires learned sinks and elementwise MLA gates")
     if (
@@ -443,9 +441,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
     supports_pp = True
     model_cls = AscendHYV4FlashModel
-    # Ascend IndexPool stores separate key-value and key-gate projections.
-    hf_to_vllm_mapper = HYV4_MLP_MAPPER | WeightsMapper(
-        orig_to_new_substr={".compressed_indexer.": ".indexer."},
+    hf_to_vllm_mapper = HYV4FlashForCausalLM.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={"language_model.model.model.": "model.", "language_model.model.lm_head.": "lm_head."},
     )
 
@@ -483,14 +479,17 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
             first_ihc_vocab=first_ihc_vocab,
         )
 
-    def load_weights(self, weights):
-        loaded = super().load_weights(weights)
+    @contextmanager
+    def weight_loading_session(self):
+        with super().weight_loading_session():
+            yield
+        if self._weight_loading_depth:
+            return
         for module in self.model.modules():
             if isinstance(module, FlashEngram):
                 if self._pack_prefill_engram_weights:
                     module.pack_prefill_weights()
                 module.pack_decode_weights()
-        return loaded
 
     @staticmethod
     def get_model_state_cls():

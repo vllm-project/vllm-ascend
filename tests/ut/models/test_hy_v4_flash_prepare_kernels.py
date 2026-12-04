@@ -60,7 +60,9 @@ def test_fused_query_matches_reference(batch, padded, mrope_dims, dtype, hidden_
     hidden = torch.arange(batch * width * (hidden_size + 3), dtype=torch.float32)
     hidden = hidden.to(dtype).reshape(batch * width, hidden_size + 3)[:, :hidden_size]
     delta = torch.arange(batch, dtype=torch.int32) * 13
-    inputs = dfly_speculator.DFlyProposeInputs(ends, positions, mapping, sampled, rejected, previous, hidden)
+    inputs = dfly_speculator.DFlyProposeInputs(
+        ends, positions, mapping, sampled, rejected, previous, hidden, torch.zeros(batch), torch.arange(batch)
+    )
 
     def buffers():
         spec = object.__new__(dfly_speculator.FlashDFlySpeculator)

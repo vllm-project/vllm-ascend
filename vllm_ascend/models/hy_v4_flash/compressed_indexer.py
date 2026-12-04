@@ -7,9 +7,10 @@ from functools import lru_cache
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.nn import functional as F
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear, ReplicatedLinear
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
@@ -90,8 +91,17 @@ class FlashIndexPool(nn.Module):
         self.token_key_norm = nn.RMSNorm(INDEX_DIM, eps=self.eps)
         self.register_buffer("_decode_inverse_frequency", None, persistent=False)
         self.register_buffer("_decode_rope_axis", None, persistent=False)
-        self.key_value_projection = nn.Linear(INDEX_DIM, INDEX_DIM, bias=False, dtype=torch.float32)
-        self.key_gate_projection = nn.Linear(INDEX_DIM, INDEX_DIM, bias=False, dtype=torch.float32)
+        self.key_projection = MergedColumnParallelLinear(
+            INDEX_DIM,
+            [INDEX_DIM, INDEX_DIM],
+            bias=False,
+            params_dtype=torch.float32,
+            prefix=f"{prefix}.key_projection",
+            return_bias=False,
+            disable_tp=True,
+        )
+        # IndexPool kernels consume contiguous FP32 rows in checkpoint shard order.
+        self.key_projection.skip_weight_nz_conversion = True
         self.key_norm = nn.RMSNorm(INDEX_DIM, eps=self.eps, dtype=torch.float32)
         self.intra_group_ape = nn.Parameter(torch.empty(self.ratio, INDEX_DIM, dtype=torch.float32))
 
@@ -274,18 +284,15 @@ class FlashIndexPool(nn.Module):
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         if decode_pool:
-            if not hasattr(self, "_decode_pool_projection"):
-                self._decode_pool_projection = torch.cat(
-                    (self.key_value_projection.weight, self.key_gate_projection.weight),
-                    0,
-                ).contiguous()
             pooled = indexpool_ops.pool_norm(
                 raw,
-                self._decode_pool_projection,
+                self.key_projection.weight,
                 self.intra_group_ape,
                 self.key_norm.weight,
                 self.eps,
             )
+        else:
+            value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
         normalization = None
         if (
             not decode_pool
@@ -303,8 +310,8 @@ class FlashIndexPool(nn.Module):
             and 128 <= groups <= 1024
         ):
             raw_fp32 = raw.float()
-            values = self.key_value_projection(raw_fp32)
-            probabilities = (self.key_gate_projection(raw_fp32) + self.intra_group_ape).softmax(dim=1)
+            values = F.linear(raw_fp32, value_weight)
+            probabilities = (F.linear(raw_fp32, gate_weight) + self.intra_group_ape).softmax(dim=1)
             if values.is_contiguous() and probabilities.is_contiguous():
                 pooled, inverse_norm = indexpool_ops.pool_with_inverse_norm(values, probabilities, self.eps)
                 normalization = (self.key_norm.weight, inverse_norm)
@@ -312,8 +319,8 @@ class FlashIndexPool(nn.Module):
             # Both projections consume the same FP32 input. Materialize it once in prefill.
             pooled = indexpool_ops.pooled_keys(
                 raw.float() if eager_prefill else raw,
-                self.key_value_projection.weight,
-                self.key_gate_projection.weight,
+                value_weight,
+                gate_weight,
                 self.intra_group_ape,
                 self.key_norm.weight,
                 self.eps,

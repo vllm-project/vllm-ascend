@@ -10,6 +10,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.models.hy_v4.nvidia.dfly_speculator import DFlyProposeInputs
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -295,18 +296,6 @@ def draft_quant_config(config):
         quant.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix=overrides))
         quant.packed_modules_mapping = FlashDFlyDraft.packed_modules_mapping.copy()
     return quant
-
-
-class DFlyProposeInputs(NamedTuple):
-    """Target outputs used by the upstream HYV4 DFly preparation contract."""
-
-    query_start_loc: torch.Tensor
-    positions: torch.Tensor
-    idx_mapping: torch.Tensor
-    num_sampled: torch.Tensor
-    num_rejected: torch.Tensor
-    last_sampled: torch.Tensor
-    last_hidden_states: torch.Tensor
 
 
 class DFlyAttentionMetadata(NamedTuple):
@@ -728,6 +717,8 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             num_rejected,
             last_sampled,
             last_hidden_states,
+            temperature,
+            seeds,
         )
         self._prepare_query(inputs, batch, padded_batch)
         metadata = self._query_attention_state(desc, batch, attn_metadata)

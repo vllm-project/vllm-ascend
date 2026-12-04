@@ -49,10 +49,7 @@ def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
-    runner._use_hy4_prefill_fusions = False
-    runner._hy4_prefill_logit_offsets = None
-    runner._hy4_prefill_local_positions = None
-    runner._hy4_prefill_no_padding = None
+    runner._hy4_prefill = None
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -1541,7 +1538,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.eplb == "eplb"
     assert runner.req_states == "req"
     assert runner.input_buffers == input_buffers
-    assert runner._use_hy4_prefill_fusions is hy4_prefill
+    assert (runner._hy4_prefill is not None) is hy4_prefill
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
