@@ -218,6 +218,13 @@ jobs:
             exit 1
           fi
 
+      - name: Verify packaged DeepSelect (A5)
+        if: startsWith(fromJSON(inputs.target).soc_version, 'ascend950')
+        run: |
+          test -f vllm_ascend/third_party/deep_select/__init__.py
+          test -f vllm_ascend/third_party/deep_select/LICENSE
+          compgen -G 'vllm_ascend/third_party/deep_select/deep_select_npu*.so' >/dev/null
+
       # L1 transport failure is a performance degradation, not a correctness
       # failure. The verified final L0 artifact can still be published.
       - name: Save incremental build cache
@@ -242,6 +249,7 @@ jobs:
           path: |
             vllm_ascend/_cann_ops_custom
             vllm_ascend/*.so
+            vllm_ascend/third_party/deep_select
             vllm_ascend/lib
             vllm_ascend/include
           key: vllm-ascend-build-v2-${{ fromJSON(inputs.target).cache_arch }}-${{ fromJSON(inputs.target).image_tag }}-${{ inputs.csrc_hash }}

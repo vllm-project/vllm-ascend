@@ -162,6 +162,7 @@ jobs:
               path: |
                 vllm_ascend/_cann_ops_custom
                 vllm_ascend/*.so
+                vllm_ascend/third_party/deep_select
                 vllm_ascend/lib
                 vllm_ascend/include
               key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
@@ -314,6 +315,7 @@ jobs:
               path: |
                 vllm_ascend/_cann_ops_custom
                 vllm_ascend/*.so
+                vllm_ascend/third_party/deep_select
                 vllm_ascend/lib
                 vllm_ascend/include
               key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
@@ -452,6 +454,7 @@ jobs:
               path: |
                 vllm_ascend/_cann_ops_custom
                 vllm_ascend/*.so
+                vllm_ascend/third_party/deep_select
                 vllm_ascend/lib
                 vllm_ascend/include
               key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}

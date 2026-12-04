@@ -17,7 +17,7 @@ _observed = set()
 
 
 def _topk(scores, valid, output, *, sorted_index=False):
-    import deep_select
+    from vllm_ascend.third_party import deep_select
 
     deep_select.topk(
         scores,
@@ -101,7 +101,7 @@ def select_c1(
     *,
     plan=None,
 ):
-    import deep_select
+    from vllm_ascend.third_party import deep_select
 
     tokens = positions.numel()
     if produce:

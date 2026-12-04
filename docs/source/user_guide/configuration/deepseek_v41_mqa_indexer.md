@@ -14,22 +14,14 @@ CANN environment. The A5 native build installs the DeepGEMM-Ascend extension
 and JIT headers together. Use `python tools/deepgemm/verify_install.py` to
 check those files in the built environment.
 
-Build the Ascend DeepSelect wheel with the same Torch, torch-npu and CANN
-toolchain used by the vLLM Ascend workers. Use a configured CANN toolkit with
-`bisheng` and set `ASCEND_HOME_PATH` to its root. The commands pin DeepSelect
-to the submodule revision of the [DeepInfer reference checkout](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).
-
-```bash
-git clone https://github.com/deepseek-ai/DeepSelect.git
-git -C DeepSelect checkout bfa4507d935f17ebfc3d0f00ff7d3c9a4d0e5c18
-git -C DeepSelect submodule update --init --recursive
-DEEP_SELECT_BUILD_TARGET_PLATFORM=ASCEND \
-  python -m pip wheel --no-build-isolation --no-deps -w wheelhouse ./DeepSelect
-python -m pip install --no-deps wheelhouse/deep_select-*.whl
-```
-
-Install that wheel on each MQA worker. DeepSelect and the C1 candidate file
-are provisioned separately from the vLLM Ascend wheel.
+The standard A5 native build also builds the pinned
+[DeepSelect Ascend wheel](https://github.com/deepseek-ai/DeepSelect/tree/bfa4507d935f17ebfc3d0f00ff7d3c9a4d0e5c18)
+as an intermediate artifact and bundles its Python package and NPU extension
+inside vLLM Ascend. A5 installations expose it as
+`vllm_ascend.third_party.deep_select`. The build uses the same Torch,
+torch-npu, CANN and `bisheng` toolchain as the vLLM Ascend build.
+After #24151 is available, `pip install '.[deepgemm]'` or its editable
+equivalent builds both native dependencies in a supported A5 environment.
 
 For C1, make the directory containing
 `deepinfer/model_executor/layers/tilelang_ops/asc/candidate_blocks.py` from
@@ -46,7 +38,7 @@ Run the following in the worker's Python environment before enabling MQA:
 ```bash
 python - <<'PY'
 import torch_npu
-import deep_select
+from vllm_ascend.third_party import deep_select
 import candidate_blocks
 from vllm_ascend.third_party.deepgemm import load_deepgemm
 

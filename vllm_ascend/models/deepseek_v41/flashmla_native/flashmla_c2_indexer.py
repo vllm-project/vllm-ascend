@@ -326,7 +326,7 @@ def paged_logits(
 
 
 def select(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
-    import deep_select
+    from vllm_ascend.third_party import deep_select
 
     topk = output.shape[1]
     out_alignment = deep_select.get_stride_requirement()[1]
