@@ -10,6 +10,7 @@ from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import _load_ptr
+from vllm.v1.worker.gpu.sample.greedy_argmax import _argmax_finish, _argmax_partial
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
@@ -20,7 +21,6 @@ from vllm_ascend.ops.triton.hy4_vocab_lookup import rank_local_vocab_index
 
 @triton.jit
 def _prepare_prefill_row(
-    row,
     input_ids,
     positions,
     seq_lens,
@@ -32,20 +32,6 @@ def _prepare_prefill_row(
     all_ids,
     prefill_lens,
     num_computed,
-    rope_positions,
-    rope_source,
-    rope_delta,
-    rope_linear,
-    vocab_indices,
-    VOCAB_START: tl.constexpr,
-    VOCAB_END: tl.constexpr,
-    ADDED_START: tl.constexpr,
-    ADDED_END: tl.constexpr,
-    ADDED_LOCAL: tl.constexpr,
-    VOCAB_PAD: tl.constexpr,
-    ROPE_DIMS: tl.constexpr,
-    ROPE_STRIDE: tl.constexpr,
-    ROPE_SOURCE_STRIDE: tl.constexpr,
     ALL_STRIDE: tl.constexpr,
     NEXT_STRIDE: tl.constexpr,
     LOOKAHEAD: tl.constexpr,
@@ -55,7 +41,22 @@ def _prepare_prefill_row(
     BLOCK: tl.constexpr,
     DEPTH: tl.constexpr,
     HISTORY_BLOCK: tl.constexpr,
+    rope_positions=None,
+    rope_source=None,
+    rope_delta=None,
+    rope_linear=None,
+    vocab_indices=None,
+    VOCAB_START: tl.constexpr = 0,
+    VOCAB_END: tl.constexpr = 0,
+    ADDED_START: tl.constexpr = 0,
+    ADDED_END: tl.constexpr = 0,
+    ADDED_LOCAL: tl.constexpr = 0,
+    VOCAB_PAD: tl.constexpr = -1,
+    ROPE_DIMS: tl.constexpr = 0,
+    ROPE_STRIDE: tl.constexpr = 0,
+    ROPE_SOURCE_STRIDE: tl.constexpr = 0,
 ):
+    row = tl.program_id(1)
     lanes = tl.arange(0, BLOCK)
     if row == REQS:
         tail = row + lanes
@@ -105,68 +106,6 @@ def _prepare_prefill_row(
             past = computed - 1 - previous
             token = tl.load(req_ids + tl.maximum(past, 0), (previous < DEPTH) & (past >= 0), -1)
             tl.store(history + row * DEPTH + previous, token, previous < DEPTH)
-
-
-@triton.jit
-def _hy4_prepare_prefill_kernel(
-    input_ids,
-    positions,
-    seq_lens,
-    logits_indices,
-    next_tokens,
-    history,
-    mapping,
-    starts,
-    all_ids,
-    prefill_lens,
-    num_computed,
-    ALL_STRIDE: tl.constexpr,
-    NEXT_STRIDE: tl.constexpr,
-    LOOKAHEAD: tl.constexpr,
-    LOOKAHEAD_BLOCK: tl.constexpr,
-    REQS: tl.constexpr,
-    MAX_REQS: tl.constexpr,
-    BLOCK: tl.constexpr,
-    DEPTH: tl.constexpr,
-    HISTORY_BLOCK: tl.constexpr,
-):
-    _prepare_prefill_row(
-        tl.program_id(0),
-        input_ids,
-        positions,
-        seq_lens,
-        logits_indices,
-        next_tokens,
-        history,
-        mapping,
-        starts,
-        all_ids,
-        prefill_lens,
-        num_computed,
-        None,
-        None,
-        None,
-        None,
-        None,  # vocab_indices
-        0,
-        0,
-        0,
-        0,
-        0,
-        -1,
-        0,
-        0,
-        0,
-        ALL_STRIDE,
-        NEXT_STRIDE,
-        LOOKAHEAD,
-        LOOKAHEAD_BLOCK,
-        REQS,
-        MAX_REQS,
-        BLOCK,
-        DEPTH,
-        HISTORY_BLOCK,
-    )
 
 
 @triton.jit
@@ -318,7 +257,6 @@ def _hy4_prepare_prefill_entry_kernel(
     if group == GROUPS:
         if row <= REQS:
             _prepare_prefill_row(
-                row,
                 input_ids,
                 positions,
                 seq_lens,
@@ -330,6 +268,15 @@ def _hy4_prepare_prefill_entry_kernel(
                 all_ids,
                 prefill_lens,
                 num_computed,
+                ALL_STRIDE,
+                NEXT_STRIDE,
+                LOOKAHEAD,
+                LOOKAHEAD_BLOCK,
+                REQS,
+                MAX_REQS,
+                BLOCK,
+                DEPTH,
+                HISTORY_BLOCK,
                 rope_positions,
                 rope_source,
                 rope_delta,
@@ -344,15 +291,6 @@ def _hy4_prepare_prefill_entry_kernel(
                 ROPE_DIMS,
                 ROPE_STRIDE,
                 ROPE_SOURCE_STRIDE,
-                ALL_STRIDE,
-                NEXT_STRIDE,
-                LOOKAHEAD,
-                LOOKAHEAD_BLOCK,
-                REQS,
-                MAX_REQS,
-                BLOCK,
-                DEPTH,
-                HISTORY_BLOCK,
             )
     else:
         if row < GATHER_ROWS:
@@ -439,7 +377,7 @@ def prepare_hy4_prefill_inputs(
     attention_inputs = None
     vocab_indices = None
     if tables is None:
-        _hy4_prepare_prefill_kernel[(rows + 1,)](*input_args, **input_geometry)
+        _prepare_prefill_row[(1, rows + 1)](*input_args, **input_geometry)
     else:
         groups = tables.num_kv_cache_groups
         gather_rows = max(rows, tables._num_dirty_rows)
@@ -564,7 +502,7 @@ class FlashPrefill:
 
 
 @triton.jit
-def _hy4_prefill_argmax_parts(
+def _masked_argmax_partial(
     logits,
     mapping,
     indices,
@@ -579,22 +517,21 @@ def _hy4_prefill_argmax_parts(
     STOP_STRIDE: tl.constexpr,
     PARTS: tl.constexpr,
     BLOCK: tl.constexpr,
-    MASK_STOP: tl.constexpr,
 ):
     row = tl.program_id(0)
     part = tl.program_id(1)
     col = part * BLOCK + tl.arange(0, BLOCK)
-    value = tl.load(logits + row * STRIDE + col, col < VOCAB, -float("inf"))
-    if MASK_STOP:
-        req = tl.load(mapping + row)
-        index = tl.load(indices + row)
-        pos = tl.load(positions + index)
-        min_len = tl.load(min_lens + req)
-        if pos + 1 < min_len:
-            count = tl.load(stop_counts + req)
-            for i in range(count):
-                stop = tl.load(stop_ids + req * STOP_STRIDE + i)
-                value = tl.where(col == stop, -float("inf"), value)
+    value = tl.load(logits + row.to(tl.int64) * STRIDE + col, col < VOCAB, -float("inf"))
+    value = tl.where(value != value, -float("inf"), value)
+    req = tl.load(mapping + row)
+    index = tl.load(indices + row)
+    pos = tl.load(positions + index)
+    min_len = tl.load(min_lens + req)
+    if pos + 1 < min_len:
+        count = tl.load(stop_counts + req)
+        for i in range(count):
+            stop = tl.load(stop_ids + req * STOP_STRIDE + i)
+            value = tl.where(col == stop, -float("inf"), value)
     best, index = tl.max(value, axis=0, return_indices=True)
     tl.store(partial_values + row * PARTS + part, best)
     tl.store(partial_indices + row * PARTS + part, part * BLOCK + index)
@@ -614,11 +551,7 @@ def _hy4_prefill_argmax_finish(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    col = tl.arange(0, BLOCK)
-    value = tl.load(partial_values + row * PARTS + col, col < PARTS, -float("inf"))
-    part = tl.argmax(value, axis=0)
-    token = tl.load(partial_indices + row * PARTS + part)
-    tl.store(sampled + row, token.to(tl.int64))
+    _argmax_finish(partial_values, partial_indices, sampled, PARTS, BLOCK)
     req = tl.load(mapping + row)
     seq_len = tl.load(seq_lens + row)
     prefill_len = tl.load(prefill_lens + req)
@@ -635,23 +568,25 @@ def sample_prefill(logits, batch, bias, prefill_lens, mask_stop):
     sampled = torch.empty(rows, dtype=torch.int64, device=logits.device)
     num_sampled = torch.empty_like(batch.seq_lens[:rows])
     num_rejected = torch.empty_like(num_sampled)
-    _hy4_prefill_argmax_parts[(rows, parts)](
-        logits,
-        batch.idx_mapping,
-        batch.logits_indices,
-        batch.positions,
-        bias.min_lens.gpu,
-        bias.num_stop_token_ids.gpu,
-        bias.stop_token_ids.gpu,
-        values,
-        indices,
-        vocab,
-        logits.stride(0),
-        bias.stop_token_ids.gpu.stride(0),
-        parts,
-        block,
-        mask_stop,
-    )
+    if mask_stop:
+        _masked_argmax_partial[(rows, parts)](
+            logits,
+            batch.idx_mapping,
+            batch.logits_indices,
+            batch.positions,
+            bias.min_lens.gpu,
+            bias.num_stop_token_ids.gpu,
+            bias.stop_token_ids.gpu,
+            values,
+            indices,
+            vocab,
+            logits.stride(0),
+            bias.stop_token_ids.gpu.stride(0),
+            parts,
+            block,
+        )
+    else:
+        _argmax_partial[(rows, parts)](logits, values, indices, vocab, logits.stride(0), parts, block)
     _hy4_prefill_argmax_finish[(rows,)](
         values,
         indices,

@@ -217,9 +217,7 @@ def _select_sparse_prefill_fallback(
 def _write_early_prefill_windows(
     layer, prefill_query, shared_kv, first_position, history_start, seq_len, start, dtype, wv, write_output
 ):
-    from .prefill_ops import attend_window_chunks
-
-    early_contexts = attend_window_chunks(
+    early_contexts = triton_ops.attend_window_chunks(
         prefill_query,
         shared_kv,
         first_position,

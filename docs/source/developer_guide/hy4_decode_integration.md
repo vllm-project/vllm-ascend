@@ -61,8 +61,9 @@ including when a VL checkpoint interleaves text and vision weights.
 The Ascend worker supplies the aligned backing allocation for the packed KV
 cache. vLLM builds the per-layer views from the cache descriptors. Ascend
 checks the contiguous page layout required by C8 kernels and Mooncake.
-The eager Prefill input and sampling kernels live in
-`vllm_ascend/models/hy_v4_flash/prefill.py`.
+`prefill.py` prepares eager prompt batches and reuses the vLLM greedy argmax
+reductions. `attention_ops.py` owns the layer operators for both PD roles.
+The Prefill layer selects `PrefillAttentionOps` when it is constructed.
 
 ## Mixed serving
 
