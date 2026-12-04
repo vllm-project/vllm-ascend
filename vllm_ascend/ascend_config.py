@@ -701,6 +701,7 @@ class AscendConfig:
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )
+    ascend_log: dict = dataclasses.field(default_factory=dict)
     dump_config_path: str | None = None
     runtime_config_path: str | None = None
     runtime_config_hot_reload: bool = False

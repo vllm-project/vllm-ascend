@@ -64,6 +64,26 @@ class TestLoggerModule(TestBase):
             "core",
         )
 
+    def test_extract_pid(self):
+        import os
+
+        from vllm_ascend.logger import _extract_pid
+
+        # vllm_ascend series with sequence suffix
+        self.assertEqual(_extract_pid("vllm_ascend_20261204_103219_8321_193.log"), 8321)
+        # vllm_ascend series without sequence suffix
+        self.assertEqual(_extract_pid("vllm_ascend_20261204_103237_8302.log"), 8302)
+        # VLLM_STACK_DUMP for engine
+        self.assertEqual(_extract_pid("VLLM_STACK_DUMP_for_engine_0_292.log"), 292)
+        # VLLM_STACK_DUMP for worker with sequence 0
+        self.assertEqual(_extract_pid("VLLM_STACK_DUMP_for_worker_0_4703.log"), 4703)
+        # VLLM_STACK_DUMP for worker with sequence 1
+        self.assertEqual(_extract_pid("VLLM_STACK_DUMP_for_worker_1_311.log"), 311)
+        # Own-pid protection: stack dump file for this process returns None
+        self.assertIsNone(_extract_pid("VLLM_STACK_DUMP_for_engine_0_%d.log" % os.getpid()))
+        # Unrecognized file name
+        self.assertIsNone(_extract_pid("unrelated_file.log"))
+
     def test_ascend_formatter_adds_prefix_root_file(self):
         from vllm_ascend.logger import _DATE_FORMAT, _FORMAT, AscendFormatter
 
@@ -376,6 +396,8 @@ class TestLoggerModule(TestBase):
         other_pid = 424242
 
         def kill(pid, _sig):
+            if pid == os.getpid():
+                return None
             if pid == other_pid:
                 raise PermissionError(pid)
             raise ProcessLookupError(pid)
@@ -394,27 +416,20 @@ class TestLoggerModule(TestBase):
     def test_directory_budget_keeps_segment_opened_after_the_snapshot(self):
         import os
         import tempfile
-        from unittest.mock import patch
 
         from vllm_ascend.logger import RotatingAscendFileHandler
 
         other_pid = 424242
         peer_name = f"vllm_ascend_20000101_000000_{other_pid}_002.log"
         with tempfile.TemporaryDirectory() as tmpdir:
-            peer = os.path.join(tmpdir, peer_name)
-            real_live = RotatingAscendFileHandler._live_active_paths
-
-            def open_peer_after_snapshot(handler):
-                protected = real_live(handler)
-                with open(peer, "w", encoding="utf-8") as fh:
+            def _live_after_open(self, directory):
+                real_fn = RotatingAscendFileHandler._live_active_pids.__func__
+                live_pids = real_fn(self, directory)
+                with open(os.path.join(self._log_dir, peer_name), "w", encoding="utf-8") as fh:
                     fh.write("z" * 80)
-                return protected
+                return live_pids
 
-            with patch.object(
-                RotatingAscendFileHandler,
-                "_live_active_paths",
-                open_peer_after_snapshot,
-            ):
+            with patch.object(RotatingAscendFileHandler, "_live_active_pids", _live_after_open):
                 handler = RotatingAscendFileHandler(
                     tmpdir,
                     max_bytes=10**9,
@@ -422,7 +437,7 @@ class TestLoggerModule(TestBase):
                     max_total_bytes=40,
                 )
             try:
-                self.assertTrue(os.path.isfile(peer))
+                self.assertTrue(os.path.isfile(os.path.join(tmpdir, peer_name)))
                 self.assertTrue(os.path.isfile(handler.baseFilename))
             finally:
                 handler.close()
@@ -457,32 +472,28 @@ class TestLoggerModule(TestBase):
             finally:
                 handler.close()
 
-    def test_file_log_section_reads_additional_config_only(self):
+    def test_file_log_section_reads_section_directly(self):
         from vllm_ascend.logger import file_log_section
 
-        top = {"enabled": False}
-        nested = {"enabled": True, "level": "WARNING"}
+        file_cfg = {"enabled": False}
+        # None → {}
         self.assertEqual(file_log_section(None), {})
-        self.assertIs(file_log_section({"ascend_log": {"file": top}}), top)
-        self.assertEqual(file_log_section({"runtime_config": {"ascend_log": {"file": nested}}}), {})
-        self.assertIs(
-            file_log_section(
-                {
-                    "ascend_log": {"file": top},
-                    "runtime_config": {"ascend_log": {"file": nested}},
-                }
-            ),
-            top,
-        )
-        self.assertEqual(file_log_section({"ascend_log": None}), {})
-        self.assertEqual(file_log_section({"ascend_log": {"file": None}}), {})
+        # dict with file key → returns file
+        self.assertIs(file_log_section({"file": file_cfg}), file_cfg)
+        # empty dict (no file key) → {}
         self.assertEqual(file_log_section({}), {})
+        # file is None → {}
+        self.assertEqual(file_log_section({"file": None}), {})
+        # non-dict section → raise
         with self.assertRaises(ValueError):
-            file_log_section({"ascend_log": "off"})
+            file_log_section("off")
         with self.assertRaises(ValueError):
-            file_log_section({"ascend_log": {"file": False}})
+            file_log_section(["off"])
+        # file is not dict → raise
         with self.assertRaises(ValueError):
-            file_log_section({"ascend_log": {"file": "off"}})
+            file_log_section({"file": False})
+        with self.assertRaises(ValueError):
+            file_log_section({"file": "off"})
 
     def test_clearing_stays_off_unless_enable_prune(self):
         from vllm_ascend.logger import resolve_file_log_settings
@@ -549,7 +560,6 @@ class TestLoggerModule(TestBase):
             with (
                 patch.object(RotatingAscendFileHandler, "_series_segments", side_effect=AssertionError("scanned")),
                 patch.object(RotatingAscendFileHandler, "_directory_logs", side_effect=AssertionError("scanned")),
-                patch.object(RotatingAscendFileHandler, "_live_active_paths", side_effect=AssertionError("scanned")),
             ):
                 handler = RotatingAscendFileHandler(tmpdir)
             try:

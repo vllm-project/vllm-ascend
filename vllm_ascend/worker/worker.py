@@ -230,7 +230,7 @@ class NPUWorker(GPUWorker):
 
         configure_ascend_file_logging(
             ascend_config.ascend_log_path,
-            file_log_section(getattr(vllm_config, "additional_config", None)),
+            file_log_section(ascend_config.ascend_log),
         )
         check_ascend_device_type()
 
