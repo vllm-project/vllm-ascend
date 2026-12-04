@@ -4,7 +4,7 @@
 
 import math
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu  # noqa: F401
@@ -24,16 +24,19 @@ from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    SlidingWindowMLASpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -53,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
+    inject_qos,
     tensor_storage_key,
     validate_register_region_count,
 )
@@ -315,6 +319,14 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
+    @staticmethod
+    def _get_transfer_max_workers(vllm_config: VllmConfig) -> int:
+        assert vllm_config.kv_transfer_config is not None
+        max_workers = vllm_config.kv_transfer_config.get_from_extra_config("transfer_max_workers", 32)
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
+            raise ValueError(f"Mooncake transfer_max_workers must be a positive integer, got {max_workers!r}")
+        return max_workers
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -364,15 +376,21 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.handshake_port = self.side_channel_port + device_index
 
         device_name = str(torch.npu.current_device()) if self.pp_size > 1 else None
-        self.engine = global_te.get_transfer_engine(
-            self.side_channel_host,
-            device_name=device_name,
-        )
+        inject_qos(self.kv_transfer_config.kv_connector_extra_config)
+        self.engine = self._get_transfer_engine(device_name)
         self.te_rpc_port = self.engine.get_rpc_port()
         self.xfer_handshake_metadata: KVConnectorHandshakeMetadata | None = None
         self.xfer_stats = MooncakeKVConnectorStats()
 
         logger.info("Initializing Mooncake worker %s", engine_id)
+
+    def _get_transfer_engine(self, device_name: str | None) -> Any:
+        """Initialize the default engine; subclasses may select another transport."""
+        return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name)
+
+    def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
+        """Register the memory ranges collected for KV transfer."""
+        global_te.register_buffer(ptrs, lengths)
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Return the registered cache descriptor for either transfer mode."""
@@ -391,7 +409,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.layer_name_to_spec_index: dict[str, int] = {}
 
         for group_index, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            group_spec = group.kv_cache_spec
+            group_spec = get_group_layout(group)
             group_spec_indices: list[int] = []
 
             for layer_name in group.layer_names:
@@ -414,14 +432,17 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     def _get_shared_page_metadata(
         self,
         caches: tuple[torch.Tensor, ...],
-    ) -> tuple[int, int, tuple[int, ...], int] | None:
-        """Describe views packed into one physical page allocation.
+    ) -> tuple[int, int, int, tuple[int, ...], int] | None:
+        """Describe the enclosing span of one layer's page components.
 
         Sharing a storage alone is insufficient: conventional planar K/V
         views can share one allocation while their first blocks are many pages
         apart. A packed layout must place every view's first block inside one
         common page stride and use the same physical block count and stride.
-        Their contiguous block spans must cover that entire stride.
+        Copy internal padding along with the components, but exclude leading
+        and trailing shared-page regions. This relies on the cache binding's
+        page ownership and matching component offsets on P and D, just like
+        whole-page transfers; tensor geometry alone cannot establish ownership.
         """
         if not caches or len({tensor_storage_key(cache) for cache in caches}) != 1:
             return None
@@ -440,26 +461,20 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_lens = [math.prod(cache.shape[1:]) * cache.element_size() for cache in caches]
         # Storage capacity does not prove that this layer owns a whole page:
         # its views may occupy only a subregion of a larger shared allocation.
-        # Merge only internally contiguous blocks whose union covers the full
-        # stride. Overlapping aliases are allowed, but holes and padding are not.
+        # Each component must be dense. Include padding between components,
+        # but do not extend the transfer up to the next block's start.
+        # Overlapping aliases are allowed.
         if any(block_len == 0 or not cache[0].is_contiguous() for cache, block_len in zip(caches, block_lens)):
             return None
-        block_ranges = sorted(
-            (cache.data_ptr() - page_base_addr, cache.data_ptr() - page_base_addr + block_len)
-            for cache, block_len in zip(caches, block_lens)
-        )
-        covered_end = 0
-        for start, end in block_ranges:
-            if start > covered_end or end > page_stride:
-                return None
-            covered_end = max(covered_end, end)
-        if covered_end != page_stride:
+        block_len = max(cache.data_ptr() - page_base_addr + block_len for cache, block_len in zip(caches, block_lens))
+        if block_len > page_stride:
             return None
 
         storage = caches[0].untyped_storage()
         storage_base_addr = storage.data_ptr()
         storage_end_addr = storage_base_addr + storage.nbytes()
-        if page_base_addr < storage_base_addr or page_base_addr + num_tensor_blocks * page_stride > storage_end_addr:
+        transfer_end_addr = page_base_addr + (num_tensor_blocks - 1) * page_stride + block_len
+        if page_base_addr < storage_base_addr or transfer_end_addr > storage_end_addr:
             return None
 
         selected_cache = max(
@@ -469,6 +484,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         return (
             page_base_addr,
             page_stride,
+            block_len,
             tuple(selected_cache.shape[1:]),
             num_tensor_blocks // self.num_blocks,
         )
@@ -485,6 +501,19 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape
 
         heads = spec.num_kv_heads
+        if len(shape) > 3:
+            # Packed/blocked HND caches (for example C8-MXFP PA_NZ K/V and
+            # E8M0 scale caches) keep the KV-head axis first while splitting
+            # the token or head-dimension axes into additional fragments.
+            # Mooncake transfers raw bytes, so preserve that physical shape;
+            # the pull worker can still shard it by the leading head axis.
+            if shape[0] != heads:
+                raise ValueError(
+                    f"MooncakeConnector packed GQA block shape {shape} does not match the spec's {heads} KV heads."
+                )
+            if not cache[0].is_contiguous():
+                raise ValueError("MooncakeConnector packed HND requires contiguous bytes within each KV block.")
+            return shape
         if len(shape) != 3:
             raise ValueError(f"MooncakeConnector expects a three-dimensional GQA KV block, got {shape}.")
         if shape[0] == shape[1] == heads and heads > 1:
@@ -499,6 +528,54 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             raise ValueError("MooncakeConnector single-head NHD requires contiguous bytes within each KV block.")
         return (1, shape[0], shape[2])  # [tokens, 1, dim] has the same bytes as [1, tokens, dim].
 
+    def _validate_kv_sharing_layers(
+        self,
+        kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+    ) -> None:
+        """Accept unconfigured layers only when they borrow a configured cache."""
+        configured_layers = {
+            layer_name
+            for tensor_config in self.kv_cache_config.kv_cache_tensors
+            for layer_name in get_kv_cache_tensor_layers(tensor_config)
+        }
+        extra_layers = kv_caches.keys() - configured_layers
+        if not extra_layers:
+            return
+
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        sharing_targets = {
+            name: getattr(forward_context.get(name), "kv_sharing_target_layer_name", None) for name in extra_layers
+        }
+        undeclared_layers = sorted(name for name, target in sharing_targets.items() if not target)
+        if undeclared_layers:
+            raise ValueError(f"KV caches contain layers absent from kv_cache_tensors: {undeclared_layers}.")
+        if self.ascend_config.kvpp_config.size > 1:
+            raise ValueError("MooncakeConnectorV2 does not support KV sharing with KV parallelism.")
+
+        for layer_name, target_name in sorted(sharing_targets.items()):
+            if target_name not in configured_layers:
+                raise ValueError(
+                    f"KV sharing layer {layer_name!r} must target a configured owner, got {target_name!r}."
+                )
+            target_cache = kv_caches.get(target_name)
+            if target_cache is None:
+                raise ValueError(f"No KV cache was registered for configured layer {target_name!r}.")
+            caches = as_kv_cache_tensors(kv_caches[layer_name])
+            target_caches = as_kv_cache_tensors(target_cache)
+            if (
+                not caches
+                or len(caches) != len(target_caches)
+                or any(
+                    cache.device != target.device
+                    or cache.data_ptr() != target.data_ptr()
+                    or cache.dtype != target.dtype
+                    or cache.shape != target.shape
+                    or cache.stride() != target.stride()
+                    for cache, target in zip(caches, target_caches)
+                )
+            ):
+                raise ValueError(f"KV sharing layer {layer_name!r} must bind to the same cache as {target_name!r}.")
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
@@ -508,7 +585,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         logger.info("num_blocks: %s", self.num_blocks)
         self.kv_caches = kv_caches
         self._build_kv_cache_spec_mappings()
-        owners = (
+        # Like NIXL, only independently allocated caches enter transfer metadata.
+        # Validate the runner's extra shared bindings before registering memory.
+        self._validate_kv_sharing_layers(kv_caches)
+        self.kvpp_layer_owners = (
             map_kvpp_layers_to_owners(self.vllm_config, kv_caches.keys())
             if self.ascend_config.kvpp_config.size > 1
             else {}
@@ -539,7 +619,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 configured_layer_names.add(layer_name)
                 # Foreign target layers alias scratch. Publish persistent owners
                 # only; MTP caches are absent from owners and remain replicated.
-                owner = owners.get(layer_name)
+                owner = self.kvpp_layer_owners.get(layer_name)
                 if owner is not None and owner != kvpp_rank:
                     continue
 
@@ -552,29 +632,34 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
+                # KVPP and layerwise reuse can store indexer K and scales in
+                # separate buffers on the peer. Always advertise per-component
+                # indexer addresses even when packed into one local page.
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
                     if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    and not isinstance(spec, AscendSFAIndexerCacheSpec)
                     else None
                 )
                 if shared_page_metadata is not None and _is_component_major_mla_binding(spec, caches):
                     # MooncakeV2 is layout-agnostic: it only needs the raw
                     # block's base address, length, and stride.  Publish the
-                    # complete physical slot as a flat byte descriptor instead
+                    # covered physical span as a flat descriptor instead
                     # of the larger NoPE view's semantic shape.
-                    page_base_addr, page_stride, _, block_size_scale = shared_page_metadata
+                    page_base_addr, page_stride, block_len, _, block_size_scale = shared_page_metadata
                     element_size = caches[0].element_size()
                     shared_page_metadata = (
                         page_base_addr,
                         page_stride,
-                        (page_stride // element_size,),
+                        block_len,
+                        (block_len // element_size,),
                         block_size_scale,
                     )
                 if shared_page_metadata is not None:
-                    page_base_addr, page_stride, block_shape, block_size_scale = shared_page_metadata
+                    page_base_addr, page_stride, block_len, block_shape, block_size_scale = shared_page_metadata
                     base_addrs.append(page_base_addr)
                     block_strides.append(page_stride)
-                    block_lens.append(page_stride)
+                    block_lens.append(block_len)
                     block_shapes.append(block_shape)
                     block_size_scales.append(block_size_scale)
                 else:
@@ -607,13 +692,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 0
                 )
 
-        unexpected_layers = kv_caches.keys() - configured_layer_names
-        if unexpected_layers:
-            raise ValueError(f"KV caches contain layers absent from kv_cache_tensors: {sorted(unexpected_layers)}.")
-
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         validate_register_region_count(register_regions)
-        global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
+        self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
         transfer_metadata = MooncakeTransferMetadata(
             engine_id=self.engine_id,
@@ -630,6 +711,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             block_shapes=block_shapes_per_layer,
             block_size_scales=block_size_scales_per_layer,
             indexer_replication_sizes=indexer_replication_sizes,
+            dcp_sharded=[self.kv_cache_specs[self.layer_name_to_spec_index[name]].dcp_sharded for name in layer_names],
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
         )

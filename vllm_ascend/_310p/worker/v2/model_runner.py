@@ -18,7 +18,6 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import initialize_mamba_s
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1 import kv_cache_interface
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
@@ -26,7 +25,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
@@ -47,14 +45,28 @@ from vllm_ascend._310p.worker.v2.block_table import Ascend310PBlockTables
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
 from vllm_ascend._310p.worker.v2.kv_block_zeroer import AscendKVBlockZeroer310V2
 from vllm_ascend._310p.worker.v2.spec_utils import (
+    clear_prefill_host_meta,
     combine_sampled_and_draft_tokens_cpu,
     expand_idx_mapping_cpu,
+    get_async_mtp_commit,
+    reset_async_mtp_commit,
+    set_async_mtp_commit,
     set_prefill_host_meta,
 )
 from vllm_ascend._310p.worker.v2.states import Ascend310PRequestState
-from vllm_ascend.core.kv_cache_interface import get_storage_block_size
+from vllm_ascend._310p.worker.v2.structured_outputs import apply_grammar_bitmask
+from vllm_ascend.core.kv_cache_compat import (
+    get_group_layer_layouts,
+    get_group_layout,
+)
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, get_kv_cache_tensor_layers, shared_experts_calculation_stream
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
+    get_kv_cache_tensor_layers,
+    shared_experts_calculation_stream,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -136,12 +148,21 @@ class NPUModelRunner310V2(NPUModelRunner):
         make_buffer = self._make_metadata_buffer
         self._decode_req_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
         self._decode_input_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
+        self._draft_positions = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
+        self._draft_src = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
         self._idx_mapping = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
         self._cu_num_logits = make_buffer(self.max_num_reqs + 1, torch.int32, pin_memory)
         self._expanded_idx_mapping = make_buffer(self.max_num_tokens, torch.int32, pin_memory)
         self._expanded_local_pos = make_buffer(self.max_num_tokens, torch.int32, pin_memory)
         self._query_start_loc = make_buffer(self.max_num_reqs + 2, torch.int32, pin_memory)
         self._logits_indices = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
+        # Pinned staging for the per-step last-sample H2D scatter.
+        self._last_tokens_staging = torch.empty(
+            self.max_num_reqs,
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=pin_memory,
+        )
         self._num_sampled_staging = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
         self._num_rejected_staging = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
         # Keep prefill and prefix-cache hits out of FULL mixed graphs.
@@ -365,6 +386,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             idx_mapping_np=idx_mapping_np,
             query_start_loc_np=query_start_loc_np,
             num_scheduled_tokens=num_scheduled_tokens,
+            num_tokens_after_padding=num_tokens_after_padding,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         # Pad rows must not carry stale host seq_lens into GDN/attention metadata.
@@ -412,7 +434,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             num_computed_prefill_tokens_np=num_computed_prefill_tokens_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
-            is_padding=self.input_buffers.is_padding[:num_tokens_after_padding],
+            is_padding=self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
@@ -782,13 +804,11 @@ class NPUModelRunner310V2(NPUModelRunner):
         block_sizes = []
         max_num_blocks_per_group = []
         slot_mapping_enabled = []
-        circular_buffer_spec = kv_cache_interface.CircularBufferSpec
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            spec = kv_cache_group.kv_cache_spec
+            spec = get_group_layout(kv_cache_group)
             block_sizes.append(spec.block_size)
-            layer_spec = next(iter(spec.kv_cache_specs.values())) if isinstance(spec, UniformTypeKVCacheSpecs) else spec
             slot_mapping_enabled.append(
-                circular_buffer_spec is None or not isinstance(layer_spec, circular_buffer_spec)
+                not is_circular_kv_cache_spec(spec) if vllm_version_is("0.34.0") else kv_cache_group.uses_slot_mapping
             )
             max_num_blocks = cdiv(self.max_model_len, spec.block_size)
             if spec.block_size <= 128:
@@ -797,9 +817,11 @@ class NPUModelRunner310V2(NPUModelRunner):
             if isinstance(spec, MambaSpec):
                 # Without prefix caching, hybrid recurrent state uses one page
                 # per request plus speculative slots (same as 820_new).
-                max_num_blocks = (
-                    max_num_blocks if self.cache_config.enable_prefix_caching else 1
-                ) + spec.num_speculative_blocks
+                max_num_blocks = (max_num_blocks if self.cache_config.enable_prefix_caching else 1) + (
+                    spec.num_speculative_blocks
+                    if vllm_version_is("0.34.0")
+                    else kv_cache_group.manager_config.params.num_speculative_blocks
+                )
             max_num_blocks_per_group.append(max_num_blocks)
 
         self.attn_groups, attn_cg_support, self.kernel_block_sizes = init_attn_backend(
@@ -825,20 +847,19 @@ class NPUModelRunner310V2(NPUModelRunner):
             attn_cg_support.min_cg_support,
             attn_cg_support.min_cg_attn_backend,
             self.decode_query_len,
-            use_v2_model_runner=True,
             kv_cache_config=kv_cache_config,
             max_num_reqs=self.max_num_reqs,
-            **{},
         )
         self.cudagraph_manager = ModelAclGraphManager310(
             self.vllm_config,
             self.device,
             cudagraph_mode,
-            self.decode_query_len,
+            self.vllm_config.get_decode_cudagraph_query_lens(self.decode_query_len),
             self,
             lora_capture_cases=self.lora_capture_cases,
         )
         check_attention_cp_compatibility(self.vllm_config)
+        metadata_groups = list(self.attn_groups)
         if isinstance(self.speculator, DraftModelSpeculator):
             self.speculator.set_attn(
                 self.model_state,
@@ -846,7 +867,15 @@ class NPUModelRunner310V2(NPUModelRunner):
                 self.block_tables,
                 self.input_buffers,
                 self.attn_groups,
+                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": self.kernel_block_sizes}),
             )
+            metadata_groups.extend(self.speculator.attn_groups)
+
+        # Skip remapping to preserve 310P's existing block table expansion.
+        for groups in metadata_groups:
+            for attn_group in groups:
+                for builder in attn_group.metadata_builders:
+                    builder.block_table_is_kernel_granular = True
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
@@ -873,18 +902,18 @@ class NPUModelRunner310V2(NPUModelRunner):
         spec_config = self.speculative_config
         if spec_config is None:
             return False
-        uses_eagle_block_drop = spec_config.use_eagle_block_drop()
+        uses_eagle_speculator = (
+            spec_config.use_eagle_block_drop()
+            if vllm_version_is("0.34.0")
+            else spec_config.uses_target_hidden_states and spec_config.method not in ("dflash", "dspark")
+        )
         return bool(
-            kv_cache_config.has_mamba_layers and uses_eagle_block_drop and spec_config.num_speculative_tokens > 1
+            kv_cache_config.has_mamba_layers and uses_eagle_speculator and spec_config.num_speculative_tokens > 1
         )
 
     def _adjust_kernel_block_sizes(self, kv_cache_config: KVCacheConfig) -> None:
         for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-            group_spec = kv_cache_group.kv_cache_spec
-            if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                specs = tuple(group_spec.kv_cache_specs.values())
-            else:
-                specs = (group_spec,)
+            specs = get_group_layer_layouts(kv_cache_group).values()
             attention_specs = [spec for spec in specs if isinstance(spec, AttentionSpec)]
             # Hybrid groups may be pure MambaSpec; skip kernel-block sizing.
             if not attention_specs:
@@ -931,12 +960,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         layer_specs: dict[str, KVCacheSpec] = {}
         layer_group_ids: dict[str, int] = {}
         for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-            group_spec = kv_cache_group.kv_cache_spec
-            for layer_name in kv_cache_group.layer_names:
-                if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                    layer_specs[layer_name] = group_spec.kv_cache_specs[layer_name]
-                else:
-                    layer_specs[layer_name] = group_spec
+            for layer_name, spec in get_group_layer_layouts(kv_cache_group).items():
+                layer_specs[layer_name] = spec
                 layer_group_ids[layer_name] = group_id
 
         layer_backends = {
@@ -964,10 +989,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 if isinstance(kv_cache_spec, AttentionSpec):
                     backend = layer_backends[layer_name]
                     group_id = layer_group_ids[layer_name]
-                    storage_block_size = get_storage_block_size(kv_cache_spec)
                     kernel_block_size = (
-                        storage_block_size
-                        if storage_block_size != kv_cache_spec.block_size
+                        kv_cache_spec.num_states
+                        if kv_cache_spec.num_states != kv_cache_spec.block_size
                         else self.kernel_block_sizes[group_id]
                     )
                     cache_key = (kv_cache_spec, backend, kernel_block_size)
@@ -1125,18 +1149,13 @@ class NPUModelRunner310V2(NPUModelRunner):
     ) -> None:
         """Build host-owned inputs, then patch decode tokens from NPU state."""
         draft_tokens_map = draft_tokens_map or {}
-        active_draft_tokens_cpu = None
-        if draft_tokens_map:
-            # Gather real drafts; scheduler values may be placeholders.
-            active_draft_tokens_cpu = (
-                self.req_states.draft_tokens.index_select(0, idx_mapping.to(torch.int64))
-                .to(dtype=self.input_ids_cpu.dtype)
-                .cpu()
-            )
         self.input_ids_cpu[:num_tokens_after_padding].zero_()
         self.next_prefill_tokens_cpu.zero_()
         decode_req_indices: list[int] = []
         decode_input_indices: list[int] = []
+        draft_positions: list[int] = []
+        draft_src: list[int] = []
+        num_spec = self.req_states.draft_tokens.shape[1]
         needs_host_copy = False
         has_prefill = False
         for batch_idx, req_idx_value in enumerate(idx_mapping_np):
@@ -1161,12 +1180,13 @@ class NPUModelRunner310V2(NPUModelRunner):
                 decode_input_indices.append(start)
             drafts = draft_tokens_map.get(req_ids[batch_idx], ())
             if drafts:
-                assert active_draft_tokens_cpu is not None
+                # Patch drafts on device: a host gather here costs a full stream
+                # drain (sync D2H) at the head of every decode step.
                 needs_host_copy = True
                 draft_count = min(len(drafts), end - start - 1)
-                self.input_ids_cpu[start + 1 : start + 1 + draft_count].copy_(
-                    active_draft_tokens_cpu[batch_idx, :draft_count]
-                )
+                for spec_idx in range(draft_count):
+                    draft_positions.append(start + 1 + spec_idx)
+                    draft_src.append(req_idx * num_spec + spec_idx)
 
         if needs_host_copy:
             self.input_buffers.input_ids[:num_tokens_after_padding].copy_(
@@ -1204,6 +1224,22 @@ class NPUModelRunner310V2(NPUModelRunner):
                 input_indices,
                 decode_tokens.to(self.input_buffers.input_ids.dtype),
             )
+        if draft_positions:
+            num_drafts = len(draft_positions)
+            self._draft_positions.np[:num_drafts] = draft_positions
+            self._draft_src.np[:num_drafts] = draft_src
+            self._draft_positions.copy_to_gpu(num_drafts)
+            self._draft_src.copy_to_gpu(num_drafts)
+            draft_values = (
+                self.req_states.draft_tokens.reshape(-1)
+                .index_select(0, self._draft_src.gpu[:num_drafts])
+                .to(self.input_buffers.input_ids.dtype)
+            )
+            self.input_buffers.input_ids.index_copy_(
+                0,
+                self._draft_positions.gpu[:num_drafts],
+                draft_values,
+            )
         if has_prefill:
             self.req_states.next_prefill_tokens.copy_(self.next_prefill_tokens_cpu, non_blocking=True)
 
@@ -1218,19 +1254,35 @@ class NPUModelRunner310V2(NPUModelRunner):
         idx_mapping_np: np.ndarray,
         query_start_loc_np: np.ndarray,
         num_scheduled_tokens: np.ndarray,
+        num_tokens_after_padding: int | None = None,
     ) -> None:
         # TODO: Refactor this CPU fallback to use Triton Dispatcher after vLLM
         # RFC #45133 lands.
         del idx_mapping, query_start_loc, num_computed_tokens
+        num_reqs = idx_mapping_np.size
+        pos_len = (
+            positions.shape[0]
+            if num_tokens_after_padding is None
+            else min(num_tokens_after_padding, positions.shape[0])
+        )
         self.input_buffers.seq_lens_cpu.zero_()
-        self.positions_cpu[: positions.shape[0]].zero_()
-        for batch_idx, (req_idx, num_tokens) in enumerate(zip(idx_mapping_np, num_scheduled_tokens)):
-            num_computed = int(self.req_states.num_computed_tokens_np[req_idx])
-            start = int(query_start_loc_np[batch_idx])
-            end = start + int(num_tokens)
-            self.positions_cpu[start:end] = torch.arange(num_computed, num_computed + num_tokens)
-            self.input_buffers.seq_lens_cpu[batch_idx] = num_computed + num_tokens
-        positions.copy_(self.positions_cpu[: positions.shape[0]], non_blocking=True)
+        self.positions_cpu[:pos_len].zero_()
+        # Vectorized: one numpy scatter instead of per-request torch.arange
+        # allocations and scalar tensor writes on the decode critical path.
+        counts_np = np.asarray(num_scheduled_tokens[:num_reqs], dtype=np.int64)
+        computed_np = np.asarray(
+            self.req_states.num_computed_tokens_np[idx_mapping_np[:num_reqs]],
+            dtype=np.int64,
+        )
+        num_tokens = int(counts_np.sum())
+        if num_tokens:
+            starts_np = np.asarray(query_start_loc_np[:num_reqs], dtype=np.int64)
+            self.positions_cpu.numpy()[:num_tokens] = np.repeat(computed_np - starts_np, counts_np) + np.arange(
+                num_tokens, dtype=np.int64
+            )
+        if num_reqs:
+            self.input_buffers.seq_lens_np[:num_reqs] = computed_np + counts_np
+        positions[:pos_len].copy_(self.positions_cpu[:pos_len], non_blocking=True)
         seq_lens.copy_(self.input_buffers.seq_lens_cpu, non_blocking=True)
 
     def _combine_sampled_and_draft_tokens(
@@ -1279,22 +1331,24 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_batch.block_tables_np = tuple(
             table[: input_batch.num_reqs_after_padding] for table in self.block_tables.input_block_tables_cpu
         )
-        positions_np = np.zeros(input_batch.num_tokens_after_padding, dtype=np.int64)
-        for batch_idx, (start_position, num_scheduled_tokens) in enumerate(
-            zip(input_batch.num_computed_tokens_np, input_batch.num_scheduled_tokens)
-        ):
-            start = int(input_batch.query_start_loc_np[batch_idx])
-            end = start + int(num_scheduled_tokens)
-            positions_np[start:end] = np.arange(
-                start_position,
-                start_position + num_scheduled_tokens,
-                dtype=np.int64,
+        num_reqs = input_batch.num_reqs
+        num_tokens_padded = input_batch.num_tokens_after_padding
+        positions_np = np.zeros(num_tokens_padded, dtype=np.int64)
+        # Vectorized counterpart of the per-request ``np.arange`` loop, matching
+        # the decode position layout (computed tokens offset from query start).
+        scheduled_np = np.asarray(input_batch.num_scheduled_tokens[:num_reqs], dtype=np.int64)
+        num_positions = int(scheduled_np.sum())
+        if num_positions:
+            computed_np = np.asarray(input_batch.num_computed_tokens_np[:num_reqs], dtype=np.int64)
+            starts_np = np.asarray(input_batch.query_start_loc_np[:num_reqs], dtype=np.int64)
+            positions_np[:num_positions] = np.repeat(computed_np - starts_np, scheduled_np) + np.arange(
+                num_positions, dtype=np.int64
             )
         slot_mappings = self.block_tables.compute_slot_mappings(
             input_batch.idx_mapping_np,
             input_batch.query_start_loc_np,
             positions_np,
-            num_tokens_padded=input_batch.num_tokens_after_padding,
+            num_tokens_padded=num_tokens_padded,
         )
         return block_tables, slot_mappings
 
@@ -1324,10 +1378,11 @@ class NPUModelRunner310V2(NPUModelRunner):
     ):
         # TODO: Refactor 310P sampling to use Triton Dispatcher after vLLM RFC
         # #45133 lands.
-        if grammar_output is not None:
-            # TODO: Restore structured output support in the next 310P MRV2 iteration.
-            raise NotImplementedError("Structured output is not supported by model runner v2 on 310P.")
         logits = self.model.compute_logits(hidden_states[input_batch.logits_indices])
+        if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
+            logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+        if grammar_output is not None:
+            apply_grammar_bitmask(logits, input_batch, grammar_output)
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             sampler_output = self.sampler(logits, input_batch)
             can_sample_np = input_batch.seq_lens_np[: input_batch.num_reqs] >= input_batch.prefill_len_np
@@ -1363,6 +1418,42 @@ class NPUModelRunner310V2(NPUModelRunner):
         self._num_rejected_cpu = self.rejection_sampler.num_rejected_cpu[:num_reqs]
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
+    def sample_tokens(self, grammar_output: GrammarOutput | None):
+        state = getattr(self, "execute_model_state", None)
+        batch = state.input_batch if state is not None else None
+        spec = getattr(self, "speculator", None)
+        n = batch.num_reqs if batch is not None else 0
+        k = getattr(self, "num_speculative_steps", 0)
+        eligible = (
+            batch is not None
+            and n > 0
+            and k > 0
+            and batch.num_tokens > 0
+            and grammar_output is None
+            and state.num_spec_tokens_to_schedule > 0
+            and np.all(batch.idx_mapping_np[:n] >= 0)
+            and spec is not None
+            and type(spec).__name__ == "AscendMTPSpeculator310"
+            and not spec.use_dcp
+            and self.pp_handler is None
+            and self.pcp_manager is None
+            and getattr(self.model_state, "recoverssm", None) is None
+        )
+        if not eligible:
+            return super().sample_tokens(grammar_output)
+
+        token = set_async_mtp_commit(None)
+        self._async_mtp_eligible = True
+        try:
+            result = super().sample_tokens(grammar_output)
+            commit = get_async_mtp_commit()
+            if commit is not None:
+                commit()
+            return result
+        finally:
+            self._async_mtp_eligible = False
+            reset_async_mtp_commit(token)
+
     def postprocess_sampled(
         self,
         idx_mapping: torch.Tensor,
@@ -1371,8 +1462,41 @@ class NPUModelRunner310V2(NPUModelRunner):
         num_rejected: torch.Tensor,
         query_start_loc: torch.Tensor | None = None,
         draft_tokens: torch.Tensor | None = None,
+        *,
+        device_last_sampled_ready: bool = False,
     ) -> None:
         """Run request bookkeeping on CPU; upload only immediate NPU consumers."""
+        if (
+            not device_last_sampled_ready
+            and getattr(self, "_async_mtp_eligible", False)
+            and self.rejection_sampler is not None
+            and self.rejection_sampler._copy_pending
+        ):
+            n = int(idx_mapping.shape[0])
+            req_idx = idx_mapping[:n].to(dtype=torch.long)
+            safe_col = (num_sampled[:n].to(dtype=torch.long) - 1).clamp_min(0).reshape(-1, 1)
+            dest = self.req_states.last_sampled_tokens
+            cand_last = sampled_tokens[:n].gather(1, safe_col).to(dest.dtype)
+            prev_last = dest.index_select(0, req_idx)
+            updated = torch.where((num_sampled[:n] > 0).reshape(-1, 1), cand_last, prev_last)
+            dest.index_copy_(0, req_idx, updated)
+
+            commit_args = (
+                idx_mapping,
+                sampled_tokens,
+                num_sampled,
+                num_rejected,
+                query_start_loc,
+                draft_tokens,
+            )
+
+            def _commit() -> None:
+                with torch.inference_mode():
+                    self.postprocess_sampled(*commit_args, device_last_sampled_ready=True)
+
+            set_async_mtp_commit(_commit)
+            return
+
         # Device arguments remain for upstream API compatibility.
         del num_sampled, num_rejected, query_start_loc, draft_tokens
         if self._sampled_tokens_cpu is not None and self.rejection_sampler is not None:
@@ -1391,49 +1515,56 @@ class NPUModelRunner310V2(NPUModelRunner):
             self._num_rejected_cpu,
             update_tokens=sampled_tokens_cpu is not None,
         )
-        # Chunked-prefill rows have no sample and retain prior state.
-        valid_batch_np = np.flatnonzero(self._num_sampled_cpu.numpy() > 0)
-        if valid_batch_np.size:
-            # Reuse the device token for non-speculative decoding, even when
-            # penalties or bad words require a separate CPU history.
-            use_device_tokens = sampled_tokens_cpu is None or (self.speculator is None and sampled_tokens.shape[1] == 1)
-            all_rows_valid = use_device_tokens and valid_batch_np.size == self._postprocess_idx_mapping_np.size
-            if all_rows_valid:
-                valid_reqs = idx_mapping.to(torch.int64)
-                last_tokens = sampled_tokens[:, 0]
-            else:
-                num_valid = valid_batch_np.size
-                self._decode_input_indices.np[:num_valid] = valid_batch_np
-                self._decode_req_indices.np[:num_valid] = self._postprocess_idx_mapping_np[valid_batch_np]
-                valid_batch = self._decode_input_indices.gpu[:num_valid]
-                valid_reqs = self._decode_req_indices.gpu[:num_valid]
-                self._decode_input_indices.copy_to_gpu(num_valid)
-                self._decode_req_indices.copy_to_gpu(num_valid)
-                if use_device_tokens:
-                    last_tokens = sampled_tokens.index_select(0, valid_batch)[:, 0]
+        valid_batch_np = np.empty(0, dtype=np.int64)
+        if not device_last_sampled_ready:
+            # Chunked-prefill rows have no sample and retain prior state.
+            valid_batch_np = np.flatnonzero(self._num_sampled_cpu.numpy() > 0)
+            if valid_batch_np.size:
+                # Reuse the device token for non-speculative decoding, even when
+                # penalties or bad words require a separate CPU history.
+                use_device_tokens = sampled_tokens_cpu is None or (
+                    self.speculator is None and sampled_tokens.shape[1] == 1
+                )
+                all_rows_valid = use_device_tokens and valid_batch_np.size == self._postprocess_idx_mapping_np.size
+                if all_rows_valid:
+                    valid_reqs = idx_mapping.to(torch.int64)
+                    last_tokens = sampled_tokens[:, 0]
                 else:
-                    last_tokens_cpu = torch.stack(
-                        [
-                            sampled_tokens_cpu[
-                                batch_idx,
-                                int(self._num_sampled_cpu[batch_idx]) - 1,
-                            ]
-                            for batch_idx in valid_batch_np
+                    num_valid = valid_batch_np.size
+                    self._decode_input_indices.np[:num_valid] = valid_batch_np
+                    self._decode_req_indices.np[:num_valid] = self._postprocess_idx_mapping_np[valid_batch_np]
+                    valid_batch = self._decode_input_indices.gpu[:num_valid]
+                    valid_reqs = self._decode_req_indices.gpu[:num_valid]
+                    self._decode_input_indices.copy_to_gpu(num_valid)
+                    self._decode_req_indices.copy_to_gpu(num_valid)
+                    if use_device_tokens:
+                        last_tokens = sampled_tokens.index_select(0, valid_batch)[:, 0]
+                    else:
+                        # Single numpy gather instead of a per-request Python loop.
+                        num_sampled_np = np.asarray(self._num_sampled_cpu)
+                        last_tokens_np = self._last_tokens_staging.numpy()[:num_valid]
+                        last_tokens_np[:] = np.asarray(sampled_tokens_cpu)[
+                            valid_batch_np,
+                            num_sampled_np[valid_batch_np] - 1,
                         ]
-                    ).to(torch.int64)
-                    last_tokens = last_tokens_cpu.to(self.device, non_blocking=True)
-            self.req_states.last_sampled_tokens.index_copy_(
-                0,
-                valid_reqs,
-                last_tokens.to(self.req_states.last_sampled_tokens.dtype).view(-1, 1),
-            )
+                        last_tokens = self._last_tokens_staging[:num_valid].to(
+                            self.device,
+                            non_blocking=True,
+                        )
+                self.req_states.last_sampled_tokens.index_copy_(
+                    0,
+                    valid_reqs,
+                    last_tokens.to(self.req_states.last_sampled_tokens.dtype).view(-1, 1),
+                )
         self.model_state.postprocess_state(
             torch.from_numpy(self._postprocess_idx_mapping_np),
             num_sampled_cpu,
             self.req_states.num_computed_tokens_cpu,
         )
         # Publish host mirrors for draft-prefill prepare (avoid 4× D2H there).
-        if self.speculator is not None and self._num_rejected_cpu is not None:
+        if device_last_sampled_ready:
+            clear_prefill_host_meta()
+        elif self.speculator is not None and self._num_rejected_cpu is not None:
             num_reqs = int(self._num_rejected_cpu.shape[0])
             next_cpu = getattr(self, "next_prefill_tokens_cpu", None)
             if next_cpu is not None:
@@ -1446,10 +1577,10 @@ class NPUModelRunner310V2(NPUModelRunner):
             max_reqs = int(self.req_states.last_sampled_tokens.shape[0])
             last_sampled_np = np.zeros((max_reqs, 1), dtype=np.int64)
             if valid_batch_np.size and sampled_tokens_cpu is not None:
-                for batch_idx in valid_batch_np:
-                    req_idx = int(self._postprocess_idx_mapping_np[batch_idx])
-                    n = int(self._num_sampled_cpu[batch_idx])
-                    last_sampled_np[req_idx, 0] = int(sampled_tokens_cpu[batch_idx, n - 1])
+                num_sampled_np = np.asarray(self._num_sampled_cpu)
+                last_sampled_np[self._postprocess_idx_mapping_np[valid_batch_np], 0] = np.asarray(sampled_tokens_cpu)[
+                    valid_batch_np, num_sampled_np[valid_batch_np] - 1
+                ]
             set_prefill_host_meta(
                 num_reqs=num_reqs,
                 num_sampled_np=self._num_sampled_cpu.numpy(),
@@ -1484,8 +1615,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         for i, req_id in enumerate(req_ids):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
-            self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
-            self.input_buffers.seq_lens_np[i] = self.input_buffers.seq_lens_cpu[i]
+            self.input_buffers.seq_lens_np[i] = num_computed_tokens + num_scheduled_tokens[req_id]
         return changed_req_indices
 
     def postprocess_num_computed_tokens(self, input_batch: Ascend310PInputBatch) -> None:

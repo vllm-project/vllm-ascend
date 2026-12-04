@@ -19,7 +19,8 @@ class AscendECTieringConnector(ECTieringConnector):
 
     def __init__(self, vllm_config: VllmConfig, role: ECConnectorRole) -> None:
         ec_config = vllm_config.ec_transfer_config
-        assert ec_config is not None
+        if ec_config is None:
+            raise ValueError("ec_transfer_config must be configured")
         if "ec_enable_nixl" in ec_config.ec_connector_extra_config:
             raise ValueError(
                 "Ascend ECTieringConnector does not support ec_enable_nixl; remove it from ec_connector_extra_config."
