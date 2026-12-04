@@ -501,13 +501,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape
 
         heads = spec.num_kv_heads
-        if len(shape) > 3 or len(shape) == 2:
+        if len(shape) > 3:
             # Packed/blocked HND caches (for example C8-MXFP PA_NZ K/V and
             # E8M0 scale caches) keep the KV-head axis first while splitting
             # the token or head-dimension axes into additional fragments.
-            # Two-dimensional blocks are the QFA INT8 K descale (Bn, N, Bs):
-            # the KV-head axis leads over the token axis, so the same
-            # byte-transfer semantics and head-axis sharding apply.
             # Mooncake transfers raw bytes, so preserve that physical shape;
             # the pull worker can still shard it by the leading head axis.
             if shape[0] != heads:

@@ -66,7 +66,7 @@ def _write_reference(views, slots, k, v, kd):
             torch.arange(heads).view(1, heads).expand(tokens, heads),
             pos.view(tokens, 1).expand(tokens, heads),
         )
-    ] = kd
+    ] = kd.unsqueeze(-1)
 
 
 def _scatter(views, k, v, kd, slot_index):
