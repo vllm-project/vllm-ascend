@@ -53,8 +53,15 @@ class TestReusePublicationFence(unittest.TestCase):
                             worker, "_drain_deferred_last_save", side_effect=lambda calls=calls: calls.append("drain")
                         ),
                         patch.object(
-                            worker, "process_layer_data", side_effect=lambda _, calls=calls: calls.append("prepare")
+                            worker,
+                            "_compute_reachable_store_masks",
+                            side_effect=lambda _, calls=calls: calls.append("mask"),
                         ),
+                        patch.object(
+                            worker,
+                            "process_layer_data",
+                            side_effect=lambda _, *, store_masks, calls=calls: calls.append("prepare"),
+                        ) as prepare,
                         patch.object(module, "get_tp_group", return_value=tp_group),
                         patch.object(module, "get_pcp_group", return_value=pcp_group),
                         patch.object(module, "reset_attention_load_gate"),
@@ -62,7 +69,8 @@ class TestReusePublicationFence(unittest.TestCase):
                         metadata = module.AscendConnectorMetadata(set())
                         metadata.requests = requests
                         worker.prepare_layerwise_step(metadata)
-                    self.assertEqual(calls, ["drain", *barriers, "prepare"])
+                    prepare.assert_called_once_with(requests, store_masks=[None] * len(requests))
+                    self.assertEqual(calls, ["drain", *(["mask"] if requests else []), *barriers, "prepare"])
 
     def test_failed_local_save_does_not_query(self):
         worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
