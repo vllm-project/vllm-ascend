@@ -29,9 +29,12 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
 _NGRAM_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
+_SUFFIX_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.suffix.speculator.SuffixSpeculator"
+_ASCEND_SUFFIX_SPECULATOR_QUALNAME = "vllm_ascend.worker.v2.spec_decode.suffix.speculator.SuffixSpeculator"
 
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
     _NGRAM_SPECULATOR_QUALNAME: _NGRAM_SPECULATOR_QUALNAME,
+    _SUFFIX_SPECULATOR_QUALNAME: _ASCEND_SUFFIX_SPECULATOR_QUALNAME,
     "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator": (
         "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"
     ),
@@ -65,6 +68,35 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
 }
 
 
+def _validate_suffix_runtime(speculative_config) -> None:
+    """Reject partial upstream #60339 installs before allocating NPU state."""
+    required_fields = (
+        "num_speculative_tokens",
+        "suffix_decoding_max_tree_depth",
+        "suffix_decoding_max_cached_requests",
+        "suffix_decoding_corpus_tokens",
+        "enable_adaptive_verification",
+    )
+    missing = [f"SpeculativeConfig.{name}" for name in required_fields if not hasattr(speculative_config, name)]
+    try:
+        from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+    except ImportError as exc:
+        raise RuntimeError(
+            "MRV2 suffix requires the complete upstream vLLM #60339 integration "
+            "(configuration, BaseSpeculator lifecycle hooks, and runner wiring)."
+        ) from exc
+    for name in ("add_request", "on_requests_finished", "reset_state"):
+        if not callable(getattr(BaseSpeculator, name, None)):
+            missing.append(f"BaseSpeculator.{name}")
+    if missing:
+        raise RuntimeError(
+            "MRV2 suffix requires the complete upstream vLLM #60339 integration "
+            "(configuration, BaseSpeculator lifecycle hooks, and runner wiring); "
+            f"missing: {', '.join(missing)}. Install a vLLM build with that "
+            "complete integration, not only the suffix configuration fields."
+        )
+
+
 def init_speculator(
     vllm_config: VllmConfig,
     device: torch.device,
@@ -85,6 +117,12 @@ def init_speculator(
 
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
     if target_qualname is not None:
+        if target_qualname == _ASCEND_SUFFIX_SPECULATOR_QUALNAME:
+            if req_states is None:
+                raise ValueError("MRV2 suffix speculative decoding requires request states")
+            _validate_suffix_runtime(speculative_config)
+            factory = cast(Callable[..., Any], resolve_obj_by_qualname(target_qualname))
+            return factory(vllm_config, device, req_states)
         factory = cast(Callable[..., Any], resolve_obj_by_qualname(target_qualname))
         if target_qualname == _NGRAM_SPECULATOR_QUALNAME:
             if req_states is None:

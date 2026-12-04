@@ -16,6 +16,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | `method` | Draft source or purpose |
 | --- | --- |
 | [`ngram`](#n-gram) | Prompt n-gram matches on the NPU |
+| [`suffix`](#suffix-decoding) | Variable-length suffix matches over request history and a device-resident response corpus on the NPU |
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
@@ -72,6 +73,32 @@ print(outputs[0].outputs[0].text)
 vllm serve Qwen/Qwen3-1.7B \
   --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":5}'
 ```
+
+#### Suffix Decoding
+
+With `suffix`, draft continuations are proposed from repeated token sequences in the request's own history and a device-resident completed-response corpus without requiring a separate draft model.
+
+**Online serving**
+
+```shell
+VLLM_KV_CACHE_LAYOUT=NHD vllm serve Qwen/Qwen3-8B \
+  --dtype bfloat16 \
+  --tensor-parallel-size 1 \
+  --max-model-len 11776 \
+  --block-size 128 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 8192 \
+  --enable-prefix-caching \
+  --enable-chunked-prefill \
+  --async-scheduling \
+  --speculative-config '{"method": "suffix", "num_speculative_tokens": 4}'
+```
+
+Key notes for Suffix Decoding on Ascend:
+
+1. Corpus ingestion indexes finished responses on device using sorted address keys and segmented-max reduction; index size is validated against `2**24` cells before buffer allocation.
+2. Qualified Qwen3 FULL-graph decode steps with `num_speculative_tokens = 4` on A3 use split K/V FIA execution with BSH query/output views.
+3. Greedy verification automatically uses a single fused NPU rejection-sampling kernel.
 
 #### EAGLE
 
