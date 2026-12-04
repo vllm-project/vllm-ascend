@@ -37,8 +37,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree_shape = TreeShape(self.num_speculative_steps, self.budget)
         self.tree_graph_stats = TreeGraphStats()
         self.tree_builder: DFlash2MegaTreeBuilder
-        self._tree_finalized = True
-        self.tree_kv_compact = None
         self.tree_commit = None
         # Persistent so FULL replay can update hidden without re-entering Python.
         self._draft_hidden_buf = torch.empty(
@@ -96,7 +94,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             self.candidate_size,
             self.budget,
         )
-        self._tree_graphs: dict[int, Any] = {}
 
     def load_draft_model(
         self,
@@ -165,15 +162,17 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             tensors = [last_hidden_states]
             if aux_hidden_states:
                 tensors.extend(aux_hidden_states)
-            self.tree_commit.compact_queries(
-                tensors,
-                input_batch.query_start_loc,
-                acceptance.path_node_ids,
-                acceptance.active,
-                input_batch.positions,
-                input_batch=input_batch,
-            )
-        self._tree_finalized = False
+            # The fused commit+prep graph runs [KV-compact, state-postprocess,
+            # compact-queries] in one replay here; it returns False (after
+            # flushing any staged commit eagerly) when it cannot.
+            if not self.tree_commit.run_merged_prep(input_batch, tensors):
+                self.tree_commit.compact_queries(
+                    tensors,
+                    input_batch.query_start_loc,
+                    acceptance.path_node_ids,
+                    acceptance.active,
+                    input_batch.positions,
+                )
         tokens = super().propose(
             input_batch,
             attn_metadata,
@@ -197,12 +196,14 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             # Upstream skips proposals when the remaining output budget needs
             # no drafts. Its context-only pass still updates the drafter KV.
             return tokens
-        # FULL replay only runs draft forward; tree construction has its own graph.
+        # The draft graph replays forward + tree build as one graph; the
+        # eager path builds inside _generate_draft. The tree rows are ready
+        # either way; slice the actual request count into the layout.
         if not dummy_run:
             self.tree_graph_stats.record_lookup("draft", self._draft_graph_used)
             if self._draft_graph_used:
                 self.tree_graph_stats.record_replay("draft")
-            self._build_or_replay_tree(input_batch.num_reqs)
+            self.tree = self._view_tree_layout(input_batch.num_reqs)
             return self.tree.tokens
         return tokens
 
@@ -233,7 +234,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.sample_idx_mapping.fill_(-1)
         existing_draft_graphs = set(self.query_cudagraph_manager.graphs)
         self.query_cudagraph_manager.capture(
-            self._run_draft_forward,
+            self._generate_draft,
             self.input_buffers,
             self.block_tables,
             self.attn_groups,
@@ -241,7 +242,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             self.max_model_len,
             causal=self._group_causal,
             # Tree stages context eagerly in _prepare_graph_replay; the draft
-            # graph must keep capturing only the parallel query forward.
+            # graph captures the query forward plus the fused tree build.
             prepare_forward=lambda num_reqs, attn_metadata: None,
             progress_bar_desc=f"Capturing {self._speculator_name.lower()} CUDA graphs",
         )
@@ -250,13 +251,12 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree_graph_stats.set_workspace_bytes(
             "draft", "hidden", self.tree_graph_stats.tensor_bytes((self._draft_hidden_buf,))
         )
-        self._capture_tree_graphs()
-        if self.tree_kv_compact is not None:
-            sizes = self._draft_capture_num_reqs()
-            self.tree_kv_compact.capture(sizes)
-            missing = set(sizes) - self.tree_kv_compact._graphs.keys()
-            if missing:
-                raise RuntimeError(f"FULL DFlash2 tree KV compaction capture failed for batches {sorted(missing)}")
+        if self.tree_commit is not None:
+            # Fuses [KV-compact, state-postprocess, compact-queries] into one
+            # graph per num_reqs, replayed at propose start. Runs after the
+            # target graphs exist (the query segment reads their output rows).
+            # Sizes whose capture fails keep running the phases eagerly.
+            self.tree_commit.capture_merged(self._draft_capture_num_reqs())
 
     def _draft_capture_num_reqs(self) -> list[int]:
         manager = self.query_cudagraph_manager
@@ -289,65 +289,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             self._view_tree_layout(num_reqs),
         )
 
-    def _capture_tree_graphs(self) -> None:
-        manager = self.query_cudagraph_manager
-        if manager is None or not manager.needs_capture():
-            return
-        sizes = self._draft_capture_num_reqs()
-        if not sizes:
-            return
-        from vllm.platforms import current_platform
-
-        pool = current_platform.get_global_graph_pool()
-        for num_reqs in sizes:
-            try:
-                with torch.inference_mode():
-                    self._build_tree_from_draft_hidden_states(num_reqs)
-                    graph = torch.npu.NPUGraph()
-                    with torch.npu.graph(graph, pool=pool):
-                        self._build_tree_from_draft_hidden_states(num_reqs)
-                self._tree_graphs[num_reqs] = graph
-                self.tree_graph_stats.record_capture("tree")
-                logger.info("Captured MegaTree ACLGraph for %d requests", num_reqs)
-            except Exception as exc:
-                raise RuntimeError(f"MegaTree ACLGraph capture failed for {num_reqs} requests") from exc
-
-    def _run_draft_forward(
-        self,
-        num_reqs: int,
-        num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
-        slot_mappings: dict[str, torch.Tensor] | None,
-        num_tokens_across_dp: torch.Tensor | None,
-        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
-    ) -> None:
-        """Draft model forward only; tree construction uses a separate ACLGraph."""
-        hidden = self._run_model(
-            num_tokens_padded,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp,
-            cudagraph_runtime_mode,
-        )
-        self._draft_hidden_buf[:num_tokens_padded].copy_(hidden)
-        self._tree_finalized = False
-
-    def _build_or_replay_tree(self, num_reqs: int) -> None:
-        if self._tree_finalized:
-            return
-
-        # Match the actual request count, independently of the padded batch
-        # used by the draft-forward graph. Uncaptured sizes use eager build.
-        graph = self._tree_graphs.get(num_reqs)
-        self.tree_graph_stats.record_lookup("tree", graph is not None)
-        if graph is not None:
-            graph.replay()
-            self.tree_graph_stats.record_replay("tree")
-            self.tree = self._view_tree_layout(num_reqs)
-        else:
-            self._build_tree_from_draft_hidden_states(num_reqs)
-        self._tree_finalized = True
-
     def _generate_draft(
         self,
         num_reqs: int,
@@ -357,15 +298,21 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
-        self._run_draft_forward(
-            num_reqs,
+        """Draft forward plus tree build, captured as one FULL graph.
+
+        The captured graph builds the tree on its padded request count; the
+        build is per-request independent, so rows past the batch are inert
+        and propose slices the actual count into the layout.
+        """
+        hidden = self._run_model(
             num_tokens_padded,
             attn_metadata,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        self._build_or_replay_tree(num_reqs)
+        self._draft_hidden_buf[:num_tokens_padded].copy_(hidden)
+        self._build_tree_from_draft_hidden_states(num_reqs)
 
     def _view_tree_layout(self, num_reqs: int) -> TreeLayout:
         """Views into persistent buffers."""
