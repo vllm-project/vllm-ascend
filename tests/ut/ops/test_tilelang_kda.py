@@ -10,8 +10,6 @@ from unittest.mock import Mock, call, patch
 import pytest
 import torch
 
-from tests.kda_verify_utils import check_bf16_output, check_errors
-
 
 @pytest.fixture(scope="module")
 def kda():
@@ -417,6 +415,28 @@ def test_invalid_input_rejected_before_compilation(kda, operator, invalid):
         operator(x, metadata)
     compile_kernel.assert_not_called()
     compile_output.assert_not_called()
+
+
+def check_bf16_output(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype == torch.bfloat16
+    expected_fp32 = expected.float()
+    error = (actual.float() - expected_fp32).abs()
+    tolerance = (1 + expected_fp32.abs()) * 2**-6
+    assert 100 * (error <= tolerance).count_nonzero().item() >= 99 * error.numel(), "BF16 elementwise tolerance"
+    assert error.max().item() <= 1, "BF16 maximum absolute error"
+
+
+def check_errors(errors: dict[str, float]) -> None:
+    for name, limit in (
+        ("in_proj", 0.003),
+        ("gated_norm", 0.012),
+        ("o_proj", 0.012),
+        ("conv", 0.003),
+        ("correction", 0.003),
+        ("kg", 0.003),
+    ):
+        if not errors[name] < limit:
+            raise AssertionError(f"{name}: relative error {errors[name]} exceeds tolerance {limit}")
 
 
 def test_bf16_accuracy_applies_both_error_limits():
