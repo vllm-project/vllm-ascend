@@ -82,6 +82,7 @@ def _make_runner(*args, **kwargs):
     runner._debugger_started = False
     runner.attn_groups = []
     runner._target_uses_flashmla = False
+    runner._requires_eager_fresh_prefill = False
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -98,6 +99,20 @@ def _make_runner(*args, **kwargs):
     # these tests focus on buffer refresh / upstream passthrough only.
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     return runner
+
+
+@pytest.mark.parametrize("target_requires_full", [False, True])
+@pytest.mark.parametrize("draft_requires_full", [False, True])
+def test_fresh_projection_graph_guard_tracks_target_only(target_requires_full, draft_requires_full):
+    runner = _make_runner()
+    runner.speculator = SimpleNamespace(draft_attn_layer_names={"draft.attn"})
+
+    def group(layer_name, requires_full):
+        builder = SimpleNamespace(requires_eager_fresh_prefill=requires_full)
+        return SimpleNamespace(layer_names=[layer_name], get_metadata_builder=lambda _: builder)
+
+    runner.attn_groups = [[group("draft.attn", draft_requires_full)], [group("target.attn", target_requires_full)]]
+    assert runner._has_target_sfa_fresh_projection() is target_requires_full
 
 
 @pytest.mark.parametrize(
@@ -331,7 +346,7 @@ def test_gather_standalone_dcp_orders_effective_decodes_before_prefill(dcp_size,
     query_len = runner.decode_query_len = 1 + draft_tokens
     runner.req_states = SimpleNamespace(
         req_id_to_index={"fresh": 0, "tail": 1},
-        prefill_len=SimpleNamespace(np=np.array([query_len, 129], dtype=np.int32)),
+        prefill_len=SimpleNamespace(np=np.array([query_len + 1, 129], dtype=np.int32)),
         num_computed_prefill_tokens=np.array([0, 128], dtype=np.int32),
     )
     # Without drafts, these two requests tie in the upstream query-length sort.
@@ -348,7 +363,7 @@ def test_gather_standalone_dcp_orders_effective_decodes_before_prefill(dcp_size,
     num_reqs = len(num_scheduled_tokens)
     assert gathered.req_ids == (["tail", "fresh"] if mixed_batch else ["tail"])
     assert gathered.idx_mapping_np.tolist() == ([1, 0] if mixed_batch else [1])
-    assert gathered.prefill_len_np.tolist() == ([129, query_len] if mixed_batch else [129])
+    assert gathered.prefill_len_np.tolist() == ([129, query_len + 1] if mixed_batch else [129])
     assert gathered.num_computed_prefill_tokens_np.tolist() == ([128, 0] if mixed_batch else [128])
     assert gathered.num_scheduled_tokens.tolist() == [query_len] * num_reqs
     if draft_tokens:
@@ -382,20 +397,24 @@ def test_gather_standalone_dcp_orders_effective_decodes_before_prefill(dcp_size,
     [
         (127, 0, {1: 1, 2: 2}),
         (127, 3, {1: 4, 2: 8}),
-        (0, 0, {1: 2, 2: 2}),
-        (0, 3, {1: 6, 2: 6}),
+        (0, 0, {1: 1, 2: 2}),
+        (0, 3, {1: 4, 2: 8}),
+        (0, 5, {1: 6, 2: 12}),
     ],
 )
 @pytest.mark.parametrize("dcp_size", [1, 2])
 @pytest.mark.parametrize("backend", ["mla", "flashmla", "other"])
-def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
+@pytest.mark.parametrize("fresh_full_projection", [False, True])
+def test_gather_pcp_classifies_eligible_one_token_prefills_as_decode(
     computed_prefill,
     draft_tokens,
     expected_dispatch_tokens,
     dcp_size,
     backend,
+    fresh_full_projection,
 ):
     runner = _make_runner()
+    runner._requires_eager_fresh_prefill = fresh_full_projection
     runner.model_config.use_mla = backend != "other"
     runner._target_uses_flashmla = backend == "flashmla"
     runner.vllm_config = SimpleNamespace(
@@ -426,16 +445,12 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch_state, None)):
         gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
 
-    order = [1, 0] if backend == "flashmla" and computed_prefill == 0 else [0, 1]
-    np.testing.assert_array_equal(gathered.is_prefilling_np, batch_state.is_prefilling_np[order])
-    if computed_prefill:
-        np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, np.array([True, False])[order])
-    else:
-        assert gathered.prefill_runs_as_decode_np is None
-        if backend != "flashmla":
-            assert gathered is batch_state
-    assert gathered.decode_graph_eligible is bool(computed_prefill)
-    assert uniform == (1 + draft_tokens if computed_prefill else None)
+    np.testing.assert_array_equal(gathered.is_prefilling_np, [True, False])
+    np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [True, False])
+    assert gathered.has_prefill
+    expect_graph = not (fresh_full_projection and computed_prefill == 0)
+    assert gathered.decode_graph_eligible is expect_graph
+    assert uniform == (1 + draft_tokens if expect_graph else None)
     assert (
         runner.pcp_manager.get_num_tokens_for_dispatch(
             gathered.num_scheduled_tokens,
@@ -455,7 +470,7 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
     manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
     manager.bind_config(runner.vllm_config)
     runner.pcp_manager = manager
-    batch_state = _make_batch_state([0, 64, 127, 128], [1, 9, 4, 4], [1, 73, 128, 128])._replace(
+    batch_state = _make_batch_state([0, 64, 127, 128], [1, 9, 4, 4], [2, 73, 128, 128])._replace(
         num_draft_tokens_np=np.array([0, 0, 3, 3], dtype=np.int32),
         prefill_runs_as_decode_np=None,
         decode_graph_eligible=False,
@@ -3197,3 +3212,88 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
             runner.shutdown()
         assert first.close_host_offload.call_count == 2
         assert runner._shared_engram_shutdown_pending == []
+
+
+@pytest.mark.parametrize("dcp_size", [1, 16])
+@pytest.mark.parametrize("requires_eager_fresh_prefill", [False, True])
+@pytest.mark.parametrize("draft_tokens", [0, 3, 5])
+@pytest.mark.parametrize("batch_kind", ["isolated", "decode", "prefill"])
+def test_gather_standalone_dcp_routes_fresh_one_token_prompt(
+    dcp_size, draft_tokens, batch_kind, requires_eager_fresh_prefill
+):
+    runner = _make_runner()
+    runner._requires_eager_fresh_prefill = requires_eager_fresh_prefill
+    runner.dcp_size = dcp_size
+    runner.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    query_len = runner.decode_query_len = 1 + draft_tokens
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"fresh": 0, "decode": 1, "long": 2},
+        prefill_len=SimpleNamespace(np=np.array([1, 128, 32], dtype=np.int32)),
+        num_computed_prefill_tokens=np.array([0, 128, 0], dtype=np.int32),
+    )
+    counts = {"fresh": query_len}
+    if batch_kind != "isolated":
+        counts["decode"] = query_len
+    if batch_kind == "prefill":
+        # A first one-token chunk of a longer prompt must remain prefill.
+        counts["long"] = 1
+    scheduler = SimpleNamespace(
+        num_scheduled_tokens=counts,
+        total_num_scheduled_tokens=sum(counts.values()),
+        scheduled_spec_decode_tokens={rid: [-1] * draft_tokens for rid in counts if rid != "long"}
+        if draft_tokens
+        else {},
+    )
+
+    gathered, uniform = runner.gather_batch_req_state(scheduler, False)
+
+    for row, rid in enumerate(gathered.req_ids):
+        assert bool(gathered.is_prefilling_np[row]) is (rid != "decode")
+        assert bool(gathered.prefill_runs_as_decode_np[row]) is (rid == "fresh" and dcp_size > 1)
+    assert gathered.has_prefill
+    eligible = dcp_size > 1 and batch_kind != "prefill" and not requires_eager_fresh_prefill
+    assert gathered.decode_graph_eligible is eligible
+    assert uniform == (query_len if eligible else None)
+    if dcp_size > 1:
+        effective = apply_prefill_as_decode_mask(gathered.is_prefilling_np, gathered.prefill_runs_as_decode_np)
+        common = SimpleNamespace(
+            num_reqs=len(counts),
+            num_actual_tokens=gathered.num_tokens,
+            max_query_len=query_len,
+            query_start_loc_cpu=torch.from_numpy(np.concatenate(([0], gathered.num_scheduled_tokens.cumsum()))),
+            is_prefilling=torch.from_numpy(effective),
+        )
+        num_decodes = 1 + int(batch_kind != "isolated")
+        assert split_decodes_and_prefills(common, query_len, treat_short_extends_as_decodes=False) == (
+            num_decodes,
+            int(batch_kind == "prefill"),
+            num_decodes * query_len,
+            int(batch_kind == "prefill"),
+        )
+
+
+@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (2, 16), (1, 16)])
+@pytest.mark.parametrize("draft_tokens", [0, 3, 5])
+@pytest.mark.parametrize("computed,prompt_len,new_tokens", [(0, 32, 1), (0, 2, 2), (127, 129, 2)])
+def test_gather_cp_keeps_ineligible_prompt_work_as_prefill(
+    pcp_size, dcp_size, draft_tokens, computed, prompt_len, new_tokens
+):
+    runner = _make_runner()
+    runner.dcp_size = dcp_size
+    runner.vllm_config.parallel_config = ParallelConfig(
+        tensor_parallel_size=max(1, dcp_size // pcp_size),
+        prefill_context_parallel_size=pcp_size,
+        decode_context_parallel_size=dcp_size,
+    )
+    if pcp_size > 1:
+        runner.pcp_manager = AscendPCPManager(
+            pcp_size, 0, torch.device("cpu"), shard_decode_requests=dcp_size == 1, dcp_world_size=dcp_size
+        )
+        runner.pcp_manager.bind_config(runner.vllm_config)
+    batch = _make_batch_state([computed], [new_tokens + draft_tokens], [prompt_len], draft_tokens)
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, None)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+    assert gathered.is_prefilling_np.tolist() == [True]
+    assert not gathered.prefill_runs_as_decode_np.any()
+    assert not gathered.decode_graph_eligible
+    assert uniform is None
