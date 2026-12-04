@@ -45,7 +45,7 @@ def test_cann_union_packed_prefill(irregular):
     groups = [(0, 8), (8, 9), (9, 11)]
     assert count.shape == (1, len(groups))
     for group, (start, end) in enumerate(groups):
-        masks = {}
+        masks: dict[int, list[int]] = {}
         for lane, row in enumerate(range(start, end)):
             full, tail = divmod(int(visible[row]), 4)
             blocks = {b for b in compact[row, :-3].tolist() if 0 <= b < full}
@@ -55,10 +55,10 @@ def test_cann_union_packed_prefill(irregular):
                 bits = masks.setdefault(block, [0] * 4)
                 for token in range(tail if block == full else 4):
                     bits[token] |= 1 << lane
-        blocks = sorted(masks)
-        assert count[0, group].item() == len(blocks)
-        assert idx[0, group, : len(blocks)].tolist() == blocks
-        assert mask[0, group, : len(blocks) * 4].reshape(-1, 4).tolist() == [masks[b] for b in blocks]
+        sorted_blocks = sorted(masks)
+        assert count[0, group].item() == len(sorted_blocks)
+        assert idx[0, group, : len(sorted_blocks)].tolist() == sorted_blocks
+        assert mask[0, group, : len(sorted_blocks) * 4].reshape(-1, 4).tolist() == [masks[b] for b in sorted_blocks]
 
 
 def test_full_chunk_union_with_saturated_topk():
