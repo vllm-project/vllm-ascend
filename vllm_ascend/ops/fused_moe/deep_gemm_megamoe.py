@@ -15,6 +15,7 @@ module encodes no model-specific geometry: the shape comes from ``ExpertLayout``
 
 import dataclasses
 import os
+from typing import Any
 
 import torch
 from vllm.logger import logger
@@ -42,7 +43,7 @@ _PLACEMENT_FP_ATTR = "_deep_gemm_placement_fingerprint"
 
 # 每个几何一个共享 buffer：多加一个就多一个 HCCL 通信域。
 # One shared buffer per geometry: each extra buffer costs one more HCCL communicator.
-_SYMM_BUFFERS = {}
+_SYMM_BUFFERS: dict[tuple, Any] = {}
 
 # 内核的 scale 分组：每 MX_SF_DIVISOR 个元素一个 e8m0 指数。
 # The kernel's scale granularity: one e8m0 exponent per MX_SF_DIVISOR elements.
@@ -113,7 +114,7 @@ def _validate_layout(layout: ExpertLayout) -> bool:
 
 def is_available() -> bool:
     try:
-        import deep_gemm  # noqa: F401
+        import deep_gemm  # noqa: F401  # type: ignore[import-not-found]
     except ImportError:
         return False
     return True
@@ -166,10 +167,11 @@ def will_serve(vllm_config) -> bool:
 
     Sample the live configuration and decide whether this backend will be selected.
     """
+    from vllm.distributed import get_ep_group
+
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.ascend_forward_context import MoECommPolicy
     from vllm_ascend.device.hardware_profile import get_current_hardware_profile
-    from vllm_ascend.distributed.parallel_state import get_ep_group
 
     ascend_config = get_ascend_config()
     parallel_config = vllm_config.parallel_config
@@ -316,7 +318,7 @@ def build_and_release(layer) -> tuple:
 
     Convert one layer's experts into the DeepGEMM MegaMoE layout.
     """
-    import deep_gemm
+    import deep_gemm  # type: ignore[import-not-found]
 
     cached = getattr(layer, _WEIGHTS_ATTR, None)
     if cached is not None:
@@ -382,7 +384,7 @@ def _symm_buffer(comm, num_topk: int, max_tokens: int):
         config.intermediate_size,
     )
     if key not in _SYMM_BUFFERS:
-        import deep_gemm
+        import deep_gemm  # type: ignore[import-not-found]
 
         from vllm_ascend.distributed.parallel_state import get_mc2_group
 
@@ -419,6 +421,9 @@ def _quantize(hidden_states: torch.Tensor):
 
     x8, scale = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
     centred = maybe_normalize_mxfp_scale_layout(scale)
+    # npu_dynamic_mx_quant 一定返回 scale，规整函数对 2-D 输入原样返回。
+    # ``npu_dynamic_mx_quant`` always returns a scale; the normaliser passes 2-D input through.
+    assert centred is not None, "npu_dynamic_mx_quant returned no scale"
     return x8, centred.view(torch.int16).view(x8.shape[0], -1).contiguous()
 
 
@@ -427,7 +432,7 @@ def apply(comm, fused_experts_input):
 
     Run the routed experts through DeepGEMM; returns (out, expert_tokens).
     """
-    import deep_gemm
+    import deep_gemm  # type: ignore[import-not-found]
 
     layer = fused_experts_input.layer
     if not is_supported_layer(layer):
