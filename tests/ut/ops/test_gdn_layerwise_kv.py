@@ -34,7 +34,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNPrefillMetadata,
     _build_non_spec_chunked_prefill_metadata,
 )
-from vllm_ascend.ops import recurrent_pcp
+from vllm_ascend.ops import head_parallel, recurrent_pcp
 from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
 
@@ -60,6 +60,7 @@ class _OutputProjection(nn.Module):
 
 class _GDNForwardWrapper(nn.Module):
     forward = AscendGatedDeltaNetAttention.forward
+    _forward_projections = AscendGatedDeltaNetAttention._forward_projections
     _forward_core = AscendGatedDeltaNetAttention._forward_core
     _split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
 
@@ -113,7 +114,13 @@ def _run_gdn_forward(
 
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
-    group = SimpleNamespace(world_size=2, reduce_scatter=Mock(side_effect=lambda rows, dim: rows[:2]))
+    gathered = torch.arange(8, dtype=torch.float32).view(4, 2)
+    group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        reduce_scatter=Mock(side_effect=lambda rows, dim: rows[:2]),
+        all_gather=Mock(return_value=gathered),
+    )
     projection = HeadParallelRowLinear.__new__(HeadParallelRowLinear)
     nn.Module.__init__(projection)
     projection.pcp_group = group
@@ -127,26 +134,33 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     projection.return_bias = True
     projection.quant_method = SimpleNamespace(apply=lambda layer, rows, bias: rows)
     model.out_proj = projection
-    global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
-    local_hidden = global_hidden[[0, 3]]
-    gather = Mock(return_value=global_hidden)
+    global_hidden = gathered[[0, 2, 1]]
+    local_hidden = gathered[:2]
     output = torch.empty_like(local_hidden)
-    metadata = SimpleNamespace(pcp_output_indices=torch.tensor([0, 3, 1, 2]), pcp_local_mask=torch.tensor([True, True]))
-    forward_context = SimpleNamespace(attn_metadata={model.prefix: metadata})
+    indices = torch.tensor([0, 2, 1, 0])
+    metadata = SimpleNamespace(
+        pcp_needs_token_gather=True,
+        pcp_context=SimpleNamespace(hidden_restore_idx=torch.tensor([0, 2, 1]), padded_gather_idx=indices),
+        pcp_output_indices=indices,
+    )
+    forward_context = SimpleNamespace(attn_metadata={model.prefix: metadata}, no_compile_layers={model.prefix: model})
 
     def core(qkv, b, a, out, prefix, use_aiter):
         torch.testing.assert_close(qkv, global_hidden)
         out.copy_(qkv.view_as(out) + 1)
 
     with (
-        patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
         patch.object(torch.ops.vllm, "qwen_gdn_attention_core", side_effect=core),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward_context),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
+        patch.object(head_parallel, "get_forward_context", return_value=forward_context),
+        patch.object(
+            torch.ops.vllm, "recurrent_pcp_forward_with_output", recurrent_pcp.recurrent_pcp_forward_with_output
+        ),
     ):
         result = model(local_hidden, output)
 
-    gather.assert_called_once_with(local_hidden, 2, model.prefix)
+    group.all_gather.assert_called_once_with(local_hidden, dim=0)
     assert group.reduce_scatter.call_count == 1
     torch.testing.assert_close(result, local_hidden + 1)
     torch.testing.assert_close(output, result)

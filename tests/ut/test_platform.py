@@ -524,7 +524,7 @@ def test_setup_compile_backend_scopes_kda_splitting_to_piecewise(mode):
     assert "vllm::glm5next_kda_forward" not in compilation_config.splitting_ops
     expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
     assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
-    assert compilation_config.splitting_ops.count("vllm::recurrent_pcp_reduce_output") == expected_count
+    assert compilation_config.splitting_ops.count("vllm::recurrent_pcp_forward_with_output") == expected_count
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 

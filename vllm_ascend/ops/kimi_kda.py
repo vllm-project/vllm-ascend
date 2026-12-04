@@ -48,7 +48,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
-from vllm_ascend.ops.recurrent_pcp import MaskedPCPReduceScatterMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PackedPCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -228,7 +228,7 @@ def _prepare_beta(
     return beta if is_preprocessed else beta.float().sigmoid()
 
 
-class KimiKDAHostMetadataBuilder(MaskedPCPReduceScatterMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+class KimiKDAHostMetadataBuilder(PackedPCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     pass
 
 
@@ -484,7 +484,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if self.qkv_layout is not None:
             return self._forward_local_tp(hidden_states)
         if self.pcp_size > 1:
-            hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, self.pcp_size, self.prefix)
+            output = torch.empty_like(hidden_states)
+            torch.ops.vllm.recurrent_pcp_forward_with_output(hidden_states, output, self.prefix, positions)
+            return output
         return self._forward_projections(hidden_states, positions)
 
     def _forward_local_tp(self, hidden: torch.Tensor) -> torch.Tensor:

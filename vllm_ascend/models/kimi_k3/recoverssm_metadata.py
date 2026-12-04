@@ -3,12 +3,12 @@
 """Bind Kimi's request-indexed RecoverSSM records to Ascend commit kernels."""
 
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
-from vllm_ascend.ops.recurrent_pcp import MaskedPCPReduceScatterMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PackedPCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 
 
 class AscendKimiKDARecoverSSMMetadataBuilder(
-    MaskedPCPReduceScatterMetadataBuilderMixin, AscendKDARecoverSSMMetadataBuilder
+    PackedPCPRecurrentMetadataBuilderMixin, AscendKDARecoverSSMMetadataBuilder
 ):
     recoverssm_context: KDARecoverSSMCommitContext | None
 

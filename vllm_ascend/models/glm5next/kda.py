@@ -46,9 +46,7 @@ from vllm_ascend.ops.head_parallel import (
 from vllm_ascend.ops.recurrent_pcp import (
     PackedPCPRecurrentMetadataBuilderMixin,
     gather_recurrent_pcp_tokens,
-    select_recurrent_pcp_tokens,
-    uses_packed_pcp_tokens,
-    uses_pcp_reduce_scatter,
+    select_local_recurrent_pcp_output,
 )
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -171,7 +169,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.pcp_group = get_pcp_group()
         self.pcp_size = self.pcp_group.world_size
         self.pcp_rank = self.pcp_group.rank_in_group
-        self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.use_pcp_head_sharding = self.pcp_size > 1
         column_linear = ColumnParallelLinear
         merged_linear = ReplicatedMergedColumnLinear
@@ -359,7 +356,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
-        gather_pcp_tokens = pcp_context is not None and uses_packed_pcp_tokens(pcp_context, self.is_pcp_decode_sharded)
+        gather_pcp_tokens = getattr(attn_metadata, "pcp_needs_token_gather", False)
         local_num_tokens = hidden_states.size(0)
         if gather_pcp_tokens:
             assert pcp_context is not None
@@ -419,31 +416,23 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
         core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
             assert pcp_context is not None
             if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
                 raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
-            # Sharded decodes have one owner, just like prefill chunks. Only
-            # replicated mixed batches need the full AllReduce output.
-            use_pcp_reduce_scatter = isinstance(self.o_proj, HeadParallelRowLinear) and uses_pcp_reduce_scatter(
-                pcp_context, self.is_pcp_decode_sharded
-            )
-        if use_pcp_reduce_scatter:
-            assert pcp_context is not None
+        output_indices = getattr(attn_metadata, "pcp_output_indices", None)
+        if output_indices is not None and isinstance(self.o_proj, HeadParallelRowLinear):
             logger.info_once("KDA PCP sharded output uses packed ReduceScatter.")
-            output = self.o_proj(core_attn_out, pcp_output_indices=pcp_context.padded_gather_idx)[0]
+            output = self.o_proj(core_attn_out, pcp_output_indices=output_indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
             if gather_pcp_tokens:
                 assert pcp_context is not None
-                local_start = self.pcp_rank * local_num_tokens
-                local_indices = pcp_context.padded_gather_idx[local_start : local_start + local_num_tokens]
-                if output_buffer is None:
-                    return select_recurrent_pcp_tokens(output, local_indices)
                 # Preserve the graph-owned output address on the fallback path.
-                select_recurrent_pcp_tokens(output, local_indices, out=output_buffer)
-                return None
+                local_output = select_local_recurrent_pcp_output(
+                    output, pcp_context.padded_gather_idx, self.pcp_rank, local_num_tokens, out=output_buffer
+                )
+                return local_output if output_buffer is None else None
             if self.projection_tp is not None:
                 output = output[:local_num_tokens]
         if output_buffer is None:

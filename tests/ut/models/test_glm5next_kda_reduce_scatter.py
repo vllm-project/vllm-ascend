@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm_ascend.ops import recurrent_pcp
+from vllm_ascend.ops import head_parallel
 from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
 
@@ -46,29 +46,31 @@ def test_pcp_output_reduction_matches_allreduce_then_local_mapping(rank, use_map
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("use_mapping", [False, True])
 @pytest.mark.parametrize("reduce_tp", [False, True])
-def test_masked_pcp_reduction_matches_glm_with_local_zero_padding(rank, use_mapping, reduce_tp):
+def test_pcp_projection_metadata_matches_explicit_glm_mapping(rank, use_mapping, reduce_tp):
     pcp = SimpleNamespace(
+        world_size=2,
         all_reduce=Mock(side_effect=lambda rows: rows * 2),
         reduce_scatter=Mock(side_effect=lambda rows, dim: (rows * 2).chunk(2, dim=dim)[rank]),
     )
-    tp = SimpleNamespace(all_reduce=Mock(side_effect=lambda rows: rows * 3))
+    tp = SimpleNamespace(world_size=3, all_reduce=Mock(side_effect=lambda rows: rows * 3))
     mapping = torch.tensor([0, 2, 1, 0])
-    metadata = SimpleNamespace(
-        pcp_output_indices=mapping if use_mapping else None,
-        pcp_local_idx=mapping.chunk(2)[rank],
-        pcp_local_mask=torch.tensor([True, rank == 0]),
-    )
+    metadata = SimpleNamespace(pcp_output_indices=mapping if use_mapping else None)
     forward_context = SimpleNamespace(attn_metadata={"kda": metadata})
+    layer = HeadParallelRowLinear.__new__(HeadParallelRowLinear)
+    torch.nn.Module.__init__(layer)
+    layer.pcp_group, layer.tp_group = pcp, tp
+    layer.pcp_output_layer_name = "kda"
+    layer.input_is_parallel = True
+    layer.tp_rank = rank
+    layer.skip_bias_add = False
+    layer.bias = None
+    layer.reduce_results = reduce_tp
+    layer.return_bias = False
+    layer.quant_method = SimpleNamespace(apply=lambda _, inputs, bias: inputs)
     partial = torch.arange(8, dtype=torch.float32).view(4, 2)
-    output = torch.empty(2, 2)
-    with (
-        patch.object(recurrent_pcp, "get_forward_context", return_value=forward_context),
-        patch.object(recurrent_pcp, "get_pcp_group", return_value=pcp),
-        patch.object(recurrent_pcp, "get_tp_group", return_value=tp),
-    ):
-        torch.ops.vllm.recurrent_pcp_reduce_output(partial, output, reduce_tp, "kda")
-    expected = partial[metadata.pcp_local_idx] * (6 if reduce_tp else 2)
-    expected[~metadata.pcp_local_mask] = 0
+    with patch.object(head_parallel, "get_forward_context", return_value=forward_context):
+        output = layer(partial)
+    expected = (partial[mapping].chunk(2)[rank] if use_mapping else partial) * (6 if reduce_tp else 2)
     torch.testing.assert_close(output, expected)
     assert pcp.reduce_scatter.call_count == int(use_mapping)
     assert pcp.all_reduce.call_count == int(not use_mapping)

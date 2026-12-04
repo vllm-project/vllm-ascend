@@ -16,6 +16,7 @@ from tests.ut.ops.test_gdn_attn_builder import (
 from vllm_ascend.attention import gdn_attn_builder
 from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
 @pytest.mark.parametrize("rank", range(8))
@@ -26,6 +27,7 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
 
     def make_kimi(spec, layers, config, device):
         config.parallel_config.prefill_context_parallel_size = 8
+        config.parallel_config.pcp_shard_decode_requests = True
         return KimiKDAHostMetadataBuilder(spec, layers, config, device)
 
     with (
@@ -40,12 +42,14 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
         )
         # Rank-major all-gather of cyclic shards must restore causal order.
         restore = torch.tensor([2 * (i % 8) + i // 8 for i in range(15)])
-        local_indices = torch.arange(rank, 15, 8)
-        context = SimpleNamespace(
+        layout = torch.tensor([token if token < 15 else 0 for r in range(8) for token in (r, r + 8)])
+        context = AscendPCPAttentionContext(
             local_num_tokens=2,
-            global_batch=SimpleNamespace(num_tokens=15, has_prefill=False),
+            global_batch=SimpleNamespace(num_tokens=15, has_prefill=True),
+            global_block_tables=(),
+            global_slot_mappings=torch.empty(0),
             hidden_restore_idx=restore,
-            local_token_indices=local_indices,
+            padded_gather_idx=layout,
         )
         common.pcp_context = context
         if for_capture:
@@ -55,15 +59,20 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
 
     gathered = torch.tensor([[r, r + 8 if r < 7 else -1] for r in range(8)]).float().reshape(-1, 1)
     group.all_gather = lambda x, dim: gathered
-    forward = SimpleNamespace(attn_metadata={"kda": metadata})
+
+    def project(hidden, positions):
+        torch.testing.assert_close(hidden[:, 0], torch.arange(15).float())
+        return (hidden[metadata.pcp_output_indices] * 10 + 1).chunk(8)[rank]
+
+    forward = SimpleNamespace(
+        attn_metadata={"kda": metadata}, no_compile_layers={"kda": SimpleNamespace(_forward_projections=project)}
+    )
     with (
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
     ):
-        restored = recurrent_pcp.pcp_gather_tokens(gathered[2 * rank : 2 * rank + 2], 8, "kda")
-        torch.testing.assert_close(restored[:15, 0], torch.arange(15).float())
-        assert restored[15, 0] == 0
-        output = recurrent_pcp.pcp_scatter_tokens(restored * 10 + 1, 8, "kda")
-    expected = torch.zeros(2)
-    expected[: len(local_indices)] = local_indices.float() * 10 + 1
+        local = gathered[2 * rank : 2 * rank + 2]
+        output = torch.empty_like(local)
+        recurrent_pcp.recurrent_pcp_forward_with_output(local, output, "kda")
+    expected = layout.chunk(8)[rank].float() * 10 + 1
     torch.testing.assert_close(output[:, 0], expected)

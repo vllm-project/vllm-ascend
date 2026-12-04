@@ -118,7 +118,6 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     # the variant returning its own output.
     layer._needs_output_buffer = needs_output_buffer
     layer.projection_tp = None
-    layer.is_pcp_decode_sharded = decode_sharded and pcp_size > 1
     layer.local_projection_size = 2
     layer.local_num_heads = 1
     layer.head_dim = 2
@@ -178,7 +177,12 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         padded_gather_idx=torch.tensor(mapping),
     )
     gathers_pcp = pcp_size > 1 and (any(is_prefilling) or decode_sharded)
-    metadata = SimpleNamespace(pcp_context=pcp_context if pcp_size > 1 else None)
+    use_reduce_scatter = gathers_pcp and (decode_sharded or not mixed)
+    metadata = SimpleNamespace(
+        pcp_context=pcp_context if pcp_size > 1 else None,
+        pcp_needs_token_gather=gathers_pcp,
+        pcp_output_indices=pcp_context.padded_gather_idx if use_reduce_scatter else None,
+    )
     monkeypatch.setattr(
         model_kda,
         "get_forward_context",
@@ -207,7 +211,6 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     assert output[:, 0].tolist() == expected
     assert torch.count_nonzero(output[:, 1]) == 0
     if pcp_projection:
-        use_reduce_scatter = gathers_pcp and (decode_sharded or not mixed)
         assert projection.pcp_group.reduce_scatter.call_count == int(use_reduce_scatter)
         assert projection.pcp_group.all_reduce.call_count == int(pcp_size > 1 and not use_reduce_scatter)
         if mixed and pcp_size > 1 and not decode_sharded:
@@ -220,7 +223,6 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
-    layer.is_pcp_decode_sharded = True
     layer.pcp_size, layer.pcp_rank = 2, rank
     layer.projection_tp = None
     layer.local_projection_size, layer.local_num_heads, layer.head_dim = 2, 1, 2
@@ -228,7 +230,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer.f_b_proj = layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
-    metadata = SimpleNamespace()
+    metadata = SimpleNamespace(pcp_needs_token_gather=True, pcp_output_indices=None)
     context = SimpleNamespace(attn_metadata={"layer": metadata})
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
