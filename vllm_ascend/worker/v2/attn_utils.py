@@ -1479,6 +1479,26 @@ def create_cache_component_views(
     return views
 
 
+def _reshape_packed_attention_cache(
+    raw_cache: torch.Tensor,
+    group: AttentionGroup,
+    kernel_block_size: int,
+    num_blocks: int,
+    block_stride: int,
+) -> tuple[torch.Tensor, ...]:
+    """Create backend-defined component views over unified cache storage."""
+    spec = group.kv_cache_spec
+    kernel_pages = spec.block_size // kernel_block_size
+    shapes, dtypes = group.backend.get_packed_cache_layout(spec, kernel_block_size)
+    views = create_cache_component_views(
+        raw_cache,
+        [(num_blocks * kernel_pages, *shape) for shape in shapes],
+        dtypes,
+        block_stride // kernel_pages,
+    )
+    return tuple(views)
+
+
 def create_contiguous_cache_component_views(
     raw_tensor: torch.Tensor,
     cache_shapes: Sequence[tuple[int, ...]],
@@ -1535,16 +1555,9 @@ def create_kv_cache_runtime_views(
             span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
-            if (packed_layout := getattr(group.backend, "get_packed_cache_layout", None)) and spec.dtype == torch.int8:
-                kernel_pages = spec.block_size // kernel_block_size
-                shapes, dtypes = packed_layout(spec, kernel_block_size)
-                caches[name] = tuple(
-                    create_cache_component_views(
-                        backing[start : start + span],
-                        [(num_blocks * kernel_pages, *shape) for shape in shapes],
-                        dtypes,
-                        descriptor.block_stride // kernel_pages,
-                    )
+            if getattr(group.backend, "get_packed_cache_layout", None) and spec.dtype == torch.int8:
+                caches[name] = _reshape_packed_attention_cache(
+                    backing[start : start + span], group, kernel_block_size, num_blocks, descriptor.block_stride
                 )
                 continue
             shapes = group.backend.get_runtime_shapes(
