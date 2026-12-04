@@ -490,10 +490,8 @@ def resolve_domains(domains_yaml: str, files: list[str]) -> list[dict]:
     registry = yaml.safe_load(domains_yaml)
     selected = []
     for domain in registry["domains"]:
-        excludes = domain.get("exclude", [])
         if any(
             fnmatch.fnmatch(path, pattern)
-            and not any(fnmatch.fnmatch(path, exclude) for exclude in excludes)
             for path in files
             for pattern in domain["paths"]
         ):

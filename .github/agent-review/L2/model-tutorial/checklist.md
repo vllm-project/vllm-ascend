@@ -1,7 +1,9 @@
 # L2 Model Tutorial Domain Checklist
 
 - `L2-model-tutorial#template-compliance`: Apply the model tutorial evaluator on
-  every changed document under `docs/source/tutorials/models/`. Read
+  every changed document under `docs/source/tutorials/models/`, except
+  navigation pages such as `index.md`, which have no chapter or parameter
+  requirements. Read
   `upstream/skills/模型教程/model-tutorials-evaluator/SKILL.md`, its
   `references/模板符合度检查清单.md`, and the templates it names
   (`../templates/Model-Deployment-Tutorial-Template.md`,
@@ -11,4 +13,7 @@
   deployment mode), the parameter constraints from
   `vllm_ascend_params_summary.md`, and the Sphinx/MkDocs syntax constraints. Cite
   the missing or malformed chapter at the changed line and map upstream F to
-  `MUST-FIX`, S to `SHOULD-FIX`, and N or H to `NIT`.
+  `MUST-FIX`, S to `SHOULD-FIX`, and N or H to `NIT`. Report only template
+  structure, parameter and syntax issues here; general documentation quality
+  (spelling, links, terminology, readability) belongs to the doc-quality domain
+  and must not be repeated.
