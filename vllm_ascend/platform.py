@@ -1383,6 +1383,18 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     # EPLB load. Keep target validation strict and preserve other checks.
     if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
         raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+    # Phase-filtered collection is not supported with data parallelism yet:
+    # owner-counted MoE paths cannot tell which DP rank sent a token, so a
+    # mixed-phase step is dropped and the other phase's windows starve. Force
+    # "all" so data-parallel deployments keep the supported behavior.
+    if load_collection_phase != "all" and vllm_config.parallel_config.data_parallel_size > 1:
+        logger.warning_once(
+            "additional_config.eplb_config.load_collection_phase=%r is not supported with "
+            "data_parallel_size=%d yet; it is forced to 'all'.",
+            load_collection_phase,
+            vllm_config.parallel_config.data_parallel_size,
+        )
+        eplb_config["load_collection_phase"] = "all"
     expert_placement_path = eplb_config.get("expert_placement_path")
     if expert_placement_path is not None:
         eplb_config["expert_placement_path"] = validate_expert_placement_path(
