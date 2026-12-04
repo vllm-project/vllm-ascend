@@ -226,6 +226,7 @@
 # /vllm_ascend/models/qwen4_exp/
 /vllm_ascend/models/qwen4_exp/mtp.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/minimax_m3 @realliujiaxu @CXY-Katrina
+/vllm_ascend/models/minimax_m3_config.py @realliujiaxu @CXY-Katrina
 /vllm_ascend/models/minimax_m3/minimax_m3_dspark.py @realliujiaxu @CXY-Katrina @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v4 @lcfenglinwan @GDzhu01 @linfeng-yuan
 /vllm_ascend/models/deepseek_v4/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman

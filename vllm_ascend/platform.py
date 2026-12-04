@@ -48,6 +48,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.models.minimax_m3_config import supports_minimax_dspark_device_lengths
 
 # isort: off
 from vllm_ascend.utils import (
@@ -2148,10 +2149,7 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
     if spec is None or spec.draft_model_config is None:
         return False
     model_tag = getattr(backends, "model_tag", None)
-    if model_tag == "dspark_head" and {
-        "MiniMaxM31FlashA3DSparkModel",
-        "DSparkMiniMaxDraftModel",
-    }.intersection(spec.draft_model_config.architectures or ()):
+    if model_tag == "dspark_head" and supports_minimax_dspark_device_lengths(spec.target_model_config, spec):
         return _validate_minimax_dspark_flash_attn(config, selector)
     if not _is_supported_flash_attn_draft(spec, model_tag):
         return False
@@ -2175,14 +2173,10 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
 
 
 def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
-    """Keep the Flash checkpoint's eager-only guards separate from M3 drafts."""
+    """Check platform eligibility after MiniMax model support is established."""
     from vllm.v1.attention.backend import AttentionType
 
     spec = config.speculative_config
-    if spec.method != "dspark":
-        return False
-    if spec.target_model_config.hf_text_config.model_type not in ("minimax_m3_text", "minimax_m3_vl_text"):
-        return False
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
