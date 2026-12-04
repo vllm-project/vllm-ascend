@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""HY4 Flash IndexPool projections and key encoding."""
+"""HY4 Flash compressed indexer projections and LightningIndexer selection."""
 
 from functools import lru_cache
 
 import torch
-import torch.nn.functional as F
+import torch.distributed as dist
 from torch import nn
+from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.triton_utils import HAS_TRITON
@@ -14,33 +15,11 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 
 from . import attention_ops as triton_ops
+from . import indexpool_ops
 from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import MAX_FUSED_INDEXPOOL_ROWS, is_decode_batch, native_indexpool_rope, reuse_prefill_metadata
-from .indexer import FP8_MAX, INDEX_DIM
-
-
-def indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
-    """Apply the orthonormal Hadamard transform and E4M3 row rounding."""
-    x = vectors.float()
-    width = x.shape[-1]
-    stride = 1
-    while stride < width:
-        left, right = x.reshape(-1, 2, stride).unbind(1)
-        x = torch.stack((left + right, left - right), dim=1).reshape(vectors.shape)
-        stride *= 2
-    x = x * width**-0.5
-    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(1e-4) / FP8_MAX)))
-    magnitude = (x / scale).abs().clamp_max(FP8_MAX)
-    # E4M3FN has three mantissa bits and subnormals spaced at 2**-9.
-    unit = torch.exp2(torch.floor(torch.log2(magnitude.clamp_min(2**-6))) - 3)
-    return (magnitude / unit).round() * unit * x.sign() * scale
-
-
-def pooled_keys(raw, value_weight, gate_weight, ape, norm_weight, eps):
-    values = F.linear(raw.float(), value_weight)
-    gates = F.linear(raw.float(), gate_weight)
-    pooled = (values * (gates + ape).softmax(dim=1)).sum(dim=1)
-    return F.rms_norm(pooled, (INDEX_DIM,), norm_weight, eps).to(raw.dtype)
+from .indexpool_ops import BUDGET, INDEX_DIM, RATIO
+from .rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
 
 
 @lru_cache(maxsize=16)
@@ -55,12 +34,10 @@ def _indexpool_hadamard_basis(device, stream_handle):
 
 
 def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
-    from .indexer_prefill import round_prefill_fp8_rows
-
     stream = torch.npu.current_stream(vectors.device)
     basis = _indexpool_hadamard_basis(vectors.device, stream.npu_stream)
     transformed = torch.mm(vectors.view(-1, INDEX_DIM), basis, out_dtype=torch.float32)
-    return round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
+    return indexpool_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
 
 
 class FlashIndexPool(nn.Module):
@@ -143,24 +120,30 @@ class FlashIndexPool(nn.Module):
             and positions.ndim in (1, 2)
             and (positions.ndim == 1 or (positions.shape[0] == 3 and self.sections))
         ):
-            from .indexer_prefill import apply_factors, make_factors
-
             stream = torch.npu.current_stream(vectors.device).npu_stream
             sections = tuple(self.sections) if self.sections else None
             if shared_positions is None:
-                factors = make_factors(positions, self.theta, self.rope_dim, sections, self.interleaved, stream)
-                return apply_factors(vectors, factors, normalization=normalization)
+                factors = make_indexpool_rope_factors(
+                    positions, self.theta, self.rope_dim, sections, self.interleaved, stream
+                )
+                return apply_indexpool_rope_factors(vectors, factors, normalization=normalization)
             cache = get_forward_context().additional_kwargs.setdefault("hy4_index_pool_rope", {})
             key = (id(shared_positions), self.theta, self.rope_dim, sections, self.interleaved, vectors.device, stream)
             if key not in cache:
-                factors = make_factors(shared_positions, self.theta, self.rope_dim, sections, self.interleaved, stream)
+                factors = make_indexpool_rope_factors(
+                    shared_positions, self.theta, self.rope_dim, sections, self.interleaved, stream
+                )
                 cache[key] = (shared_positions, factors)
             if group_map is not None:
+                # Negative entries refer to groups that started on a cached page.
+                # Rotate those keys at their original positions across the chunk boundary.
                 history_factors = None
                 if positions.shape[-1]:
 
                     def make_history_factors():
-                        return make_factors(positions, self.theta, self.rope_dim, sections, self.interleaved, stream)
+                        return make_indexpool_rope_factors(
+                            positions, self.theta, self.rope_dim, sections, self.interleaved, stream
+                        )
 
                     if history_context_key is None:
                         history_factors = make_history_factors()
@@ -168,14 +151,16 @@ class FlashIndexPool(nn.Module):
                         history_factors = reuse_prefill_metadata(
                             vectors.device, ("index_pool_history_rope", key, history_context_key), make_history_factors
                         )
-                return apply_factors(
+                return apply_indexpool_rope_factors(
                     vectors,
                     cache[key][1],
                     group_map=group_map,
                     history_factors=history_factors,
                     normalization=normalization,
                 )
-            return apply_factors(vectors, cache[key][1], position_start, position_step, normalization=normalization)
+            return apply_indexpool_rope_factors(
+                vectors, cache[key][1], position_start, position_step, normalization=normalization
+            )
 
         if normalization is not None:
             weight, multiplier = normalization
@@ -239,9 +224,7 @@ class FlashIndexPool(nn.Module):
 
     def _encode_fp8(self, vectors, *, full_graph, output_dtype=torch.float32):
         if is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name)):
-            from .indexer import encode_indexpool_fp8_fused
-
-            return encode_indexpool_fp8_fused(vectors)
+            return indexpool_ops.encode_indexpool_fp8_fused(vectors)
         if (
             self.use_eager_fp8_encoding
             and not full_graph
@@ -261,7 +244,7 @@ class FlashIndexPool(nn.Module):
             and 0 < vectors.numel() <= MAX_FUSED_INDEXPOOL_ROWS * INDEX_DIM
         ):
             return self.fp8_encoder(vectors)
-        return indexpool_fp8(vectors)
+        return indexpool_ops.indexpool_fp8(vectors)
 
     def encode_queries(
         self, hidden, q_c, positions, *, full_graph=False, shared_positions=None, output_dtype=torch.float32
@@ -291,14 +274,12 @@ class FlashIndexPool(nn.Module):
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         if decode_pool:
-            from .indexer import pool_norm
-
             if not hasattr(self, "_decode_pool_projection"):
                 self._decode_pool_projection = torch.cat(
                     (self.key_value_projection.weight, self.key_gate_projection.weight),
                     0,
                 ).contiguous()
-            pooled = pool_norm(
+            pooled = indexpool_ops.pool_norm(
                 raw,
                 self._decode_pool_projection,
                 self.intra_group_ape,
@@ -321,17 +302,15 @@ class FlashIndexPool(nn.Module):
             and self.key_norm.weight.is_contiguous()
             and 128 <= groups <= 1024
         ):
-            from .indexer_prefill import pool_with_inverse_norm
-
             raw_fp32 = raw.float()
             values = self.key_value_projection(raw_fp32)
             probabilities = (self.key_gate_projection(raw_fp32) + self.intra_group_ape).softmax(dim=1)
             if values.is_contiguous() and probabilities.is_contiguous():
-                pooled, inverse_norm = pool_with_inverse_norm(values, probabilities, self.eps)
+                pooled, inverse_norm = indexpool_ops.pool_with_inverse_norm(values, probabilities, self.eps)
                 normalization = (self.key_norm.weight, inverse_norm)
         if not decode_pool and normalization is None:
             # Both projections consume the same FP32 input. Materialize it once in prefill.
-            pooled = pooled_keys(
+            pooled = indexpool_ops.pooled_keys(
                 raw.float() if eager_prefill else raw,
                 self.key_value_projection.weight,
                 self.key_gate_projection.weight,
@@ -353,3 +332,207 @@ class FlashIndexPool(nn.Module):
             normalization=normalization,
         )
         return self._encode_fp8(pooled, full_graph=full_graph)
+
+
+def expand_blocks(groups, offsets, ratio):
+    return torch.add(offsets, groups[..., None], alpha=ratio)
+
+
+def current_tail(positions, offsets, ratio):
+    positions = positions.to(torch.int32)
+    tail = expand_blocks(positions // ratio, offsets, ratio)
+    return tail.masked_fill_(tail > positions[:, None], -1)
+
+
+def merge_group_rows(groups, sentinel, offsets, tail, ratio, *, consume_groups=False):
+    use_fused = (
+        HAS_TRITON
+        and groups.device.type == "npu"
+        and is_950()
+        and groups.dtype == tail.dtype == torch.int32
+        and groups.ndim == 2
+        and groups.shape[1] == 511
+        and (16 <= groups.shape[0] <= 512 or (consume_groups and 768 <= groups.shape[0] <= 4096))
+        and groups.is_contiguous()
+        and tail.device == groups.device
+        and tail.shape == (groups.shape[0], 4)
+        and tail.is_contiguous()
+        and ratio == 4
+    )
+    use_float_sort = (
+        groups.device.type == "npu"
+        and is_950()
+        and groups.dtype == torch.int32
+        and groups.ndim == 2
+        and groups.shape[1] == 511
+        and groups.shape[0] >= 1872
+        and 0 <= sentinel <= 2**24
+    )
+    if use_float_sort:
+        # Legal LI group IDs are below sentinel and remain exact in FP32.
+        if HAS_TRITON and groups.is_contiguous():
+            sortable = indexpool_ops.mask_group_ids(groups, sentinel, torch.float32)
+        else:
+            sortable = groups.masked_fill(groups < 0, sentinel).float()
+        ordered = sortable.sort(dim=-1).values
+    elif consume_groups and groups.device.type == "npu" and is_950() and 768 <= groups.shape[0] < 1872:
+        # LI returns private group IDs. The out-of-place mask first clones them.
+        ordered = groups.masked_fill_(groups < 0, sentinel).sort(dim=-1).values
+    else:
+        ordered = groups.masked_fill(groups < 0, sentinel).sort(dim=-1).values
+    if use_fused:
+        return indexpool_ops.expand_sorted_group_ids(ordered, sentinel, tail)
+    history = expand_blocks(ordered.to(groups.dtype), offsets, ratio)
+    history.masked_fill_(ordered[..., None] == sentinel, -1)
+    return torch.cat((history.flatten(1), tail), dim=-1)
+
+
+BATCH_ROWS = 4096
+SCORE_ROWS = 64
+WIDE_SCORE_ROWS = 512
+
+
+HEADS = 16
+LAYOUT = "BSND"
+
+
+def eligible(query, weights, pool, visible_len, chunk, ratio, budget):
+    return (
+        ratio == RATIO
+        and budget == BUDGET
+        and chunk == 16
+        and visible_len - chunk >= (BUDGET + 1) * RATIO
+        and tuple(query.shape) == (chunk, HEADS, INDEX_DIM)
+        and weights.dtype == torch.float32
+        and weights.shape == (chunk, HEADS)
+        and pool.ndim == 2
+        and pool.shape[1] == INDEX_DIM
+        and 0 < (visible_len - 1) // RATIO <= pool.shape[0]
+    )
+
+
+@lru_cache(maxsize=2048)
+def metadata_for_shape(device, stream_handle, query_rows, used_k, remainder):
+    import cann_ops_transformer  # noqa: F401 - registers the paired ACLNN V2 operators
+
+    # Fill on the current stream so a cache miss does not synchronize it
+    # to copy two host scalars before the metadata launch.
+    lens = torch.full((1,), used_k, dtype=torch.int32, device=device)
+    residual = torch.full_like(lens, remainder)
+    offsets = offsets_for_stream(device, stream_handle)
+    metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+        HEADS,
+        1,
+        INDEX_DIM,
+        BUDGET,
+        seqused_k=lens,
+        cmp_residual_k=residual,
+        batch_size=1,
+        max_seqlen_q=query_rows,
+        max_seqlen_k=used_k,
+        layout_q=LAYOUT,
+        layout_k=LAYOUT,
+        mask_mode=3,
+        cmp_ratio=RATIO,
+    )
+    return lens, residual, metadata, offsets
+
+
+@lru_cache(maxsize=32)
+def offsets_for_stream(device, stream_handle):
+    return torch.arange(RATIO, dtype=torch.int32, device=device)
+
+
+def prepare_tail(positions):
+    if (
+        HAS_TRITON
+        and is_950()
+        and positions.numel()
+        and positions.device.type == "npu"
+        and positions.ndim == 1
+        and positions.is_contiguous()
+        and positions.dtype in (torch.int32, torch.int64)
+    ):
+        return indexpool_ops.build_li_tail(positions)
+    stream = torch.npu.current_stream(positions.device)
+    offsets = offsets_for_stream(positions.device, stream.npu_stream)
+    return current_tail(positions, offsets, RATIO)
+
+
+def _score_chunk(query_bf16, weights, pool_bf16, visible_len, stream):
+    query_rows = query_bf16.shape[0]
+    used_k, remainder = divmod(visible_len - 1, RATIO)
+    lens, residual, metadata, offsets = metadata_for_shape(
+        query_bf16.device, stream.npu_stream, query_rows, used_k, remainder
+    )
+    group_ids, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+        query_bf16.unsqueeze(0),
+        pool_bf16[:used_k].view(1, used_k, 1, INDEX_DIM),
+        weights.contiguous().unsqueeze(0),
+        BUDGET,
+        seqused_k=lens,
+        cmp_residual_k=residual,
+        metadata=metadata,
+        max_seqlen_q=query_rows,
+        layout_q=LAYOUT,
+        layout_k=LAYOUT,
+        mask_mode=3,
+        cmp_ratio=RATIO,
+        return_value=0,
+    )
+    return group_ids.view(query_rows, BUDGET), used_k, offsets
+
+
+def select_many(query, weights, pool_bf16, first_visible, *, tail, tp_shard=False):
+    """Score Prefill rows, with TP sharding enabled by the caller for all-Prefill batches."""
+    stream = torch.npu.current_stream(query.device)
+    query_bf16 = query.to(torch.bfloat16).contiguous()
+    weights = weights.contiguous()
+    query_rows = query_bf16.shape[0]
+    minimum_keys = (first_visible - 1) // RATIO
+    if tp_shard and query_rows >= 2048 and query_rows % 64 == 0 and minimum_keys >= 8192:
+        tp = get_tp_group()
+        if tp.world_size in (2, 4) and tp.device_group is not None:
+            shard_rows = query_rows // tp.world_size
+            lo = shard_rows * tp.rank_in_group
+            hi = lo + shard_rows
+            local_ids, _, offsets = _score_chunk(
+                query_bf16[lo:hi], weights[lo:hi], pool_bf16, first_visible + hi - 16, stream
+            )
+            group_ids = torch.empty((query_rows, BUDGET), dtype=torch.int32, device=query.device)
+            dist.all_gather_into_tensor(group_ids, local_ids.contiguous(), group=tp.device_group)
+            last_visible = first_visible + query_rows - 16
+            used_k = (last_visible - 1) // RATIO
+            return merge_group_rows(group_ids, used_k, offsets, tail, RATIO, consume_groups=True)
+    chunks = []
+    lo = 0
+    while lo < query.shape[0]:
+        remaining = query.shape[0] - lo
+        if remaining >= 2 * WIDE_SCORE_ROWS:
+            # This range already satisfies the full-group causal mask. Reuse
+            # the wide CANN launch for short histories as well.
+            rows = remaining // WIDE_SCORE_ROWS * WIDE_SCORE_ROWS
+        elif remaining >= WIDE_SCORE_ROWS:
+            rows = WIDE_SCORE_ROWS
+        else:
+            rows = SCORE_ROWS if remaining >= SCORE_ROWS else 16
+        hi = lo + rows
+        # The right-down causal mask aligns the block's last query to its visible length.
+        visible = first_visible + hi - 16
+        groups, used_k, offsets = _score_chunk(query_bf16[lo:hi], weights[lo:hi], pool_bf16, visible, stream)
+        chunks.append(groups)
+        lo = hi
+    # Each legal ID is smaller than its chunk's used_k, hence also smaller than the last used_k.
+    group_ids = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+    return merge_group_rows(group_ids, used_k, offsets, tail, RATIO, consume_groups=True)
+
+
+def select(query, weights, pool_bf16, visible_len, *, tail):
+    group_ids, used_k, offsets = _score_chunk(
+        query.to(torch.bfloat16).contiguous(),
+        weights,
+        pool_bf16,
+        visible_len,
+        torch.npu.current_stream(query.device),
+    )
+    return merge_group_rows(group_ids, used_k, offsets, tail, RATIO, consume_groups=True)

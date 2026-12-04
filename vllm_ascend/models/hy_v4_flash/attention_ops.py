@@ -16,8 +16,8 @@ from .cache import gather_c8_qk as gather_c8_qk
 from .cache import gather_c8_rows as gather_c8_rows
 from .cache import write_c8_rows as write_c8_rows
 from .config import uses_decode_fusions as uses_decode_fusions
-from .indexer import copy_pool_keys as copy_pool_keys
-from .indexer import encode_indexpool_fp8 as encode_indexpool_fp8
+from .indexpool_ops import copy_pool_keys as copy_pool_keys
+from .indexpool_ops import encode_indexpool_fp8 as encode_indexpool_fp8
 
 ACL_FORMAT_ND = 2
 BF16_QUERY_PROJECTION_LAYER = 1

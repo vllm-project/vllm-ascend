@@ -13,7 +13,7 @@ from vllm_ascend.models.hy_v4_flash import attention_backend
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
 from vllm_ascend.models.hy_v4_flash.attention_ops import gate_dynamic_mx_quant
 from vllm_ascend.models.hy_v4_flash.ihc import _parallel_precise_mean, fused_ihc_pre_tail
-from vllm_ascend.models.hy_v4_flash.indexer import copy_pool_keys, refresh_pages, select_pages, write_pages
+from vllm_ascend.models.hy_v4_flash.indexpool_ops import copy_pool_keys, refresh_pages, select_pages, write_pages
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 

@@ -14,8 +14,7 @@ from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention, F
 from vllm_ascend.models.hy_v4_flash.attention_ops import mla_attention_probs, window_candidates
 from vllm_ascend.models.hy_v4_flash.dfly_speculator import build_reuse_indices
 from vllm_ascend.models.hy_v4_flash.engram import decode_e4m3fn, hash_ngrams
-from vllm_ascend.models.hy_v4_flash.index_pool import indexpool_fp8
-from vllm_ascend.models.hy_v4_flash.indexer import sparse_candidates
+from vllm_ascend.models.hy_v4_flash.indexpool_ops import indexpool_fp8, sparse_candidates
 from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
 
 
