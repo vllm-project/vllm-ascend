@@ -189,7 +189,7 @@ def test_replay_padding_contract(manager, monkeypatch, modern, expected):
         return config.padding_logics.get(key, pad_cumulative if key == "cu_seqlens" else manager._copy_padded_buffer)
 
     # Exercise both API contracts on every vLLM lane, with fixed expected values.
-    monkeypatch.setattr(acl, "_ENCODER_SUPPORTS_PADDING_LOGIC", modern)
+    monkeypatch.setattr(acl, "vllm_version_is", lambda version: version == "0.34.0" and not modern)
     monkeypatch.setattr(manager, "_get_padding_logic", get_padding_logic, raising=False)
     manager.model.prepare_encoder_cudagraph_capture_inputs.side_effect = with_lengths
     large, _ = capture_pair(manager)

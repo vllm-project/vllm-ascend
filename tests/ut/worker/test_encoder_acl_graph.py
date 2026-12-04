@@ -290,10 +290,6 @@ def test_capture_budget_graph_npu(token_budget, max_frames_per_batch, expected_m
     )
 
 
-@pytest.mark.skipif(
-    not encoder_acl_graph._ENCODER_SUPPORTS_CAPTURE_AXES,
-    reason="This vLLM version does not support encoder capture axes",
-)
 def test_capture_budget_graph_with_axis_keys():
     mgr, model = _make_manager()
     set_encoder_graph_params({"default": [128]})
