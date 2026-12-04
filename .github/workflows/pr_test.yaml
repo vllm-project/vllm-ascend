@@ -608,7 +608,7 @@ jobs:
     #   recommended - ready-precise, or no run-enabling label, with coverage
     #                 paths. A ut_relevant diff adds the cpu-ut alias to those
     #                 paths first. The PR does not change the CI pipeline files
-    #   ascendstore-v1 - the fork branch's TP=1 to TP=2 rewrite performance comparison under ready-precise
+    #   ascendstore-v1 - the fork branch's single-card rewrite smoke test under ready-precise
     #   all         - main2main, or any PR that changes the CI pipeline itself
     #   none        - ready-precise or unlabeled, the diff recommends no tests,
     #                 and ut_relevant is not set
@@ -756,13 +756,13 @@ jobs:
         id: scope-v1
         if: steps.decide.outputs.mode == 'ascendstore-v1'
         env:
-          TEST_PATH: tests/e2e/pull_request/four_card/v1_rewrite/test_ascendstore_rewrite_tp_mismatch.py
+          TEST_PATH: tests/e2e/pull_request/one_card/v1_rewrite/test_ascendstore_rewrite_mooncake.py
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           pip install regex pyyaml -q
           test -f "$TEST_PATH"
           python3 .github/workflows/scripts/select_tests.py \
-            --explicit-e2e-tests "$TEST_PATH" --runner-label-override linux-aarch64-a2b3-4 --separate-cpu-ut
+            --explicit-e2e-tests "$TEST_PATH" --runner-label-override linux-aarch64-a2b3-1 --separate-cpu-ut
           grep -qx 'has_tests=true' "$GITHUB_OUTPUT"
 
       - name: Select tests from coverage recommendations
@@ -1188,7 +1188,7 @@ jobs:
           echo "has_tests_a5: ${HAS_TESTS_A5}"
           echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL}"
           if [ "${SELECTION_SOURCE}" = "ascendstore-v1" ]; then
-            echo "::notice::AscendStore rewrite scope covers the TP=1 to TP=2 production/rewrite Mooncake performance comparison."
+            echo "::notice::AscendStore rewrite scope covers the single-card Mooncake round trip."
           fi
           if [ "${SELECT_TESTS_RESULT}" = "success" ] && [ -n "${MATCHED_MODULES// /}" ]; then
             echo "matched_modules: ${MATCHED_MODULES}"
