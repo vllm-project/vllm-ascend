@@ -19,6 +19,7 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 from . import attention_ops as triton_ops
+from . import compressed_indexer
 from .attention_metadata import FlashAttentionMetadata, flash_request_fields
 from .attention_ops import (
     BATCH_VERIFY_MAX_QUERIES,
@@ -43,7 +44,7 @@ from .cache import (
     supports_c8_qk_heads,
     supports_paged_cache_copy,
 )
-from .indexer import INDEX_DIM, select_pool_candidates, sparse_candidates, write_pool_scores
+from .indexpool_ops import INDEX_DIM, select_pool_candidates, sparse_candidates, write_pool_scores
 
 logger = init_logger_ascend(__name__)
 
@@ -152,7 +153,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
         if layer.decode_index_pages is not None:
-            from .indexer import refresh_pages
+            from .indexpool_ops import refresh_pages
 
             for request, length in enumerate(meta.seq_lens):
                 if meta.query_start_loc[request + 1] > meta.query_start_loc[request]:
@@ -193,7 +194,7 @@ def _select_sparse_prefill_fallback(
         score_pool = fallback_pool[:groups]
     select_candidates = sparse_candidates
     if use_cann_sparse:
-        from .indexer_prefill import select_partial_prefill_pool
+        from .indexpool_ops import select_partial_prefill_pool
 
         select_candidates = select_partial_prefill_pool
     if use_cann_sparse or can_store_bf16:
@@ -491,7 +492,7 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
             layer.fuse_prefill_causal_prefix and is_prefill and snapshot is None and query.device.type == "npu"
         )
         if early_fusion and use_cann_sparse:
-            from .indexer_prefill import build_full_recall_rows
+            from .indexpool_ops import build_full_recall_rows
 
             history_budget = layer.indexer.budget
             ratio = layer.indexer.ratio
@@ -569,7 +570,7 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
                             pool = layer.indexer.encode_keys(raw_keys[:end], key_pos[..., :end])
                         cached_groups = groups
                     q_index, w_index = index_query[lo:hi], index_weight[lo:hi]
-                    if use_cann_sparse and layer.li_prefill.eligible(
+                    if use_cann_sparse and compressed_indexer.eligible(
                         q_index,
                         w_index,
                         pool,
@@ -584,16 +585,18 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
                             li_tail = reuse_prefill_metadata(
                                 hidden.device,
                                 ("li_tail", first_position, end_position),
-                                lambda prefill_logical=prefill_logical: layer.li_prefill.prepare_tail(prefill_logical),
+                                lambda prefill_logical=prefill_logical: compressed_indexer.prepare_tail(
+                                    prefill_logical
+                                ),
                             )
                         # Full Prefill chunks share the same key pool. Only their causal lengths vary.
                         rows = min(
-                            layer.li_prefill.BATCH_ROWS,
+                            compressed_indexer.BATCH_ROWS,
                             (loop_stop - lo) // chunk * chunk,
                         )
                         if rows > chunk:
                             end = lo + rows
-                            selected = layer.li_prefill.select_many(
+                            selected = compressed_indexer.select_many(
                                 index_query[lo:end],
                                 index_weight[lo:end],
                                 li_cache,
@@ -604,7 +607,7 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
                             prefill_c8_v2_rows.append(selected)
                             processed_until = end
                             continue
-                        selected = layer.li_prefill.select(
+                        selected = compressed_indexer.select(
                             q_index,
                             w_index,
                             li_cache,
@@ -1005,7 +1008,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     scores[request],
                 )
         if layer.decode_index_pages is not None:
-            from .indexer import select_pages
+            from .indexpool_ops import select_pages
 
             parts = []
             for requests in _request_tiles(batch_size):
@@ -1172,7 +1175,7 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
     layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end)
     if layer.decode_index_pages is not None:
-        from .indexer import write_pages
+        from .indexpool_ops import write_pages
 
         write_pages(keys, layer.decode_index_pages, table, first, end, block_size)
 

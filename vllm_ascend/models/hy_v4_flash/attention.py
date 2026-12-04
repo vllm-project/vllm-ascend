@@ -64,9 +64,9 @@ from .attention_ops import (
     uses_decode_fusions,
 )
 from .cache import cache_slots, gather_paged_field, supports_paged_cache_copy, write_packed_cache_rows
+from .compressed_indexer import FlashIndexPool as FlashIndexPool
 from .config import PACKED_CACHE_FORMAT, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
-from .index_pool import FlashIndexPool as FlashIndexPool
-from .indexer import INDEX_DIM
+from .indexpool_ops import INDEX_DIM
 
 logger = init_logger_ascend(__name__)
 
@@ -89,10 +89,9 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.decode_index_pages = None
         self.ops = triton_ops
         if self.use_cann_prefill:
-            from . import indexer, prefill_ops
+            from . import prefill_ops
 
             self.ops = prefill_ops
-            self.li_prefill = indexer
         self.layer_name = f"{prefix}.attn"
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.window = config.sliding_window
@@ -566,7 +565,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 and keys.shape == (num_tokens, INDEX_DIM)
                 and 512 <= num_tokens <= 4096
             ):
-                from .indexer_prefill import token_key_norm_inverse
+                from .indexpool_ops import token_key_norm_inverse
 
                 index_norm = (norm.weight, token_key_norm_inverse(keys, norm.eps))
             else:
@@ -651,7 +650,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and self.use_fp8_cache
             and 0 <= first_token < end_token <= table.numel() * block_size
         ):
-            from .indexer_prefill import read_index_history
+            from .cache import read_index_history
 
             if supports_paged_cache_copy(cache, table, block_size):
                 return read_index_history(
@@ -718,7 +717,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             assemble = False
 
         if assemble:
-            from .indexer_prefill import assemble_index_pool_groups
+            from .cache import assemble_index_pool_groups
 
             raw, group_map, history_positions = assemble_index_pool_groups(
                 cache,

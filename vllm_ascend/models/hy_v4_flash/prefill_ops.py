@@ -22,10 +22,12 @@ from .attention_ops import (
     window_indices,
 )
 from .attention_ops import build_mla_logits as _build_window_logits
+from .cache import copy_prefill_pool_keys as copy_pool_keys
 from .cache import gather_c8_rows_torch as gather_c8_rows
 from .cache import gather_prefill_c8_qk as gather_c8_qk
+from .cache import read_prefill_pool
 from .cache import write_prefill_c8_rows as write_c8_rows
-from .indexer_prefill import copy_pool_keys, encode_indexpool_fp8, read_prefill_pool
+from .indexpool_ops import encode_prefill_pool_fp8 as encode_indexpool_fp8
 
 __all__ = [
     "attend_c8_v2",

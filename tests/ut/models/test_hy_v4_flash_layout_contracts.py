@@ -227,7 +227,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 
 @pytest.mark.parametrize("batch", [1, 3, 8, 9, 16, 17, 32, 64, 128])
 def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch):
-    from vllm_ascend.models.hy_v4_flash import indexer
+    from vllm_ascend.models.hy_v4_flash import indexpool_ops
 
     queries = 6
     rows = torch.arange(batch * queries).view(-1, 1)
@@ -265,7 +265,7 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
     )
     monkeypatch.setattr(attention_backend, "_update_decode_pool", lambda *args: None)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
-    monkeypatch.setattr(indexer, "select_pages", select)
+    monkeypatch.setattr(indexpool_ops, "select_pages", select)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
