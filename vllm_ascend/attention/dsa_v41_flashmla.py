@@ -278,7 +278,10 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 metadata.swa.num_prefills == 0 and metadata.swa.num_decodes >= requests
             ):
                 values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
-                output[:num_tokens] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+                projected = output[:num_tokens]
+                try_project = getattr(self, "_try_project_output", None)
+                if try_project is None or not try_project(projector, values, projected, packed_scale=scale):
+                    projected.copy_(projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1)))
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)
             output[num_tokens:].zero_()
