@@ -382,10 +382,13 @@ class AscendMoEScheme(ABC):
         if dynamic_scale is None:
             # When hidden_states haven't been quanted, we need to quant hidden_states.
             if use_mxfp_quant:
+                scale_alg = getattr(self, "_dynamic_mx_quant_scale_alg", None)
+                if scale_alg is None:
+                    scale_alg = get_dynamic_mx_quant_scale_alg(dst_type=self.act_quant_type)
                 hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
                     hidden_states,
                     dst_type=self.act_quant_type,
-                    scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=self.act_quant_type),
+                    scale_alg=scale_alg,
                 )
                 return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
             return torch_npu.npu_dynamic_quant(hidden_states, dst_type=self.act_quant_type)

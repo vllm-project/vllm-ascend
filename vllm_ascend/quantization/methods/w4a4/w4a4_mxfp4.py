@@ -98,6 +98,9 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(
+            vllm_config, dst_type=torch_npu.float4_e2m1fn_x2
+        )
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         weight_name = "weight_packed" if _use_compressed_tensors_mxfp4_weight_names() else "weight"
@@ -119,7 +122,7 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
             x,
             dst_type=torch_npu.float4_e2m1fn_x2,
             round_mode="round",
-            scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2),
+            scale_alg=self.dynamic_mx_quant_scale_alg,
         )
 
     def prepare_input_for_overlap(
@@ -233,6 +236,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(
+            vllm_config, dst_type=torch_npu.float4_e2m1fn_x2
+        )
 
     @staticmethod
     def get_weight(
@@ -455,7 +461,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
             hidden_states,
             dst_type=torch_npu.float4_e2m1fn_x2,
-            scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2),
+            scale_alg=self._dynamic_mx_quant_scale_alg,
         )
         return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 

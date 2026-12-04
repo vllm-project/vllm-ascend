@@ -82,6 +82,10 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type: torch.dtype | int
 
         vllm_config = get_current_vllm_config()
         if vllm_config is None:
+            logger.warning_once(
+                "Current vllm_config is unavailable when resolving dynamic_mx_quant scale_alg; "
+                "falling back to DynamicMXQuantScaleAlg.MAX_EXPONENT (0)."
+            )
             return DynamicMXQuantScaleAlg.MAX_EXPONENT
 
     model_config = vllm_config.model_config

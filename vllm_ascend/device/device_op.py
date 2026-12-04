@@ -430,7 +430,7 @@ class BaseDeviceAdaptor:
         hidden_states: torch.Tensor,
         dynamic_scale: torch.Tensor | None = None,
         *,
-        act_quant_type=torch.float8_e4m3fn,
+        act_quant_type: torch.dtype | int = torch.float8_e4m3fn,
         use_mxfp_quant: bool = False,
     ):
         if use_mxfp_quant:
@@ -1338,7 +1338,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         hidden_states: torch.Tensor,
         dynamic_scale: torch.Tensor | None = None,
         *,
-        act_quant_type=torch.float8_e4m3fn,
+        act_quant_type: torch.dtype | int = torch.float8_e4m3fn,
         use_mxfp_quant: bool = False,
     ):
         if not use_mxfp_quant:

@@ -126,12 +126,17 @@ class TestAscendW4A4MXFP4LinearMethod(TestBase):
         torch.testing.assert_close(padded_x[:, :16], torch.zeros(2, 16))
         torch.testing.assert_close(padded_x[:, 16:], x)
 
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_dynamic_mx_quant_scale_alg", return_value=2)
     @patch("torch_npu.npu_dynamic_mx_quant", return_value=(torch.empty(2, 64), torch.empty(2, 4)))
-    def test_quantize_input_forwards_fp4_scale_alg(self, mock_mx_quant, mock_scale_alg):
+    def test_quantize_input_forwards_fp4_scale_alg(self, mock_mx_quant, mock_scale_alg, mock_profile, mock_vllm):
+        mock_vllm.return_value = create_mock_vllm_config()
+        mock_profile.return_value.supports_weight_format.return_value = True
+        scheme = AscendW4A4MXFP4DynamicLinearMethod()
         layer = MagicMock(mxfp4_tp_padding=(0, 0))
-        self.scheme._quantize_input(layer, torch.randn(2, 128))
-        mock_scale_alg.assert_called_once_with(dst_type=torch_npu.float4_e2m1fn_x2)
+        scheme._quantize_input(layer, torch.randn(2, 128))
+        mock_scale_alg.assert_called_once_with(mock_vllm.return_value, dst_type=torch_npu.float4_e2m1fn_x2)
         self.assertEqual(mock_mx_quant.call_args.kwargs["scale_alg"], 2)
 
 
@@ -443,21 +448,24 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
             with self.subTest(fused=fused):
                 self._run_gmm1_keeps_dispatch_quantized_input_until_operator(fused)
 
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_dynamic_mx_quant_scale_alg", return_value=2)
-    @patch("vllm_ascend.quantization.methods.base.get_dynamic_mx_quant_scale_alg", return_value=2)
     @patch("torch_npu.npu_dynamic_mx_quant")
-    def test_moe_quant_paths_forward_fp4_scale_alg(self, mock_mx_quant, mock_base_alg, mock_w4a4_alg):
+    def test_moe_quant_paths_forward_fp4_scale_alg(self, mock_mx_quant, mock_w4a4_alg, mock_profile, mock_vllm):
+        mock_vllm.return_value = create_mock_vllm_config()
+        mock_profile.return_value.supports_weight_format.return_value = True
+        scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
         mock_mx_quant.return_value = (
             torch.empty(4, self.hidden_size // 2, dtype=torch.uint8),
             torch.empty(4, self.hidden_size // 32, dtype=torch.uint8),
         )
         hidden_states = torch.randn(4, self.hidden_size, dtype=torch.bfloat16)
 
-        self.scheme._quant_hidden_states(hidden_states, dynamic_scale=None)
-        mock_base_alg.assert_called_once_with(dst_type=torch_npu.float4_e2m1fn_x2)
+        scheme._quant_hidden_states(hidden_states, dynamic_scale=None)
+        mock_w4a4_alg.assert_called_once_with(mock_vllm.return_value, dst_type=torch_npu.float4_e2m1fn_x2)
         self.assertEqual(mock_mx_quant.call_args.kwargs["scale_alg"], 2)
 
         mock_mx_quant.reset_mock()
-        self.scheme.apply_act_quant(MagicMock(), hidden_states)
-        mock_w4a4_alg.assert_called_once_with(dst_type=torch_npu.float4_e2m1fn_x2)
+        scheme.apply_act_quant(MagicMock(), hidden_states)
         self.assertEqual(mock_mx_quant.call_args.kwargs["scale_alg"], 2)
