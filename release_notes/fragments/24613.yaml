@@ -1,0 +1,6 @@
+pr: 24613
+entries:
+  - category: bugfix
+    text: >-
+      Fixed cancelled HiSparse KV imports scheduling GPU restores into landing
+      blocks that were never filled, which could corrupt later copy indexing.
