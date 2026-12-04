@@ -28,6 +28,14 @@ class _Tensor:
     def data_ptr(self):
         return self._address
 
+    def stride(self):
+        strides = []
+        stride_so_far = 1
+        for dim in reversed(self.shape):
+            strides.insert(0, stride_so_far)
+            stride_so_far *= dim
+        return tuple(strides)
+
     def untyped_storage(self):
         return SimpleNamespace(data_ptr=self.data_ptr, nbytes=lambda: self.nbytes)
 
