@@ -1454,9 +1454,14 @@
 #    How:
 #       Install the INT8 MMRS op on supported output projections and skip the
 #       external RS on both fused and fallback paths, retaining the SP layout.
+#       An independent INT8 AGMM switch installs a column op only on full-
+#       attention QKV, skipping the external AG on fused and fallback paths.
+#       Trim QKV padding before RoPE; FFN and GDN retain plain input AG.
 #    Related PR (if no, explain why):
 #       No upstream PR; this adapts the Ascend-only INT8 MMRS operator.
 #    Future Plan:
 #       Move the communication ownership into an upstream row-linear SP hook
 #       once available, then remove the model-specific installation logic.
+#       Do the same for column-linear SP input hooks (AG wiring follows
+#       vllm-ascend PR #21715, extended for dynamic W8A8).
 #

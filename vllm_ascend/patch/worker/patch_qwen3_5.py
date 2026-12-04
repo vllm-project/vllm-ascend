@@ -45,6 +45,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
+from vllm_ascend.ops.agmm import SequenceParallelW8A8AllGatherMMOp
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 from vllm_ascend.ops.mmrs import SequenceParallelW8A8MMReduceScatterOp
 
@@ -135,6 +136,8 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor, output: torch.Tensor = None):
         qkv, _ = self.qkv_proj(hidden_states)
+        if isinstance(getattr(self.qkv_proj, "custom_op", None), SequenceParallelW8A8AllGatherMMOp):
+            qkv = qkv[: positions.shape[-1]]
         if _uses_multimodal_rope(self):
             # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
             if positions.ndim == 1:
@@ -238,7 +241,11 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             # Attention (full and GDN) needs the full token sequence; the
             # sequence-parallel output projection above it leaves partial
             # sums that the reduce-scatter below completes on the shard.
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            qkv_owns_ag = self.layer_type == "full_attention" and isinstance(
+                getattr(self.self_attn.qkv_proj, "custom_op", None), SequenceParallelW8A8AllGatherMMOp
+            )
+            if not qkv_owns_ag:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states=hidden_states)
@@ -312,6 +319,38 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     if not isinstance(self.mlp, Qwen3NextSparseMoeBlock):
         self.mlp.down_proj.reduce_results = False
     _install_dense_w8a8_mmrs(self, vllm_config, prefix)
+    _install_dense_w8a8_agmm(self, vllm_config, prefix)
+
+
+def _install_dense_w8a8_agmm(layer, vllm_config: VllmConfig, prefix: str) -> None:
+    """Full-attention QKV owns AG independently of output RS projections.
+
+    Follows PR #21715's SP layout. Remove this wiring when upstream exposes
+    an input-projection communication hook. FFN and GDN retain plain input AG.
+    """
+    if layer.layer_type != "full_attention":
+        return
+    if not get_ascend_config().ascend_compilation_config.fuse_quantized_all_gather_mm:
+        return
+    if not get_current_hardware_profile().supports(HardwareCapability.ALL_GATHER_MM_INT8):
+        return
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return
+    parallel_config = vllm_config.parallel_config
+    if (
+        getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel_config, "decode_context_parallel_size", 1) != 1
+    ):
+        return
+    projection = layer.self_attn.qkv_proj
+    if (
+        getattr(projection, "custom_op", None) is not None
+        or getattr(projection, "gather_output", False)
+        or getattr(projection, "disable_tp", False)
+    ):
+        return
+    if SequenceParallelW8A8AllGatherMMOp.supports_quant_method(getattr(projection, "quant_method", None)):
+        projection.custom_op = SequenceParallelW8A8AllGatherMMOp(projection, f"{prefix}.self_attn.attn")
 
 
 def _install_dense_w8a8_mmrs(layer, vllm_config: VllmConfig, prefix: str) -> None:

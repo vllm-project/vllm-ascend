@@ -163,6 +163,20 @@ TP sizes 2, 4, and 8 are supported. LoRA, context parallelism, layer scaling,
 static W8A8, and other quantization schemes retain the existing path. A
 torch_npu build exposing the INT8 MMRS scale arguments is required.
 
+The independent switch
+`additional_config.ascend_compilation_config.fuse_quantized_all_gather_mm`
+defaults to `false` and enables INT8 AllGather+Matmul only for full-attention
+`qkv_proj` on the same pure-prefill TP=2/4/8 A2/A3 SP
+layout. Activations are quantized on the local token shard; the AIV operator
+gathers those INT8 rows and their per-token scales before multiplying by
+the rank-local column weight. Both fusion and fallback return the padded
+full-token layout. Attention trims padding after QKV projection. FFN gate/up
+and GDN input projections keep plain AllGather; FFN down can still use MMRS.
+AG and RS ownership are independent, so this switch works with or without
+quantized MMRS. This path follows the existing W8A8 MMRS prefill
+policy and does not establish FULL ACLGraph support or a throughput gain.
+See the [AGMM validation guide](qwen38_w8a8_agmm.md) for commands and limits.
+
 See the [Qwen3.8 W8A8 MMRS runbook](qwen38_w8a8_mmrs.md) for configuration,
 correctness tests, and the hardware validation status. Throughput gains must
 be measured on the target workload.

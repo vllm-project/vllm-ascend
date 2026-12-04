@@ -83,8 +83,9 @@ def test_qwen3_8_27b_dense_sequence_parallel_tp2_graph(monkeypatch) -> None:
 
 @wait_until_npu_memory_free(0.7)
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "decode-graph"])
-def test_qwen3_8_27b_w8a8_mmrs_tp2(monkeypatch, enforce_eager) -> None:
-    """Compare real W8A8 SP+MMRS prefill and decode against unfused eager."""
+@pytest.mark.parametrize("fusion", ["mmrs", "agmm", "agmm-mmrs"])
+def test_qwen3_8_27b_w8a8_projection_fusion_tp2(monkeypatch, enforce_eager, fusion) -> None:
+    """Compare QKV-only W8A8 AGMM and output MMRS against unfused eager."""
     monkeypatch.delenv("HCCL_OP_EXPANSION_MODE", raising=False)
     compare_logprobs(
         runner_kwargs={
@@ -94,7 +95,10 @@ def test_qwen3_8_27b_w8a8_mmrs_tp2(monkeypatch, enforce_eager) -> None:
             "enforce_eager": enforce_eager,
             "additional_config": {
                 "enable_flashcomm1": True,
-                "ascend_compilation_config": {"fuse_quantized_mm_reduce_scatter": True},
+                "ascend_compilation_config": {
+                    "fuse_quantized_mm_reduce_scatter": "mmrs" in fusion,
+                    "fuse_quantized_all_gather_mm": "agmm" in fusion,
+                },
             },
             "compilation_config": {
                 "cudagraph_capture_sizes": [4],

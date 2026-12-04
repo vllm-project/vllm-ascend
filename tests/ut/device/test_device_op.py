@@ -59,6 +59,34 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         op.assert_not_called()
 
 
+def test_quantized_all_gather_mm_preserves_native_outputs_and_aiv_arguments():
+    x, weight = torch.ones(2, 256, dtype=torch.int8), torch.ones(256, 32, dtype=torch.int8)
+    token_scale, weight_scale = torch.ones(2, 1), torch.ones(1, 32)
+    outputs = torch.empty(4, 32), torch.empty(4, 256, dtype=torch.int8)
+    with mock.patch("torch_npu.npu_all_gather_base_mm", create=True, return_value=outputs) as op:
+        actual = BaseDeviceAdaptor.npu_all_gather_base_mm(
+            x,
+            weight,
+            "tp",
+            2,
+            x1_scale=token_scale,
+            x2_scale=weight_scale,
+            output_dtype=torch.bfloat16,
+        )
+    assert actual is outputs
+    op.assert_called_once_with(
+        x,
+        weight,
+        "tp",
+        2,
+        x1_scale=token_scale,
+        x2_scale=weight_scale,
+        output_dtype=torch.bfloat16,
+        gather_output=True,
+        comm_mode="aiv",
+    )
+
+
 def test_deepseek_v41_backend_is_device_routed():
     assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops() is None
     with mock.patch.dict("sys.modules", {"vllm_ascend.vllm_ascend_C": mock.Mock()}):

@@ -1535,6 +1535,9 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         cfg = AscendCompilationConfig(enable_npugraph_ex="false", fuse_quantized_mm_reduce_scatter="false")
         self.assertFalse(cfg.enable_npugraph_ex)
         self.assertFalse(cfg.fuse_quantized_mm_reduce_scatter)
+        self.assertFalse(cfg.fuse_quantized_all_gather_mm)
+        self.assertTrue(AscendCompilationConfig(fuse_quantized_all_gather_mm="true").fuse_quantized_all_gather_mm)
+        self.assertFalse(AscendCompilationConfig(fuse_quantized_all_gather_mm="false").fuse_quantized_all_gather_mm)
         self.assertTrue(
             AscendCompilationConfig(fuse_quantized_mm_reduce_scatter="true").fuse_quantized_mm_reduce_scatter
         )
