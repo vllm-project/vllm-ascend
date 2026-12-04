@@ -1066,9 +1066,11 @@ def test_sfa_q_projection_across_packed_token_limit():
 
     x = torch.zeros(65536, 8, dtype=torch.bfloat16)
     x[-2:] = torch.arange(16).view(2, 8)
-    with patch(
-        "vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", side_effect=fused, create=True
-    ) as op:
+    with (
+        patch("vllm_ascend.attention.sfa_v1.envs_vllm", create=True) as envs,
+        patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", side_effect=fused, create=True) as op,
+    ):
+        envs.VLLM_BATCH_INVARIANT = True
         # The last two rows straddle the split when packed together.
         solo, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, x[-2:])
         packed, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, x)
@@ -1077,6 +1079,13 @@ def test_sfa_q_projection_across_packed_token_limit():
         empty, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, x[:0])
         assert empty.shape == (0, 2, 3)
         assert [call.args[0].shape[0] for call in op.call_args_list] == [2, 65535, 1]
+
+        envs.VLLM_BATCH_INVARIANT = False
+        op.reset_mock()
+        with patch("torch.bmm", wraps=torch.bmm) as bmm:
+            AscendSFAImpl._q_proj_and_k_up_proj(impl, x)
+            bmm.assert_called_once()
+            op.assert_not_called()
 
 
 class TestAscendSFAImpl(TestBase):
