@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -55,7 +56,9 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
 
 
 @torch.inference_mode(False)
-def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
+def prepare_hisparse_workspaces(
+    forward_context: dict[str, Any], *, device_resolver_host_rows: int | None = None
+) -> None:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
@@ -81,6 +84,36 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
             group._ascend_profiled_resolver = workspace
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
+        if (
+            device_resolver_host_rows is not None
+            and runtime is group.leader
+            and runtime.device.type == "npu"
+            and runtime.kv_dtype == torch.int8
+            and not hasattr(group, "_ascend_profiled_device_resolver")
+        ):
+            from vllm_ascend.hisparse.device_resolver import (
+                DEVICE_RESOLVER_HOT_SIZE,
+                DEVICE_RESOLVER_MAX_HOST_ROWS,
+                DEVICE_RESOLVER_TOPK,
+                DeviceResolverWorkspace,
+            )
+
+            if (
+                workspace.hot_size == DEVICE_RESOLVER_HOT_SIZE
+                and workspace.max_topk == DEVICE_RESOLVER_TOPK
+                and 0 < device_resolver_host_rows < DEVICE_RESOLVER_MAX_HOST_ROWS
+            ):
+                if not hasattr(workspace.native, "hisparse_device_resolve_a3"):
+                    raise RuntimeError("Rebuild vLLM Ascend with the A3 device resolver")
+                group._ascend_profiled_device_resolver = current_workspace_manager().get_persistent_resource(
+                    ("ascend_hisparse_device_resolver", object()),
+                    partial(
+                        DeviceResolverWorkspace,
+                        group.device_global_indices,
+                        device_resolver_host_rows,
+                        workspace.max_rows,
+                    ),
+                )
 
 
 class AscendHiSparseBackend(HiSparseBackend):
@@ -179,13 +212,22 @@ class AscendHiSparseBackend(HiSparseBackend):
             assert attention_lengths is not None
             attention_lengths[1].fill_(attention_view.shape[0])
         cpu_lru = False
+        device_resolver = None
         if runtime is group.leader and runtime.device.type == "npu":
             from vllm_ascend.ascend_config import get_ascend_config
             from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-            cpu_lru = get_ascend_config().enable_hisparse_cpu_lru
+            config = get_ascend_config()
+            cpu_lru = config.enable_hisparse_cpu_lru
             if cpu_lru and (get_ascend_device_type() != AscendDeviceType.A3 or runtime.kv_dtype != torch.int8):
                 raise ValueError("HiSparse CPU LRU requires Ascend A3 INT8 KV")
+            if config.enable_hisparse_device_resolver:
+                if get_ascend_device_type() != AscendDeviceType.A3:
+                    raise ValueError("HiSparse device resolver requires Ascend A3")
+                device_resolver = getattr(group, "_ascend_profiled_device_resolver", None)
+                if device_resolver is not None and device_resolver.host_rows != runtime.host_cache.size(0):
+                    logger.warning_once("HiSparse Host geometry differs from the profiled device resolver capacity.")
+                    device_resolver = None
         ops = HiSparseNPUOps(
             mapping,
             workspace,
@@ -193,6 +235,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
             cpu_lru=cpu_lru,
+            device_resolver=device_resolver,
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops

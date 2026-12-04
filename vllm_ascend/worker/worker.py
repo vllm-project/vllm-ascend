@@ -748,7 +748,19 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
 
-            prepare_hisparse_workspaces(self.vllm_config.compilation_config.static_forward_context)
+            device_resolver_host_rows = None
+            if get_ascend_config().enable_hisparse_device_resolver:
+                from vllm.v1.hisparse.layout import create_hisparse_layout, get_hisparse_host_pool_bytes
+
+                groups = get_kv_cache_groups(self.vllm_config, self.get_kv_cache_spec())
+                layout = create_hisparse_layout(
+                    self.vllm_config, groups, get_hisparse_host_pool_bytes(self.vllm_config)
+                )
+                device_resolver_host_rows = layout.host_num_blocks * layout.source_group.kv_cache_spec.block_size
+            prepare_hisparse_workspaces(
+                self.vllm_config.compilation_config.static_forward_context,
+                device_resolver_host_rows=device_resolver_host_rows,
+            )
 
         randomize_inputs = envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS and self.parallel_config.data_parallel_size > 1
 

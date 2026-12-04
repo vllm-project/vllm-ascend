@@ -107,5 +107,6 @@ class AscendHiSparseCacheHandle:
                 cache.view.block_size,
                 num_valid_rows,
                 overlap_plan=plan,
+                compact_attention_only=True,
             )
         return physical, plan, ops.overlap_host_cache

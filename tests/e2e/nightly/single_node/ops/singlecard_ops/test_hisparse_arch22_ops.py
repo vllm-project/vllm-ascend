@@ -48,6 +48,94 @@ def mapped_host_allocator(_require_arch22):
     return allocate_mapped_host
 
 
+@pytest.mark.parametrize("queries", [1, 4])
+def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("requires the Ascend A3 device resolver")
+    ops = torch.ops._C_ascend
+    assert hasattr(ops, "hisparse_device_resolve_a3"), "rebuild the A3 extension"
+    from vllm_ascend.hisparse.device_resolver import DeviceResolverWorkspace
+
+    request_count, topk, hot = 4, 2048, 10240
+    rows = request_count * queries
+    geometry = (8192, 128, 128, 128, 0, 560, 8192, 560 * 256)
+    device = "npu"
+    logical = torch.full((rows, topk), 128, device=device, dtype=torch.int32)
+    logical[:, 0] = 0
+    logical[:, 32] = 0
+    logical[queries - 1, 10] = 1
+    requests = torch.arange(request_count, device=device, dtype=torch.int32).repeat_interleave(queries)
+    states = torch.tensor([2, 0, 3, 1], device=device, dtype=torch.int32)
+    table = torch.arange(80, device=device, dtype=torch.int32).repeat(request_count, 1) + 32
+    source = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]], device=device, dtype=torch.int32)
+    resident = torch.tensor([[0, 10], [0, 11], [0, 12], [0, 13]], device=device, dtype=torch.int32)
+    live = torch.full((1,), rows, device=device, dtype=torch.int32)
+    tags = torch.full((request_count, hot), -1, device=device, dtype=torch.int32)
+    # A hit in the last query protects the oldest slot from earlier misses.
+    tags[2, 0] = 129
+    order = torch.arange(hot, device=device, dtype=torch.int32).to(torch.int16).repeat(request_count, 1)
+    inputs = (logical, table, requests, states, source, resident, live, tags, order)
+    expected_tags, expected_order = tags.clone(), order.clone()
+    attention = torch.empty_like(logical)
+    plan = torch.empty((rows, topk + 8), device=device, dtype=torch.int32)
+    stats = torch.zeros(2, device=device, dtype=torch.int64)
+    state = DeviceResolverWorkspace(tags, geometry[0], rows)
+
+    def reference():
+        ref_attention, ref_plan = torch.empty_like(attention), torch.empty_like(plan)
+        ref_stats = torch.zeros_like(stats)
+        errors = torch.zeros((rows, 8), device=device, dtype=torch.int32)
+        ops.hisparse_resolve_residency(
+            *inputs[:-2],
+            expected_tags,
+            expected_order,
+            torch.empty_like(attention),
+            ref_plan,
+            errors,
+            ref_attention,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ref_stats,
+            *geometry,
+            True,
+        )
+        assert torch.count_nonzero(errors[:, 0]).item() == 0
+        return ref_attention, ref_plan, ref_stats
+
+    live.zero_()
+    state.resolve(ops, inputs, attention, plan, geometry, stats)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        state.resolve(ops, inputs, attention, plan, geometry, stats)
+
+    try:
+        # Padded rows must be safe even when a scalar gather fetches a masked lane.
+        for active_requests, new_host, invalid_token in ((0, 0, 128), (2, 0, 128), (2, 1, -1), (2, 1, 128)):
+            live.fill_(active_requests * queries)
+            logical[queries, 0] = new_host
+            # The legacy fallback must install a new mapping that the next
+            # fast replay observes as Hot.
+            logical[queries, 1] = invalid_token
+            stats.zero_()
+            ref_attention, ref_plan, ref_stats = reference()
+            graph.replay()
+            for actual, expected in (
+                (attention, ref_attention),
+                (plan, ref_plan),
+                (stats, ref_stats),
+                (tags, expected_tags),
+                (order, expected_order),
+            ):
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
 def _reference_hisparse_resolve_residency(topk, requests, states, source, resident, hot_table, dgi, lru, block):
     """Compute the HiSparse resolver's expected outputs and cache state on CPU."""
     dgi = dgi.clone()

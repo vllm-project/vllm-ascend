@@ -30,6 +30,7 @@ using vllm_ascend::hisparse::kOverlapBitmapRowsPerBit;
 using vllm_ascend::hisparse::kOverlapBitmapSuffix;
 constexpr int32_t kSlotMask = 0xFFFF;
 constexpr int32_t kTile = 256;
+constexpr int32_t kLruTile = 2 * kTile * sizeof(int32_t) / sizeof(int16_t);
 constexpr int32_t kMaxResidentColumns = 1024;
 
 
@@ -447,7 +448,8 @@ public:
             return;
         }
         if (PublishResident(true)) return;
-        for (int32_t h = 0; h < hashSize; ++h) keys.SetValue(h, -1);
+        Duplicate(keys, int32_t(-1), hashSize);
+        Sync<HardEvent::V_S>();
         // Construct the entire cold union before inspecting or evicting Hot.
         // Descriptor fields are hoisted into locals: the compiler cannot
         // prove the opaque UB tensor ops do not alias the descriptor, so
@@ -478,32 +480,43 @@ public:
             return;
         }
         GlobalTensor<int32_t> globalTags;
+        GlobalTensor<int16_t> globalLru;
         globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
-        DataCopyPad(tags, globalTags[int64_t(state) * hot],
+        globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
+        const int64_t stateBase = int64_t(state) * hot;
+        DataCopyPad(tags, globalTags[stateBase],
                     DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        Sync<HardEvent::MTE2_S>();
         // LRU is oldest-first and always a permutation of the hot slots (the
         // resolver itself rebuilds it every launch, and Core keeps the same
         // invariant). One pass over the LRU list therefore both marks the
         // smallest hit slot per union entry and builds the reversed
         // evictable/hit partition, halving the hash probes per slot.
         int32_t hits = 0, evictable = 0;
-        const uint64_t lruBase = d.pointers[7];
-        for (int32_t p = 0; p < hot; ++p) {
-            int32_t slot = Read<int16_t>(lruBase, int64_t(state) * hot + p);
-            if (slot < 0 || slot >= hot) { error = -1; break; }
-            int32_t host = tags.GetValue(slot);
-            bool hit = false;
-            if (host >= 0) {
-                int32_t h = Lookup(host);
-                if (h >= 0) {
-                    hit = true;
-                    int32_t value = kHit | slot;
-                    if (values.GetValue(h) > value) values.SetValue(h, value);
+        // Reuse the output staging buffer until we publish the miss plan.
+        auto lruTile = io.ReinterpretCast<int16_t>();
+        for (int32_t base = 0; base < hot && !error; base += kLruTile) {
+            const int32_t count = hot - base < kLruTile ? hot - base : kLruTile;
+            Sync<HardEvent::S_MTE2>();
+            DataCopyPad(lruTile, globalLru[stateBase + base],
+                        DataCopyExtParams{1, uint32_t(count * sizeof(int16_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+            Sync<HardEvent::MTE2_S>();
+            for (int32_t p = 0; p < count; ++p) {
+                int32_t slot = lruTile.GetValue(p);
+                if (slot < 0 || slot >= hot) { error = -1; break; }
+                int32_t host = tags.GetValue(slot);
+                bool hit = false;
+                if (host >= 0) {
+                    int32_t h = Lookup(host);
+                    if (h >= 0) {
+                        hit = true;
+                        int32_t value = kHit | slot;
+                        if (values.GetValue(h) > value) values.SetValue(h, value);
+                    }
                 }
+                order.SetValue(hit ? hits++ : hot - 1 - evictable++, slot);
             }
-            order.SetValue(hit ? hits++ : hot - 1 - evictable++, slot);
         }
         for (int32_t h = 0; h < hashSize; ++h) {
             if (keys.GetValue(h) >= 0 && values.GetValue(h) >= 0) ++misses;

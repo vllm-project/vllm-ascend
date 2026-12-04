@@ -12,6 +12,7 @@ import math
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import triton
@@ -28,6 +29,9 @@ from vllm_ascend.ops.triton.hisparse import (
     pack_written_slot_keys,
     scatter_packed_kv_kernel,
 )
+
+if TYPE_CHECKING:
+    from vllm_ascend.hisparse.device_resolver import DeviceResolverWorkspace
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
@@ -213,12 +217,14 @@ class HiSparseNPUOps:
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
         cpu_lru: bool = False,
+        device_resolver: DeviceResolverWorkspace | None = None,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.device_resolver = device_resolver
         self.overlap_host_cache: torch.Tensor | None = None
         self.cpu_lru = None
         if cpu_lru:
@@ -265,12 +271,15 @@ class HiSparseNPUOps:
         resolved_global_indices=None,
         resident_null_block=0,
         overlap_plan=None,
+        compact_attention_only=False,
     ) -> None:
         """Resolve logical selections and prepare resident/hot-cache refill plans.
 
         Protect every selected token in a request's query-row union before
         evicting LRU slots. Update residency and output plans in place using the
         persistent workspace; host KV payloads are copied by the gather stage.
+        The fused C8 consumer opts into compact_attention_only when it does not
+        consume the raw device indices.
         """
         workspace = self.workspace
         if workspace is None:
@@ -401,15 +410,27 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
+        device_resolver = self.device_resolver
+        if (
+            device_resolver is not None
+            and arguments["compact_attention_only"]
+            and not in_hisparse_resident_target_capture()
+            and all(tensor is None for tensor in outputs[4:9])
+            and device_resolver.supports(inputs, outputs[3], plan, geometry)
+        ):
+            device_resolver.resolve(workspace.native, inputs, outputs[3], plan, geometry, outputs[-1])
+            return
         if self.cpu_lru is not None and self._use_cpu_lru.get() and not in_hisparse_resident_target_capture():
             self.cpu_lru.resolve(inputs, outputs, geometry, plan is not None)
-            return
-        workspace.native.hisparse_resolve_residency(
-            *inputs,
-            *outputs,
-            *geometry,
-            **({"emit_overlap_plan": True} if plan is not None else {}),
-        )
+        else:
+            workspace.native.hisparse_resolve_residency(
+                *inputs,
+                *outputs,
+                *geometry,
+                **({"emit_overlap_plan": True} if plan is not None else {}),
+            )
+        if device_resolver is not None:
+            device_resolver.reseed(inputs[-2])
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
