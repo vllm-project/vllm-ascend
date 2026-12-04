@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -357,6 +357,17 @@ def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
     return indices.unsqueeze(1).contiguous().int()
 
 
+def _use_deepselect_indexer(vllm_config: VllmConfig | None) -> bool:
+    if (
+        vllm_config is None
+        or getattr(getattr(vllm_config, "kernel_config", None), "sparse_indexer_topk_backend", "auto") != "deep_select"
+    ):
+        return False
+    from vllm_ascend.third_party.deepgemm_support import is_deepgemm_available_on_a5
+
+    return is_deepgemm_available_on_a5()
+
+
 class AscendDSAV41Impl:
     """V4.1 execution boundary backed by fused Ascend operators.
 
@@ -369,7 +380,7 @@ class AscendDSAV41Impl:
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
         config = get_ascend_config()
         self.multistream_dsv4_dsa_overlap = config.multistream_dsv4_dsa_overlap
-        self.enable_deepgemm_mqa_indexer = config.enable_deepgemm_mqa_indexer
+        self.use_deepselect_indexer = _use_deepselect_indexer(get_current_vllm_config_or_none())
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -654,7 +665,7 @@ class AscendDSAV41Impl:
         dense_indexer = None
         if (
             prepared_indexer is not None
-            and self.enable_deepgemm_mqa_indexer
+            and self.use_deepselect_indexer
             and prepared_indexer.quantized_query is not None
             and prepared_indexer.quantize_done is None
             and not self.role.uses_candidate_filter
@@ -728,7 +739,7 @@ class AscendDSAV41Impl:
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
         if (
-            self.enable_deepgemm_mqa_indexer
+            self.use_deepselect_indexer
             and prepared_indexer.quantized_query is not None
             and metadata.indexer is not None
             and metadata.indexer.cache.num_reqs
@@ -1842,7 +1853,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def prepare_step_metadata(self, attn_metadata, layer_names, rows, prepared_metadata_ids):
         # Target MRV2 captures this producer and its event in the same graph as
         # the consumer. Other runners keep their existing per-layer ABI.
-        if not self._device_metadata_in_graph or not get_ascend_config().enable_deepgemm_mqa_indexer:
+        if not self._device_metadata_in_graph or not _use_deepselect_indexer(self.vllm_config):
             return
         parallel = self.vllm_config.parallel_config
         if (

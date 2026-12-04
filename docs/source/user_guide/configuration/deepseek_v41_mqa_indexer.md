@@ -1,6 +1,9 @@
 # DeepSeek V4.1 MQA indexer on Ascend 950
 
-The `enable_deepgemm_mqa_indexer` switch is default-off. The indexer uses the
+Select `--sparse-indexer-topk-backend deep_select` on an
+Ascend 950 worker with exactly 32 Cube cores. The default `auto` and other
+backends retain the existing Ascend indexer. `VLLM_USE_DEEP_GEMM=0` disables
+the combined MQA path. The indexer uses the
 A5 DeepGEMM-Ascend wheel integration from
 [#24151](https://github.com/vllm-project/vllm-ascend/pull/24151) for paged scoring
 and DeepSelect for Top-K. C1 also needs three candidate-block kernels from
