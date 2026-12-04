@@ -48,6 +48,7 @@ from vllm_ascend.compilation.updatable_graph import (
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.worker.v2.pp_transport import PPSendRuntime
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -115,6 +116,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
+        self._pp_send_runtime: PPSendRuntime | None = None
+        self._pp_send_events: dict[BatchExecutionDescriptor, Any] = {}
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
@@ -122,6 +125,19 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
+
+    def _capture_stream(self, desc: BatchExecutionDescriptor):
+        # Core calls this before capture; associate the output wait with this
+        # graph descriptor while leaving stream selection to the parent.
+        self._current_capture_desc = desc
+        return super()._capture_stream(desc)
+
+    def _before_capture_output_write(self) -> None:
+        if self._pp_send_runtime is not None and torch.npu.is_current_stream_capturing():
+            event = torch.npu.ExternalEvent()
+            self._pp_send_events[self._current_capture_desc] = event
+            event.wait()
+            event.reset()
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -149,11 +165,16 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
+            event = self._pp_send_events.get(desc)
+            if event is not None:
+                assert self._pp_send_runtime is not None
+                self._pp_send_runtime.record_before_write(event)
             if use_updatable_graph(attn_backend):
-                return self._updatable_graph_replay(desc, attn_metadata)
+                output = self._updatable_graph_replay(desc, attn_metadata)
             else:
                 # This will be removed once the refactoring is fully complete.
-                return self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
+                output = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
+            return output
         finally:
             if metadata is not None:
                 metadata.finish_replay()
@@ -220,7 +241,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        model = ModelWithContext(model, device_metadata=metadata, after_forward=self._before_capture_output_write)
         try:
             with communicator_switch():
                 return super().capture(
@@ -247,12 +268,20 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        after_forward=None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.after_forward = after_forward
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -270,7 +299,10 @@ class ModelWithContext(nn.Module):
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
+            output = self.original_model(*args, **kwargs)
+            if self.after_forward is not None:
+                self.after_forward()
+            return output
         finally:
             # Warmup and actual capture receive separate prepare_attn calls.
             # Retire each submission, including unused producers, after its
