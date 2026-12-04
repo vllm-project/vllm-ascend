@@ -111,10 +111,6 @@ Select an image for the deployment platform and host operating system, and start
 
     Select the complete command for the host operating system and run it on every node. If the model directory is outside `/root/.cache/`, update the mount path accordingly.
 
-{% if vllm_ascend_version == "v0.34.0rc1" %}
-    If Quay returns `manifest unknown` while the release images are being published, set `IMAGE` to `quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5` for Ubuntu or `quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5-openeuler` for openEuler in the matching example below.
-{% endif %}
-
     === "Ubuntu"
 
         ```bash
