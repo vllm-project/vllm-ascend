@@ -71,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 from vllm.v1.worker.startup_plan import (
@@ -113,7 +114,8 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import g
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.platform import allows_dcp_kv_interleave_auto_resolution
+from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
+from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -125,6 +127,7 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
 )
+from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -223,8 +226,10 @@ class NPUWorker(GPUWorker):
         configure_ascend_file_logging(ascend_config.ascend_log_path)
         check_ascend_device_type()
 
-        if getattr(vllm_config.parallel_config, "enable_fault_tolerance", False):
-            raise NotImplementedError("Ascend does not support the GPU fault-tolerance sentinel.")
+        # Keep FT off around super(): GPUWorker builds a GPU sentinel that rejects
+        # Ascend.
+        ft_enabled = vllm_config.parallel_config.enable_fault_tolerance
+        vllm_config.parallel_config.enable_fault_tolerance = False
 
         # 310P runs Model Runner V2 without Triton. Replace this context manager
         # with a _validate_triton() override once all supported vLLM versions
@@ -238,6 +243,7 @@ class NPUWorker(GPUWorker):
                 distributed_init_method=distributed_init_method,
                 is_driver_worker=is_driver_worker,
             )
+        vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -255,6 +261,8 @@ class NPUWorker(GPUWorker):
 
         if "UnquantizedLinearMethod" in WEIGHT_LOADER_V2_SUPPORTED:
             WEIGHT_LOADER_V2_SUPPORTED.remove("UnquantizedLinearMethod")
+
+        self.worker_sentinel: WorkerSentinel | None = None
 
         self._static_kernel_runtime_initialized = False
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
@@ -285,9 +293,6 @@ class NPUWorker(GPUWorker):
 
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
         raise NotImplementedError("GPUWorker._scoped_allocator_max_split is not validated on Ascend.")
-
-    def handle_ft_command(self, ft_request):
-        raise NotImplementedError("GPUWorker.handle_ft_command is not validated on Ascend.")
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         raise NotImplementedError("GPUWorker._compile_or_warm_up_model is not validated on Ascend.")
@@ -543,6 +548,8 @@ class NPUWorker(GPUWorker):
         # shift self.local_rank by dp_local_rank * tp_pp_world_size so
         # that each DP group binds to a distinct set of NPUs.
         parallel_config = self.parallel_config
+        if self.parallel_config.enable_fault_tolerance:
+            NPUPlatform.apply_fault_tolerance_comm_settings(parallel_config)
         if (
             parallel_config.distributed_executor_backend not in ("ray", "external_launcher")
             and parallel_config.data_parallel_backend != "ray"
@@ -587,6 +594,11 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+
+        if self.parallel_config.enable_fault_tolerance:
+            npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
+            torch.npu.current_stream()
+            torch.npu.set_op_timeout_ms(npu_op_timeout_seconds * 1000)
 
         if enable_custom_op():
             register_device_print()
@@ -637,6 +649,8 @@ class NPUWorker(GPUWorker):
 
         # Initialize the distributed environment.
         self._init_worker_distributed_environment()
+        if self.parallel_config.enable_fault_tolerance:
+            self.worker_sentinel = WorkerSentinel(worker=self, device=device)
         # Set random seed.
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
@@ -796,26 +810,12 @@ class NPUWorker(GPUWorker):
         ):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
-            # Record torch peak INSIDE the context and BEFORE graph capture,
-            # so that graph pool allocations don't inflate the activation peak.
-            # The memory_profiling context will also compute torch_peak_increase
-            # on exit, but we override it below with this pre-graph value.
+            # Keep the pre-graph Torch peak for diagnostics.
             profile_torch_peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
 
-        # Override torch_peak_increase with the pre-graph-capture value to
-        # avoid double-counting graph pool memory as activation memory.
-        profile_result.torch_peak_increase = profile_torch_peak - profile_result.before_profile.torch_peak
-        if self.vllm_config.attention_config.hisparse_config is None:
-            profile_result.non_kv_cache_memory = (
-                profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
-            )
-        else:
-            # Reuse Core's measured total, including owners retained from an
-            # earlier profile. Preserve this authority for startup suggestions.
-            self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
-
-        # Save per-category memory for use in compile_or_warm_up_model() (step 5).
-        self.peak_activation_memory = profile_result.torch_peak_increase
+        # Core also counts persistent allocations outside weight loading.
+        self._profiled_non_kv_memory = profile_result.non_kv_cache_memory
+        self.peak_activation_memory = profile_torch_peak - profile_result.before_profile.torch_peak
         self.non_torch_memory = profile_result.non_torch_increase
 
         free_gpu_memory = profile_result.after_profile.free_memory
@@ -959,6 +959,7 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
+    @fault_barrier_wrapper
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -1016,8 +1017,13 @@ class NPUWorker(GPUWorker):
         return None
 
     @torch.inference_mode()
+    @fault_barrier_wrapper
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         output = self.model_runner.sample_tokens(grammar_output)
+        # Only the async (MRV2) path returns an AsyncOutput; re-class it so
+        # get_output is guarded by the fault barrier.
+        if self.parallel_config.enable_fault_tolerance and isinstance(output, AsyncOutput):
+            output.__class__ = AscendAsyncOutput
         return output
 
     def load_model(self) -> None:
@@ -1056,6 +1062,9 @@ class NPUWorker(GPUWorker):
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
 
+        if self.worker_sentinel is not None:
+            self.worker_sentinel.init_num_local_experts()
+
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (
                 WeightTransferEngineFactory,
@@ -1088,21 +1097,17 @@ class NPUWorker(GPUWorker):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        for size in sorted(warmup_sizes, reverse=True):
+            logger.info("Compile and warming up model for size %d", size)
+            self.model_runner._dummy_run(size)
+
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
-        eplb = getattr(self.model_runner, "eplb", None)
+        kernel_warmup(self)
+
         npugraph_memory_bytes = 0
-        # Warmup and graph-capture forwards hold dummy routing counts and must
-        # neither advance the EPLB step clock nor pollute expert_load_pass.
-        with eplb.suppress() if eplb is not None else nullcontext():
-            for size in sorted(warmup_sizes, reverse=True):
-                logger.info("Compile and warming up model for size %d", size)
-                self.model_runner._dummy_run(size)
-
-            kernel_warmup(self)
-
-            if not self.model_config.enforce_eager:
-                npugraph_memory_bytes = self.model_runner.capture_model()
+        if not self.model_config.enforce_eager:
+            npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
@@ -1113,14 +1118,13 @@ class NPUWorker(GPUWorker):
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
-            non_kv_memory = (
-                self.model_runner.model_memory_usage
-                + self.peak_activation_memory
-                + self.non_torch_memory
-                + npugraph_memory_bytes
-            )
-            if self.vllm_config.attention_config.hisparse_config is not None:
-                non_kv_memory = self._hisparse_profiled_non_kv_memory + npugraph_memory_bytes
+            profiled_non_kv_memory = getattr(self, "_profiled_non_kv_memory", None)
+            if profiled_non_kv_memory is None:
+                # The 310P worker supplies its own profiling categories.
+                profiled_non_kv_memory = (
+                    self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
+                )
+            non_kv_memory = profiled_non_kv_memory + npugraph_memory_bytes
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer
@@ -1131,10 +1135,14 @@ class NPUWorker(GPUWorker):
                 f"Desired GPU memory utilization is "
                 f"({self._get_gpu_memory_utilization()}, "
                 f"{format_gib(self.requested_memory)} GiB). "
-                f"Actual usage: {format_gib(self.model_runner.model_memory_usage)} GiB "
+                f"Memory breakdown: {format_gib(self.model_runner.model_memory_usage)} GiB "
                 f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
-                f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
+                f"memory, {format_gib(npugraph_memory_bytes)} GiB "
+                f"({npugraph_memory_bytes} bytes) for NPU graph memory. "
+                f"Non-KV memory used for recommendation (excluding NPU graph memory): "
+                f"{profiled_non_kv_memory} bytes ({format_gib(profiled_non_kv_memory)} GiB). "
+                f"Safety margin: {redundancy_buffer >> 20} MiB. "
                 f"Replace gpu_memory_utilization with "
                 f"`--kv-cache-memory={suggested_to_requested}` "
                 f"({format_gib(suggested_to_requested)} GiB) to fit into requested "

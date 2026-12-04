@@ -79,7 +79,6 @@ from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_context_rows,
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.quantization.methods import (
@@ -1853,7 +1852,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             "actual_seq_lengths": actual_seq_lengths_q,
             "actual_seq_lengths_kv": actual_seq_lengths_kv,
         }
-        record_attention_compute_start()
 
         if self.head_padding > 0:
             query = torch.cat((q_nope, q_pe), dim=-1)
@@ -3187,9 +3185,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 "dequant_scale_value": self.fak_descale_float,
             }
             common_kwargs.update(extra_fa_args)
-        # Record the save boundary and release prefetches if the earlier
-        # connector wait did not open their load gate.
-        record_attention_compute_start()
         if _EXTRA_CTX.capturing:
             workspace = get_capture_resource(
                 ("mla_fia_v2_workspace", num_tokens),
@@ -3264,7 +3259,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                     "k_descale": self.fak_descale_float.view(1),
                 }
             query = packed_query
-        record_attention_compute_start()
         latent, _ = flash.adapter.attention(
             query,
             fused_cache,

@@ -215,7 +215,7 @@ Run one A2 test:
 Run two specific tests at once (one each on A2 and A3):
 
 ```text
-/nightly qwen3-vl-32b-instruct-w8a8 multi-node-GLM-5.2-w8a8-A3
+/nightly qwen3-vl-32b-instruct-w8a8 GLM-5.3-W8A8C8-A3-ALL-COMBINED
 ```
 
 Run three context-parallel tests on A3-560T:
