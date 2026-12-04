@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import (
@@ -1880,6 +1881,10 @@ def _get_v41_role_builder(role: str):
 class DeepseekV41CacheBackend(AttentionBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return AscendDSABackend.supported_kv_cache_layouts()
+
     @staticmethod
     def get_name():
         return "ASCEND_DSA_V41_CACHE"
@@ -1910,16 +1915,13 @@ class DeepseekV41CacheBackend(AttentionBackend):
     def get_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str="auto"):
         return num_blocks, block_size, num_kv_heads, head_size
 
-    @classmethod
-    def get_runtime_shapes(
-        cls,
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Expose NHD data/scale pages, including packed A5 byte widths."""
-        return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        return AscendDSABackend.get_runtime_shapes_and_dtypes(spec, num_blocks, kernel_block_size)
 
     @staticmethod
     def wrap_kv_cache_views(

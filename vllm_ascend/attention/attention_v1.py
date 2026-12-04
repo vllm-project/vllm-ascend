@@ -25,7 +25,7 @@ import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionBackend,
     AttentionCGSupport,
@@ -39,7 +39,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
     register_backend,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -83,32 +83,6 @@ class AscendAttentionBackend(AttentionBackend):
     uses_contiguous_cache_components: ClassVar[bool] = True
 
     @staticmethod
-    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        return tuple(components)
-
-    @classmethod
-    def get_runtime_shapes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: Any,
-        kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Describe standard GQA/MHA K/V components as [kernel_blocks, heads, tokens, bytes]."""
-        if cls is not AscendAttentionBackend:
-            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
-            raise ValueError(f"Unified runtime views do not support HND layout ({envs_vllm.VLLM_KV_CACHE_LAYOUT}).")
-        tokens = kernel_block_size or spec.num_states
-        blocks = num_blocks * (spec.num_states // tokens)
-        elem_size = get_dtype_size(spec.dtype)
-        head_size_v = getattr(spec, "head_size_v", spec.head_size)
-        return (
-            (blocks, spec.num_kv_heads, tokens, spec.head_size * elem_size),
-            (blocks, spec.num_kv_heads, tokens, head_size_v * elem_size),
-        )
-
-    @staticmethod
     def get_name() -> str:
         return "CUSTOM"
 
@@ -144,6 +118,43 @@ class AscendAttentionBackend(AttentionBackend):
         if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe dense K/V or the physical components of an MXFP packet."""
+        # The C8 backend inherits this hook and imports this module.
+        from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend, mxfp_packet_shapes_and_dtypes
+
+        is_mxfp = issubclass(cls, AscendC8MXFPAttentionBackend)
+        if not is_mxfp and (
+            spec.tokens_per_state != 1
+            or spec.num_head_slots is not None
+            or spec.state_content_bytes is not None
+            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR)
+        ):
+            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        if is_mxfp:
+            return mxfp_packet_shapes_and_dtypes(
+                runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
+            )
+
+        prefix = (runtime_blocks, spec.num_kv_heads, block_size)
+        key_shape = (*prefix, spec.head_size)
+        value_shape = (*prefix, spec.head_size_v)
+        return (key_shape, value_shape), (spec.dtype, spec.dtype)
+
+    @staticmethod
+    def format_runtime_views(_spec: AttentionSpec, components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
 
     @staticmethod
     def swap_blocks(

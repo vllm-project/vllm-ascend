@@ -14,7 +14,6 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -23,6 +22,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -274,6 +274,11 @@ class AscendDSABackend(AttentionBackend):
     ]
 
     @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # DSA kernels consume per-layer BNHC data and scale views.
+        return (KVCacheLayout.LBNHC,)
+
+    @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         """Accept the KV cache dtypes this part has an implementation for.
 
@@ -324,26 +329,21 @@ class AscendDSABackend(AttentionBackend):
     ) -> tuple[int, ...]:
         return num_blocks, block_size, num_kv_heads, head_size
 
-    @classmethod
-    def get_runtime_shapes(
-        cls,
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Return page components as byte shapes [B,H,N,C] (RFC vLLM#65650).
-
-        V4 stores NHD components regardless of the generic layout selection.
-        Its compressed-token count comes from the spec, not the manager's
-        raw-token kernel block size. The combined indexer view is an alias,
-        rather than a third sequential component.
-        """
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Return logical [B, H, N, C] data and optional scale shapes and dtypes."""
+        # V4's compressed-token count is defined by the storage spec.
         prefix = (num_blocks, spec.num_kv_heads, spec.num_states)
-        shapes = [(*prefix, spec.head_size * get_dtype_size(spec.dtype))]
+        shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
+        dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
         if getattr(spec, "scale_dim", 0):
-            shapes.append((*prefix, spec.scale_dim * get_dtype_size(spec.scale_dtype)))
-        return tuple(shapes)
+            shapes += ((*prefix, spec.scale_dim),)
+            dtypes += (spec.scale_dtype,)
+        return shapes, dtypes
 
     @staticmethod
     def get_scale_shape(num_blocks: int, block_size: int, scale_size: int) -> tuple[int, ...]:

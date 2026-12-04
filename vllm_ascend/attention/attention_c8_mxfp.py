@@ -44,6 +44,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import (
+    KVCacheRuntimeShapes,
     is_dcp_enabled,
     is_pcp_enabled,
     notify_kv_cache_written,
@@ -180,6 +181,24 @@ def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim
     return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
 
 
+def mxfp_packet_shapes_and_dtypes(
+    num_kernel_blocks: int,
+    num_kv_heads: int,
+    k_dim: int,
+    v_dim: int,
+    block_size: int,
+) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    """Describe the PA_NZ packet in physical K, K scale, V, V scale order."""
+    prefix = (num_kernel_blocks, num_kv_heads)
+    shapes = (
+        (*prefix, k_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
+        mxfp_k_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, k_dim),
+        (*prefix, v_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
+        mxfp_v_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, v_dim),
+    )
+    return shapes, (torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8)
+
+
 def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget scales through upstream state_content_bytes, preserving real D."""
     k_dim, v_dim = spec.head_size, spec.head_size_v
@@ -214,14 +233,8 @@ def mxfp_paged_cache_views(
     pitch = payload_bytes if page_stride_bytes is None else page_stride_bytes
     if pitch < payload_bytes or raw_tensor.numel() < num_kernel_blocks * pitch:
         raise ValueError("MXFP raw cache or physical page pitch is smaller than the payload.")
-    shapes = (
-        (num_kernel_blocks, num_kv_heads, k_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        (num_kernel_blocks, num_kv_heads, v_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        mxfp_k_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, k_dim),
-        mxfp_v_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, v_dim),
-    )
-    offsets = (0, k_bytes + ks_bytes, k_bytes, k_bytes + ks_bytes + v_bytes)
-    dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.uint8, torch.uint8)
+    shapes, dtypes = mxfp_packet_shapes_and_dtypes(num_kernel_blocks, num_kv_heads, k_dim, v_dim, block_size)
+    offsets = (0, k_bytes, k_bytes + ks_bytes, k_bytes + ks_bytes + v_bytes)
     views = []
     for shape, offset, dtype in zip(shapes, offsets, dtypes):
         # All elements are one byte. as_strided uses an absolute storage offset,
@@ -232,7 +245,8 @@ def mxfp_paged_cache_views(
                 raw_tensor.view(dtype), shape, strides, storage_offset=raw_tensor.storage_offset() + offset
             )
         )
-    return tuple(views)
+    key, key_scale, value, value_scale = views
+    return key, value, key_scale, value_scale
 
 
 def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "AttentionSpec", kernel_block_size: int):
@@ -403,6 +417,11 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [512]
+
+    @staticmethod
+    def format_runtime_views(_spec: "AttentionSpec", components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        key, key_scale, value, value_scale = components
+        return key, value, key_scale, value_scale
 
 
 class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
