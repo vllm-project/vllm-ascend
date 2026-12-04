@@ -6,7 +6,11 @@ from dataclasses import dataclass, replace
 import torch
 
 from .gbsa import qsa_gbsa_attention
-from .gbsa_union import qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
+from .gbsa_union import (
+    qsa_union_gbsa_attention,
+    qsa_union_gbsa_attention_batch,
+    qsa_union_op_available,
+)
 
 
 @dataclass(frozen=True)
@@ -177,7 +181,9 @@ def dispatch_qsa_attention(
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
     # lengths, positions and page tables may change between graph replays.
-    if request_plan is None:
+    # No plan (decode-only metadata sentinel, graph capture), or a runtime
+    # without the native union op: compute everything with legacy GBSA.
+    if request_plan is None or not qsa_union_op_available():
         return qsa_gbsa_attention(
             query,
             key_cache,

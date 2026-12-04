@@ -5,10 +5,31 @@ The official transformer operator package is required; decode keeps the stock GB
 Union construction stays on the device, including the exact per-query mask.
 """
 
+import ctypes
+import functools
 from types import ModuleType
 from typing import Any
 
 import torch
+
+
+@functools.lru_cache(maxsize=1)
+def qsa_union_op_available() -> bool:
+    """True when the runtime ships the fused union aclnn operator.
+
+    Calling it needs both the operator and its workspace-size entry point;
+    CANN 9.3.0 builds (20261113, P257) ship libopapi.so without either, so
+    dispatch_qsa_attention routes the whole plan through the legacy GBSA path
+    instead of failing at the first union dispatch.
+    """
+    try:
+        libopapi = ctypes.CDLL("libopapi.so")
+    except OSError:
+        return False
+    return hasattr(libopapi, "aclnnQsaUnionInputs") and hasattr(
+        libopapi, "aclnnQsaUnionInputsGetWorkspaceSize"
+    )
+
 
 UNION_SIZE = 8
 BLOCK_Y = 4
