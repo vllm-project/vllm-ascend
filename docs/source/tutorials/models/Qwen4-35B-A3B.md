@@ -174,6 +174,7 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.90 \
         --enable-prefix-caching \
+        --mamba-cache-mode align \
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
