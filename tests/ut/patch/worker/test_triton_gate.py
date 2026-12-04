@@ -307,7 +307,7 @@ def test_platform_dispatcher_gate_runs_before_override_table_import(compatibilit
             return SimpleNamespace(register_triton_kernels=lambda: registered.append("triton"))
         raise AssertionError(f"Unexpected import: {name}")
 
-    namespace = {
+    namespace: dict[str, Any] = {
         "__builtins__": {**vars(builtins), "__import__": capture_import},
         "DeviceAdaptorFamily": SimpleNamespace(COMPATIBILITY=family),
         "get_current_hardware_profile": lambda: SimpleNamespace(
