@@ -3832,7 +3832,7 @@ def test_int8_decode_forward_passes_layer_scales(monkeypatch, mock_gbsa_ops, moc
     )
     native_decode = MagicMock()
     monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_decode", native_decode)
-    k_scale = torch.ones((9, 1, 128), dtype=torch.float32)
+    k_scale = torch.ones((9, 128, 1), dtype=torch.float32)
     v_scale = torch.ones((1, 128), dtype=torch.float32)
     p_scale = torch.full((1,), 127.0, dtype=torch.float32)
     layer = SimpleNamespace(
@@ -3851,7 +3851,10 @@ def test_int8_decode_forward_passes_layer_scales(monkeypatch, mock_gbsa_ops, moc
     assert impl.forward(layer, q, (torch.empty(0), torch.empty(0)), selections, output) is output
     native_decode.assert_called_once()
     kwargs = native_decode.call_args.kwargs
-    assert kwargs["int8_k_scale"] is k_scale
+    # _get_int8_scales hands GBSA a transposed view of the slot-major ledger:
+    # same storage, [numBlocks, kvHeads, blockSize] shape.
+    assert kwargs["int8_k_scale"].data_ptr() == k_scale.data_ptr()
+    assert kwargs["int8_k_scale"].shape == (9, 1, 128)
     assert kwargs["int8_v_scale"] is v_scale
     assert kwargs["int8_p_scale"] is p_scale
     assert metadata_op.call_count == 1
@@ -3889,6 +3892,7 @@ def test_fused_qknorm_rope_cache_int8_requires_scales():
 
     num_tokens, q_heads, kv_heads, idx_heads, head_dim = 0, 16, 4, 4, 128
     packed = torch.zeros((num_tokens, (q_heads + 2 * kv_heads) * head_dim), dtype=torch.bfloat16)
+    index_packed = torch.zeros((num_tokens, (idx_heads + 1) * head_dim), dtype=torch.bfloat16)
     weights = [torch.ones(head_dim, dtype=torch.bfloat16) for _ in range(4)]
     key_cache = torch.zeros((4, 128, kv_heads, head_dim), dtype=torch.int8)
     value_cache = torch.zeros_like(key_cache)
@@ -3909,8 +3913,11 @@ def test_fused_qknorm_rope_cache_int8_requires_scales():
         kv_heads,
         idx_heads,
         1e-6,
+        index_packed,
     )
-    k_scale = torch.ones((4, kv_heads, 128), dtype=torch.float32)
+    # Slot-major ledger [numBlocks, blockSize, kvHeads], as allocated by
+    # _ensure_int8_k_scale_cache.
+    k_scale = torch.ones((4, 128, kv_heads), dtype=torch.float32)
     v_scale = torch.ones((kv_heads, head_dim), dtype=torch.float32)
     # Empty batch exercises only the contract asserts; the kernel is not launched.
     minimax_qknorm_rope_cache(*common, k_scale=k_scale, v_scale=v_scale)

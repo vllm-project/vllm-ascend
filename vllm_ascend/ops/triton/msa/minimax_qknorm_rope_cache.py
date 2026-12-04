@@ -237,7 +237,13 @@ def minimax_qknorm_rope_cache(
     assert key_cache.dtype == value_cache.dtype and key_cache.dtype in (packed.dtype, torch.float8_e4m3fn, torch.int8)
     assert index_cache.dtype in (packed.dtype, torch.float8_e4m3fn)
     assert (key_cache.dtype == torch.int8) == (k_scale is not None and v_scale is not None)
-    assert k_scale is None or (k_scale.dtype == torch.float32 and k_scale.stride(-1) == 1)
+    assert k_scale is None or (
+        k_scale.dtype == torch.float32
+        and k_scale.stride(-1) == 1
+        # Flat slot-major ledger rows [slot, head], as written by the kernel
+        # and the eager npu_scatter_nd_update_sk fallback.
+        and k_scale.shape == (key_cache.shape[0], key_cache.shape[1], num_kv_heads)
+    )
     assert v_scale is None or (
         v_scale.dtype == torch.float32
         and v_scale.shape == (num_kv_heads, head_dim)

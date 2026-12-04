@@ -1282,7 +1282,11 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             raise RuntimeError(
                 "MiniMax-M3 INT8 sparse attention ran before any KV cache write allocated the K-scale cache"
             )
-        return k_scale, layer.int8_v_scale, layer.int8_p_scale
+        # The cache is slot-major [numBlocks, blockSize, kvHeads]; GBSA wants
+        # [numBlocks, kvHeads, blockSize]. Return a transposed view — never
+        # .contiguous(), which would allocate per forward step and break
+        # graph capture.
+        return k_scale.transpose(1, 2), layer.int8_v_scale, layer.int8_p_scale
 
     @staticmethod
     def update_graph_params(

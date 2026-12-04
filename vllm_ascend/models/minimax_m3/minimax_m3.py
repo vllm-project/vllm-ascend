@@ -399,8 +399,12 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                     f"INT8 K-scale cache was allocated for {cache.shape[0]} pages "
                     f"but the K cache has {key_cache.shape[0]}; KV cache pool changed at runtime."
                 )
+            # Slot-major [numBlocks, blockSize, kvHeads] storage: the eager
+            # scatter and the fused Triton ledger both write flat [slot, head]
+            # rows; GBSA reads the transposed [numBlocks, kvHeads, blockSize]
+            # view from _get_int8_scales.
             cache = torch.full(
-                (key_cache.shape[0], self.num_kv_heads, key_cache.shape[1]),
+                (key_cache.shape[0], key_cache.shape[1], self.num_kv_heads),
                 1.0,
                 dtype=torch.float32,
                 device=key_cache.device,
@@ -418,8 +422,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         """Quantize K/V for the GBSA INT8 KV cache.
 
         K: per-token per-head dynamic quantization (``npu_dynamic_quant`` over
-        each token-head row); the FP32 scales land in the page-shaped
-        ``[numBlocks, kvHeads, 128]`` cache at the slot positions.
+        each token-head row); the FP32 scales land in the slot-major
+        ``[numBlocks, blockSize, kvHeads]`` cache, one row per slot.
         V: static per-channel scale division into the INT8 grid.
         """
         num_tokens = k_insert.shape[0]
