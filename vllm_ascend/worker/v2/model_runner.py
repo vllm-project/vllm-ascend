@@ -253,14 +253,14 @@ class NPUModelRunner(GPUModelRunner):
         self._finegrained_tp_requires_graph = ftpc.requires_graph(vllm_config) and self.dp_size > 1
         kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
         self._pcp_compact_sampling_supported = (
-            parallel_config.prefill_context_parallel_size > 1
+            kv_transfer is not None
+            and kv_transfer.kv_role == "kv_producer"
+            and parallel_config.prefill_context_parallel_size > 1
             and parallel_config.tensor_parallel_size == 1
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
             and ftpc.lmhead_tensor_parallel_size == 1
             and self.model_config.enforce_eager
-            and kv_transfer is not None
-            and kv_transfer.kv_role == "kv_producer"
             and is_deepseek_v41(self.model_config.hf_config)
             and get_current_hardware_profile().supports(HardwareCapability.DSV41_PCP_COMPACT_SAMPLING)
         )
