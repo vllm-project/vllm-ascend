@@ -29,6 +29,11 @@ from typing import Any
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Optional installed QSA GBSA metadata-kernel head-width limit.
+    # 0 (default): retain native GBSA for every width; 128: use selected-token
+    # FIA for other widths. Non-sensitive. The compatibility path disables
+    # FULL graph support for affected head widths.
+    "VLLM_ASCEND_QSA_GBSA_NATIVE_HEAD_DIM": lambda: int(os.getenv("VLLM_ASCEND_QSA_GBSA_NATIVE_HEAD_DIM", "0")),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

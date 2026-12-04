@@ -1,0 +1,4 @@
+pr: 24660
+entries:
+  - category: config
+    text: Added an opt-in FIA fallback for Qwen3.8-Flash-Next attention on installations whose GBSA operator supports only 128-dimensional heads. Set `VLLM_ASCEND_QSA_GBSA_NATIVE_HEAD_DIM=128` and use eager or PIECEWISE execution.
