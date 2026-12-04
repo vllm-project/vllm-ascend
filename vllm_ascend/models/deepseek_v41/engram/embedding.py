@@ -417,16 +417,34 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         is stale, so the rows have to be installed from it. Startup keeps
         streaming from the bound shard, because the loader there either receives a
         profiling dummy or would have to materialize a multi-GiB table first.
+
+        The reload that finishes the update replays the buffered loads *after*
+        ``finish_reload`` has already cleared the lifecycle flag, so a parameter
+        the reload rebuilt - it no longer aliases its host range - is the second
+        signal that the rows in ``loaded_weight`` are the update's payload and not
+        the checkpoint's.
         """
         if getattr(self, "_remote_reader", None) is not None:
             return
         if getattr(self, "_shared_pool_client", None) is not None:
             return
-        if weight_update_active():
+        if weight_update_active() or self._host_storage_was_replaced(param):
             self._copy_loaded_rows(param, loaded_weight)
             return
         if param is self.weight:
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
+
+    def _host_storage_was_replaced(self, param) -> bool:
+        """Whether ``param`` no longer aliases the host range it was built on.
+
+        A layerwise reload rebuilds the parameters as fresh tensors, so this is
+        true during the replay that completes an update - and false for the
+        startup load, where the parameter still aliases the storage the lookup
+        kernel reads.
+        """
+        holder = self._codes_uva if param is self.weight else self._scales_uva
+        storage = getattr(holder, "tensor", None)
+        return storage is not None and param.data_ptr() != storage.data_ptr()
 
     def _copy_loaded_rows(self, param, loaded_weight) -> None:
         """Install this rank's head bucket from a weight update's tensor.

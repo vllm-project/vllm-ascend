@@ -807,6 +807,24 @@ def test_weight_loader_streams_the_bound_shard_at_startup():
     torch.testing.assert_close(table.weight.data, host_before)
 
 
+def test_weight_loader_installs_into_a_parameter_the_reload_rebuilt():
+    """``finish_reload`` clears the flag before it replays the buffered loads.
+
+    The replay is recognised by the rebuilt parameter: it no longer aliases the
+    host range the table was built on.
+    """
+    table = _loader_embedding()
+    table.vocab_start_idx = LOADER_VOCAB_START
+    rebuilt = torch.nn.Parameter(torch.zeros(LOADER_PART_ROWS, LOADER_WIDTH), requires_grad=False)
+    table.weight = rebuilt
+    payload = _loader_payload()
+
+    table._weight_loader(table.weight, payload)
+
+    torch.testing.assert_close(table.weight.data, _loader_slice(payload))
+    assert table.streamed is None, "the replay must install the payload, not re-read the checkpoint"
+
+
 def test_weight_loader_rejects_a_shard_that_does_not_fit(monkeypatch):
     table = _loader_embedding()
     _update_active(monkeypatch)
