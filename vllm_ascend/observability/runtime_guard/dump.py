@@ -451,15 +451,32 @@ def _kv_cache_config_layer_names(runner: Any) -> list[str]:
 
 
 def _layer_name_to_kv_cache_group(runner: Any) -> dict[str, int]:
-    """Map logical layer name → ``kv_cache_groups`` index."""
+    """Map logical layer name → ``kv_cache_groups`` index.
+
+    A layer name listed in multiple groups is a config smell; the last group
+    wins (previous behavior) but now warns once instead of silently dropping
+    the earlier mapping.
+    """
     cfg = getattr(runner, "kv_cache_config", None)
     groups = getattr(cfg, "kv_cache_groups", None) if cfg is not None else None
     if not groups:
         return {}
     out: dict[str, int] = {}
+    dupes: set[str] = set()
     for gi, group in enumerate(groups):
         for name in getattr(group, "layer_names", None) or []:
-            out[str(name)] = int(gi)
+            key = str(name)
+            if key in out and out[key] != gi:
+                dupes.add(key)
+            out[key] = int(gi)
+    if dupes:
+        sample = ", ".join(sorted(dupes)[:3])
+        logger.warning_once(
+            "[runtime_guard dump_kv] layer names listed in multiple kv_cache_groups "
+            "(%s%s): last group wins — check kv_cache_groups config",
+            sample,
+            "…" if len(dupes) > 3 else "",
+        )
     return out
 
 
@@ -470,16 +487,60 @@ def _logical_layer_name(layer_name: str) -> str:
     return layer_name
 
 
+def _layer_name_aliases(layer_name: str) -> tuple[str, ...]:
+    """Aliases for multimodal / Attention wrapper naming skew.
+
+    ``static_forward_context`` often keys ``…self_attn.attn`` while
+    ``kv_cache_groups[].layer_names`` lists ``…self_attn`` (and the reverse).
+    """
+    logical = _logical_layer_name(layer_name)
+    aliases = [logical]
+    if logical.endswith(".attn"):
+        aliases.append(logical[: -len(".attn")])
+    else:
+        aliases.append(f"{logical}.attn")
+    # Preserve order, drop dupes.
+    out: list[str] = []
+    for name in aliases:
+        if name and name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+def _names_compatible(a: str, b: str) -> bool:
+    """True when ``a`` and ``b`` refer to the same attention module path.
+
+    Only exact and ``.attn``-wrapper alias equality counts. Free-form suffix
+    matching is deliberately rejected: a draft/speculator layer such as
+    ``model.layers.0.self_attn`` is a strict suffix of a target key like
+    ``language_model.model.layers.0.self_attn`` and must stay distinct —
+    suffix matching silently expands the wrong ``kv_cache_group``'s pages.
+    """
+    for x in _layer_name_aliases(a):
+        for y in _layer_name_aliases(b):
+            if x == y:
+                return True
+    return False
+
+
 def _group_for_layer(layer_name: str, layer_to_group: dict[str, int]) -> int | None:
     """Return the layer's ``kv_cache_group`` index, or ``None`` if unknown.
 
     Distinguishes ``group 0`` from ``not in map`` so dump never silently
     reuses group-0 page lists for unresolved layers.
+
+    Matching order: exact → ``.attn`` strip/add (covers
+    ``language_model.model.layers.N.self_attn.attn`` ↔ config ``…self_attn``,
+    and MTP ``mtp.N.self_attn.attn``). No suffix fallback: a draft layer that
+    is a strict suffix of a target-layer key stays unresolved (surfaced by the
+    aggregated unresolved warning) instead of silently mapping to the target
+    group's page list.
     """
     logical = _logical_layer_name(layer_name)
-    if logical not in layer_to_group:
-        return None
-    return int(layer_to_group[logical])
+    for cand in _layer_name_aliases(logical):
+        if cand in layer_to_group:
+            return int(layer_to_group[cand])
+    return None
 
 
 def _warn_underivable_blocks_per_kv(kv_cache_group: int, *, reason: str) -> None:
@@ -533,9 +594,14 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
     draft_groups = getattr(getattr(runner, "speculator", None), "attn_groups", None) or ()
     for groups in (*target_groups, *draft_groups):
         for ag in groups:
-            if ag.kv_cache_group_id == kv_cache_group and (layer_name is None or layer_name in ag.layer_names):
-                kbs = ag.kernel_block_size or kbs
-                break
+            if int(getattr(ag, "kv_cache_group_id", -1)) != kv_cache_group:
+                continue
+            ag_names = getattr(ag, "layer_names", None) or ()
+            if layer_name is not None and ag_names:
+                if not any(_names_compatible(layer_name, str(n)) for n in ag_names):
+                    continue
+            kbs = getattr(ag, "kernel_block_size", None) or kbs
+            break
         else:
             continue
         break
@@ -550,14 +616,43 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
             )
             return 1, True
         return 1, False
+
+    def _physical_kernel_rows(raw_kbs: int) -> int | None:
+        """Map a logical kernel block size to physical KV rows when available."""
+        kernel_states = getattr(spec, "get_num_kernel_states", None)
+        if not callable(kernel_states):
+            return None
+        try:
+            phys = int(kernel_states(raw_kbs))
+        except Exception:
+            return None
+        return phys if phys > 0 else None
+
+    phys_applied = False
     if getattr(spec, "indexes_kv_by_block_stride", False):
         # Both sizes must count physical rows (compressed keys or a complete tail ring).
-        kernel_states = getattr(spec, "get_num_kernel_states", None)
-        if kernel_states is None:
+        phys = _physical_kernel_rows(kbs)
+        if phys is None:
             _warn_underivable_blocks_per_kv(kv_cache_group, reason="missing kernel-state layout")
             return 1, True
-        kbs = int(kernel_states(kbs))
-    if kbs <= 0 or storage <= 0 or storage % kbs:
+        kbs = phys
+        phys_applied = True
+    if kbs <= 0 or storage <= 0:
+        _warn_underivable_blocks_per_kv(
+            kv_cache_group,
+            reason=f"storage={storage} not divisible by kernel={kbs}",
+        )
+        return 1, True
+    if storage % kbs:
+        # Logical kernel_block_size (e.g. 128) may exceed physical num_states
+        # (e.g. 64) when the stride flag is unset; still prefer physical rows.
+        # Apply the mapping at most once: after the stride branch kbs is
+        # already physical rows, and get_num_kernel_states is not guaranteed
+        # idempotent (a 128→64→32 style layout would double-shrink R).
+        if not phys_applied:
+            phys = _physical_kernel_rows(kbs)
+            if phys is not None and storage % phys == 0:
+                return max(1, storage // phys), False
         _warn_underivable_blocks_per_kv(
             kv_cache_group,
             reason=f"storage={storage} not divisible by kernel={kbs}",
@@ -817,11 +912,15 @@ class KvCacheReader:
         names, start = self._list_layer_meta()
         layer_to_group = _layer_name_to_kv_cache_group(self._runner)
         pages: dict[tuple[int, int], list[int]] = {}
+        unresolved_sample: str | None = None
+        unresolved_count = 0
         for source, caches in self._kv_sources():
             for layer, tensor in _iter_kv_tensors(caches, list_names=names, start_layer=start):
                 gid = _group_for_layer(layer, layer_to_group)
                 if gid is None:
-                    logger.warning("[runtime_guard dump_kv] skip layer=%s: kv_cache_group unresolved", layer)
+                    unresolved_count += 1
+                    if unresolved_sample is None:
+                        unresolved_sample = layer
                     continue
                 if gid >= len(rows) or not rows[gid]:
                     logger.warning_once(
@@ -833,6 +932,14 @@ class KvCacheReader:
                 if key not in pages:
                     pages[key] = expand_manager_block_ids(rows[gid], ratio)
                 yield source, layer, tensor, gid, pages[key], unknown
+        if unresolved_sample is not None:
+            logger.warning_once(
+                "[runtime_guard dump_kv] kv_cache_group unresolved for %s layer(s) "
+                "(sample=%s; layer→group map size=%s) — check multimodal/MTP name skew",
+                unresolved_count,
+                unresolved_sample,
+                len(layer_to_group),
+            )
 
     def estimate_dump_bytes(self, *, manager_block_ids_by_group: list[list[int]]) -> int:
         """Count the same tensor pages that the reader will copy, without D2H."""
