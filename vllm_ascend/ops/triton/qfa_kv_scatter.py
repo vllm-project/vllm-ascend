@@ -15,8 +15,11 @@ def _is_pow2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
-# The PA_NZ fragment lane width (bytes) the packet cache and these kernels share.
-_LANE_BYTES = 32
+# The PA_NZ fragment lane width (bytes) the packet cache and these kernels
+# share. Must be a tl.constexpr for the Triton compiler to inline it inside
+# the kernel body (a plain Python int global raises NameError on Triton
+# Ascend 3.6.0post2's name resolution).
+_LANE_BYTES = tl.constexpr(32)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
