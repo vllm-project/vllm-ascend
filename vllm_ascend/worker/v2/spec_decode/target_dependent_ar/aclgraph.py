@@ -102,19 +102,9 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AscendTargetDependentARSpeculator attaches it after construction so replay
         # can rebuild draft metadata and update graph parameters.
         self.speculator: Any = None
-        # The attention backend keys its per-size graph params by the actual
-        # captured token counts (rounded up to decode_query_len when using
-        # speculative decoding), so derive them from the capture descriptors
-        # instead of the raw config sizes.
-        self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         # Upstream uses num_speculative_steps + 1 as the draft-prefill query
         # length and 1 for draft decode.
         self.is_draft_model_prefill = decode_query_len > 1
-        if super().needs_capture():
-            if self.is_draft_model_prefill:
-                set_draft_graph_prefill_params(self.capture_sizes)
-            else:
-                set_draft_graph_params(self.capture_sizes)
 
     def capture(
         self,
@@ -190,16 +180,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
+        graph = self.graphs[desc]
         assert self.update_stream is not None
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             desc.num_tokens,
             self.is_draft_model_prefill,
         )
-        return self._updatable_graph_replay(desc, draft_attn_metadatas)
+        if not graph.tasks:
+            return super().run_fullgraph(desc)
+        return self._updatable_graph_replay(graph, desc, draft_attn_metadatas)
 
-    def _updatable_graph_replay(self, desc, draft_attn_metadatas):
-        graph = self.graphs[desc]
+    def _updatable_graph_replay(self, graph, desc, draft_attn_metadatas):
         assert isinstance(graph, UpdatableGraph)
         source = self.speculator.build_param_source(
             desc.num_reqs,

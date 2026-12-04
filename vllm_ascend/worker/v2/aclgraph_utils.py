@@ -104,6 +104,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
+        graph = self.graphs[desc]
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
@@ -125,13 +126,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 ):
                     prepare_engram()
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
-            return self._updatable_graph_replay(desc, attn_metadata)
+            if not graph.tasks:
+                return super().run_fullgraph(desc)
+            return self._updatable_graph_replay(graph, desc, attn_metadata)
         finally:
             if metadata is not None:
                 metadata.finish_replay()
 
-    def _updatable_graph_replay(self, desc, attn_metadata):
-        graph = self.graphs[desc]
+    def _updatable_graph_replay(self, graph, desc, attn_metadata):
         assert isinstance(graph, UpdatableGraph)
         resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
         self.update_stream.wait_stream(torch.npu.current_stream())
