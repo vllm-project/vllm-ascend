@@ -38,6 +38,10 @@ class _UniformSpecs:
         self.kv_cache_specs = {"layer": spec}
 
 
+class _NativeKVCacheGroup:
+    """Stand-in for the upstream type; these fixtures use Ascend group views."""
+
+
 def _config_hash(config):
     # Stand in for vLLM's config hash, excluding the test's bound method.
     values = {key: value for key, value in vars(config).items() if not callable(value)}
@@ -51,13 +55,12 @@ def _load_production():
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
         "UniformTypeKVCacheSpecs": _UniformSpecs,
-        "get_group_layout": lambda group: group.kv_cache_spec,
+        "kvi": SimpleNamespace(KVCacheGroup=_NativeKVCacheGroup),
         "hashlib": hashlib,
         "json": json,
         "copy": copy,
         "hash_config": _config_hash,
         "get_pp_indices": lambda total, rank, size: (rank * total // size, (rank + 1) * total // size),
-        "vllm_version_is": lambda version: version == "0.34.0",
     }
     key_source = (_STORE / "backend/layerwise_keys.py").read_text(encoding="utf-8")
     exec(compile(key_source, "layerwise_keys.py", "exec"), namespace)
