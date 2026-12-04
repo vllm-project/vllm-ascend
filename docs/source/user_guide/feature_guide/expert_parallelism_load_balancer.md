@@ -26,9 +26,6 @@ asynchronous worker, and rearrangement lifecycle. Ascend adds the STAIR policy
 (the default policy on Ascend), the HIXL and Gloo movement adapters, and the
 `load_collection_phase` extension.
 
-The legacy vLLM Ascend dynamic, recording, and static EPLB modes belonged to
-Model Runner V1 and have been removed.
-
 ### Constraints and Limitations
 
 #### Models
@@ -42,20 +39,21 @@ traffic before production deployment.
 
 !!!IMPORTANT
 
-    A2 does not support redundant experts. On A2, `num_redundant_experts` must be set to `0` in both runners. Examples in this page that use a non-zero `num_redundant_experts` apply only to hardware that supports redundant experts, such as A3 or 950PR&950DT Products.
+    A2 does not support redundant experts. On A2, `num_redundant_experts` must be set to `0`. Examples in this page that use a non-zero `num_redundant_experts` apply only to hardware that supports redundant experts, such as A3 or 950PR&950DT Products.
 
 #### Weight Formats
 
-The following table summarizes the code paths supported by MRv2 EPLB. W8A8 is covered by an in-repository model-level regression test that runs on Ascend NPUs (`tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py`). Other enabled formats have not undergone the same level of validation and must be validated with the target model and hardware configuration before production deployment.
+The following table summarizes the code paths supported by EPLB. W8A8 is covered by an in-repository model-level regression test that runs on Ascend NPUs (`tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py`). Other enabled formats have not undergone the same level of validation and must be validated with the target model and hardware configuration before production deployment.
 
-| Weight format | MRv2 EPLB | Notes |
+| Weight format | EPLB | Notes |
 | --- | --- | --- |
 | BF16 / FP16 | Enabled | Uses the unquantized expert weights and biases. |
 | W8A8 / W8A8 Dynamic | Enabled | Uses persistent per-expert weight and scale tensors. |
 | W4A8 | Enabled | Uses persistent per-expert weight, scale, and scale-bias tensors. |
 | W4A4 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
 | W8A8 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
-| W4A8 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
+| W4A8 MXFP | Enabled | 950PR&950DT Products; moves per-expert MXFP4 weight lists in NZ layout (scales stay ND). |
+| FP8 (block-wise) | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 
@@ -99,14 +97,14 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --eplb-config.num_redundant_experts 16
 ```
 
-MRv2 uses the upstream `EPLBConfig` fields:
+vllm-ascend uses the upstream `EPLBConfig` fields:
 
 | Parameter | Required | Value range | Default | Description |
 | --- | --- | --- | --- | --- |
 | `window_size` | No | positive integer | `1000` | Number of recent steps used for expert-load recording. |
 | `step_interval` | No | positive integer | `3000` | Interval between expert rearrangements. If it exceeds `window_size`, only the last `window_size` steps of metrics are used. |
 | `num_redundant_experts` | No | non-negative integer | `0` | Number of redundant physical experts. Must be `0` on A2. `(num_experts + num_redundant_experts)` must be divisible by the expert-parallel size. |
-| `use_async` | No | `true` / `false` | `true` | Ascend MRv2 always runs asynchronously. `false` is normalized to `true` with a warning. |
+| `use_async` | No | `true` / `false` | `true` | Ascend always runs EPLB asynchronously. `false` is normalized to `true` with a warning. |
 | `policy` | No | `stair`, `default` | `stair` on Ascend | Select `stair` for the Ascend policy or `default` for upstream-policy comparison experiments. |
 | `log_balancedness` | No | `true` / `false` | `false` | Log expert balancedness metrics. Incurs extra communication; recommended to leave disabled and only enable it temporarily when debugging. Do not set it in production configuration. |
 | `log_balancedness_interval` | No | positive integer | `1` | Interval between balancedness log entries. Only relevant when `log_balancedness` is explicitly enabled for debugging. |
@@ -126,15 +124,47 @@ above deviate from them, and when to do the same:
   increase rearrangement frequency and trade stability for faster response.
 
 These fields may also be passed together as JSON through `--eplb-config`.
-They must not be placed in `--additional-config` for MRv2: the only MRv2 EPLB
-fields under `additional_config.eplb_config` are `load_collection_phase` and
-`stair_config`; any other field is rejected at startup.
+Keep upstream fields in `--eplb-config`; Ascend EPLB fields under
+`additional_config.eplb_config` are `load_collection_phase`, `mode`,
+`expert_placement_path`, and `stair_config`.
 
 Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
 omit it or set it to `stair` to run STAIR.
 
-#### MRv2 Communicator Selection
+### Static Deployment Import
+
+`eplb_config.mode="static"` loads expert weights directly into the physical
+slots specified by a `version: 1` placement snapshot JSON during checkpoint
+loading, then keeps fixed expert-replica routing without EPLB communicators,
+staging buffers, or weight migration. Runtime load recording is skipped by
+default and only runs on scheduled logging steps when `log_balancedness=true`
+is enabled in `--eplb-config`. `--enable-eplb` is still required because it
+controls the router and expert slot allocation.
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B \
+  --tensor-parallel-size 8 \
+  --enable-expert-parallel \
+  --enable-eplb \
+  --eplb-config '{"num_redundant_experts":16}' \
+  --additional-config '{"eplb_config":{"mode":"static","expert_placement_path":"/data/eplb/placement.json"}}'
+```
+
+Constraints:
+
+- `expert_placement_path` is required and must point to a `.json` placement
+  snapshot with `version: 1`, `ep_size`, `target` (`num_logical_experts`,
+  `num_redundant_experts`, `physical_to_logical_map`), and optional `draft`.
+- Global rank 0 reads the file, broadcasts it across PP and EP groups, and
+  every rank validates `ep_size`, logical/redundant expert counts, and whole-model
+  MoE layer counts (slicing layers per PP stage when `pipeline_parallel_size > 1`)
+  before loading checkpoint weights.
+- A registered MoE draft that enables EPLB is loaded from the `draft` entry of
+  the same snapshot.
+- `load_collection_phase` may remain set and is ignored in `static` mode.
+
+#### EPLB Communicator Selection
 
 Automatic selection requires the same HIXL binding class on every EPLB rank:
 each rank resolves either the official `hixl` Python package distributed with
@@ -158,9 +188,9 @@ HIXL requires the CANN HIXL runtime and working device connectivity on every
 EPLB rank. HIXL initialization or runtime failures fail fast instead of
 falling back mid-flight, because ranks may disagree on transfer progress.
 
-#### MRv2 Load Collection Phase
+#### EPLB Load Collection Phase
 
-`load_collection_phase` is an MRv2 EPLB field under
+`load_collection_phase` is an EPLB field under
 `additional_config.eplb_config`. It controls which batch phases contribute to
 the load window when the STAIR policy is active; it has no effect with
 `--eplb-config.policy default`, and it does not disable routing or MoE
@@ -195,15 +225,24 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --additional-config '{"eplb_config":{"load_collection_phase":"prefill"}}'
 ```
 
-#### MRv2 Constraints
+#### Placement Export
 
-MRv2 supports asynchronous EPLB only and normalizes `use_async=false` to
+Set `eplb_config.expert_placement_path` (for example,
+`--additional-config '{"eplb_config":{"expert_placement_path":"/tmp/expert_placement.json"}}'`)
+to atomically export the best committed expert placement on global rank 0's
+host. Before the first rearrangement, EPLB records the initial placement's
+observed per-step peak-to-mean rank-load ratio without writing to disk; before
+each subsequent rearrangement, global rank 0 updates the file only when the
+active committed placement achieves a strictly lower observed peak-to-mean
+ratio (requiring at least two rearrangement intervals in calibration runs).
+Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported.
+
+#### EPLB Constraints
+
+vllm-ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
 - elastic expert parallelism,
-- legacy `dynamic_eplb`, recording/static-map fields, and the `DYNAMIC_EPLB`
-  and `EXPERT_MAP_RECORD` environment variables, all of which belonged to the
-  removed Model Runner V1 EPLB implementation,
 - communicators other than Gloo and HIXL,
 - weight offload and prefetch: enabling EPLB with `cpu_offload_gb > 0` or
   `offload_group_size > 0` raises a configuration error.
@@ -211,7 +250,7 @@ asynchronous movement. It rejects:
 Validate the target model, topology, graph mode, and traffic independently
 before production use.
 
-## Performance Ceiling Analysis (`enable_force_eplb`)
+## Performance Ceiling Analysis (enable_force_eplb)
 
 `enable_force_eplb` is an analysis-only switch that forces a deterministic
 round-robin expert routing instead of the real MoE router output. It gives every
@@ -227,7 +266,6 @@ under ideal load balance.
 
 - Enable it through `additional_config`: `--additional-config '{"enable_force_eplb": true}'`.
 - It requires expert parallelism and a MoE model; `num_logical_experts` must be divisible by the expert-parallel size.
-- It cannot be combined with `eplb_config.dynamic_eplb`.
 - See [`enable_force_eplb`](../configuration/additional_config.md) for the full parameter reference.
 
 ## Tuning Suggestions
@@ -272,8 +310,8 @@ rebalances a layer only when the hysteresis gates above fire, so lowering
 
 2. Hardware Requirements:
     - Ensure that all NPUs have identical memory capacity and compute capabilities.
-    - Network bandwidth must support expert redistribution traffic (≥ 10 Gbps recommended).
-    - shm needs to be mounted for container
+    - Network bandwidth must support expert redistribution traffic (≥ 10 Gbit/s recommended).
+    - shm needs to be mounted for container.
 
 3. Monitoring & Validation:
     - Temporarily enable `--eplb-config.log_balancedness true` to log
