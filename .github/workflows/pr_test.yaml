@@ -1100,7 +1100,11 @@ jobs:
             ${{ needs.check-revert-waiver.result == 'success' &&
                 needs.check-revert-waiver.outputs.verified_label_event || '' }}
           BASE_CHECKOUT_OUTCOME: ${{ steps.base-checkout.outcome }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The live-label check below passes its verdict through this file so
+          # python's stdout stays free for ::warning:: annotations.
+          NIGHTLY_LABEL_FILE: ${{ runner.temp }}/nightly-failure-label.txt
         run: |
           set -euo pipefail
 
@@ -1146,6 +1150,60 @@ jobs:
           UT_RELEVANT="${{ needs.pre-commit.outputs.ut_relevant }}"
           HAS_UT="${{ needs.select-tests.outputs.has_ut }}"
 
+          # The nightly-failure label is applied/removed AFTER this job first
+          # ran (by the nightly-result bot), and this job is often re-run in
+          # place (refresh_ci_gate.py, /ignore-owner, the nightly-result bot)
+          # with the original event payload. The payload's label snapshot is
+          # therefore stale, so query the live labels instead. Fail open on
+          # API errors: a transient outage must not block every PR, and the
+          # next gate run re-reads the label. The verdict travels through
+          # NIGHTLY_LABEL_FILE so python's stdout stays free for ::warning::
+          # annotations - a bypassed label check must at least be visible.
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR_NUMBER"]
+          out = os.environ["NIGHTLY_LABEL_FILE"]
+
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/issues/{pr}/labels?per_page=100",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          verdict = "false"
+          for attempt in (1, 2):
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      names = {label["name"] for label in json.load(response)}
+                  verdict = "true" if "nightly-failure" in names else "false"
+                  break
+              except urllib.error.HTTPError as error:
+                  # 4xx (403 scope, 404 wrong PR) is permanent: warn and
+                  # fail open. 5xx is transient: retry once.
+                  if 500 <= error.code < 600 and attempt == 1:
+                      time.sleep(2)
+                      continue
+                  print(f"::warning::reading PR labels failed with HTTP {error.code}; assuming no nightly-failure label.")
+                  break
+              except Exception as error:  # noqa: BLE001 - fail open, keep the gate running
+                  # Timeouts and connection resets are also transient.
+                  if attempt == 1:
+                      time.sleep(2)
+                      continue
+                  print(f"::warning::could not read PR labels ({error}); assuming no nightly-failure label.")
+                  break
+          with open(out, "w") as handle:
+              handle.write(verdict)
+          PY
+          HAS_NIGHTLY_FAILURE_LABEL="$(cat "${NIGHTLY_LABEL_FILE}")"
+
           echo "=== CI Gate Summary ==="
           echo "pre-commit: ${PRE_COMMIT_RESULT}"
           echo "cpu-ut: ${CPU_UT_RESULT}"
@@ -1157,7 +1215,7 @@ jobs:
           echo "select-tests: ${SELECT_TESTS_RESULT} (source: ${SELECTION_SOURCE:-unknown})"
           echo "has_tests: ${HAS_TESTS}"
           echo "has_tests_a5: ${HAS_TESTS_A5}"
-          echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL}"
+          echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL} nightly-failure=${HAS_NIGHTLY_FAILURE_LABEL}"
           if [ "${SELECT_TESTS_RESULT}" = "success" ] && [ -n "${MATCHED_MODULES// /}" ]; then
             echo "matched_modules: ${MATCHED_MODULES}"
           fi
@@ -1255,6 +1313,17 @@ jobs:
                 fi
               fi
             fi
+          fi
+
+          # A triggered /nightly run is a pre-merge validation: once one has
+          # been requested on this PR, a failed (or cancelled / timed out)
+          # non-presmoke run blocks merge until a later one passes. The
+          # nightly-result bot owns the label lifecycle and re-runs this job;
+          # this check only enforces the label that is present right now.
+          # Unconditional: it must fail the gate even when lint or UT already
+          # failed, so the reader sees the nightly block too.
+          if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
+            add "The 'nightly-failure' label is set: a /nightly run triggered on this PR failed (or was cancelled / timed out / failed to start). Fix the failure, then comment /nightly again. The label is removed automatically, and this gate re-evaluated, once the latest non-presmoke nightly runs succeed; /nightly --presmoke runs neither set nor clear it."
           fi
 
           if [ "${#REASONS[@]}" -gt 0 ]; then

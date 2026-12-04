@@ -23,7 +23,8 @@ run-name: >-
   ${{ inputs.request_id != '' &&
       ((inputs.request_id == 'daily' || startsWith(inputs.request_id, 'daily-')) &&
         'Nightly-A2 (Daily)' ||
-        format('Nightly-A2 (PR) {0}', inputs.request_id)) ||
+        format('Nightly-A2 (PR) {0}{1}', inputs.request_id,
+               inputs.image_repo_suffix != '' && ' [presmoke]' || '')) ||
       'Nightly-A2 (scheduled)' }}
 
 on:
@@ -102,7 +103,7 @@ defaults:
 
 # only cancel in-progress runs of the same workflow
 concurrency:
-  group: ascend-nightly-${{ github.ref }}-a2-${{ inputs.vllm_ascend_branch }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
+  group: ascend-nightly-${{ github.ref }}-a2-${{ inputs.vllm_ascend_branch }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}${{ inputs.image_repo_suffix }}
   cancel-in-progress: true
 
 env:
