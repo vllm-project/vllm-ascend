@@ -1152,6 +1152,15 @@ std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_t
     return std::tuple<at::Tensor, at::Tensor>(sparse_indices_out, sparse_values_out);
 }
 
+#ifdef VLLM_ASCEND_A5_CANN930_ROTARY
+static void* get_official_transformer_symbol(const char* name)
+{
+    static void* library = dlopen("libopapi_transformer.so", RTLD_NOW | RTLD_LOCAL);
+    TORCH_CHECK(library != nullptr, "Cannot load official libopapi_transformer.so");
+    return dlsym(library, name);
+}
+#endif
+
 std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_npu(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
     const at::Tensor &query_dequant_scale, const at::Tensor &key_dequant_scale,
@@ -1586,7 +1595,13 @@ void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const 
     }
     auto origin_dim_num = x.dim();
     TORCH_CHECK(origin_dim_num == BSND_DIM_NUM, "Input tensor x's dim num should be 4, actual ", origin_dim_num, ".");
+#ifdef VLLM_ASCEND_A5_CANN930_ROTARY
+    auto sin = negate_sin ? at::neg(r2) : r2;
+    EXEC_NPU_CMD_WITH_RESOLVER(get_official_transformer_symbol, aclnnInplacePartialRotaryMul,
+        x, r1, sin, it->second, partial_slice);
+#else
     EXEC_NPU_CMD(aclnnInplacePartialRotaryMul, x, r1, r2, it->second, partial_slice, negate_sin);
+#endif
 }
 
 std::tuple<at::Tensor, at::Tensor> npu_rms_norm_dynamic_quant_npu(

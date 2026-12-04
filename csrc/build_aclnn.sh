@@ -230,6 +230,12 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
+    if [[ "${VLLM_ASCEND_A5_CANN930_ROTARY:-0}" == 1 ]]; then
+        CUSTOM_OPS=";${CUSTOM_OPS};"
+        CUSTOM_OPS="${CUSTOM_OPS/;inplace_partial_rotary_mul;/;}"
+        CUSTOM_OPS="${CUSTOM_OPS#;}"
+        CUSTOM_OPS="${CUSTOM_OPS%;}"
+    fi
 else
     # others
     # currently, no custom aclnn ops for other series
