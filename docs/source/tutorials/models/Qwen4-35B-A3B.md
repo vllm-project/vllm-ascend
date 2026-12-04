@@ -283,6 +283,156 @@ The response should list the configured model name. After startup, use [Section 
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Run Prefill and Decode commands in separate terminals, then start the proxy after both APIs are ready.
 
+=== "A2 series"
+
+    | Parameter | Prefill | Decode |
+    | --- | --- | --- |
+    | Visible devices | 0,1 | 2,3 |
+    | TP × PP × DP | 2 × 1 × 1 | 2 × 1 × 1 |
+    | API port | 18511 | 18513 |
+    | Mooncake role / KV port | `kv_producer` / 33610 | `kv_consumer` / 33630 |
+    | Maximum context / sequences / batched tokens | 1048576 / 64 / 8192 | 1048576 / 64 / 8192 |
+
+    Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
+
+    **Prefill:**
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
+    export VLLM_USE_MODELSCOPE=True
+    export PYTHONHASHSEED=0
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    export HCCL_NPU_SOCKET_PORT_RANGE=63000-63099
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export HCCL_BUFFSIZE=512
+    export HCCL_BUFFSIZE_EP=512
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+        --host 127.0.0.1 \
+        --port 18511 \
+        --served-model-name Qwen4-35B-A3B \
+        --trust-remote-code \
+        --quantization ascend \
+        --dtype bfloat16 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen4 \
+        --reasoning-parser qwen4 \
+        --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}' \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --pipeline-parallel-size 1 \
+        --block-size 1024 \
+        --max-model-len 1048576 \
+        --max-num-seqs 64 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.9 \
+        --enforce-eager \
+        --enable-chunked-prefill \
+        --enable-prefix-caching \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+    ```
+
+    **Decode:**
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
+    export VLLM_USE_MODELSCOPE=True
+    export PYTHONHASHSEED=0
+    export ASCEND_RT_VISIBLE_DEVICES=2,3
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    export HCCL_NPU_SOCKET_PORT_RANGE=63100-63199
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export HCCL_BUFFSIZE=768
+    export HCCL_BUFFSIZE_EP=768
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+        --host 127.0.0.1 \
+        --port 18513 \
+        --served-model-name Qwen4-35B-A3B \
+        --trust-remote-code \
+        --quantization ascend \
+        --dtype bfloat16 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen4 \
+        --reasoning-parser qwen4 \
+        --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}' \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --pipeline-parallel-size 1 \
+        --block-size 1024 \
+        --max-model-len 1048576 \
+        --max-num-seqs 64 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.9 \
+        --no-enable-prefix-caching \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+    ```
+
+    **Proxy:**
+
+    Run the following command from the vLLM-Ascend repository root after both model APIs are ready:
+
+    ```bash
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
+    python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 127.0.0.1 \
+        --port 18510 \
+        --prefiller-hosts 127.0.0.1 \
+        --prefiller-ports 18511 \
+        --decoder-hosts 127.0.0.1 \
+        --decoder-ports 18513
+    ```
+
+    **Service Verification:**
+
+    Check that both APIs list `Qwen4-35B-A3B` before starting the proxy:
+
+    ```bash
+    curl --fail "http://127.0.0.1:18511/v1/models"
+    curl --fail "http://127.0.0.1:18513/v1/models"
+    ```
+
+    Once the proxy is listening, verify the complete PD path:
+
+    ```bash
+    curl --fail "http://127.0.0.1:18510/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
+    ```
+
 === "A3 series"
 
     | Parameter | Prefill | Decode |
@@ -582,6 +732,13 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         -d '{"model":"Qwen4-35B-A3B-W4A8-PLE-MXFP8","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
     ```
 
+**A2 series key parameters:**
+
+- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
+- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching (`--no-enable-prefix-caching`) and uses `FULL_DECODE_ONLY`.
+- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
+- Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
+
 **A3 series key parameters:**
 
 - Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
@@ -703,6 +860,8 @@ Use the configuration for your hardware. The table summarizes the deployment con
 | A2 series | Colocated | 0–1 | 2 × 1 × 1 | 1048576 | 32 | 4096 |
 | A3 series | Colocated | 0–7 | 8 × 1 × 1 | 131072 | 8 | 4096 |
 | 950DT products | Colocated | 2 | 1 × 1 × 1 | 131072 | 8 | 4096 |
+| A2 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
+| A2 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A3 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A3 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | 950DT products | Prefill (basic PD) | 2 | 1 × 1 × 1 | 1010000 | 8 | 4096 |
