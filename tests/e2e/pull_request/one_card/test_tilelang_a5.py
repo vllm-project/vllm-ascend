@@ -375,6 +375,7 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch):
 
     import vllm_ascend.models.glm5next.kda as model_kda
     from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_bf16_output, make_inputs, relative_error
+    from vllm_ascend.ops.tilelang.megaKda import dispatch as whole_kda_dispatch
     from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
 
     torch.npu.set_device(0)
@@ -431,10 +432,14 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch):
     metadata.spec_decode_metadata = SimpleNamespace(
         spec_causal_conv1d=SimpleNamespace(cache_indices=conv_ids, num_accepted_tokens=native.accepted)
     )
-    context = SimpleNamespace(attn_metadata={layer.prefix: metadata}, cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    context = SimpleNamespace(
+        attn_metadata={layer.prefix: metadata},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        additional_kwargs={},
+    )
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
-    monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda *_: None)
-    monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    monkeypatch.setattr(whole_kda_dispatch, "wait_for_kv_layer_from_connector", lambda *_: None)
+    monkeypatch.setattr(whole_kda_dispatch, "maybe_save_kv_layer_to_connector", lambda *_: None)
     output = torch.empty_like(expected)
     assert layer._forward(native.x, output) is None
 

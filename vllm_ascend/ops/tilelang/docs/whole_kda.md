@@ -46,9 +46,11 @@ BF16 convolution cache and FP32 checkpoint. It handles pure speculative
 verification with 1–10 requests and uniform windows of 2–8 tokens within the
 configured draft and cache capacities. Other configurations use native KDA.
 
-Serving uses CANN GEMMs for the endpoint projections and puts correction and
-key/gate records in request order for ReplaySSM commit. It also populates the
-Ascend 950 commit's normalized key and decay caches from the raw records.
+Serving selects WholeKDA inside the existing KDA custom op. WholeKDA uses
+CANN GEMMs for the endpoint projections and writes correction and key/gate
+records in request order. Its wrapper computes the normalized key and decay
+that the existing Ascend 950 ReplaySSM commit consumes. Packed inputs are
+reused across layers for the lifetime of one forward context.
 
 The projection and recurrent stages specialize for the verification length.
 At small batch sizes, the recurrent stage can compute just the two within-head
