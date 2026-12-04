@@ -1,11 +1,24 @@
 import torch
 from vllm.config import VllmConfig
-from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM, Qwen3DSparkModel
 
 from vllm_ascend.models.quarot_utils import align_draft_weights
 
 
+class AscendQwen3DSparkModel(Qwen3DSparkModel):
+    def __init__(self, *, vllm_config: VllmConfig, start_layer_id: int = 0, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix)
+        spec = vllm_config.speculative_config
+        assert spec is not None
+        self.draft_dtype = spec.draft_model_config.dtype
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return super().embed_input_ids(input_ids).to(self.draft_dtype)
+
+
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
+    model_cls = AscendQwen3DSparkModel
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
