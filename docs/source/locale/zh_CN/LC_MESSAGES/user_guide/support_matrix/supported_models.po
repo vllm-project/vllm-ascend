@@ -180,3 +180,9 @@ msgstr ""
 "    | Qwen3.8-27B | ✅ |  | ❌ | Atlas 300I Duo | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | "
 "❌ | ❌ | ✅ | ✅ | 256k | [Qwen3.8-27B](../../tutorials/models/Qwen3.8-27B.md) "
 "|"
+
+msgid "## Structured Decisions Models"
+msgstr "## 结构化决策模型"
+
+msgid "- [Structured Decisions Models](structured_decisions_models.md)"
+msgstr "- [结构化决策模型](structured_decisions_models.md)"

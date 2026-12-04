@@ -354,3 +354,81 @@ def test_build_indexer_row_shard_declines_below_floor():
     untouched."""
     short = _common_metadata([16], [16])
     assert _builder()._build_indexer_row_shard(short, graph_capture=False) is None
+
+
+def test_topk_buffer_padding_survives_exchange_and_mtp_compact():
+    """Aligned Sparse-MLA padding columns stay -1 across TP exchange and MTP
+    compact_topk_indices reuse (the skip_topk path that previously fed dirty
+    padding into QSFA).
+
+    Mirrors production: logical width = topk + kpool - 1, buffer width rounded
+    up to BLOCK_N=128; the exchange only touches the logical columns.
+    """
+    from vllm_ascend.models.glm5next.mtp import Glm5NextMultiTokenPredictor
+
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    sizes = (5, 2, 4)
+    total = sum(sizes)
+    # Logical top-k width < 128-aligned buffer (e.g. 2051 vs 2176 in GLM-5.3).
+    logical_width = 11
+    sparse_topk_block_n = 128
+    aligned_width = ((logical_width + sparse_topk_block_n - 1) // sparse_topk_block_n) * sparse_topk_block_n
+    assert aligned_width > logical_width
+    capacity = total + 3
+    max_rows = max(sizes)
+    # Mutable holder so the gather stub always sees the active batch rows.
+    logical_rows: list[torch.Tensor] = []
+
+    def fake_all_gather_into_tensor(out, local, group=None):
+        expected = logical_rows[0]
+        for rank, size in enumerate(sizes):
+            start = sum(sizes[:rank])
+            out[rank * max_rows : rank * max_rows + size] = expected[start : start + size]
+
+    def _run_producer_exchange(buffer: torch.Tensor, expected_logical: torch.Tensor) -> None:
+        logical_rows.clear()
+        logical_rows.append(expected_logical)
+        with (
+            patch(f"{MODULE}.get_tp_group") as group,
+            patch("torch.distributed.all_gather_into_tensor", fake_all_gather_into_tensor),
+        ):
+            group.return_value.device_group = object()
+            group.return_value.world_size = len(sizes)
+            for rank, shard in enumerate(_make_shards(sizes)):
+                start = sum(sizes[:rank])
+                # Producer only fills the logical columns of its local slice.
+                buffer[start : start + sizes[rank], :logical_width] = expected_logical[start : start + sizes[rank]]
+                _exchange_row_shard_topk(buffer, shard, logical_width)
+
+    def _compact(buffer: torch.Tensor, slot_ids: torch.Tensor) -> None:
+        # Call the real MTP gather: entire rows (including padding) move.
+        predictor = Glm5NextMultiTokenPredictor.__new__(Glm5NextMultiTokenPredictor)
+        predictor._mtp_mla_attns = [SimpleNamespace(topk_indices_buffer=buffer)]
+        predictor.compact_topk_indices(slot_ids)
+
+    # Batch 1: construct with -1 padding (the production fix), exchange, compact.
+    buffer = torch.full((capacity, aligned_width), -1, dtype=torch.int32)
+    expected = torch.arange(total * logical_width, dtype=torch.int32).reshape(total, logical_width)
+    _run_producer_exchange(buffer, expected)
+    assert torch.equal(buffer[:total, :logical_width], expected)
+    assert torch.all(buffer[:, logical_width:] == -1)
+
+    # Reordered slots mimic MTP selecting a subset of prior token rows.
+    slot_ids = torch.tensor([8, 1, 5, 0], dtype=torch.int64)
+    _compact(buffer, slot_ids)
+    assert torch.equal(buffer[: slot_ids.numel(), :logical_width], expected[slot_ids])
+    assert torch.all(buffer[:, logical_width:] == -1), "compact must not invent padding values"
+
+    # Batch 2 on the same buffer: proves preservation under reuse, not only
+    # constructor initialization (skip_topk keeps the buffer across steps).
+    expected2 = (torch.arange(total * logical_width, dtype=torch.int32) + 1000).reshape(total, logical_width)
+    # Leave prior compact front rows dirty in the logical columns; the next
+    # producer rewrite + exchange must restore global order and keep padding.
+    _run_producer_exchange(buffer, expected2)
+    assert torch.equal(buffer[:total, :logical_width], expected2)
+    assert torch.all(buffer[:, logical_width:] == -1)
+
+    slot_ids2 = torch.tensor([3, 10, 2], dtype=torch.int64)
+    _compact(buffer, slot_ids2)
+    assert torch.equal(buffer[: slot_ids2.numel(), :logical_width], expected2[slot_ids2])
+    assert torch.all(buffer[:, logical_width:] == -1), "padding must survive a second compact reuse"

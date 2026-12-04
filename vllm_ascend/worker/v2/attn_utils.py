@@ -320,47 +320,52 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             attention_layer_names.append(layer_name)
             continue
 
-    if pooled_hisparse:
-        kv_cache_spec.update(mamba_specs)
-    elif mamba_specs and any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-        # NPUPlatform already pads the paired recurrent states. Keep the
-        # indexer and draft pages native, and let HiSparse resolve its pages.
-        kv_cache_spec.update(mamba_specs)
-        if not hisparse_enabled:
-            return kv_cache_spec, configs
-    elif mamba_specs:
-        # QSA/CSA hybrid models (descriptor-native cache owners) need
-        # the descriptor-native cache alignment: every align_kv_cache_with_mamba
-        # attention layer (including the QSA main owners) pads its page up
-        # to the Mamba page, while Mamba keeps its own page size. The
-        # Qwen4 hybrid planner and the upstream page-size unification then
-        # receive the same geometry the Qwen4 cache planner requires.
-        descriptor_native_attn = {
-            name
-            for name, layer in attn_layers.items()
-            if isinstance(kv_cache_spec.get(name), AttentionSpec)
-            and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
-        }
-        if descriptor_native_attn:
-            mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                if spec.page_size_bytes < mamba_page_size:
-                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
-            kv_cache_spec.update(mamba_specs)
+    # Pooled HiSparse and dedicated planners preserve native recurrent pages until placement.
+    if (
+        not pooled_hisparse
+        and mamba_specs
+        and not any(
+            getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs
+        )
+    ):
+        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
+            # NPUPlatform already pads the paired recurrent states. Keep the
+            # indexer and draft pages native, and let HiSparse resolve its pages.
+            if not hisparse_enabled:
+                kv_cache_spec.update(mamba_specs)
+                return kv_cache_spec, configs
         else:
-            _align_hybrid_attention_page_sizes(kv_cache_spec)
-            common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                page_size_padded = (
-                    common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
-                )
-                kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
-            for layer_name, spec in mamba_specs.items():
-                if spec.page_size_bytes < common_page_size:
-                    mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
-            kv_cache_spec.update(mamba_specs)
+            # QSA/CSA hybrid models (descriptor-native cache owners) need
+            # the descriptor-native cache alignment: every align_kv_cache_with_mamba
+            # attention layer (including the QSA main owners) pads its page up
+            # to the Mamba page, while Mamba keeps its own page size. The
+            # Qwen4 hybrid planner and the upstream page-size unification then
+            # receive the same geometry the Qwen4 cache planner requires.
+            descriptor_native_attn = {
+                name
+                for name, layer in attn_layers.items()
+                if isinstance(kv_cache_spec.get(name), AttentionSpec)
+                and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
+            }
+            if descriptor_native_attn:
+                mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
+                for layer_name in attention_layer_names:
+                    spec = kv_cache_spec[layer_name]
+                    if spec.page_size_bytes < mamba_page_size:
+                        kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
+            else:
+                _align_hybrid_attention_page_sizes(kv_cache_spec)
+                common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
+                for layer_name in attention_layer_names:
+                    spec = kv_cache_spec[layer_name]
+                    page_size_padded = (
+                        common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
+                    )
+                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
+                for layer_name, spec in mamba_specs.items():
+                    if spec.page_size_bytes < common_page_size:
+                        mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
+    kv_cache_spec.update(mamba_specs)
 
     if hisparse_enabled:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
