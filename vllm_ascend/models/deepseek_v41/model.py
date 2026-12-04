@@ -1852,9 +1852,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         ``prepare_engram_graph_inputs``) and the overlap check read the
         context. The V2 state defers lookup until the forward context exists and
         passes ``cg_mode`` explicitly: FULL steps reuse bucket-keyed ExternalEvents,
-        NONE steps get per-step plain events, unknown/other modes stay
-        synchronous because compiled regions must not trace stream control
-        ops. ``slot_mapping``/``block_table`` stay ``None`` under the V2
+        and every other explicit mode gets per-step plain events while overlap is
+        enabled, because a region traced for FULL capture indexes
+        ``engram_pending`` and can replay under a non-FULL step of the same
+        shape. PIECEWISE steps stay synchronous so compiled regions must not
+        trace stream control ops.
+        ``slot_mapping``/``block_table`` stay ``None`` under the V2
         runner, whose hashing is slotless.
         """
         graph_inputs = self.prepare_engram_graph_inputs(padded_tokens, prime=False)
@@ -1876,7 +1879,20 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if overlap and cg_mode == CUDAGraphMode.FULL:
                 mask_ready, events = self._get_engram_external_events(output_tokens, prime=False)
                 graph_inputs.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
-        if overlap and "engram_pending" not in graph_inputs:
+        if (
+            "engram_pending" not in graph_inputs
+            and self._engram_overlap_enabled
+            and (overlap or (cg_mode is not None and cg_mode != CUDAGraphMode.FULL))
+        ):
+            # FULL capture binds its event pair before any compiled region is
+            # traced, and a region keyed by shape can replay under a different
+            # graph mode, so the compiled frame indexes engram_pending
+            # unconditionally. V2 non-FULL steps therefore carry per-step
+            # plain events whenever the same overlap flag lets FULL bind its
+            # events: every step of the run then agrees the input is a dict,
+            # while a disabled flag publishes nowhere so no region ever traces
+            # the subscript. The synchronous prepare records them, and the
+            # forward's wait joins a stream that already produced the rows.
             graph_inputs.update(
                 engram_pending={layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
                 engram_mask_ready_event=torch.npu.Event(),
