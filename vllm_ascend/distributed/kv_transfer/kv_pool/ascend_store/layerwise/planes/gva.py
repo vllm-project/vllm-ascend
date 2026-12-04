@@ -432,8 +432,11 @@ class GvaDataPlane(LayerwiseDataPlane):
         self, keys: list[str], *, retry_private: bool = False, missing_keys: set[str] | None = None
     ) -> list[int] | None:
         worker = self._worker
-        infos = worker.m_store.batch_get_key_info(keys, for_load=True)
+        infos = worker.m_store.batch_get_key_info(keys)
         if infos is None or len(infos) != len(keys):
+            logger.error("Memcache key-info response length mismatch")
+            if missing_keys is not None:
+                missing_keys.update(keys)
             return None
         readable_indices = []
         for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
