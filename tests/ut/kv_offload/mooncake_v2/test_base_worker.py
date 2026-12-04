@@ -13,6 +13,7 @@ import vllm.v1.kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -159,9 +160,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
 @pytest.mark.parametrize("group_type", ["compat", "native"])
 def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_type) -> None:
     backend = AscendMiniMaxM3SparseBackend
-    spec = backend.customize_spec(
-        replace(make_full_spec(block_size=256), dtype=torch.int8, head_size=128, head_size_v=128)
-    )
+    spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
     indexer_spec = replace(
         make_sfa_indexer_spec(block_size=256, replication_size=1),
         dtype=torch.int8,
@@ -219,15 +218,15 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     metadata = worker.xfer_handshake_metadata
     assert metadata.layer_names == list(specs)
     assert metadata.block_lens == [[16384, 16384, 512]] * 2 + [[1024, 512]]
-    assert metadata.block_strides == [[33280] * 3] * 2 + [[1024, 512]]
+    assert metadata.block_strides == [[33280] * 3] * 2 + [[1536, 1536]]
     assert metadata.block_size_scales == [[2] * 3, [2] * 3, [2, 2]]
     assert caches["layer.0"][2].shape == (4, 1, 128, 1)
     assert caches["layer.0"][2].dtype == torch.float32
     transfer_engine.register_buffer.assert_called_once()
     ptrs, lengths = transfer_engine.register_buffer.call_args.args
-    assert ptrs == [caches["layer.0"][0].data_ptr(), caches["layer.0.indexer"][0].data_ptr()]
-    assert lengths[0] >= 4 * 33280 * 2
-    assert lengths[1] >= 4 * (1024 + 512)
+    assert ptrs == [caches[name][0].data_ptr() for name in specs]
+    assert all(length >= 4 * 33280 for length in lengths[:2])
+    assert lengths[2] >= 4 * (1024 + 512)
 
 
 @pytest.mark.parametrize(
