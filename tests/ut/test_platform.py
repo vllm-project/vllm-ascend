@@ -1613,7 +1613,6 @@ class TestNPUPlatform(TestBase):
         with (
             patch("vllm_ascend.platform.envs_vllm.VLLM_USE_V2_MODEL_RUNNER", True, create=True),
             patch("vllm_ascend.platform.is_moe_model", return_value=True),
-            patch("vllm_ascend.models.get_model_dp_token_policy", return_value=SimpleNamespace(decode_slot=432)),
             patch("vllm_ascend.platform.enable_sp", return_value=False),
             patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=4),
             patch("vllm.distributed.get_dp_group", return_value=MagicMock(world_size=1)),
@@ -1631,7 +1630,7 @@ class TestNPUPlatform(TestBase):
             )
 
         self.assertFalse(kwargs["in_profile_run"])
-        self.assertEqual(kwargs["engram_decode_slot"], 432)
+        self.assertNotIn("engram_decode_slot", kwargs)
         self.assertEqual(kwargs["padded_num_tokens"], 8)
         self.assertEqual(kwargs["max_tokens_across_pcp"], 5)
         self.assertIs(kwargs["moe_comm_method"], dummy_comm_method)
@@ -1704,7 +1703,6 @@ class TestNPUPlatform(TestBase):
             patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=False),
             patch("vllm_ascend.ascend_forward_context._is_decode_only_node", return_value=False),
             patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", return_value=object()),
-            patch("vllm_ascend.models.get_model_dp_token_policy") as policy,
             override_mrv2_in_profile_run(True),
         ):
             kwargs = self.platform.set_additional_forward_context(
@@ -1715,8 +1713,6 @@ class TestNPUPlatform(TestBase):
             )
 
         self.assertTrue(kwargs["in_profile_run"])
-        self.assertIsNone(kwargs["engram_decode_slot"])
-        policy.assert_not_called()
 
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch("vllm_ascend.ascend_config.init_ascend_config")

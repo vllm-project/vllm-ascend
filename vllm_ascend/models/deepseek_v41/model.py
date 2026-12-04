@@ -80,6 +80,7 @@ from vllm_ascend.attention.dsa_v41 import (
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models import get_model_dp_token_policy
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -1304,6 +1305,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.engram_dp_shared_memory = resolve_dp_shared_memory(
             bool(vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory)
         )
+        self.engram_decode_slot_floor = get_model_dp_token_policy(vllm_config).decode_slot if self.has_engram else None
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         shared_config = get_ascend_config().shared_engram
         remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
@@ -1386,6 +1388,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
                             dp_shared_memory=self.engram_dp_shared_memory,
+                            decode_slot_floor=self.engram_decode_slot_floor,
                             local_vmm=local_vmm,
                             remote_reader=remote_reader,
                             shared_pool_endpoint=shared_pool_endpoint,
@@ -1619,7 +1622,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if participates:
             assert hashes is not None
             # One DP gather feeds every layer sharing the split table.
-            gathered = gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
+            gathered = gather_engram_hashes(
+                hashes, dp_shared_memory=self.engram_dp_shared_memory, decode_slot_floor=self.engram_decode_slot_floor
+            )
             if len(layer_ids) != len(config.engram_layer_ids):
                 # Hash slots remain global; the reader batches only this stage's tables.
                 slots = [config.engram_layer_ids.index(layer_id) for layer_id in layer_ids]

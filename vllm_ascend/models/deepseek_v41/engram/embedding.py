@@ -123,6 +123,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_key: str | None = None,
         checkpoint_layer_id: int | None = None,
         dummy: bool = False,
+        *,
+        decode_slot_floor: int | None = None,
     ) -> None:
         if local_vmm and (remote_reader is not None or shared_pool_endpoint):
             raise ValueError("Local Engram VMM cannot be combined with an external shared table")
@@ -145,6 +147,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self.scale_dtype = torch.uint8 if storage_dtype == torch.float8_e4m3fn else torch.float32
         self._dummy = dummy
         self.cpu_offload = cpu_offload
+        self.decode_slot_floor = decode_slot_floor
         self.local_vmm = local_vmm
         if local_vmm and (not cpu_offload or not dp_shared_memory or storage_dtype != torch.int8):
             raise ValueError("Local Engram VMM requires shared CPU offload with INT8/FP32 storage")
@@ -609,7 +612,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         EDP0's ids instead of its own window.
         """
         num_tokens = indices.shape[0]
-        gathered = gather_engram_hashes(indices, dp_shared_memory=self._shared_group is not None)
+        gathered = gather_engram_hashes(
+            indices, dp_shared_memory=self._shared_group is not None, decode_slot_floor=self.decode_slot_floor
+        )
         return self.embed_gathered(gathered, num_tokens)
 
     def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False, *, cpu_ids=None) -> None:

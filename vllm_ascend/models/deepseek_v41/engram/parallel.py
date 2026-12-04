@@ -55,12 +55,12 @@ def resolve_dp_shared_memory(requested: bool) -> bool:
     return requested and get_engram_dp_size() > 1
 
 
-def engram_gathered_num_tokens() -> int:
+def engram_gathered_num_tokens(decode_slot_floor: int | None = None) -> int:
     """Per-rank token slot for the node-local Engram DP x PCP group."""
     context = get_forward_context()
     # Busy and idle decode ranks need a common floor. Compile warmup and
     # local prefill on the same worker can require a larger exchange.
-    slot_floor = context.additional_kwargs.get("engram_decode_slot") or 0
+    slot_floor = 0 if context.additional_kwargs.get("in_profile_run") else (decode_slot_floor or 0)
     dp_metadata = context.dp_metadata
     dp = get_dp_group()
     pcp = get_pcp_group()
@@ -80,7 +80,9 @@ def engram_gathered_num_tokens() -> int:
     return max(slot_floor, int(dp_metadata.num_tokens_across_dp_cpu[first_dp : last_dp + 1].max()))
 
 
-def gather_engram_hashes(hash_ids: torch.Tensor, *, dp_shared_memory: bool = False) -> torch.Tensor:
+def gather_engram_hashes(
+    hash_ids: torch.Tensor, *, dp_shared_memory: bool = False, decode_slot_floor: int | None = None
+) -> torch.Tensor:
     """Collect the n-gram ids of every DP x PCP rank using one split table.
 
     Replicas are padded to a common token slot, including when recompute
@@ -89,7 +91,7 @@ def gather_engram_hashes(hash_ids: torch.Tensor, *, dp_shared_memory: bool = Fal
     dp_group = get_engram_dp_group()
     if dp_group is None or dp_shared_memory:
         return hash_ids
-    slot = engram_gathered_num_tokens()
+    slot = engram_gathered_num_tokens(decode_slot_floor)
     if hash_ids.shape[0] > slot:
         raise ValueError("Engram token count exceeds the DP token slot")
     if hash_ids.shape[0] < slot:

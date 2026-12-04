@@ -215,6 +215,7 @@ def engram_model():
     table.embed_gathered.return_value = torch.ones(2, 3, 1)
     model.layers = [SimpleNamespace(engram=SimpleNamespace(embed_tokens=table))]
     model.engram_dp_shared_memory = True
+    model.engram_decode_slot_floor = None
     model.engram_rotation = torch.eye(32)
     model._engram_input_buffers = None
     model._engram_max_tokens = 8

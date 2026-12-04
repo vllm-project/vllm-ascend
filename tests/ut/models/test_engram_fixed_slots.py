@@ -37,7 +37,6 @@ def runtime(monkeypatch):
     monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: group)
     monkeypatch.setattr(parallel, "get_engram_dp_size", lambda: group.world_size)
     monkeypatch.setattr(parallel, "get_pcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
-    context.additional_kwargs["engram_decode_slot"] = get_model_dp_token_policy(config).decode_slot
     return config, ascend, context
 
 
@@ -47,7 +46,6 @@ def test_decode_slot_with_idle_peers(runtime, max_batched, active_tokens, expect
     config.scheduler_config.max_num_batched_tokens = max_batched
     policy = get_model_dp_token_policy(config)
     assert policy.requires_sync is (max_batched > 432)
-    context.additional_kwargs["engram_decode_slot"] = policy.decode_slot
     group = parallel.get_dp_group()
     counts = [active_tokens] + [0] * (group.world_size - 1)
     for rank, count in enumerate(counts):
@@ -57,7 +55,7 @@ def test_decode_slot_with_idle_peers(runtime, max_batched, active_tokens, expect
             counts if policy.requires_sync else [count] * len(counts)
         )
         hashes = torch.empty((count, 1), dtype=torch.int32)
-        assert parallel.gather_engram_hashes(hashes).shape == (expected_slot, 1)
+        assert parallel.gather_engram_hashes(hashes, decode_slot_floor=policy.decode_slot).shape == (expected_slot, 1)
 
 
 @pytest.mark.parametrize("mode", ["prefill", "recompute_off", "profile"])
@@ -68,12 +66,11 @@ def test_synchronized_paths_keep_metadata_slot(runtime, mode):
         config.kv_transfer_config.is_kv_producer = True
     elif mode == "recompute_off":
         ascend.scheduler_config.recompute_scheduler_enable = False
-    context.additional_kwargs["engram_decode_slot"] = (
-        None if mode == "profile" else get_model_dp_token_policy(config).decode_slot
-    )
+    context.additional_kwargs["in_profile_run"] = mode == "profile"
+    floor = get_model_dp_token_policy(config).decode_slot
     for batch in (12, 512):
         context.dp_metadata.num_tokens_across_dp_cpu.fill_(batch)
-        assert parallel.engram_gathered_num_tokens() == batch
+        assert parallel.engram_gathered_num_tokens(floor) == batch
 
 
 def test_compile_warmup_above_decode_capacity(runtime, monkeypatch):
@@ -83,7 +80,8 @@ def test_compile_warmup_above_decode_capacity(runtime, monkeypatch):
     ascend.get_mc2_comm_alg = lambda: "fullmesh"
     monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
     assert not utils.should_skip_allreduce_across_dp_group(config)
-    assert context.additional_kwargs["engram_decode_slot"] == 432
+    floor = get_model_dp_token_policy(config).decode_slot
+    assert floor == 432
     config.compilation_config = SimpleNamespace(
         compile_sizes=[512],
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -95,7 +93,7 @@ def test_compile_warmup_above_decode_capacity(runtime, monkeypatch):
     def dummy_run(size):
         context.dp_metadata.num_tokens_across_dp_cpu.fill_(size)
         hashes = torch.empty((size, 1), dtype=torch.int32)
-        assert parallel.gather_engram_hashes(hashes).shape == hashes.shape
+        assert parallel.gather_engram_hashes(hashes, decode_slot_floor=floor).shape == hashes.shape
 
     worker = SimpleNamespace(
         vllm_config=config,
@@ -132,10 +130,10 @@ def test_fixed_slot_covers_eager_decode_and_graph_padding(
 
 
 def test_overflow_fails_before_collective_and_bypasses_do_not_need_metadata(runtime, monkeypatch):
-    _, _, context = runtime
+    config, _, context = runtime
     hashes = torch.empty((433, 2, 24), dtype=torch.int32)
     with pytest.raises(ValueError, match="exceeds the DP token slot"):
-        parallel.gather_engram_hashes(hashes)
+        parallel.gather_engram_hashes(hashes, decode_slot_floor=get_model_dp_token_policy(config).decode_slot)
     context.dp_metadata = None
     assert parallel.gather_engram_hashes(hashes, dp_shared_memory=True) is hashes
     monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: None)

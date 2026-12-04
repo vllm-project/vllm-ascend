@@ -586,21 +586,23 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
 def test_shared_table_skips_per_step_dp_gather(monkeypatch):
     calls = []
 
-    def gather(ids, *, dp_shared_memory=False):
-        calls.append(dp_shared_memory)
+    def gather(ids, *, dp_shared_memory, decode_slot_floor):
+        calls.append((dp_shared_memory, decode_slot_floor))
         return ids if dp_shared_memory else torch.cat((ids + 100, ids))
 
     monkeypatch.setattr(embedding_mod, "gather_engram_hashes", gather)
     table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
     setattr(table, "embed_gathered", lambda ids, count: ids[:count])  # noqa: B010 - instance stub
     table._shared_group = object()
+    table.decode_slot_floor = None
     ids = torch.tensor([[7, 8]])
     assert table.forward(ids).tolist() == [[7, 8]]
     table._shared_group = None
+    table.decode_slot_floor = 432
     table.dp_size = 2
     setattr(table, "embed_gathered", lambda gathered, count: gathered[count : 2 * count])  # noqa: B010
     assert table.forward(ids).tolist() == [[7, 8]]
-    assert calls == [True, False]
+    assert calls == [(True, None), (False, 432)]
 
 
 @pytest.mark.parametrize("num_tokens", [0, 2])

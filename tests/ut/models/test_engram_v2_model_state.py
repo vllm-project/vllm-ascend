@@ -66,6 +66,7 @@ def make_model():
     model = object.__new__(model_mod.DeepseekV41Model)
     torch.nn.Module.__init__(model)
     model.has_engram, model.engram_dp_shared_memory = True, True
+    model.engram_decode_slot_floor = None
     model._engram_overlap_enabled = True
     model._engram_input_buffers, model._engram_prepare_stream = None, None
     model._engram_capture_stream, model._engram_capture_events = None, None

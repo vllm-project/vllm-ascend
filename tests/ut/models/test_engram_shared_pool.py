@@ -425,6 +425,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         engram_layout=types.SimpleNamespace(primes=[[[32]], [[32]]]),
         engram_weight_root="unused",
         engram_dp_shared_memory=False,
+        engram_decode_slot_floor=None,
         layers=[layer, layer],
         local_engram_layer_ids=(0, 1),
     )
@@ -478,6 +479,7 @@ def test_merged_model_initializes_rotation_and_registers_replay():
         engram_weight_root="unused",
         engram_root="unused",
         engram_dp_shared_memory=False,
+        engram_decode_slot_floor=32,
         layers=[layer],
         local_engram_layer_ids=(0,),
         has_engram=True,
@@ -501,7 +503,7 @@ def test_merged_model_initializes_rotation_and_registers_replay():
 
     class Embedding:
         def __init__(self, *args, **kwargs):
-            pass
+            assert kwargs["decode_slot_floor"] == 32
 
         def bind_checkpoint(self, *args):
             pass
