@@ -783,7 +783,9 @@ def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer,
 class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
-    def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False):
+    def __init__(
+        self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, flashmla_native=False
+    ):
         block_size = cache_config.block_size
         spec = make_swa_cache_spec(
             block_size=block_size,
@@ -792,6 +794,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             dtype=dtype,
             cache_dtype=cache_config.cache_dtype,
             bounded_replay=bounded_replay,
+            flashmla_native=flashmla_native,
         )
         super().__init__(get_current_vllm_config(), prefix, spec)
         self.head_dim = head_dim
@@ -818,6 +821,7 @@ class DeepseekV41SWAAttention(nn.Module):
         reduce_results=True,
         *,
         use_yarn=False,
+        flashmla_native=False,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -840,6 +844,7 @@ class DeepseekV41SWAAttention(nn.Module):
             original_max_position_embeddings=max_position_embeddings,
             apply_yarn_scaling=use_yarn,
             rope_groups=["default"],
+            flashmla_native=flashmla_native,
         )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
         swa_cache_layer = self.swa_cache_cls(
@@ -853,6 +858,7 @@ class DeepseekV41SWAAttention(nn.Module):
             # which rebuilds the spec without the flag, so the feature is a
             # strict addition to the target's group.
             bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
+            **({"flashmla_native": True} if flashmla_native else {}),
         )
 
         dsa_modules = DSAModules(
@@ -912,6 +918,15 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         layer_idx = int(prefix.split(".")[-2])
         topology = build_layer_plan(config)
         role = topology.layer(layer_idx)
+        native_kernel_path = get_ascend_config().flashmla_native_kernel_path
+        from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
+
+        impl_class = get_v41_cp_classes()[1]
+        if native_kernel_path is not None:
+            from vllm_ascend.attention.dsa_v41_native import AscendDSAV41NativeImpl, validate_native_config
+
+            validate_native_config(vllm_config, config)
+            impl_class = AscendDSAV41NativeImpl
         super().__init__(
             vllm_config=vllm_config,
             config=config,
@@ -922,6 +937,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
+            flashmla_native=native_kernel_path is not None,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role
@@ -939,6 +955,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     block_size=block_size,
                     head_size=width,
                     compress_ratio=role.compress_ratio,
+                    flashmla_native=native_kernel_path is not None,
                 ),
             )
         self.compressor = (
@@ -965,9 +982,9 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.long_kv_source_prefix = f"{source}.long_kv_cache" if role.has_long_context else None
         self.index_k_source_prefix = f"{source}.indexer.k_cache" if role.has_long_context else None
         self.index_source_layer = role.index_source_layer
-        from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
-
-        self.v41_impl = get_v41_cp_classes()[1](
+        if native_kernel_path is not None:
+            impl_class.validate_output_projection(self.dsa_attn.dsa_attn.impl)
+        self.v41_impl = impl_class(
             prefix=prefix,
             role=role,
             topology=topology,

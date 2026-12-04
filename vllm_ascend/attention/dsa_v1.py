@@ -2269,10 +2269,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         # reserves OTP storage during construction, before KV memory profiling.
         pass
 
-    def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
+    def _wo_a_bmm(self, o_proj_input: torch.Tensor, act_scale: torch.Tensor | None = None) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
         if self.support_fp8_attention and _has_weight_scale(self.wo_a):
-            o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
+            if act_scale is None:
+                o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
+            elif act_scale.dtype == torch.int16:
+                act_scale = act_scale.contiguous().view(torch.uint8).unflatten(-1, (-1, 2))
             return torch_npu.npu_transpose_quant_batchmatmul(
                 o_proj_input,
                 self.wo_a.weight,

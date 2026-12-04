@@ -1,0 +1,284 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Own the complete native FlashMLA attention forward for Ascend 950."""
+
+import torch
+import torch.nn.functional as F
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context
+from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.dsa_v41 import (
+    AscendDSAV41Impl,
+    maybe_save_kv_layer_to_connector,
+    wait_for_kv_layer_from_connector,
+)
+from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
+
+
+def validate_native_config(vllm_config, config):
+    parallel = vllm_config.parallel_config
+    if (
+        not uses_a5_packed_cache()
+        or vllm_config.cache_config.block_size != 128
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.use_sequence_parallel_moe
+        or get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
+        or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
+    ):
+        raise ValueError("Native V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
+
+
+@triton.jit
+def _map_slots(
+    indices,
+    lengths,
+    tables,
+    ends,
+    output,
+    Width: tl.constexpr,
+    Columns: tl.constexpr,
+    Padded: tl.constexpr,
+    Requests: tl.constexpr,
+    RequestTile: tl.constexpr,
+    PageRows: tl.constexpr,
+    TableWidth: tl.constexpr,
+    TableRowStride: tl.constexpr,
+    TableColumnStride: tl.constexpr,
+    IndexRowStride: tl.constexpr,
+    IndexColumnStride: tl.constexpr,
+    LengthStride: tl.constexpr,
+    HasLengths: tl.constexpr,
+    Tokens: tl.constexpr,
+):
+    request_ids = tl.arange(0, RequestTile)
+    request_ends = tl.load(ends + request_ids, request_ids < Requests, 0)
+    columns = tl.arange(0, Columns)
+    for row in range(tl.program_id(0), Tokens, tl.num_programs(0)):
+        owner = tl.sum(((request_ids < Requests) & (row >= request_ends)).to(tl.int32), 0)
+        live = owner < Requests
+        valid = live & (columns < Width)
+        if HasLengths:
+            valid &= columns < tl.load(lengths + row * LengthStride)
+        logical = tl.load(indices + row * IndexRowStride + columns * IndexColumnStride, valid, -1).to(tl.int32)
+        logical_page = tl.maximum(logical, 0) // PageRows
+        valid &= (logical >= 0) & (logical_page < TableWidth)
+        page = tl.load(tables + owner * TableRowStride + logical_page * TableColumnStride, valid, 0)
+        slot = tl.where(valid & (page > 0), page * PageRows + logical % PageRows, -1)
+        tl.store(output + row * Padded + columns, slot, columns < Padded)
+
+
+def physical_slots(indices, lengths, block_table, query_start_loc, requests, page_rows):
+    """Translate one KV plane using its own block table and page capacity."""
+    rows = indices.shape[0]
+    indices = indices.reshape(rows, -1)
+    width = indices.shape[1]
+    padded = triton.cdiv(width, 64) * 64
+    result = indices.new_empty((rows, padded), dtype=torch.int32)
+    lengths = None if lengths is None else lengths.reshape(-1)
+    _map_slots[(min(rows, 32),)](
+        indices,
+        indices if lengths is None else lengths,
+        block_table,
+        query_start_loc[1:].contiguous(),
+        result,
+        width,
+        triton.next_power_of_2(padded),
+        padded,
+        requests,
+        triton.next_power_of_2(requests),
+        page_rows,
+        block_table.shape[1],
+        *block_table.stride(),
+        *indices.stride(),
+        0 if lengths is None else lengths.stride(0),
+        lengths is not None,
+        rows,
+    )
+    return result
+
+
+def _logical_indices(indices, lengths):
+    rows = indices.shape[0]
+    indices = indices.reshape(rows, -1).to(torch.int32)
+    if lengths is not None:
+        cols = torch.arange(indices.shape[-1], device=indices.device, dtype=torch.int32)
+        indices = indices.masked_fill(cols >= lengths.reshape(-1, 1), -1)
+    return indices
+
+
+def _gather_range(cache, pages, first, end, output):
+    from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import gather
+
+    if end <= first:
+        return
+    page_rows = cache.shape[1]
+    start_page = first // page_rows
+    end_page = triton.cdiv(end, page_rows)
+    offsets = torch.arange(start_page, end_page, device=pages.device, dtype=torch.int32) * page_rows
+    left = (first - offsets).clamp_min(0)
+    right = (end - offsets).clamp_max(page_rows)
+    segments = torch.stack((pages[start_page:end_page].to(torch.int32), left, right, offsets + left - first), 1)
+    gather(cache, segments, output)
+
+
+def _rebase(indices, first, end, output_offset):
+    return torch.where((indices >= first) & (indices < end), indices - first + output_offset, -1)
+
+
+class AscendDSAV41NativeImpl(AscendDSAV41Impl):
+    """Use pre-RoPE query rows and return MXFP8 attention outputs to WoA."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from vllm_ascend.third_party import flashmla
+
+        if not flashmla.is_flashmla_available():
+            raise RuntimeError(flashmla.UNAVAILABLE_REASON or "The bundled Ascend FlashMLA runtime is unavailable")
+        # Check the writer dependencies during model setup, before KV is allocated.
+        from vllm_ascend.models.deepseek_v41.flashmla_native import native_kv
+
+        self.flashmla = flashmla
+        self.native_kv = native_kv
+
+    @staticmethod
+    def validate_output_projection(projector):
+        if (
+            not projector.support_fp8_attention
+            or getattr(projector.wo_a, "weight_scale", None) is None
+            or projector.n_local_groups != 8
+        ):
+            raise ValueError("Native V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
+
+    def _rotate_query(self, attn, query, cos, sin):
+        # The native kernel applies Q RoPE. The indexer's own Q RoPE stays in
+        # the shared indexer path.
+        pass
+
+    def _write_swa_cache(self, attn, metadata, value):
+        if value.shape[0]:
+            self.native_kv.write(
+                attn.dsa_attn.swa_cache_layer.kv_cache, metadata.flat_slot_mapping[: value.shape[0]], value
+            )
+
+    def _store_long_kv(self, attn, metadata, latent):
+        self.native_kv.write(attn.long_kv_cache.kv_cache, metadata.flat_slot_mapping[: latent.shape[0]], latent)
+
+    def _call_fused(self, kernel, attn, q, positions, **cache):
+        values, scale, *_ = kernel(
+            enable_q_norm=False,
+            rms_norm_eps=0.0,
+            token_positions=positions.to(torch.int32).contiguous(),
+            is_rope_neox_style=False,
+            rope_dim=attn.rope_head_dim,
+            cos_sin_cache=attn.rotary_emb.flashmla_rope_table,
+            n_wv_group=attn.n_local_groups,
+            num_per_channels=32,
+            use_tma_aligned_col_major_sf=True,
+            round_sf=True,
+            use_packed_ue8m0=True,
+            q=q.contiguous(),
+            sm_scale=attn.softmax_scale,
+            attn_sink=attn.attn_sink.detach().float().contiguous(),
+            **cache,
+        )
+        return values, scale
+
+    def _decode(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths):
+        swa = metadata.swa
+        requests = swa.num_actual_reqs or swa.num_reqs
+        swa_indices, swa_lengths = _resolve_window_indices(q, metadata, attn.window_size)
+        swa_slots = physical_slots(
+            swa_indices,
+            swa_lengths,
+            swa.block_table,
+            swa.query_start_loc,
+            requests,
+            swa_cache.shape[1],
+        )
+        long_slots = None
+        if long_cache is not None:
+            long = metadata.attention
+            long_slots = physical_slots(
+                selected, lengths, long.block_table, long.query_start_loc, requests, long_cache.shape[1]
+            )
+        return self._call_fused(
+            self.flashmla.decode,
+            attn,
+            q,
+            positions,
+            k_cache=swa_cache,
+            indices_in_kvcache=swa_slots,
+            extra_k_cache=long_cache,
+            extra_indices_in_kvcache=long_slots,
+        )
+
+    def _prefill(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output):
+        swa = metadata.swa
+        requests = swa.num_actual_reqs or swa.num_reqs
+        boundaries = swa.query_start_loc_cpu[: requests + 1].tolist()
+        seq_lens = swa.seq_lens_cpu[:requests].tolist()
+        swa_indices = _logical_indices(*_resolve_window_indices(q, metadata, attn.window_size))
+        long_indices = None if long_cache is None else _logical_indices(selected, lengths)
+        for req, (start, stop, end) in enumerate(zip(boundaries[:-1], boundaries[1:], seq_lens, strict=True)):
+            if start == stop:
+                continue
+            first = max(0, end - (stop - start) - attn.window_size + 1)
+            swa_rows = end - first
+            long_rows = 0 if long_cache is None else end // metadata.attention.compress_ratio
+            gathered = q.new_empty((swa_rows + long_rows, q.shape[-1]))
+            _gather_range(swa_cache, swa.block_table[req], first, end, gathered[:swa_rows])
+            indices = _rebase(swa_indices[start:stop], first, end, 0)
+            if long_indices is not None:
+                _gather_range(long_cache, metadata.attention.block_table[req], 0, long_rows, gathered[swa_rows:])
+                indices = torch.cat((indices, _rebase(long_indices[start:stop], 0, long_rows, swa_rows)), dim=-1)
+            indices = F.pad(indices, (0, -indices.shape[-1] % 64), value=-1).unsqueeze(1)
+            values, scale = self._call_fused(
+                self.flashmla.prefill,
+                attn,
+                q[start:stop],
+                positions[start:stop],
+                kv=gathered.unsqueeze(1),
+                indices=indices,
+            )
+            output[start:stop] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+
+    def forward(self, attn, positions, hidden_states, output=None):
+        if output is None:
+            output = torch.empty_like(hidden_states)
+        context = get_forward_context()
+        if context.attn_metadata is None:
+            return output.zero_()
+
+        metadata = self._get_layer_metadata(context.attn_metadata)
+        wait_for_kv_layer_from_connector(attn.v41_layer_name)
+        q, indexer = self._prepare_inputs_and_caches(attn, hidden_states, metadata, context.attn_metadata)
+        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        num_tokens = metadata.swa.num_actual_tokens
+        if num_tokens and not self.native_kv.idle_dp_step():
+            positions = metadata.positions[:num_tokens]
+            selected = self._select_sparse_indices(attn, positions, metadata, prepared_indexer=indexer)
+            long_cache, lengths = None, None
+            if self.role.has_long_context:
+                long_cache = context.no_compile_layers[self.long_kv_source_prefix].kv_cache
+                if attn.shared_state.topk_lengths is not None:
+                    lengths = attn.shared_state.topk_lengths[:num_tokens]
+            projector = attn.dsa_attn.dsa_attn.impl
+            requests = metadata.swa.num_actual_reqs or metadata.swa.num_reqs
+            if context.cudagraph_runtime_mode is CUDAGraphMode.FULL or (
+                metadata.swa.num_prefills == 0 and metadata.swa.num_decodes >= requests
+            ):
+                values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
+                output[:num_tokens] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+            else:
+                self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)
+            output[num_tokens:].zero_()
+        else:
+            output.zero_()
+        maybe_save_kv_layer_to_connector(attn.v41_layer_name, swa_cache)
+        return output

@@ -436,12 +436,15 @@ class AscendDSAV41Impl:
             return
         cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
         kv = self._project_kv(attn, hidden_states, cos, sin)
-        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
+        self._write_swa_cache(attn, metadata.swa, kv)
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
+
+    def _rotate_query(self, attn, query, cos, sin):
+        self._apply_rotary(attn, query, cos, sin)
 
     def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
         """Prepare rank-local queries and replicated caches.
@@ -474,7 +477,7 @@ class AscendDSAV41Impl:
             self._write_swa_cache(attn, local_metadata.swa, kv)
         prepared_indexer = None
         if q is not None:
-            self._apply_rotary(attn, q, cos, sin)
+            self._rotate_query(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
@@ -657,7 +660,6 @@ class AscendDSAV41Impl:
         source_cos = source_cos[:num_tokens]
         source_sin = source_sin[:num_tokens]
         index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
-        long_slots = compressor_metadata.cache.slot_mapping[:num_tokens]
         attn.indexer.update_keys(
             latent,
             index_slots,
@@ -665,20 +667,25 @@ class AscendDSAV41Impl:
             source_sin,
         )
         latent = latent.view(-1, 1, attn.head_dim)
-        AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
+        self._apply_rotary(attn, latent, source_cos, source_sin)
+        self._store_long_kv(attn, compressor_metadata.cache, latent.squeeze(1))
+
+    @staticmethod
+    def _store_long_kv(attn, metadata, latent):
+        num_tokens = latent.shape[0]
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             backend.write_attention_cache(
                 attn.long_kv_cache.kv_cache,
-                compressor_metadata.cache.flat_slot_mapping[:num_tokens],
-                latent.squeeze(1),
+                metadata.flat_slot_mapping[:num_tokens],
+                latent,
                 kind="cmp",
             )
         else:
             scatter_cache_sk(
                 attn.long_kv_cache.kv_cache,
-                long_slots,
-                latent.squeeze(1),
+                metadata.slot_mapping[:num_tokens],
+                latent,
             )
 
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
