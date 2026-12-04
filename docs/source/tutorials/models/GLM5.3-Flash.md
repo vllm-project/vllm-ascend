@@ -2204,7 +2204,7 @@ options and constraints, see [Additional Configuration](../../user_guide/configu
   Prefill and Decode contribute `20GB` per worker. Confirm pool hits when
   evaluating reuse benefits.
 
-#### Long shared prefixes on Ascend A5
+#### Long shared prefixes on 950DT products
 
 When requests share a long prompt but have different suffixes, a later
 request can reuse the shared prefix only up to a point where both the MLA
@@ -2212,22 +2212,25 @@ cache and the KDA (Mamba) state are available. If the last retained state
 falls well before the prompts diverge, the engine must recompute part of
 the shared prefix.
 
-For a single-instance GLM-5.3-Flash deployment on A5, try these optional
-settings as a baseline. Replace the corresponding options in the serving
-command in [Section 5.1](#51-single-node-online-deployment).
+For the single-node command on 950DT products in
+[Section 5.1](#glm53-flash-5-1-950dt) (TP8, FP8 KV cache), the scheduler
+block size is 1152 tokens. A positive `--prefix-cache-retention-interval`
+must be a multiple of that block size, or engine startup rejects it. Try
+these optional settings as a baseline and replace the corresponding options
+in that command:
 
 ```bash
 --enable-prefix-caching \
 --enable-chunked-prefill \
 --max-num-batched-tokens 16384 \
---prefix-cache-retention-interval 2176
+--prefix-cache-retention-interval 1152
 ```
 
-The tested configuration used a Mamba block size of 2176 tokens, so this
-interval retains a state at each aligned block boundary. Check the Mamba
-block size and scheduler alignment again if you change the model, cache
-layout, or parallelism. To restore the earlier dense retention behavior,
-set `--prefix-cache-retention-interval None` explicitly.
+Read the `kv lcm block sizes` line in the startup log and keep the interval
+a multiple of that value. The block size follows tensor parallel size, KV
+cache dtype, and the Mamba page. The same state page at TP4 aligns to 2176
+tokens. To restore dense retention, set
+`--prefix-cache-retention-interval None` explicitly.
 
 Retaining more states can increase cache usage. Replay two prompts with a
 known shared prefix in the same order and compare how many tokens the
