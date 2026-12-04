@@ -618,6 +618,16 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
+        # Record whether the user chose a base mode before vLLM adds its own.
+        # Let vLLM use its base mode to compute optimization-level defaults first.
+        compilation_config = vllm_config.compilation_config
+        if (
+            get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS)
+            and "all" not in compilation_config.custom_ops
+            and "none" not in compilation_config.custom_ops
+        ):
+            vllm_config.__dict__["_ascend_default_custom_ops"] = True
+
         # TODO: Remove this memory-saving capture-size override and its ceiling
         # restoration once MC2 is no longer used.
         reduced_cg_cap = _get_reduced_cg_cap(vllm_config)
@@ -1841,9 +1851,10 @@ def _setup_worker_and_scheduler(
 
     refresh_block_size(vllm_config)
 
-    # Automatically activate all custom ops on profiles using the standard path.
-    if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
-        vllm_config.compilation_config.custom_ops = ["all"]
+    # Apply the Ascend base mode after vLLM resolves its optimization defaults.
+    if vllm_config.__dict__.pop("_ascend_default_custom_ops", False):
+        custom_ops = vllm_config.compilation_config.custom_ops
+        custom_ops[:] = ["all", *(op for op in custom_ops if op not in ("all", "none"))]
 
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
