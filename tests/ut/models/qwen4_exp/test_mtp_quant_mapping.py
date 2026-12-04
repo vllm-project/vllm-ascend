@@ -2,6 +2,9 @@
 
 from types import SimpleNamespace
 
+import pytest
+import torch
+
 from vllm_ascend.models.qwen4_exp import mtp
 
 
@@ -224,3 +227,27 @@ def test_mrope_target_preserves_mrope_on_mtp_draft() -> None:
         "mrope_section": [24, 20, 20],
         "mrope_interleaved": True,
     }
+
+
+def test_mixed_mtp_load_skips_only_the_bf16_v_scale():
+    model = mtp.AscendQwen4ExpMTP.__new__(mtp.AscendQwen4ExpMTP)
+    torch.nn.Module.__init__(model)
+    model.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="mxfp8", kv_cache_dtype_skip_layers=["48"])
+    )
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+    for layer, dtype in zip(model.model.layers, ("auto", "mxfp8"), strict=True):
+        layer.self_attn = torch.nn.Module()
+        layer.self_attn.kv_cache_dtype = dtype
+    c8 = model.model.layers[1].self_attn
+    c8.attn = torch.nn.Module()
+    c8.attn.v_cache_scale = torch.nn.Parameter(torch.zeros(1))
+    loaded = model.load_weights([
+        ("model.language_model.mtp.layers.0.self_attn.fa_v.scale", torch.ones(1)),
+        ("mtp.layers.1.self_attn.attn.v_cache_scale", torch.ones(1)),
+    ])
+    assert loaded == {"model.layers.1.self_attn.attn.v_cache_scale"}
+    assert c8.attn.v_cache_scale.item() == 1
+    with pytest.raises(ValueError, match="self_attn.attn"):
+        model.load_weights([("mtp.layers.0.self_attn.attn.unknown", torch.ones(1))])

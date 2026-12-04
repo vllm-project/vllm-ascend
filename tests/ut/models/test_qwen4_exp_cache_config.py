@@ -21,6 +21,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
     PLE,
+    QSAMXFP8Spec,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
@@ -320,6 +321,7 @@ def _allocate_mrv2_kv_cache(
     use_main: bool = False,
     kernel_block_sizes: list[int] | None = None,
     kv_transfer_config=None,
+    forward_context=None,
 ):
     """Allocate and materialize Qwen4Exp cache views through MRV2 only."""
     vllm_config = SimpleNamespace(
@@ -349,6 +351,9 @@ def _allocate_mrv2_kv_cache(
         "get_layers_from_vllm_config",
         lambda *_: layers,
     )
+    if forward_context is not None:
+        forward_context.update(layers)
+        vllm_config.compilation_config = SimpleNamespace(static_forward_context=forward_context)
     raw = attn_utils_v2._allocate_kv_cache(config, {}, torch.device("cpu"))
     if use_main:
         monkeypatch.setattr(attn_utils_v2, "_allocate_kv_cache", lambda *_, **__: raw)
@@ -757,6 +762,47 @@ def test_qsa_block_alignment_reuses_vllm_for_whole_gdn_page(monkeypatch, cache_m
     expected_mamba_block_size = 896 if cache_mode == "align" else None
     assert cache.mamba_block_size == expected_mamba_block_size
     assert cache.mamba_page_size_padded == 896 * 1024
+
+
+def test_mixed_qsa_cache_keeps_c8_stride_and_materializes_private_bf16_pages(monkeypatch) -> None:
+    groups = _groups()
+    main = replace(groups[0], kv_cache_spec=replace(groups[0].kv_cache_spec, head_size=128, head_size_v=128))
+    c8 = QSAMXFP8Spec(
+        block_size=256, num_kv_heads=1, head_size=128, head_size_v=128,
+        dtype=torch.float8_e4m3fn, num_head_slots=2, state_content_bytes=132,
+    )
+    specs = dict.fromkeys(main.layer_names, c8)
+    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
+    all_c8 = build_qwen4_kv_cache_layout(groups, num_blocks=3)
+    assert all_c8 is not None
+    # Multiple skipped layers must receive disjoint physical banks.
+    for name in main.layer_names[1:]:
+        specs[name] = main.kv_cache_spec
+    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
+    budget = 3 * get_qwen4_exp_pool_bytes_per_block(groups)
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
+        ),
+        groups,
+        budget,
+    )
+    assert config is not None and config.num_blocks == 3
+    raw, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    assert layout.slot_backing_size == all_c8.slot_backing_size
+    assert len(caches[main.layer_names[0]]) == 4
+    end = all_c8.backing_size
+    for name in main.layer_names[1:]:
+        key, value = caches[name]
+        assert key.dtype == value.dtype == torch.bfloat16
+        descriptor = next(t for t in config.kv_cache_tensors if name in t.layers)
+        assert descriptor.layers == [name]
+        assert descriptor.offset == key.data_ptr() - raw[name].data_ptr() == end
+        assert descriptor.block_stride == main.kv_cache_spec.page_size_bytes
+        assert key[2].data_ptr() - key[0].data_ptr() == descriptor.block_stride
+        assert value.data_ptr() - key.data_ptr() == key[0].numel() * key.element_size()
+        end += config.num_blocks * descriptor.block_stride
+    assert end == layout.backing_size == raw[main.layer_names[0]].numel()
 
 
 def test_large_ple_uses_one_dense_bank_without_expanding_shared_slots(monkeypatch) -> None:

@@ -223,3 +223,19 @@ def test_init_block_table_layout_tensors_keeps_main_contract():
 
     assert tables.block_sizes_tensor is original
     assert not hasattr(tables, "kernel_block_sizes_tensor")
+
+
+def test_host_mirror_tracks_requested_group_across_slot_reuse():
+    tables = _init_tables([128, 256], 2, 8, [4, 4], torch.device("cpu"))
+    tables.host_block_groups = (1,)
+    tables.host_block_rows = {}
+    with patch.object(BlockTables, "append_block_ids"):
+        tables.append_block_ids(0, ([10], [20]), True)
+        tables.append_block_ids(1, ([11], [21]), True)
+        tables.append_block_ids(0, ([12], [22]), False)
+        assert tables.host_block_rows[0] == {1: [20, 22]}
+        tables.append_block_ids(0, ([13], [23]), True)
+        assert [tables.host_block_rows[i] for i in (1, 0)] == [{1: [21]}, {1: [23]}]
+        tables.redirect_writes_to_null_block = True
+        tables.append_block_ids(0, ([14], [24]), False)
+        assert 0 not in tables.host_block_rows

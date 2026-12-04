@@ -106,8 +106,9 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     QSA_COMPRESSED,
     QSA_MAIN,
     QSA_RAW,
+    Qwen4KVCacheLayout,
     build_qwen4_kv_cache_layout,
-    make_qsa_kernel_page_cache,
+    make_qsa_indexer_views,
     make_slab_view,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
@@ -283,7 +284,11 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             if vllm_version_is("0.34.0")
             else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
         )
-        if full_attention and is_c8_mxfp_kv_quant(vllm_config):
+        if (
+            full_attention
+            and is_c8_mxfp_kv_quant(vllm_config)
+            and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
+        ):
             spec = mxfp_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
@@ -431,6 +436,7 @@ def build_attn_metadata(
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
     req_topk_buffer_slots: torch.Tensor | None = None,
+    host_block_rows: list[dict[int, list[int]]] | None = None,
     req_topk_buffer_active: torch.Tensor | None = None,
     req_topk_buffer_stable_prefixes: torch.Tensor | None = None,
     copy_sfa_draft_index: int | None = None,
@@ -662,6 +668,14 @@ def build_attn_metadata(
             # before building metadata for either execution or graph capture.
             group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
             for variant_names, variant_common in metadata_variants:
+                wants_rows = getattr(attn_metadata_builder, "needs_host_block_rows", None) if host_block_rows else None
+                if wants_rows is not None and wants_rows(attn_group.kernel_block_size) and i in host_block_rows[0]:
+                    block_size = attn_group.kv_cache_spec.block_size
+                    stride = attn_group.kernel_block_stride or block_size // attn_group.kernel_block_size
+                    variant_common = replace(
+                        variant_common,
+                        host_block_geometry=([row[i] for row in host_block_rows], block_size, stride),
+                    )
                 if group_pcp_context is not pcp_context:
                     variant_common = replace(variant_common, pcp_context=group_pcp_context)
                 if for_cudagraph_capture:
@@ -1055,6 +1069,8 @@ def _allocate_kv_cache(
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
+        if not Qwen4KVCacheLayout.supports_layerwise_reuse(layer_kv_cache_spec.values()):
+            raise ValueError("Qwen4 QSA MXFP8 separate scale regions do not support layerwise cache reuse.")
         return allocate_cache_backing(
             kv_cache_config,
             layer_kv_cache_spec,
@@ -1125,7 +1141,7 @@ def _allocate_kv_cache(
     )
     if qwen4_cache_layout is not None:
         backing = _allocate_int8_cache_tensor(
-            qwen4_cache_layout.slot_count * qwen4_cache_layout.slot_backing_size,
+            qwen4_cache_layout.backing_size,
             alignment,
             device,
         )
@@ -1794,7 +1810,12 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
+            if (
+                qwen4_cache_layout is None
+                and type(kv_cache_spec) is FullAttentionSpec
+                and kv_cache_spec.dtype == torch.float8_e4m3fn
+                and is_c8_mxfp_kv_quant(vllm_config)
+            ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
@@ -1809,28 +1830,17 @@ def _reshape_kv_cache_v2(
                 raw_slab = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_slab, torch.Tensor):
                     raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
-                slot_offset = owner.slot * qwen4_cache_layout.slot_backing_size
-                if get_layerwise_reuse_layout(kv_cache_config) is not None and owner.role not in (PLE, HIDDEN):
-                    # Reuse allocation already returns this owner's byte window.
-                    # Keep component offsets relative to that window.
-                    region_name = qwen4_cache_layout.region_name_for_owner(layer_name)
-                    slot_offset = -qwen4_cache_layout.region(region_name).offset
                 if owner.role == QSA_MAIN:
-                    assert isinstance(kv_cache_spec, FullAttentionSpec)
-                    region = qwen4_cache_layout.region("r0")
-                    kv_caches[layer_name] = make_qsa_kernel_page_cache(
-                        raw_slab,
-                        dtype=kv_cache_spec.dtype,
-                        num_blocks=kv_cache_config.num_blocks,
-                        manager_block_size=kv_cache_spec.block_size,
-                        kernel_block_size=kernel_block_size,
-                        num_kv_heads=kv_cache_spec.num_kv_heads,
-                        head_size=kv_cache_spec.head_size,
-                        head_size_v=kv_cache_spec.head_size_v,
-                        storage_offset=slot_offset + region.offset,
-                        block_stride=region.block_stride,
+                    kv_caches[layer_name] = qwen4_cache_layout.bind_qsa_views(
+                        raw_slab, owner, kernel_block_size,
+                        layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
                     )
                     continue
+                if owner.role not in (PLE, HIDDEN):
+                    slot_offset, region = qwen4_cache_layout.owner_region(owner)
+                    if get_layerwise_reuse_layout(kv_cache_config) is not None:
+                        # The reuse allocation starts at this owner's anchor.
+                        slot_offset = -region.offset
                 if owner.role in (QSA_RAW, QSA_COMPRESSED):
                     assert isinstance(kv_cache_spec, AttentionSpec)
                     # ``tokens_per_state`` is the compressed cache's physical
@@ -1845,19 +1855,28 @@ def _reshape_kv_cache_v2(
                         * kv_cache_spec.head_size
                         * get_dtype_size(kv_cache_spec.dtype)
                     )
-                    if expected_page_bytes != region.page_size_bytes:
+                    if expected_page_bytes > region.page_size_bytes:
                         raise ValueError(
                             f"{layer_name} Qwen4 hybrid page mismatch: "
                             f"view={expected_page_bytes}, "
                             f"region={region.page_size_bytes}."
                         )
+                    view_stride = region.page_size_bytes
                     num_view_blocks = kv_cache_config.num_blocks
                     if owner.role == QSA_COMPRESSED:
                         # Match MRV2's virtual block table and builder spec:
                         # each kernel page owns selected_kernel_block_size / ratio keys.
                         kernel_pages = kv_cache_spec.block_size // selected_kernel_block_size
+                        view_stride, remainder = divmod(view_stride, kernel_pages)
+                        if remainder:
+                            raise ValueError("Indexer region must contain whole kernel pages")
                         num_view_blocks *= kernel_pages
                         storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
+                    if owner.role == QSA_COMPRESSED and kv_cache_spec.dtype == torch.uint8:
+                        kv_caches[layer_name] = make_qsa_indexer_views(
+                            raw_slab, kv_cache_spec, num_view_blocks, storage_block_size, slot_offset + region.offset
+                        )
+                        continue
                     kv_caches[layer_name] = make_slab_view(
                         raw_slab,
                         dtype=kv_cache_spec.dtype,
@@ -1868,6 +1887,7 @@ def _reshape_kv_cache_v2(
                             kv_cache_spec.head_size,
                         ),
                         storage_offset=slot_offset + region.offset,
+                        block_stride=view_stride,
                     ).transpose(1, 2)
                     continue
                 if owner.role == PLE:
