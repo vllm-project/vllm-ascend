@@ -171,7 +171,7 @@ def test_existing_mixin_packed_and_postprocess_contract():
     data = inputs([[3, 5], [2, 4]])
     expected = serial(model, data)
     rows = model.encoder_eager_forward(data)
-    dest = {}
+    dest: dict[int, torch.Tensor] = {}
     model.postprocess_encoder_output({"default": rows}, [0, 1], [len(x) for x in expected], dest, batch_mm_kwargs=data)
     for i, item in enumerate(expected):
         torch.testing.assert_close(dest[i], item)
