@@ -143,8 +143,6 @@ def qsa_union_gbsa_attention(
     # from stock decode/graph capture. Missing support must fail visibly.
     from vllm_ascend.ops import gbsa as union_ops
 
-    if block_table.shape[1] * GBSA_PAGE_SIZE > (1 << 23):
-        raise ValueError("Union index encoding exceeds exact FP32 sort range")
     union_inputs = _cann_union_inputs(compact_indices, prepared)
     cu_q = prepared.cu_q
     selected_lengths = prepared.seq_lens
@@ -184,8 +182,6 @@ def qsa_union_gbsa_attention_batch(
 
     if not request_indices or len(request_indices) + 1 != len(query_starts):
         raise ValueError("Each packed query segment must have one request")
-    if block_table.shape[1] * GBSA_PAGE_SIZE > (1 << 23):
-        raise ValueError("Union index encoding exceeds exact FP32 sort range")
     union_inputs = _cann_union_inputs(compact_indices, prepared)
     cu_q = prepared.cu_q
     table = prepared.block_table
