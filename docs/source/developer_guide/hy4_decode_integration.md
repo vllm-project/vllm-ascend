@@ -15,7 +15,15 @@ The recorded environment uses Python 3.12, CANN/HIXL 9.3, torch-npu
 These native dependencies are external. Register torch-npu before probing
 Triton or loading RoPE kernels.
 
-Use `examples/hy4flash/start_hy4flash.sh` for one service, or the
+For one service handling both prefill and decode, pass the checkpoint as the
+first launcher argument. Subsequent arguments are passed directly to vLLM.
+
+```bash
+bash examples/hy4flash/start_hy4flash.sh /path/to/HY4-Flash --port 8100
+```
+
+Set `HY4_MODEL_PATH` to supply the checkpoint when the positional argument is omitted.
+The launcher resolves its torch-npu entry point relative to the script. See the
 [PD launch examples](../../../examples/hy4flash/pd_118/README.md) for separate
 Prefill and Decode services. Update model, source and CANN paths for your host.
 Mooncake's `kv_connector_extra_config.ascend_local_comm_res_path` must point
@@ -40,6 +48,20 @@ This weight format reuses the existing Ascend ModelSlim linear and MoE methods.
 The KV cache retains HY4's native packed FP8 C8 layout and Mooncake transfer
 contract. DFly loads the checkpoint's quantization description before mapping
 its layer names, so a model-wide W4 recipe does not quantize `FLOAT` draft layers.
+
+## Mixed serving
+
+The single-service launcher starts one scheduler and uses local KV for both
+phases. A new prompt can share a batch with requests that are already generating
+tokens. With the launcher's `FULL_DECODE_ONLY` setting, a batch containing
+prefill uses eager attention. A decode-only batch can replay a captured graph
+when its shape and attention layers satisfy the graph guards. Short-context
+replay checks the limits of every participating sparse layer.
+
+To exercise both phases through the same endpoint, start a streaming completion
+with a multi-token output, then submit a different prompt while it is generating.
+Check that both responses finish and inspect the scheduler trace to verify
+that a prefill and a decode ran in the same iteration.
 
 ## Optimization controls
 
