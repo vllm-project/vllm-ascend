@@ -8,11 +8,18 @@ from dataclasses import replace
 from typing import Any
 
 import torch
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
-from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
+from vllm_ascend.core.kv_cache_interface import (
+    AlignedKVCacheTensor,
+    AscendIndexerKPoolTailSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    is_pooled_hisparse_indexer,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
@@ -79,6 +86,8 @@ def prepare_hisparse_cache_views(
     """
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
+    if _bind_pooled_indexer_views(kv_cache_config, prepared_caches):
+        _bind_pooled_dspark_views(kv_cache_config, prepared_caches)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
@@ -112,6 +121,9 @@ def align_hisparse_indexer_specs(
                 alignment = math.lcm(alignment, spec.head_size, torch.float32.itemsize)
             else:
                 alignment = math.lcm(alignment, spec.page_size_bytes)
+        elif isinstance(spec, AscendIndexerKPoolTailSpec):
+            row_bytes = spec.unpadded_page_size_bytes // spec.ring_capacity
+            alignment = math.lcm(alignment, row_bytes)
         elif packed_row_bytes is not None and isinstance(spec, _SYNTHETIC_PAGE_SPECS):
             # Core derives these synthetic specs without the source row alignment.
             # Declare it before shared-slab sizing, never round runtime addresses.
@@ -274,3 +286,80 @@ def _bind_indexer_views(
         kv_caches[name] = (indexer_cache,)
     for layer, block_stride in block_strides:
         layer.hisparse_block_stride = block_stride
+
+
+def view_hisparse_kpool_cache(cache: torch.Tensor, spec: AscendMLAAttentionSpec) -> tuple[torch.Tensor, ...]:
+    """Expose HiSparse pooled keys and scales in PA_BBND layout."""
+    width = spec.head_size
+    rows = spec.num_states
+    row_elements = spec.state_content_size_bytes // cache.element_size()
+    if (
+        cache.ndim != 4
+        or cache.shape[1:] != (1, rows, row_elements)
+        or cache.stride()[2:] != (row_elements, 1)
+        or cache.dtype != spec.dtype
+        or cache.stride(0) < rows * row_elements
+    ):
+        raise ValueError("Invalid HiSparse KPool cache geometry.")
+    if not spec.scale_dim:
+        return (cache.transpose(1, 2),)
+
+    # K followed by scales in each manager page, the same component
+    # order as the ordinary Indexer. Page IDs and write slots need no rebase.
+    pages = cache.shape[0]
+    stride = cache.stride(0)
+    key_bytes = rows * width
+    scale_size = get_dtype_size(spec.scale_dtype)
+    scale_offset = cache.storage_offset() + key_bytes
+    if (
+        cache.element_size() != 1
+        or spec.scale_dim != 1
+        or row_elements != width + scale_size
+        or stride % scale_size
+        or scale_offset % scale_size
+    ):
+        raise ValueError("Invalid HiSparse KPool scale alignment.")
+    keys = cache.as_strided((pages, rows, 1, width), (stride, width, width, 1))
+    scale_base = cache.as_strided((0,), (1,), storage_offset=0).view(spec.scale_dtype)
+    scales = scale_base.as_strided(
+        (pages, rows, 1, 1), (stride // scale_size, 1, 1, 1), storage_offset=scale_offset // scale_size
+    )
+    return keys, scales
+
+
+def _bind_pooled_indexer_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> bool:
+    """Bind pooled keys and tails, and report whether this layout has a pooled indexer."""
+    has_pooled_indexer = False
+    for group in kv_cache_config.kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group).items():
+            if isinstance(spec, AscendIndexerKPoolTailSpec):
+                # Core's shape is [blocks, 1, ring_capacity, 2 * head_dim].
+                kv_caches[name] = (kv_caches[name].squeeze(1),)
+            elif is_pooled_hisparse_indexer(spec):
+                kv_caches[name] = view_hisparse_kpool_cache(kv_caches[name], spec)
+                has_pooled_indexer = True
+    return has_pooled_indexer
+
+
+def _bind_pooled_dspark_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> None:
+    """Expose DSpark's BF16 K/V planes within each Core block-outer page."""
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    for group in kv_cache_config.kv_cache_groups:
+        if not getattr(group, "draft_prefix_only", False):
+            continue
+        for name, spec in get_group_layer_layouts(group).items():
+            if not isinstance(spec, SlidingWindowSpec) or spec.dtype != torch.bfloat16:
+                continue
+            cache = kv_caches[name]
+            # Core allocates a logical [blocks, heads, tokens, K + V] view.
+            # Ascend's draft writer and FIA consume separate BSND components.
+            blocks, heads, tokens, width = cache.shape
+            itemsize = cache.element_size()
+            block_stride = cache.stride(0)
+            span = (blocks - 1) * block_stride + heads * tokens * width
+            raw = cache.as_strided((span,), (1,)).view(torch.int8)
+            shapes = ((blocks, tokens, heads, spec.head_size), (blocks, tokens, heads, spec.head_size_v))
+            kv_caches[name] = tuple(
+                create_cache_component_views(raw, shapes, (spec.dtype, spec.dtype), block_stride * itemsize)
+            )

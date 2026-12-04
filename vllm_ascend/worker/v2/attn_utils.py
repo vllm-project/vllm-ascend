@@ -98,6 +98,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
+from vllm_ascend.hisparse import require_hybrid_hisparse_core, supports_pooled_hisparse, uses_pooled_hisparse
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
@@ -209,6 +210,13 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     configs: dict[str, Any] = {}
     attention_layer_names: list[str] = []
     mamba_specs: dict[str, MambaSpec] = {}
+    hisparse_enabled = vllm_config.attention_config.hisparse_config is not None
+    pooled_hisparse = uses_pooled_hisparse(vllm_config)
+    if pooled_hisparse:
+        require_hybrid_hisparse_core()
+        if not supports_pooled_hisparse(vllm_config):
+            raise ValueError("Pooled HiSparse requires A5 FP8 NoPE, FP8 KPool with size 4 and DP/PP/PCP/DCP=1.")
+    packed_sources: set[str] = set()
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     for layer_name, attn_module in attn_layers.items():
@@ -259,13 +267,17 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
+        if isinstance(attn_module, MLAAttention) and hisparse_enabled and attn_module.hisparse_cache is not None:
             # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
             if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
-                from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-                source_layout.update(head_size=C8_ROW_BYTES, dtype=attn_module.impl.c8_cache_dtype)
+                row_bytes = attn_module.impl.sfa_qsfa_packed_kv_head_dim
+                packed_sources.add(layer_name)
+                source_layout.update(head_size=row_bytes, dtype=attn_module.impl.c8_cache_dtype)
+                if pooled_hisparse:
+                    source_layout.update(
+                        state_content_bytes=row_bytes, block_stride_alignment=row_bytes, page_size_padded=None
+                    )
             kv_cache_spec[layer_name] = replace(
                 spec, is_index_group_leader=attn_module.hisparse_cache.runtime.is_group_leader, **source_layout
             )
@@ -292,7 +304,9 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             attention_layer_names.append(layer_name)
             continue
 
-    if mamba_specs:
+    if pooled_hisparse:
+        kv_cache_spec.update(mamba_specs)
+    elif mamba_specs:
         if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
             # K3.1 recurrent padding is settled by NPUPlatform before the
             # layers construct their specs. Keep indexer/draft pages native.
@@ -337,7 +351,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 
         packed_row_bytes = None
-        if get_ascend_config().enable_sparse_sfa_c8:
+        if not pooled_hisparse and get_ascend_config().enable_sparse_sfa_c8:
             from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
             packed_row_bytes = C8_ROW_BYTES
@@ -350,6 +364,14 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 attn_layers,
             )
             kv_cache_spec = {name: config.spec for name, config in configs.items()}
+        if pooled_hisparse:
+            # Give the NoPE resident path a paged view of the device slab.
+            for name in packed_sources:
+                source = kv_cache_spec[name]
+                kv_cache_spec[name] = replace(source, block_stride_alignment=source.page_size_bytes)
+            # Core may have rebuilt Mamba specs when it selected its source page.
+            for name in mamba_specs:
+                kv_cache_spec[name] = replace(kv_cache_spec[name], page_size_padded=None)
         kv_cache_spec = align_hisparse_indexer_specs(kv_cache_spec, packed_row_bytes=packed_row_bytes)
     return kv_cache_spec, configs
 

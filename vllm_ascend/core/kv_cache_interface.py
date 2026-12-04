@@ -4,10 +4,9 @@
 import inspect
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Self
 
 import torch
-from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -17,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -44,6 +44,15 @@ class AlignedKVCacheTensor(KVCacheTensor):
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
     """Return the MLA compression ratio across vLLM cache-spec APIs."""
     return kv_cache_spec.tokens_per_state
+
+
+def is_pooled_hisparse_indexer(spec: KVCacheSpec) -> bool:
+    """Identify the device-only compressed key cache by its declared geometry."""
+    return (
+        isinstance(spec, AscendMLAAttentionSpec)
+        and spec.cache_role is SparseCacheRole.INDEXER
+        and get_kv_cache_compression_ratio(spec) > 1
+    )
 
 
 def is_circular_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:
