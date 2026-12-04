@@ -104,7 +104,6 @@ def require_hisparse_host_tcp() -> None:
 
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
-MEMCACHE_SSD_MEDIA_TYPE = 2
 _HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
 
 # memfabric (hybm) validates the host Ascend driver against its internal
@@ -505,46 +504,14 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
+        # The default layerwise query waits for SSD-to-DRAM rewarm.
         infos = self.store.batch_get_key_info(keys)
         if not for_load:
             return infos
         if infos is None or len(infos) != len(keys):
             logger.error("Memcache key-info response length mismatch")
             return [None] * len(keys)
-        rewarmed = False
-        for key, info in zip(keys, infos, strict=True):
-            # A missing key yields a None entry: there is no SSD object to
-            # rewarm, and the caller treats it as not loadable.
-            if info is None:
-                continue
-            # MEDIA_SSD=2 has no directly readable GVA. Query and AddLease
-            # do not rewarm in the deployed SDK; only the regular Get path
-            # waits for SSD -> DRAM completion. Its API requires a full-size
-            # destination. UBoE does not enable host swap buffers by default,
-            # so use one registered temporary NPU blob at a time.
-            if (
-                info.size() <= 0
-                or MEMCACHE_SSD_MEDIA_TYPE not in info.type_list()
-                or any(gva > 0 for gva in info.gva_list())
-            ):
-                continue
-            size = info.size()
-            scratch = torch.empty(size, dtype=torch.uint8, device="npu")
-            address = scratch.data_ptr()
-            registered = self.store.register_buffer(address, size)
-            if registered != 0:
-                logger.error("Memcache SSD rewarm buffer registration failed: result=%s", registered)
-                return [None] * len(keys)
-            try:
-                results = self.store.batch_get_into([key], [address], [size], MmcDirect.COPY_G2L.value)
-            finally:
-                self.store.unregister_buffer(address, size)
-            if results != [0]:
-                logger.error("Memcache SSD rewarm failed: key=%s, results=%s", key, results)
-                return [None] * len(keys)
-            rewarmed = True
-            logger.debug("Memcache layerwise SSD rewarm completed key=%s bytes=%d", key, size)
-        return self.store.batch_get_key_info(keys) if rewarmed else infos
+        return infos
 
     def batch_get_into_buffers(
         self,
