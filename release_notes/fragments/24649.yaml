@@ -1,0 +1,5 @@
+pr: 24649
+entries:
+  - category: other
+    text: A3 workloads with CANN 9.3.0 B076 use the official RMSNorm dynamic quantization kernel for contiguous BF16 matrices without smoothing or beta.
+    hardware: [A3]
