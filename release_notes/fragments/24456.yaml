@@ -1,0 +1,7 @@
+pr: 24456
+entries:
+  - category: performance
+    text: >-
+      The layerwise PD example proxy reduces copying overhead for long token-ID
+      prompts and runs four workers by default. Use --workers N to change the
+      worker count. D callbacks use the proxy port.

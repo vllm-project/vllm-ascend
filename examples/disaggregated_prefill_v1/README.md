@@ -1,5 +1,7 @@
 # Load balance proxy session affinity
 
+Both example proxies support `--workers N` to set the number of processes sharing the proxy port. The non-layerwise proxy defaults to one worker and the layerwise proxy defaults to four.
+
 The `load_balance_proxy_server_example.py` proxy can keep a multi-turn
 conversation on the same prefill endpoint to reuse its prefix cache. Enable
 this optional policy with `--enable-prefill-affinity`:
