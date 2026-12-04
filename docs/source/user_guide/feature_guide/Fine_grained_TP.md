@@ -100,8 +100,10 @@ sizes default to `1`. A value of `0` also disables a split.
 
 On A5, Kimi KDA projection TP with `weight_nz_mode=2` uses KN NZ weights and
 AIC-only GMM for beta and the output gate. Beta overlaps QKV dynamic
-quantization. The output gate starts alongside the combined QKV/beta exchange;
-any remaining gate work can overlap the following convolution. QKV retains
+quantization. The output gate starts on an auxiliary stream alongside the
+combined QKV/beta exchange. Convolution runs on the main stream after the
+exchange and head restoration, and can overlap any remaining gate work.
+Actual overlap depends on the workload and requires profiling. QKV retains
 its existing NZ layout. Other weight modes retain the existing projection schedule.
 
 #### LM Head TP and Speculative Decoding

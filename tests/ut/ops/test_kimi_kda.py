@@ -891,13 +891,19 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         g_group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
     layout = common_projection.KDAInputProjectionTPLayout
     q_layout, g_layout = layout(q_group, 2, 2), layout(g_group, 2, 2)
+    restore_qkv_beta = q_layout.restore_qkv_beta
     restore_gate = g_layout.restore_gate
+
+    def restore_qkv(received, capacity):
+        mark("restore_QKV_beta")
+        return restore_qkv_beta(received, capacity)
 
     def restore(received, capacity):
         mark("restore_G")
         return restore_gate(received, capacity)
 
     monkeypatch.setattr(g_layout, "restore_gate", restore)
+    monkeypatch.setattr(q_layout, "restore_qkv_beta", restore_qkv)
 
     def linear(name, width):
         def apply(x):
@@ -1013,6 +1019,8 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     assert trace.index(("F_a", "main")) < trace.index(("F_b", "main")) < quant_index < gate_index
     if q_group is not None:
         qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
+        restore_index = trace.index(("restore_QKV_beta", "main"))
+        assert qkv_exchange_index < restore_index
         assert gate_index < qkv_exchange_index
         if in_profile_run:
             assert trace.index(("AG", "main")) < trace.index(("F_a", "main"))
@@ -1039,6 +1047,8 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     else:
         first_kernel = "verify" if speculative else "recurrent"
         assert gate_index < trace.index(("conv", "main")) < trace.index((first_kernel, "main"))
+        if q_group is not None:
+            assert restore_index < trace.index(("conv", "main"))
         if g_group is not None:
             assert trace.index(("conv", "main")) < gate_exchange_index < trace.index((first_kernel, "main"))
             assert trace[-3] == ("join", "main")
