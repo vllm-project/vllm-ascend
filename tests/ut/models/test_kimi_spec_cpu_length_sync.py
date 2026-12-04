@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
@@ -77,14 +78,23 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, native, dcp, recover
         req_id_to_index={"a": 0, "b": 1},
     )
     runner.num_computed_tokens_cpu = torch.full((2,), -1)
-    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(2, dtype=torch.int32))
+    seq_lens_cpu = torch.zeros(2, dtype=torch.int32)
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
     scheduler = SimpleNamespace(
         num_scheduled_tokens={"a": 4, "b": 4}, scheduled_cached_reqs=SimpleNamespace(req_ids=["b", "a"])
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
     monkeypatch.setattr(torch, "npu", SimpleNamespace(stream=lambda _: nullcontext()), raising=False)
     NPUModelRunner._copy_num_computed_tokens_to_cpu(runner)
-    NPUModelRunner._update_seq_lens_cpu(runner, scheduler, ["b", "a"])
+    batch_req_state = SimpleNamespace(
+        req_ids=["b", "a"],
+        idx_mapping_np=np.array([runner.req_states.req_id_to_index[req_id] for req_id in ["b", "a"]], dtype=np.intp),
+        num_scheduled_tokens=np.array(
+            [scheduler.num_scheduled_tokens[req_id] for req_id in ["b", "a"]], dtype=np.int32
+        ),
+        num_draft_tokens_np=None,
+    )
+    NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch_req_state)
     assert runner.num_computed_tokens_event.record.call_count == int(not native)
     assert runner.num_computed_tokens_event.synchronize.call_count == int(not native)
     assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if native else [98, 195])
