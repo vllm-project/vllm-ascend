@@ -2146,15 +2146,22 @@ def _run_prepare_inputs(
         return prepared, batch
 
 
-def test_prepare_inputs_common_path():
+@pytest.mark.parametrize("engram", [False, True])
+def test_prepare_inputs_common_path(engram):
     runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner()
     scheduler_output.mamba_prefill_checkpoints = {1: {"r1": (2, 7)}}
+    if engram:
+        runner.model_state.prepare_attn_with_engram = Mock()
     batch_req_state.prefill_runs_as_decode_np = np.array([False, False])
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
     if not vllm_version_is("0.34.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
+    if engram:
+        assert out.hy4_engram_req_states is runner.req_states
+    else:
+        assert not hasattr(out, "hy4_engram_req_states")
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
