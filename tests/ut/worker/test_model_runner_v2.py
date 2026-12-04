@@ -2,6 +2,7 @@ import ast
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
+from threading import Event, get_ident
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
@@ -13,6 +14,7 @@ from vllm import envs
 from vllm.config import CompilationMode, CUDAGraphMode, ParallelConfig
 from vllm.config.attention import AttentionConfig
 from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector, MultiKVConnectorMetadata
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
@@ -21,6 +23,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
@@ -35,6 +38,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -2019,6 +2023,116 @@ def test_prepare_inputs_common_path():
     assert out is partitioned
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
+
+
+@pytest.mark.parametrize("failure", [None, "metadata", "gva"])
+def test_mrv2_overlaps_gva_with_attention_metadata(monkeypatch, stub_dp_skip_gate, failure):
+    calls = []
+    preparing = Event()
+    resume_preparation = Event()
+    runner_thread = get_ident()
+
+    def begin(metadata):
+        assert get_ident() == runner_thread
+        calls.append(("fence", metadata))
+
+    def prepare(metadata):
+        assert get_ident() != runner_thread
+        calls.append(("gva_started", metadata))
+        preparing.set()
+        assert resume_preparation.wait(timeout=5)
+        if failure == "gva":
+            raise RuntimeError("gva failed")
+        calls.append(("gva_finished", metadata))
+
+    gva_connector = AscendStoreConnector.__new__(AscendStoreConnector)
+    gva_connector.use_layerwise = True
+    gva_connector.layerwise_data_plane = "gva"
+    gva_connector._prepared_gva_metadata = None
+    gva_connector.connector_worker = SimpleNamespace(
+        wait_for_previous_save=Mock(),
+        begin_layerwise_step=Mock(side_effect=begin),
+        build_layerwise_transfer_tasks=Mock(side_effect=prepare),
+        prepare_layerwise_step=Mock(),
+        discard_prepared_gva=Mock(side_effect=lambda metadata: calls.append(("discard", metadata))),
+    )
+    other_connector = Mock(sub_connectors=())
+    multi_connector = MultiConnector.__new__(MultiConnector)
+    multi_connector._connectors = [other_connector, gva_connector]
+    active_connector = ActiveKVConnector.__new__(ActiveKVConnector)
+    active_connector.kv_connector = multi_connector
+    active_connector._disabled = False
+    gva_metadata = object()
+    other_metadata = object()
+    scheduler_output = SimpleNamespace(
+        kv_connector_metadata=MultiKVConnectorMetadata((other_metadata, gva_metadata)),
+        total_num_scheduled_tokens=4,
+        num_scheduled_tokens={0: 4},
+        has_sync_kv_loads=False,
+    )
+    runner = _make_runner()
+    runner.device = torch.device("npu:3")
+    set_device = Mock(side_effect=lambda device: calls.append(("device", device)))
+    monkeypatch.setattr(torch.npu, "set_device", set_device)
+    input_batch = object()
+    submit_gva = runner._submit_layerwise_gva
+
+    def submit_until_wait(job):
+        future = submit_gva(job)
+        get_result = future.result
+
+        def result():
+            calls.append(("wait", None))
+            resume_preparation.set()
+            return get_result(timeout=5)
+
+        monkeypatch.setattr(future, "result", result)
+        return future
+
+    def build_batch(self, scheduler_output, **_kwargs):
+        assert self.prepare_inputs(scheduler_output, object(), object(), 0) is input_batch
+        assert preparing.wait(timeout=5)
+        assert not resume_preparation.is_set()
+        calls.append(("metadata", None))
+        if failure == "metadata":
+            raise RuntimeError("metadata failed")
+        active_connector.pre_forward(scheduler_output)
+        calls.append(("bound", gva_connector._get_connector_metadata()))
+        return input_batch
+
+    monkeypatch.setattr(runner, "_prepare_inputs_impl", lambda *_args: input_batch)
+    monkeypatch.setattr(runner, "_submit_layerwise_gva", submit_until_wait)
+    monkeypatch.setattr(GPUModelRunner, "execute_model", build_batch)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.get_kv_transfer_group", lambda: multi_connector)
+
+    try:
+        if failure is None:
+            assert runner.execute_model(scheduler_output) is input_batch
+            other_connector.bind_connector_metadata.assert_called_once_with(other_metadata)
+        else:
+            with pytest.raises(RuntimeError, match=f"{failure} failed"):
+                runner.execute_model(scheduler_output)
+            other_connector.bind_connector_metadata.assert_not_called()
+    finally:
+        resume_preparation.set()
+        if executor := getattr(runner, "_layerwise_gva_executor", None):
+            executor.shutdown()
+
+    expected = [
+        ("fence", gva_metadata),
+        ("device", runner.device),
+        ("gva_started", gva_metadata),
+        ("metadata", None),
+        ("wait", None),
+    ]
+    if failure != "gva":
+        expected.append(("gva_finished", gva_metadata))
+        expected.append(("discard" if failure == "metadata" else "bound", gva_metadata))
+    assert calls == expected
+    gva_connector.connector_worker.prepare_layerwise_step.assert_not_called()
+    assert gva_connector._prepared_gva_metadata is None
+    assert gva_connector._gva_preparation is None
 
 
 @pytest.mark.parametrize("enabled", [True, False])

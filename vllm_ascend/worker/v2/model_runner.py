@@ -19,7 +19,8 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -147,7 +148,12 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
+from vllm_ascend.worker.v2.kv_connector import (
+    MambaCopyKVConnector,
+    cancel_layerwise_gva_preparation,
+    needs_mamba_state_copy_after_load,
+    prepare_layerwise_gva,
+)
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
@@ -184,6 +190,7 @@ class NPUModelRunner(GPUModelRunner):
     max_num_tokens: int
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        self._layerwise_gva_executor: ThreadPoolExecutor | None = None
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         model_config = getattr(vllm_config, "model_config", None)
@@ -710,6 +717,9 @@ class NPUModelRunner(GPUModelRunner):
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
+        if executor := getattr(self, "_layerwise_gva_executor", None):
+            executor.shutdown()
+            self._layerwise_gva_executor = None
         expert_offload.shutdown(self)
 
         model = getattr(self, "model", None)
@@ -875,6 +885,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if forward_failed and has_kv_transfer_group():
+                    cancel_layerwise_gva_preparation(get_kv_transfer_group())
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1300,8 +1312,28 @@ class NPUModelRunner(GPUModelRunner):
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self._is_diffusion_gemma:
             # Preserve upstream canvas allocation and its zero bonus tokens.
-            return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+            input_batch = super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+        else:
+            input_batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        # Upstream only calls prepare_inputs for real forwards, after batch dispatch.
+        # Build GVA tasks while the runner prepares attention metadata.
+        if has_kv_transfer_group():
+            metadata = scheduler_output.kv_connector_metadata
+            assert metadata is not None
+            prepare_layerwise_gva(get_kv_transfer_group(), metadata, self._submit_layerwise_gva)
+        return input_batch
+
+    def _submit_layerwise_gva(self, prepare: Callable[[], None]) -> Future[None]:
+        executor = getattr(self, "_layerwise_gva_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="layerwise-gva",
+                initializer=torch.npu.set_device,
+                initargs=(self.device,),
+            )
+            self._layerwise_gva_executor = executor
+        return executor.submit(prepare)
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False

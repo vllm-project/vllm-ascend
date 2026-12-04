@@ -1,0 +1,6 @@
+pr: 24318
+entries:
+  - category: performance
+    text: >-
+      MRv2 inference with MemCache layerwise KV offloading prepares KV
+      transfers in parallel with attention metadata during each inference step.
