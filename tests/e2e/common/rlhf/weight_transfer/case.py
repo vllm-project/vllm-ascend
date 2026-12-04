@@ -156,9 +156,11 @@ def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.devic
 # (EngramLayout draws one prime per n-gram size and head pair near it), not
 # `engram_num_embeddings`, so the released 384M x 256 BF16 tables (~183 GiB) become
 # ~241 MiB per rank at TP=2 and fit the two cards with the rest of the payload.
-# `cpu_offload: false` keeps the table on the device: host registration fails on A3
-# (`aclrtHostRegisterV2 rc=107000`), which would keep this lane red for a reason
-# unrelated to what it guards.
+# The table is offloaded to host memory (`cpu_offload: true`), which is the
+# configuration the OOM and the stale-rows bug were reported for: the lookup reads
+# the registered host range, so a reload must not materialize the table on the
+# device. `npu.HostUvaBuffer` falls back to `MAPPED` when the runtime rejects the
+# `PINNED` hint (A3 reports `aclrtHostRegisterV2 rc=107000`).
 #
 # The value update of the table is covered by #22162 (the loader installs the rows a
 # weight update transfers). This case must therefore run on a tree that carries that
@@ -214,9 +216,9 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
     extra_server_args=(
         "--tokenizer-mode",
         "deepseek_v41",
-        # Device-resident table: host registration fails on A3.
+        # Host-offloaded table: the configuration the reported bug was about.
         "--engram-config",
-        '{"cpu_offload": false}',
+        '{"cpu_offload": true}',
     ),
     weight_source_factory=_deepseek_v41_weight_source,
 )

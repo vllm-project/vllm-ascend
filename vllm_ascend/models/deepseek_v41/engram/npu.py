@@ -10,11 +10,9 @@ copy nor a host-side gather.
 """
 
 import ctypes
-import logging
 import mmap
 from functools import cache
 from multiprocessing import shared_memory
-from time import monotonic
 from typing import cast
 from unittest.mock import patch
 
@@ -22,13 +20,29 @@ import torch
 import torch.distributed as dist
 from vllm.logger import logger
 
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import ACL_HOST_REG_MAPPED, DeviceOperator
 
 SCALE_GROUP = 32
 # A 384M row table overflows the 32 bit offset arithmetic a single Triton tile
 # can express, so the device address of every group of rows is published
 # separately.
 CHUNK_ROWS = 1 << 22
+
+
+def _register_host_range(lib, pointer, size: int) -> None:
+    """Register a host range, falling back to MAPPED when PINNED is rejected.
+
+    Some A3 runtimes reject the PINNED hint with ``rc=107000``; MAPPED alone still
+    publishes the address the gather kernel reads, so a host-offloaded table works
+    there without a hardware-specific flag choice.
+    """
+    flags = DeviceOperator.host_register_flags()
+    rc = lib.aclrtHostRegisterV2(pointer, size, flags)
+    if rc and flags != ACL_HOST_REG_MAPPED:
+        logger.warning("aclrtHostRegisterV2 rejected flags=%s (rc=%s); retrying with MAPPED only", flags, rc)
+        rc = lib.aclrtHostRegisterV2(pointer, size, ACL_HOST_REG_MAPPED)
+    if rc:
+        raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
 
 
 def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
@@ -182,9 +196,7 @@ class HostUvaBuffer:
         try:
             self.buffer = (ctypes.c_char * size).from_address(self.pointer.value)
             self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
-            rc = self.lib.aclrtHostRegisterV2(self.pointer, size, DeviceOperator.host_register_flags())
-            if rc:
-                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
+            _register_host_range(self.lib, self.pointer, size)
             self._registered = True
             address = ctypes.c_void_p()
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
@@ -302,7 +314,7 @@ class SharedUvaBuffer:
     mapping with CANN. The leader unlinks it after all ranks have attached.
     """
 
-    def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
+    def __init__(self, shape, dtype, device, group, buffer_name, module):
         self.lib = _host_library()
         self.group = group
         rows = int(shape[0])
@@ -341,29 +353,12 @@ class SharedUvaBuffer:
             assert self.shm.size >= size
             address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
             _madvise_hugepage(self.shm, size)
-            flags = DeviceOperator.host_register_flags()
-            reporting_error = ""
-            log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
-            if log_registration:
-                rank = dist.get_global_rank(cpu_group, group.rank_in_group)
-                table = buffer_name.removeprefix("_").removesuffix("_uva")
-                registration = f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={size} shm={name}"
-                logger.info("Shared Engram registration start %s", registration)
-                started = monotonic()
-            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, flags)
-            if not rc:
-                # Let close() unregister the range even if the end clock or logger raises.
-                self.pointer = address_of_mapping
-            if log_registration:
-                try:
-                    elapsed = monotonic() - started
-                    logger.info("Shared Engram registration end %s elapsed=%.6fs rc=%d", registration, elapsed, rc)
-                except Exception as exc:
-                    if not rc:
-                        raise
-                    reporting_error = f"; completion reporting failed: {type(exc).__name__}: {exc}"
-            if rc:
-                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}{reporting_error}")
+            _register_host_range(self.lib, address_of_mapping, size)
+            # Registration succeeded: from here on the mapping owes exactly one
+            # aclrtHostUnregister, and close() must keep the owner until it
+            # returns success.  ``pointer`` is therefore set only
+            # after the registration it has to undo exists.
+            self.pointer = address_of_mapping
             address = ctypes.c_void_p()
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
             if rc:
@@ -382,11 +377,7 @@ class SharedUvaBuffer:
 
         errors: list[str | None] = [None] * group.world_size
         dist.all_gather_object(errors, error, group=cpu_group)
-        failures = "; ".join(
-            f"rank {dist.get_global_rank(cpu_group, index)}: {failure}"
-            for index, failure in enumerate(errors)
-            if failure is not None
-        )
+        failures = "; ".join(f"rank {rank}: {failure}" for rank, failure in enumerate(errors) if failure is not None)
         # Fence every mapping (or every failure) before the leader unlinks.
         dist.barrier(group=cpu_group)
         # Unlink while the leader still owns the SharedMemory handle: close()
