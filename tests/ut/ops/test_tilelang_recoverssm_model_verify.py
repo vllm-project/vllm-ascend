@@ -260,3 +260,66 @@ def test_prepare_verify_step_meta_boundary_checks(monkeypatch):
             state_stride=state_stride,
             tokens=4,
         )
+
+
+def test_run_model_verify_flushes_stream_after_triton_pack(monkeypatch):
+    """TileLang direct C++ launch must re-acquire the NPU stream after Triton pack."""
+    from types import SimpleNamespace
+
+    from vllm_ascend.ops.tilelang.qwen.gdn_recoverssm import a3 as a3_pkg
+
+    module, _ = _load_model_verify_kernel(monkeypatch, "_stream_order_test")
+    events: list[str] = []
+
+    class _FakePack:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                events.append("triton_pack")
+
+            return _launch
+
+    class _FakeAdapter:
+        def _forward_from_prebuild_lib(self, *args, stream=None):
+            events.append(f"tilelang_cube:{stream}")
+
+    fake_kernel = SimpleNamespace(adapter=_FakeAdapter())
+    stream_calls = iter([101, 202])
+    fake_npu = SimpleNamespace(
+        current_stream=lambda device=None: SimpleNamespace(npu_stream=next(stream_calls)),
+        is_current_stream_capturing=lambda: True,
+        current_device=lambda: 0,
+    )
+    monkeypatch.setattr(module, "pack_model_verify", _FakePack())
+    monkeypatch.setattr(module, "_get_kernel", lambda *args, **kwargs: fake_kernel)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    fake_torch_npu = SimpleNamespace(
+        _C=SimpleNamespace(
+            _npu_getCurrentRawStream=lambda dev: (events.append(f"drain_task_queue:{dev}"), 303)[1]
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(module, "launch_a3", a3_pkg.launch_a3)
+
+    rows, tokens, pages = 2, 8, 8
+    out = torch.empty((1, tokens, 24, 128), dtype=torch.bfloat16)
+    module.run_model_verify(
+        torch.zeros((24,), dtype=torch.float32),
+        torch.zeros((1, tokens, 24), dtype=torch.bfloat16),
+        torch.zeros((1, tokens, 24), dtype=torch.bfloat16),
+        torch.zeros((24,), dtype=torch.float32),
+        torch.zeros((1, tokens, 8, 128), dtype=torch.bfloat16),
+        torch.zeros((1, tokens, 8, 128), dtype=torch.bfloat16),
+        torch.zeros((1, tokens, 24, 128), dtype=torch.bfloat16),
+        checkpoint_state=torch.zeros((pages, 24, 128, 128), dtype=torch.bfloat16),
+        replay_cache=torch.zeros((pages, 24, 4, 257), dtype=torch.float32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        state_indices=torch.tensor([1, 2], dtype=torch.int32),
+        out=out,
+        z=None,
+        norm_weight=None,
+        norm_eps=None,
+        exp_a_log=None,
+        page_table=None,
+        step_meta=None,
+    )
+    assert events == ["triton_pack", "drain_task_queue:0", "tilelang_cube:303"]

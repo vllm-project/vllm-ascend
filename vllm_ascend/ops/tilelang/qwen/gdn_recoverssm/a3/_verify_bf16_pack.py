@@ -9,6 +9,7 @@ from threading import Lock
 import torch
 from vllm.triton_utils import tl, triton
 
+from . import launch_a3
 from ._verify_bf16_cube import build_pipeline
 
 _CUBE_CORES = 24
@@ -375,7 +376,11 @@ def run_model_verify(
             enable_fp_fusion=False,
         )
         cube_meta = meta_tensor[: (rows + 1) * 4]
-        kernel.adapter._forward_from_prebuild_lib(
+        # Re-acquire the raw stream after Triton pack_model_verify via launch_a3
+        # so torch_npu's async host TaskQueue is drained before the direct C++
+        # TileLang launch (prevents out-of-order ACLGraph capture).
+        launch_a3(
+            kernel,
             checkpoint_state,
             cube_meta,
             packed,
@@ -387,6 +392,5 @@ def run_model_verify(
             out,
             z,
             norm_weight,
-            stream=stream,
         )
     return out
