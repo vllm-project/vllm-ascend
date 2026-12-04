@@ -6,7 +6,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from .mistral_mla_q import _round_bf16
+from .mla_q import _round_bf16
 
 
 @triton.jit

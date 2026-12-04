@@ -11,9 +11,8 @@
   576-value row and writes the rotated split-half layout.
 - **Supported modes**: NPU BF16, 1–8 tokens. The wrapper has no chip-specific
   restriction; production availability follows the Mistral SFA backend.
-  Production enables the fusion on A5 with Triton available; other devices
-  retain native key RoPE. A5 arithmetic is validated; A2/A3 kernel execution
-  remains unverified.
+  This model is deployed on Ascend 950 (A5), where the arithmetic is validated.
+  Production requires Triton and a FULL decode graph.
 
 ## Parameters
 
@@ -64,7 +63,7 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.mistral_mla_k_rope import try_slice_k_rope
+from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
 
 key_pe = try_slice_k_rope(kv, cos, sin)
 if key_pe is None:

@@ -128,7 +128,6 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.MLAPO_NATIVE_WEIGHTS,
             HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
             HardwareCapability.MINIMAX_M3_INDEX_SCORE_TOPK_FUSION,
-            HardwareCapability.MISTRAL_BF16_PREPARATION_FUSION,
             HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
             HardwareCapability.MM_REDUCE_SCATTER_BF16,
             HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,

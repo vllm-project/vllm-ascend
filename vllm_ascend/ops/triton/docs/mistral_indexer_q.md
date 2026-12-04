@@ -15,7 +15,7 @@
 - **Supported modes**: NPU BF16 query; 32 local heads, head width 128, RoPE
   width 64. The automatic production path requires A5, FP8 indexer
   cache, SSMax, PCP/DCP size 1 and non-fused SSMax. Other paths use the existing
-  query preparation. A2/A3 execution of this fusion is unverified.
+  query preparation. This model is deployed on Ascend 950 (A5).
 
 ## Parameters
 
@@ -75,7 +75,7 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.mistral_indexer_q import try_fused_indexer_query
+from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
 prepared = try_fused_indexer_query(query, weights, log_positions, slope, bias, cos, sin)
 if prepared is not None:

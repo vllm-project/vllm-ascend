@@ -96,6 +96,7 @@ from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
     refresh_cos_and_sin_cache_interleaved,
 )
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 __all__ = [
     "AscendMistralIndexerBackend",
@@ -484,7 +485,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             and not self.ssmax.fused
             and not self.use_pcp
             and get_current_vllm_config().parallel_config.decode_context_parallel_size == 1
-            and get_current_hardware_profile().supports(HardwareCapability.MISTRAL_BF16_PREPARATION_FUSION)
+            and get_ascend_device_type() == AscendDeviceType.A5
         )
 
     def process_weights_after_loading(self) -> None:
@@ -573,7 +574,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         if not self._enable_indexer_query_fusion or self.ssmax is None or self.log_positions is None:
             return self.project_query(q_c, hidden_states, cos, sin), weights
 
-        from vllm_ascend.ops.triton.mistral_indexer_q import try_fused_indexer_query
+        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         log_positions = self._step_log_positions(q.shape[0])

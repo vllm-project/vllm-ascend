@@ -12,8 +12,8 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.mistral_test_utils 
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mistral_mla_k_rope import try_slice_k_rope
-from vllm_ascend.ops.triton.mistral_mla_q import try_ssmax_split_rope
+from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
+from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Production fusion requires A5")
 

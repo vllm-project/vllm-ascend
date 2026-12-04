@@ -4,14 +4,17 @@
 
 The three retained model-specific wrappers prepare BF16 MLA Q, MLA K RoPE and
 FP8 Indexer Q/scoring weights. Quantization, KV storage and TopK remain outside
-these kernels. Their source files are unchanged from base 3d1ef41cffda335d9287c629776bed557253cab1.
+these kernels. They live in the model-specific `ops/triton/mistral/` package.
+All kernel and wrapper function bodies are unchanged from base
+3d1ef41cffda335d9287c629776bed557253cab1; module paths and shared-helper imports
+were updated for the package move.
 
-Production selects MISTRAL_BF16_PREPARATION_FUSION through the hardware profile,
-currently enabled on A5 only, together with shape, dtype, SSMax, parallelism
-and batch checks. Other hardware keeps native preparation. Q requires pure
-decode; K additionally requires FULL decode graphs. Indexer Q also supports
-compatible PCP=1/DCP=1 prefill. No configuration or explicit warmup registration
-is added. FlashMLA draft metadata uses the existing Torch implementation.
+Mistral Large 4 is deployed on Ascend 950 (A5). Production retains shape,
+dtype, SSMax, parallelism and batch checks. Q requires pure decode; K
+additionally requires FULL decode graphs. Indexer Q keeps its existing A5
+device check and supports compatible PCP=1/DCP=1 prefill. No new hardware
+capability, configuration or explicit warmup registration is added. FlashMLA
+draft metadata uses the existing Torch implementation.
 
 ## Fresh correctness and graph replay
 
@@ -24,15 +27,18 @@ serving sources were unchanged.
 | --- | --- | --- |
 | MLA Q/K device cases | 24 passed | Heads 1/8/16/32/64; BF16/FP32 parameters; padded RoPE strides; fallback; immutability; updated-input graph replay at T=1/8 |
 | Indexer Q device cases | 17 passed | T=1..8192; both tilings; contiguous/stride-160 weights; single-row aliasing; RoPE widths 32/64; mixed parameter dtypes; fallback and packed-weight graph replay |
-| CPU policy/profile/metadata cases | 103 passed | A2/A3 native selection, missing Triton, prefill/mixed/NoPE/empty decode, K graph selection, preserved Indexer gates, inactive requests, graph padding and stable metadata addresses |
+| CPU policy/profile/metadata cases | 101 passed | Missing Triton, prefill/mixed/NoPE/empty decode, K graph selection, existing Indexer A5/FP8/SSMax/PCP/DCP gates, inactive requests, graph padding and stable metadata addresses |
 
 The full Mistral adapter CPU suite also passed **81 cases** in the existing
-vLLM 62d4bc3c7 runtime, for 184 CPU cases in total. An initial collection
+vLLM 62d4bc3c7 runtime, for 182 CPU cases in total after the package move.
+The CPU suites used the final production dispatch without a new hardware
+capability. An initial collection
 attempt in the older validation runtime failed because the upstream ROCm
 indexer module lacked indexer_k_cache_is_shuffled; the compatible-runtime
 retest required no installed-source changes.
 
-All 41 device cases passed without skips. BF16 arithmetic applies both the
+The complete 41-case device matrix passed before the package move without
+skips. BF16 arithmetic applies both the
 99% combined-tolerance criterion and maximum absolute error at most 1.
 Original Q/K regressions retain exact equality. Weight copying and input
 immutability use exact comparison. SSMax follows the upstream
@@ -45,14 +51,17 @@ including interpreter startup. Maximum Torch-reserved memory was
 1118 MiB. These correctness runs used spare HBM on shared
 cards with a 2% allocator cap; their timings are not performance measurements.
 
-A2/A3 kernel arithmetic was not tested. Native path selection is covered by
-the profile and dispatch tests; actual cross-device model execution remains
-outside this run.
+After the package move, all three changed-input graph replay cases passed
+again: Q/K at T=1 and T=8, and Indexer Q with packed weights. Their maximum
+Torch-reserved memory was 24 MiB. The final dispatch and complete adapter CPU
+suites also passed again (101 + 81 cases).
+
+Device validation targets the model's Ascend 950 (A5) deployment.
 
 ## Operator performance
 
-The following is the 2026-12-03 paired measurement of identical kernel
-sources. It is not a new benchmark on the shared cards. Nine AB/BA groups
+The following is the 2026-12-03 paired measurement of the same kernel and
+wrapper function bodies. It is not a new benchmark on the shared cards. Nine AB/BA groups
 used 20 calls per group; synchronized wall medians include Python,
 allocation and dispatch. Positive percentages mean higher latency.
 
@@ -154,10 +163,11 @@ timeout -k 5 60s python3 -m pytest -q "<collected-node-id>"
 
 ## Frozen kernel identity
 
-LF-normalized SHA-256, checked against imported modules and the review base:
+LF-normalized SHA-256 for the package paths, checked against imported modules.
+All function bodies were compared with the review base using Python ASTs.
 
 | Module | SHA-256 |
 | --- | --- |
-| mistral_mla_q | ea3546b3b58bf63b560129f642ecf94038179b18399651740ebabca196021335 |
-| mistral_mla_k_rope | 00dbbe824837439a539d55d57406faebd96bdb8cff696be3b52b17b17b00c93e |
-| mistral_indexer_q | 7da7637e0fc28ef9a897eb22fecef4cb0633d8ea359959a8bfaa2ec8d3aa2252 |
+| mistral.mla_q | ea3546b3b58bf63b560129f642ecf94038179b18399651740ebabca196021335 |
+| mistral.mla_k_rope | 8e8e5faca28c480f75a2c6fc55a978fb37d67316a3b2d7cd8c263ac0113ea40a |
+| mistral.indexer_q | 9a5c2ba47d4316338e8905cbe4afc51cc5698fd1f439e56119ec1a5d57f065e1 |

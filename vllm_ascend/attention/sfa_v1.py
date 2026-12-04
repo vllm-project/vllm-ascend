@@ -1511,11 +1511,10 @@ class AscendSFAImpl(MLAAttentionImpl):
         return None, None
 
     def _use_mistral_decode_fusion(self, attn_metadata, *, graph_only: bool = False) -> bool:
-        # Keep unvalidated devices on the native path. K RoPE's eager dispatch
-        # costs more than the native op, so only amortize it inside FULL graphs.
+        # K RoPE's eager dispatch costs more than the native op, so only
+        # amortize it inside FULL graphs.
         return (
             HAS_TRITON
-            and get_current_hardware_profile().supports(HardwareCapability.MISTRAL_BF16_PREPARATION_FUSION)
             and getattr(self, "mistral_use_rope", False)
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decode_tokens > 0
@@ -1593,7 +1592,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
             if try_fused and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-                from vllm_ascend.ops.triton.mistral_mla_q import try_ssmax_split_rope
+                from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
                 fused = try_ssmax_split_rope(q, log_positions, ssmax.s, ssmax.b, cos, sin)
 
@@ -2530,7 +2529,7 @@ def custom_kv_rmsnorm_rope(
         and qk_rope_head_dim == 64
         and dst_type == torch.float8_e4m3fn
     ):
-        from vllm_ascend.ops.triton.mistral_mla_k_rope import try_slice_k_rope
+        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
 
         k_rope = try_slice_k_rope(kv, cos, sin)
     if k_rope is None:

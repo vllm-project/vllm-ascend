@@ -6,8 +6,9 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.mistral_mla_q import _round_bf16
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+from .mla_q import _round_bf16
 
 _HEADS = 32
 _HEAD_DIM = 128
