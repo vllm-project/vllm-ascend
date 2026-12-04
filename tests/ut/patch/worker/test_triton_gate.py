@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import ast
 import builtins
 from pathlib import Path
 from types import SimpleNamespace
@@ -279,3 +280,42 @@ def test_gate_can_import_before_vllm_registry_initialization(triton_supported):
     if triton_supported:
         namespace["validate_architectures_triton_compatibility"]("AnyModel")
     assert "vllm_ascend.models" not in imported
+
+
+@pytest.mark.parametrize("compatibility", [False, True])
+@pytest.mark.parametrize("triton_supported", [False, True])
+def test_platform_dispatcher_gate_runs_before_override_table_import(compatibility, triton_supported):
+    """Run the production hook while recording both native and Triton imports."""
+    source = REPO_ROOT / "vllm_ascend/platform.py"
+    tree = ast.parse(source.read_text())
+    platform = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NPUPlatform")
+    hook = next(
+        node
+        for node in platform.body
+        if isinstance(node, ast.FunctionDef) and node.name == "register_triton_kernel_overrides"
+    )
+    hook.decorator_list = []
+    imported, registered = [], []
+    family = object()
+
+    def capture_import(name, *args, **kwargs):
+        imported.append(name)
+        if name == "vllm_ascend._310p.worker.v2.sample.dispatch":
+            return SimpleNamespace(register_sampling_kernel_overrides=lambda: registered.append("native"))
+        if name == "vllm_ascend.triton_kernel_overrides":
+            assert triton_supported and not compatibility
+            return SimpleNamespace(register_triton_kernels=lambda: registered.append("triton"))
+        raise AssertionError(f"Unexpected import: {name}")
+
+    namespace = {
+        "__builtins__": {**vars(builtins), "__import__": capture_import},
+        "DeviceAdaptorFamily": SimpleNamespace(COMPATIBILITY=family),
+        "get_current_hardware_profile": lambda: SimpleNamespace(
+            device_adaptor_family=family if compatibility else object()
+        ),
+        "supports_triton": lambda: triton_supported,
+    }
+    exec(compile(ast.Module(body=[hook], type_ignores=[]), str(source), "exec"), namespace)
+    namespace["register_triton_kernel_overrides"](object())
+    assert registered == (["native"] if compatibility else ["triton"] if triton_supported else [])
+    assert ("vllm_ascend.triton_kernel_overrides" in imported) is (triton_supported and not compatibility)

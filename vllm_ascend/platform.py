@@ -70,6 +70,7 @@ from vllm_ascend.utils import (
     model_uses_sfa_sparse,
     pad_num_tokens,
     refresh_block_size,
+    supports_triton,
     update_cudagraph_capture_sizes,
     enable_sp,
     vllm_version_is,
@@ -307,11 +308,9 @@ class NPUPlatform(Platform):
         # Upstream platform hook (called from init_worker before any Triton
         # kernel launch). Installs the NPU kernel overrides through the
         # official dispatcher, replacing the retired
-        # patch/worker/patch_triton.py monkey patch. The HAS_TRITON guard
-        # mirrors the old import guard in patch/worker/__init__.py.
-        from vllm.triton_utils import HAS_TRITON
-
-        if not HAS_TRITON:
+        # patch/worker/patch_triton.py monkey patch. Check hardware and backend
+        # eligibility before importing the table's Triton implementations.
+        if not supports_triton():
             return
 
         from vllm_ascend.triton_kernel_overrides import register_triton_kernels

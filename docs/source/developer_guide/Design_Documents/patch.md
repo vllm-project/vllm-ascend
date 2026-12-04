@@ -83,8 +83,10 @@ It combines Python package availability with the hardware profile's
 
 Keep Triton imports inside the capability branch. Apply the same rule before
 worker patch registration, custom-op registration, and kernel warmup. The worker
-bundle imports `patch_ascend_ops` before `patch_triton` on supported hardware
-because the latter overrides the causal-convolution implementation.
+bundle imports the AscendC patch and the remaining Triton host-helper shim only
+on eligible hardware. The platform hook applies the same eligibility check
+before importing the official Triton dispatcher override table; 310P retains
+its separate native sampling registration.
 
 Declare `requires_triton=True` beside the lazy target in
 `vllm_ascend.models.MODEL_REGISTRATIONS` for a model whose implementation
