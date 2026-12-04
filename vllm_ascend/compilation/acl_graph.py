@@ -315,17 +315,12 @@ class ACLGraphWrapper:
         if not parallel.enable_fault_tolerance:
             stream.synchronize()
             return
-        timeout = parallel.cpu_distributed_timeout_seconds
-        if timeout is None:
-            timeout = parallel.fault_tolerance_config.engine_recovery_timeout_sec
-        deadline = time.monotonic() + timeout
-        # A peer UCE can leave the previous graph unfinished. Blocking here
-        # prevents this worker from ever dequeuing Motor's recovery command.
-        # Preserve the ordering barrier, but let the worker fault wrapper
-        # quarantine this step and return control to the RPC loop on timeout.
+        # Lazy import avoids the graph recovery -> acl_graph import cycle.
+        from vllm_ascend.worker.sentinel.npu_worker_sentinel import raise_if_worker_faulted
+
+        # Execution duration alone does not establish a device fault.
         while not stream.query():
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"NPU stream was not ready before ACL graph replay after {timeout}s")
+            raise_if_worker_faulted()
             time.sleep(_FT_STREAM_POLL_INTERVAL_SEC)
 
     def _updatable_graph_replay(

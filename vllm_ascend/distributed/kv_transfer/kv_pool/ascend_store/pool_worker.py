@@ -469,6 +469,26 @@ class BaseKVPoolWorker(ABC):
             if thread.is_alive():
                 thread.join()
 
+    def prepare_hbm_retry(self, timeout: float) -> None:
+        """Stop pool I/O before releasing a store that may share the PD engine."""
+        threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
+        for thread in threads:
+            thread.stop()
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+            if thread.is_alive():
+                raise RuntimeError("KV pool transfers did not exit after device stop")
+        self.m_store.close()
+        self.kv_send_thread = self.kv_recv_thread = None
+        self._transfer_threads_started = False
+
+    def finish_hbm_retry(self) -> None:
+        """Rebind pool buffers and threads to the rebuilt backend."""
+        self.m_store.ensure_initialized()
+        self.m_store.register_buffer(self._registered_buffers)
+        self._start_kv_transfer_threads()
+
     def shutdown(self) -> None:
         if self._closed:
             return
@@ -913,6 +933,7 @@ class BaseKVPoolWorker(ABC):
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
         self.m_store.register_buffer(buffers)
+        self._registered_buffers = buffers
         self._start_kv_transfer_threads()
 
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:

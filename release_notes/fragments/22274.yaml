@@ -12,4 +12,4 @@ entries:
       Retry restores the Mooncake Hybrid decode transport.
       With AscendStore KV pooling, requests preempted and rescheduled in the same
       scheduler step can resume with their new allocation. HBM retry also restores
-      the Mooncake Hybrid decode transport inside a composite connector.
+      the Mooncake Hybrid decode transport and the pool store sharing its transfer engine inside a composite connector.

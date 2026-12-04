@@ -21,6 +21,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
+from vllm.utils.network_utils import get_ip
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.worker.sentinel.eplb_redistribute import (
     mark_dead_expert_slots_inplace,
@@ -37,6 +38,7 @@ from vllm_ascend.ascend_forward_context import (
     select_moe_comm_method,
 )
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
@@ -56,6 +58,11 @@ if TYPE_CHECKING:
 
 
 _sentinel: "WorkerSentinel | None" = None
+
+
+def raise_if_worker_faulted() -> None:
+    if _sentinel is not None and _sentinel.worker_faulted and not _sentinel._hbm_recovery_pending:
+        raise RuntimeError("Worker faulted while waiting for graph replay")
 
 
 def _agree_retry(
@@ -208,7 +215,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._stop_device()
         self._restart_device()
 
-    def _mooncake_decode_worker(self):
+    def _recovery_connector_workers(self):
         # A fault in a dummy batch can leave the global connector disabled.
         # The runner still owns the registered connector on every TP rank.
         runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
@@ -220,11 +227,15 @@ class WorkerSentinel(GPUWorkerSentinel):
             from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 
             connector = get_kv_transfer_group() if has_kv_transfer_group() else None
+        workers = []
         for child in getattr(connector, "sub_connectors", (connector,)):
             worker = getattr(child, "connector_worker", None)
-            if hasattr(worker, "prepare_hbm_retry") and worker.kv_recv_thread is not None:
-                return worker
-        return None
+            if hasattr(worker, "prepare_hbm_retry") and (
+                hasattr(worker, "m_store") or worker.kv_recv_thread is not None
+            ):
+                workers.append(worker)
+        # Pool clients must release their shared engine before the PD owner.
+        return sorted(workers, key=lambda worker: not hasattr(worker, "m_store"))
 
     def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
         params = ft_request.params
@@ -247,12 +258,20 @@ class WorkerSentinel(GPUWorkerSentinel):
         members = [f"{dp}/{rank}" for dp in range(dp_size) for rank in range(local_size)]
         self.worker_faulted = True
         try:
-            if self._hbm_recovery_pending or self._non_kv_repair_attempted:
+            if (
+                self._hbm_recovery_pending
+                or self._non_kv_repair_attempted
+                or getattr(self, "_connector_recovery_started", False)
+            ):
                 raise RuntimeError("Previous HBM recovery failed; engine restart required")
-            connector = self._mooncake_decode_worker()
-            if connector is not None:
-                connector.prepare_hbm_retry()
+            self._connector_recovery_started = True
+            self._recovery_connectors = self._recovery_connector_workers()
             self._stop_device()
+            for connector in self._recovery_connectors:
+                connector.prepare_hbm_retry(timeout.total_seconds())
+            self._recovery_regions = []
+            if self._recovery_connectors and global_te.transfer_engine is not None:
+                self._recovery_regions = global_te.release_for_hbm_retry()
             self.prefix_reset_required |= self._classify_uce()
             report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
         except HbmUceNonKvFault as exc:
@@ -297,14 +316,26 @@ class WorkerSentinel(GPUWorkerSentinel):
             if self._hbm_recovery_pending:
                 recover_acl_graphs(self.worker, ft_request.request_id)
                 self._hbm_recovery_pending = False
+        self._connector_recovery_started = False
         self._release_fault_state()
         self.worker_faulted = False
         logger.info("[FT] Worker recovery complete: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
 
     def _restore_kv_connector_after_retry(self) -> None:
-        worker = self._mooncake_decode_worker()
-        if worker is not None:
-            worker.finish_hbm_retry()
+        if self._recovery_regions:
+            host = next(
+                (
+                    connector.side_channel_host
+                    for connector in self._recovery_connectors
+                    if hasattr(connector, "side_channel_host")
+                ),
+                get_ip(),
+            )
+            global_te.get_transfer_engine(host, device_name=None)
+            ptrs, lengths = zip(*self._recovery_regions)
+            global_te.register_buffer(list(ptrs), list(lengths))
+        for connector in reversed(self._recovery_connectors):
+            connector.finish_hbm_retry()
         # An interrupted dummy run can disable any V2 connector.
         runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
         if hasattr(runner_connector, "set_disabled"):
