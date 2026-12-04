@@ -642,15 +642,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
             from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
 
             # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
-            # they must not be gated by the recipe-derived C8 flag. The int8
-            # scheme validation runs later in modelslim_config (where the
-            # quant_description is parsed), so this guard only rejects
-            # non-float dtypes with no recognized scheme at this point.
+            # they must not be gated by the recipe-derived C8 flag.
             if (
                 not self.enable_c8_quant
                 and not is_c8_mxfp_kv_quant(self.vllm_config)
                 and not is_qfa_int8_kv_quant(self.vllm_config)
-                and self.kv_cache_dtype not in [torch.int8, torch.uint8]
             ):
                 raise ValueError(
                     "The current GQA‑related models adopt static quantization. "
