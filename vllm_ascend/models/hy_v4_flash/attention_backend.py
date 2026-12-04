@@ -1,0 +1,1206 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Paged MLA execution and attention backend registration for HY4 Flash on Ascend."""
+
+from functools import partial
+from typing import ClassVar
+
+import torch
+from vllm.config.cache import CacheDType
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend, CacheOnlyAttentionImpl
+from vllm.triton_utils import HAS_TRITON
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
+
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
+
+from . import attention_ops as triton_ops
+from .attention_metadata import FlashAttentionMetadata, flash_request_fields
+from .attention_ops import (
+    BATCH_VERIFY_MAX_QUERIES,
+    BATCH_VERIFY_SPARSE_SHAPE,
+    BATCH_VERIFY_SWA_SHAPE,
+    MAX_FUSED_C8_READ_ROWS,
+    PAGED_POOL_DECODE_SHAPE,
+    QUERY_CHUNK,
+    _head_bmm,
+    is_prefill_batch,
+    logical_positions,
+    native_indexpool_select,
+    native_mla_context,
+    prepare_indexpool_selection,
+    reuse_prefill_metadata,
+    window_candidates,
+)
+from .cache import (
+    copy_paged_cache_lanes,
+    empty_packed_c8_rows,
+    gather_compact_c8_packed_rows,
+    supports_c8_qk_heads,
+    supports_paged_cache_copy,
+)
+from .indexer import INDEX_DIM, select_pool_candidates, sparse_candidates, write_pool_scores
+
+logger = init_logger_ascend(__name__)
+
+# Keep the CANN invocation shape and temporary KV storage bounded as a rank grows.
+_DECODE_REQUEST_TILE = 8
+
+
+def _request_tiles(batch):
+    for first in range(0, batch, _DECODE_REQUEST_TILE):
+        yield slice(first, min(first + _DECODE_REQUEST_TILE, batch))
+
+
+class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.precise_decode = vllm_config.speculative_config is not None
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        meta = common_attn_metadata
+        query_starts, seq_lens, precise_decode_reqs, prefill_reqs = flash_request_fields(meta, self.precise_decode)
+        return FlashAttentionMetadata(
+            query_starts,
+            seq_lens,
+            meta.block_table_tensor,
+            meta.slot_mapping,
+            precise_decode_reqs,
+            prefill_reqs=prefill_reqs,
+            query_start_loc_device=getattr(meta, "query_start_loc", None),
+        )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        metadata = self.build(0, common_attn_metadata)
+        metadata.decode_seq_lens = common_attn_metadata.seq_lens
+        return metadata
+
+
+class FlashAttentionBackend(CacheOnlyAttentionBackend):
+    supports_updatable_graph = True
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
+
+    @staticmethod
+    def get_name():
+        return "HYV4_FLASH_ASCEND"
+
+    @staticmethod
+    def get_builder_cls():
+        return FlashMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return FlashAttentionImpl
+
+
+class FlashAttentionImpl(CacheOnlyAttentionImpl):
+    @staticmethod
+    def update_graph_params(*args, **kwargs):
+        # The captured operators read the runner's device metadata directly.
+        pass
+
+    @staticmethod
+    def forward_paged(
+        layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
+    ):
+        cache = layer.kv_cache.view(-1, layer.cache_width)
+        block_size = layer.kv_cache.shape[2]
+        num_tokens = meta.query_start_loc[-1]
+        if not num_tokens:
+            return out
+        snapshot = layer.topk_snapshot
+        if snapshot is not None:
+            snapshot[:num_tokens].fill_(-1)
+        full_graph = meta.decode_seq_lens is not None
+        keys = layer._write_cache_rows(
+            cache,
+            meta,
+            hidden,
+            kv_c,
+            k_pe,
+            positions,
+            num_tokens,
+            full_graph=full_graph,
+        )
+        query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        if (
+            layer.use_pd_decode
+            and layer.use_fp8_cache
+            and layer.indexer is not None
+            and layer.incremental_index_pool
+            and layer.fuse_indexpool_select
+            and block_size == 64
+            and (layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == (16, 4, 511)
+            and cache.device.type == "npu"
+            and layer.decode_index_pages is None
+        ):
+            layer.decode_index_pages = torch.zeros(
+                (cache.shape[0] // block_size, block_size // layer.indexer.ratio, 1, INDEX_DIM),
+                dtype=torch.bfloat16,
+                device=cache.device,
+            )
+        if full_graph:
+            _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
+            return out
+
+        if keys is not None and layer.incremental_index_pool:
+            layer._update_index_pool(cache, block_size, meta, keys, positions)
+        if layer.decode_index_pages is not None:
+            from .indexer import refresh_pages
+
+            for request, length in enumerate(meta.seq_lens):
+                if meta.query_start_loc[request + 1] > meta.query_start_loc[request]:
+                    refresh_pages(cache, layer.decode_index_pages, meta.block_table[request], block_size, length)
+        return _attend_eager(
+            layer,
+            meta,
+            cache,
+            block_size,
+            hidden,
+            q_c,
+            positions,
+            query,
+            wv,
+            out,
+            reuse_output=reuse_prefill_output,
+        )
+
+
+def _select_sparse_prefill_fallback(
+    layer,
+    q_index,
+    w_index,
+    pool,
+    pooled_history,
+    fallback_pool,
+    groups,
+    logical,
+    first_position,
+    *,
+    use_cann_sparse,
+    can_store_bf16,
+):
+    score_pool = pool
+    if pooled_history is not None and pooled_history.dtype == torch.bfloat16:
+        if fallback_pool is None:
+            fallback_pool = pooled_history.float()
+        score_pool = fallback_pool[:groups]
+    select_candidates = sparse_candidates
+    if use_cann_sparse:
+        from .indexer_prefill import select_partial_prefill_pool
+
+        select_candidates = select_partial_prefill_pool
+    if use_cann_sparse or can_store_bf16:
+        q_index = q_index.float()
+    selected = select_candidates(
+        q_index,
+        w_index,
+        score_pool,
+        logical,
+        layer.indexer.ratio,
+        layer.indexer.budget,
+    )
+    if use_cann_sparse and first_position >= layer.indexer.budget * layer.indexer.ratio:
+        # LightningIndexer emits int32. Cast just the fallback rows so
+        # the mixed batch stays int32 through concatenation and CANN.
+        selected = selected.to(torch.int32)
+    return selected, fallback_pool
+
+
+def _write_early_prefill_windows(
+    layer, prefill_query, shared_kv, first_position, history_start, seq_len, start, dtype, wv, write_output
+):
+    from .prefill_ops import attend_window_chunks
+
+    early_contexts = attend_window_chunks(
+        prefill_query,
+        shared_kv,
+        first_position,
+        history_start,
+        min(layer.window, seq_len),
+        layer.learnable_sink_param,
+        layer.scale,
+        layer.latent_dim,
+        QUERY_CHUNK,
+        dtype,
+    )
+    for offset, context in early_contexts:
+        lo = start + offset
+        write_output(lo, lo + context.size(0), _head_bmm(context, wv))
+
+
+def _attend_prefill_window_tail(layer, query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv):
+    context = layer.ops.attend_c8_window(
+        query[loop_stop:stop],
+        cache,
+        block_table,
+        block_size,
+        seq_len,
+        layer.learnable_sink_param,
+        layer.scale,
+        window=layer.window,
+    )
+    if snapshot is not None:
+        logical = torch.arange(seq_len - (stop - loop_stop), seq_len, device=query.device)
+        snapshot[loop_stop:stop, : layer.window].copy_(window_candidates(logical, layer.window))
+    return _head_bmm(context, wv)
+
+
+def _needs_index_scores(layer, seq_len):
+    return layer.indexer is not None and (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget
+
+
+def _encode_eager_index_queries(layer, meta, cache, hidden, q_c, positions, query, all_prefill):
+    if layer.indexer is None or not any(_needs_index_scores(layer, length) for length in meta.seq_lens):
+        return None, None, False
+    count = query.shape[0]
+    inputs = (hidden[:count], q_c[:count], positions[..., :count])
+    if not all_prefill:
+        query_rows, weights = layer.indexer.encode_queries(*inputs)
+        return query_rows, weights, False
+    # E4M3 bins with power-of-two scales are exactly representable in BF16.
+    store_bf16 = (
+        layer.fuse_c8_qk
+        and query.dtype == torch.bfloat16
+        and cache.dtype == torch.uint8
+        and any(
+            stop - start >= QUERY_CHUNK and seq_len - (stop - start) >= (layer.indexer.budget + 1) * layer.indexer.ratio
+            for seq_len, start, stop in zip(meta.seq_lens, meta.query_start_loc, meta.query_start_loc[1:])
+        )
+    )
+    query_rows, weights = layer.indexer.encode_queries(
+        *inputs, shared_positions=positions, output_dtype=torch.bfloat16 if store_bf16 else torch.float32
+    )
+    return query_rows, weights, store_bf16
+
+
+def _window_suffix_start(layer, query, cache, block_table, start, stop, seq_len, is_prefill):
+    num_queries = stop - start
+    if (
+        layer.fuse_c8_prefill_window
+        and is_prefill
+        and layer.indexer is None
+        and layer.window == 512
+        and query.device.type == "npu"
+        and query.dtype == torch.bfloat16
+        and query.is_contiguous()
+        and cache.dtype == torch.uint8
+        and cache.is_contiguous()
+        and block_table.is_contiguous()
+    ):
+        early = max(0, layer.window - 1 - (seq_len - num_queries))
+        early = ((early + QUERY_CHUNK - 1) // QUERY_CHUNK) * QUERY_CHUNK
+        if num_queries - early >= QUERY_CHUNK:
+            return start + early
+    return stop
+
+
+def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False):
+    parts = [] if reuse_output else None
+
+    def write_output(start, stop, value):
+        value = value.reshape_as(out[start:stop])
+        if parts is None:
+            out[start:stop].copy_(value)
+        else:
+            parts.append((start, stop, value))
+
+    snapshot = layer.topk_snapshot
+    all_prefill = layer.use_cann_prefill and is_prefill_batch(meta)
+    index_query, index_weight, can_store_bf16 = _encode_eager_index_queries(
+        layer, meta, cache, hidden, q_c, positions, query, all_prefill
+    )
+    for i, seq_len in enumerate(meta.seq_lens):
+        start, stop = meta.query_start_loc[i : i + 2]
+        if start == stop:
+            continue
+        if getattr(layer, "native_decode_attention", False) and meta.prefill_reqs and not meta.prefill_reqs[i]:
+            _attend_decode_request(
+                layer,
+                meta,
+                i,
+                seq_len,
+                cache,
+                block_size,
+                query,
+                wv,
+                out,
+                index_query,
+                index_weight,
+            )
+            continue
+        num_queries = stop - start
+        verify = num_queries > 1 and bool(meta.precise_decode_reqs and meta.precise_decode_reqs[i])
+        batch_verify = (
+            layer.batch_verify_attention
+            and verify
+            and num_queries <= BATCH_VERIFY_MAX_QUERIES
+            and query.device.type == "npu"
+        )
+        is_prefill = not verify and bool(meta.prefill_reqs and meta.prefill_reqs[i])
+        block_table = meta.block_table[i]
+        may_score_groups = index_query is not None and _needs_index_scores(layer, seq_len)
+        pooled_history = None
+        fallback_pool = None
+        if may_score_groups:
+            if layer.incremental_index_pool:
+                ratio = layer.indexer.ratio
+                groups = seq_len // ratio
+                if (
+                    is_prefill
+                    and layer.use_cann_prefill
+                    and cache.device.type == "npu"
+                    and cache.dtype == torch.uint8
+                    and cache.is_contiguous()
+                    and block_table.dtype in (torch.int32, torch.int64)
+                    and block_table.is_contiguous()
+                    and block_size == 64
+                    and ratio == 4
+                ):
+                    pooled_history = layer.ops.read_prefill_pool(cache, block_table, groups, block_size, ratio)
+                else:
+                    pooled_history = torch.empty((groups, INDEX_DIM), dtype=torch.float32, device=hidden.device)
+                    layer.ops.copy_pool_keys(cache, block_table, pooled_history, 0, block_size, ratio, write=False)
+            else:
+                history = torch.arange(seq_len, device=hidden.device)
+                raw_keys, key_pos = layer._read_index_rows(cache, block_table, block_size, history, positions.ndim)
+        loop_stop = _window_suffix_start(layer, query, cache, block_table, start, stop, seq_len, is_prefill)
+        reuse_window = is_prefill and layer.indexer is None and num_queries > QUERY_CHUNK and loop_stop > start
+        batch_early_window = (
+            reuse_window
+            and loop_stop - start > QUERY_CHUNK
+            and snapshot is None
+            and query.device.type == "npu"
+            and query.dtype == torch.bfloat16
+            and query.is_contiguous()
+            and cache.dtype == torch.uint8
+            and layer.fuse_prefill_causal_prefix
+        )
+        fuse_sparse_prefill = (
+            is_prefill
+            and may_score_groups
+            and query.device.type == "npu"
+            and layer.fuse_c8_qk
+            and query.dtype == torch.bfloat16
+            and query.is_contiguous()
+            and cache.dtype == torch.uint8
+            and cache.is_contiguous()
+            and cache.shape[-1] % 4 == 0
+            and block_table.is_contiguous()
+            and (query.shape[1] > 0 if layer.use_cann_prefill else supports_c8_qk_heads(query.shape[1]))
+        )
+        use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
+        prefill_c8_v2_rows = []
+        history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
+        shared_kv = None
+        if (
+            reuse_window
+            or verify
+            and (not may_score_groups or seq_len <= (stop - start) * layer.indexer.ratio * (layer.indexer.budget + 1))
+        ):
+            # The sliding-window union is bounded by this step's query
+            # count plus the window width, independent of the prefix length.
+            shared_end = seq_len - (stop - loop_stop)
+            if batch_early_window:
+                shared_positions = logical_positions(history_start, shared_end, hidden.device)
+            else:
+                shared_positions = torch.arange(history_start, shared_end, device=hidden.device)
+            if (
+                batch_early_window
+                and layer.use_cann_prefill
+                and layer.use_fp8_cache
+                and HAS_TRITON
+                and get_ascend_device_type() is AscendDeviceType.A5
+                and cache.ndim == 2
+                and cache.is_contiguous()
+                and cache.shape[-1] >= C8_ROW_BYTES
+                and cache.shape[-1] % 4 == 0
+                and cache.storage_offset() % 4 == 0
+                and block_size > 0
+                and block_table.ndim == 1
+                and block_table.is_contiguous()
+                and block_table.device == cache.device
+                and block_table.dtype in (torch.int32, torch.int64)
+                and 0 < shared_positions.numel() <= MAX_FUSED_C8_READ_ROWS
+                and shared_end <= block_table.numel() * block_size
+            ):
+                # Reuse the FP32 C8 reader without changing SWA reduction shapes.
+                shared_kv = triton_ops.gather_c8_rows(cache, block_table, block_size, shared_positions)
+            else:
+                shared_kv = layer._gather_attention_rows(cache, block_table, block_size, shared_positions)
+        prefill_query = query[start:loop_stop].float() if reuse_window else None
+        first_position = seq_len - num_queries
+        end_position = seq_len - (stop - loop_stop)
+        if use_cann_sparse:
+            prefill_logical = logical_positions(first_position, end_position, hidden.device)
+        elif reuse_window and not batch_early_window:
+            prefill_logical = torch.arange(first_position, end_position, device=hidden.device)
+        else:
+            prefill_logical = None
+        if (
+            batch_verify
+            and layer.indexer is None
+            and (layer.local_heads, layer.window) == BATCH_VERIFY_SWA_SHAPE
+            and seq_len - num_queries + 1 >= layer.window
+        ):
+            # Every query has a complete window, one row wider in history
+            # than the preceding query. Use overlapping views of the gather.
+            selected = shared_positions.unfold(0, layer.window, 1)
+            kv_selected = shared_kv.unfold(0, layer.window, 1).transpose(1, 2)
+            if snapshot is not None:
+                snapshot[start:stop, : layer.window].copy_(selected)
+            value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv, token_start=start)
+            write_output(start, stop, value)
+            continue
+        batch_sparse = (
+            batch_verify
+            and may_score_groups
+            and (seq_len - num_queries) // layer.indexer.ratio > layer.indexer.budget
+            and (layer.local_heads, (layer.indexer.budget + 1) * layer.indexer.ratio) == BATCH_VERIFY_SPARSE_SHAPE
+            and cache.shape[-1] % 4 == 0
+        )
+        candidate_rows = []
+        # Match the candidate and reduction widths of a single-token decode
+        # for each verification query. Keep the batched projection and MoE.
+        cached_groups = -1
+        li_cache = None
+        li_tail = None
+        processed_until = start
+        if batch_early_window:
+            _write_early_prefill_windows(
+                layer,
+                prefill_query,
+                shared_kv,
+                first_position,
+                history_start,
+                seq_len,
+                start,
+                query.dtype,
+                wv,
+                write_output,
+            )
+            processed_until = loop_stop
+        chunk = 1 if verify else QUERY_CHUNK
+        early_fusion = (
+            layer.fuse_prefill_causal_prefix and is_prefill and snapshot is None and query.device.type == "npu"
+        )
+        if early_fusion and use_cann_sparse:
+            from .indexer_prefill import build_full_recall_rows
+
+            history_budget = layer.indexer.budget
+            ratio = layer.indexer.ratio
+            first = seq_len - num_queries
+            full_recall_end = (history_budget + 1) * ratio
+            full_recall_rows = max(0, min(loop_stop - start, full_recall_end - first))
+            if full_recall_rows != loop_stop - start:
+                # Preserve the original 16-row groups at the LI boundary.
+                full_recall_rows = full_recall_rows // chunk * chunk
+            if full_recall_rows:
+                dtype = torch.int32 if first >= history_budget * ratio else torch.int64
+                selected = reuse_prefill_metadata(
+                    query.device,
+                    ("full_recall", first, full_recall_rows, history_budget, ratio, dtype),
+                    partial(
+                        build_full_recall_rows,
+                        first,
+                        full_recall_rows,
+                        history_budget,
+                        ratio,
+                        query.device,
+                        dtype,
+                    ),
+                )
+                prefill_c8_v2_rows.append(selected)
+                processed_until += full_recall_rows
+        packed_pages = None
+        if (
+            use_cann_sparse
+            and all_prefill
+            and processed_until < loop_stop
+            and first_position >= (layer.indexer.budget + 1) * layer.indexer.ratio
+            and supports_paged_cache_copy(cache, block_table, block_size)
+        ):
+            num_pages = (seq_len + block_size - 1) // block_size
+            if 0 < num_pages <= block_table.numel():
+                # The current step's KV write runs on main. The pack can
+                # overlap index selection once its source pages are ready.
+                compute_stream = torch.npu.current_stream(cache.device)
+                copy_stream = attention_calculation_stream()
+                copy_stream.wait_stream(compute_stream)
+                with npu_stream_switch(copy_stream, enabled=True):
+                    cache.record_stream(copy_stream)
+                    block_table.record_stream(copy_stream)
+                    packed_pages = copy_paged_cache_lanes(cache, block_table, num_pages * block_size, 0, C8_ROW_BYTES)
+
+        for lo in range(processed_until, loop_stop, chunk):
+            if lo < processed_until:
+                continue
+            hi = min(lo + chunk, loop_stop)
+            visible_len = seq_len - (stop - hi)
+            history_len = visible_len if verify else seq_len
+            score_groups = may_score_groups and (history_len - 1) // layer.indexer.ratio > layer.indexer.budget
+            scores = None
+            if shared_kv is not None and not score_groups and not reuse_window:
+                first = max(0, visible_len - layer.window) if layer.indexer is None else 0
+                selected_slice = slice(first - history_start, visible_len - history_start)
+                selected = shared_positions[selected_slice].unsqueeze(0)
+                kv_selected = shared_kv[selected_slice].unsqueeze(0)
+            else:
+                logical = (
+                    prefill_logical[lo - start : hi - start]
+                    if prefill_logical is not None
+                    else torch.arange(visible_len - (hi - lo), visible_len, device=hidden.device)
+                )
+                if layer.indexer is None:
+                    selected = window_candidates(logical, min(layer.window, history_len))
+                elif score_groups:
+                    groups = history_len // layer.indexer.ratio
+                    if groups != cached_groups:
+                        if pooled_history is not None:
+                            pool = pooled_history[:groups]
+                        else:
+                            end = groups * layer.indexer.ratio
+                            pool = layer.indexer.encode_keys(raw_keys[:end], key_pos[..., :end])
+                        cached_groups = groups
+                    q_index, w_index = index_query[lo:hi], index_weight[lo:hi]
+                    if use_cann_sparse and layer.li_prefill.eligible(
+                        q_index,
+                        w_index,
+                        pool,
+                        visible_len,
+                        hi - lo,
+                        layer.indexer.ratio,
+                        layer.indexer.budget,
+                    ):
+                        if li_cache is None or li_cache.shape[0] != pool.shape[0]:
+                            li_cache = pool.to(torch.bfloat16).contiguous()
+                        if li_tail is None:
+                            li_tail = reuse_prefill_metadata(
+                                hidden.device,
+                                ("li_tail", first_position, end_position),
+                                lambda prefill_logical=prefill_logical: layer.li_prefill.prepare_tail(prefill_logical),
+                            )
+                        # Full Prefill chunks share the same key pool. Only their causal lengths vary.
+                        rows = min(
+                            layer.li_prefill.BATCH_ROWS,
+                            (loop_stop - lo) // chunk * chunk,
+                        )
+                        if rows > chunk:
+                            end = lo + rows
+                            selected = layer.li_prefill.select_many(
+                                index_query[lo:end],
+                                index_weight[lo:end],
+                                li_cache,
+                                visible_len,
+                                tail=li_tail[lo - start : end - start],
+                                tp_shard=layer.shard_prefill_li and all_prefill,
+                            )
+                            prefill_c8_v2_rows.append(selected)
+                            processed_until = end
+                            continue
+                        selected = layer.li_prefill.select(
+                            q_index,
+                            w_index,
+                            li_cache,
+                            visible_len,
+                            tail=li_tail[lo - start : hi - start],
+                        )
+                    else:
+                        selected, fallback_pool = _select_sparse_prefill_fallback(
+                            layer,
+                            q_index,
+                            w_index,
+                            pool,
+                            pooled_history,
+                            fallback_pool,
+                            groups,
+                            logical,
+                            first_position,
+                            use_cann_sparse=use_cann_sparse,
+                            can_store_bf16=can_store_bf16,
+                        )
+                    if batch_sparse:
+                        candidate_rows.append(selected)
+                        continue
+                else:
+                    # Every complete group fits the recall budget, so only causality matters.
+                    visible = torch.arange(visible_len, device=hidden.device)
+                    selected = visible.expand(hi - lo, -1).masked_fill(visible > logical[:, None], -1)
+                if use_cann_sparse:
+                    prefill_c8_v2_rows.append(selected)
+                    continue
+                if fuse_sparse_prefill:
+                    scores, kv_selected = layer.ops.gather_c8_qk(query[lo:hi], cache, block_table, block_size, selected)
+                elif shared_kv is None:
+                    kv_selected = layer._gather_attention_rows(cache, block_table, block_size, selected.clamp_min(0))
+                else:
+                    valid_indices = (selected - history_start).clamp_min(0)
+                    kv_selected = shared_kv.index_select(0, valid_indices.flatten()).view(*selected.shape, -1)
+            if snapshot is not None:
+                snapshot[lo:hi, : selected.shape[-1]].copy_(selected)
+            value = layer._attend_decoded(
+                query[lo:hi],
+                selected,
+                kv_selected,
+                wv,
+                scores=scores,
+                query_fp32=prefill_query[lo - start : hi - start] if reuse_window else None,
+                fuse_prefill_logits=early_fusion and reuse_window,
+                token_start=lo,
+            )
+            write_output(lo, hi, value)
+        if loop_stop < stop:
+            value = _attend_prefill_window_tail(
+                layer, query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv
+            )
+            write_output(loop_stop, stop, value)
+            logger.info_once(
+                "HYV4 Prefill uses fused C8 sliding-window attention. seq_len=%d prefill_queries=%d fused_queries=%d",
+                seq_len,
+                num_queries,
+                stop - loop_stop,
+            )
+        if prefill_c8_v2_rows:
+            selected = prefill_c8_v2_rows[0] if len(prefill_c8_v2_rows) == 1 else torch.cat(prefill_c8_v2_rows, dim=0)
+            if packed_pages is not None:
+                compute_stream.wait_stream(copy_stream)
+                packed_pages.record_stream(compute_stream)
+            context = layer.ops.attend_c8_v2(
+                query[start:stop],
+                cache,
+                block_table,
+                block_size,
+                selected,
+                seq_len,
+                layer.learnable_sink_param,
+                layer.scale,
+                compact_prefix=max(
+                    0,
+                    min(
+                        num_queries,
+                        layer.indexer.budget * layer.indexer.ratio - (seq_len - num_queries),
+                    ),
+                ),
+                packed_pages=packed_pages,
+            )
+            if snapshot is not None:
+                snapshot[start:stop, : selected.size(-1)].copy_(selected)
+            value = _head_bmm(context, wv)
+            write_output(start, stop, value)
+            logger.info_once(
+                "HYV4 Prefill used aclnnKvQuantSparseFlashAttentionV2: queries=%d topk=%d seq_len=%d",
+                num_queries,
+                selected.size(-1),
+                seq_len,
+            )
+        if batch_sparse:
+            selected = torch.cat(candidate_rows, dim=0)
+            valid_indices = selected.clamp_min(0)
+            if shared_kv is None:
+                kv_selected = layer.ops.gather_c8_rows(cache, meta.block_table[i], block_size, valid_indices)
+            else:
+                kv_selected = shared_kv.index_select(0, valid_indices.flatten()).view(*selected.shape, -1)
+            if snapshot is not None:
+                snapshot[start:stop, : selected.shape[-1]].copy_(selected)
+            value = layer._attend_decoded(
+                query[start:stop], selected, kv_selected, wv, split_pv=True, token_start=start
+            )
+            write_output(start, stop, value)
+
+    if parts:
+        # Keep the projection output directly when it covers the batch.
+        # If several adjacent pieces cover it, materialize the final layout once.
+        cursor = 0
+        for start, stop, _ in parts:
+            if start != cursor:
+                break
+            cursor = stop
+        else:
+            if cursor == out.shape[0]:
+                if len(parts) == 1:
+                    return parts[0][2]
+                if len(parts) <= 32:
+                    return torch.cat([value for _, _, value in parts], dim=0)
+        for start, stop, value in parts:
+            out[start:stop].copy_(value)
+    return out
+
+
+def _compact_c8_context(layer, query, cache, table, block_size, selected):
+    from .attention_ops import attend_compact_c8
+
+    batch, queries, width = selected.shape
+    contexts = []
+    for requests in _request_tiles(batch):
+        size = requests.stop - requests.start
+        slots = slice(requests.start * queries, requests.stop * queries)
+        ids = selected[requests].reshape(size, queries * width)
+        packed = layer._gather(cache, table[requests], block_size, ids.clamp_min(0), slice(C8_ROW_BYTES))
+        contexts.append(
+            attend_compact_c8(
+                query[slots],
+                packed.view(size * queries, width, C8_ROW_BYTES),
+                ids.view(-1, width),
+                layer.learnable_sink_param,
+                layer.scale,
+            )
+        )
+    return contexts[0] if len(contexts) == 1 else torch.cat(contexts, dim=0)
+
+
+def _attend_decode_request(
+    layer,
+    meta,
+    request,
+    seq_len,
+    cache,
+    block_size,
+    query,
+    wv,
+    out,
+    index_query,
+    index_weight,
+):
+    start, stop = meta.query_start_loc[request : request + 2]
+    count = stop - start
+    visible = torch.arange(seq_len - count, seq_len, device=query.device)
+    table = meta.block_table[request]
+    if layer.indexer is None:
+        selected = window_candidates(visible, min(layer.window, layer.max_model_len))
+    elif (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget:
+        ratio = layer.indexer.ratio
+        groups = seq_len // ratio
+        pool = torch.empty(
+            (groups, INDEX_DIM),
+            dtype=torch.bfloat16 if layer.decode_data_fusions else torch.float32,
+            device=query.device,
+        )
+        layer.ops.copy_pool_keys(cache, table, pool, 0, block_size, ratio, write=False)
+        selected = native_indexpool_select(
+            index_query[start:stop],
+            index_weight[start:stop],
+            pool,
+            visible,
+            fuse_postprocess=layer.decode_data_fusions,
+        )
+        dense = _dense_decode_candidates(visible, selected.shape[-1])
+        selected = torch.where((visible // ratio > layer.indexer.budget)[:, None], selected, dense)
+    else:
+        width = min(seq_len, (layer.indexer.budget + 1) * layer.indexer.ratio)
+        selected = _dense_decode_candidates(visible, width)
+    if layer.topk_snapshot is not None:
+        layer.topk_snapshot[start:stop, : selected.shape[-1]].copy_(selected)
+    if _can_gather_decode_rows(layer, cache, query.dtype):
+        rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
+    else:
+        rows = layer._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)
+    context = native_mla_context(
+        query[start:stop],
+        selected,
+        rows,
+        layer.learnable_sink_param,
+        layer.scale,
+        length_provider=layer._fia_length_provider(selected, start),
+        metadata=meta,
+    )
+    out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
+
+
+def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
+    seq_lens = meta.decode_seq_lens
+    num_tokens = query.shape[0]
+    num_queries = num_tokens // seq_lens.shape[0]
+    geometry = {}
+    if layer.use_pd_decode and query.device.type == "npu":
+        # Cache only read-only tensors within this forward and stream.
+        context = get_forward_context()
+        stream = torch.npu.current_stream(query.device).npu_stream
+        key = (id(meta), num_tokens, query.device, stream)
+        geometry = context.additional_kwargs.setdefault("hy4_decode_geometry", {}).setdefault(key, {})
+    layout = geometry.get("logical")
+    if layout is None:
+        live = meta.slot_mapping[:num_tokens].view(-1, num_queries) >= 0
+        seq_lens = seq_lens.long().masked_fill(~live[:, 0], 0)
+        offsets = torch.arange(num_queries, device=query.device)
+        logical = (seq_lens[:, None] - num_queries + offsets).masked_fill(~live, -1)
+        layout = geometry["logical"] = (live, seq_lens, offsets, logical)
+    else:
+        logger.info_once("HYV4 Flash reuses Decode query geometry within a forward.")
+    live, seq_lens, offsets, logical = layout
+    snapshot = layer.topk_snapshot
+    window = min(layer.window, layer.max_model_len)
+    shared_positions = None
+    if (
+        layer.share_swa_c8_reads
+        and layer.indexer is None
+        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and window == BATCH_VERIFY_SWA_SHAPE[1]
+        and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SWA_SHAPE[0])
+        and cache.shape[-1] % torch.int32.itemsize == 0
+    ):
+        key = ("window_positions", window)
+        shared_positions = geometry.get(key)
+        if shared_positions is None:
+            # The union of consecutive windows has window + num_queries - 1 rows.
+            history_offsets = torch.arange(1 - window - num_queries, 0, device=query.device)
+            shared_positions = seq_lens[:, None] + history_offsets
+            shared_positions.masked_fill_(shared_positions > logical.amax(dim=1, keepdim=True), -1)
+            geometry[key] = shared_positions
+
+    batch_size = seq_lens.shape[0]
+    if (
+        layer.use_pd_decode
+        and layer.native_decode_attention
+        and layer.use_fp8_cache
+        and layer.indexer is None
+        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and window == 512
+        and layer.local_heads == 64
+        and query.dtype == torch.bfloat16
+        and query.device.type == "npu"
+    ):
+        lane = torch.arange(window, device=query.device)
+        lengths = (logical + 1).clamp(0, window)
+        selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
+        selected.masked_fill_(lane >= lengths[..., None], -1)
+        context = _compact_c8_context(layer, query, cache, meta.block_table[:batch_size], block_size, selected)
+        selected = selected.flatten(0, 1)
+        value = _head_bmm(context, wv)
+        out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
+        out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
+        if snapshot is not None:
+            snapshot[:num_tokens, :window].copy_(selected)
+        logger.info_once("HYV4 Flash uses compact CANN C8 attention for sliding-window Decode.")
+        return
+    if (
+        shared_positions is not None
+        and layer.use_pd_decode
+        and layer.use_fp8_cache
+        and query.device.type == "npu"
+        and layer.local_heads == 64
+        and query.shape[-1] == 576
+    ):
+        logger.info_once("HYV4 Flash batches sliding-window Decode attention across requests.")
+        if batch_size == 8:
+            logger.info_once("HYV4 Flash batches sliding-window Decode attention for eight requests.")
+        key = ("window_selection", window)
+        selection = geometry.get(key)
+        if selection is None:
+            selected = window_candidates(logical.flatten(), window)
+            window_rows = (offsets[:, None] + torch.arange(window, device=query.device)).flatten()
+            selection = geometry[key] = (selected, window_rows)
+        selected, window_rows = selection
+        if snapshot is not None:
+            snapshot[:num_tokens, :window].copy_(selected)
+        direct_rows = _can_gather_decode_rows(layer, cache, query.dtype)
+        if direct_rows:
+            rows = empty_packed_c8_rows(num_tokens, window, query.device)
+            for request in range(batch_size):
+                start = request * num_queries
+                stop = start + num_queries
+                gather_compact_c8_packed_rows(
+                    cache,
+                    meta.block_table[request],
+                    block_size,
+                    selected[start:stop],
+                    output=tuple(tensor[start:stop] for tensor in rows),
+                )
+        else:
+            rows = torch.empty(
+                (num_tokens, window, query.shape[-1]),
+                dtype=torch.float32,
+                device=query.device,
+            )
+            for request in range(batch_size):
+                history = layer._gather_attention_rows(
+                    cache,
+                    meta.block_table[request],
+                    block_size,
+                    shared_positions[request],
+                    mask_padding=True,
+                )
+                start = request * num_queries
+                target = rows[start : start + num_queries].view(-1, rows.shape[-1])
+                torch.index_select(history, 0, window_rows, out=target)
+        layer._attend_decoded(query, selected, rows, wv, out[:num_tokens], graph_queries=num_queries)
+        out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
+        return
+
+    score_groups = (
+        layer.indexer is not None
+        and not layer._short_indexpool_capture
+        and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
+    )
+    use_paged_pool = False
+    if score_groups:
+        index_query, index_weight = layer.indexer.encode_queries(
+            hidden[:num_tokens],
+            q_c[:num_tokens],
+            positions[..., :num_tokens],
+            full_graph=True,
+        )
+        use_paged_pool = (
+            layer.fuse_indexpool_select
+            and layer.incremental_index_pool
+            and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SPARSE_SHAPE[0])
+            and (
+                num_queries,
+                layer.indexer.num_heads,
+                layer.indexer.ratio,
+                layer.indexer.budget,
+            )
+            == PAGED_POOL_DECODE_SHAPE
+            and cache.device.type == "npu"
+            and meta.block_table.stride(-1) == 1
+            and index_query.is_contiguous()
+            and index_weight.is_contiguous()
+        )
+    batch_sparse = (
+        use_paged_pool
+        and layer.use_pd_decode
+        and layer.use_fp8_cache
+        and layer.ops is triton_ops
+        and cache.shape[-1] % torch.int32.itemsize == 0
+        and layer.local_heads == 32
+        and query.shape[-1] == 576
+        and (layer.indexer.budget + 1) * layer.indexer.ratio == 2048
+    )
+    if batch_sparse:
+        logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
+    batched_selected = None
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops:
+        logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
+        if batch_size == 8:
+            logger.info_once("HYV4 Flash batches Decode IndexPool selection for eight requests.")
+        ratio = layer.indexer.ratio
+        budget = layer.indexer.budget
+        max_groups = layer.max_model_len // ratio
+        scores = (
+            None
+            if layer.decode_index_pages is not None
+            else torch.empty((batch_size, num_queries, max_groups), dtype=torch.float32, device=query.device)
+        )
+        for request in range(batch_size):
+            start = request * num_queries
+            stop = start + num_queries
+            table = meta.block_table[request]
+            _update_decode_pool(layer, cache, table, block_size, seq_lens[request], num_queries, positions.ndim)
+            if scores is not None:
+                write_pool_scores(
+                    index_query[start:stop],
+                    index_weight[start:stop],
+                    cache,
+                    table,
+                    logical[request],
+                    block_size,
+                    max_groups,
+                    ratio,
+                    budget,
+                    scores[request],
+                )
+        if layer.decode_index_pages is not None:
+            from .indexer import select_pages
+
+            parts = []
+            for requests in _request_tiles(batch_size):
+                slots = slice(requests.start * num_queries, requests.stop * num_queries)
+                parts.append(
+                    select_pages(
+                        index_query[slots],
+                        index_weight[slots],
+                        layer.decode_index_pages,
+                        meta.block_table[requests],
+                        logical[requests],
+                        max_groups,
+                    )
+                )
+            batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+            logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
+        else:
+            batched_selected = select_pool_candidates(
+                scores.flatten(0, 1), logical.flatten(), max_groups, ratio, budget
+            ).view(batch_size, num_queries, -1)
+    if batch_sparse:
+        logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
+        selected = batched_selected
+        if snapshot is not None:
+            snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
+        context = _compact_c8_context(layer, query, cache, meta.block_table[:batch_size], block_size, selected)
+        value = _head_bmm(context, wv)
+        out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
+        logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
+        return
+    for request in range(seq_lens.shape[0]):
+        start = request * num_queries
+        stop = start + num_queries
+        table = meta.block_table[request]
+        visible = logical[request]
+        if layer.indexer is None:
+            candidate_key = ("window_candidates", window)
+            candidates = geometry.get(candidate_key)
+            if candidates is None:
+                candidates = window_candidates(logical.flatten(), window).view(batch_size, num_queries, -1)
+                geometry[candidate_key] = candidates
+            selected = candidates[request]
+        else:
+            if layer.incremental_index_pool and batched_selected is None:
+                _update_decode_pool(
+                    layer,
+                    cache,
+                    table,
+                    block_size,
+                    seq_lens[request],
+                    num_queries,
+                    positions.ndim,
+                )
+            if batched_selected is not None:
+                selected = batched_selected[request]
+            elif score_groups:
+                ratio = layer.indexer.ratio
+                pool = _read_decode_pool(layer, cache, table, block_size, seq_lens[request], positions.ndim)
+                selection_key = (
+                    "indexpool_selection",
+                    request,
+                    num_queries,
+                    pool.shape[0],
+                )
+                selection_state = geometry.get(selection_key)
+                if selection_state is None:
+                    selection_state = prepare_indexpool_selection(visible, num_queries, pool.shape[0])
+                    geometry[selection_key] = selection_state
+                selected = native_indexpool_select(
+                    index_query[start:stop],
+                    index_weight[start:stop],
+                    pool,
+                    visible,
+                    selection_state,
+                    fuse_postprocess=layer.decode_data_fusions,
+                )
+                candidate_key = ("dense_candidates", selected.shape[-1])
+                dense = geometry.get(candidate_key)
+                if dense is None:
+                    dense = _dense_decode_candidates(logical.flatten(), selected.shape[-1]).view(
+                        batch_size, num_queries, -1
+                    )
+                    geometry[candidate_key] = dense
+                mask_key = ("sparse_candidate_rows", ratio, layer.indexer.budget)
+                sparse_rows = geometry.get(mask_key)
+                if sparse_rows is None:
+                    sparse_rows = logical // ratio > layer.indexer.budget
+                    geometry[mask_key] = sparse_rows
+                selected = torch.where(sparse_rows[request, :, None], selected, dense[request])
+            else:
+                width = min(
+                    layer.max_model_len,
+                    (layer.indexer.budget + 1) * layer.indexer.ratio,
+                )
+                candidate_key = ("dense_candidates", width)
+                candidates = geometry.get(candidate_key)
+                if candidates is None:
+                    candidates = _dense_decode_candidates(logical.flatten(), width).view(batch_size, num_queries, -1)
+                    geometry[candidate_key] = candidates
+                selected = candidates[request]
+        if snapshot is not None:
+            snapshot[start:stop, : selected.shape[-1]].copy_(selected)
+        if (
+            layer.use_pd_decode
+            and layer.native_decode_attention
+            and layer.use_fp8_cache
+            and layer.indexer is not None
+            and query.dtype == torch.bfloat16
+            and query.device.type == "npu"
+            and layer.local_heads == 32
+            and num_queries == BATCH_VERIFY_MAX_QUERIES
+            and selected.shape[-1] == 2048
+        ):
+            from .attention_ops import attend_compact_c8
+
+            packed = layer._gather(cache, table, block_size, selected.clamp_min(0), slice(C8_ROW_BYTES))
+            context = attend_compact_c8(query[start:stop], packed, selected, layer.learnable_sink_param, layer.scale)
+            value = _head_bmm(context, wv)
+            out[start:stop].copy_(value.reshape_as(out[start:stop]))
+            logger.info_once("HYV4 Flash uses compact CANN C8 attention for sparse Decode verification.")
+            continue
+        q = query[start:stop]
+        if _can_gather_decode_rows(layer, cache, q.dtype):
+            rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
+        elif shared_positions is None:
+            rows = layer._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)
+        else:
+            history = layer._gather_attention_rows(
+                cache,
+                table,
+                block_size,
+                shared_positions[request],
+                mask_padding=True,
+            )
+            rows = history.unfold(0, window, 1).transpose(1, 2)
+        layer._attend_decoded(
+            q,
+            selected,
+            rows,
+            wv,
+            out[start:stop],
+            token_start=start,
+            graph_queries=num_queries,
+        )
+    if shared_positions is not None:
+        # Inactive queries may overlap live KV rows in the unfolded view.
+        out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
+
+
+def _dense_decode_candidates(visible, width):
+    history = torch.arange(width, device=visible.device).expand(visible.shape[0], -1)
+    return history.masked_fill(history > visible[:, None], -1)
+
+
+def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, position_ndim):
+    ratio = layer.indexer.ratio
+    first = (seq_len - num_queries).clamp_min(0) // ratio
+    end = seq_len // ratio
+    # A width-q decode can close at most ceil(q / ratio) groups.
+    width = ((num_queries + ratio - 1) // ratio) * ratio
+    history = first * ratio + torch.arange(width, device=seq_len.device)
+    history = history.masked_fill(history >= end * ratio, 0)
+    raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
+    keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
+    layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end)
+    if layer.decode_index_pages is not None:
+        from .indexer import write_pages
+
+        write_pages(keys, layer.decode_index_pages, table, first, end, block_size)
+
+
+def _read_decode_pool(layer, cache, table, block_size, seq_len, position_ndim):
+    ratio = layer.indexer.ratio
+    groups = layer.max_model_len // ratio
+    end = seq_len // ratio
+    if layer.incremental_index_pool:
+        keys = torch.empty(
+            (groups, INDEX_DIM),
+            dtype=torch.bfloat16 if layer.decode_data_fusions else torch.float32,
+            device=cache.device,
+        )
+        layer.ops.copy_pool_keys(cache, table, keys, 0, block_size, ratio, write=False, end_group=end)
+        return keys
+    history = torch.arange(groups * ratio, device=cache.device)
+    history = history.masked_fill(history >= end * ratio, 0)
+    raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
+    return layer.indexer.encode_keys(raw, key_pos, full_graph=True)
+
+
+def _can_gather_decode_rows(layer, cache, output_dtype):
+    return (
+        getattr(layer, "decode_data_fusions", False)
+        and layer.fuse_c8_qk
+        and output_dtype == torch.bfloat16
+        and cache.is_contiguous()
+        and cache.shape[-1] % torch.int32.itemsize == 0
+        and cache.storage_offset() % torch.int32.itemsize == 0
+    )

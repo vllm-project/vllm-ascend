@@ -9,6 +9,7 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, SPARSE_ATTENTION,
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.models.hy_v4_flash import attention_backend
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention, FlashMetadataBuilder
 from vllm_ascend.models.hy_v4_flash.attention_ops import mla_attention_probs, window_candidates
 from vllm_ascend.models.hy_v4_flash.dfly_speculator import build_reuse_indices
@@ -194,7 +195,7 @@ def test_full_swa_shared_read_preserves_windows_and_ignores_padding_pages():
     def run(share):
         attention.share_swa_c8_reads = share
         out = query.new_empty(query.shape[0], heads * 2)
-        attention._forward_decode_graph(meta, cache, page_size, None, None, None, query, wv, out)
+        attention_backend._forward_decode_graph(attention, meta, cache, page_size, None, None, None, query, wv, out)
         return out, attention.topk_snapshot.clone()
 
     baseline, baseline_indices = run(False)
