@@ -78,6 +78,7 @@ def _add_rms_norm_dynamic_mx_quant(
     weight: torch.Tensor,
 ):
     scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
+    assert scheme is not None
     scale_alg = getattr(scheme, "dynamic_mx_quant_scale_alg", None)
 
     if (
