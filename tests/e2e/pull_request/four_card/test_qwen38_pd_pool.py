@@ -371,8 +371,12 @@ def _leg(use_pool: bool, case_name: str):
 def test_qwen38_w8a8_pd_mooncake_pool_ab() -> None:
     tokenizer = AutoTokenizer.from_pretrained(POOL_MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, PROMPT_TOKENS, MAX_MODEL_LEN)
+    warmup_ids = tokenizer.encode("Hello, world.", add_special_tokens=False)
 
     def _accuracy(runner: _PDRunner) -> None:
+        # Absorb the first PD handoff after engine start with a prompt that is
+        # not measured, so the accuracy check does not race that transition.
+        runner.generate_greedy([warmup_ids], 1)
         outputs = runner.generate_greedy([prompt_ids], 32)
         answer = extract_pool_answer(outputs[0][1])
         assert answer == POOL_SECRET, answer
