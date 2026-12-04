@@ -119,8 +119,9 @@ their HCCL communicators alive. The capture pool lives until worker shutdown.
   worker before serving further requests. Wake never captures a replacement graph
   in this mode.
 
-Offload eligibility covers A5 MRV2, BF16 Qwen2, Qwen3 and Qwen3 MoE with the
-Ascend `attention_v1` backend, `FULL_DECODE_ONLY`, capture sizes drawn from
+The Qwen2, Qwen3 and Qwen3 MoE adapters opt in to offload. Models without an
+adapter declaration keep their graphs resident. Eligible runs use A5 MRV2,
+BF16, the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`, capture sizes drawn from
 `[1, 2, 4, 8]`, and tensor parallel size 1 or 2. Expert parallelism, MLA,
 multimodal models, speculative decoding, LoRA, quantization, weight offload,
 transfer connectors, PP/CP/DP parallelism, dynamic EPLB and super kernels keep
