@@ -23,6 +23,7 @@ _envs: &envs
   HCCL_BUFFSIZE: "1024"
   TASK_QUEUE_ENABLE: "1"
   ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+  # Mooncake forwards this environment variable to HIXL on both P/D engines.
   ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.link_priority":"PEER2PEER"}'
   PREFILL_PORT: "DEFAULT_PORT"
   DECODE_PORT: "DEFAULT_PORT"
@@ -84,7 +85,7 @@ test_cases:
         - "--additional-config"
         - '{"enable_cpu_binding":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
         - "--kv-transfer-config"
-        - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"30067","engine_id":"0","kv_connector_extra_config":{"extra_config":{"hixl_engine":{"options":{"GlobalResourceConfig":{"comm_resource_config.link_priority":"PEER2PEER"}}}},"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":4},"decode":{"dp_size":4,"tp_size":1,"pp_size":1,"pcp_size":1}}}'
+        - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"30067","engine_id":"0","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":4},"decode":{"dp_size":4,"tp_size":1,"pp_size":1,"pcp_size":1}}}'
       # -------- Decode engine (kv_consumer, DP4 x TP1 = 4 NPUs) --------
       - - "deepseek-ai/DeepSeek-V4-Flash-0731"
         - "--host"
@@ -130,7 +131,7 @@ test_cases:
         - "--compilation-config"
         - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
         - "--kv-transfer-config"
-        - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30097","engine_id":"1","kv_connector_extra_config":{"extra_config":{"hixl_engine":{"options":{"GlobalResourceConfig":{"comm_resource_config.link_priority":"PEER2PEER"}}}},"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":4},"decode":{"dp_size":4,"tp_size":1,"pp_size":1,"pcp_size":1}}}'
+        - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30097","engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":4},"decode":{"dp_size":4,"tp_size":1,"pp_size":1,"pcp_size":1}}}'
         - "--additional-config"
         - '{"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true,"enable_shared_expert_dp":true,"combine_quant_mode":4}'
 
