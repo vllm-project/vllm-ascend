@@ -1182,7 +1182,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         if kv_cache_dtype == "int8" and not get_current_hardware_profile().supports(
             HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION
         ):
-            raise TypeError("MiniMax-M3 INT8 sparse attention requires CANN GBSA quantType=7 on Ascend A3.")
+            raise TypeError("MiniMax-M3 INT8 sparse attention requires CANN GBSA quantType=7 on Ascend A2/A3.")
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = scale
