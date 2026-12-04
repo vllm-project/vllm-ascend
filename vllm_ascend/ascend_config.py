@@ -1635,6 +1635,11 @@ class FinegrainedTPConfig:
             self.qkv_iproj_tensor_parallel_size,
             self.gproj_tensor_parallel_size,
         ]
+        if any(size > 1 for size in module_tp_sizes) and vc.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "finegrained_tp_config is not supported with pipeline_parallel_size > 1. "
+                "Set pipeline_parallel_size to 1 or disable fine-grained TP."
+            )
         for module_tp_size in module_tp_sizes:
             # If it is a dense model, then expert parallel is not needed,
             # and data parallel is also not needed. If the data parallel size is set
