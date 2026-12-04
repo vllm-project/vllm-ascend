@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.attention.attention_a3_qfa import (
+from vllm_ascend.attention.attention_int8_gqa import (
     qfa_int8_packet_section_sizes,
     qfa_int8_paged_cache_views,
 )

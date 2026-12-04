@@ -194,7 +194,7 @@ def _qfa_v_scale_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor)
 class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
     """Static per-head V cache scale for the QFA INT8 KV cache.
 
-    Enabled with ``--kv-cache-dtype int8_qfa`` (no recipe gate, the mxfp8
+    Enabled with ``--kv-cache-dtype int8`` with the QFA quant_type (weight-driven, the mxfp8
     precedent): the checkpoint's ``fa_v.scale`` keys (per-head FP32, full
     width) map onto ``layer.v_cache_scale``; K stays dynamic per-token
     descale inside the packet cache.

@@ -123,10 +123,10 @@ class AscendAttentionBackend(AttentionBackend):
         from vllm_ascend.utils import is_qfa_int8_kv_quant
 
         # get_impl_cls can run without a config context (unit tests call it
-        # bare); no config means int8_qfa is not enabled, so fall back to
+        # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
         # the default impl.
         if is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
-            from vllm_ascend.attention.attention_a3_qfa import AscendQFA3Int8Impl
+            from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
 
             return AscendQFA3Int8Impl
         return AscendAttentionBackendImpl
@@ -265,7 +265,7 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
-    # Per-step scratch for the QFA INT8 (int8_qfa) backend, the same
+    # Per-step scratch for the QFA INT8 backend, the same
     # step-cache pattern as qfa_metadata_cache; the current layer is
     # published by forward for the write path's per-layer V scale.
     qfa_int8_step_cache: dict = field(default_factory=dict)
