@@ -107,7 +107,7 @@ class AscendInputBatch(InputBatch):
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
-            **({} if vllm_version_is("0.34.0") else {"uniform_token_count": uniform_token_count}),
+            **({} if vllm_version_is("0.35.0rc0") else {"uniform_token_count": uniform_token_count}),
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
