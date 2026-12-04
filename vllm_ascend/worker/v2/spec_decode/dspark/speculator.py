@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
 )
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
+from vllm_ascend.worker.dspark_utils import is_dspark_prefill_context_only
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
@@ -75,8 +76,11 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = build_dspark_draft_config(vllm_config)
+        self.prefill_context_only = is_dspark_prefill_context_only(vllm_config)
         super().__init__(vllm_config, device)
-        self._lmhead_tp_validate_draft_sampling()
+        # Context-only prefill does not sample draft tokens.
+        if not self.prefill_context_only:
+            self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self._draft_metadata_num_reqs: int | None = None
         self.attn_architecture: str | None = None
@@ -115,7 +119,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if hasattr(model, "configure_target_aux_hidden_capture"):
             model.configure_target_aux_hidden_capture(target_model)
 
-        self._lmhead_tp_wrap_draft_logits(model)
+        if not self.prefill_context_only:
+            self._lmhead_tp_wrap_draft_logits(model)
 
         return model
 
@@ -518,3 +523,25 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_speculative_tokens=num_speculative_tokens,
             )
         return draft_tokens
+
+    def _generate_draft(
+        self,
+        num_reqs,
+        num_tokens_padded,
+        attn_metadata,
+        slot_mappings,
+        num_tokens_across_dp,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    ):
+        if self.prefill_context_only:
+            # Context-only prefill produces no draft tokens.
+            self.draft_tokens[:num_reqs].fill_(-1)
+            return
+        return super()._generate_draft(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )

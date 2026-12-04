@@ -33,11 +33,12 @@ from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -52,8 +53,9 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
 )
-from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding, get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
+from vllm_ascend.worker.dspark_utils import is_dspark_prefill_context_only
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -153,6 +155,68 @@ class DeepseekV41DSparkDecoderLayer(DeepseekV41DecoderLayer):
     attention_cls = DeepseekV41DSparkAttention
 
 
+class DeepseekV41DSparkContextLayer(nn.Module):
+    """Keep only normalization, RoPE and cache for prefill context KV writes."""
+
+    def __init__(self, *, vllm_config, config, prefix):
+        super().__init__()
+
+        attn_prefix = f"{prefix}.self_attn"
+
+        # Preserve parameter names and attribute paths used by the context KV writer.
+        self.self_attn = nn.Module()
+        attn = self.self_attn
+
+        attn.head_dim = config.head_dim
+        attn.rope_head_dim = config.qk_rope_head_dim
+        attn.nope_head_dim = attn.head_dim - attn.rope_head_dim
+
+        attn.kv_norm = RMSNorm(
+            attn.head_dim,
+            eps=config.rms_norm_eps,
+        )
+        attn.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+
+        # Match the full draft attention's RoPE configuration.
+        rope_config = config.rope_parameters
+        max_position_embeddings = rope_config["original_max_position_embeddings"]
+
+        attn.rotary_emb = ComplexExpRotaryEmbedding(
+            vllm_config=vllm_config,
+            layername=f"{attn_prefix}.attn",
+            head_size=attn.rope_head_dim,
+            rotary_dim=attn.rope_head_dim,
+            max_position_embeddings=max_position_embeddings,
+            is_neox_style=False,
+            scaling_factor=rope_config["factor"],
+            base=config.rope_theta,
+            beta_fast=rope_config["beta_fast"],
+            beta_slow=rope_config["beta_slow"],
+            original_max_position_embeddings=max_position_embeddings,
+            apply_yarn_scaling=False,
+            rope_groups=["default"],
+        )
+
+        cache_config = vllm_config.cache_config
+        cache_dtype = kv_cache_dtype_str_to_dtype(
+            cache_config.cache_dtype,
+            vllm_config.model_config,
+        )
+
+        attn.dsa_attn = nn.Module()
+        attn.dsa_attn.swa_cache_layer = DeepseekV41DSparkSWACache(
+            head_dim=attn.head_dim,
+            window_size=config.sliding_window,
+            dtype=cache_dtype,
+            prefix=f"{attn_prefix}.swa_cache",
+            cache_config=cache_config,
+            bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
+        )
+
+    def forward(self, *args, **kwargs):
+        raise RuntimeError("P-side DSpark context layer does not run draft-token forward.")
+
+
 class DeepseekV41DSparkModel(torch.nn.Module):
     """Three serial draft blocks matching the checkpoint's ``mtp.*`` tree."""
 
@@ -168,33 +232,45 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         self.target_layer_ids = list(config.dspark_target_layer_ids)
         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
         self.mtp_start_layer_idx = config.num_hidden_layers
+        self.prefill_context_only = is_dspark_prefill_context_only(vllm_config)
+        if self.prefill_context_only:
+            self.layers = nn.ModuleDict(
+                {
+                    str(self.mtp_start_layer_idx + idx): DeepseekV41DSparkContextLayer(
+                        vllm_config=vllm_config,
+                        config=config,
+                        prefix=f"mtp.{idx}",
+                    )
+                    for idx in range(self.num_dspark_layers)
+                }
+            )
+        else:
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
+            )
+            self.layers = torch.nn.ModuleDict(
+                {
+                    str(self.mtp_start_layer_idx + idx): DeepseekV41DSparkDecoderLayer(
+                        vllm_config,
+                        prefix=f"mtp.{idx}",
+                        config=config,
+                        is_draft_layer=True,
+                    )
+                    for idx in range(self.num_dspark_layers)
+                }
+            )
+            self._oproj_buffer_pool = OProjBufferPool()
+            for layer in self.layers.values():
+                impl = layer.self_attn.dsa_attn.dsa_attn.impl
+                if not isinstance(impl, AscendDSAImpl):
+                    continue
+                impl._oproj_buffer_pool = self._oproj_buffer_pool
+                impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
 
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=vllm_config.quant_config,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
-        )
-        self.layers = torch.nn.ModuleDict(
-            {
-                str(self.mtp_start_layer_idx + idx): DeepseekV41DSparkDecoderLayer(
-                    vllm_config,
-                    prefix=f"mtp.{idx}",
-                    config=config,
-                    is_draft_layer=True,
-                )
-                for idx in range(self.num_dspark_layers)
-            }
-        )
-        self._oproj_buffer_pool = OProjBufferPool()
-        for layer in self.layers.values():
-            impl = layer.self_attn.dsa_attn.dsa_attn.impl
-            if not isinstance(impl, AscendDSAImpl):
-                continue
-            impl._oproj_buffer_pool = self._oproj_buffer_pool
-            impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
-
-        first_layer = self.layers[str(self.mtp_start_layer_idx)]
+            first_layer = self.layers[str(self.mtp_start_layer_idx)]
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
 
         # The context path feeds the same hidden states to every draft layer.
@@ -237,6 +313,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             gather_output=True,
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+        if self.prefill_context_only:
+            self.confidence_head = None
+            return
+
         first_layer.main_proj = self.main_proj
         first_layer.main_norm = self.main_norm
 
@@ -412,6 +493,17 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
+        if self.model.prefill_context_only:
+            # Prevent the upstream loader from attaching target embedding/head weights.
+            self.has_own_embed_tokens = True
+            self.has_own_lm_head = True
+
+            self.expert_weights = []
+            self.moe_layers = []
+            self.moe_mlp_layers = []
+            self.moe_comm_methods = {}
+            self.extract_moe_parameters(None)
+            return
         self.lm_head = ParallelLMHead(
             self.config.vocab_size,
             self.config.hidden_size,
@@ -520,7 +612,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         Non-MTP weights belong to the target model and are skipped, except for
         standalone embedding/head weights used by the Ascend draft loader.
         """
-        expert_mapping = self.model.get_expert_mapping()
+        expert_mapping = [] if self.model.prefill_context_only else self.model.get_expert_mapping()
 
         # (param_name, checkpoint shard name, shard_id) for non-expert
         # stacked parameters. Ascend keeps wq_a and wkv as separate parameters.
@@ -566,7 +658,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             # Expert scale parameters use Ascend's ``weight_scale`` convention.
             if name.endswith(".scale"):
                 name = name.replace(".scale", ".weight_scale")
-
+            # The checkpoint also contains draft modules omitted from the context model.
+            if self.model.prefill_context_only and name not in params_dict:
+                continue
             if name.startswith("model.context_wkv_proj."):
                 param = params_dict[name]
                 param.weight_loader(param, loaded_weight, loaded_weight.shard_id)
