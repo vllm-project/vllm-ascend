@@ -498,10 +498,6 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.has_own_embed_tokens = True
             self.has_own_lm_head = True
 
-            self.expert_weights = []
-            self.moe_layers = []
-            self.moe_mlp_layers = []
-            self.moe_comm_methods = {}
             self.extract_moe_parameters(None)
             return
         self.lm_head = ParallelLMHead(
@@ -586,6 +582,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def compute_confidence(self, head_hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
         """Per-position acceptance probability for each drafted token."""
+        assert self.model.confidence_head is not None
         return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
