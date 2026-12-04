@@ -509,7 +509,8 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     recorded_block_ids: set[int] = set()
-    if vllm_version_is("0.34.0"):
+    # vLLM #68860 renamed the write set after the v0.35.0rc0 cut.
+    if vllm_version_is("0.35.0rc0"):
         offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
     else:
         offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
@@ -520,18 +521,17 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._connectors = [chosen, sibling]
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
-    if not vllm_version_is("0.34.0"):
-        offloading_scheduler._req_status = {
-            request.request_id: SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
-        }
-        offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
-        offloading_scheduler._group_configs_by_id = {
-            group_id: SimpleNamespace(
-                manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
-            )
-            for group_id in offloading_scheduler._groups_sharing_offload_pool
-        }
-        offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
+    offloading_scheduler._req_status = {
+        request.request_id: SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
+    }
+    offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
+    offloading_scheduler._group_configs_by_id = {
+        group_id: SimpleNamespace(
+            manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
+        )
+        for group_id in offloading_scheduler._groups_sharing_offload_pool
+    }
+    offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
     blocks = KVCacheBlocks(
         blocks=(
             [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
