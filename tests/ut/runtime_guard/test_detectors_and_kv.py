@@ -65,6 +65,7 @@ def _dump_ctx(
     if quota is None:
         quota = MagicMock()
         quota.try_consume.return_value = True
+        quota.try_consume_reason.return_value = (True, None)
     if runner is None:
         guard = MagicMock()
         guard.queue_kv_dump.side_effect = lambda job: True
@@ -523,6 +524,9 @@ def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(t
     proc.action_executor._kv_reader = reader
     proc.action_executor.submit_heavy = None
     proc.quota = MagicMock()
+    # try_consume_reason returns (consumed, reject_reason) — a bare MagicMock
+    # iterates empty and fails the 2-tuple unpack in DumpKvAction.
+    proc.quota.try_consume_reason.return_value = (True, None)
     proc._handle_alert(alert, arm_wave=7)
     detail = proc.action_executor.handle.call_args.kwargs["detail"]
     DumpKvAction().run(
@@ -667,6 +671,137 @@ def test_dump_skips_layer_missing_from_group_map(tmp_path: Path):
     assert snaps[0].payload["kv_cache_group"] == 0
     assert snaps[0].payload["block_ids"] == [1]
     assert torch.equal(snaps[0].payload["tensor"][0], g0[1])
+
+
+def test_group_for_layer_matches_attn_suffix_and_multimodal_prefix():
+    """forward_context ``…self_attn.attn`` must resolve config ``…self_attn``."""
+    from vllm_ascend.observability.runtime_guard.dump import _group_for_layer
+
+    layer_to_group = {
+        "language_model.model.layers.0.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert (
+        _group_for_layer(
+            "language_model.model.layers.0.self_attn.attn",
+            layer_to_group,
+        )
+        == 0
+    )
+    assert _group_for_layer("mtp.0.self_attn.attn", layer_to_group) == 1
+    assert _group_for_layer("vision.blocks.0.attn", layer_to_group) is None
+
+
+def test_group_for_layer_rejects_suffix_only_draft_layer_names():
+    """Draft layer names that are strict suffixes of target keys stay unresolved.
+
+    Free-form suffix matching would map a speculator layer
+    ``model.layers.0.self_attn`` onto the target key
+    ``language_model.model.layers.0.self_attn`` and silently expand the wrong
+    group's page list (cross-model mismatch; wrong dump data that looks OK).
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _group_for_layer, _names_compatible
+
+    layer_to_group = {
+        "language_model.model.layers.0.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert (
+        _names_compatible(
+            "model.layers.0.self_attn",
+            "language_model.model.layers.0.self_attn",
+        )
+        is False
+    )
+    assert _group_for_layer("model.layers.0.self_attn", layer_to_group) is None
+    # Wrapper alias equivalence remains the only fuzzy matching path.
+    assert _group_for_layer("language_model.model.layers.0.self_attn.attn", layer_to_group) == 0
+
+
+def test_layer_name_to_kv_cache_group_warns_on_duplicate_layer_names(monkeypatch):
+    """Duplicate layer names across groups: last group wins + one warning."""
+    from vllm_ascend.observability.runtime_guard import dump as dump_mod
+
+    warned: list[tuple] = []
+    monkeypatch.setattr(dump_mod, "logger", SimpleNamespace(warning_once=lambda *a, **k: warned.append(a)))
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn", "shared.self_attn"]),
+                SimpleNamespace(layer_names=["shared.self_attn"]),
+            ]
+        )
+    )
+    m = dump_mod._layer_name_to_kv_cache_group(runner)
+    assert m == {"a.self_attn": 0, "shared.self_attn": 1}
+    assert len(warned) == 1
+    assert "shared.self_attn" in warned[0][1]
+
+    # No duplicates: no warning.
+    warned.clear()
+    runner2 = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn"]),
+                SimpleNamespace(layer_names=["mtp.0.self_attn"]),
+            ]
+        )
+    )
+    assert dump_mod._layer_name_to_kv_cache_group(runner2) == {
+        "a.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert warned == []
+
+
+def test_derive_ratio_uses_get_num_kernel_states_when_logical_kernel_too_large():
+    """storage=64 with logical kernel=128: physical kernel rows unlock R."""
+    from vllm_ascend.observability.runtime_guard.dump import _blocks_per_kv_block_for_group
+
+    spec = SimpleNamespace(
+        block_size=128,
+        num_states=64,
+        indexes_kv_by_block_stride=False,
+        get_num_kernel_states=lambda kbs: 64 if int(kbs) == 128 else int(kbs),
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(),
+        kernel_block_sizes=[128],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        attn_groups=None,
+    )
+    assert _blocks_per_kv_block_for_group(runner, 0) == (1, False)
+
+
+def test_derive_ratio_applies_kernel_state_mapping_at_most_once():
+    """stride=True: kbs is already physical rows; never re-apply the mapping.
+
+    get_num_kernel_states is not guaranteed idempotent (128→64→32 layouts);
+    a second application would shrink R twice (96//32=3 instead of the
+    correct underivable fallback R=1).
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _blocks_per_kv_block_for_group
+
+    calls: list[int] = []
+
+    def kernel_states(raw: int) -> int:
+        calls.append(int(raw))
+        return 64 if int(raw) == 128 else 32
+
+    spec = SimpleNamespace(
+        block_size=128,
+        num_states=96,  # not divisible by the already-physical 64 rows
+        indexes_kv_by_block_stride=True,
+        get_num_kernel_states=kernel_states,
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(),
+        kernel_block_sizes=[128],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        attn_groups=None,
+    )
+    assert _blocks_per_kv_block_for_group(runner, 0) == (1, True)
+    assert calls == [128]
 
 
 def test_explicit_group0_layer_still_dumps(tmp_path: Path):

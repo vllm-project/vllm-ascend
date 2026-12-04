@@ -766,8 +766,22 @@ def test_v14_quota_try_consume_atomic_and_refund():
     assert q.try_consume() is True
     assert q.try_consume() is True
     assert q.try_consume() is False  # cap reached, atomically
+    assert q.reject_reason() == "quota_exceeded"
     q.refund()
     assert q.try_consume() is True  # refund restored one unit
+
+
+def test_v14_quota_auto_max_times_allows_exactly_n():
+    """P1 validation: auto_max_times=3 must allow 3 successful consumes (not N-1)."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=3, cooldown=0.0))
+    assert q.try_consume() is True
+    assert q.try_consume() is True
+    assert q.try_consume() is True
+    assert q.total_count == 3
+    assert q.try_consume() is False
+    assert q.reject_reason() == "quota_exceeded"
 
 
 def test_v14b_quota_cooldown_block_must_not_burn():
@@ -776,12 +790,28 @@ def test_v14b_quota_cooldown_block_must_not_burn():
     q = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
     assert q.try_consume() is True
     assert q.try_consume() is False  # inside cooldown
+    assert q.reject_reason() == "cooldown_active"
     assert q.total_count == 1  # blocked consume must not count
     q.refund()  # captured-nothing scenario
     assert q.total_count == 0
     # Refund must clear cooldown so the next arm is not stuck for 3600s.
     assert q.try_consume() is True
     assert q.total_count == 1
+
+
+def test_v14d_quota_try_consume_reason_is_atomic():
+    """Consume + reject cause must come from one lock window."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=1, cooldown=0.0))
+    assert q.try_consume_reason() == (True, None)
+    assert q.try_consume_reason() == (False, "quota_exceeded")
+
+    q2 = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
+    assert q2.try_consume_reason() == (True, None)
+    assert q2.try_consume_reason() == (False, "cooldown_active")
+    # try_consume keeps its plain-bool contract for existing callers.
+    assert q2.try_consume() is False
 
 
 def test_v14c_refund_clears_cooldown_without_prior_count():
@@ -1590,6 +1620,7 @@ def _dump_ctx(incident, runtime_config, kv_reader, quota, *, req_ids=None) -> Si
 def _quota_stub(ok: bool = True):
     q = MagicMock()
     q.try_consume.return_value = ok
+    q.try_consume_reason.return_value = (ok, None if ok else "quota_exceeded")
     return q
 
 
@@ -1785,7 +1816,7 @@ def test_v19c_empty_block_ids_manual_still_queues(monkeypatch):
     )
     DumpKvAction().run(ctx)
     assert rc.consume_calls == 0  # manual count consumed in processor, not here
-    quota.try_consume.assert_called_once_with(consume_quota=False)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=False)
     assert ctx.runner.runtime_guard.queue_kv_dump.call_count == 1
 
 
@@ -1845,16 +1876,15 @@ def test_v19e_queue_fail_refunds_quota():
         return_value=0,
     ):
         DumpKvAction().run(ctx)
-    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=True)
     quota.refund.assert_called_once_with(consume_quota=True)
 
 
 @pytest.mark.parametrize("marker_writable", [True, False])
-def test_v19f_multi_job_arm_keeps_quota_when_directory_exists(tmp_path: Path, monkeypatch, marker_writable):
-    """Same arm_id + empty block_ids: dump_skipped tree counts as dumped → no refund.
+def test_v19f_multi_job_arm_refunds_when_no_kv_snapshots(tmp_path: Path, monkeypatch, marker_writable):
+    """Same arm_id + empty block_ids: skip marker may exist, but quota is refunded.
 
-    Quota semantics: once drain creates a dump directory / skip marker, the arm
-    keeps its auto_max_times unit even when D2H cannot run (empty_block_ids).
+    Empty outcomes (no .pt) must not burn ``auto_max_times``.
     """
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
@@ -1888,10 +1918,54 @@ def test_v19f_multi_job_arm_keeps_quota_when_directory_exists(tmp_path: Path, mo
         if not marker_writable:
             monkeypatch.setattr(Path, "write_text", MagicMock(side_effect=OSError("disk full")))
         RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
-        quota.refund.assert_not_called()
+        quota.refund.assert_called_once_with(consume_quota=True)
         assert (tmp_path / "token_repeat" / "r1").is_dir()
         assert (tmp_path / "token_repeat" / "r2").is_dir()
         assert len(list(tmp_path.rglob("dump_skipped.json"))) == (2 if marker_writable else 0)
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v19g_split_drain_arm_refunds_only_once(tmp_path: Path):
+    """Same arm_id split across two drains must refund exactly one unit.
+
+    ``_run_kv_dumps`` bookkeeping is per-call; without cross-drain settlement
+    a split batch (deferred / manual paths) would refund one consumed unit
+    twice and inflate ``auto_max_times``.
+    """
+    from collections import deque
+
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        RequestGuardStore.get().mark_finished(["r1", "r2"], wave=0)
+        quota = MagicMock()
+        runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
+        proc = SimpleNamespace(
+            runner=runner,
+            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
+            quota=quota,
+            _settled_dump_arms=set(),
+            _settled_dump_arms_order=deque(),
+        )
+        arm = "arm-split"
+        jobs1 = [
+            {"req_id": "r1", "incident_type": "token_repeat", "consume_quota": True, "arm_id": arm},
+        ]
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs1)
+        quota.refund.assert_called_once_with(consume_quota=True)
+        assert arm in proc._settled_dump_arms
+
+        # Split second batch for the same arm: still no .pt, but the unit was
+        # already refunded — a second refund would inflate auto_max_times.
+        jobs2 = [
+            {"req_id": "r2", "incident_type": "token_repeat", "consume_quota": True, "arm_id": arm},
+        ]
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs2)
+        quota.refund.assert_called_once_with(consume_quota=True)  # still exactly once
     finally:
         RequestGuardStore.reset_for_tests()
 
@@ -2371,7 +2445,7 @@ def test_v27b_dump_prepare_exception_refunds_quota():
         pytest.raises(RuntimeError, match="boom"),
     ):
         DumpKvAction().prepare(ctx)
-    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=True)
     quota.refund.assert_called_once_with(consume_quota=True)
 
 

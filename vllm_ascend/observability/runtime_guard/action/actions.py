@@ -255,13 +255,19 @@ class DumpKvAction(Action):
                     )
                 )
 
-        if not ctx.quota.try_consume(consume_quota=ctx.incident.consume_quota):
+        consume = bool(ctx.incident.consume_quota)
+        # Atomic consume + reason: a separate reject_reason() call could race
+        # a refund / hot reload between the two locks and log the wrong cause.
+        consumed, reject_reason = ctx.quota.try_consume_reason(consume_quota=consume)
+        if not consumed:
+            reason = reject_reason or "quota_exceeded"
             logger.warning(
-                "[runtime_guard dump_kv] quota/cooldown blocked req_id=%s type=%s",
+                "[runtime_guard dump_kv] %s req_id=%s type=%s",
+                reason,
                 ctx.incident.req_id,
                 ctx.incident.incident_type,
             )
-            return DumpKvPrepared(skip=_dump_skip_kwargs(ctx, reason="quota_or_cooldown_blocked"))
+            return DumpKvPrepared(skip=_dump_skip_kwargs(ctx, reason=reason))
 
         # Refund on any exception after a successful consume so soft-fail in
         # ActionExecutor does not leave auto quota / cooldown stuck.
@@ -552,12 +558,18 @@ class ActionExecutor:
     def anomaly_check_skip_reason(self) -> str | None:
         return anomaly_check_rank_skip_reason(self._runner)
 
-    def submit_heavy(self, job: Any) -> None:
-        """Queue a torch.save-scale job; drop (never inline) when the queue is full."""
-        if not self._queue.submit(job, heavy=True):
+    def submit_heavy(self, job: Any) -> bool:
+        """Queue a torch.save-scale job; drop (never inline) when the queue is full.
+
+        Returns whether the job was queued so callers can degrade (chunked
+        retry) or account for the loss instead of silently missing shards.
+        """
+        ok = self._queue.submit(job, heavy=True)
+        if not ok:
             logger.warning(
                 "[runtime_guard action] skip heavy enqueue (queue full or stopping); KV .pt save may be missing"
             )
+        return ok
 
     def resolve_actions(
         self,
