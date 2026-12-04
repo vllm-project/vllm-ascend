@@ -15,6 +15,7 @@ import torch
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ChunkedTokenDatabase
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 NUM_BLOCKS = 3
 TOKENS_PER_PHYSICAL_BLOCK = 2
@@ -23,7 +24,7 @@ TOKENS_PER_PHYSICAL_BLOCK = 2
 def make_worker(caches, *, layerwise=False):
     worker = object.__new__(KVPoolWorker)
     worker.num_blocks = NUM_BLOCKS
-    worker.use_layerwise = layerwise
+    worker._pool_profile = KVPoolProfile.from_config({}, layerwise)
     worker.kv_caches = caches
     worker.hf_config = SimpleNamespace(num_hidden_layers=2)
     worker.num_layers = 2

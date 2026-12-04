@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.g
     GvaDataPlane,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta, RequestTracker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 
 class Store:
@@ -50,8 +51,8 @@ class Store:
 
 def worker():
     w = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
-    w.use_layerwise = w.use_layerwise_transfer = w.layerwise_offload = True
-    w.use_block_key_layerwise = False
+    w.layerwise_offload = True
+    w._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
     w.tp_size = 16
     w.kv_role, w.save_decode_cache = "kv_producer", False
     w.can_put = True
@@ -396,9 +397,9 @@ class SnapshotTests(unittest.TestCase):
     def test_other_data_planes_keep_their_save_range(self):
         w = worker()
         m = ReqMeta("r", target_token_len=385, save_end_token=128)
-        w.use_layerwise_transfer = False
+        w._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, False)
         self.assertEqual(w._layerwise_save_full_end(m, 128, 3), 1)
-        w.use_layerwise_transfer = True
+        w._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         w.layerwise_offload = False
         self.assertEqual(w._layerwise_save_full_end(m, 128, 3), 1)
 

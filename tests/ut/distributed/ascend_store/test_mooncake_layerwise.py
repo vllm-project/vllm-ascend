@@ -47,6 +47,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 # isort: on
 
@@ -216,17 +217,15 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.model_name = "model"
         worker.head_or_tp_rank = 0
         worker.metadata = [KeyMetadata("model", 0, 0, 0)]
-        worker.backend_name = "mooncake"
-        worker.layerwise_backend = mooncake_backend.MooncakeBackend
-        worker.layerwise_keys = worker.layerwise_backend.bind_layerwise_keys(
+        worker._pool_profile = KVPoolProfile.from_config({}, True)
+        assert worker._pool_profile.backend_class is not None
+        worker.layerwise_keys = worker._pool_profile.backend_class.bind_layerwise_keys(
             vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1)),
             kv_cache_config=None,
             model_name=worker.model_name,
             use_hybrid=False,
             grouped_block_size=worker.grouped_block_size,
         )
-        worker.use_block_key_layerwise = True
-        worker.layerwise_data_plane = "block_key"
         worker.block_key_hybrid = False
         worker._data_plane = make_data_plane(worker)
         worker.layerwise_offload = False

@@ -22,9 +22,6 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
-    resolve_backend,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -45,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     normalize_block_ids_by_group,
     uses_hybrid_kv_cache,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -68,14 +66,13 @@ class BaseKVPoolScheduler(ABC):
     def __init__(
         self,
         vllm_config: "VllmConfig",
-        use_layerwise: bool,
+        pool_profile: KVPoolProfile,
         kv_cache_config: KVCacheConfig | None = None,
     ):
         self.vllm_config = vllm_config
-        self.use_layerwise = use_layerwise
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self.backend_name, backend_class = resolve_backend(extra_config)
+        self._pool_profile = pool_profile
         self.layerwise_offload: bool = False
         hf_text_config = getattr(vllm_config.model_config, "hf_text_config", None)
         hf_config = getattr(vllm_config.model_config, "hf_config", hf_text_config)
@@ -138,7 +135,7 @@ class BaseKVPoolScheduler(ABC):
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
         # Layerwise and HiSparse external transfers use complete pages.
         self.enable_partial_hash_hits = (
-            not use_layerwise
+            not self._pool_profile.use_layerwise
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -171,9 +168,9 @@ class BaseKVPoolScheduler(ABC):
         )
         self.tp_mismatch = tp_mismatch_info.enabled
 
-        if backend_class is None:
-            raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
-        self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
+        if self._pool_profile.backend_class is None:
+            raise ValueError(f"Unsupported KV pool backend: {self._pool_profile.backend_name}")
+        self.store_scheduler = self._pool_profile.backend_class.create_scheduler_client(vllm_config.parallel_config)
 
         model_config = vllm_config.model_config
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
@@ -362,7 +359,7 @@ class BaseKVPoolScheduler(ABC):
             num_external_hit_tokens,
             need_to_allocate,
             self.load_async,
-            self.use_layerwise,
+            self._pool_profile.use_layerwise,
         )
 
         return need_to_allocate, self.load_async
@@ -765,7 +762,7 @@ class BaseKVPoolScheduler(ABC):
 
         # Layerwise transfer uses the request tracker's block tables. Only
         # bulk transfer can consume and pin Core's standalone checkpoints.
-        if self.use_layerwise:
+        if self._pool_profile.use_layerwise:
             return meta
 
         state = getattr(scheduler_output, "kv_connector_block_state", None)
@@ -900,10 +897,10 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     def __init__(
         self,
         vllm_config: VllmConfig,
-        use_layerwise: bool,
+        pool_profile: KVPoolProfile,
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
-        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        super().__init__(vllm_config, pool_profile, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids

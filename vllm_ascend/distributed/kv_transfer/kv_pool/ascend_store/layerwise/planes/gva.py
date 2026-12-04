@@ -89,7 +89,7 @@ class GvaDataPlane(LayerwiseDataPlane):
 
     def _alloc_gvas_for_save(self, requests: list[ReqMeta]) -> None:
         worker = self._worker
-        if not worker.use_layerwise_transfer:
+        if not worker._pool_profile.use_layerwise_transfer:
             return
         if worker.kv_role == "kv_consumer" and not worker.save_decode_cache:
             return
@@ -133,7 +133,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         out with a medium-agnostic exists check to avoid re-transferring them.
         """
         worker = self._worker
-        if not worker.use_layerwise_transfer:
+        if not worker._pool_profile.use_layerwise_transfer:
             return None
         if not worker.can_put:
             return None
@@ -334,7 +334,7 @@ class GvaDataPlane(LayerwiseDataPlane):
     # --- load path -----------------------------------------------------------
 
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
-        if not self._worker.use_layerwise_transfer:
+        if not self._worker._pool_profile.use_layerwise_transfer:
             return
 
         plans: list[_LoadPlan] = []

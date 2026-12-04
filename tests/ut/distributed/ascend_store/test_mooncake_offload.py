@@ -33,6 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     RequestTracker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 
 class TestMooncakeOffload(unittest.TestCase):
@@ -410,8 +411,7 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.load_specs = {}
         scheduler.cache_transfer_granularity = 16
         scheduler._floor_to_cache_transfer_granularity = lambda value: value // 16 * 16
-        scheduler.use_block_key_layerwise = True
-        scheduler.use_layerwise = True
+        scheduler._pool_profile = KVPoolProfile.from_config({}, True)
         scheduler.use_eagle = False
         scheduler.cacheable_group_ids = [0]
         scheduler.original_block_size = [16]
@@ -435,7 +435,7 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
         scheduler._floor_to_cache_transfer_granularity = lambda value: value // 16 * 16
-        scheduler.use_block_key_layerwise = True
+        scheduler._pool_profile = KVPoolProfile.from_config({}, True)
         scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=16)
         request = SimpleNamespace(request_id="aligned-prefix", prompt_token_ids=list(range(32)), num_tokens=32)
         self.assertEqual(scheduler._lookup_external_hit_tokens(request, 0).hit_length, 16)
