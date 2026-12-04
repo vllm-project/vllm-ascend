@@ -6,7 +6,9 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.models.transformers.fusers import rms_norm as upstream_norm
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend import utils
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile, get_hardware_profile
 from vllm_ascend.ops.transformers_rms_norm import AscendTPAwareRMSNorm
 
 
@@ -20,29 +22,39 @@ def norm_config(request):
     for name in ("is_rocm", "is_cpu", "is_tpu", "is_xpu"):
         getattr(platform, name).return_value = False
     platform.is_out_of_tree.return_value = True
-    registry = op_registry_oot.copy()
-    if request.param == "310p":
-        from vllm_ascend._310p.ops.transformers_rms_norm import AscendTPAwareRMSNorm310
-
-        registry["TPAwareRMSNorm"] = AscendTPAwareRMSNorm310
+    device_type = AscendDeviceType._310P if request.param == "310p" else AscendDeviceType.A2
     with (
         set_current_vllm_config(config),
         patch("vllm.model_executor.custom_op.current_platform", platform),
         patch.object(upstream_norm, "model_parallel_is_initialized", return_value=False),
-        patch.dict(op_registry_oot, registry),
+        patch.dict(op_registry_oot, clear=True),
+        patch.object(utils, "_ASCEND_CUSTOMOP_IS_REIGISTERED", False),
+        patch.object(utils, "REGISTERED_ASCEND_OPS", {}),
+        patch.object(utils, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
+        utils.register_ascend_customop(config)
         yield config
 
 
 def rms_reference(x, weight, eps):
     normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps)
-    return normalized.to(x.dtype) * weight
+    return (normalized.to(weight.dtype) * weight).to(x.dtype)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("shape", [(2, 3, 8), (0, 8)])
+@pytest.mark.parametrize(
+    "norm_config, dtype",
+    [
+        ("default", torch.float16),
+        ("default", torch.bfloat16),
+        ("default", torch.float32),
+        ("310p", torch.float16),
+        ("310p", torch.float32),
+    ],
+    indirect=["norm_config"],
+)
+@pytest.mark.parametrize("shape", [(2, 3, 16), (0, 16)])
 def test_tp_aware_norm_registration_and_dispatch(norm_config, dtype, shape):
-    norm = upstream_norm.TPAwareRMSNorm(8, eps=1e-5, dtype=dtype)
+    norm = upstream_norm.TPAwareRMSNorm(shape[-1], eps=1e-5, dtype=dtype)
     assert type(norm) is op_registry_oot["TPAwareRMSNorm"]
     assert isinstance(norm, upstream_norm.TPAwareRMSNorm)
     assert (norm.tp_size, norm.tp_rank) == (1, 0)
@@ -126,17 +138,71 @@ def test_tp_aware_norm_initializes_ascend_weights_and_bias(norm_config, has_weig
         torch.testing.assert_close(norm(x), x + bias)
 
 
-def test_tp_aware_norm_preserves_disabled_custom_op_fallback(norm_config):
-    norm_config.compilation_config.custom_ops = ["none"]
-    expected = torch.ones(2, 8)
+@pytest.mark.parametrize("custom_ops, enabled", [(["all", "-rms_norm"], False), (["none", "+rms_norm"], True)])
+def test_tp_aware_norm_preserves_rms_norm_switch(norm_config, custom_ops, enabled):
+    norm_config.compilation_config.custom_ops = custom_ops
+    norm = upstream_norm.TPAwareRMSNorm(8)
     x = torch.randn(2, 8)
+    expected = rms_reference(x, norm.weight, norm.variance_epsilon)
+    with patch("torch_npu.npu_rms_norm", return_value=(expected, None)) as kernel:
+        torch.testing.assert_close(norm(x), expected)
+
+    if enabled:
+        kernel.assert_called_once_with(x, norm.weight, norm.variance_epsilon)
+    else:
+        kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_tp_aware_norm_preserves_loaded_bias_in_native_fallback(norm_config, with_residual):
+    norm_config.quant_config = MagicMock()
+    norm_config.quant_config.quant_description = {"model.layers.0.input_layernorm.bias": "W8A8"}
+    x = torch.randn(2, 8)
+    residual = torch.randn_like(x) if with_residual else None
+    added = x + residual if with_residual else x
+    bias = torch.linspace(-1, 1, 8)
+    norm = upstream_norm.TPAwareRMSNorm(8)
+    norm.bias.weight_loader(norm.bias, bias)
+    norm_config.compilation_config.custom_ops = ["none"]
+    native_norm = upstream_norm.TPAwareRMSNorm(8)
+    native_norm.bias.weight_loader(native_norm.bias, bias)
+    unbiased = rms_reference(added, norm.weight, norm.variance_epsilon)
+    expected = unbiased + bias
+
     with (
-        patch.object(upstream_norm.RMSNorm, "forward_native", return_value=expected) as native,
-        patch("torch_npu.npu_rms_norm") as kernel,
+        patch("vllm_ascend.ops.layernorm.enable_custom_op", return_value=False),
+        patch("torch_npu.npu_rms_norm", return_value=(unbiased.clone(), None)) as rms_norm,
+        patch("torch_npu.npu_add_rms_norm", create=True, return_value=(unbiased.clone(), None, added)) as add_norm,
     ):
-        norm = upstream_norm.TPAwareRMSNorm(8)
-        assert norm(x) is expected
-    native.assert_called_once_with(x, None)
+        native = native_norm(x, residual)
+        rms_norm.assert_not_called()
+        add_norm.assert_not_called()
+        device = norm(x, residual)
+
+    if with_residual:
+        add_norm.assert_called_once()
+        torch.testing.assert_close(native, (expected, added))
+    else:
+        rms_norm.assert_called_once()
+        torch.testing.assert_close(native, expected)
+    torch.testing.assert_close(device, native)
+
+
+@pytest.mark.parametrize("norm_config", ["310p"], indirect=True)
+@pytest.mark.parametrize(
+    "width, input_dtype, weight_dtype",
+    [
+        pytest.param(8, torch.float16, torch.float16, id="short-fp16"),
+        pytest.param(16, torch.bfloat16, torch.bfloat16, id="bf16"),
+        pytest.param(16, torch.float16, torch.float32, id="mixed-dtype"),
+    ],
+)
+def test_tp_aware_norm_310p_falls_back_for_unsupported_rms_norm_inputs(norm_config, width, input_dtype, weight_dtype):
+    norm = upstream_norm.TPAwareRMSNorm(width, dtype=weight_dtype)
+    x = torch.randn(2, width, dtype=input_dtype)
+    expected = rms_reference(x, norm.weight, norm.variance_epsilon)
+    with patch("torch_npu.npu_rms_norm") as kernel:
+        torch.testing.assert_close(norm(x), expected)
     kernel.assert_not_called()
 
 

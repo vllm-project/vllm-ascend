@@ -1055,6 +1055,9 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
+        if name == "TPAwareRMSNorm":
+            # Lookup uses the class name, while custom_ops uses the upstream RMSNorm switch.
+            op_cls.name = "rms_norm"
 
     # NOTE: Keep this at last to ensure all custom actions are registered
     _ASCEND_CUSTOMOP_IS_REIGISTERED = True

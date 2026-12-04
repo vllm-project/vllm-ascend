@@ -10,6 +10,19 @@ from vllm_ascend.ops.layernorm import AscendRMSNorm
 class AscendTPAwareRMSNorm(TPAwareRMSNorm, AscendRMSNorm):
     """Keep upstream TP handling around Ascend RMSNorm initialization and dispatch."""
 
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        result = super().forward_native(x, residual)
+        if self.bias is None or not self.bias_loaded:
+            return result
+        if isinstance(result, tuple):
+            output, updated_residual = result
+            return output.add_(self.bias), updated_residual
+        return result.add_(self.bias)
+
     def forward_oot(
         self,
         x: torch.Tensor,
