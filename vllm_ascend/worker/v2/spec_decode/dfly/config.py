@@ -9,7 +9,7 @@ from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
 class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     """Use the upstream draft policy with an embedded ModelSlim draft."""
 
-    speculator_class = "vllm_ascend.models.hy_v4_flash.dfly_speculator.FlashDFlySpeculator"
+    speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
 
     @classmethod
     def adapt_draft_model_config(cls, spec):

@@ -9,8 +9,8 @@ from transformers import PretrainedConfig
 from vllm.config import CUDAGraphMode, LoadConfig
 
 from vllm_ascend.models.hy_v4_flash import model
-from vllm_ascend.models.hy_v4_flash.dfly_speculator import draft_quant_config
 from vllm_ascend.quantization.configs.modelslim_config import get_quant_type_for_layer
+from vllm_ascend.worker.v2.spec_decode.dfly.speculator import draft_quant_config
 
 
 @pytest.fixture

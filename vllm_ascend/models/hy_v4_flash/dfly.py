@@ -435,10 +435,20 @@ class FlashDFlyDraft(nn.Module):
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion")
         self.hidden_correction = DFlyHiddenCorrection(config, prefix=f"{MODEL_PREFIX}.hidden_correction")
+        self._lm_head = None
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
         self.logits_processor.use_npu_fp32_head = is_decode_consumer(vllm_config) and is_950()
         self.ffn_width = None
+
+    def bind_lm_head(self, head: nn.Module) -> None:
+        self._lm_head = ref(head)
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        head = self._lm_head() if self._lm_head is not None else None
+        if head is None:
+            raise RuntimeError("HY4 Flash DFly target LM head is not bound.")
+        return self.logits_processor(head, hidden_states)
 
     def forward(self, embeddings, positions):
         hidden, residual = embeddings, None
