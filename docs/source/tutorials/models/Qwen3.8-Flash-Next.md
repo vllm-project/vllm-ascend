@@ -305,14 +305,7 @@ the CANN and ATB environments, run this check in the same shell you will use to 
 
 ```bash
 python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention"
-python - <<'PY'
-try:
-    from cann_ops_nn import union_sparse_gen
-except ModuleNotFoundError as exc:
-    if exc.name != "cann_ops_nn":
-        raise
-    from cann_ops_nn_custom import union_sparse_gen
-PY
+python -c "from cann_ops_nn import union_sparse_gen"
 ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }

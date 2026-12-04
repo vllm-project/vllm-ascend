@@ -17,12 +17,7 @@ GBSA_PAGE_SIZE = 128
 
 def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Translate Qwen compact rows into the CANN UnionSparseGen input contract."""
-    try:
-        from cann_ops_nn import union_sparse_gen
-    except ModuleNotFoundError as exc:
-        if exc.name != "cann_ops_nn":
-            raise
-        from cann_ops_nn_custom import union_sparse_gen
+    from cann_ops_nn import union_sparse_gen
 
     # The last three columns are saved residual token positions, not block IDs.
     blocks = compact_indices[:, :-3]
