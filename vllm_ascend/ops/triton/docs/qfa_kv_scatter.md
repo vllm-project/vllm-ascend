@@ -22,10 +22,10 @@
 
 - **Algorithm flow**:
     1. Return without launching a kernel when the block-index tensor is empty.
-    2. Reinterpret the payload as raw int8 bytes and make it contiguous. Read head/fragment counts and the first four destination strides from cache metadata. Validate the source element count before launching the kernel.
-    3. Launch one Triton program per 256 flattened source bytes, masking elements beyond `T * H * D`.
-    4. Decompose each flattened index into token, head, fragment, and lane coordinates. Load block/pos indices using their actual strides.
-    5. Promote address coordinates to int64, calculate the destination offset, and store the unchanged source byte directly. No cache-wide temporary view or writeback is created.
+    2. Reinterpret the payload as raw int8 bytes and make it contiguous. Read head/fragment counts and the destination strides from cache metadata. Validate the source element count before launching the kernel.
+    3. Launch one Triton program per (token, head) pair: the grid is `T * H` and exact, so no tail masking is needed.
+    4. Each program reads its token's block/pos indices (honoring their strides), then moves the head's `num_frags` rows of 32 bytes from the contiguous source to the destination computed from the supplied strides.
+    5. Promote address coordinates to int64 and store the source bytes unchanged. No cache-wide temporary view or writeback is created.
 - **Supported modes**: Ascend NPU eager execution and ACL graph capture/replay with Triton-Ascend. Hardware validation was performed on Atlas A3 (Ascend 910_93) with CANN 9.2.0. Other platform validation is N/A; this document does not establish additional hardware support.
 
 ## Parameters
@@ -38,10 +38,10 @@ All three arguments are required. The Python function returns `None` and updates
 | `cache` | Input/Output | K or V view of shape `[num_blocks, H, D // 32, B, 32]`, backed by packet-packed KV storage | int8 | PA_NZ, with explicit five-dimensional strides and an optional storage offset |
 | `slot_index` | Input | Tuple `(block_ids, pos_ids)`; each tensor has shape `[T]` | int64 in the caller | 1D; each index tensor's stride is used |
 | Return value | Output | N/A; the destination view is modified in place | `None` | N/A |
-| `num_elements` | Internal attribute | `T * H * D`; excluded from JIT specialization with `do_not_specialize` | Integer, runtime | Scalar |
+| `num_tokens` | Internal attribute | `T`; excluded from JIT specialization with `do_not_specialize`, so varying token counts reuse the compiled kernel | Integer, runtime | Scalar |
 | `num_heads`, `num_frags` | Internal attributes | `H` and `D // 32` | Integer, constexpr | Scalars |
 | Cache and index strides | Internal attributes | Element strides supplied by the input tensor metadata | Integer, constexpr | Scalars |
-| `BLOCK_SIZE`, `num_warps` | Internal attributes | 256 bytes per program and 4 warps | Integer, compile-time launch settings | Scalars |
+| `num_warps` | Internal attribute | 4 for the payload kernel, 1 for the K-descale kernel | Integer, launch setting | Scalar |
 
 ## Constraints
 
