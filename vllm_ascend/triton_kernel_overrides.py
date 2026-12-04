@@ -116,6 +116,14 @@ from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
 # startup) attaches the console handler that makes these logs visible.
 logger = init_logger_ascend(__name__)
 
+# vLLM #66792 bypasses the inner Triton kernel on Ascend in verified main.
+# Keep the selected definition in the table inspected by E2E and the dispatcher.
+_TOP_K_TOP_P_TARGET = (
+    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
+    if vllm_version_is("0.35.0rc0")
+    else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
+)
+
 TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # ---- vllm.v1.worker.gpu.sample.* host wrappers ------------------------
     # gumbel_sample is defined in gumbel.py; the eagle / spec-decode base /
@@ -185,12 +193,10 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # covers both retired assignments.
     "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": npu_rejection_sample,
     # ---- other upstream modules --------------------------------------------
-    # Defined in topk_topp_triton.py; topk_topp_sampler only from-imports
-    # it. The identity sweep covers every copy site. The impl mirrors
-    # upstream's signature: a non-default ``mask_value`` bypasses the
-    # fused NPU operator (its ABI has no fill value) and runs upstream's
-    # reference implementation with the ``-inf`` sentinel rewritten.
-    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton": apply_top_k_top_p,
+    # The impl accepts the RC kernel's optional fill value. A non-default
+    # fill value uses the reference filter because the fused NPU ABI has no
+    # fill-value argument.
+    _TOP_K_TOP_P_TARGET: apply_top_k_top_p,
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": apply_grammar_bitmask_npu,
     "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel": precopy_mamba_align_fused_kernel,
     # ---- vllm.third_party.flash_linear_attention.* ------------------------
@@ -270,17 +276,10 @@ def register_triton_kernels() -> None:
     # install its kernel overrides.
     from vllm.triton_utils.dispatcher import register_kernels
 
-    overrides = TRITON_KERNEL_OVERRIDES
-    if not vllm_version_is("0.35.0rc0"):
-        # vLLM #66792 only dispatches the inner kernel on CUDA and ROCm.
-        # On the verified main pin Ascend must override the public wrapper.
-        overrides = dict(overrides)
-        del overrides["vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"]
-        overrides["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = apply_top_k_top_p
-    register_kernels(overrides)
+    register_kernels(TRITON_KERNEL_OVERRIDES)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
-        len(overrides),
+        len(TRITON_KERNEL_OVERRIDES),
     )
 
 
