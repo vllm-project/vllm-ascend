@@ -426,7 +426,11 @@ to the serving command (Prefill in a PD deployment). Denser retention can
 increase cache use. Compare against the default using fresh prefixes in each
 run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
 
-### 28. Why is a Triton optimization disabled on 310P?
+### 28. Why does the container fail to start with a GLIBC version error? {: #faq-glibc-version-error }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 29. Why is a Triton optimization disabled on 310P?
 
 310P does not support Triton Ascend. `supports_triton()` requires both hardware
 support and an available backend. Installing `triton` or `triton-ascend` cannot

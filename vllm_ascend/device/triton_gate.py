@@ -17,38 +17,23 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 
-# These model implementations currently import Triton-only operators during
-# model-module import and do not provide a 310P native implementation.
-TRITON_ONLY_ARCHITECTURES = frozenset(
-    {
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpMTP",
-        "Step5ForCausalLM",
-        "Step5ForConditionalGeneration",
-        "Step5MTP",
-        "Glm5NextForCausalLM",
-        "Glm5NextForConditionalGeneration",
-        "Glm5NextMTPModel",
-        "DeepseekV41ForCausalLM",
-        "DeepseekV41ForConditionalGeneration",
-        "DeepseekV41DSparkModel",
-        "MiniMaxM3SparseForCausalLM",
-        "MiniMaxM3SparseForConditionalGeneration",
-    }
-)
-
 
 def _unsupported_architectures(architectures: Iterable[str] | str) -> tuple[str, ...]:
     if get_current_hardware_profile().supports(HardwareCapability.TRITON_KERNELS):
         return ()
+    # Platform discovery can import this module before vLLM's registry is ready.
+    # Read lazy registration metadata only when validating a model candidate.
+    from vllm_ascend.models import MODEL_REGISTRATIONS
+
     if isinstance(architectures, str):
         architectures = (architectures,)
     return tuple(
         dict.fromkeys(
             architecture
             for architecture in architectures
-            if isinstance(architecture, str) and architecture in TRITON_ONLY_ARCHITECTURES
+            if isinstance(architecture, str)
+            and (registration := MODEL_REGISTRATIONS.get(architecture)) is not None
+            and registration.requires_triton
         )
     )
 
