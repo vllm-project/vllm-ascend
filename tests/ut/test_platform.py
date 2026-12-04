@@ -132,7 +132,8 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
         assert draft_parallel_config.cp_kv_cache_interleave_size == (384 if draft_dcp_size > 1 else 1)
 
     worker.model_runner.initialize_kv_cache.side_effect = check_interleave_at_cache_initialization
-    cache_config = SimpleNamespace(needs_kv_cache_zeroing=False)
+    worker.cache_config = config.cache_config
+    cache_config = SimpleNamespace(needs_kv_cache_zeroing=False, hash_block_size=384, cache_hit_alignment_tokens=384)
     with patch.object(worker_module, "ensure_kv_transfer_initialized"):
         worker.initialize_from_config(cache_config)
     worker.model_runner.initialize_kv_cache.assert_called_once()
@@ -191,6 +192,8 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
     [("fp8", "MooncakeConnectorV2"), ("int8", "MooncakeConnectorV2"), ("fp8", "AscendStoreConnector")],
 )
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
+    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace(model_type="kimi_k31")
@@ -498,7 +501,7 @@ def test_visible_device_id_to_physical_device_id():
         CUDAGraphMode.NONE,
     ],
 )
-def test_setup_compile_backend_scopes_kda_splitting_to_piecewise(mode):
+def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
     compilation_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
         cudagraph_mode=mode,
@@ -524,6 +527,7 @@ def test_setup_compile_backend_scopes_kda_splitting_to_piecewise(mode):
     assert "vllm::glm5next_kda_forward" not in compilation_config.splitting_ops
     expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
     assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
+    assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 
