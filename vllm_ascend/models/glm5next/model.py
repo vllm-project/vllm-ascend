@@ -85,9 +85,7 @@ from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
 from .ct_loader import (
-    expert_mapping_candidates,
     glm5next_packed_mapping,
-    index_expert_mapping,
     prepare_glm_packed_weights,
 )
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
@@ -855,7 +853,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             )
         else:
             expert_params_mapping = []
-        expert_mapping_index = index_expert_mapping(expert_params_mapping)
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
@@ -916,9 +913,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 break
             else:
                 is_expert_weight = False
-                for param_name, weight_name, expert_id, expert_shard_id in expert_mapping_candidates(
-                    expert_params_mapping, expert_mapping_index, name
-                ):
+                for param_name, weight_name, expert_id, expert_shard_id in expert_params_mapping:
                     if weight_name not in name:
                         continue
                     is_expert_weight = True

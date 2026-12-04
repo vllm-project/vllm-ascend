@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM CT loader integration, checkpoint compatibility and expert lookup."""
+"""GLM MLP-only CT validation and packed expert loading."""
 
 import regex as re
 
 from vllm_ascend.quantization.compressed_tensors_packed import unpack_packed_moe_weights
 
-_EXPERT_NAME = re.compile(r"^((?:.*\.)?experts)\.(\d+)\.")
 _MLP_PROJECTION = re.compile(r"(?:.*\.)?mlp\.(?:(?:experts\.\d+|shared_experts)\.)?(?:gate|up|down|gate_up)_proj")
 _QUANTIZED_SUFFIXES = frozenset(
     {
@@ -60,7 +59,7 @@ def glm5next_packed_mapping(inherited=None) -> dict[str, list[str]]:
 
 
 def prepare_glm_mlp_weights(weights):
-    """Stream MLP-only CT weights, accepting both floating KPool gate names.
+    """Stream MLP-only CT weights with bare floating KPool gate parameters.
 
     Integer non-MLP weights or their qparams belong to the old broad recipe.
     Reject them rather than loading integer codes into floating projections.
@@ -70,13 +69,11 @@ def prepare_glm_mlp_weights(weights):
     for entry in weights:
         name, tensor = entry[:2]
         extra = entry[2:]
-        if name.endswith(".index_kpool_compress_gate.weight"):
-            name = name.removesuffix(".weight")
         if name.endswith(".index_kpool_compress_gate"):
             if not tensor.is_floating_point():
                 raise ValueError(f"MLP-only CT requires a floating KPool gate: {name} ({tensor.dtype})")
             if name in seen_gates:
-                raise ValueError(f"Duplicate KPool gate checkpoint aliases: {name}")
+                raise ValueError(f"Duplicate KPool gate parameters: {name}")
             seen_gates.add(name)
         stem, _, suffix = name.rpartition(".")
         is_mlp = _MLP_PROJECTION.fullmatch(stem) is not None
@@ -114,22 +111,3 @@ def prepare_glm_packed_weights(model, weights):
         "down_proj": (hidden, intermediate),
     }
     return unpack_packed_moe_weights(weights, shapes, packed_output=layouts.pop())
-
-
-def index_expert_mapping(mapping):
-    """Index logical checkpoint IDs, preserving physical-replica entry order."""
-    indexed: dict[str, list[tuple[str, str, int, str]]] = {}
-    for entry in mapping:
-        match = _EXPERT_NAME.match(entry[1])
-        if match is None or match[1] != "experts":
-            return None  # Retain the original full scan for other formats.
-        indexed.setdefault(match[2], []).append(entry)
-    return indexed
-
-
-def expert_mapping_candidates(mapping, indexed, name):
-    if indexed is not None:
-        match = _EXPERT_NAME.match(name)
-        if match is not None:
-            return indexed.get(match[2], ())
-    return mapping

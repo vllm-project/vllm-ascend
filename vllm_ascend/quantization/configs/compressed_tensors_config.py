@@ -36,7 +36,6 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD
 
-from ..compressed_tensors_packed import install_packed_moe_loader
 from ..methods import AscendLinearScheme, AscendMoEScheme
 from ..utils import is_fused_moe_layer
 
@@ -174,8 +173,6 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
             # Store scheme on layer for reference (optional, for debugging)
             layer.scheme = moe_scheme
-            if getattr(moe_scheme, "is_ct_packed", False) is True:
-                install_packed_moe_loader(layer)
             logger.info_once("Using the vLLM Ascend llmcompressor Quantization now!")
             return AscendFusedMoEMethod(moe_scheme, layer.moe_config)
 

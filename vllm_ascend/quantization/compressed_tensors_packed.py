@@ -123,26 +123,3 @@ def unpack_packed_moe_weights(
 
             codes = unpack_from_int32(tensor, _INT4_BITS, torch.Size(shape)).contiguous()
         yield (f"{stem}.weight", codes, *extra)
-
-
-def install_packed_moe_loader(layer: torch.nn.Module) -> None:
-    """Adapt this RoutedExperts instance without changing its compute method."""
-    original_load_weights = layer.load_weights
-
-    def load_weights(weights):
-        config = layer.moe_config
-        hidden = config.hidden_dim_unpadded or config.hidden_dim
-        intermediate = config.intermediate_size
-        shapes = {
-            layer.ckpt_gate_proj_name: (intermediate, hidden),
-            layer.ckpt_down_proj_name: (hidden, intermediate),
-        }
-        if layer.ckpt_up_proj_name is not None:
-            shapes[layer.ckpt_up_proj_name] = (intermediate, hidden)
-        return original_load_weights(
-            unpack_packed_moe_weights(
-                weights, shapes, packed_output=getattr(getattr(layer, "scheme", None), "ct_packed_output", False)
-            )
-        )
-
-    layer.load_weights = load_weights

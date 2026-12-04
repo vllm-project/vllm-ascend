@@ -104,7 +104,7 @@ def extract_scheme(*extra_methods, **bindings):
 
 
 class TestW4A8LoadingMemory(unittest.TestCase):
-    def test_only_packed_ct_changes_silu_dispatch_after_construction(self):
+    def test_storage_format_preserves_native_activation_dispatch(self):
         for name, packed in (
             ("compressed-tensors", True),
             ("compressed-tensors", False),
@@ -129,9 +129,8 @@ class TestW4A8LoadingMemory(unittest.TestCase):
             # The real config attaches the format flag after scheme_cls().
             if packed is not None:
                 method.is_ct_packed = packed
-            fused = not (name == "compressed-tensors" and packed)
             for activation in ("silu", MoEActivation.SILU):
-                self.assertEqual(method.supports_fused_activation(activation), fused)
+                self.assertTrue(method.supports_fused_activation(activation))
             self.assertTrue(method.supports_fused_activation("situ"))
             self.assertFalse(method.supports_fused_activation("gelu"))
             self.assertEqual(method.fused_activations, frozenset({"silu", "situ"}))
@@ -141,7 +140,7 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         method.quant_method = "compressed-tensors"
         method.is_ct_packed = True
         self.assertFalse(method.supports_fused_activation("situ"))
-        self.assertFalse(method.supports_fused_activation("silu"))
+        self.assertTrue(method.supports_fused_activation("silu"))
         method.is_ct_packed = False
         self.assertFalse(method.supports_fused_activation("situ"))
         self.assertTrue(method.supports_fused_activation("silu"))

@@ -30,9 +30,7 @@ from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
 
 from .ct_loader import (
-    expert_mapping_candidates,
     glm5next_packed_mapping,
-    index_expert_mapping,
     prepare_glm_packed_weights,
 )
 from .model import (
@@ -363,7 +361,6 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         )
 
         params_dict = dict(self.named_parameters())
-        expert_mapping_index = index_expert_mapping(expert_params_mapping)
         loaded_params: set[str] = set()
         # Reordering loaders can split an FP8 indexer wk weight/scale pair
         # across load_weights() calls; keep the pending buffer on the model.
@@ -427,7 +424,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 break
             else:
                 is_expert_weight = False
-                for mapping in expert_mapping_candidates(expert_params_mapping, expert_mapping_index, name):
+                for mapping in expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping  # type: ignore[assignment]
                     if weight_name not in name:
                         continue

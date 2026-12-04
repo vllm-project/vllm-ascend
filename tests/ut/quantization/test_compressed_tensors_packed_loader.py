@@ -9,7 +9,7 @@ import torch
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-from vllm_ascend.quantization.compressed_tensors_packed import install_packed_moe_loader
+from vllm_ascend.quantization.compressed_tensors_packed import unpack_packed_moe_weights
 
 
 def _make_experts(tp_size, tp_rank, local_ids, padded):
@@ -59,6 +59,18 @@ def _make_experts(tp_size, tp_rank, local_ids, padded):
     return layer
 
 
+def _packed_weights(layer, weights):
+    hidden, intermediate = layer.moe_config.hidden_dim_unpadded, layer.moe_config.intermediate_size
+    shapes = {
+        "gate_proj": (intermediate, hidden),
+        "up_proj": (intermediate, hidden),
+        "down_proj": (hidden, intermediate),
+    }
+    return unpack_packed_moe_weights(
+        weights, shapes, packed_output=getattr(getattr(layer, "scheme", None), "ct_packed_output", False)
+    )
+
+
 @pytest.mark.parametrize(
     "tp_size,tp_rank,local_ids,padded",
     [(1, 0, (0, 1, 2, 3), False), (2, 1, (0, 1, 2, 3), True), (4, 3, (0, 1, 2, 3), False), (1, 0, (1, 3), False)],
@@ -66,7 +78,6 @@ def _make_experts(tp_size, tp_rank, local_ids, padded):
 def test_native_tp_ep_loading_preserves_codes_and_scales(tp_size, tp_rank, local_ids, padded):
     raw = _make_experts(tp_size, tp_rank, local_ids, padded)
     packed = _make_experts(tp_size, tp_rank, local_ids, padded)
-    install_packed_moe_loader(packed)
     raw_weights, packed_weights, metadata = [], [], []
     source = {}
     for expert in range(4):
@@ -82,9 +93,9 @@ def test_native_tp_ep_loading_preserves_codes_and_scales(tp_size, tp_rank, local
             packed_weights.extend([(f"{stem}.weight_packed", pack_to_int32(codes, 4)), (f"{stem}.weight_scale", scale)])
             metadata.append((f"{stem}.weight_shape", torch.tensor(shape)))
     raw_names = set(raw.load_weights(raw_weights))
-    packed_names = set(packed.load_weights(packed_weights))
+    packed_names = set(packed.load_weights(_packed_weights(packed, packed_weights)))
     # Metadata is deliberately loaded later, in a separate iterator/shard.
-    assert set(packed.load_weights(reversed(metadata))) == set()
+    assert set(packed.load_weights(_packed_weights(packed, reversed(metadata)))) == set()
     assert raw_names == packed_names == set(dict(raw.named_parameters()))
     for name, parameter in raw.named_parameters():
         assert torch.equal(parameter, getattr(packed, name)), name
@@ -125,7 +136,6 @@ def test_native_compact_resident_int4_loads_with_main_tp_ep(tp_size, tp_rank, lo
         if name.endswith("scale"):
             parameter.quant_method = "channel"
         layer.register_parameter(name, parameter)
-    install_packed_moe_loader(layer)
     weights, source = [], {}
     for expert in range(4):
         for index, (projection, shape) in enumerate(
@@ -140,7 +150,7 @@ def test_native_compact_resident_int4_loads_with_main_tp_ep(tp_size, tp_rank, lo
             stem = f"{expert}.{projection}"
             source[stem] = codes, scale
             weights.extend([(stem + ".weight_packed", pack_to_int32(codes, 4)), (stem + ".weight_scale", scale)])
-    assert set(layer.load_weights(weights)) == set(dict(layer.named_parameters()))
+    assert set(layer.load_weights(_packed_weights(layer, weights))) == set(dict(layer.named_parameters()))
 
     def compact(codes):
         return ((codes[::2].to(torch.int16) & 15) | ((codes[1::2].to(torch.int16) & 15) << 4)).to(torch.int8)
