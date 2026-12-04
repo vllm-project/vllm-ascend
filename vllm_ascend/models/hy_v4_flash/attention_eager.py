@@ -108,6 +108,7 @@ class EagerAttentionMixin:
             self.learnable_sink_param,
             self.scale,
             window=self.window,
+            allow_wide_queries=self.fuse_c8_prefill_window,
         )
         if snapshot is not None:
             logical = torch.arange(seq_len - (stop - loop_stop), seq_len, device=query.device)
@@ -117,10 +118,10 @@ class EagerAttentionMixin:
     def _needs_index_scores(self, seq_len):
         return self.indexer is not None and (seq_len - 1) // self.indexer.ratio > self.indexer.budget
 
-    def _encode_eager_index_queries(self, meta, cache, hidden, q_c, positions, query, all_prefill):
+    def _encode_eager_index_queries(self, meta, cache, hidden, q_c, positions, query, all_prefill, *, projected=None):
         if self.indexer is None or not any(self._needs_index_scores(length) for length in meta.seq_lens):
             return None, None, False
-        count = query.shape[0]
+        count = meta.query_start_loc[-1] if projected is not None else query.shape[0]
         inputs = (hidden[:count], q_c[:count], positions[..., :count])
         if not all_prefill:
             query_rows, weights = self.indexer.encode_queries(*inputs)
@@ -137,7 +138,10 @@ class EagerAttentionMixin:
             )
         )
         query_rows, weights = self.indexer.encode_queries(
-            *inputs, shared_positions=positions, output_dtype=torch.bfloat16 if store_bf16 else torch.float32
+            *inputs,
+            shared_positions=positions,
+            output_dtype=torch.bfloat16 if store_bf16 else torch.float32,
+            projected=projected,
         )
         return query_rows, weights, store_bf16
 
@@ -161,7 +165,21 @@ class EagerAttentionMixin:
                 return start + early
         return stop
 
-    def _attend_eager(self, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False):
+    def _attend_eager(
+        self,
+        meta,
+        cache,
+        block_size,
+        hidden,
+        q_c,
+        positions,
+        query,
+        wv,
+        out,
+        *,
+        reuse_output=False,
+        index_projections=None,
+    ):
         parts = [] if reuse_output else None
 
         def write_output(start, stop, value):
@@ -174,7 +192,7 @@ class EagerAttentionMixin:
         snapshot = self.topk_snapshot
         all_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         index_query, index_weight, can_store_bf16 = self._encode_eager_index_queries(
-            meta, cache, hidden, q_c, positions, query, all_prefill
+            meta, cache, hidden, q_c, positions, query, all_prefill, projected=index_projections
         )
         for i, seq_len in enumerate(meta.seq_lens):
             start, stop = meta.query_start_loc[i : i + 2]
@@ -329,6 +347,7 @@ class EagerAttentionMixin:
             # for each verification query. Keep the batched projection and MoE.
             cached_groups = -1
             li_cache = None
+            li_c8_pool = None
             li_tail = None
             processed_until = start
             if batch_early_window:
@@ -440,6 +459,7 @@ class EagerAttentionMixin:
                         ):
                             if li_cache is None or li_cache.shape[0] != pool.shape[0]:
                                 li_cache = pool.to(torch.bfloat16).contiguous()
+                                li_c8_pool = None
                             if li_tail is None:
                                 li_tail = reuse_prefill_metadata(
                                     hidden.device,
@@ -449,20 +469,31 @@ class EagerAttentionMixin:
                                     ),
                                 )
                             # Full Prefill chunks share the same key pool. Only their causal lengths vary.
-                            rows = min(
-                                self.li_prefill.BATCH_ROWS,
-                                (loop_stop - lo) // chunk * chunk,
+                            batch_rows = (
+                                self.li_prefill.C8_BATCH_ROWS
+                                if self.use_c8_prefill_li and all_prefill
+                                else self.li_prefill.BATCH_ROWS
                             )
+                            rows = min(batch_rows, (loop_stop - lo) // chunk * chunk)
                             if rows > chunk:
                                 end = lo + rows
-                                selected = self.li_prefill.select_many(
-                                    index_query[lo:end],
-                                    index_weight[lo:end],
-                                    li_cache,
-                                    visible_len,
-                                    tail=li_tail[lo - start : end - start],
-                                    tp_shard=self.shard_prefill_li and all_prefill,
-                                )
+                                tail = li_tail[lo - start : end - start]
+                                if self.use_c8_prefill_li and all_prefill and rows >= self.li_prefill.WIDE_SCORE_ROWS:
+                                    if li_c8_pool is None:
+                                        li_c8_pool = self.li_prefill.pack_c8_li_rows(li_cache)
+                                    selected = self.li_prefill.select_many_c8(
+                                        index_query[lo:end], index_weight[lo:end], li_c8_pool, visible_len, tail=tail
+                                    )
+                                    logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
+                                else:
+                                    selected = self.li_prefill.select_many(
+                                        index_query[lo:end],
+                                        index_weight[lo:end],
+                                        li_cache,
+                                        visible_len,
+                                        tail=tail,
+                                        tp_shard=self.shard_prefill_li and all_prefill,
+                                    )
                                 prefill_c8_v2_rows.append(selected)
                                 processed_until = end
                                 continue
@@ -554,6 +585,7 @@ class EagerAttentionMixin:
                         ),
                     ),
                     packed_pages=packed_pages,
+                    allow_wide_queries=all_prefill and self.fuse_c8_qk,
                 )
                 if snapshot is not None:
                     snapshot[start:stop, : selected.size(-1)].copy_(selected)

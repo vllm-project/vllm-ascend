@@ -263,11 +263,23 @@ class FlashIndexPool(nn.Module):
             return self.fp8_encoder(vectors)
         return indexpool_fp8(vectors)
 
-    def encode_queries(
-        self, hidden, q_c, positions, *, full_graph=False, shared_positions=None, output_dtype=torch.float32
-    ):
+    def project_queries(self, hidden, q_c):
         query = self.query_projection(q_c)[0].reshape(-1, self.num_heads, INDEX_DIM)
         weight = self.head_weight_projection(hidden)[0].float() * (self.num_heads * INDEX_DIM) ** -0.5
+        return query, weight
+
+    def encode_queries(
+        self,
+        hidden,
+        q_c,
+        positions,
+        *,
+        full_graph=False,
+        shared_positions=None,
+        output_dtype=torch.float32,
+        projected=None,
+    ):
+        query, weight = self.project_queries(hidden, q_c) if projected is None else projected
         rotated = self.rotate(
             query, positions, shared_positions=shared_positions, eager_prefill=shared_positions is not None
         )
