@@ -54,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    UnknownStoreOwnership,
     get_bulk_by_memory_location,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -642,6 +643,27 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             sharded_mamba_group_ids=sharded_mamba_group_ids,
         )
         return t, store
+
+    def test_hbm_fallback_retains_source_when_put_status_is_missing(self):
+        thread, store = self._make_thread([0])
+        thread.hbm_on_failure = True
+        request = ReqMeta(
+            req_id="missing-status",
+            token_len_chunk=16,
+            block_ids=[1],
+            block_hashes=[b"h0"],
+            event_id=7,
+        )
+        thread.add_stored_request(request)
+        thread.request_queue.put(request)
+        queued_request = thread.request_queue.get_nowait()
+
+        with self.assertRaises(UnknownStoreOwnership):
+            thread._handle_request(queued_request)
+        self.assertTrue(thread.is_stored_request(request.req_id))
+        self.assertEqual(thread.completed_events, {})
+        self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+        self.assertEqual(len(store.put_calls), 1)
 
     def test_c8_indexer_put_waits_for_a_complete_prefill_block(self):
         sender, store = self._make_thread(block_size=128, kv_role="kv_both")

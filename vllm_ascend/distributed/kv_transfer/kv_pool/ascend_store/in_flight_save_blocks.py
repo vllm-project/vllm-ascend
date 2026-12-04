@@ -68,6 +68,22 @@ class InFlightSaveBlockTracker:
                 # Release the tail first so a shared prefix reaches the eviction queue last.
                 block_pool.free_blocks([block_pool.blocks[block_id] for block_id in reversed(block_ids)])
 
+    def release(self, req_meta: ReqMeta, block_pool: BlockPool | None) -> None:
+        """Drop the pin of a save that will never be submitted.
+
+        Used when the connector latched into HBM-only mode after the source
+        blocks of a finish-time handoff were already pinned: no worker will
+        report completion for those events, so free the tail here instead of
+        leaking the pin until shutdown.
+        """
+        if req_meta.event_id is None:
+            return
+        block_ids = self.sending_blocks.pop(req_meta.event_id, [])
+        self.sending_events.pop(req_meta.event_id, None)
+        req_meta.event_id = None
+        if block_ids and block_pool is not None:
+            block_pool.free_blocks([block_pool.blocks[block_id] for block_id in reversed(block_ids)])
+
     def has_pending_work(self) -> bool:
         return bool(self.sending_events)
 

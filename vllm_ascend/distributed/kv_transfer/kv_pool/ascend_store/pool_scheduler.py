@@ -45,6 +45,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     normalize_block_ids_by_group,
     uses_hybrid_kv_cache,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.store_failure_policy import (
+    resolve_store_failure_policy,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -170,6 +173,14 @@ class BaseKVPoolScheduler(ABC):
             use_hybrid=self.use_hybrid,
         )
         self.tp_mismatch = tp_mismatch_info.enabled
+        # Same switch and derivation as the worker, so both ends of the worker
+        # metadata agree on the failure policy.
+        self._hbm_on_failure = resolve_store_failure_policy(
+            extra_config,
+            use_layerwise=use_layerwise,
+            tp_mismatch=self.tp_mismatch,
+        )
+        self._degraded = False
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
@@ -290,6 +301,9 @@ class BaseKVPoolScheduler(ABC):
         # Never retain a load plan from an earlier hit across a miss/early return.
         self.load_specs.pop(request.request_id, None)
         if not self.enable_lookup:
+            return 0, False
+        if self._degraded:
+            # HBM fallback is one-way: never consult the pool again.
             return 0, False
 
         # Core passes the candidate load start and owns local-tail arbitration:
@@ -674,6 +688,10 @@ class BaseKVPoolScheduler(ABC):
         Also, calling this function will reset the state of the connector.
         """
         force_skip_save = self.kv_role == "kv_consumer"
+        if self._degraded:
+            # HBM fallback: a settled failed PUT disables further saves, so no
+            # step may enqueue one after the latch.
+            force_skip_save = True
 
         cancelled_load_req_ids = set()
         for finished_req_id in scheduler_output.finished_req_ids:
@@ -769,14 +787,23 @@ class BaseKVPoolScheduler(ABC):
             return meta
 
         state = getattr(scheduler_output, "kv_connector_block_state", None)
-        if state is not None and state.boundary_state_offloads and self.can_put:
+        if state is not None and state.boundary_state_offloads and self.can_put and not self._degraded:
             self._handle_boundary_state_offloads(state.boundary_state_offloads, meta)
         self._apply_current_save_block_ids(meta, scheduler_output)
         # Finish-time sources were pinned before request cleanup and do not
         # require a current block table.
-        for req_meta in self._finished_partial_tail_metas.values():
-            meta.add_request(req_meta)
-        self._finished_partial_tail_metas.clear()
+        if self._degraded:
+            # Pinned for a save that will never be submitted: free the pins so
+            # a tail handoff cannot hold blocks until shutdown.
+            tracker = getattr(self, "_in_flight_save_blocks", None)
+            for req_meta in self._finished_partial_tail_metas.values():
+                if tracker is not None:
+                    tracker.release(req_meta, self._block_pool)
+            self._finished_partial_tail_metas.clear()
+        else:
+            for req_meta in self._finished_partial_tail_metas.values():
+                meta.add_request(req_meta)
+            self._finished_partial_tail_metas.clear()
         for req_meta in meta.requests:
             self.retain_blocks_for_save(req_meta)
         return meta
@@ -837,6 +864,17 @@ class BaseKVPoolScheduler(ABC):
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update requests whose external loads have finished."""
+        meta = connector_output.kv_connector_worker_meta
+        # Latch before any block-pool bookkeeping: once a settled PUT failed,
+        # no later step may look up or enqueue a store.
+        if (
+            isinstance(meta, AscendStoreKVConnectorWorkerMetadata)
+            and self._hbm_on_failure
+            and meta.store_unavailable
+            and not self._degraded
+        ):
+            self._degraded = True
+            logger.warning("KV pool PUT failed. Switching to HBM-only")
         if connector_output.finished_recving:
             self._async_loading_req_ids.difference_update(connector_output.finished_recving)
 

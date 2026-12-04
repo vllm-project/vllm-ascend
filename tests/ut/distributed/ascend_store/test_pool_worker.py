@@ -2863,6 +2863,7 @@ class TestKVPoolWorkerBuildConnectorWorkerMeta(unittest.TestCase):
                 worker.use_mamba = use_mamba
                 if events is not None:
                     worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+                    worker.kv_send_thread.save_disabled = threading.Event()
                     worker.kv_send_thread.get_completed_events.return_value = events
                 else:
                     worker.kv_send_thread = None

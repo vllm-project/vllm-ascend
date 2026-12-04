@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from dataclasses import dataclass
 from numbers import Integral
 from typing import Any
 
@@ -40,6 +41,14 @@ def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | No
 
 class BatchResultShapeError(RuntimeError):
     """Raised when a backend returns malformed per-key batch results."""
+
+
+@dataclass(frozen=True)
+class PutResult:
+    """Per-key results with explicit proof that every source read has ended."""
+
+    results: tuple[bool, ...]
+    source_reads_complete: bool = False
 
 
 def require_aligned_batch_results(
@@ -205,13 +214,16 @@ class Backend(ABC):
         sizes: list[list[int]],
         *,
         memory_location: MemoryLocation | None = None,
-    ) -> bool | list[bool] | None:
+    ) -> bool | list[bool] | PutResult | None:
         """Store a batch, returning False for a detected backend failure.
 
         A per-key boolean list preserves partial-success information. ``None``
         remains valid for legacy backends that report failures by raising.
         ``memory_location`` identifies the local source buffers for this batch.
         ``None`` uses the original backend path and its result conventions.
+        A failed per-key status does not establish transfer completion. Return
+        `PutResult` with `source_reads_complete=True` only after all submitted
+        source reads have ended, or when none were submitted.
         """
         pass
 
