@@ -1078,16 +1078,12 @@ class AscendModelSlimConfig(QuantizationConfig):
     def enable_qfa_int8_quant(self) -> bool:
         """QFA INT8-GQA KV cache: weight-driven scheme detection.
 
-        Enabled when ``--kv-cache-dtype int8`` is set AND the checkpoint's
-        quant_model_description.json declares QK_INT8_DYNAMIC_V_INT8 on
-        attention layers. No separate dtype string -- the scheme comes from
-        the weight, the dtype only selects the storage format.
+        True when the checkpoint's quant_model_description.json declares
+        QK_INT8_DYNAMIC_V_INT8 on attention layers. The dtype check
+        (``--kv-cache-dtype int8``) is the caller's responsibility -- this
+        property intentionally has no global-config dependency so it works
+        in any execution context (planning, worker, tests).
         """
-        vllm_config = get_current_vllm_config_or_none()
-        if vllm_config is None:
-            return False
-        if vllm_config.cache_config.cache_dtype != "int8":
-            return False
         return any(
             key.endswith(_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX) and value == _QFA_INT8_LAYER_QUANT_TYPE
             for key, value in self.quant_description.items()
