@@ -18,7 +18,6 @@
 # This file is a part of the vllm-ascend project.
 
 import torch
-from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 
@@ -27,6 +26,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _LOG_SOFTMAX_VOCAB_BLOCK = 15 * 1024  # Tuned for the UB budget with multibuffer disabled.
 _MAX_TOPK_BLOCK = 8192
+
 
 @triton.jit
 def _topk_log_softmax_kernel(

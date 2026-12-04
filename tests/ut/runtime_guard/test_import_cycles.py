@@ -61,6 +61,4 @@ def test_cold_deep_import(module: str) -> None:
         text=True,
         timeout=180,
     )
-    assert proc.returncode == 0, (
-        f"cold import of {module} failed (module cycle?):\n{proc.stderr[-2000:]}"
-    )
+    assert proc.returncode == 0, f"cold import of {module} failed (module cycle?):\n{proc.stderr[-2000:]}"

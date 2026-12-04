@@ -122,6 +122,7 @@ def test_rare_chars_feed_precomputed_bad_utf8(tmp_path: Path):
     # S2 contract: feeds need the request pinned in the Store (unknown ids
     # are rejected as late feeds for cleared requests).
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore as _RGS
+
     _RGS.reset_for_tests()
     _RGS.get().get_or_create("r1")
 

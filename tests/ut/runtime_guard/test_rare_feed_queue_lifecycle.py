@@ -90,9 +90,7 @@ def test_stop_reports_drained_jobs():
     q.start()
     q.submit(lambda: None)
     q.submit(lambda: None)
-    with capture_logger_text(
-        "vllm_ascend.observability.runtime_guard.rare_logprob_feed", logging.WARNING
-    ) as buf:
+    with capture_logger_text("vllm_ascend.observability.runtime_guard.rare_logprob_feed", logging.WARNING) as buf:
         q.stop()
     assert "drained 2" in buf.getvalue()
 

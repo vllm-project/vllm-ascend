@@ -54,6 +54,7 @@ def __getattr__(name: str) -> Any:
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
 # Keys consumed here; must be stripped before AscendConfig pydantic construction.
 ADDITIONAL_CONFIG_STRIP_KEYS: frozenset[str] = frozenset(
     {

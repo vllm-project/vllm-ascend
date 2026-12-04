@@ -549,8 +549,8 @@ class RareCharsDetector(ConfigBackedDetector):
             # construction incl. npz reads / QuickScorer build) runs outside
             # ``_lock`` so a hot-enable first feed cannot stall
             # clear_finished / finish on the output path for seconds.
-            built, engine, corpus_key, think_end_id, think_end_cfg, alert_monitor = (
-                self._build_table_unlocked(tokenizer)
+            built, engine, corpus_key, think_end_id, think_end_cfg, alert_monitor = self._build_table_unlocked(
+                tokenizer
             )
             with self._lock:
                 self._install_table_locked(
@@ -580,9 +580,7 @@ class RareCharsDetector(ConfigBackedDetector):
         # _ensure_engine_locked silently reuse the stale native engine bound
         # to the previous table's buffers.
         fp = hashlib.blake2b(
-            built["rcls"].tobytes()
-            + built["boff"].tobytes()
-            + built["bflat"][: 1 << 20].tobytes(),
+            built["rcls"].tobytes() + built["boff"].tobytes() + built["bflat"][: 1 << 20].tobytes(),
             digest_size=8,
         ).hexdigest()
         corpus_key = register_rare_table(f"{_SERVED_TABLE_KEY}:{fp}", built)
@@ -742,9 +740,7 @@ class RareCharsDetector(ConfigBackedDetector):
         if batch is None or batch._native is None:
             # G7: a missing native module is a persistent condition — latch
             # off (fail closed) instead of raising into every caller.
-            self._mark_warmup_failed(
-                RuntimeError("rare_feed_native.so is not built (required for rare_chars)")
-            )
+            self._mark_warmup_failed(RuntimeError("rare_feed_native.so is not built (required for rare_chars)"))
             return []
         native = batch._native
         n = min(len(req_ids), len(token_ids), len(top1), len(chosen))
@@ -809,9 +805,7 @@ class RareCharsDetector(ConfigBackedDetector):
         if V > 0:
             oob = np.flatnonzero((tok_arr < 0) | (tok_arr >= V))
             if oob.size:
-                oob_reqs = list(
-                    dict.fromkeys(req_ids[i] for i in oob.tolist() if 0 <= i < len(req_ids))
-                )
+                oob_reqs = list(dict.fromkeys(req_ids[i] for i in oob.tolist() if 0 <= i < len(req_ids)))
         try:
             hit_rows = native.feed(
                 batch,

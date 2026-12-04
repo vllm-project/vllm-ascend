@@ -107,9 +107,7 @@ def test_mask_chunked_prefill_mismatch_masks_all():
 
     ids = torch.tensor([[7, 8], [9, 10]], dtype=torch.int64)
     ns = torch.tensor([2], dtype=torch.int32)  # 1 row vs 2 sampled rows
-    with capture_logger_text(
-        "vllm_ascend.observability.runtime_guard.processor_rare", logging.WARNING
-    ) as buf:
+    with capture_logger_text("vllm_ascend.observability.runtime_guard.processor_rare", logging.WARNING) as buf:
         out = RuntimeGuardProcessor._mask_chunked_prefill_tokens(ids, ns)
     assert out.tolist() == [[-1, -1], [-1, -1]]
     assert "fail-closed" in buf.getvalue()
@@ -119,9 +117,9 @@ def test_a2a_symbols_missing_warns(monkeypatch):
     """G10: a future vLLM rename must not silently kill batch-sharded coverage."""
     import logging
 
-    from ._helpers import capture_logger_text
-
     import vllm_ascend.observability.runtime_guard.hooks_rare as hooks_rare_mod
+
+    from ._helpers import capture_logger_text
 
     ns: dict = {}
     exec("def sample(*a, **k):\n    return None\n", ns)  # globals without a2a symbols
@@ -130,11 +128,11 @@ def test_a2a_symbols_missing_warns(monkeypatch):
         model=SimpleNamespace(compute_logits=lambda *a, **k: None),
         runtime_guard=None,
     )
-    with capture_logger_text(
-        "vllm_ascend.observability.runtime_guard.hooks_rare", logging.WARNING
-    ) as buf:
-        with hooks_rare_mod.wrap_compute_logits_for_pre_sample(runner, None):
-            pass
+    with (
+        capture_logger_text("vllm_ascend.observability.runtime_guard.hooks_rare", logging.WARNING) as buf,
+        hooks_rare_mod.wrap_compute_logits_for_pre_sample(runner, None),
+    ):
+        pass
     assert "batch-sharded sampling will NOT be covered" in buf.getvalue()
 
 
@@ -191,7 +189,7 @@ def test_ring_eviction_still_rejects_force_cleared_late_feed():
         store = RequestGuardStore.get()
         store.get_or_create("victim")
         store.mark_finished(["victim"], wave=1)
-        store.add_rare_feed_jobs(["victim"])          # pin → defer path
+        store.add_rare_feed_jobs(["victim"])  # pin → defer path
         store.max_deferred_waves = 1
         assert store.list_reapable(current_wave=2) == ["victim"]  # force-clear fires
         store.clear("victim")
@@ -201,10 +199,10 @@ def test_ring_eviction_still_rejects_force_cleared_late_feed():
             store.get_or_create(rid)
             store.mark_finished([rid], wave=2)
             store.clear(rid)
-        assert "victim" not in store._reaped_set      # evicted from the ring
-        assert store.accept_rare_feed("victim") is False   # force_cleared still guards
+        assert "victim" not in store._reaped_set  # evicted from the ring
+        assert store.accept_rare_feed("victim") is False  # force_cleared still guards
         assert store.add_rare_feed_jobs(["victim"]) is None  # late pin creates nothing
-        assert store.get_state("victim") is None      # no orphan state
+        assert store.get_state("victim") is None  # no orphan state
     finally:
         RequestGuardStore.reset_for_tests()
 
@@ -219,10 +217,10 @@ def test_zombie_revival_keeps_ring_and_set_in_sync():
         store.clear("z")
         assert store._reaped_ring.count("z") == 1
 
-        store.append_output_ids("z", [9])             # zombie revival (late async append)
-        assert "z" not in store._reaped_set           # revived: reaped mark dropped
-        store.clear("z")                              # re-reap
-        assert store._reaped_ring.count("z") == 1     # exactly one entry, not two
+        store.append_output_ids("z", [9])  # zombie revival (late async append)
+        assert "z" not in store._reaped_set  # revived: reaped mark dropped
+        store.clear("z")  # re-reap
+        assert store._reaped_ring.count("z") == 1  # exactly one entry, not two
         assert "z" in store._reaped_set
         # Invariant after arbitrary churn: set and ring stay 1:1.
         assert len(store._reaped_set) == len(set(store._reaped_ring))
@@ -584,15 +582,15 @@ def test_engine_key_includes_corpus_and_cfg_fingerprint():
 
     k1 = det._engine_key_locked()
     det._session.corpus_key = "served:B"
-    assert det._engine_key_locked() != k1                      # table change rebinds
+    assert det._engine_key_locked() != k1  # table change rebinds
 
     det._session.corpus_key = "served:A"
     det._session.algo_fp = None
     k3 = det._engine_key_locked()
-    assert k3 == ("served:A", _rare_cfg_fingerprint(), None)   # cfg fp from rare.json
+    assert k3 == ("served:A", _rare_cfg_fingerprint(), None)  # cfg fp from rare.json
 
     det._session.algo_fp = "cfg2"
-    assert det._engine_key_locked() != k3                       # algo edit rebinds
+    assert det._engine_key_locked() != k3  # algo edit rebinds
 
 
 def test_warmup_builds_table_outside_feed_lock():
@@ -756,16 +754,12 @@ def test_native_oob_skip_notes_stream_gap():
 
         # Allocate the row with a legal token first (a lone  decodes to an
         # immediate U+FFFD, so it does not seed a pending sequence by itself).
-        det.feed_precomputed(
-            req_ids=["r0"], token_ids=[0], top1_logprobs=[0.0], chosen_logprobs=[0.0]
-        )
+        det.feed_precomputed(req_ids=["r0"], token_ids=[0], top1_logprobs=[0.0], chosen_logprobs=[0.0])
         row = det._row_by_req["r0"]
         det._row_batch._dec_n[row] = 2  # manual pending partial sequence
 
         # An OOB id (V=3 here, 99 is outside) is skipped by native apply_token.
-        det.feed_precomputed(
-            req_ids=["r0"], token_ids=[99], top1_logprobs=[0.0], chosen_logprobs=[0.0]
-        )
+        det.feed_precomputed(req_ids=["r0"], token_ids=[99], top1_logprobs=[0.0], chosen_logprobs=[0.0])
         assert int(det._row_batch._dec_n[row]) == 0  # F3: skipped feed resets decoder
     finally:
         RequestGuardStore.reset_for_tests()
@@ -1033,7 +1027,6 @@ def _p9_detector(batch_req_ids: list[str]):
     import threading
 
     from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
-        RareCharsReqState,
         RareCharsSession,
     )
 

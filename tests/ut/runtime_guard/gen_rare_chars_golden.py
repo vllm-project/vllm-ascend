@@ -99,7 +99,6 @@ def _incident_snapshot(alert) -> dict:
 
 def run_corpus() -> dict[str, list[dict]]:
     """Run every case on a fresh detector; returns name → incident snapshots."""
-    import numpy as np
 
     from vllm_ascend.observability.runtime_guard.detector.rare import (
         build_from_token_bytes,
@@ -134,8 +133,10 @@ def run_corpus() -> dict[str, list[dict]]:
                 fired += [
                     _incident_snapshot(a)
                     for a in det.feed_precomputed(
-                        req_ids=[req], token_ids=[tokens[0]],
-                        top1_logprobs=[TOP1_LP], chosen_logprobs=[CHOSEN_LP],
+                        req_ids=[req],
+                        token_ids=[tokens[0]],
+                        top1_logprobs=[TOP1_LP],
+                        chosen_logprobs=[CHOSEN_LP],
                     )
                 ]
                 det.note_stream_gap([req])
@@ -150,8 +151,10 @@ def run_corpus() -> dict[str, list[dict]]:
                 fired += [
                     _incident_snapshot(a)
                     for a in det.feed_precomputed(
-                        req_ids=[req], token_ids=rest,
-                        top1_logprobs=[TOP1_LP] * n, chosen_logprobs=[CHOSEN_LP] * n,
+                        req_ids=[req],
+                        token_ids=rest,
+                        top1_logprobs=[TOP1_LP] * n,
+                        chosen_logprobs=[CHOSEN_LP] * n,
                     )
                 ]
             if action == "finish":
@@ -162,8 +165,9 @@ def run_corpus() -> dict[str, list[dict]]:
     finally:
         RequestGuardStore.reset_for_tests()
     # Deterministic ordering for stable diffs.
-    return {name: sorted(results[name], key=lambda s: (s["fired_at"] or -1, s["reason"] or ""))
-            for name in sorted(results)}
+    return {
+        name: sorted(results[name], key=lambda s: (s["fired_at"] or -1, s["reason"] or "")) for name in sorted(results)
+    }
 
 
 def _golden_config():

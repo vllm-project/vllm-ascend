@@ -30,7 +30,6 @@ reason so CI stays green without silently losing the guard.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 

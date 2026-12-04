@@ -8,6 +8,7 @@ Checks:
   4. no align-miss warning spam (TP2 non-sharded rows align)
   5. feed pipeline drains; graceful exit (no hang, no worker leak)
 """
+
 import json
 import os
 import sys

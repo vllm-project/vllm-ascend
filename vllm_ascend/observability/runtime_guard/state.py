@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import deque
@@ -396,10 +397,8 @@ class RequestGuardStore:
         """
         self._reaped_set.discard(rid)
         self._force_cleared.discard(rid)
-        try:
+        with contextlib.suppress(ValueError):
             self._reaped_ring.remove(rid)
-        except ValueError:
-            pass
 
     @classmethod
     def get(cls) -> RequestGuardStore:

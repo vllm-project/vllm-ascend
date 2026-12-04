@@ -121,9 +121,7 @@ class RareLogprobFeedQueue:
             except queue.Empty:
                 break
         if dropped_jobs:
-            logger.warning(
-                "[rare_logprob_feed] stop drained %d queued jobs (dropped)", dropped_jobs
-            )
+            logger.warning("[rare_logprob_feed] stop drained %d queued jobs (dropped)", dropped_jobs)
         if thread is not None:
             thread.join(timeout=5.0)
             if thread.is_alive():

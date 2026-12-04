@@ -104,7 +104,7 @@ All detectors default to **disabled**. Enable individually under `detector.<name
 
 Multi-stage on purpose so D2H + CPU feed can overlap with the next forward / AsyncOutput path — do not collapse onto the inference thread by default.
 
-```
+```text
 pre-sample: stash logits clone
     → after sample: Triton collect (top1, chosen) → RareLogprobBatch + ready_event
     → AscendAsyncOutput.get_output submits RareLogprobFeedQueue job
