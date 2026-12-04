@@ -1,16 +1,16 @@
 # WholeKDA verification on Ascend 950
 
-`WholeKDA` verifies a uniform window of 1–16 BF16 tokens per request with three
-ordered launches on the current NPU stream. Callers explicitly bind the
-standalone verifier to a compatible GLM5Next layer.
+`WholeKDA` verifies a uniform window of 1–16 BF16 tokens per request. TileLang
+compiles and launches each stage on the current NPU stream.
 
 1. The merged Q/K/V and gate-input projection writes the projected activations.
-2. The fused TileLang KDA stage runs the F/G gate projections, four-tap Q/K/V
-   convolution, ReplaySSM recurrence and gated RMSNorm.
-3. The output projection reads the normalized activations.
-
-The fused middle updates convolution history and writes correction and key/gate
-records. The FP32 checkpoint is read-only.
+2. For multiple requests or windows longer than eight tokens, a separate Cube
+   kernel computes the F/G gate projections. For a single request with up to
+   eight tokens, the recurrent kernel computes the gates inline.
+3. The mixed Cube and Vector recurrent kernel runs the four-tap convolution,
+   ReplaySSM recurrence, and gated RMSNorm. It updates convolution history and
+   writes correction and key/gate records. The FP32 checkpoint is read-only.
+4. The output projection reads the normalized activations.
 
 ## Calling the operator
 
@@ -46,27 +46,18 @@ BF16 convolution cache and FP32 checkpoint. It handles pure speculative
 verification with 1–10 requests and uniform windows of 2–8 tokens within the
 configured draft and cache capacities. Other configurations use native KDA.
 
-Serving selects WholeKDA inside the existing KDA custom op. WholeKDA uses
-CANN GEMMs for the endpoint projections and writes correction and key/gate
-records in request order. The fused stage also writes the BF16 normalized keys
-and decays that the existing Ascend 950 ReplaySSM commit consumes. Packed inputs are
-reused across layers for the lifetime of one forward context.
+Serving selects WholeKDA inside the existing KDA custom op. It writes correction
+and key/gate records in request order. The recurrent kernel also writes the BF16
+normalized keys and decays used by the Ascend 950 ReplaySSM commit. Packed inputs
+are reused across layers for the lifetime of one forward context.
 
-The projection and recurrent stages specialize for the verification length.
-At small batch sizes, the recurrent stage can compute just the two within-head
-checkpoint products and transfer several convolution-history rows per DMA.
-The Ascend 950DT schedule reuses recurrent weights across requests for batches
-of 3–5 with 2 tokens per request and batches of 2–4 with 5 tokens per request.
-For 9–11 tokens and 2–10 requests, the SIMD recurrence also groups those
-transfers when the cache has padding between consecutive history rows.
-For 7–10 six-token requests on Atlas 850E, the fused middle distributes the F/G
-gate projections across Cube cores and stages checkpoints in its recurrent loop.
-The standalone input projection uses a schedule tuned for the same shapes.
+The endpoint and gate projections use shared TileLang GEMM kernels. The recurrent
+kernel specializes for the verification length and cache strides. The Ascend
+950DT schedule reuses recurrent weights across requests for batches of 3–5 with
+2 tokens per request and batches of 2–4 with 5 tokens per request.
 
-## Projection backends and graph replay
+## Graph replay
 
-TileLang GEMMs are the default for the two standalone projections. Set
-`WholeKDA(layer, vendor_gemm=True)` to use the platform BF16 GEMMs for both.
 `SplitWholeKDA` is an alias for `WholeKDA`.
 
 Compile the chosen verify shape once outside capture. Capture with a fixed
@@ -94,5 +85,3 @@ checkpoint in eager execution and NPU graph replay. One replay case updates
 the input and accepted lengths in place before invoking the same graph again.
 The GLM-5.3-Flash serving test uses synthetic weights through the model's
 verification dispatch and checks request-ordered records and A5 commit inputs.
-The [PR measurements](https://github.com/vllm-project/vllm-ascend/pull/22370)
-include the input and output projections in the measured single-layer latency.

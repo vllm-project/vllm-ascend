@@ -98,7 +98,7 @@ def try_whole_kda(
 
     if needs_binding:
         try:
-            verify = WholeKDA(layer, vendor_gemm=True, records_by_request=True)
+            verify = WholeKDA(layer, records_by_request=True)
         except ValueError as exc:
             logger.warning_once("GLM KDA TileLang cache binding rejected: %s", exc)
             layer._enable_whole_kda = False

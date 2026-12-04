@@ -135,7 +135,7 @@ def test_whole_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
     context = SimpleNamespace(cudagraph_runtime_mode=whole_kda.CUDAGraphMode.NONE, additional_kwargs={})
     assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
     assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
-    factory.assert_called_once_with(layer, vendor_gemm=True, records_by_request=True)
+    factory.assert_called_once_with(layer, records_by_request=True)
     assert [event[0] for event in events.mock_calls] == ["wait", "verify", "save"] * 2
     assert events.verify.call_args_list[0].args[1] is events.verify.call_args_list[1].args[1]
 

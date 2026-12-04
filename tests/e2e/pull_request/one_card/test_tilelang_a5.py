@@ -345,31 +345,28 @@ def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 
 @pytest.mark.parametrize(
-    ("batch", "tokens", "vendor_gemm"),
+    ("batch", "tokens"),
     [
-        (batch, tokens, False)
-        for batch, tokens in (
-            (1, 1),
-            (2, 1),
-            (2, 5),
-            (3, 2),
-            (4, 4),
-            (4, 5),
-            (4, 6),
-            (5, 2),
-            (7, 6),
-            (10, 6),
-            (2, 9),
-            (10, 9),
-            (8, 10),
-            (1, 16),
-            (10, 16),
-        )
-    ]
-    + [(8, 10, True), (32, 10, True)],
+        (1, 1),
+        (2, 1),
+        (2, 5),
+        (3, 2),
+        (4, 4),
+        (4, 5),
+        (4, 6),
+        (5, 2),
+        (7, 6),
+        (10, 6),
+        (2, 9),
+        (10, 9),
+        (8, 10),
+        (32, 10),
+        (1, 16),
+        (10, 16),
+    ],
 )
 @torch.inference_mode()
-def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendor_gemm):
+def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
     from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
 
     torch.npu.set_device(0)
@@ -421,7 +418,7 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
         o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
     )
     metadata = torch.stack((conv_ids, native.indices, native.accepted))
-    verify = WholeKDA(layer, vendor_gemm=vendor_gemm)
+    verify = WholeKDA(layer)
     workspace = verify.allocate(native.x)
     for scratch in workspace:
         scratch.fill_(float("nan"))
