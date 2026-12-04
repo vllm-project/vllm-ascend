@@ -75,6 +75,7 @@ from vllm_ascend.attention.utils import (
     use_component_major_mla_pd_layout,
 )
 from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
     EncoderOnlyAttentionSpec,
     FullAttentionSpec,
     SlidingWindowSpec,
@@ -83,7 +84,6 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
@@ -1161,7 +1161,7 @@ def _allocate_kv_cache(
         if not shared_names:
             continue
 
-        if any(isinstance(layer_kv_cache_spec[name], AscendIndexerKPoolTailSpec) for name in shared_names):
+        if any(name.endswith(".indexer.tail_cache") for name in shared_names):
             # The compressed indexer and request-private tail share a physical
             # small-page slot. Both need the same single backing allocation.
             raw_tensor = _allocate_int8_cache_tensor(kv_cache_tensor.size, alignment, device)
@@ -1988,7 +1988,10 @@ def _reshape_kv_cache_v2(
                     kv_caches[layer_name] = typed_cache.view(kv_cache_shape)
                 continue
 
-            if isinstance(kv_cache_spec, AscendIndexerKPoolTailSpec):
+            if (
+                isinstance(kv_cache_spec, CircularBufferSpec)
+                and getattr(group.backend, "get_name", lambda: None)() == "ASCEND_INDEXER_KPOOL_TAIL"
+            ):
                 kv_caches[layer_name] = view_kpool_tail_cache(
                     layer_name, kv_cache_spec, raw_cache, kv_cache_config.num_blocks
                 )
