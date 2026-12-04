@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import importlib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -91,6 +91,7 @@ class AscendHiSparseBackend(HiSparseBackend):
 
     def __init__(self) -> None:
         self._failed_dma_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._pinned_host_ranges: list[tuple[int, int]] = []
         self._dma_restore: ContextVar[tuple[bool, MappedHostTensor | None]] = ContextVar(
             "hisparse_dma_restore", default=(False, None)
         )
@@ -133,9 +134,17 @@ class AscendHiSparseBackend(HiSparseBackend):
         from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
         tensor._hisparse_registration = MappedHostTensor(tensor)
+        base = tensor.data_ptr()
+        span = tensor.numel() * tensor.element_size()
+        if span > 0:
+            self._pinned_host_ranges.append((base, base + span))
 
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         registration = tensor._hisparse_registration
+        base = tensor.data_ptr()
+        span = tensor.numel() * tensor.element_size()
+        with suppress(ValueError):
+            self._pinned_host_ranges.remove((base, base + span))
         registration.close()
         del tensor._hisparse_registration
 
@@ -213,15 +222,31 @@ class AscendHiSparseBackend(HiSparseBackend):
 
         gather_resident_rows(source, destination, row_ids)
 
+    def _infer_dma_direction(self, src: torch.Tensor, dst: torch.Tensor) -> int:
+        """Infer ACL memcpy direction from registered host pool ranges (0=H2D, 1=D2H, 2=D2D)."""
+        src0 = int(src[0].item())
+        dst0 = int(dst[0].item())
+        src_is_host = any(lo <= src0 < hi for lo, hi in self._pinned_host_ranges)
+        dst_is_host = any(lo <= dst0 < hi for lo, hi in self._pinned_host_ranges)
+        if src_is_host and not dst_is_host:
+            return 0  # ACL_MEMCPY_HOST_TO_DEVICE (restore)
+        if dst_is_host and not src_is_host:
+            return 1  # ACL_MEMCPY_DEVICE_TO_HOST (evict/mirror)
+        if not src_is_host and not dst_is_host:
+            return 2  # ACL_MEMCPY_DEVICE_TO_DEVICE
+        raise ValueError(f"Unsupported HiSparse DMA direction for src={hex(src0)}, dst={hex(dst0)}")
+
     def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
         if self._failed_dma_batches:
             raise RuntimeError("HiSparse DMA submission previously failed; restart this worker.")
         limit = self._D2H_BATCH_LIMIT
         count = src.size(0)
+        if count == 0:
+            return
         if count > limit and any(t.ndim != 1 or t.size(0) != count or not t.is_contiguous() for t in (src, dst, sizes)):
             raise ValueError("HiSparse DMA split requires equal-length contiguous descriptor arrays.")
         restoring, mapping = self._dma_restore.get()
-        direction = 0 if restoring else 1
+        direction = 0 if restoring else self._infer_dma_direction(src, dst)
         try:
             if mapping is not None:
                 self._restore_mapped_pages(src, dst, sizes, mapping)

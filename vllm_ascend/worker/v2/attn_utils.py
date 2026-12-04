@@ -19,6 +19,7 @@
 
 
 import math
+import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -88,6 +89,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
+    supports_local_quant_flashmla_nz,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -259,7 +261,11 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
+        if (
+            isinstance(attn_module, MLAAttention)
+            and vllm_config.attention_config.hisparse_config is not None
+            and getattr(attn_module, "hisparse_cache", None) is not None
+        ):
             # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
             if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
@@ -297,39 +303,43 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             # K3.1 recurrent padding is settled by NPUPlatform before the
             # layers construct their specs. Keep indexer/draft pages native.
             kv_cache_spec.update(mamba_specs)
-            return kv_cache_spec, configs
-        # QSA/CSA hybrid models (descriptor-native cache owners) need
-        # the descriptor-native cache alignment: every align_kv_cache_with_mamba
-        # attention layer (including the QSA main owners) pads its page up
-        # to the Mamba page, while Mamba keeps its own page size. The
-        # Qwen4 hybrid planner and the upstream page-size unification then
-        # receive the same geometry the Qwen4 cache planner requires.
-        descriptor_native_attn = {
-            name
-            for name, layer in attn_layers.items()
-            if isinstance(kv_cache_spec.get(name), AttentionSpec)
-            and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
-        }
-        if descriptor_native_attn:
-            mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                if spec.page_size_bytes < mamba_page_size:
-                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
-            kv_cache_spec.update(mamba_specs)
+            if vllm_config.attention_config.hisparse_config is None:
+                return kv_cache_spec, configs
         else:
-            _align_hybrid_attention_page_sizes(kv_cache_spec)
-            common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                page_size_padded = (
-                    common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
+            # QSA/CSA hybrid models (descriptor-native cache owners) need
+            # the descriptor-native cache alignment: every align_kv_cache_with_mamba
+            # attention layer (including the QSA main owners) pads its page up
+            # to the Mamba page, while Mamba keeps its own page size. The
+            # Qwen4 hybrid planner and the upstream page-size unification then
+            # receive the same geometry the Qwen4 cache planner requires.
+            descriptor_native_attn = {
+                name
+                for name, layer in attn_layers.items()
+                if isinstance(kv_cache_spec.get(name), AttentionSpec)
+                and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
+            }
+            if descriptor_native_attn:
+                mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
+                for layer_name in attention_layer_names:
+                    spec = kv_cache_spec[layer_name]
+                    if spec.page_size_bytes < mamba_page_size:
+                        kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
+                kv_cache_spec.update(mamba_specs)
+            else:
+                _align_hybrid_attention_page_sizes(kv_cache_spec)
+                common_page_size = max(
+                    spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values())
                 )
-                kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
-            for layer_name, spec in mamba_specs.items():
-                if spec.page_size_bytes < common_page_size:
-                    mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
-            kv_cache_spec.update(mamba_specs)
+                for layer_name in attention_layer_names:
+                    spec = kv_cache_spec[layer_name]
+                    page_size_padded = (
+                        common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
+                    )
+                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
+                for layer_name, spec in mamba_specs.items():
+                    if spec.page_size_bytes < common_page_size:
+                        mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
+                kv_cache_spec.update(mamba_specs)
 
     if vllm_config.attention_config.hisparse_config is not None:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
@@ -341,14 +351,24 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
             packed_row_bytes = C8_ROW_BYTES
+        # Keep DSpark MLA drafts outside the sparse/indexer partition.
+        draft_specs = {
+            name: spec
+            for name, spec in kv_cache_spec.items()
+            if (getattr(spec, "is_draft", False) or getattr(configs.get(name), "is_draft", False))
+            and getattr(attn_layers.get(name), "hisparse_cache", None) is None
+        }
+        target_specs = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
         if vllm_version_is("0.34.0"):
-            kv_cache_spec = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
+            kv_cache_spec = resolve_hisparse_specs(vllm_config, target_specs, attn_layers)
+            kv_cache_spec.update(draft_specs)
         else:
-            configs = resolve_hisparse_specs(
+            resolved = resolve_hisparse_specs(
                 vllm_config,
-                {name: replace(configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
+                {name: replace(configs[name], spec=spec) for name, spec in target_specs.items()},
                 attn_layers,
             )
+            configs = {**resolved, **{name: replace(configs[name], spec=spec) for name, spec in draft_specs.items()}}
             kv_cache_spec = {name: config.spec for name, config in configs.items()}
         kv_cache_spec = align_hisparse_indexer_specs(kv_cache_spec, packed_row_bytes=packed_row_bytes)
     return kv_cache_spec, configs
@@ -492,6 +512,15 @@ def build_attn_metadata(
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
+    # Deduplicate homogeneous single-layer KDA / FlashMLA metadata builds
+    # (e.g., 69x KDA 1L + 5x DSpark 1L groups in HiSparse shared-slab mode).
+    use_meta_dedup = os.environ.get("VLLM_ASCEND_HISPARSE_META_DEDUP", "1") != "0"
+    kda_capture_leaders: dict[Any, Any] = {}
+    kda_fast_leader: Any = None
+    kda_fast_leader_meta: Any = None
+    kda_fast_leader_causal: bool | None = None
+    kda_fast_leader_prefill_key: Any = None
+    flashmla_leaders: dict[Any, Any] = {}
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -547,6 +576,35 @@ def build_attn_metadata(
             "is_prefilling",
             is_prefilling,
         )
+        prefill_key = (
+            (common_is_prefilling.data_ptr(), common_is_prefilling.shape)
+            if isinstance(common_is_prefilling, torch.Tensor)
+            else common_is_prefilling
+        )
+        if (
+            use_meta_dedup
+            and not for_cudagraph_capture
+            and kda_fast_leader is not None
+            and pcp_context is None
+            and common_metadata_callback is None
+            and not common_attn_metadata_extra_kwargs
+            and group_causal == kda_fast_leader_causal
+            and prefill_key == kda_fast_leader_prefill_key
+            and len(attn_groups[i]) == 1
+        ):
+            fast_group = attn_groups[i][0]
+            fast_builder = fast_group.get_metadata_builder(0)
+            if fast_group.kernel_block_size is None and hasattr(fast_builder, "build_from_leader"):
+                kda_meta = fast_builder.build_from_leader(
+                    kda_fast_leader_meta,
+                    block_table,
+                    num_reqs,
+                    leader_builder=kda_fast_leader,
+                )
+                if kda_meta is not None:
+                    for layer_name in fast_group.layer_names:
+                        attn_metadata[layer_name] = kda_meta
+                    continue
         common_attn_metadata = AscendCommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
@@ -661,10 +719,36 @@ def build_attn_metadata(
             # Map manager block IDs to this AttentionGroup's kernel blocks
             # before building metadata for either execution or graph capture.
             group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
+            flashmla_state = getattr(attn_metadata_builder, "flashmla_state", None)
+            fm_key = None
+            fm_leader = None
+            if use_meta_dedup and flashmla_state is not None and len(metadata_variants) == 1:
+                fm_key = (
+                    type(attn_metadata_builder),
+                    group_causal,
+                    prefill_key,
+                    group_pcp_context is not None,
+                    getattr(flashmla_state, "dcp_size", 1),
+                )
+                fm_leader = flashmla_leaders.get(fm_key)
+                if fm_leader is not None:
+                    attn_metadata_extra_kwargs["shared_flashmla"] = fm_leader
             for variant_names, variant_common in metadata_variants:
                 if group_pcp_context is not pcp_context:
                     variant_common = replace(variant_common, pcp_context=group_pcp_context)
                 if for_cudagraph_capture:
+                    if (
+                        use_meta_dedup
+                        and attn_group.kernel_block_size is None
+                        and group_pcp_context is None
+                        and hasattr(attn_metadata_builder, "share_graph_common_buffers_from")
+                    ):
+                        kda_cap_key = (type(attn_metadata_builder), group_causal)
+                        kda_cap_leader = kda_capture_leaders.get(kda_cap_key)
+                        if kda_cap_leader is None:
+                            kda_capture_leaders[kda_cap_key] = attn_metadata_builder
+                        else:
+                            attn_metadata_builder.share_graph_common_buffers_from(kda_cap_leader)
                     metadata = attn_metadata_builder.build_for_cudagraph_capture(
                         attn_group._with_kernel_block_table(variant_common),
                         **attn_metadata_extra_kwargs,
@@ -677,6 +761,29 @@ def build_attn_metadata(
                         common_attn_metadata=variant_common,
                         **attn_metadata_extra_kwargs,
                     )
+                    if (
+                        use_meta_dedup
+                        and kda_fast_leader is None
+                        and attn_group.kernel_block_size is None
+                        and group_pcp_context is None
+                        and common_metadata_callback is None
+                        and not common_attn_metadata_extra_kwargs
+                        and hasattr(attn_metadata_builder, "build_from_leader")
+                        and getattr(metadata, "num_prefills", 0) == 0
+                        and getattr(metadata, "num_decodes", 0) == 0
+                        and getattr(metadata, "num_spec_decodes", 0) > 0
+                    ):
+                        kda_fast_leader = attn_metadata_builder
+                        kda_fast_leader_meta = metadata
+                        kda_fast_leader_causal = group_causal
+                        kda_fast_leader_prefill_key = prefill_key
+                if (
+                    fm_key is not None
+                    and fm_leader is None
+                    and getattr(metadata, "external_flashmla", None) is not None
+                    and getattr(metadata, "num_prefills", 0) == 0
+                ):
+                    flashmla_leaders[fm_key] = metadata.external_flashmla
                 if is_dsa_builder:
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
@@ -1152,7 +1259,10 @@ def _allocate_kv_cache(
     # also contain MLA and indexer specs, but retain independent allocations.
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
+    is_paired_sfa = (
+        getattr(hf_config, "model_type", None) == "kimi_k31"
+        and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is None
+    )
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
@@ -2041,11 +2151,20 @@ def _reshape_kv_cache_v2(
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
                 if attn_impl.use_flashmla:
-                    # FlashMLA consumes one token-fused tensor with
-                    # [nope | rope] in the trailing 576 lanes of every token.
+                    cache_shape: tuple[int, ...] = (*component_shape, fused_dim)
+                    if (
+                        getattr(attn_impl, "use_quant_flashmla", False)
+                        and attn_impl.num_heads == 96
+                        and not attn_impl.use_dcp
+                        and supports_local_quant_flashmla_nz(vllm_config)
+                        and kernel_block_size == 128
+                        and hasattr(torch.ops._C_ascend, "quant_flash_mla_nz")
+                    ):
+                        # Persist each FP8 row in 32-byte fragments consumed directly by the Cube.
+                        cache_shape = (component_shape[0], 1, fused_dim // 32, kernel_block_size, 32)
                     fused_cache = make_page_strided_cache_view(
                         single_raw_mla_cache,
-                        (*component_shape, fused_dim),
+                        cache_shape,
                         kv_cache_spec.dtype,
                         slot_bytes,
                     )

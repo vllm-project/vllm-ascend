@@ -780,10 +780,10 @@ class BaseDeviceAdaptor:
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
         if use_kimi_path or return_lse or rope_head_dim == 0:
-            # Kimi requires the LSE path to trim trailing invalid candidates.
-            return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-                **kwargs, return_softmax_lse=use_kimi_path or return_lse
-            )
+            # Keep routing Kimi through npu_kv_quant_sparse_flash_attention_vllm
+            # (torch_npu breaks on trailing -1 indices), while honoring return_lse=False
+            # which is bitwise exact and saves 5-8 us/layer on Ascend 950DT.
+            return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(**kwargs, return_softmax_lse=return_lse)
         return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
 
     # ===== SWA / Compressor KV Scatter =====
@@ -1909,6 +1909,58 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
             from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
+            num_heads_q = q_li_shape_ori[1]
+            head_dim = q_li_shape_ori[-1]
+            batch_size = actual_seq_lengths_key.shape[0]
+            q_li_packed_shape = (*q_li_shape_ori[:-1], q_li_shape_ori[-1] // 2)
+            sharedk_op = getattr(getattr(torch.ops, "_C_ascend", None), "quant_lightning_indexer_sharedk", None)
+            total_q = q_li_shape_ori[0]
+            k_cache_tensor = kv_cache[indexer_cache_idx]
+            if (
+                sharedk_op is not None
+                and num_heads_q == 32
+                and head_dim == 128
+                and topk == 2048
+                and 1 <= batch_size <= 32
+                and (total_q % batch_size) == 0
+                and 1 <= (total_q // batch_size) <= 8
+                and total_q <= 128
+                and batch_size * (4 if (total_q // batch_size) <= 4 else 8) <= 128
+                and k_cache_tensor.dim() == 4
+                and k_cache_tensor.shape[1] == 128
+                and k_cache_tensor.shape[2] == 1
+                and k_cache_tensor.shape[3] == 64
+                and k_cache_tensor.stride(1) == 64
+                and k_cache_tensor.stride(3) == 1
+                and 8192 <= k_cache_tensor.stride(0) <= 0xFFFFFFFF
+                and attn_metadata.block_table is not None
+                and attn_metadata.block_table.is_contiguous()
+            ):
+                prepared_qli = getattr(attn_metadata, "qli_inputs", None)
+                cu_seqlens_q = (
+                    prepared_qli.query_start_loc
+                    if prepared_qli is not None
+                    else F.pad(actual_seq_lengths_query, (1, 0), value=0)
+                )
+                seqused_k = prepared_qli.seq_lens if prepared_qli is not None else actual_seq_lengths_key
+                s1_base = 4 if (total_q // batch_size) <= 4 else 8
+                topk_indices, _ = sharedk_op(
+                    q_li.view(q_li_packed_shape).contiguous(),
+                    k_cache_tensor,
+                    weights_c4,
+                    q_li_scale,
+                    key_dequant_scale,
+                    cu_seqlens_q,
+                    seqused_k,
+                    attn_metadata.block_table,
+                    topk,
+                    5,
+                    s1_base,
+                    1,
+                    0,
+                )
+                return topk_indices
+
             metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
             inputs = get_qli_metadata(
                 getattr(attn_metadata, "qli_inputs", None),
@@ -1930,8 +1982,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 key_dequant_scale,
                 topk=inputs.config.topk,
                 quant_mode=5,
-                cu_seqlens_q=inputs.query_start_loc,
-                seqused_k=inputs.seq_lens,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=seqused_k,
                 block_table=attn_metadata.block_table,
                 metadata=inputs.metadata,
                 max_seqlen_q=-1,
@@ -1949,37 +2001,91 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             if q_li_scale is not None:
                 q_li_scale = q_li_scale.view(q_li_shape_ori[:-1])
                 key_dequant_scale = kv_cache[indexer_scale_cache_idx].squeeze(-1)
-                if q_li.dtype != torch.float8_e4m3fn or kv_cache[indexer_cache_idx].dtype != torch.float8_e4m3fn:
+                k_cache_tensor = kv_cache[indexer_cache_idx]
+                if q_li.dtype != torch.float8_e4m3fn or k_cache_tensor.dtype != torch.float8_e4m3fn:
                     raise ValueError("A5 C8 V2 indexer requires FP8 E4M3 query and key cache")
-                metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-                from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
+                sharedk_op = getattr(getattr(torch.ops, "_C_ascend", None), "quant_lightning_indexer_sharedk", None)
+                total_q = q_li_shape_ori[0]
+                num_heads_q = q_li_shape_ori[1]
+                head_dim = q_li_shape_ori[-1]
+                batch_size = actual_seq_lengths_key.shape[0]
+                if (
+                    sharedk_op is not None
+                    and num_heads_q == 32
+                    and head_dim == 128
+                    and topk == 2048
+                    and 1 <= batch_size <= 32
+                    and (total_q % batch_size) == 0
+                    and 1 <= (total_q // batch_size) <= 8
+                    and total_q <= 128
+                    and batch_size * (4 if (total_q // batch_size) <= 4 else 8) <= 128
+                    and k_cache_tensor.dim() == 4
+                    and k_cache_tensor.shape[1] == 128
+                    and k_cache_tensor.shape[2] == 1
+                    and k_cache_tensor.shape[3] == 128
+                    and k_cache_tensor.stride(1) == 128
+                    and k_cache_tensor.stride(3) == 1
+                    and 16384 <= k_cache_tensor.stride(0) <= 0xFFFFFFFF
+                    and key_dequant_scale.dim() in (2, 3)
+                    and key_dequant_scale.shape[1] == 128
+                    and key_dequant_scale.stride(1) == 1
+                    and 128 <= key_dequant_scale.stride(0) <= 0xFFFFFFFF
+                    and attn_metadata.block_table is not None
+                    and attn_metadata.block_table.is_contiguous()
+                ):
+                    prepared_qli = getattr(attn_metadata, "qli_inputs", None)
+                    cu_seqlens_q = (
+                        prepared_qli.query_start_loc
+                        if prepared_qli is not None
+                        else F.pad(actual_seq_lengths_query, (1, 0), value=0)
+                    )
+                    seqused_k = prepared_qli.seq_lens if prepared_qli is not None else actual_seq_lengths_key
+                    s1_base = 4 if (total_q // batch_size) <= 4 else 8
+                    topk_indices, _ = sharedk_op(
+                        q_li.view(q_li_shape_ori).contiguous(),
+                        k_cache_tensor,
+                        weights.to(torch.float32),
+                        q_li_scale,
+                        key_dequant_scale,
+                        cu_seqlens_q,
+                        seqused_k,
+                        attn_metadata.block_table,
+                        topk,
+                        1,
+                        s1_base,
+                        1,
+                        0,
+                    )
+                else:
+                    metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+                    from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
-                inputs = get_qli_metadata(
-                    getattr(attn_metadata, "qli_inputs", None),
-                    QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 1, topk=topk),
-                    actual_seq_lengths_query,
-                    actual_seq_lengths_key,
-                    metadata_op,
-                )
-                topk_indices, _ = quant_li_op(
-                    query=q_li.view(q_li_shape_ori),
-                    key=kv_cache[indexer_cache_idx],
-                    weights=weights.to(torch.float32),
-                    query_dequant_scale=q_li_scale,
-                    key_dequant_scale=key_dequant_scale,
-                    topk=inputs.config.topk,
-                    quant_mode=inputs.config.quant_mode,
-                    cu_seqlens_q=inputs.query_start_loc,
-                    seqused_k=inputs.seq_lens,
-                    block_table=attn_metadata.block_table,
-                    metadata=inputs.metadata,
-                    max_seqlen_q=-1,
-                    layout_q="TND",
-                    layout_k="PA_BBND",
-                    mask_mode=3,
-                    cmp_ratio=1,
-                    return_value=0,
-                )
+                    inputs = get_qli_metadata(
+                        getattr(attn_metadata, "qli_inputs", None),
+                        QLIMetadataConfig(num_heads_q, head_dim, 1, topk=topk),
+                        actual_seq_lengths_query,
+                        actual_seq_lengths_key,
+                        metadata_op,
+                    )
+                    topk_indices, _ = quant_li_op(
+                        query=q_li.view(q_li_shape_ori),
+                        key=k_cache_tensor,
+                        weights=weights.to(torch.float32),
+                        query_dequant_scale=q_li_scale,
+                        key_dequant_scale=key_dequant_scale,
+                        topk=inputs.config.topk,
+                        quant_mode=inputs.config.quant_mode,
+                        cu_seqlens_q=inputs.query_start_loc,
+                        seqused_k=inputs.seq_lens,
+                        block_table=attn_metadata.block_table,
+                        metadata=inputs.metadata,
+                        max_seqlen_q=-1,
+                        layout_q="TND",
+                        layout_k="PA_BBND",
+                        mask_mode=3,
+                        cmp_ratio=1,
+                        return_value=0,
+                    )
             else:
                 topk_indices, _ = torch_npu.npu_lightning_indexer(
                     query=q_li.view(q_li_shape_ori),

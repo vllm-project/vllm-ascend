@@ -159,6 +159,33 @@ def compact_conv_state(
     conv_dim = conv_state_ref.shape[1]
     num_layers = conv_state_base_addrs.numel()
     is_a5 = is_950()
+    compact_op = getattr(getattr(torch.ops, "_C_ascend", None), "compact_conv_state_opt", None)
+    if (
+        is_a5
+        and compact_op is not None
+        and conv_state_ref.dim() == 3
+        and conv_state_ref.dtype == torch.bfloat16
+        and 0 < conv_history_len <= 4
+        and conv_dim > 0
+        and state_indices.dtype in (torch.int32, torch.int64)
+        and (conv_state_ref.stride(1) == 1 or conv_state_ref.stride(2) == 1)
+    ):
+        compact_op(
+            conv_state_ref,
+            conv_state_base_addrs,
+            conv_state_block_strides,
+            conv_state_dim_strides,
+            conv_state_token_strides,
+            state_indices,
+            commit_lens,
+            final_state_indices,
+            boundary_state_indices,
+            boundary_recovery_lens,
+            int(conv_history_len),
+            bool(align_mode),
+            int(null_block_id),
+        )
+        return
     # A3 strided gathers need smaller tiles to fit the UB.
     block_d = RECOVERSSM_CONV_TILE if is_a5 or dim_stride == 1 else RECOVERSSM_CONV_STRIDED_TILE
     grid = (triton.cdiv(conv_dim, block_d), batch, num_layers)

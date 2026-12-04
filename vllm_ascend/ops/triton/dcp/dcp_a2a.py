@@ -503,6 +503,27 @@ def fused_dcp_lse_combine(
         raise ValueError(f"DCP fused combine requires a positive integer head_dim, got {head_dim}.")
 
     _, local_scatter_size, replicated_size, packed_dim = recv.shape
+    combine_raw_op = getattr(getattr(torch.ops, "_C_ascend", None), "dcp_fused_lse_combine_raw", None)
+    if (
+        combine_raw_op is not None
+        and packed_dim == head_dim + 2
+        and recv.dtype == torch.bfloat16
+        and scatter_dim == 1
+        and not return_lse
+        and 1 <= recv.shape[0] <= 8
+        and head_dim % 16 == 0
+        and head_dim <= 1024
+        and (
+            local_output is None
+            or (
+                local_output.dtype == torch.bfloat16
+                and local_output.stride(2) == 1
+                and local_lse is not None
+                and local_lse.dtype == torch.float32
+            )
+        )
+    ):
+        return combine_raw_op(recv, head_dim, local_output, local_lse, None, False, None)
     lse_pack_dim = _lse_pack_dim(recv.dtype)
     if packed_dim != head_dim + lse_pack_dim:
         raise RuntimeError(
@@ -709,6 +730,37 @@ def _launch_fused_dcp_lse_combine(
     )
 
 
+def _can_use_ascendc_dcp_raw(
+    partial_output: torch.Tensor,
+    softmax_lse: torch.Tensor | None,
+    scatter_size: int,
+    scatter_dim: int,
+    pcp_world_size: int,
+    return_lse: bool,
+    softmax_sum: torch.Tensor | None,
+    output_mask: torch.Tensor | None,
+) -> bool:
+    c_ops = getattr(torch.ops, "_C_ascend", None)
+    if c_ops is None or not hasattr(c_ops, "dcp_pack_out_raw_lse") or not hasattr(c_ops, "dcp_fused_lse_combine_raw"):
+        return False
+    return (
+        is_950()
+        and scatter_dim == 1
+        and not return_lse
+        and output_mask is None
+        and partial_output.ndim == 3
+        and partial_output.dtype == torch.bfloat16
+        and partial_output.stride(2) == 1
+        and (softmax_lse is None or softmax_lse.dtype == torch.float32)
+        and (softmax_sum is None or softmax_sum.dtype == torch.float32)
+        and 1 <= scatter_size <= 8
+        and scatter_size * pcp_world_size <= 8
+        and partial_output.shape[1] % scatter_size == 0
+        and partial_output.shape[2] % 16 == 0
+        and partial_output.shape[2] <= 1024
+    )
+
+
 def _use_fast_exchange(partial_output, softmax_lse, scatter_size, scatter_dim, pcp_group, return_lse, defer_combine):
     return (
         pcp_group is None
@@ -736,6 +788,26 @@ def dcp_a2a_fused_combine(
     scatter_size is the All2All group size, not the unified DCP size when
     stacking PCP and DCP. Use 1 when Q heads were not gathered over TP.
     """
+    pcp_world = pcp_group.world_size if pcp_group is not None else 1
+    if partial_output.device.type == "npu" and _can_use_ascendc_dcp_raw(
+        partial_output, softmax_lse, scatter_size, scatter_dim, pcp_world, return_lse, softmax_sum, output_mask
+    ):
+        send = torch.ops._C_ascend.dcp_pack_out_raw_lse(partial_output, softmax_lse, scatter_size, softmax_sum, None)
+        if scatter_size > 1:
+            if scatter_group is None:
+                raise ValueError("DCP output scatter requires an explicit All2All group.")
+            recv = torch.empty_like(send)
+            dist.all_to_all_single(recv, send, group=scatter_group)
+        else:
+            recv = send
+        if pcp_group is not None:
+            recv = pcp_group.all_gather(recv, dim=0)
+        if defer_combine:
+            return recv
+        return torch.ops._C_ascend.dcp_fused_lse_combine_raw(
+            recv, partial_output.shape[-1], None, None, None, False, None
+        )
+
     # Keep PCP composition and token-scatter paths on the upstream implementation.
     if output_mask is None and _use_fast_exchange(
         partial_output, softmax_lse, scatter_size, scatter_dim, pcp_group, return_lse, defer_combine
@@ -854,18 +926,27 @@ def dcp_a2a_fused_fake(
         raise ValueError("defer_combine and return_lse are mutually exclusive.")
     if defer_combine:
         rank_count = dcp_size
+        pcp_world = 1
         if pcp_group_name is not None:
             group_ref = _groups.get(pcp_group_name)
             group = group_ref() if group_ref is not None else None
             if group is None:
                 raise RuntimeError(f"PCP+DCP group {pcp_group_name!r} is unavailable.")
-            rank_count *= group.world_size
+            pcp_world = group.world_size
+            rank_count *= pcp_world
+        pack_extra = (
+            2
+            if _can_use_ascendc_dcp_raw(
+                partial_output, None, dcp_size, scatter_dim, pcp_world, return_lse, softmax_sum, output_mask
+            )
+            else _lse_pack_dim(partial_output.dtype)
+        )
         return torch.empty(
             (
                 rank_count,
                 partial_output.shape[scatter_dim] // dcp_size,
                 partial_output.shape[1 - scatter_dim],
-                partial_output.shape[-1] + _lse_pack_dim(partial_output.dtype),
+                partial_output.shape[-1] + pack_extra,
             ),
             dtype=partial_output.dtype,
             device=partial_output.device,

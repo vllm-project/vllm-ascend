@@ -8,6 +8,7 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size, get_tp_group
+from vllm.distributed.parallel_state import get_dcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLACommonMetadataBuilder
@@ -31,7 +32,12 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
-from vllm_ascend.attention.indexer import AscendSFAIndexerCache
+from vllm_ascend.attention.indexer import (
+    INDEXER_K_CACHE_SLOT,
+    INDEXER_SCALE_CACHE_SLOT,
+    AscendSFAIndexerCache,
+)
+from vllm_ascend.attention.mega_dsa import prepare_mega_dsa
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -60,6 +66,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
@@ -83,6 +90,7 @@ from vllm_ascend.quantization.methods import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
+from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
@@ -90,6 +98,7 @@ from vllm_ascend.utils import (
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
     enable_sp,
+    ensure_nd_weight,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -99,6 +108,27 @@ from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 # NoPE sparse MLA operator helpers.
 SMLA_METADATA_SIZE = 2048
 SMLA_LEGACY_METADATA_SIZE = 1024
+_OPTC_PRE_DSA_STREAMS: dict[torch.device, torch.npu.Stream] = {}
+
+
+def _extract_mxfp8_nk(layer: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract logical ND [N, K] FP8 weight and [N, K//64, 2] E8M0 scale regardless of NZ layout."""
+    nz_kwargs = mxfp8_nz().cast_kwargs()
+    if getattr(layer, "_mxfp8_nk_nz_t_layout", False):
+        w_nk = torch_npu.npu_format_cast(layer._mxfp8_weight_buf, ACL_FORMAT_FRACTAL_ND, **nz_kwargs)
+        sc_nk = layer._mxfp8_scale_buf
+        if getattr(layer, "_mxfp8_gmm_nz_layout", False):
+            w_nk = w_nk.squeeze(0)
+            sc_nk = sc_nk.squeeze(0)
+        return w_nk.contiguous(), sc_nk.contiguous()
+    w_kn = torch_npu.npu_format_cast(layer.weight.data, ACL_FORMAT_FRACTAL_ND, **nz_kwargs)
+    sc_kn = layer.weight_scale.data
+    if w_kn.ndim == 3:
+        w_kn = w_kn.squeeze(0)
+        sc_kn = sc_kn.squeeze(0)
+    return w_kn.transpose(0, 1).contiguous(), sc_kn.transpose(0, 1).contiguous()
+
+
 # GLM5Next's SFA path carries no learnable attention sink, but SparseFlashMla
 # still requires a per-head float32 sinks tensor. This is the placeholder value
 # the path has always used; whether -inf is the correct "no sink" value is a
@@ -629,6 +659,23 @@ def _int64_kv_slots(slots: torch.Tensor, attn_metadata: M) -> torch.Tensor:
     return cached[1]
 
 
+def _int32_idx_slots(slots: torch.Tensor, indexer_metadata: Any) -> torch.Tensor:
+    """Convert indexer slot mapping to int32 once per scheduling step."""
+    flat = slots.view(-1)
+    if flat.dtype == torch.int32:
+        return flat
+    cached = getattr(indexer_metadata, "idx_slots_i32", None)
+    if cached is None or (
+        cached[0].data_ptr() != flat.data_ptr()
+        or cached[0].shape != flat.shape
+        or cached[0].stride() != flat.stride()
+        or cached[0].device != flat.device
+    ):
+        cached = (flat, flat.to(torch.int32))
+        indexer_metadata.idx_slots_i32 = cached
+    return cached[1]
+
+
 class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -1122,7 +1169,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             f"got {self.kv_b_proj.weight.dtype} from {type(self.kv_b_proj.quant_method).__name__}"
         )
         # NOTE: Weight will be reshaped next, we need to revert and transpose it.
-        kv_b_proj_weight = torch_npu.npu_format_cast(self.kv_b_proj.weight.data, ACL_FORMAT_FRACTAL_ND).T
+        kv_b_proj_weight = ensure_nd_weight(self.kv_b_proj.weight.data).T
         assert kv_b_proj_weight.shape == (
             self.kv_lora_rank,
             self.local_num_heads * (self.qk_nope_head_dim + self.v_head_dim),
@@ -1168,11 +1215,279 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         if self.has_indexer:
             self.indexer.process_weights_after_loading()
+        self._prepare_g_proj_kn_nz()
+        self._mega_dsa = prepare_mega_dsa(self) if type(self) is AscendSFAImpl else None
 
         if self._parallel_o_proj is not None:
             self._parallel_o_proj.enable()
 
         self._load_hif8_quant_scales()
+
+    def _prepare_g_proj_kn_nz(self) -> None:
+        """Prepare lossless BF16 KN->FRACTAL_NZ weight for DSA g_proj on Ascend 950DT."""
+        if not is_950() or self.g_proj is None:
+            return
+        from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+        g_proj = self.g_proj
+        if (
+            type(getattr(g_proj, "quant_method", None)) is not AscendUnquantizedLinearMethod
+            or getattr(g_proj, "bias", None) is not None
+            or g_proj.weight.data.ndim != 2
+            or g_proj.weight.data.dtype != torch.bfloat16
+            or g_proj.weight.data.device.type != "npu"
+        ):
+            return
+        kn_nz_buf = getattr(g_proj, "_bf16_kn_nz_buf", None)
+        if kn_nz_buf is not None:
+            # Reuse Commit 23's shared KN->FRACTAL_NZ buffer (updated in-place on RL reload) to avoid ~1.5 GB HBM dup.
+            g_proj._kn_nz_weight = kn_nz_buf
+            return
+        w_nd = ensure_nd_weight(g_proj.weight.data)
+        w_kn_nz = torch_npu.npu_format_cast(w_nd.t().contiguous(), ACL_FORMAT_FRACTAL_NZ)
+        existing = getattr(g_proj, "_kn_nz_weight", None)
+        if existing is not None and existing.shape == w_kn_nz.shape:
+            existing.copy_(w_kn_nz)
+        else:
+            g_proj._kn_nz_weight = w_kn_nz
+
+    def _prepare_mega_pre_dsa_optc(self) -> None:
+        """Prepare Option C Split (Pure-AIC QKV_a + W_qpe_wqb + W_qnope + W_UK_T || Pure-AIV) weights.
+
+        RL-reload safe: updates persistent buffers in-place if already allocated.
+        """
+        self._optc_pre_dsa_ready = False
+        if (
+            type(self) is not AscendSFAImpl
+            or not is_950()
+            or self.use_rope
+            or not self.enable_sparse_sfa_c8
+            or getattr(self, "c8_cache_dtype", None) != torch.float8_e4m3fn
+            or getattr(self, "sfa_qsfa_tile_size", 128) != 128
+            or getattr(self, "store_kv_cache_on_host", False)
+        ):
+            return
+        c_ops = getattr(torch.ops, "_C_ascend", None)
+        if (
+            c_ops is None
+            or not hasattr(c_ops, "mega_pre_qli_k_w")
+            or not hasattr(c_ops, "mega_pre_dsa_norm_cache")
+            or not hasattr(c_ops, "mega_pre_qli_q_fwht_quant")
+            or not hasattr(c_ops, "mega_pre_dsa_copy_qpe")
+            or not hasattr(c_ops, "mega_pre_dsa_pack_ql")
+        ):
+            return
+        if (
+            self._quant_type is not AscendW8A8MXFP8DynamicLinearMethod
+            or self.local_num_heads != 96
+            or self.q_lora_rank != 1536
+            or self.kv_lora_rank != 512
+            or self.qk_nope_head_dim != 128
+            or self.qk_rope_head_dim != 64
+            or self.pcp_enabled
+            or get_dcp_group().world_size != 1
+            or not self.has_indexer
+            or self.fused_qkv_a_proj is None
+            or self.q_proj is None
+            or self.q_a_layernorm is None
+            or self.kv_a_layernorm is None
+        ):
+            return
+        indexer = getattr(self.indexer, "impl", self.indexer)
+        wq_b = getattr(indexer, "wq_b", None)
+        wk_proj = getattr(indexer, "wk_weights_proj", None)
+        k_norm = getattr(indexer, "k_norm", None)
+        if (
+            type(indexer).__name__ != "AscendSFAIndexerBackend"
+            or not getattr(indexer, "enable_sparse_li_c8", False)
+            or getattr(indexer, "enable_sparse_li_c4", False)
+            or getattr(indexer, "c8_k_cache_dtype", None) != torch.float8_e4m3fn
+            or getattr(indexer, "c8_k_scale_cache_dtype", None) != torch.float32
+            or getattr(indexer, "head_dim", 0) != 128
+            or getattr(indexer, "n_head", 0) != 32
+            or getattr(indexer, "qk_rope_head_dim", -1) != 0
+            or wq_b is None
+            or wk_proj is None
+            or k_norm is None
+            or type(self._get_layer_quant_method(wq_b)) is not AscendW8A8MXFP8DynamicLinearMethod
+        ):
+            return
+        if wk_proj.weight.data.dtype != torch.bfloat16 or getattr(wk_proj, "bias", None) is not None:
+            return
+
+        w_qkv_nk, sc_qkv_nk = _extract_mxfp8_nk(self.fused_qkv_a_proj)
+        w_uq_nk, sc_uq_nk = _extract_mxfp8_nk(self.q_proj)
+        w_wqb_nk, sc_wqb_nk = _extract_mxfp8_nk(wq_b)
+        if w_qkv_nk.shape != (2112, 7168) or w_uq_nk.shape != (18432, 1536) or w_wqb_nk.shape != (4096, 1536):
+            return
+
+        nz_kwargs = mxfp8_nz().cast_kwargs()
+        w_qkv_nz = torch_npu.npu_format_cast(w_qkv_nk, ACL_FORMAT_FRACTAL_NZ, **nz_kwargs)
+        sc_qkv_c = sc_qkv_nk.contiguous()
+
+        # Offline row-split of W_uq_qr [96, 192, 1536] -> W_qnope [12288, 1536] & W_qpe [6144, 1536]
+        w_uq_3d = w_uq_nk.view(96, 192, 1536)
+        sc_uq_3d = sc_uq_nk.view(96, 192, -1, 2)
+        w_qnope_nk = w_uq_3d[:, :128, :].reshape(12288, 1536).contiguous()
+        sc_qnope_nk = sc_uq_3d[:, :128, :, :].reshape(12288, -1, 2).contiguous()
+        w_qpe_nk = w_uq_3d[:, 128:, :].reshape(6144, 1536).contiguous()
+        sc_qpe_nk = sc_uq_3d[:, 128:, :, :].reshape(6144, -1, 2).contiguous()
+        w_qpe_wqb_nk = torch.cat([w_qpe_nk, w_wqb_nk], dim=0).contiguous()
+        sc_qpe_wqb_nk = torch.cat([sc_qpe_nk, sc_wqb_nk], dim=0).contiguous()
+
+        w_qnope_nz = torch_npu.npu_format_cast(w_qnope_nk, ACL_FORMAT_FRACTAL_NZ, **nz_kwargs)
+        w_qpe_wqb_nz = torch_npu.npu_format_cast(w_qpe_wqb_nk, ACL_FORMAT_FRACTAL_NZ, **nz_kwargs)
+
+        wk_kn_nz_buf = getattr(wk_proj, "_bf16_kn_nz_buf", None)
+        if wk_kn_nz_buf is not None:
+            w_wk_kn_nz = wk_kn_nz_buf
+        else:
+            wk_nd = ensure_nd_weight(wk_proj.weight.data)
+            w_wk_kn_nz = torch_npu.npu_format_cast(wk_nd.t().contiguous(), ACL_FORMAT_FRACTAL_NZ)
+
+        ln_gamma_f32 = k_norm.weight.detach().to(torch.float32).contiguous()
+        ln_beta_f32 = k_norm.bias.detach().to(torch.float32).contiguous()
+
+        # In-place buffer update on RL reload to keep ACLGraph addresses stable
+        if hasattr(self, "_optc_w_qkv_buf"):
+            self._optc_w_qkv_buf.copy_(w_qkv_nz)
+            self._optc_sc_qkv_buf.copy_(sc_qkv_c)
+            self._optc_w_qnope_buf.copy_(w_qnope_nz)
+            self._optc_sc_qnope_buf.copy_(sc_qnope_nk)
+            self._optc_w_qpe_wqb_buf.copy_(w_qpe_wqb_nz)
+            self._optc_sc_qpe_wqb_buf.copy_(sc_qpe_wqb_nk)
+            if self._optc_w_wk_kn_nz.data_ptr() != w_wk_kn_nz.data_ptr():
+                self._optc_w_wk_kn_nz.copy_(w_wk_kn_nz)
+            self._optc_ln_gamma_f32.copy_(ln_gamma_f32)
+            self._optc_ln_beta_f32.copy_(ln_beta_f32)
+        else:
+            self._optc_w_qkv_buf = w_qkv_nz
+            self._optc_sc_qkv_buf = sc_qkv_c
+            self._optc_w_qnope_buf = w_qnope_nz
+            self._optc_sc_qnope_buf = sc_qnope_nk
+            self._optc_w_qpe_wqb_buf = w_qpe_wqb_nz
+            self._optc_sc_qpe_wqb_buf = sc_qpe_wqb_nk
+            self._optc_w_wk_kn_nz = w_wk_kn_nz
+            self._optc_ln_gamma_f32 = ln_gamma_f32
+            self._optc_ln_beta_f32 = ln_beta_f32
+
+        self._optc_w_qkv_t = self._optc_w_qkv_buf.transpose(0, 1)
+        self._optc_sc_qkv_t = self._optc_sc_qkv_buf.transpose(0, 1)
+        self._optc_w_qnope_t = self._optc_w_qnope_buf.transpose(0, 1)
+        self._optc_sc_qnope_t = self._optc_sc_qnope_buf.transpose(0, 1)
+        self._optc_w_qpe_wqb_t = self._optc_w_qpe_wqb_buf.transpose(0, 1)
+        self._optc_sc_qpe_wqb_t = self._optc_sc_qpe_wqb_buf.transpose(0, 1)
+        self._optc_ln_eps = float(getattr(k_norm, "eps", 1e-6))
+        self._optc_eps_cq = float(getattr(self.q_a_layernorm, "variance_epsilon", 1e-6))
+        self._optc_eps_ckv = float(getattr(self.kv_a_layernorm, "variance_epsilon", 1e-6))
+        self._optc_pre_dsa_ready = True
+
+    def _run_mega_pre_dsa_optc_split(
+        self,
+        hidden_states: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        slots_sfa_i64: torch.Tensor,
+        slots_idx_i32: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Option C Split 2-stream Pure-AIC / Pure-AIV Pre-DSA schedule (zero Pre-QLI AIV on critical path)."""
+        c_ops = torch.ops._C_ascend
+        device = hidden_states.device
+        aux_stream = _OPTC_PRE_DSA_STREAMS.get(device)
+        if aux_stream is None:
+            aux_stream = torch.npu.Stream(device=device)
+            _OPTC_PRE_DSA_STREAMS[device] = aux_stream
+        cur_stream = torch.npu.current_stream()
+
+        num_tokens = hidden_states.shape[0]
+        k_cache_idx = self.indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        ks_cache_idx = self.indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
+
+        x_fp8, x_sc = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
+        kw_out = torch.matmul(hidden_states, self._optc_w_wk_kn_nz)
+
+        # Overlap Pure-AIV mega_pre_qli_k_w under Pure-AIC FP32 QKV_a
+        aux_stream.wait_stream(cur_stream)
+        kw_out.record_stream(aux_stream)
+        slots_idx_i32.record_stream(aux_stream)
+        with torch.npu.stream(aux_stream):
+            weights_f32 = c_ops.mega_pre_qli_k_w(
+                kw_out,
+                self._optc_ln_gamma_f32,
+                self._optc_ln_beta_f32,
+                slots_idx_i32,
+                k_cache_idx,
+                ks_cache_idx,
+                self._optc_ln_eps,
+            )
+
+        qkv_a_f32 = torch_npu.npu_quant_matmul(
+            x_fp8,
+            self._optc_w_qkv_t,
+            self._optc_sc_qkv_t,
+            pertoken_scale=x_sc,
+            bias=None,
+            output_dtype=torch.float32,
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_sizes=[1, 1, 32],
+        )
+        cur_stream.wait_stream(aux_stream)
+        weights_f32.record_stream(cur_stream)
+
+        qc_fp8, qc_sc = c_ops.mega_pre_dsa_norm_cache(
+            qkv_a_f32,
+            self.q_a_layernorm.weight,
+            self.kv_a_layernorm.weight,
+            slots_sfa_i64,
+            kv_cache[0],
+            self._optc_eps_cq,
+            self._optc_eps_ckv,
+        )
+
+        # Pure-AIC W_qpe_wqb -> launch aux Pure-AIV (q_fwht_quant + copy_qpe) overlapped with W_qnope + TransBMM
+        qpe_wqb = torch_npu.npu_quant_matmul(
+            qc_fp8,
+            self._optc_w_qpe_wqb_t,
+            self._optc_sc_qpe_wqb_t,
+            pertoken_scale=qc_sc,
+            bias=None,
+            output_dtype=torch.bfloat16,
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_sizes=[1, 1, 32],
+        )
+        q_sfa = torch.empty((num_tokens, 96, 576), dtype=torch.bfloat16, device=device)
+
+        aux_stream.wait_stream(cur_stream)
+        qpe_wqb.record_stream(aux_stream)
+        q_sfa.record_stream(aux_stream)
+        with torch.npu.stream(aux_stream):
+            q_li_fp8, q_li_scale = c_ops.mega_pre_qli_q_fwht_quant(qpe_wqb, 10240, 6144)
+            c_ops.mega_pre_dsa_copy_qpe(qpe_wqb, q_sfa)
+
+        q_nope = torch_npu.npu_quant_matmul(
+            qc_fp8,
+            self._optc_w_qnope_t,
+            self._optc_sc_qnope_t,
+            pertoken_scale=qc_sc,
+            bias=None,
+            output_dtype=torch.bfloat16,
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_sizes=[1, 1, 32],
+        ).view(num_tokens, 96, 128)
+        ql_nope = torch_npu.npu_transpose_batchmatmul(
+            q_nope,
+            self.W_UK_T,
+            perm_x1=(1, 0, 2),
+            perm_x2=(0, 1, 2),
+            perm_y=(1, 0, 2),
+        )
+        cur_stream.wait_stream(aux_stream)
+        q_li_fp8.record_stream(cur_stream)
+        q_li_scale.record_stream(cur_stream)
+        c_ops.mega_pre_dsa_pack_ql(ql_nope, q_sfa)
+        return q_sfa, q_li_fp8, q_li_scale, weights_f32
 
     def _load_hif8_quant_scales(self) -> None:
         """Pick up the HIF8 C8 flag and the static per-tensor scales.
@@ -1315,7 +1630,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         qt = self._quant_type
 
         if qt is None:
-            self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
+            self.fused_qkv_a_proj.weight.data = ensure_nd_weight(self.fused_qkv_a_proj.weight.data).T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
         if qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8:
@@ -1326,7 +1641,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if qt is not None:
             weight_uq_qr = self.q_proj.weight.data.contiguous()
         else:
-            weight_uq_qr = self.q_proj.weight.data.T.contiguous()
+            weight_uq_qr = ensure_nd_weight(self.q_proj.weight.data).T.contiguous()
 
         self.weight_dq = torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ)
         self.weight_dkv_kr = torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ)
@@ -1353,6 +1668,9 @@ class AscendSFAImpl(MLAAttentionImpl):
 
             uq_scale = self.q_proj.weight_scale.data.transpose(0, 1)
             self.weight_uq_qr_scale = uq_scale.reshape(-1, uq_scale.shape[1] * uq_scale.shape[2])
+
+        # Prepare Option C Split Pre-DSA weights before source layers are disposed.
+        self._prepare_mega_pre_dsa_optc()
 
         # Same reasoning as kv_b_proj: once the fused projections are consumed by
         # PROLOG_V3 they are pure load sources, but discarding their storage
@@ -2285,7 +2603,15 @@ class AscendSFAImpl(MLAAttentionImpl):
                 o_capacity = max(o_capacity, dp_tokens)
         begin_gate = getattr(self, "begin_gate", None)
         # Gather before NoPE trims live rows so idle and active ranks send the same shape.
-        project_gate = begin_gate(hidden_states) if begin_gate is not None else None
+        # MegaDSA issues its own G all-gather. Keep the original padded input
+        # for native ranks, including dummy and unsupported graph buckets.
+        defer_gate = (
+            begin_gate is not None
+            and getattr(self, "_mega_dsa", None) is not None
+            and attn_metadata is not None
+            and self.qk_rope_head_dim != 0
+        )
+        project_gate = begin_gate(hidden_states) if begin_gate is not None and not defer_gate else None
         if attn_metadata is None:
             return self._forward_dummy(hidden_states, output, project_gate, o_capacity)
 
@@ -2314,6 +2640,23 @@ class AscendSFAImpl(MLAAttentionImpl):
         sin = attn_metadata.sin
         slot_mapping_sfa = self._get_sfa_kv_slot_mapping(attn_metadata)
         indexer_attn_metadata = self._get_indexer_attn_metadata()
+        mega_dsa = getattr(self, "_mega_dsa", None)
+        if (
+            mega_dsa is not None
+            and attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            and mega_dsa.supports(hidden_states, output, kv_cache, attn_metadata, indexer_attn_metadata)
+        ):
+            wait_for_kv_layer_from_connector(layer_name)
+            if self.layerwise_kv_cache_hook is not None:
+                self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
+            with attention_transfer_window():
+                mega_dsa(hidden_states, output, kv_cache, attn_metadata, indexer_attn_metadata)
+            notify_kv_cache_written(self.layer_name or "")
+            maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+            return output
+
+        if defer_gate:
+            project_gate = begin_gate(hidden_states)
 
         # Inputs and outputs may be padded for CUDA graphs
         num_input_tokens = hidden_states.shape[0] if self.qk_rope_head_dim == 0 else attn_metadata.num_input_tokens
@@ -2342,170 +2685,293 @@ class AscendSFAImpl(MLAAttentionImpl):
         if fused_type == PreprocessType.NATIVE and gate_hidden_states is not None:
             gate_hidden_states = hidden_states
 
-        if fused_type != PreprocessType.NATIVE:
+        indexer_impl = getattr(self.indexer, "impl", self.indexer)
+        use_optc_pre_dsa = (
+            getattr(self, "_optc_pre_dsa_ready", False)
+            and fused_type == PreprocessType.PROLOG_V3
+            and attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            and not self.pcp_enabled
+            and not self.skip_topk
+            and self.runtime_has_indexer
+            and indexer_attn_metadata is not None
+            and indexer_attn_metadata.kv_gather_block_ids is None
+            and not getattr(indexer_impl, "_sharded_dcp", False)
+            and getattr(indexer_attn_metadata, "topk_selector", None) is None
+            and attn_metadata.num_actual_tokens > 0
+            and num_input_tokens > 0
+        )
+
+        if use_optc_pre_dsa:
             self._start_o_proj_weight_gather()
-            # Keep the raw hidden states for the indexer's k path: the fused
-            # preprocess below returns new tensors and does not modify this
-            # one in place.
-            k_hidden_states = hidden_states if self.runtime_has_indexer else None
             wait_for_kv_layer_from_connector(layer_name)
             if self.layerwise_kv_cache_hook is not None:
-                # The fused preprocess is the first operation that may read or
-                # update the paged SFA and LI caches.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
-
-            gather_pcp_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
-            fused_slots = slot_mapping_sfa
-            if gather_pcp_kv:
-                fused_slots = attn_metadata.pcp_prolog_local_slots
-                assert fused_slots is not None and attn_metadata.pcp_prolog_global_slots is not None, (
-                    "PCP fused preprocessing requires slots prepared by the metadata builder."
-                )
-            if fused_type == PreprocessType.PROLOG_V3:
-                if self.pcp_enabled and not gather_pcp_kv:
-                    # Reuse the builder's local view to cache the int64 conversion across layers.
-                    fused_slots = attn_metadata.slot_mapping
-                hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_prolog_v3(
-                    hidden_states=hidden_states,
-                    kv_cache=kv_cache,
-                    cos=cos,
-                    sin=sin,
-                    # npu_mla_prolog_v3 requires int64 cache indices; reuse
-                    # the per-step conversion so all layers of a step share
-                    # one Cast kernel (the .to() inside is a no-op on int64).
-                    slot_mapping=_int64_kv_slots(fused_slots, attn_metadata),
-                    attn_metadata=attn_metadata,
-                )
-            else:
-                hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_mlapo(
-                    hidden_states=hidden_states,
-                    kv_cache=kv_cache,
-                    cos=cos,
-                    sin=sin,
-                    slot_mapping=fused_slots,
-                    num_input_tokens=num_input_tokens,
-                    attn_metadata=attn_metadata,
-                )
-            if gather_pcp_kv:
-                self._sync_pcp_kv_cache(kv_cache, attn_metadata)
-            self._on_query_ready(ql_nope, q_pe, attn_metadata)
-            self._on_kv_cache_written(kv_cache, attn_metadata)
-        # native
-        else:
-            assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-            q_c, kv_no_split = qkv_lora.split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
-            assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
-            q_c = self.q_a_layernorm(q_c)
-
-            # The prepared hidden states feed the indexer's k path (same stage
-            # as the weights path input).
-            k_hidden_states = hidden_states if self.runtime_has_indexer else None
-
-            wait_for_kv_layer_from_connector(layer_name)
-            if self.layerwise_kv_cache_hook is not None:
-                # Q/KV projections above overlap the full-layer broadcast.
-                # Wait before the first main or indexer cache access.
-                self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
-
-            kv_outputs: Callable[[], tuple] | tuple
-            kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
-            # Preserve immediate non-PCP writes, including offload subclass commits.
-            kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
-            # Prioritize cache inputs before weights consumed after attention.
-            if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
-                assert k_hidden_states is not None and indexer_attn_metadata is not None
-                k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
-            self._start_o_proj_weight_gather()
-            ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
-            if callable(kv_outputs):
-                kv_outputs = kv_outputs()
-            k_pe, k_nope = kv_outputs[:2]
-            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
-            if self.qk_rope_head_dim:
-                q_pe = self.rope_single(q_pe, cos, sin)
-            self._on_query_ready(ql_nope, q_pe, attn_metadata)
-
-            if self.uses_packed_sfa_main_cache:
-                self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
-            self._on_kv_cache_written(kv_cache, attn_metadata)
-
-        # Return G to its token owners while the indexer and attention run.
-        finish_gate = project_gate() if project_gate is not None else None
-
-        # A sharded-decode PCP rank can own no request but must still write
-        # and gather KV with the other ranks.
-        has_local_query = attn_metadata.num_actual_tokens > 0
-        if self.runtime_has_indexer:
-            # One unified indexer call: k path -> cache write -> top-k
-            # selection (the selection kernel reads the freshly written
-            # cache). MTP skip_topk layers still run the k path and the write
-            # (compute_topk=False) so their cache stays up to date, then
-            # reuse the shared top-k indices. Cache layout, RoPE, parallel
-            # sequence lengths, and decode count all come from the indexer's
-            # independently built metadata.
-            assert k_hidden_states is not None
             assert indexer_attn_metadata is not None
+            slots_sfa_i64 = _int64_kv_slots(slot_mapping_sfa, attn_metadata)[:num_input_tokens]
+            slots_idx_i32 = _int32_idx_slots(indexer_attn_metadata.slot_mapping, indexer_attn_metadata)[
+                :num_input_tokens
+            ]
+            q_sfa_packed, q_li_fp8, q_li_scale, weights_f32 = self._run_mega_pre_dsa_optc_split(
+                hidden_states, kv_cache, slots_sfa_i64, slots_idx_i32
+            )
+            self._on_kv_cache_written(kv_cache, attn_metadata)
+            finish_gate = project_gate() if project_gate is not None else None
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
-            topk_indices = self.indexer(
-                hidden_states,
-                q_c,
-                k_hidden_states,
+            topk_indices = DeviceOperator.indexer_select_post_process(
+                q_li_fp8,
+                q_li_scale,
+                (num_input_tokens, 32, 128),
+                weights_f32,
+                self.indexer.k_cache.kv_cache,
+                INDEXER_K_CACHE_SLOT,
+                INDEXER_SCALE_CACHE_SLOT,
                 indexer_attn_metadata,
-                compute_topk=not self.skip_topk
-                and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
+                indexer_attn_metadata.actual_seq_lengths_query,
+                indexer_attn_metadata.actual_seq_lengths_key,
+                True,
+                False,
+                indexer_impl.use_torch_npu_lightning_indexer,
+                topk=self.indexer.topk_tokens,
             )
-            # Release pending indexer receive buffers after their consumer.
-            k_hidden_states = None
-            if self.skip_topk:
-                topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
-            elif self.use_index_cache and has_local_query:
+            if self.use_index_cache:
                 self._update_indexcache_topk_indices(topk_indices)
-        elif self.skip_topk:
-            # Static shared-index layers keep no runtime indexer cache and
-            # only reuse the shared top-k indices.
-            topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
-        else:
-            raise RuntimeError(f"skip_topk is False but indexer is None. layer_name={self.layer_name}.")
-
-        # Notify for every layer that wrote the cache, not just indexer layers:
-        # by this point all of the layer's KV (main + indexer) has been
-        # scattered - indexer layers persisted it inside indexer.forward
-        # above - so the connector can dispatch the PD pull.
-        notify_kv_cache_written(self.layer_name or "")
-
-        # Keep the attention boundary for every SFA layer. Some GLM-5.2 layers
-        # reuse cached top-k indices and have no indexer, so the indexer's
-        # forward cannot provide the save event or fallback load gate for them.
-        with attention_transfer_window():
-            if has_local_query:
-                attn_output = self._execute_sparse_flash_attention_process(
-                    ql_nope,
-                    q_pe,
-                    kv_cache,
-                    topk_indices,
-                    attn_metadata,
-                    actual_seq_lengths_query,
-                    actual_seq_lengths_key,
+            notify_kv_cache_written(self.layer_name or "")
+            with attention_transfer_window():
+                attn_output = DeviceOperator._execute_kv_quant_sparse_flash_attention_vllm(
+                    self,
+                    ql_nope=q_sfa_packed[..., : self.kv_lora_rank],
+                    q_pe=None,
+                    kv=kv_cache[0],
+                    block_table=attn_metadata.block_table,
+                    topk_indices=topk_indices,
+                    actual_seq_lengths_query=actual_seq_lengths_query,
+                    actual_seq_lengths_key=actual_seq_lengths_key,
+                    sparse_mode=3,
+                    return_lse=False,
+                    packed_query=q_sfa_packed,
                 )
-
-        if has_local_query:
+                if isinstance(attn_output, tuple):
+                    attn_output = attn_output[0]
             attn_output = self._v_up_proj(attn_output)
         else:
-            # The O-proj below still joins its PCP/TP collectives.
-            attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
+            if fused_type != PreprocessType.NATIVE:
+                self._start_o_proj_weight_gather()
+                # Keep the raw hidden states for the indexer's k path: the fused
+                # preprocess below returns new tensors and does not modify this
+                # one in place.
+                k_hidden_states = hidden_states if self.runtime_has_indexer else None
+                wait_for_kv_layer_from_connector(layer_name)
+                if self.layerwise_kv_cache_hook is not None:
+                    # The fused preprocess is the first operation that may read or
+                    # update the paged SFA and LI caches.
+                    self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
+
+                gather_pcp_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+                fused_slots = slot_mapping_sfa
+                if gather_pcp_kv:
+                    fused_slots = attn_metadata.pcp_prolog_local_slots
+                    assert fused_slots is not None and attn_metadata.pcp_prolog_global_slots is not None, (
+                        "PCP fused preprocessing requires slots prepared by the metadata builder."
+                    )
+                if fused_type == PreprocessType.PROLOG_V3:
+                    if self.pcp_enabled and not gather_pcp_kv:
+                        # Reuse the builder's local view to cache the int64 conversion across layers.
+                        fused_slots = attn_metadata.slot_mapping
+                    hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_prolog_v3(
+                        hidden_states=hidden_states,
+                        kv_cache=kv_cache,
+                        cos=cos,
+                        sin=sin,
+                        # npu_mla_prolog_v3 requires int64 cache indices; reuse
+                        # the per-step conversion so all layers of a step share
+                        # one Cast kernel (the .to() inside is a no-op on int64).
+                        slot_mapping=_int64_kv_slots(fused_slots, attn_metadata),
+                        attn_metadata=attn_metadata,
+                    )
+                else:
+                    hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_mlapo(
+                        hidden_states=hidden_states,
+                        kv_cache=kv_cache,
+                        cos=cos,
+                        sin=sin,
+                        slot_mapping=fused_slots,
+                        num_input_tokens=num_input_tokens,
+                        attn_metadata=attn_metadata,
+                    )
+                if gather_pcp_kv:
+                    self._sync_pcp_kv_cache(kv_cache, attn_metadata)
+                self._on_query_ready(ql_nope, q_pe, attn_metadata)
+                self._on_kv_cache_written(kv_cache, attn_metadata)
+            # native
+            else:
+                assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+                qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+                q_c, kv_no_split = qkv_lora.split(
+                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                    dim=-1,
+                )
+                assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+                q_c = self.q_a_layernorm(q_c)
+
+                # The prepared hidden states feed the indexer's k path (same stage
+                # as the weights path input).
+                k_hidden_states = hidden_states if self.runtime_has_indexer else None
+
+                wait_for_kv_layer_from_connector(layer_name)
+                if self.layerwise_kv_cache_hook is not None:
+                    # Q/KV projections above overlap the full-layer broadcast.
+                    # Wait before the first main or indexer cache access.
+                    self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
+
+                kv_outputs: Callable[[], tuple] | tuple
+                kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
+                # Preserve immediate non-PCP writes, including offload subclass commits.
+                kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
+                # Prioritize cache inputs before weights consumed after attention.
+                if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
+                    assert k_hidden_states is not None and indexer_attn_metadata is not None
+                    k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
+                self._start_o_proj_weight_gather()
+                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
+                if callable(kv_outputs):
+                    kv_outputs = kv_outputs()
+                k_pe, k_nope = kv_outputs[:2]
+                knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+                if self.qk_rope_head_dim:
+                    q_pe = self.rope_single(q_pe, cos, sin)
+                self._on_query_ready(ql_nope, q_pe, attn_metadata)
+
+                if self.uses_packed_sfa_main_cache:
+                    self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
+                self._on_kv_cache_written(kv_cache, attn_metadata)
+
+            # Return G to its token owners while the indexer and attention run.
+            finish_gate = project_gate() if project_gate is not None else None
+
+            # A sharded-decode PCP rank can own no request but must still write
+            # and gather KV with the other ranks.
+            has_local_query = attn_metadata.num_actual_tokens > 0
+            if self.runtime_has_indexer:
+                # One unified indexer call: k path -> cache write -> top-k
+                # selection (the selection kernel reads the freshly written
+                # cache). MTP skip_topk layers still run the k path and the write
+                # (compute_topk=False) so their cache stays up to date, then
+                # reuse the shared top-k indices. Cache layout, RoPE, parallel
+                # sequence lengths, and decode count all come from the indexer's
+                # independently built metadata.
+                assert k_hidden_states is not None
+                assert indexer_attn_metadata is not None
+                self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
+                self._before_indexer(attn_metadata)
+                topk_indices = self.indexer(
+                    hidden_states,
+                    q_c,
+                    k_hidden_states,
+                    indexer_attn_metadata,
+                    compute_topk=not self.skip_topk
+                    and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
+                )
+                # Release pending indexer receive buffers after their consumer.
+                k_hidden_states = None
+                if self.skip_topk:
+                    topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
+                elif self.use_index_cache and has_local_query:
+                    self._update_indexcache_topk_indices(topk_indices)
+            elif self.skip_topk:
+                # Static shared-index layers keep no runtime indexer cache and
+                # only reuse the shared top-k indices.
+                topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
+            else:
+                raise RuntimeError(f"skip_topk is False but indexer is None. layer_name={self.layer_name}.")
+
+            # Notify for every layer that wrote the cache, not just indexer layers:
+            # by this point all of the layer's KV (main + indexer) has been
+            # scattered - indexer layers persisted it inside indexer.forward
+            # above - so the connector can dispatch the PD pull.
+            notify_kv_cache_written(self.layer_name or "")
+
+            # Open the prefetch gate for every SFA layer. Some GLM-5.2 layers
+            # reuse cached top-k indices and have no indexer, so recording this
+            # inside the indexer's forward would leave their gate closed.
+            with attention_transfer_window():
+                if has_local_query:
+                    attn_output = self._execute_sparse_flash_attention_process(
+                        ql_nope,
+                        q_pe,
+                        kv_cache,
+                        topk_indices,
+                        attn_metadata,
+                        actual_seq_lengths_query,
+                        actual_seq_lengths_key,
+                    )
+
+            if has_local_query:
+                attn_output = self._v_up_proj(attn_output)
+            else:
+                # The O-proj below still joins its PCP/TP collectives.
+                attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
+        dst = output[:num_input_tokens]
+        mega_post_gate_op = getattr(getattr(torch.ops, "_C_ascend", None), "mega_post_sfa_gate", None)
+        o_custom_op = getattr(self.o_proj, "custom_op", None)
+        if (
+            gate_hidden_states is not None
+            and finish_gate is not None
+            and hasattr(finish_gate, "raw")
+            and o_capacity is not None
+            and isinstance(o_custom_op, OProjRowParallelOp)
+            and o_custom_op.input_is_parallel
+            and mega_post_gate_op is not None
+            and attn_output.dtype == torch.bfloat16
+            and attn_output.device.type == "npu"
+            and attn_output.shape[0] <= o_capacity
+        ):
+            gate_raw, gate_cap, gate_tp = finish_gate.raw()
+            chunk_size = o_custom_op.input_size_per_partition
+            if (
+                gate_tp == o_custom_op.tp_size
+                and gate_raw.dtype == torch.bfloat16
+                and attn_output.shape[1] == gate_tp * chunk_size
+                and gate_cap >= attn_output.shape[0]
+            ):
+                send_buf = mega_post_gate_op(
+                    attn_output.contiguous(),
+                    gate_raw.contiguous(),
+                    attn_output.shape[0],
+                    gate_tp,
+                    chunk_size,
+                    gate_cap,
+                    o_capacity,
+                )
+                direct_out = dst if (o_capacity == dst.shape[0] and dst.is_contiguous()) else None
+                o_out = o_custom_op.apply_from_send_buf(send_buf, o_capacity, out=direct_out)[0]
+                if direct_out is None or o_out.data_ptr() != dst.data_ptr():
+                    dst.copy_(o_out[: dst.shape[0]])
+                maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+                return output
+            # Fallback if shapes disagree: restore gate from raw_received without re-waiting
+            gate_chunk = gate_raw.numel() // (gate_tp * gate_cap)
+            gate = (
+                gate_raw.view(gate_tp, gate_cap, gate_chunk)
+                .transpose(0, 1)
+                .reshape(gate_cap, -1)[: attn_output.shape[0]]
+                .contiguous()
+            )
+            flash_attention_gate(attn_output, gate)
+            self._project_finegrained_o(attn_output, dst, o_capacity)
+            maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+            return output
         if gate_hidden_states is not None:
             assert self.g_proj is not None
             if finish_gate is not None:
                 gate = finish_gate().flatten(1)[: attn_output.shape[0]]
             else:
-                gate = self.g_proj(gate_hidden_states.contiguous())[0]
+                g_kn_nz = getattr(self.g_proj, "_kn_nz_weight", None)
+                if g_kn_nz is not None and getattr(self.g_proj, "bias", None) is None:
+                    gate = torch.matmul(gate_hidden_states.contiguous(), g_kn_nz)
+                else:
+                    gate = self.g_proj(gate_hidden_states.contiguous())[0]
             flash_attention_gate(attn_output, gate)
-        dst = output[:num_input_tokens]
         if o_capacity is not None:
             self._project_finegrained_o(attn_output, dst, o_capacity)
         elif not (

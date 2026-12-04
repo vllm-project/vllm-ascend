@@ -85,7 +85,11 @@ def runtime(monkeypatch):
         scope,
     )
     model = SimpleNamespace(
-        head_dim=128, _fused_bfg_output_sizes=(12, 1536, 1536), uses_mixed_projection=True, use_recoverssm=False
+        _mega_kda_op=None,
+        head_dim=128,
+        _fused_bfg_output_sizes=(12, 1536, 1536),
+        uses_mixed_projection=True,
+        use_recoverssm=False,
     )
     model._postprocess_bfg = lambda packed: scope["_postprocess_bfg"](model, packed)
     scope["recurrent_kda"] = lambda q, k, v, gate, *args, **kwargs: (gate, None)

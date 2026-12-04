@@ -193,11 +193,15 @@ def prepare_ascend_kernel_block_sizes(
         strides = _group_tensor_strides(kv_cache_config, group.layer_names)
         block_outermost_packed = any(0 < layer_stride < block_stride for layer_stride, block_stride in strides)
         aliases_layers = any(layer_stride == 0 and block_stride > 0 for layer_stride, block_stride in strides)
+        hisparse_single_draft = (
+            getattr(kv_cache_config, "hisparse_host_num_blocks", None) is not None
+            and len(group.layer_names) == 1
+            and bool(getattr(spec, "is_draft", False))
+        )
         if (
             isinstance(spec, AttentionSpec)
             and spec.has_layer_views
-            and aliases_layers
-            and not block_outermost_packed
+            and ((aliases_layers and not block_outermost_packed) or hisparse_single_draft)
             and kernel_block_size == manager_block_size
             and group_id < len(attn_groups)
             and attn_groups[group_id]

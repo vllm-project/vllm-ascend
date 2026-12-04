@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
+import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -31,6 +32,84 @@ share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for
 _ACL_HOST_REGISTER_MAPPED = 0
 _ACL_HAC_AIV = 3
 _LEGACY_MEMFABRIC_POOL = Lock()
+_MPOL_INTERLEAVE = 3
+_MPOL_MF_MOVE = 2
+
+
+def _resolve_physical_device_id(logical_device: int) -> int:
+    """Resolve physical Ascend NPU ID when ASCEND_RT_VISIBLE_DEVICES remaps logical IDs."""
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if visible:
+        parts = [p.strip() for p in visible.split(",") if p.strip()]
+        if 0 <= logical_device < len(parts):
+            try:
+                return int(parts[logical_device])
+            except ValueError:
+                pass
+    return logical_device
+
+
+def _allocate_numa_interleaved_mmap(allocated_bytes: int, logical_device: int) -> tuple[mmap.mmap, torch.Tensor] | None:
+    """Allocate anonymous page-aligned mmap interleaved across the local CPU socket's 2 NUMA nodes.
+
+    On 2-socket 4-NUMA Kunpeng 950 hosts (physical NPUs 0-3 -> NUMA {0,1}, physical NPUs 4-7 ->
+    NUMA {2,3}), calling mbind(MPOL_INTERLEAVE) on an anonymous mmap BEFORE touching pages
+    splits pages 50/50 across the socket's two NUMA nodes (unlike PTA's /dev/davinci_manager VMA,
+    where mbind fails). Returns None on unsupported topologies/platforms to fall back cleanly.
+    """
+    if allocated_bytes <= 0 or allocated_bytes % mmap.PAGESIZE != 0:
+        return None
+    try:
+        with open("/sys/devices/system/node/online", encoding="utf-8") as f:
+            online = f.read().strip()
+    except OSError:
+        return None
+    if online != "0-3":
+        return None
+
+    phys_dev = _resolve_physical_device_id(logical_device)
+    # On 2-socket 4-NUMA Kunpeng 950 A5 hosts, NPUs 2,3,4,5 sit on Socket 0
+    # (NUMA {0,1} = 0b0011) and NPUs 0,1,6,7 sit on Socket 1 (NUMA {2,3} = 0b1100).
+    nodemask = ctypes.c_ulong(0b0011 if phys_dev in (2, 3, 4, 5) else 0b1100)
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1")
+        libnuma.mbind.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.c_ulong,
+            ctypes.c_uint,
+        ]
+        libnuma.mbind.restype = ctypes.c_long
+    except OSError:
+        return None
+
+    mm = mmap.mmap(
+        -1,
+        allocated_bytes,
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+    )
+    buf = (ctypes.c_uint8 * allocated_bytes).from_buffer(mm)
+    host_addr = ctypes.addressof(buf)
+    rc = libnuma.mbind(
+        ctypes.c_void_p(host_addr),
+        ctypes.c_ulong(allocated_bytes),
+        ctypes.c_int(_MPOL_INTERLEAVE),
+        ctypes.byref(nodemask),
+        ctypes.c_ulong(64),
+        ctypes.c_uint(_MPOL_MF_MOVE),
+    )
+    del buf
+    if rc != 0:
+        mm.close()
+        return None
+
+    # Fault one byte per OS page while MPOL_INTERLEAVE is active so kernel places pages 50/50.
+    raw = torch.frombuffer(mm, dtype=torch.uint8)
+    raw[:: mmap.PAGESIZE] = 0
+    return mm, raw
 
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
@@ -177,6 +256,7 @@ class MappedHostTensor:
         self.closed = False
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
+        self._numa_mmap: mmap.mmap | None = None
         if memfabric_device_ptr is not None:
             # MemFabric provides AIV host-memory mapping on older HDK releases such as 25.5.1.
             # Reuse the device address from the MemFabric arena's existing mapping.
@@ -236,6 +316,11 @@ class MappedHostTensor:
             status = self._lib.aclrtHostUnregister(self.host_address)
             if status:
                 raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
+        if self._numa_mmap is not None:
+            # Release tensor view before closing backing mmap.
+            self.tensor = torch.empty(0, dtype=torch.uint8)
+            self._numa_mmap.close()
+            self._numa_mmap = None
         self.closed = True
 
 
@@ -280,11 +365,22 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
             mapping = MappedHostTensor(raw, memfabric_device_ptr=device_ptr)
             mapping._memfabric_cleanup = cleanup.pop_all()
     else:
-        # Align a view of PTA's pinned allocation without creating a second pool.
-        owner = torch.empty(allocated_bytes + mmap.PAGESIZE - 1, dtype=torch.uint8, pin_memory=True)
-        offset = (-owner.data_ptr()) % mmap.PAGESIZE
-        raw = owner[offset : offset + allocated_bytes]
-        mapping = MappedHostTensor(raw)
+        numa_alloc = _allocate_numa_interleaved_mmap(allocated_bytes, torch.npu.current_device())
+        if numa_alloc is not None:
+            mm, raw = numa_alloc
+            try:
+                mapping = MappedHostTensor(raw)
+                mapping._numa_mmap = mm
+            except Exception:
+                del raw
+                mm.close()
+                raise
+        else:
+            # Align a view of PTA's pinned allocation without creating a second pool.
+            owner = torch.empty(allocated_bytes + mmap.PAGESIZE - 1, dtype=torch.uint8, pin_memory=True)
+            offset = (-owner.data_ptr()) % mmap.PAGESIZE
+            raw = owner[offset : offset + allocated_bytes]
+            mapping = MappedHostTensor(raw)
     tensor = raw[:nbytes].view(dtype).view(shape)
     # Both aliases retain the pinned allocation. Runtime owns the registration
     # through this base tensor until its explicit, drained shutdown.

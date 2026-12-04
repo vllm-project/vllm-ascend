@@ -54,6 +54,12 @@ from vllm_ascend.distributed.parallel_state import (
     get_otp_group,
     get_shared_expert_tp_group,
 )
+from vllm_ascend.ops.oproj_pipeline import maybe_run_oproj_pipelined
+from vllm_ascend.ops.ub_reduce_scatter import (
+    ensure_ub_rs_context,
+    maybe_ub_reduce_scatter,
+    maybe_ub_reduce_scatter_into,
+)
 from vllm_ascend.utils import (
     mlp_tp_enable,
     oproj_tp_enable,
@@ -329,6 +335,7 @@ class MLPColumnParallelOp(CustomColumnParallelOp):
 class MLPRowParallelOp(CustomRowParallelOp):
     def __init__(self, layer):
         super().__init__(layer)
+        ensure_ub_rs_context(self.comm_group)
 
     @property
     def comm_group(self):
@@ -340,7 +347,9 @@ class MLPRowParallelOp(CustomRowParallelOp):
         assert self.quant_method is not None
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.layer.bias
         output_parallel = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
-        output = self.comm_group.reduce_scatter(output_parallel, 0)
+        output = maybe_ub_reduce_scatter(self.comm_group, output_parallel, dim=0)
+        if output is None:
+            output = self.comm_group.reduce_scatter(output_parallel, 0)
 
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
@@ -382,6 +391,11 @@ class DSV4OProjRowParallelOp(CustomRowParallelOp):
 class OProjRowParallelOp(CustomRowParallelOp):
     def __init__(self, layer):
         super().__init__(layer)
+        ensure_ub_rs_context(self.comm_group)
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            from vllm_ascend.utils import oproj_comm_overlap_stream
+
+            oproj_comm_overlap_stream()
 
     @property
     def comm_group(self):
@@ -396,27 +410,56 @@ class OProjRowParallelOp(CustomRowParallelOp):
         # Prepare tensors for all-to-all communication
         local_batch_size = input_parallel.size(0)
         chunk_size = self.input_size_per_partition
-        total_batch_size = local_batch_size * self.tp_size
+        local_batch_size * self.tp_size
 
         # Reshape tensor for efficient cross-device transfer:
         # [batch, dim] -> [tp_size, batch, chunk] -> flattened
         send_buf = input_parallel.reshape(-1, self.tp_size, chunk_size).transpose(0, 1).contiguous().view(-1)
 
-        # Create receive buffer
-        recv_buf = torch.empty(total_batch_size * chunk_size, dtype=input_parallel.dtype, device=input_parallel.device)
-
         # Perform all-to-all communication
+        return self.apply_from_send_buf(send_buf, local_batch_size)
+
+    def apply_from_send_buf(
+        self,
+        send_buf: torch.Tensor,
+        local_batch_size: int,
+        out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, Parameter | None]:
+        chunk_size = self.input_size_per_partition
+        total_batch_size = local_batch_size * self.tp_size
+        recv_buf = torch.empty(total_batch_size * chunk_size, dtype=send_buf.dtype, device=send_buf.device)
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
         input_parallel = recv_buf.view(total_batch_size, chunk_size)
 
         # Only fuse bias add for rank 0 to avoid duplicate bias addition in TP>1
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         assert self.quant_method is not None
-        output_parallel = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
+        output = maybe_run_oproj_pipelined(self, input_parallel, bias_, out=out)
+        if output is None:
+            output_parallel = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
 
-        # otp-specific: Combine partial results across devices
-        output = self.comm_group.reduce_scatter(output_parallel, dim=0)
-        output = output.view(input_.shape[0], self.layer.output_size)
+            # otp-specific: Combine partial results across devices
+            can_write_out = (
+                out is not None
+                and out.shape == (local_batch_size, self.layer.output_size)
+                and out.dtype == output_parallel.dtype
+                and out.device == output_parallel.device
+                and out.is_contiguous()
+            )
+            if can_write_out:
+                assert out is not None
+                if maybe_ub_reduce_scatter_into(self.comm_group, output_parallel, out, out_col_off=0):
+                    output = out
+                elif getattr(self.comm_group, "device_group", None) is not None:
+                    dist.reduce_scatter_tensor(out, output_parallel, group=self.comm_group.device_group)
+                    output = out
+                else:
+                    output = self.comm_group.reduce_scatter(output_parallel, dim=0)
+            else:
+                output = maybe_ub_reduce_scatter(self.comm_group, output_parallel, dim=0)
+                if output is None:
+                    output = self.comm_group.reduce_scatter(output_parallel, dim=0)
+        output = output.view(local_batch_size, self.layer.output_size)
 
         # Handle bias return based on configuration
         output_bias = self.bias if self.skip_bias_add else None

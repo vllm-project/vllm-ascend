@@ -154,6 +154,7 @@ def test_nope_unpacks_projection_before_splitting_and_preserves_indexer_weight(s
     impl.q_lora_rank = 3
     impl._quant_type = state.scope["AscendW8A8DynamicLinearMethod"]
     impl._nope_native_indexer_query = True
+    impl._prepare_mega_pre_dsa_optc = Mock()
     impl.is_kv_consumer = is_kv_consumer
     impl.rl_weight_update_enabled = False
     del impl._prolog_v3_op

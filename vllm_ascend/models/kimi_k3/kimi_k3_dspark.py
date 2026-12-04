@@ -7,16 +7,18 @@ from copy import copy
 from dataclasses import replace
 
 import torch
+import torch_npu
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -40,6 +42,7 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
     store_mla_draft_context_kv,
@@ -47,6 +50,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import (
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ensure_nd_weight
 
 
 def _uses_causal_draft_attention(config) -> bool:
@@ -217,6 +221,98 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
             prefix=maybe_prefix(prefix, "markov_head"),
         )
 
+    @torch.no_grad()
+    def _prepare_context_kv_prolog(self) -> None:
+        """Pack all draft layers' KV-only projections into a single BF16 KN_NZ weight + stacked gamma."""
+        self._ctx_kv_prolog_ready = False
+        num_layers = len(self.layers)
+        if (
+            not is_950()
+            or not (1 <= num_layers <= 5)
+            or not hasattr(getattr(torch.ops, "_C_ascend", None), "kv_rmsnorm_rope_cache_write")
+        ):
+            return
+        w_slices: list[torch.Tensor] = []
+        gammas: list[torch.Tensor] = []
+        eps_val: float | None = None
+        for layer in self.layers:
+            attn = layer.self_attn
+            proj = getattr(attn, "fused_qkv_a_proj", None)
+            ln = getattr(attn.impl, "kv_a_layernorm", None)
+            if (
+                proj is None
+                or ln is None
+                or not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod)
+                or getattr(proj, "bias", None) is not None
+                or proj.weight.is_meta
+                or proj.weight.data.ndim != 2
+                or proj.weight.data.dtype != torch.bfloat16
+                or proj.weight.data.device.type != "npu"
+                or attn.q_lora_rank is None
+                or attn.impl.kv_lora_rank != 512
+                or attn.impl.qk_rope_head_dim != 64
+                or ln.weight.data.dtype != torch.bfloat16
+                or ln.weight.data.shape != (512,)
+            ):
+                return
+            w_raw = proj.weight.data
+            w_nd = (
+                torch_npu.npu_format_cast(w_raw.t(), ACL_FORMAT_FRACTAL_ND).t()
+                if w_raw.ndim == 2 and not w_raw.is_contiguous() and w_raw.stride(0) == 1
+                else torch_npu.npu_format_cast(w_raw, ACL_FORMAT_FRACTAL_ND)
+            )
+            if w_nd.shape[0] != attn.q_lora_rank + 576:
+                return
+            w_slices.append(w_nd[attn.q_lora_rank :, :].t().contiguous())
+            gammas.append(ln.weight.data.contiguous())
+            layer_eps = float(getattr(ln, "variance_epsilon", getattr(ln, "eps", 1e-6)))
+            if eps_val is None:
+                eps_val = layer_eps
+            elif abs(eps_val - layer_eps) > 1e-9:
+                return
+
+        w_5l_kn_nz = torch_npu.npu_format_cast(torch.cat(w_slices, dim=1).contiguous(), ACL_FORMAT_FRACTAL_NZ)
+        gamma_5l = torch.stack(gammas, dim=0).contiguous()
+        if hasattr(self, "_ctx_kv_w_kn_nz") and self._ctx_kv_w_kn_nz.shape == w_5l_kn_nz.shape:
+            self._ctx_kv_w_kn_nz.copy_(w_5l_kn_nz)
+            self._ctx_kv_gamma.copy_(gamma_5l)
+        else:
+            self._ctx_kv_w_kn_nz = w_5l_kn_nz
+            self._ctx_kv_gamma = gamma_5l
+        self._ctx_kv_eps = eps_val if eps_val is not None else 1e-6
+        self._ctx_kv_prolog_ready = True
+
+    @torch.no_grad()
+    def _prepare_markov_w2_kn_nz(self) -> None:
+        """Cache lossless BF16 KN_NZ weight for replicated DSparkMarkovHead.markov_w2."""
+        self._markov_w2_kn_nz_ready = False
+        if not is_950():
+            return
+        head = getattr(self, "markov_head", None)
+        w2 = getattr(head, "markov_w2", None)
+        if w2 is None or getattr(w2, "bias", None) is not None:
+            return
+        w_param = getattr(w2, "weight", None)
+        if (
+            w_param is None
+            or w_param.is_meta
+            or w_param.data.ndim != 2
+            or w_param.data.dtype != torch.bfloat16
+            or w_param.data.device.type != "npu"
+            or getattr(w2, "tp_size", 1) != 1
+        ):
+            return
+        qm = getattr(w2, "quant_method", None)
+        if qm is not None and not isinstance(qm, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)):
+            return
+        w_nd = ensure_nd_weight(w_param.data)
+        w_kn_nz = torch_npu.npu_format_cast(w_nd.t().contiguous(), ACL_FORMAT_FRACTAL_NZ)
+        if hasattr(self, "_markov_w2_kn_nz") and self._markov_w2_kn_nz.shape == w_kn_nz.shape:
+            self._markov_w2_kn_nz.copy_(w_kn_nz)
+        else:
+            self._markov_w2_kn_nz = w_kn_nz
+        self._markov_w2_kn_nz_ready = True
+
     @torch.inference_mode()
     def precompute_and_store_context_kv(
         self,
@@ -229,6 +325,106 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
+        if not hasattr(self, "_ctx_kv_prolog_ready"):
+            self._prepare_context_kv_prolog()
+
+        # Fast fused KV-only prolog: 1x BF16 KN_NZ GEMM [T, 7168]@[7168, L*576] + 1x KvRmsNormRopeCacheWrite
+        if (
+            getattr(self, "_ctx_kv_prolog_ready", False)
+            and context_states.dtype == torch.bfloat16
+            and context_states.dim() == 2
+            and context_slot_mapping is not None
+        ):
+            num_layers = len(self.layers)
+            shared_slots: torch.Tensor | None = None
+            if isinstance(context_slot_mapping, torch.Tensor):
+                shared_slots = context_slot_mapping
+            elif (
+                isinstance(context_slot_mapping, (list, tuple))
+                and len(context_slot_mapping) == num_layers
+                and context_slot_mapping[0] is not None
+                and all(
+                    s is not None
+                    and (
+                        s is context_slot_mapping[0]
+                        or (
+                            s.data_ptr() == context_slot_mapping[0].data_ptr()
+                            and s.shape == context_slot_mapping[0].shape
+                            and s.stride() == context_slot_mapping[0].stride()
+                            and s.dtype == context_slot_mapping[0].dtype
+                        )
+                    )
+                    for s in context_slot_mapping
+                )
+            ):
+                shared_slots = context_slot_mapping[0]
+            if shared_slots is not None and shared_slots.dim() == 1 and shared_slots.numel() == context_states.shape[0]:
+                raw_caches = [layer.self_attn.kv_cache for layer in self.layers]
+                all_fp8_nz = all(
+                    isinstance(c, torch.Tensor)
+                    and c.dtype == torch.float8_e4m3fn
+                    and c.dim() == 5
+                    and c.shape[1:] == (1, 18, 128, 32)
+                    and c.shape[0] == raw_caches[0].shape[0]
+                    and c.stride(0) == raw_caches[0].stride(0)
+                    for c in raw_caches
+                )
+                all_bf16 = (not all_fp8_nz) and all(
+                    isinstance(c, torch.Tensor)
+                    and c.dtype == torch.bfloat16
+                    and c.dim() == 4
+                    and c.shape[1:] == (128, 1, 576)
+                    and c.shape[0] == raw_caches[0].shape[0]
+                    and c.stride(0) == raw_caches[0].stride(0)
+                    for c in raw_caches
+                )
+                if all_fp8_nz or all_bf16:
+                    inv_faks = (
+                        [
+                            getattr(layer.self_attn.impl, "_quant_flashmla_inv_fak_descale", None)
+                            for layer in self.layers
+                        ]
+                        if all_fp8_nz
+                        else [1.0] * num_layers
+                    )
+                    if all(v is not None for v in inv_faks):
+                        num_tokens = context_states.shape[0]
+                        kv_raw = torch.matmul(context_states, self._ctx_kv_w_kn_nz).view(num_tokens, num_layers, 576)
+                        cos_2d = cos.reshape(num_tokens, 64).to(torch.bfloat16).contiguous()
+                        sin_2d = sin.reshape(num_tokens, 64).to(torch.bfloat16).contiguous()
+                        slots_c = shared_slots.contiguous()
+                        kv_write_op = torch.ops._C_ascend.kv_rmsnorm_rope_cache_write
+                        if all(abs(float(v) - float(inv_faks[0])) <= 1e-7 for v in inv_faks):
+                            kv_write_op(
+                                kv_raw,
+                                self._ctx_kv_gamma,
+                                cos_2d,
+                                sin_2d,
+                                slots_c,
+                                raw_caches,
+                                self._ctx_kv_eps,
+                                all_fp8_nz,
+                                True,
+                                float(inv_faks[0]),
+                                1.0,
+                            )
+                        else:
+                            for l_idx in range(num_layers):
+                                kv_write_op(
+                                    kv_raw[:, l_idx : l_idx + 1, :].contiguous(),
+                                    self._ctx_kv_gamma[l_idx : l_idx + 1],
+                                    cos_2d,
+                                    sin_2d,
+                                    slots_c,
+                                    [raw_caches[l_idx]],
+                                    self._ctx_kv_eps,
+                                    all_fp8_nz,
+                                    True,
+                                    float(inv_faks[l_idx]),
+                                    1.0,
+                                )
+                        return
+
         store_mla_draft_context_kv(self.layers, context_states, cos, sin, context_slot_mapping)
 
     def forward(
@@ -278,6 +474,98 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.context_proj, vllm_config)
+        self.model._prepare_context_kv_prolog()
+        self.model._prepare_markov_w2_kn_nz()
+
+    def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
+        if (
+            getattr(self.model, "_markov_w2_kn_nz_ready", False)
+            and markov_embed.dtype == torch.bfloat16
+            and markov_embed.device.type == "npu"
+            and getattr(self.logits_processor, "scale", 1.0) == 1.0
+            and getattr(self.logits_processor, "soft_cap", None) is None
+        ):
+            return torch.matmul(markov_embed, self.model._markov_w2_kn_nz)
+        return super().markov_bias(markov_embed)
+
+    def sample_markov_chain(
+        self,
+        speculator,
+        base_logits: torch.Tensor,
+        prev: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        out_tokens: torch.Tensor,
+        *,
+        prev_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Fused AscendC greedy Markov tail (Add + ArgMax + Store + Embedding).
+
+        Eliminates 42 per-step kernels (Add/Ne/TensorMove/MaskedFill/ArgMaxV2/
+        Copy/Embedding x7) when greedy drafting without confidence head or d2t
+        remapping. Returns None to fall back to upstream for probabilistic
+        sampling, reduced draft vocab, or confidence-head runs.
+        """
+        fused_op = getattr(getattr(torch.ops, "_C_ascend", None), "fused_add_argmax_store_embed", None)
+        if (
+            fused_op is None
+            or not is_950()
+            or getattr(speculator, "draft_logits", None) is not None
+            or getattr(speculator, "use_confidence_head", False)
+            or getattr(speculator, "acceptance_estimator", None) is not None
+            or getattr(self, "has_recurrent_markov_head", False)
+            or getattr(self, "draft_id_to_target_id", None) is not None
+            or hasattr(self, "apply_output_logit_transform")
+            or base_logits.ndim != 3
+            or base_logits.dtype != torch.bfloat16
+            or base_logits.device.type != "npu"
+            or out_tokens.ndim != 2
+            or out_tokens.dtype != torch.int64
+            or not out_tokens.is_contiguous()
+        ):
+            return None
+        num_rows, n_spec, vocab_size = base_logits.shape
+        emb_table = self.model.markov_head.markov_w1.weight
+        if (
+            not (1 <= num_rows <= 64)
+            or vocab_size <= 0
+            or (vocab_size % 16) != 0
+            or out_tokens.shape != (num_rows, n_spec)
+            or emb_table.dtype != torch.bfloat16
+            or not emb_table.is_contiguous()
+            or (emb_table.shape[1] % 16) != 0
+        ):
+            return None
+
+        if prev_indices is not None:
+            prev = prev[prev_indices]
+        markov_embed = self.markov_embed(prev)
+        next_embed = torch.empty_like(markov_embed) if n_spec > 1 else None
+        emb_tensor = emb_table.detach()
+        out_stride = int(out_tokens.stride(0))
+        ws_val = torch.empty((64 * 8,), dtype=torch.float32, device=base_logits.device)
+        ws_idx = torch.empty((64 * 8,), dtype=torch.int32, device=base_logits.device)
+        for i in range(n_spec):
+            bias = self.markov_bias(markov_embed)
+            if bias.dtype != torch.bfloat16:
+                bias = bias.to(torch.bfloat16)
+            has_next = i + 1 < n_spec
+            fused_op(
+                base_logits[:, i],
+                bias,
+                out_tokens,
+                i,
+                out_stride,
+                emb_tensor if has_next else None,
+                next_embed if has_next else None,
+                ws_val,
+                ws_idx,
+            )
+            if has_next:
+                markov_embed = next_embed
+        # Non-None sentinel signals completion to DSparkSpeculator._sample_markov_chain
+        # (_confidence immediately returns None when not use_confidence_head).
+        return base_logits.new_empty((0,))
 
     def configure_target_aux_hidden_capture(self, target_model: nn.Module) -> None:
         """Select the raw-prefix-sum inputs required by this MLA checkpoint."""

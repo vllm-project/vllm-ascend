@@ -61,7 +61,16 @@ def build_sfa_dcp_compact_kv_metadata(
         shape = (dcp_block_table.shape[0], columns.numel())
         return valid_block_ids, dcp_block_table.new_zeros(shape, dtype=torch.int32)
     local_blocks = dcp_block_table.contiguous()
-    compact_blocks = torch.searchsorted(valid_block_ids, local_blocks)
+    aiv_ss_op = getattr(getattr(torch.ops, "_C_ascend", None), "aiv_searchsorted", None)
+    if (
+        aiv_ss_op is not None
+        and local_blocks.device.type == "npu"
+        and valid_block_ids.dtype == local_blocks.dtype
+        and local_blocks.dtype in (torch.int32, torch.int64)
+    ):
+        compact_blocks = aiv_ss_op(valid_block_ids.contiguous(), local_blocks, False)
+    else:
+        compact_blocks = torch.searchsorted(valid_block_ids, local_blocks)
     # Unused local columns can retain IDs excluded by the global block counts.
     # Clamp before looking up membership: searchsorted can return num_blocks,
     # or an in-range insertion point for an ID absent from the dictionary.
@@ -176,9 +185,41 @@ def build_sfa_dcp_replicated_slot_mapping(
     num_reqs = common_attn_metadata.num_reqs
     num_input_tokens = common_attn_metadata.num_input_tokens
     num_actual_tokens = min(common_attn_metadata.num_actual_tokens, num_input_tokens)
-    slot_mapping_output.fill_(-1)
     if num_reqs == 0 or num_actual_tokens == 0:
+        slot_mapping_output.fill_(-1)
         return slot_mapping_output
+
+    fused_slot_op = getattr(getattr(torch.ops, "_C_ascend", None), "fused_dcp_slot_mapping", None)
+    if (
+        fused_slot_op is not None
+        and slot_mapping_output.device.type == "npu"
+        and slot_mapping_output.dtype == torch.int32
+        and slot_mapping_output.is_contiguous()
+        and block_table_replicated_view.dtype == torch.int32
+        and num_reqs <= 512
+        and num_input_tokens <= 2048
+    ):
+        if slot_mapping_output.numel() > num_input_tokens:
+            slot_mapping_output[num_input_tokens:].fill_(-1)
+        qsl_i32 = common_attn_metadata.query_start_loc[: num_reqs + 1].to(device=device, dtype=torch.int32).contiguous()
+        pos_i32 = common_attn_metadata.positions[:num_input_tokens].to(device=device, dtype=torch.int32).contiguous()
+        fused_slot_op(
+            qsl_i32,
+            pos_i32,
+            block_table_replicated_view.contiguous(),
+            slot_mapping_output[:num_input_tokens],
+            None,
+            None,
+            None,
+            num_reqs,
+            num_actual_tokens,
+            replicated_view_block_size,
+            1,
+            0,
+        )
+        return slot_mapping_output
+
+    slot_mapping_output.fill_(-1)
 
     # Padded input capacity can exceed the device-side query total.
     # repeat_interleave with a fixed output_size can leave invalid request

@@ -1,0 +1,20 @@
+pr: 24470
+entries:
+  - category: feature
+    text: >-
+      Kimi K3.1 disaggregated decode workers on Ascend 950 can opt into
+      MegaKDA for eligible ReplaySSM configurations or TileLang MegaDSA for
+      eligible unsharded decode layers.
+    hardware: [A5]
+  - category: performance
+    text: >-
+      Kimi DSpark C8 decode on Ascend 950 can write eligible FP8 KV cache
+      pages directly in NZ layout and reuse the packed query from PROLOG.
+    model: kimi-dspark
+    hardware: [A5]
+  - category: feature
+    text: >-
+      Kimi K3.1 Pro and DSpark can use HiSparse host offload on Ascend 950
+      with a shared device cache slab for sparse attention, draft MLA,
+      and KDA state.
+    hardware: [A5]

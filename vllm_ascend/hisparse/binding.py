@@ -9,10 +9,21 @@ from typing import Any
 
 import torch
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
-from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AlignedKVCacheTensor,
+    AscendSFAIndexerCacheSpec,
+    supports_local_quant_flashmla_nz,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
@@ -26,6 +37,7 @@ else:
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
+_INDEXER_C8_KERNEL_BLOCK_SIZE = 128
 
 
 def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> list[AlignedKVCacheTensor]:
@@ -80,6 +92,8 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
+    _bind_mamba_views(prepared_caches, kv_cache_config)
+    _bind_draft_mla_views(prepared_caches, kv_cache_config, forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size
@@ -107,11 +121,17 @@ def align_hisparse_indexer_specs(
             _validate_indexer_spec(spec)
             if spec.cache_sparse_li_c8:
                 # K and scale occupy separate contiguous regions within each
-                # page. Reserve both before Core computes the layer stride.
+                # 128-token page. Align the slab stride to a whole dense page
+                # (16,896 B for K128 FP8+FP32) so multi-page manager blocks
+                # (e.g. pages_per_block=16 on Kimi K3.1) address every sub-page
+                # at a uniform stride across the shared device slab.
                 updates["page_size_padded"] = max(spec.page_size_bytes, spec.page_size_padded or 0)
-                alignment = math.lcm(alignment, spec.head_size, torch.float32.itemsize)
+                alignment = math.lcm(alignment, spec.page_size_bytes)
             else:
                 alignment = math.lcm(alignment, spec.page_size_bytes)
+        elif isinstance(spec, MambaSpec):
+            # Triton KDA state-copy kernels require 16-byte aligned rows.
+            alignment = math.lcm(alignment, 16)
         elif packed_row_bytes is not None and isinstance(spec, _SYNTHETIC_PAGE_SPECS):
             # Core derives these synthetic specs without the source row alignment.
             # Declare it before shared-slab sizing, never round runtime addresses.
@@ -169,49 +189,82 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
             and spec.scale_dim == 1
             and spec.num_kv_heads == 1
             and spec.head_size == 128
-            and spec.block_size == 128
+            and spec.block_size >= _INDEXER_C8_KERNEL_BLOCK_SIZE
+            and spec.block_size % _INDEXER_C8_KERNEL_BLOCK_SIZE == 0
             and spec.sfa_dcp_replicated_indexer_size == 1
         ):
-            raise ValueError("HiSparse indexer C8 requires INT8/FP16 or E4M3FN/FP32 K128, block128.")
+            raise ValueError(
+                "HiSparse indexer C8 requires INT8/FP16 or E4M3FN/FP32 K128, block_size a multiple of 128."
+            )
     elif spec.scale_dim:
         raise ValueError("HiSparse indexer scales require an explicit supported quantization format.")
 
 
-def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpec):
-    """Alias the current Core allocation; retain no additional storage owner."""
+def _quantized_indexer_views(
+    cache: torch.Tensor, spec: AscendSFAIndexerCacheSpec
+) -> tuple[tuple[torch.Tensor, torch.Tensor], int, int]:
+    """Alias the current Core allocation; retain no additional storage owner.
+
+    Returns ``((key, scale), block_stride_pages, pages_per_block)``.
+    When ``spec.block_size == 128`` (single-page blocks), ``block_stride_pages == 1``
+    and ``pages_per_block == 1`` match the original direct-page addressing.
+    When ``spec.block_size == 128 * pages_per_block`` (multi-page blocks packed
+    inside a larger shared slab, e.g. Kimi K3.1 hybrid KDA), every 128-token
+    sub-page ``(b, j)`` sits at dense page index ``b * block_stride_pages + j``
+    with uniform page stride ``16,896 B``.
+    """
     pages, heads, block, row_bytes = cache.shape
     stride = cache.stride(0)
     width = spec.head_size
-    key_bytes = block * heads * width
+    kernel_block = _INDEXER_C8_KERNEL_BLOCK_SIZE
+    pages_per_block, remainder = divmod(block, kernel_block)
+    key_bytes = kernel_block * heads * width
     scale_size = spec.scale_dtype.itemsize
-    scale_bytes = block * heads * scale_size
+    scale_bytes = kernel_block * heads * scale_size
+    page_bytes = key_bytes + scale_bytes
     offset = cache.storage_offset()
     # Core's view covers all bytes reserved for each token. The Indexer
-    # kernels use a page with contiguous K followed by contiguous scales.
+    # kernels use a 128-token page with contiguous K followed by contiguous scales.
     if (
         cache.dtype != spec.dtype
+        or remainder != 0
+        or pages_per_block <= 0
         or (heads, block, row_bytes) != (1, spec.block_size, spec.state_content_size_bytes)
         or cache.stride()[2:] != (row_bytes, 1)
         or pages <= 0
-        or stride < key_bytes + scale_bytes
+        or stride < pages_per_block * page_bytes
         or stride % width
         or (offset + key_bytes) % scale_size
         or stride % scale_size
-        or offset + (pages - 1) * stride + key_bytes + scale_bytes > cache.untyped_storage().nbytes()
+        or offset + (pages - 1) * stride + pages_per_block * page_bytes > cache.untyped_storage().nbytes()
     ):
         raise ValueError("Invalid HiSparse C8 indexer K/scale page geometry.")
-    key = torch.as_strided(cache, (pages, block, heads, width), (stride, width, width, 1))
-    # Reinterpret only a zero-length contiguous alias before constructing the
-    # scale view; dtype conversion of a strided tensor would impose unrelated
-    # constraints on its last axis. Offsets below are absolute storage offsets.
+
     raw = torch.as_strided(cache, (0,), (1,), storage_offset=0).view(spec.scale_dtype)
+    if pages_per_block == 1:
+        key = torch.as_strided(cache, (pages, kernel_block, heads, width), (stride, width, width, 1))
+        scale = torch.as_strided(
+            raw,
+            (pages, kernel_block, heads, 1),
+            (stride // scale_size, 1, 1, 1),
+            storage_offset=(offset + key_bytes) // scale_size,
+        )
+        return (key, scale), 1, 1
+
+    if stride % page_bytes:
+        raise ValueError(
+            f"Multi-page HiSparse C8 indexer requires block stride ({stride}) divisible by page size ({page_bytes})."
+        )
+    block_stride_pages = stride // page_bytes
+    physical_pages = (pages - 1) * block_stride_pages + pages_per_block
+    key = torch.as_strided(cache, (physical_pages, kernel_block, heads, width), (page_bytes, width, width, 1))
     scale = torch.as_strided(
         raw,
-        (pages, block, heads, 1),
-        (stride // scale_size, 1, 1, 1),
+        (physical_pages, kernel_block, heads, 1),
+        (page_bytes // scale_size, 1, 1, 1),
         storage_offset=(offset + key_bytes) // scale_size,
     )
-    return key, scale
+    return (key, scale), block_stride_pages, pages_per_block
 
 
 def write_hisparse_indexer_c8(key, scale, values, scales, slots) -> None:
@@ -256,8 +309,9 @@ def _bind_indexer_views(
         if cache.ndim != 4 or cache.shape[1] != spec.num_kv_heads:
             raise ValueError(f"Unexpected HiSparse indexer cache shape for {name}: {tuple(cache.shape)}")
         if spec.cache_sparse_li_c8:
-            kv_caches[name] = _quantized_indexer_views(cache, spec)
-            block_strides.append((forward_context[name], 1))
+            views, block_stride_pages, pages_per_block = _quantized_indexer_views(cache, spec)
+            kv_caches[name] = views
+            block_strides.append((forward_context[name], block_stride_pages, pages_per_block))
             continue
         block_size = cache.shape[2]
         page_elements = block_size * spec.num_kv_heads * spec.head_size
@@ -270,7 +324,162 @@ def _bind_indexer_views(
             size=(physical_blocks, block_size, spec.num_kv_heads, spec.head_size),
             stride=(page_elements, spec.num_kv_heads * spec.head_size, spec.head_size, 1),
         )
-        block_strides.append((forward_context[name], block_stride))
+        block_strides.append((forward_context[name], block_stride, 1))
         kv_caches[name] = (indexer_cache,)
-    for layer, block_stride in block_strides:
+    for layer, block_stride, pages_per_block in block_strides:
         layer.hisparse_block_stride = block_stride
+        layer.hisparse_pages_per_block = pages_per_block
+
+
+def _bind_mamba_views(kv_caches: dict[str, Any], kv_cache_config: KVCacheConfig) -> None:
+    """Split Core's flat per-layer Mamba view into strided ``[conv_state, ssm_state]`` tensors."""
+    for group in kv_cache_config.kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group).items():
+            if not isinstance(spec, MambaSpec) or name not in kv_caches:
+                continue
+            cache = kv_caches[name]
+            if not isinstance(cache, torch.Tensor):
+                continue
+            num_blocks = cache.shape[0]
+            block_stride = cache.stride(0) * cache.element_size()
+            base_offset = cache.storage_offset() * cache.element_size()
+            storage_nbytes = cache.untyped_storage().nbytes()
+            offset = base_offset
+            views: list[torch.Tensor] = []
+            for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True):
+                itemsize = dtype.itemsize
+                if offset % itemsize or block_stride % itemsize:
+                    raise ValueError(f"HiSparse Mamba cache component for {name} is not aligned to {dtype}.")
+                comp_bytes = math.prod(shape) * itemsize
+                if num_blocks > 0 and offset + (num_blocks - 1) * block_stride + comp_bytes > storage_nbytes:
+                    raise ValueError(f"HiSparse Mamba cache view for {name} exceeds backing storage.")
+                dense_strides = tuple(math.prod(shape[d + 1 :]) for d in range(len(shape)))
+                raw = torch.as_strided(cache, (0,), (1,), storage_offset=0).view(dtype)
+                views.append(
+                    torch.as_strided(
+                        raw,
+                        (num_blocks, *shape),
+                        (block_stride // itemsize, *dense_strides),
+                        storage_offset=offset // itemsize,
+                    )
+                )
+                offset += comp_bytes
+            kv_caches[name] = views
+
+
+def _bind_draft_mla_views(
+    kv_caches: dict[str, Any],
+    kv_cache_config: KVCacheConfig,
+    forward_context: dict[str, Any],
+) -> None:
+    """Reshape Core's single-layer DSpark draft MLA view into kernel-block strided views."""
+    tensor_by_layer = {
+        layer_name: tensor
+        for tensor in kv_cache_config.kv_cache_tensors
+        if not tensor.host_resident
+        for layer_name in tensor.layers
+    }
+    for group in kv_cache_config.kv_cache_groups:
+        if group.host_resident:
+            continue
+        for name, spec in get_group_layer_layouts(group).items():
+            if not (isinstance(spec, AttentionSpec) and spec.is_draft) or name not in kv_caches:
+                continue
+            cache = kv_caches[name]
+            if not isinstance(cache, torch.Tensor):
+                continue
+            tensor = tensor_by_layer.get(name)
+            if tensor is None:
+                continue
+            num_blocks = kv_cache_config.num_blocks
+            kernel_block_size = min(spec.block_size, _INDEXER_C8_KERNEL_BLOCK_SIZE)
+            pages_per_block, remainder = divmod(spec.block_size, kernel_block_size)
+            if remainder != 0 or pages_per_block <= 0:
+                raise ValueError(
+                    f"HiSparse draft MLA layer {name} block_size={spec.block_size} "
+                    f"must be divisible by {kernel_block_size}."
+                )
+            dtype = spec.dtype
+            dtype_size = dtype.itemsize
+            block_stride = tensor.block_stride
+            if block_stride % (pages_per_block * dtype_size):
+                raise ValueError(
+                    f"HiSparse draft MLA layer {name} block_stride={block_stride} must divide evenly into "
+                    f"{pages_per_block} dtype-aligned kernel slots."
+                )
+            slot_stride_bytes = block_stride // pages_per_block
+            num_kernel_blocks = num_blocks * pages_per_block
+            base_offset_bytes = cache.storage_offset() * cache.element_size()
+            if base_offset_bytes % dtype_size:
+                raise ValueError(f"HiSparse draft MLA layer {name} offset={base_offset_bytes} is not dtype-aligned.")
+
+            layer = forward_context.get(name)
+            attn_impl = getattr(layer, "impl", None)
+            use_flashmla = bool(getattr(attn_impl, "use_flashmla", False))
+            nope_dim = getattr(attn_impl, "kv_lora_rank", None)
+            rope_dim = getattr(attn_impl, "qk_rope_head_dim", None)
+            if nope_dim is None or rope_dim is None or nope_dim + rope_dim > spec.head_size:
+                nope_dim = spec.head_size
+                rope_dim = 0
+            fused_dim = nope_dim + rope_dim
+            slot_payload_bytes = kernel_block_size * spec.num_kv_heads * fused_dim * dtype_size
+            if slot_payload_bytes > slot_stride_bytes:
+                raise ValueError(
+                    f"HiSparse draft MLA layer {name} kernel slot ({slot_stride_bytes} B) "
+                    f"is smaller than payload ({slot_payload_bytes} B)."
+                )
+            storage_nbytes = cache.untyped_storage().nbytes()
+            if (
+                num_kernel_blocks > 0
+                and base_offset_bytes + (num_kernel_blocks - 1) * slot_stride_bytes + slot_payload_bytes
+                > storage_nbytes
+            ):
+                raise ValueError(f"HiSparse draft MLA view for {name} exceeds backing storage.")
+
+            typed_zero = torch.as_strided(cache, (0,), (1,), storage_offset=0).view(dtype)
+            slot_stride_elems = slot_stride_bytes // dtype_size
+            if use_flashmla or rope_dim == 0:
+                use_pa_nz = (
+                    use_flashmla
+                    and getattr(attn_impl, "use_quant_flashmla", False)
+                    and getattr(attn_impl, "num_heads", None) == 96
+                    and not getattr(attn_impl, "use_dcp", False)
+                    and kernel_block_size == 128
+                    and dtype == torch.float8_e4m3fn
+                    and spec.num_kv_heads == 1
+                    and fused_dim == 576
+                    and hasattr(getattr(torch.ops, "_C_ascend", None), "quant_flash_mla_nz")
+                    and (
+                        getattr(attn_impl, "vllm_config", None) is None
+                        or supports_local_quant_flashmla_nz(attn_impl.vllm_config)
+                    )
+                )
+                if use_pa_nz:
+                    kv_caches[name] = torch.as_strided(
+                        typed_zero,
+                        size=(num_kernel_blocks, 1, fused_dim // 32, kernel_block_size, 32),
+                        stride=(slot_stride_elems, kernel_block_size * fused_dim, kernel_block_size * 32, 32, 1),
+                        storage_offset=base_offset_bytes // dtype_size,
+                    )
+                else:
+                    kv_caches[name] = torch.as_strided(
+                        typed_zero,
+                        size=(num_kernel_blocks, kernel_block_size, spec.num_kv_heads, fused_dim),
+                        stride=(slot_stride_elems, spec.num_kv_heads * fused_dim, fused_dim, 1),
+                        storage_offset=base_offset_bytes // dtype_size,
+                    )
+            else:
+                k_block_bytes = kernel_block_size * spec.num_kv_heads * nope_dim * dtype_size
+                k_view = torch.as_strided(
+                    typed_zero,
+                    size=(num_kernel_blocks, kernel_block_size, spec.num_kv_heads, nope_dim),
+                    stride=(slot_stride_elems, spec.num_kv_heads * nope_dim, nope_dim, 1),
+                    storage_offset=base_offset_bytes // dtype_size,
+                )
+                v_view = torch.as_strided(
+                    typed_zero,
+                    size=(num_kernel_blocks, kernel_block_size, spec.num_kv_heads, rope_dim),
+                    stride=(slot_stride_elems, spec.num_kv_heads * rope_dim, rope_dim, 1),
+                    storage_offset=(base_offset_bytes + k_block_bytes) // dtype_size,
+                )
+                kv_caches[name] = (k_view, v_view)

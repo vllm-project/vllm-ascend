@@ -86,6 +86,27 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                         component = kv_cache[component_id]
                     # Ascend Block Zeroer unpacks tuple/list KV caches; skip empty views to avoid zero-sized launches.
                     if isinstance(component, torch.Tensor) and component.numel() > 0:
+                        layer_obj = static_forward_context[layer_name]
+                        hisparse_stride = int(getattr(layer_obj, "hisparse_block_stride", 1))
+                        hisparse_pages = int(getattr(layer_obj, "hisparse_pages_per_block", 1))
+                        if (
+                            not getattr(group, "kernel_block_stride", 0)
+                            and hisparse_stride > 1
+                            and hisparse_pages > 0
+                            and component.ndim >= 2
+                            and component.shape[0] == (num_blocks - 1) * hisparse_stride + hisparse_pages
+                        ):
+                            # HiSparse multi-page shared-slab C8 indexer views span
+                            # (num_blocks - 1) * stride + pages_per_block physical pages.
+                            # Expose a logical-block view covering only this layer's
+                            # pages_per_block sub-pages so KVBlockZeroer zeroes cleanly
+                            # without touching peer layers in the shared slab.
+                            component = torch.as_strided(
+                                component,
+                                (num_blocks, hisparse_pages, *component.shape[1:]),
+                                (hisparse_stride * component.stride(0), component.stride(0), *component.stride()[1:]),
+                                storage_offset=component.storage_offset(),
+                            )
                         layer_names.append(layer_name)
                         component_context[layer_name] = SimpleNamespace(kv_cache=component)
                 if layer_names:

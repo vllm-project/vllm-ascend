@@ -22,6 +22,23 @@ from typing import Any, ClassVar, Literal
 import torch
 
 
+def _ensure_nd_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Convert NPU private storage formats (e.g. FRACTAL_NZ, including
+    transposed KN->NZ views) back to ND before clone/contiguous/collective ops.
+    """
+    if tensor.device.type != "npu":
+        return tensor
+    import torch_npu
+
+    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
+
+    if torch_npu.get_npu_format(tensor) == ACL_FORMAT_FRACTAL_ND:
+        return tensor
+    if tensor.ndim == 2 and not tensor.is_contiguous() and tensor.stride(0) == 1:
+        return torch_npu.npu_format_cast(tensor.t(), ACL_FORMAT_FRACTAL_ND).t()
+    return torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND)
+
+
 @dataclass(frozen=True)
 class WeightSwitchGatherSpec:
     """Tensor attribute that should be all-gathered across the selected domain."""
@@ -256,7 +273,7 @@ class WeightSwitchMixin:
                 f"shape={tuple(tensor.shape)}, dim={dim}, world_size={world_size}."
             )
         shard_size = tensor.shape[dim] // world_size
-        shard = tensor.narrow(dim, rank * shard_size, shard_size)
+        shard = _ensure_nd_tensor(tensor).narrow(dim, rank * shard_size, shard_size)
         return shard.contiguous() if contiguous else shard
 
     def _prepare_layer_for_nested_weight_load(
@@ -446,6 +463,15 @@ class WeightSwitchMixin:
 
         for gather_spec in gather_specs:
             tensor = getattr(layer, gather_spec.attr_name, None)
+            if gather_spec.attr_name == "weight" and getattr(layer, "_bf16_kn_nz_split", None) is not None:
+                from vllm_ascend.ops.oproj_pipeline import reconstruct_oproj_split_weight_nd
+
+                reconstructed = reconstruct_oproj_split_weight_nd(layer)
+                if reconstructed is not None and tensor is not None:
+                    with torch.no_grad():
+                        tensor.set_(reconstructed)
+                    layer._bf16_kn_nz_split = None
+                    layer._weight_switch_active = True
             if tensor is None:
                 raise RuntimeError(
                     f"{type(self).__name__} declares gather attr {gather_spec.attr_name!r}, "
@@ -458,7 +484,8 @@ class WeightSwitchMixin:
                     f"with shape {tuple(tensor.shape)}."
                 )
 
-            local_tensor = tensor.clone().detach().contiguous() if clone_local_tensors else tensor.detach()
+            base_tensor = _ensure_nd_tensor(tensor)
+            local_tensor = base_tensor.clone().detach().contiguous() if clone_local_tensors else base_tensor.detach()
             if clone_local_tensors:
                 with torch.no_grad():
                     tensor.set_(local_tensor)
@@ -466,7 +493,7 @@ class WeightSwitchMixin:
             full_shape_list[dim] *= config.world_size
             full_shape = tuple(full_shape_list)
             if dim == 0:
-                gather_input = local_tensor
+                gather_input = local_tensor.contiguous()
             else:
                 gather_input = torch.movedim(local_tensor, dim, 0).contiguous()
             gather_shape = (full_shape[dim], *full_shape[:dim], *full_shape[dim + 1 :])
@@ -513,7 +540,7 @@ class WeightSwitchMixin:
                 )
             repeats = [1] * tensor.dim()
             repeats[dim] = config.world_size
-            local_tensor = tensor.detach()
+            local_tensor = _ensure_nd_tensor(tensor).detach()
             state.repeat_parts[repeat_spec.attr_name] = WeightSwitchRepeatPart(
                 spec=repeat_spec,
                 local_tensor=local_tensor,

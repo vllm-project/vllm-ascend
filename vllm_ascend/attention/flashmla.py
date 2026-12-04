@@ -25,6 +25,8 @@ from vllm_ascend.attention.utils import (
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
+from vllm_ascend.core.kv_cache_interface import supports_local_quant_flashmla_nz
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 
 from .a3_mla_sink import A3MLAAdapter
@@ -143,6 +145,13 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     return first_prefill, request_count - first_prefill, decode_tokens, common.num_actual_tokens - decode_tokens
 
 
+def split_flashmla_cache(cache: torch.Tensor, latent_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose NoPE and RoPE slices without changing physical page strides."""
+    if cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
+        return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
+    return cache[..., :latent_dim], cache[..., latent_dim:]
+
+
 def _check_mask_and_kv_layout(mask_mode: int, layout_kv: str, sliding_window: int | None = None) -> None:
     if sliding_window is not None:
         if mask_mode != FLASHMLA_BAND_MASK_MODE or not 1 <= sliding_window <= 2**31:
@@ -190,6 +199,8 @@ class QuantFlashMLAConfig:
     layout_kv: str = FLASHMLA_KV_LAYOUT
     return_softmax_lse: bool = False
     quant_mode: int = FP8_QUANT_MODE
+    use_fast_meta: bool = False
+    use_dcp_fast_meta: bool = False
 
     def __post_init__(self) -> None:
         if self.num_heads not in self.SUPPORTED_Q_HEADS:
@@ -237,7 +248,9 @@ def _check_attention_inputs(
     batch_size = _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
     if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, FLASHMLA_QK_DIM):
         raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {FLASHMLA_QK_DIM}")
-    cache_tail = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    cache_tail: tuple[int, ...] = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    if isinstance(config, QuantFlashMLAConfig) and k_cache.ndim == 5:
+        cache_tail = (FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM // 32, FLASHMLA_BLOCK_SIZE, 32)
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
         raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
@@ -395,6 +408,22 @@ class QuantFlashMLAImpl:
     ) -> torch.Tensor:
         """Build the AICPU/device tiling schedule for the current batch."""
         _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
+        fast_meta_op = getattr(getattr(torch.ops, "_C_ascend", None), "qmla_fast_meta", None)
+        if self.config.use_fast_meta and fast_meta_op is not None:
+            return fast_meta_op(
+                cache_seqlens.contiguous(),
+                cu_seqlens_q.contiguous(),
+                seqused_q.contiguous() if seqused_q is not None else None,
+                self.config.num_heads,
+            )
+        dcp_fast_meta_op = getattr(getattr(torch.ops, "_C_ascend", None), "dcp_fast_flash_mla_meta", None)
+        if self.config.use_dcp_fast_meta and dcp_fast_meta_op is not None:
+            return dcp_fast_meta_op(
+                cache_seqlens.contiguous(),
+                cu_seqlens_q.contiguous(),
+                seqused_q.contiguous() if seqused_q is not None else None,
+                self.config.num_heads,
+            )
         return self.metadata_op(
             cache_seqlens,
             self.config.num_heads,
@@ -436,6 +465,23 @@ class QuantFlashMLAImpl:
         _check_tensor("k_descale", k_descale, (1,), torch.float32)
         if q_descale.device != q.device or k_descale.device != q.device:
             raise ValueError("QuantFlashMLA descales must be on the same device as q")
+        if k_cache.ndim == 5:
+            if seqused_q is None or self.config.return_softmax_lse:
+                raise ValueError("native C8 PA_NZ decode requires used Q lengths and a local attention group")
+            output = torch.ops._C_ascend.quant_flash_mla_nz(
+                q,
+                k_cache,
+                q_descale,
+                k_descale,
+                block_table,
+                cache_seqlens,
+                cu_seqlens_q,
+                seqused_q,
+                attn_mask,
+                metadata,
+                self.config.softmax_scale,
+            )
+            return output, q.new_empty((0,), dtype=torch.float32)
         output, lse = self.attention_op(
             q,
             k_cache,
@@ -510,6 +556,7 @@ class FlashMLADecode:
     sin: torch.Tensor | None
     current: FlashMLACurrent | None = None
     output_mask: torch.Tensor | None = None
+    shared_leader: "FlashMLADecode | None" = None
 
 
 class FlashMLAMetadataBuilder:
@@ -548,6 +595,20 @@ class FlashMLAMetadataBuilder:
                     sliding_window=window,
                 )
             )
+        elif (
+            isinstance(adapter, QuantFlashMLAImpl)
+            and is_950()
+            and supports_local_quant_flashmla_nz(impl.vllm_config)
+            and hasattr(getattr(torch.ops, "_C_ascend", None), "quant_flash_mla_nz")
+        ):
+            if (
+                impl.num_heads == 96
+                and self.dcp_size == 1
+                and hasattr(getattr(torch.ops, "_C_ascend", None), "qmla_fast_meta")
+            ):
+                adapter = replace(adapter, config=replace(adapter.config, use_fast_meta=True))
+            elif self.dcp_size > 1 and hasattr(getattr(torch.ops, "_C_ascend", None), "dcp_fast_flash_mla_meta"):
+                adapter = replace(adapter, config=replace(adapter.config, use_dcp_fast_meta=True))
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
         self.current_adapter = adapter
         self.adapters = {True: adapter}
@@ -558,8 +619,7 @@ class FlashMLAMetadataBuilder:
             if self.dcp_size > 1:
                 raise ValueError("FlashMLA BAND requires the full unsharded KV sequence")
         else:
-            # Match DCPImplMixin's query gather. PCP ranks replicate Q heads even
-            # when DSpark exposes a PCP=1 config for its global query batch.
+            # PCP ranks replicate Q heads even when DSpark uses PCP=1 for its global query batch.
             pcp_size = impl.pcp_group.world_size if self.dcp_size > 1 else 1
             query_gather_size = max(1, self.dcp_size // pcp_size)
             history_adapter = replace(
@@ -628,14 +688,53 @@ class FlashMLAMetadataBuilder:
         else:
             batch.schedule.copy_(schedule)
 
-    def _allocate(self, tokens: int, rows: int, columns: int, causal: bool) -> FlashMLADecode:
+    def _allocate(
+        self, tokens: int, rows: int, columns: int, causal: bool, *, shared_from: FlashMLADecode | None = None
+    ) -> FlashMLADecode:
         ints = {"dtype": torch.int32, "device": self.device}
+        if causal not in self.adapters:
+            raise ValueError("FlashMLA sliding-window drafts require causal attention")
+        adapter = self.adapters[causal]
+        can_share = (
+            shared_from is not None
+            and self.dcp_size == 1
+            and not isinstance(adapter, A3MLAAdapter)
+            and shared_from.current is None
+            and shared_from.cu.shape == (rows + 1,)
+            and shared_from.used_q.shape == (rows,)
+            and shared_from.cache_lens.shape == (rows,)
+            and shared_from.positions.shape == (tokens,)
+            and shared_from.token_live.shape == (tokens,)
+            and shared_from.live_boundaries.shape == (tokens + 1,)
+            and shared_from.adapter.config == adapter.config
+            and (shared_from.cos is not None) == self.use_rope
+            and (shared_from.sin is not None) == self.use_rope
+        )
+        if can_share:
+            assert shared_from is not None
+            return FlashMLADecode(
+                adapter=adapter,
+                query=torch.empty(
+                    (tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device
+                ),
+                schedule=shared_from.schedule,
+                cu=shared_from.cu,
+                used_q=shared_from.used_q,
+                cache_lens=shared_from.cache_lens,
+                block_table=torch.zeros((rows, columns), **ints),
+                slots=torch.full((tokens,), -1, dtype=torch.int64, device=self.device),
+                positions=shared_from.positions,
+                token_live=shared_from.token_live,
+                live_boundaries=shared_from.live_boundaries,
+                attn_mask=shared_from.attn_mask,
+                cos=shared_from.cos,
+                sin=shared_from.sin,
+                shared_leader=shared_from,
+            )
         cu = torch.zeros(rows + 1, **ints)
         used = torch.zeros(rows, **ints)
         lengths = torch.zeros(rows, **ints)
-        if causal not in self.adapters:
-            raise ValueError("FlashMLA sliding-window drafts require causal attention")
-        adapter, schedule = self._allocate_schedule(self.adapters[causal], tokens, columns, lengths, cu, used)
+        adapter, schedule = self._allocate_schedule(adapter, tokens, columns, lengths, cu, used)
         rope_shape = (tokens, 1, 1, FLASHMLA_QK_DIM - FLASHMLA_V_DIM)
         split_current = self.dcp_size > 1 and causal and self.use_spec_decode
         a3 = isinstance(adapter, A3MLAAdapter)
@@ -694,7 +793,14 @@ class FlashMLAMetadataBuilder:
         return flash
 
     def build(
-        self, common, num_decodes: int, num_decode_tokens: int, has_prefill: bool, *, retain_for_graph: bool = False
+        self,
+        common,
+        num_decodes: int,
+        num_decode_tokens: int,
+        has_prefill: bool,
+        *,
+        retain_for_graph: bool = False,
+        shared_from: FlashMLADecode | None = None,
     ) -> FlashMLADecode:
         max_query_len = self.quant_max_query_len
         if max_query_len is not None:
@@ -732,7 +838,25 @@ class FlashMLAMetadataBuilder:
                     # Replay can have fewer live tokens than capture, even an empty rank.
                     rows += max(0, ceil(tokens / max_query_len) - 1)
                 rows = min(FLASHMLA_MAX_BATCH_SIZE, max(rows, num_decodes + padding_rows))
-            flash = self._allocate(tokens, rows, columns, common.causal)
+            flash = self._allocate(tokens, rows, columns, common.causal, shared_from=shared_from)
+
+        is_shared_follower = (
+            shared_from is not None
+            and not has_prefill
+            and self.dcp_size == 1
+            and flash.current is None
+            and flash.shared_leader is shared_from
+        )
+
+        def refresh_per_layer_only():
+            flash.block_table[:num_decodes].copy_(common.block_table_tensor[:num_decodes])
+            if num_decodes < flash.block_table.shape[0]:
+                flash.block_table[num_decodes:].zero_()
+            slots = common.slot_mapping[:num_decode_tokens]
+            flash.slots[: slots.numel()].copy_(slots)
+            if slots.numel() < flash.slots.shape[0]:
+                flash.slots[slots.numel() :].fill_(-1)
+            flash.slots.masked_fill_(~flash.token_live, -1)
 
         def refresh():
             flash.cu.fill_(tokens)
@@ -816,7 +940,11 @@ class FlashMLAMetadataBuilder:
                 current.block_table.masked_fill_(columns >= page_counts[:, None], 0)
                 if current.output_mask is None:
                     indices = torch.arange(tokens, device=self.device)
-                    requests = torch.searchsorted(flash.cu[1:], indices.to(torch.int32), right=True)
+                    aiv_ss_op = getattr(getattr(torch.ops, "_C_ascend", None), "aiv_searchsorted", None)
+                    if aiv_ss_op is not None and flash.cu.device.type == "npu" and flash.cu.dtype == torch.int32:
+                        requests = aiv_ss_op(flash.cu[1:].contiguous(), indices.to(torch.int32), True)
+                    else:
+                        requests = torch.searchsorted(flash.cu[1:], indices.to(torch.int32), right=True)
                 current.slots.copy_(page_starts[requests] * FLASHMLA_BLOCK_SIZE + indices - flash.cu[requests])
                 current.slots.masked_fill_(padding, -1)
                 schedule = current.adapter.build_metadata(
@@ -829,7 +957,10 @@ class FlashMLAMetadataBuilder:
 
         # Refresh on the caller's stream before return; captured buffer caching
         # preserves the addresses used by graph replay.
-        refresh()
+        if is_shared_follower:
+            refresh_per_layer_only()
+        else:
+            refresh()
         if retain_for_graph:
             self.buffers[key] = flash
         return flash

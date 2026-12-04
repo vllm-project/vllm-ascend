@@ -210,6 +210,30 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
+if(SOC_VERSION MATCHES "ascend950")
+  include(csrc/ops/ub_reduce_scatter/kernels.cmake)
+  include(csrc/attention/quant_flash_mla_nz/kernels.cmake)
+  include(csrc/attention/causal_conv1d_opt/kernels.cmake)
+  include(csrc/moe/fast_situ_mx_quant/kernels.cmake)
+  include(csrc/attention/quant_lightning_indexer_sharedk/kernels.cmake)
+  include(csrc/attention/dsa_mega_post_gate/kernels.cmake)
+  include(csrc/attention/dsa_mega_pre/kernels.cmake)
+  include(csrc/attention/kda_packed_conv/kernels.cmake)
+  include(csrc/attention/kda_gated_norm/kernels.cmake)
+  include(csrc/attention/kda_commit_opt/kernels.cmake)
+  include(csrc/attention/qmla_fast_meta/kernels.cmake)
+  include(csrc/attention/dspark_qpack/kernels.cmake)
+  include(csrc/attention/dspark_kv_prolog/kernels.cmake)
+  include(csrc/attention/dspark_tail/kernels.cmake)
+  include(csrc/attention/dcp_w4_meta/kernels.cmake)
+  include(csrc/attention/dcp_sharedkv_mla/kernels.cmake)
+  include(csrc/attention/dcp_pack_combine/kernels.cmake)
+  include(csrc/attention/dcp_topk_merge/kernels.cmake)
+  include(csrc/attention/hisparse_copy_sfa/kernels.cmake)
+  include(csrc/ops/fast_attn_res/kernels.cmake)
+  include(csrc/ops/lim_c8/kernels.cmake)
+endif()
+
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   target_link_libraries(
     vllm_ascend_C

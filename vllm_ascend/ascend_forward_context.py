@@ -44,7 +44,11 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
     if kv_transfer_config is None:
         return False
 
-    is_decode_bench = getattr(kv_transfer_config, "kv_connector", None) == "DecodeBenchConnector"
+    is_decode_bench = (
+        kv_transfer_config.has_connector("DecodeBenchConnector")
+        if hasattr(kv_transfer_config, "has_connector")
+        else getattr(kv_transfer_config, "kv_connector", None) == "DecodeBenchConnector"
+    )
     kv_role = getattr(kv_transfer_config, "kv_role", None)
     is_kv_consumer = (
         kv_role == "kv_consumer"

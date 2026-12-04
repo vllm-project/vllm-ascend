@@ -47,12 +47,17 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
+from vllm_ascend.ops.ub_reduce_scatter import (
+    ensure_ub_rs_context,
+    is_ub_rs_shexp_enabled,
+    maybe_ub_reduce_scatter,
+)
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
-    ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     dispose_tensor,
+    ensure_nd_weight,
     is_rl_weight_update_enabled,
     npu_stream_switch,
     shared_expert_tp_enable,
@@ -174,6 +179,8 @@ class AscendSharedExperts:
                     "Shared-expert fine-grained TP requires local gate/up output and partitioned down input."
                 )
             self.finegrained_tp_group = get_shared_expert_tp_group()
+            if is_ub_rs_shexp_enabled():
+                ensure_ub_rs_context(self.finegrained_tp_group)
 
         # Shared-expert fusion into the A5 MegaMoe operator: disabled until the
         # setup below proves the configuration is supported, then armed once
@@ -568,7 +575,7 @@ class AscendSharedExperts:
         try:
             if not is_int8:
                 # Aclnn-only firmware requires ND for contiguous materialization.
-                weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
+                weight = ensure_nd_weight(weight)
                 # A5 MXFP descriptors are (out, in); flip them to (in, out). A3
                 # INT8 weights are already (in, out) and must never be transposed
                 # (the operator requires shared_weight2 = (I, H)).
@@ -894,6 +901,10 @@ class AscendSharedExperts:
         """
         finegrained_tp_group = getattr(self, "finegrained_tp_group", None)
         if finegrained_tp_group is not None:
+            if is_ub_rs_shexp_enabled():
+                ub_out = maybe_ub_reduce_scatter(finegrained_tp_group, shared_out, dim=0)
+                if ub_out is not None:
+                    return ub_out
             return finegrained_tp_group.reduce_scatter(shared_out, dim=0)
         tp_size = self.moe_config.tp_group.world_size
         original_num_tokens = shared_out.shape[0]
@@ -920,15 +931,32 @@ class AscendSharedExperts:
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
         input_ready = torch.npu.current_stream().record_event()
+        mode = self.parallel_mode()
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
             torch.npu.current_stream().wait_event(input_ready)
             # Keep TP padding across the custom-op boundary; the shared MLP
             # trims it before computation.
-            if self.parallel_mode() is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+            if mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
                 hidden_states = self._gather_sp_input(hidden_states)
             else:
                 hidden_states = tensor_model_parallel_all_gather(hidden_states, dim=0)
             all_gather_done = torch.npu.current_stream().record_event()
+            # Enqueue shared-expert MXFP activation quantization immediately after
+            # all-gather so it finishes before DispatchV3 launches on the main stream.
+            if not torch.compiler.is_compiling() and self._select_mlp_path() in (
+                SharedExpertMLPPath.A8_MXFP_FUSED,
+                SharedExpertMLPPath.W8A8_MXFP_LINEAR,
+            ):
+                quant_src = (
+                    hidden_states[: _EXTRA_CTX.num_tokens]
+                    if mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+                    else hidden_states
+                )
+                self._ascend_prefetched_gate_up_input = (
+                    hidden_states,
+                    quant_src.shape[0],
+                    self._prepare_gate_up_input(quant_src),
+                )
         return PreparedSharedExpertInput(
             hidden_states=hidden_states,
             is_gathered=True,
@@ -1053,7 +1081,16 @@ class AscendSharedExperts:
                 milestones,
                 mode,
             )
-            gate_up_input = self._prepare_gate_up_input(hidden_states)
+            prefetched = getattr(self, "_ascend_prefetched_gate_up_input", None)
+            self._ascend_prefetched_gate_up_input = None
+            if (
+                prefetched is not None
+                and prefetched[0] is prepared_input.hidden_states
+                and prefetched[1] == hidden_states.shape[0]
+            ):
+                gate_up_input = prefetched[2]
+            else:
+                gate_up_input = self._prepare_gate_up_input(hidden_states)
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
@@ -1223,13 +1260,32 @@ class AscendSharedExperts:
             "shared_activation_overlap_start",
         )
         if self.situ_activation is not None:
-            quantized_x, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
-                x=submitted_gate_up.gate_up,
-                beta=self.situ_activation.beta,
-                linear_beta=self.situ_activation.linear_beta or 0.0,
-                activate_left=True,
-                dst_type=SITU_MX_DST_TYPE_E4M3FN,
-            )
+            gate_up = submitted_gate_up.gate_up
+            fast_situ_op = getattr(getattr(torch.ops, "_C_ascend", None), "fast_situ_mx_quant", None)
+            if (
+                fast_situ_op is not None
+                and gate_up.dim() == 2
+                and gate_up.dtype == torch.bfloat16
+                and gate_up.is_contiguous()
+                and gate_up.shape[1] % 128 == 0
+            ):
+                quantized_x, swiglu_out_scale = fast_situ_op(
+                    gate_up,
+                    None,
+                    -1,
+                    self.situ_activation.beta,
+                    self.situ_activation.linear_beta or 0.0,
+                    True,
+                    0,
+                )
+            else:
+                quantized_x, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+                    x=gate_up,
+                    beta=self.situ_activation.beta,
+                    linear_beta=self.situ_activation.linear_beta or 0.0,
+                    activate_left=True,
+                    dst_type=SITU_MX_DST_TYPE_E4M3FN,
+                )
         else:
             quantized_x, swiglu_out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 submitted_gate_up.gate_up,
@@ -1424,7 +1480,16 @@ class AscendSharedExperts:
                     milestones,
                     mode,
                 )
-                gate_up_input = self._prepare_gate_up_input(hidden_states)
+                prefetched = getattr(self, "_ascend_prefetched_gate_up_input", None)
+                self._ascend_prefetched_gate_up_input = None
+                if (
+                    prefetched is not None
+                    and prefetched[0] is prepared_input.hidden_states
+                    and prefetched[1] == hidden_states.shape[0]
+                ):
+                    gate_up_input = prefetched[2]
+                else:
+                    gate_up_input = self._prepare_gate_up_input(hidden_states)
             prepared_execution = PreparedSharedExpertExecution(
                 hidden_states=hidden_states,
                 gate_up_input=gate_up_input,
@@ -1442,10 +1507,9 @@ class AscendSharedExperts:
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
             ):
-                self._wait_for_milestone(
-                    milestones.routed_finalize_done,
-                    "routed_finalize_done",
-                )
+                # shared_out has no data dependency on routed_finalize_done (CombineV3);
+                # launch SDMA reduce_scatter immediately after ShExp_Down to overlap
+                # CombineV3 + routed_output_transform (MoE_Up) before wait_for_output().
                 shared_out = self._pad_and_reduce_scatter(shared_out)
 
         if self.multistream_overlap and (

@@ -159,14 +159,110 @@ def requires_padded_page_layout(kv_cache_specs: Iterable[KVCacheSpec]) -> bool:
     return any(getattr(spec, "indexes_kv_by_block_stride", False) for spec in specs)
 
 
+_DECODE_BENCH_CONNECTOR_MODULE = "vllm_ascend.models.kimi_k3.decode_bench_connector"
+
+
+def _is_decode_bench_connector_entry(
+    connector_name: str | None,
+    module_path: str | None,
+    kv_role: str | None = None,
+) -> bool:
+    if connector_name != "DecodeBenchConnector":
+        return False
+    if module_path is not None and module_path != _DECODE_BENCH_CONNECTOR_MODULE:
+        return False
+    return kv_role in (None, "kv_consumer")
+
+
+def _connector_entry_supports_local_quant_flashmla_nz(
+    connector_name: str | None,
+    extra_config: dict | None,
+    module_path: str | None = None,
+    kv_role: str | None = None,
+) -> bool:
+    """Local-only connectors where the worker owns both KV writes and reads.
+
+    DecodeBenchConnector zeroes raw logical blocks in place and HiSparseConnector
+    transfers opaque byte-stride slabs between host DRAM and device HBM, so 5D
+    FP8 PA_NZ pages are 100% layout-compatible. Real cross-node PD connectors
+    (Mooncake, etc.) return False so P/D page layouts cannot mismatch.
+    """
+    if _is_decode_bench_connector_entry(connector_name, module_path, kv_role):
+        return True
+    if module_path is not None:
+        return False
+    if connector_name == "HiSparseConnector":
+        return True
+    if connector_name == "MultiConnector":
+        connectors = (extra_config or {}).get("connectors") or ()
+        return bool(connectors) and all(
+            isinstance(entry, dict)
+            and _connector_entry_supports_local_quant_flashmla_nz(
+                entry.get("kv_connector"),
+                entry.get("kv_connector_extra_config"),
+                entry.get("kv_connector_module_path"),
+                entry.get("kv_role", kv_role),
+            )
+            for entry in connectors
+        )
+    return False
+
+
+def supports_local_quant_flashmla_nz(vllm_config: VllmConfig) -> bool:
+    """Whether DSpark FP8 QuantFlashMLA can safely use 5D PA_NZ and QmlaFastMeta."""
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return True
+    return _connector_entry_supports_local_quant_flashmla_nz(
+        getattr(kv_transfer_config, "kv_connector", None),
+        getattr(kv_transfer_config, "kv_connector_extra_config", None),
+        getattr(kv_transfer_config, "kv_connector_module_path", None),
+        getattr(kv_transfer_config, "kv_role", None),
+    )
+
+
+def _connector_entry_supports_component_major_mla_pd(
+    connector_name: str | None,
+    extra_config: dict | None,
+    module_path: str | None = None,
+    kv_role: str | None = None,
+) -> bool:
+    if _is_decode_bench_connector_entry(connector_name, module_path, kv_role):
+        return True
+    if module_path is not None:
+        return False
+    if connector_name == "MultiConnector":
+        connectors = extra_config.get("connectors") if isinstance(extra_config, dict) else None
+        return (
+            isinstance(connectors, list)
+            and bool(connectors)
+            and all(
+                isinstance(entry, dict)
+                and _connector_entry_supports_component_major_mla_pd(
+                    entry.get("kv_connector"),
+                    entry.get("kv_connector_extra_config"),
+                    entry.get("kv_connector_module_path"),
+                    entry.get("kv_role", kv_role),
+                )
+                for entry in connectors
+            )
+        )
+    if connector_name == "MooncakeConnectorV2":
+        return extra_config is None or (isinstance(extra_config, dict) and not extra_config.get("use_layerwise", False))
+    return connector_name in ("MooncakePullConnector", "HiSparseConnector", "DecodeBenchConnector")
+
+
 def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     """Whether PD transfer can preserve a component-major MLA cache layout.
 
     A component-major MLA page packs NoPE and RoPE into one physical slot:
     ``[all NoPE][all RoPE][padding]``.  MooncakeV2 pull connectors transfer
     that page as one raw block when the published base address, block length,
-    and block stride describe the complete slot.  Other connectors still use
-    the legacy separate NoPE/RoPE protocol.
+    and block stride describe the complete slot.  HiSparse preserves raw byte
+    page layouts across host/device tiers, and DecodeBenchConnector fills local
+    tensors in place.  MultiConnector is supported when every child connector
+    is supported.  Other connectors still use the legacy separate NoPE/RoPE
+    protocol.
 
     Without PD, local layout selection is unrestricted. With supported PD,
     both endpoints must agree on the page layout: raw transfers carry no
@@ -177,33 +273,12 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     if kv_transfer_config is None:
         return True
 
-    # Connectors loaded through a custom module path are not identified by the
-    # registry name, so conservatively fall back to the legacy layout.
-    if getattr(kv_transfer_config, "kv_connector_module_path", None) is not None:
-        return False
-
-    connector = getattr(kv_transfer_config, "kv_connector", None)
-    extra = getattr(kv_transfer_config, "kv_connector_extra_config", {})
-    if connector == "MultiConnector":
-        # A single child receives the original cache tensors unchanged. Keep
-        # composite/nested/custom connectors on the legacy layout until their
-        # transfer and completion contracts have been validated separately.
-        if not isinstance(extra, dict):
-            return False
-        children = extra.get("connectors")
-        if not isinstance(children, list) or len(children) != 1:
-            return False
-        child = children[0]
-        if not isinstance(child, dict) or child.get("kv_connector_module_path") is not None:
-            return False
-        connector = child.get("kv_connector")
-        extra = child.get("kv_connector_extra_config", {})
-
-    if connector == "MooncakeConnectorV2":
-        # The layerwise worker has a separate transfer contract; preserve the
-        # same exclusion for direct and wrapped connectors.
-        return isinstance(extra, dict) and not extra.get("use_layerwise", False)
-    return connector == "MooncakePullConnector"
+    return _connector_entry_supports_component_major_mla_pd(
+        getattr(kv_transfer_config, "kv_connector", None),
+        getattr(kv_transfer_config, "kv_connector_extra_config", None),
+        getattr(kv_transfer_config, "kv_connector_module_path", None),
+        getattr(kv_transfer_config, "kv_role", None),
+    )
 
 
 @dataclass(frozen=True, kw_only=True)

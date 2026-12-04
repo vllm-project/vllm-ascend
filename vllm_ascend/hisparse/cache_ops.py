@@ -341,6 +341,27 @@ class HiSparseNPUOps:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
             return
+        if (
+            counts is not None
+            and attention is None
+            and state is None
+            and is_950()
+            and row_bytes == 656
+            and rows <= 128
+            and hot_cache.is_contiguous()
+            and hot_stride == block_size * row_bytes
+            and hasattr(torch.ops._C_ascend, "ub_miss_gather_c8")
+        ):
+            torch.ops._C_ascend.ub_miss_gather_c8(
+                int(self.host_mapping.address_of(host_cache)),
+                hot_cache.view(torch.uint8),
+                source,
+                destination,
+                counts,
+                int(host_cache.size(0)),
+                int(hot_rows),
+            )
+            return
         parallel_columns = min(topk, 128) if counts is not None else 0
         gather_rows_kernel[(parallel_columns, rows) if parallel_columns else (rows, topk)](
             self.host_mapping.address_of(host_cache),

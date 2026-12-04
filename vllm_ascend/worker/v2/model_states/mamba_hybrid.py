@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -62,6 +63,124 @@ if TYPE_CHECKING:
 # Copy block size used by the upstream fused mamba kernels.
 _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
+
+# Per-device auxiliary stream/event state for overlapping RecoverSSM KDA commit
+# with DSpark draft proposal (DSpark has 0 KDA layers and never reads/writes
+# KDA state or RecoverSSM verify records).
+_KDA_COMMIT_STREAMS: dict[int, Any] = {}
+_KDA_COMMIT_READY_EVENTS: dict[int, Any] = {}
+_KDA_COMMIT_DONE_EVENTS: dict[int, Any] = {}
+_PENDING_KDA_COMMIT_EVENTS: dict[int, Any] = {}
+_DEFERRED_KDA_COMMITS: dict[int, tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[Any, ...]]] = {}
+
+
+def _resolve_npu_device_index(device: torch.device | int | None) -> int:
+    if isinstance(device, int):
+        return device
+    if isinstance(device, torch.device) and device.index is not None:
+        return int(device.index)
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        return int(torch.npu.current_device())
+    return 0
+
+
+def launch_deferred_kda_commit(
+    device: torch.device | int | None = None,
+    *,
+    inline: bool = False,
+) -> bool:
+    """Launch a deferred RecoverSSM KDA commit onto the auxiliary stream.
+
+    Called by ``AscendDSparkSpeculator`` immediately after DSpark's main-stream
+    metadata preparation (``Fill/Equal/Cast/QmlaFastMetaKernel``) completes and
+    right before DSpark's draft forward / FULL ACLGraph replay starts, so the
+    48-AIV KDA commit overlaps with DSpark's AIC-heavy forward without starving
+    main-stream metadata preparation.
+
+    When ``inline=True`` (fallback path when DSpark was skipped), executes the
+    commit directly on the current stream with zero cross-stream overhead.
+    """
+    if not _DEFERRED_KDA_COMMITS:
+        return False
+    if not inline and hasattr(torch, "npu") and torch.npu.is_current_stream_capturing():
+        return False
+    dev_idx = _resolve_npu_device_index(device)
+    deferred = _DEFERRED_KDA_COMMITS.pop(dev_idx, None)
+    if deferred is None:
+        return False
+    state, idx_mapping, num_sampled, num_computed_tokens, step = deferred
+    if inline:
+        super(AscendMambaHybridModelState, state).postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        return True
+
+    commit_stream = _KDA_COMMIT_STREAMS.get(dev_idx)
+    if commit_stream is None:
+        commit_stream = torch.npu.Stream(device=state.device)
+        _KDA_COMMIT_STREAMS[dev_idx] = commit_stream
+        _KDA_COMMIT_READY_EVENTS[dev_idx] = torch.npu.Event()
+        _KDA_COMMIT_DONE_EVENTS[dev_idx] = torch.npu.Event()
+    ready_event = _KDA_COMMIT_READY_EVENTS[dev_idx]
+    done_event = _KDA_COMMIT_DONE_EVENTS[dev_idx]
+
+    main_stream = torch.npu.current_stream(dev_idx)
+    ready_event.record(main_stream)
+    _record_commit_inputs_on_stream(commit_stream, idx_mapping, num_sampled, num_computed_tokens, step)
+    commit_stream.wait_event(ready_event)
+    with torch.npu.stream(commit_stream):
+        super(AscendMambaHybridModelState, state).postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        done_event.record(commit_stream)
+    _PENDING_KDA_COMMIT_EVENTS[dev_idx] = done_event
+    return True
+
+
+def join_pending_kda_commit(device: torch.device | int | None = None) -> None:
+    """Wait (device-side only, zero CPU sync) for any in-flight async KDA commit.
+
+    If a deferred commit was stashed by ``postprocess_state`` and never launched
+    by the speculator (e.g. drafts skipped or no speculator), execute it inline
+    on the current stream before returning.
+    """
+    if not _DEFERRED_KDA_COMMITS and not _PENDING_KDA_COMMIT_EVENTS:
+        return
+    dev_idx = _resolve_npu_device_index(device)
+    if dev_idx in _DEFERRED_KDA_COMMITS:
+        launch_deferred_kda_commit(dev_idx, inline=True)
+    done_event = _PENDING_KDA_COMMIT_EVENTS.pop(dev_idx, None)
+    if done_event is not None:
+        torch.npu.current_stream(dev_idx).wait_event(done_event)
+
+
+def _record_commit_inputs_on_stream(
+    commit_stream: Any,
+    idx_mapping: torch.Tensor,
+    num_sampled: torch.Tensor,
+    num_computed_tokens: torch.Tensor | None,
+    step_metadatas: tuple[Any, ...],
+) -> None:
+    """Keep cross-stream commit inputs alive in the caching allocator until done."""
+    seen: set[int] = set()
+
+    def _mark(t: Any) -> None:
+        if isinstance(t, torch.Tensor) and t.device.type == "npu":
+            tid = id(t)
+            if tid not in seen:
+                seen.add(tid)
+                t.record_stream(commit_stream)
+
+    _mark(idx_mapping)
+    _mark(num_sampled)
+    _mark(num_computed_tokens)
+    for meta in step_metadatas:
+        commit = getattr(meta, "recoverssm_commit", None)
+        if commit is None:
+            continue
+        _mark(getattr(commit, "state_indices", None))
+        _mark(getattr(commit, "query_start_loc", None))
+        _mark(getattr(commit, "request_indices", None))
+        align = getattr(commit, "align", None)
+        if align is not None:
+            _mark(getattr(align, "block_table", None))
+            _mark(getattr(align, "num_computed_tokens", None))
 
 
 def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
@@ -324,6 +443,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         loads and read half-loaded state. Non-layerwise connectors can opt in
         to a bulk copy after the runner connector completes pre_forward.
         """
+        join_pending_kda_commit(self.device)
         if not self.mamba_prefix_caching:
             return
         pcp_manager = getattr(self, "pcp_manager", None)
@@ -390,9 +510,42 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         )
 
     def finish_execution(self, *, failed: bool) -> None:
+        join_pending_kda_commit(self.device)
         if failed:
             self._pending_bulk_copy = None
         super().finish_execution(failed=failed)
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor | int,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> None:
+        join_pending_kda_commit(self.device)
+        step = getattr(self.recoverssm, "_step", None) if self.recoverssm is not None else None
+        use_async = (
+            os.environ.get("VLLM_ASCEND_ASYNC_KDA_COMMIT", "1") != "0"
+            and self.device.type == "npu"
+            and step is not None
+            and len(step) > 0
+            and not isinstance(num_sampled, int)
+            and hasattr(torch, "npu")
+            and not torch.npu.is_current_stream_capturing()
+        )
+        if not use_async:
+            super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+            return
+
+        dev_idx = _resolve_npu_device_index(self.device)
+        _DEFERRED_KDA_COMMITS[dev_idx] = (
+            self,
+            idx_mapping,
+            num_sampled,
+            num_computed_tokens,
+            step,
+        )
+        if os.environ.get("VLLM_ASCEND_ASYNC_KDA_COMMIT_DEFER", "1") == "0":
+            launch_deferred_kda_commit(dev_idx)
 
     def _uses_global_mamba_pcp(self) -> bool:
         model_config = self.vllm_config.model_config
@@ -410,6 +563,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        join_pending_kda_commit(self.device)
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
         # Match the upstream Mamba contract without enabling DBO.
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
