@@ -1,0 +1,8 @@
+pr: 24667
+entries:
+  - category: performance
+    text: >-
+      Kimi K3.1 sequence-parallel decode uses one-pass padding for unaligned
+      Shared Expert outputs on supported Ascend NPUs. Padding and reduce-scatter
+      can overlap routed expert finalization in sequence-parallel-only mode.
+      Use the existing sequence-parallel serving configuration.
