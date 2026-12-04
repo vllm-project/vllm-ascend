@@ -33,6 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerBatchReqMeta,
     LayerBlockRange,
     LayerLoadTask,
+    LayerRangeReqMeta,
     LayerTransferTask,
     SharedBlockData,
 )
@@ -274,32 +275,29 @@ class TestKVTransferThread(unittest.TestCase):
 
 class TestLayerStoreRequestTracking(unittest.TestCase):
     def test_multiple_pending_saves_finish_only_after_all_complete(self):
-        for thread_type, transfer_size in ((KVCacheStoreLayerSendingThread, 16),):
-            with self.subTest(thread_type=thread_type.__name__):
-                thread = thread_type(
-                    FakeStore(),
-                    FakeTokenDatabase(),
-                    16,
-                    0,
-                    1,
-                    1,
-                    transfer_size,
-                    ready_event=threading.Event(),
-                    num_layers=1,
-                    layer_save_finished_events=[threading.Event()],
-                    sync_save_events=[MagicMock()],
-                )
-                thread.add_stored_request("r1")
-                thread.add_stored_request("r1")
-                thread.add_stored_request("r2")
+        thread = KVCacheStoreLayerSendingThread(
+            FakeStore(),
+            FakeTokenDatabase(),
+            block_size=16,
+            tp_rank=0,
+            dcp_size=1,
+            page_size_bytes=16,
+            ready_event=threading.Event(),
+            num_layers=1,
+            layer_save_finished_events=[threading.Event()],
+            sync_save_events=[MagicMock()],
+        )
+        thread.add_stored_request("r1")
+        thread.add_stored_request("r1")
+        thread.add_stored_request("r2")
 
-                self.assertEqual(thread.dec_stored_request("r1"), 1)
-                self.assertFalse(thread.try_finish_and_delete_stored_request("r1"))
-                self.assertEqual(thread.dec_stored_request("r1"), 0)
-                self.assertTrue(thread.try_finish_and_delete_stored_request("r1"))
-                self.assertIsNone(thread.dec_stored_request("r1"))
-                self.assertFalse(thread.try_finish_and_delete_stored_request("r1"))
-                self.assertEqual(thread.stored_requests, {"r2": 1})
+        self.assertEqual(thread.dec_stored_request("r1"), 1)
+        self.assertFalse(thread.try_finish_and_delete_stored_request("r1"))
+        self.assertEqual(thread.dec_stored_request("r1"), 0)
+        self.assertTrue(thread.try_finish_and_delete_stored_request("r1"))
+        self.assertIsNone(thread.dec_stored_request("r1"))
+        self.assertFalse(thread.try_finish_and_delete_stored_request("r1"))
+        self.assertEqual(thread.stored_requests, {"r2": 1})
 
 
 class TestGVALayerTransferFailures(unittest.TestCase):
@@ -324,7 +322,6 @@ class TestGVALayerTransferFailures(unittest.TestCase):
             token_database=FakeTokenDatabase(),
             block_size=16,
             tp_rank=0,
-            tp_size=1,
             dcp_size=1,
             page_size_bytes=16,
             ready_event=threading.Event(),
@@ -350,6 +347,15 @@ class TestGVALayerTransferFailures(unittest.TestCase):
         thread.request_queue.put([task])
         return thread, store, save_finished, task
 
+    def test_empty_save_skips_copy(self):
+        thread, store, _, task = self._make_sending_thread()
+        meta = thread.group_builders[0].build_addrs.return_value
+        meta.gvas_array = meta.addr_array = meta.size_array = np.asarray([], dtype=np.int64)
+
+        thread._handle_request([task])
+
+        store.store.batch_copy.assert_not_called()
+
     def test_write_finish_failure_completes_layer_and_reports_request(self):
         for missing_copy in (False, True):
             with self.subTest(missing_copy=missing_copy):
@@ -374,9 +380,14 @@ class TestGVALayerTransferFailures(unittest.TestCase):
     def test_write_finish_uses_last_actual_save_task(self):
         thread, store, _, task = self._make_sending_thread()
         thread.final_layer_id = 1
+        meta = thread.group_builders[0].build_addrs.return_value
+        meta.gvas_array = np.asarray([100, 200])
+        meta.addr_array = np.asarray([10, 20])
+        meta.size_array = np.asarray([16, 32])
 
         thread._handle_request([task])
 
+        store.store.batch_copy.assert_called_once_with([100, 200], [10, 20], [16, 32], 0)
         store.batch_write_finish.assert_called_once_with(["k0"], [0])
 
     def test_gva_save_failure_policy(self):
@@ -432,7 +443,6 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
             token_database=FakeTokenDatabase(),
             block_size=16,
             tp_rank=0,
-            tp_size=1,
             dcp_size=1,
             page_size_bytes=16,
             ready_event=threading.Event(),
@@ -473,8 +483,36 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
                 thread.raise_if_failed()
 
+    def test_range_load_submits_complete_segments_and_tracks_failed_blocks(self):
+        thread, _, _, _ = self._make_thread()
+        thread.m_store.batch_copy_get.return_value = [25, -1]
+        meta = LayerRangeReqMeta(
+            req_ids=["r1"],
+            layer_id=0,
+            block_ids=[1, 2],
+            keys=["k0", "k1"],
+            all_buffers=[[100], [200]],
+            all_sizes=[[25], [5]],
+            all_offsets=[[1000], [2000]],
+        )
+        shared = SharedBlockData(
+            block_ids_arr=np.asarray([1, 2]), block_gvas_arr=None, req_ids=["r1"], is_last_chunks=[False]
+        )
+
+        thread._handle_range_request(meta, shared)
+
+        thread.m_store.batch_copy_get.assert_called_once_with(
+            ["k0", "k1"], [[100], [200]], [[25], [5]], [[1000], [2000]]
+        )
+        self.assertEqual(thread._invalid_block_ids, {2})
+        self.assertEqual(thread._active_load_indices, {0})
+
     def test_handle_request_does_not_clear_worker_owned_tasks(self):
         thread, _, _, _ = self._make_thread()
+        meta = thread.group_builders[0].build_addrs.return_value
+        meta.gvas_array = np.asarray([100, 200])
+        meta.addr_array = np.asarray([10, 20])
+        meta.size_array = np.asarray([16, 32])
         task = LayerTransferTask(
             layer_id=1,
             block_ranges=[],
@@ -496,6 +534,7 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
         thread._handle_request(load_task)
 
         self.assertEqual(transfer_tasks, [task])
+        thread.m_store.store.batch_copy.assert_called_once_with([100, 200], [10, 20], [16, 32], 1)
 
     def test_empty_reuse_gate_waits_for_non_saving_rank_compute(self):
         thread, load_finished, save_finished, sync_events = self._make_thread()
@@ -542,7 +581,7 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
             call_order.append(("h2d", 1))
             return 0
 
-        thread._batch_copy_with_limits = MagicMock(side_effect=record_h2d)
+        thread.m_store.store.batch_copy.side_effect = record_h2d
         task = LayerTransferTask(
             layer_id=1,
             block_ranges=[],
@@ -1587,7 +1626,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
                 return [result[0] if memory_location is MemoryLocation.HOST else result[1]] * len(keys)
 
             store.get.side_effect = get
-            thread = KVCacheStoreRecvingThread(store, db, 16, rank, tp_size=2, host_memory_group_ids=frozenset({0}))
+            thread = KVCacheStoreRecvingThread(store, db, 16, rank, host_memory_group_ids=frozenset({0}))
 
             worker = KVPoolWorker.__new__(KVPoolWorker)
             worker.kv_recv_thread = thread

@@ -28,6 +28,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
+from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 
@@ -474,6 +475,88 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     )
     tensor_layers = {tuple(get_kv_cache_tensor_layers(tensor)) for tensor in plan.kv_cache_tensors}
     assert all((name,) in tensor_layers for name in draft_names)
+
+
+@pytest.mark.parametrize(
+    "method,num_speculative_tokens",
+    [(None, 0), ("deepseek_mtp", 3), ("dflash", 7)],
+    ids=["no-speculation", "mtp", "dflash2"],
+)
+def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, num_speculative_tokens):
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.worker.v2 import attn_utils
+
+    config = make_config()
+    config.speculative_config = (
+        SimpleNamespace(method=method, num_speculative_tokens=num_speculative_tokens) if method is not None else None
+    )
+    specs = make_specs()
+    main_name = "model.layers.3.attn"
+    kda_name = "model.layers.0.linear_attn"
+    native_kda_page_size = specs[kda_name].page_size_bytes
+    expected_main_stride = specs[main_name].page_size_bytes
+    draft_specs = {}
+    if method == "deepseek_mtp":
+        draft_specs = {
+            "model.layers.4.attn": specs[main_name],
+            "model.layers.4.indexer.k_cache": specs["model.layers.3.indexer.k_cache"],
+            "model.layers.4.indexer.tail_cache": specs["model.layers.3.indexer.tail_cache"],
+        }
+    elif method == "dflash":
+        config.parallel_config.prefill_context_parallel_size = 8
+        # This draft page exceeds the target MLA page, exposing generic pre-alignment.
+        draft_specs["draft.layers.4.attn"] = SlidingWindowSpec(
+            block_size=128,
+            num_kv_heads=16,
+            head_size=128,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+        )
+
+    # The layer fixtures already publish the backend's cache geometry.
+    layers = {
+        name: SimpleNamespace(
+            get_kv_cache_spec=lambda _config, spec=spec: spec,
+            get_kv_cache_config=lambda _config, spec=spec: make_layer_cache_configs({"layer": spec})["layer"],
+            get_attn_backend=lambda: None,
+            is_draft_layer=name in draft_specs,
+            align_kv_cache_with_mamba="indexer" not in name,
+            defer_hybrid_cache_alignment=(
+                isinstance(spec, MambaSpec) and Glm5NextLinearAttention.defer_hybrid_cache_alignment
+            ),
+        )
+        for name, spec in (specs | draft_specs).items()
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    if vllm_version_is("0.34.0"):
+        monkeypatch.setattr(attn_utils, "customize_attention_spec", lambda _backend, spec: spec)
+        get_layer_caches = attn_utils.get_kv_cache_spec
+    else:
+        monkeypatch.setattr(attn_utils, "customize_layer_config", lambda _backend, config, _name: config)
+        get_layer_caches = attn_utils.get_kv_cache_layer_configs
+
+    worker_caches = get_layer_caches(config)
+    kda_cache = worker_caches[kda_name]
+    assert getattr(kda_cache, "spec", kda_cache).page_size_bytes == native_kda_page_size
+    if method == "dflash":
+        # A pipeline stage can own recurrent layers and draft KV without target MLA.
+        local_layers = {name: layers[name] for name in (kda_name, *draft_specs)}
+        monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: local_layers)
+        local_kda_cache = get_layer_caches(config)[kda_name]
+        assert getattr(local_kda_cache, "spec", local_kda_cache).page_size_bytes == native_kda_page_size
+
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, worker_caches)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+    main_tensor = next(tensor for tensor in plan.kv_cache_tensors if main_name in get_kv_cache_tensor_layers(tensor))
+    assert main_tensor.block_stride == expected_main_stride
+    if method == "dflash":
+        draft_name = next(iter(draft_specs))
+        draft_tensor = next(
+            tensor for tensor in plan.kv_cache_tensors if draft_name in get_kv_cache_tensor_layers(tensor)
+        )
+        assert get_kv_cache_tensor_layers(draft_tensor) == [draft_name]
+        assert draft_tensor.block_stride == draft_specs[draft_name].page_size_bytes
 
 
 def test_misaligned_logical_block_is_rejected():

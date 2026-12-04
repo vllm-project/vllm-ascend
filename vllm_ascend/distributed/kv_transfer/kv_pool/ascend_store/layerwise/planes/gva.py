@@ -379,7 +379,8 @@ class GvaDataPlane(LayerwiseDataPlane):
 
         public_gvas: dict[str, int] = {}
         missing_keys: set[str] = set()
-        for keys in self._worker._layerwise_key_batches(list(public_keys)):
+        if public_keys:
+            keys = list(public_keys)
             addresses = self._lease_load_gvas(keys, missing_keys=missing_keys)
             if addresses is not None:
                 public_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
@@ -405,7 +406,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 continue
 
             private_gvas: dict[str, int] = {}
-            for keys in self._worker._layerwise_key_batches(list(private_keys)):
+            if private_keys:
+                keys = list(private_keys)
                 addresses = self._lease_load_gvas(keys, retry_private=True)
                 if addresses is not None:
                     private_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
