@@ -68,15 +68,16 @@ from vllm_ascend.utils import (
     refresh_block_size,
     update_cudagraph_capture_sizes,
     enable_sp,
+    vllm_version_is,
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 else:
     ModelConfig = None
     SpeculativeConfig = None
@@ -254,6 +255,24 @@ class NPUPlatform(Platform):
     ]
 
     @classmethod
+    def supports_eplb(cls) -> bool:
+        return True
+
+    @classmethod
+    def check_and_update_eplb_config(cls, parallel_config: ParallelConfig) -> None:
+        from vllm_ascend.patch.platform.patch_eplb import select_provisional_eplb_communicator
+
+        config = parallel_config.eplb_config
+        if config.policy is None:
+            config.policy = "stair"
+        if config.policy not in ("default", "stair"):
+            raise ValueError(f"Unknown Ascend EPLB policy: {config.policy!r}")
+        if config.communicator is None:
+            select_provisional_eplb_communicator(config)
+        elif config.communicator not in ("hixl", "torch_gloo"):
+            raise ValueError(f"Ascend EPLB requires the torch_gloo or hixl communicator, got {config.communicator!r}.")
+
+    @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
         return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
@@ -272,10 +291,28 @@ class NPUPlatform(Platform):
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
+        # 310P (the compatibility adaptor family) runs its own MRV1-aligned
+        # sampler post-processing instead of the Triton dispatcher table;
+        # register that path and stop there.
         if get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
             from vllm_ascend._310p.worker.v2.sample.dispatch import register_sampling_kernel_overrides
 
             register_sampling_kernel_overrides()
+            return
+
+        # Upstream platform hook (called from init_worker before any Triton
+        # kernel launch). Installs the NPU kernel overrides through the
+        # official dispatcher, replacing the retired
+        # patch/worker/patch_triton.py monkey patch. The HAS_TRITON guard
+        # mirrors the old import guard in patch/worker/__init__.py.
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON:
+            return
+
+        from vllm_ascend.triton_kernel_overrides import register_triton_kernels
+
+        register_triton_kernels()
 
     @classmethod
     def visible_device_id_to_physical_device_id(cls, device_id: int) -> int:
@@ -726,7 +763,8 @@ class NPUPlatform(Platform):
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
         )
         if (
-            not cache_config.enable_prefix_caching
+            vllm_version_is("0.34.0")
+            and not cache_config.enable_prefix_caching
             and using_kv_transfer_with_hybrid
             and cache_config.mamba_cache_mode == "align"
         ):
@@ -1764,6 +1802,7 @@ def _setup_compile_backend(
             [
                 "vllm::mla_forward",
                 "vllm::dsa_forward",
+                "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
                 "vllm::step5_sparse_attention_forward",
@@ -2009,16 +2048,19 @@ def adjust_dcp_kv_cache_interleave_size(
     ):
         return
 
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    # Prefer groups that participate in prefix caching. Main stores the
+    # block size and the prefix-cache policy directly on the group.
+    if vllm_version_is("0.34.0"):
+        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+        from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
-    from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-    # Match EngineCore's scheduler geometry: use the first spec of a
-    # uniform group and prefer groups that participate in prefix caching.
-    specs = [group.kv_cache_spec for group in kv_cache_groups]
-    specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
-    block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
-    block_size = min(block_sizes or [spec.block_size for spec in specs])
+        specs = [group.kv_cache_spec for group in kv_cache_groups]
+        specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
+        block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
+        block_size = min(block_sizes or [spec.block_size for spec in specs])
+    else:
+        block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
+        block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",

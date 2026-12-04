@@ -76,7 +76,6 @@ def worker():
     w._make_layerwise_partial_key = lambda r, group, block, end: f"{r.req_id}:snapshot:{block}:{end}"
     w._invalid_block_ids, w._invalid_block_ids_lock = set(), threading.Lock()
     w._save_disabled = threading.Event()
-    w.layerwise_max_transfer_blocks = 0
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
     reset(w)
@@ -179,7 +178,8 @@ def test_mixed_public_and_private_pages_preserve_logical_positions():
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
     import torch
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 
     w = worker()
     num_hashes = 32
