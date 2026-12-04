@@ -1,0 +1,10 @@
+{
+  "zai-org/GLM-5": {
+    "ascend_910c": {
+      "ascend_a3_w8a8": {
+        "connector": "MooncakeConnectorV1",
+        "router": "ascend-proxy"
+      }
+    }
+  }
+}
