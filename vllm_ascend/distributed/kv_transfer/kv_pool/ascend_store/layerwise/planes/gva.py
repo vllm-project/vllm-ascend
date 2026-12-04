@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -37,23 +36,9 @@ if TYPE_CHECKING:
 LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
 MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
 
-# A partial snapshot can be visible to readers before the rank responsible for
-# saving it has published its final layer.
+# SDK status for a key whose state does not match a readable lease. Publication
+# and visibility are guaranteed by MemCache; the framework fails fast on it.
 MEMCACHE_UNMATCHED_STATE = -3101
-PARTIAL_LEASE_RETRY_COUNT = 10
-PARTIAL_LEASE_RETRY_INTERVAL_S = 0.001
-
-
-def retry_private_read_lease(store, key: str, ttl_ms: int) -> int | None:
-    """Retry a private snapshot that was present but still being published."""
-    for _ in range(PARTIAL_LEASE_RETRY_COUNT):
-        time.sleep(PARTIAL_LEASE_RETRY_INTERVAL_S)
-        results = store.batch_add_lease([key], ttl_ms)
-        if results is None or len(results) != 1:
-            return None
-        if results[0] != MEMCACHE_UNMATCHED_STATE:
-            return results[0]
-    return MEMCACHE_UNMATCHED_STATE
 
 
 @dataclass
@@ -418,7 +403,7 @@ class GvaDataPlane(LayerwiseDataPlane):
 
             private_gvas: dict[str, int] = {}
             for keys in self._worker._layerwise_key_batches(list(private_keys)):
-                addresses = self._lease_load_gvas(keys, retry_private=True)
+                addresses = self._lease_load_gvas(keys)
                 if addresses is not None:
                     private_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
             if len(private_gvas) != len(private_keys):
@@ -429,9 +414,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 for group in groups
             ]
 
-    def _lease_load_gvas(
-        self, keys: list[str], *, retry_private: bool = False, missing_keys: set[str] | None = None
-    ) -> list[int] | None:
+    def _lease_load_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> list[int] | None:
         worker = self._worker
         infos = worker.m_store.batch_get_key_info(keys, for_load=True)
         if infos is None or len(infos) != len(keys):
@@ -463,14 +446,6 @@ class GvaDataPlane(LayerwiseDataPlane):
                 leased_indices.append(index)
                 continue
             status = result_by_key[key]
-            if retry_private and status == MEMCACHE_UNMATCHED_STATE:
-                status = retry_private_read_lease(worker.m_store, key, LAYERWISE_READ_LEASE_TTL_MS)
-                if status is None:
-                    return None
-                if status == 0:
-                    worker._step_load_keys.add(key)
-                    leased_indices.append(index)
-                    continue
             logger.warning("load_gvas: key=%s lease failed result=%d", key, status)
 
         # Refresh only after each lease pins the current allocation.

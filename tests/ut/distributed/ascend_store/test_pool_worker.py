@@ -3513,22 +3513,19 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(request.load_keys, keys)
         self.assertEqual(worker._step_load_keys, set(keys))
 
-    def test_batched_load_retries_each_partial_and_refreshes_under_lease(self):
+    def test_batched_load_unmatched_partial_fails_fast(self):
         worker = self._make_gva_worker(2)
         keys = ["group0-full", "group0-partial", "group1-full", "group1-partial"]
         before = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])] * 4
-        pinned = [SimpleNamespace(gva_list=lambda value=value: [value]) for value in range(301, 305)]
+        pinned = [SimpleNamespace(gva_list=lambda value=value: [value]) for value in (301, 303)]
         worker.m_store.batch_get_key_info.side_effect = [before, pinned]
-        worker.m_store.batch_add_lease.side_effect = [[0, -3101, 0, -3101], [0], [0]]
+        worker.m_store.batch_add_lease.return_value = [0, -3101, 0, -3101]
 
-        with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva.time.sleep") as sleep:
-            self.assertEqual(worker._data_plane._lease_load_gvas(keys, retry_private=True), [301, 302, 303, 304])
+        self.assertEqual(worker._data_plane._lease_load_gvas(keys), [301, 0, 303, 0])
 
-        self.assertEqual(
-            [call.args[0] for call in worker.m_store.batch_add_lease.call_args_list], [keys, keys[1:2], keys[3:]]
-        )
-        self.assertEqual(sleep.call_count, 2)
-        self.assertEqual(worker._step_load_keys, set(keys))
+        self.assertEqual(worker.m_store.batch_add_lease.call_count, 1)
+        self.assertEqual(worker.m_store.batch_add_lease.call_args.args[0], keys)
+        self.assertEqual(worker._step_load_keys, {"group0-full", "group1-full"})
 
     @staticmethod
     def _make_multi_block_gva_request(block_hashes):

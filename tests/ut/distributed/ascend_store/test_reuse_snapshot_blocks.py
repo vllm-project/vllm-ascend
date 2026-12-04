@@ -367,31 +367,25 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(m.can_save)
         self.assertFalse(m.load_keys)
 
-    def test_partial_lease_retry_is_bounded(self):
-        for recover in (False, True):
-            with self.subTest(recover=recover):
-                w = worker()
-                t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
-                save(w, step(t, 127, []))
-                reset(w)
-                m = step(t, 129, [], 127)
-                results = [[MEMCACHE_UNMATCHED_STATE], [0]] if recover else None
-                with (
-                    patch.object(
-                        w.m_store,
-                        "batch_add_lease",
-                        return_value=[MEMCACHE_UNMATCHED_STATE],
-                        side_effect=results,
-                    ) as lease,
-                    patch.object(time, "sleep") as sleep,
-                ):
-                    w._data_plane._prepare_load_gvas([m])
-                expected_retries = 1 if recover else 10
-                self.assertEqual(lease.call_count, 1 + expected_retries)
-                self.assertEqual(sleep.call_count, expected_retries)
-                self.assertTrue(all(call.args == (0.001,) for call in sleep.call_args_list))
-                self.assertEqual(w._invalid_block_ids, set() if recover else {1})
-                self.assertEqual(bool(m.load_keys), recover)
+    def test_partial_lease_unmatched_fails_fast(self):
+        w = worker()
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        save(w, step(t, 127, []))
+        reset(w)
+        m = step(t, 129, [], 127)
+        with (
+            patch.object(
+                w.m_store,
+                "batch_add_lease",
+                return_value=[MEMCACHE_UNMATCHED_STATE],
+            ) as lease,
+            patch.object(time, "sleep") as sleep,
+        ):
+            w._data_plane._prepare_load_gvas([m])
+        lease.assert_called_once()
+        sleep.assert_not_called()
+        self.assertEqual(w._invalid_block_ids, {1})
+        self.assertFalse(m.load_keys)
 
     def test_other_data_planes_keep_their_save_range(self):
         w = worker()
