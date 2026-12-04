@@ -1515,7 +1515,6 @@
 #       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
 #       PR #71659 natively.
 #
-
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
 # implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
 # prefix cache before the distributed recovery vote, releasing cancelled-step
@@ -1528,3 +1527,21 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** 38. File: platform/patch_qwen3vl_fps.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.models.qwen3_vl.Qwen3VLProcessingInfo._merge_and_resolve_mm_processor_kwargs`
+#    Why:
+#      v0.34.0 checks a merged per-video `fps` list with
+#      `is_list_of(sampled_fps, float)`. An integer list from request or engine
+#      `mm_processor_kwargs` fails the check, so the list is not split per
+#      video and video processing fails.
+#    How:
+#      Normalize homogeneous integer/float `fps` lists to floats at the single
+#      merge point used by `_apply_hf_processor_main` and `_get_per_video_kwargs`.
+#      Numeric values are unchanged; the scalar/list shape is preserved.
+#    Related PR:
+#      https://github.com/vllm-project/vllm/pull/68832
+#    Future Plan:
+#      Remove this patch when v0.34.0 is no longer supported. The verified-main
+#      pin already contains the upstream fix.
