@@ -1316,10 +1316,10 @@ class NPUWorker(GPUWorker):
         # EngineCore resolves these after planning the cache groups. Adopt the
         # final values before building worker attention metadata.
         cache_config = self.vllm_config.cache_config
-        if hasattr(kv_cache_config, "hash_block_size"):
-            cache_config.hash_block_size = kv_cache_config.hash_block_size
-        if hasattr(kv_cache_config, "cache_hit_alignment_tokens"):
-            cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
+        cache_config.hash_block_size = getattr(kv_cache_config, "hash_block_size", cache_config.hash_block_size)
+        cache_config.cache_hit_alignment_tokens = getattr(
+            kv_cache_config, "cache_hit_alignment_tokens", cache_config.cache_hit_alignment_tokens
+        )
 
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
