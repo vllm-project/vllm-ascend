@@ -8,9 +8,11 @@ is created at the START of every external-KV load attempt (sync or async),
 carries the scheduler-assigned transfer_generation captured once from the
 load spec, and accumulates the ACTUAL outcomes of every store GET the
 attempt issued. Nothing here invents success: an attempt that did not
-complete never reports, and an attempt whose failure geometry does not fit
-the v1 single-region contract emits no report at all (the scheduler's
-evidence gates then fail the delivery closed to recomputation).
+complete never reports, the published single-region producer keeps its
+exact-one-region shape, and the multi-region producer emits one report per
+failed block of the attempt -- or NOTHING at all when any block is
+unrepresentable (the scheduler's evidence gates then fail the delivery
+closed to recomputation).
 
 Accounting unit
 ---------------
@@ -357,8 +359,20 @@ class AscendStoreAttemptEvidence:
         unrepresentable: a partially reported attempt would let the repair
         cover a hole the connector never named. The published single-block
         case is byte-identical to to_failure_report().
+
+        Lifetime contract (terminality): only a COMPLETE attempt may
+        report. The per-block outcomes of an attempt that has not reached
+        terminality are not final -- its load may still write or fail
+        blocks -- so a report of it could authorize a repair over content
+        the attempt never vouched for. The worker drains only terminal
+        attempts (EvidenceBuffer.drain_terminal); this guard makes the
+        multi-region entry point fail closed on a non-terminal attempt
+        too, and it is the one lifetime-contract bit this producer needs
+        on top of the transfer identity the attempt already carries.
         """
         if KVLoadFailureReport is None:
+            return None
+        if not self.terminal:
             return None
         if not self.failed_blocks:
             return None

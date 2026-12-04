@@ -277,6 +277,82 @@ class TestAttemptEvidenceAccounting(unittest.TestCase):
         ev.finalize()
         self.assertIsNone(ev.to_failure_reports())
 
+    def test_multi_region_requires_a_terminal_attempt(self):
+        # [3] lifetime contract: an attempt whose load has not completed
+        # has no final per-block outcome, so it emits nothing -- the same
+        # "incomplete evidence never authorizes" rule the terminal
+        # attestation encodes.
+        ev = fill_attempt(make_attempt(), failed=(0, 3))
+        self.assertFalse(ev.terminal)
+        self.assertIsNone(ev.to_failure_reports())
+        ev.finalize()
+        self.assertIsNotNone(ev.to_failure_reports())
+
+    def test_single_block_multi_region_equals_published_single_region(self):
+        # [2] the one-block attempt's multi-region output IS the published
+        # single-region report, field for field: the new entry point does
+        # not change the published single-region producer.
+        ev = fill_attempt(make_attempt(), failed=(2,))
+        ev.finalize()
+        self.assertEqual(ev.to_failure_reports(), [ev.to_failure_report()])
+
+    def test_adjacent_failed_blocks_stay_separate_reports_for_the_scheduler(self):
+        # [2] two neighbouring failed blocks: one report per failed STORE
+        # OBJECT (the connector's granule); Core merges adjacent granules
+        # into one region at the initialized block size. The later report
+        # certifies its prefix (the earlier failure is a reported region),
+        # so its rollback equals its span start -- Core's merge
+        # precondition.
+        ev = fill_attempt(make_attempt(), failed=(1, 2))
+        ev.finalize()
+        reports = ev.to_failure_reports()
+        self.assertEqual([r.token_span for r in reports], [(16, 32), (32, 48)])
+        self.assertEqual([r.rollback_boundary for r in reports], [16, 32])
+        self.assertEqual([r.failed_block_ids for r in reports], [[101], [102]])
+        # Adjacent spans ((16,32)+(32,48)) merge into the region (16,48).
+        self.assertEqual(reports[0].token_span[1], reports[1].token_span[0])
+
+    def test_multi_region_without_the_core_contract_emits_nothing(self):
+        # [2] a pinned core without the PR1-3 contract cannot consume a
+        # report: the producer emits nothing (the activation gate keeps the
+        # path off; this is the fail-closed fallback behind it).
+        import vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence as evidence_module
+
+        ev = fill_attempt(make_attempt(), failed=(0, 3))
+        ev.finalize()
+        with patch.object(evidence_module, "KVLoadFailureReport", None):
+            self.assertIsNone(ev.to_failure_reports())
+            self.assertIsNone(ev.to_failure_report())
+
+    def test_multi_region_per_rank_partition_satisfies_the_core_geometry(self):
+        # [2/TP>1] the producer is rank-local: each TP rank reports only the
+        # blocks ITS GET failed (same attempt identity, its own block
+        # table); Core's aggregator stamps source_rank and folds identical
+        # duplicates. The union must satisfy Core F3's multi-region
+        # preconditions: one distinct report per failed block, ordered
+        # disjoint spans, identical attempt-level fields, and every later
+        # report's rollback == its own span start.
+        rank0 = fill_attempt(make_attempt(), failed=(1,))
+        rank1 = fill_attempt(make_attempt(), failed=(3,))
+        rank1.block_ids[3] = 203  # rank-local physical block id
+        rank0.finalize()
+        rank1.finalize()
+        (report0,) = rank0.to_failure_reports()
+        (report1,) = rank1.to_failure_reports()
+        reports = sorted([report0, report1], key=lambda r: r.token_span[0])
+        self.assertEqual([r.failed_block_ids for r in reports], [[101], [203]])
+        self.assertEqual([r.token_span for r in reports], [(16, 32), (48, 64)])
+        self.assertEqual([r.rollback_boundary for r in reports], [16, 48])
+        self.assertEqual({r.transfer_generation for r in reports}, {1})
+        self.assertEqual({r.restored_extent for r in reports}, {TOKEN_LEN})
+        self.assertEqual({r.healthy_above_span for r in reports}, {True})
+        self.assertEqual(
+            {tuple(r.observed_failed_layers) for r in reports},
+            {tuple(range(LAYERS))},
+        )
+        # source_rank is the aggregator's to stamp, never the producer's.
+        self.assertEqual({r.source_rank for r in reports}, {None})
+
     def test_unaligned_final_block_not_representable(self):
         # [2] restored_extent inside the failed block's span: padding would
         # claim content the attempt never vouched for.
@@ -494,6 +570,34 @@ class TestEvidenceBufferGenerations(unittest.TestCase):
             [current],
         )
 
+    def test_stale_multi_region_evidence_keeps_its_own_generation(self):
+        # [5] a stale attempt's terminal evidence still reaches the drain,
+        # but every region report echoes its OWN generation, so Core's
+        # identity partition drops it: stale evidence can never authorize a
+        # repair of the current attempt, and the current attempt's healthy
+        # evidence cannot be displaced by it.
+        buf = EvidenceBuffer()
+        old = fill_attempt(make_attempt(gen=1), failed=(0, 3))
+        old.finalize()
+        buf.start_attempt(old)
+        new = fill_attempt(make_attempt(gen=2))
+        new.finalize()
+        buf.start_attempt(new)
+        drained = buf.drain_terminal()
+        by_gen = {e.transfer_generation: e for e in drained}
+        self.assertEqual(set(by_gen), {1, 2})
+        stale_reports = by_gen[1].to_failure_reports()
+        self.assertEqual([r.transfer_generation for r in stale_reports], [1, 1])
+        self.assertEqual([r.failed_block_ids for r in stale_reports], [[100], [103]])
+        self.assertIsNone(by_gen[2].to_failure_reports())
+        # Core's partition rule: only evidence whose generation equals the
+        # request's latest scheduled attempt counts; none of it reports.
+        current_gen = 2
+        current_reports = [
+            r for e in drained if e.transfer_generation == current_gen for r in (e.to_failure_reports() or [])
+        ]
+        self.assertEqual(current_reports, [])
+
 
 class TestEvidenceGates(unittest.TestCase):
     """Activation gates: everything except the exact supported layout keeps
@@ -661,8 +765,47 @@ class TestSyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         self.assertEqual(report.failed_block_ids, [102])
         self.assertEqual(report.token_span, (32, 48))
         self.assertEqual(report.rollback_boundary, 32)
+
+    def test_multiple_failed_blocks_sync_load_multi_region_reports(self):
+        # [2] sync load: two non-adjacent failed store objects of ONE
+        # attempt drain as two region reports (ordered, disjoint, each with
+        # its own rollback boundary and the attempt's one identity), with
+        # the truthful attestation beside them.
+        worker = self._make_evidence_worker()
+        worker.m_store.get = MagicMock(return_value=[RC_OBJECT_NOT_FOUND, 0, 0, RC_FILE_READ_FAIL])
+        worker.token_database.set_group_buffers({0: [1000]}, {0: [BLOCK]})
+        worker.start_load_kv(self._meta([self._req()]))
+        self.assertEqual(worker.get_block_ids_with_load_errors(), set())
+        reports = worker.get_load_failure_reports()
+        self.assertEqual([r.failed_block_ids for r in reports], [[100], [103]])
+        self.assertEqual([r.token_span for r in reports], [(0, 16), (48, 64)])
+        self.assertEqual([r.rollback_boundary for r in reports], [0, 48])
+        self.assertEqual({r.transfer_generation for r in reports}, {1})
         (att,) = worker.get_load_attestations()
-        self.assertEqual(att.failed_objects, LAYERS)
+        self.assertEqual(att.failed_objects, 2 * LAYERS)
+        self.assertEqual(att.loaded_objects, 2 * LAYERS)
+        self.assertTrue(att.well_formed())
+
+    def test_unsupported_backend_multi_region_reports_are_not_content_certified(self):
+        # [2] a backend whose write-once binding is not a citable contract
+        # (memcache is forced to certification "none") still reports every
+        # failed region -- with healthy_above_span False, so Core caps the
+        # restoration at the repair span's end instead of reusing
+        # uncertified above-span content.
+        worker = self._make_evidence_worker(extra_config={"backend": "memcache"})
+        self.assertEqual(worker._evidence_certification, "none")
+        worker.m_store.get = MagicMock(return_value=[RC_OBJECT_NOT_FOUND, 0, 0, RC_FILE_READ_FAIL])
+        worker.token_database.set_group_buffers({0: [1000]}, {0: [BLOCK]})
+        worker.start_load_kv(self._meta([self._req()]))
+        reports = worker.get_load_failure_reports()
+        self.assertEqual(len(reports), 2)
+        self.assertTrue(all(r.healthy_above_span is False for r in reports))
+        self.assertEqual({r.transfer_generation for r in reports}, {1})
+        (att,) = worker.get_load_attestations()
+        self.assertEqual(att.certification, "none")
+        self.assertEqual(att.certified_objects, 0)
+        self.assertFalse(att.certifies_content())
+        self.assertTrue(att.well_formed())
 
     def test_whole_batch_exception_fails_all_expected_blocks(self):
         # [3] backend caught an exception: every expected block failed;
@@ -762,6 +905,24 @@ class TestSyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         meta = AscendConnectorMetadata(preempted_req_ids={"r1", "r2"}, loading_req_ids=set())
         worker.get_finished({"r3"}, meta)
         self.assertIsNone(worker.evidence_buffer.get_attempt("r1"))
+
+    def test_quarantined_unknown_writer_attempt_emits_nothing(self):
+        # [4/lifetime] the transport-lifetime contract's unknown-writer
+        # quarantine (delivered by the stacked lifetime change, not
+        # duplicated here) drops the attempt's evidence by IDENTITY before
+        # the drain: no region report and no terminal attestation reaches
+        # the scheduler, so no repair can be authorized over blocks whose
+        # transport writer may still be running.
+        worker = self._make_evidence_worker()
+        worker.m_store.get = MagicMock(return_value=[RC_OBJECT_NOT_FOUND, 0, 0, RC_OBJECT_NOT_FOUND])
+        worker.token_database.set_group_buffers({0: [1000]}, {0: [BLOCK]})
+        worker.start_load_kv(self._meta([self._req()]))
+        # Exactly what the quarantine path does before publishing its
+        # non-terminal statement: drop this attempt's own identity only.
+        worker.evidence_buffer.drop_if_identity("r1", 1)
+        self.assertEqual(worker.get_load_failure_reports(), [])
+        self.assertEqual(worker.get_load_attestations(), [])
+        self.assertEqual(worker.get_block_ids_with_load_errors(), set())
 
     def test_no_identity_attempt_keeps_flat_channel(self):
         # [4] a load spec without a generation (unscheduled attempt)
@@ -935,6 +1096,21 @@ class TestAsyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         (ev,) = buf.drain_terminal()
         rep = ev.to_failure_report()
         self.assertEqual(rep.failed_block_ids, [102])
+        self.assertEqual(thread._invalid_block_ids, set())
+
+    def test_async_multiple_failed_blocks_multi_region_reports(self):
+        # [2] async receive path: the same one-report-per-failed-block
+        # producer wiring, one attempt identity, ordered disjoint regions.
+        store = RcStore([0, RC_OBJECT_NOT_FOUND, 0, RC_OBJECT_NOT_FOUND])
+        thread, buf = self._make_thread(store)
+        thread.request_queue.put(self._req())
+        thread._handle_request(self._req())
+        (ev,) = buf.drain_terminal()
+        reports = ev.to_failure_reports()
+        self.assertEqual([r.failed_block_ids for r in reports], [[101], [103]])
+        self.assertEqual([r.token_span for r in reports], [(16, 32), (48, 64)])
+        self.assertEqual([r.rollback_boundary for r in reports], [16, 48])
+        self.assertEqual({r.transfer_generation for r in reports}, {1})
         self.assertEqual(thread._invalid_block_ids, set())
 
     def test_async_whole_batch_exception_fails_all(self):
