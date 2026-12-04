@@ -183,7 +183,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise ValueError(
                 "[FT] scale_down requires EPLB with num_redundant_experts > 0 to re-host the dead rank's experts."
             )
-        self._get_drafter_reload_info()
+        drafter_info = self._get_drafter_reload_info()
         ascend_config = get_ascend_config()
         if ascend_config.enable_fused_mc2:
             raise ValueError(
@@ -205,6 +205,9 @@ class WorkerSentinel(GPUWorkerSentinel):
             self.worker.vllm_config.model_config,
             self.worker.vllm_config.load_config,
         )
+        if drafter_info is not None:
+            draft_state, draft_model_config, draft_load_config = drafter_info
+            validate_expert_checkpoint_layout(draft_state.model, draft_model_config, draft_load_config)
 
     def _max_reachable_num_tokens(self) -> int:
         """Largest batch in tokens: max_num_batched_tokens or the largest graph capture size."""
@@ -256,15 +259,6 @@ class WorkerSentinel(GPUWorkerSentinel):
         drafter_info = self._get_drafter_reload_info()
         if drafter_info is not None:
             drafter_state, draft_model_config, draft_load_config = drafter_info
-            draft_layer = drafter_state.model.moe_layers[0]
-            draft_ep_size = getattr(draft_layer, "routed_experts", draft_layer).moe_config.ep_size
-            target_ep_size = get_ep_group().world_size
-            if draft_ep_size != target_ep_size:
-                raise ValueError(
-                    f"[FT] scale_down requires the drafter's EP size ({draft_ep_size}) to match the "
-                    f"target's ({target_ep_size}); otherwise expert weights are reloaded into the "
-                    f"wrong physical slots."
-                )
             models.append((drafter_state.model, drafter_state, draft_model_config, draft_load_config))
 
         for model, model_state, model_config, load_config in models:
@@ -326,4 +320,13 @@ class WorkerSentinel(GPUWorkerSentinel):
             )
         if spec is None or spec.draft_model_config is None:
             raise ValueError("[FT] scale_down requires draft_model_config for an EPLB-registered drafter.")
+        draft_layer = state.model.moe_layers[0]
+        draft_ep_size = getattr(draft_layer, "routed_experts", draft_layer).moe_config.ep_size
+        target_ep_size = get_ep_group().world_size
+        if draft_ep_size != target_ep_size:
+            raise ValueError(
+                f"[FT] scale_down requires the drafter's EP size ({draft_ep_size}) to match the "
+                f"target's ({target_ep_size}); otherwise expert weights are reloaded into the "
+                f"wrong physical slots."
+            )
         return state, spec.draft_model_config, get_draft_load_config(self.worker.vllm_config)
