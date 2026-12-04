@@ -1528,5 +1528,6 @@
 # worker/patch_async_output.py retains completed native async outputs until a
 # successful forward or coordinated device recovery can release them safely.
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
-# to reset the affected DP prefix cache before the distributed recovery vote. Remove this
+# implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
+# prefix cache before the distributed recovery vote. Remove this
 # selection when upstream exposes a post-worker, pre-vote recovery callback.

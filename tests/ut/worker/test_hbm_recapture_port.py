@@ -133,18 +133,17 @@ def test_failed_recapture_keeps_worker_quarantined():
 
 
 @pytest.mark.parametrize(
-    "decision,abort,policy,v2,mode,expected",
+    "decision,abort,policy,mode,expected",
     [
-        (b"normal", False, "recompute", True, MODES.FULL, True),
-        (b"normal", True, "recompute", True, MODES.FULL, False),
-        (b"normal", False, "abort", True, MODES.FULL, False),
-        (b"normal", False, "recompute", False, MODES.FULL, False),
-        (b"normal", False, "recompute", True, MODES.NONE, False),
-        (b"kv", True, "abort", True, MODES.NONE, True),
-        (b"kv", True, "recompute", True, MODES.PIECEWISE, True),
+        (b"normal", False, "recompute", MODES.FULL, True),
+        (b"normal", True, "recompute", MODES.FULL, False),
+        (b"normal", False, "abort", MODES.FULL, False),
+        (b"normal", False, "recompute", MODES.NONE, False),
+        (b"kv", True, "abort", MODES.NONE, True),
+        (b"kv", True, "recompute", MODES.PIECEWISE, True),
     ],
 )
-def test_retry_selects_graph_recovery(decision, abort, policy, v2, mode, expected):
+def test_retry_selects_graph_recovery(decision, abort, policy, mode, expected):
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py",
         ["WorkerSentinel"],
@@ -159,7 +158,6 @@ def test_retry_selects_graph_recovery(decision, abort, policy, v2, mode, expecte
     sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
     sentinel.worker = NS(
         rank=0,
-        use_v2_model_runner=v2,
         model_runner=NS(compilation_config=NS(cudagraph_mode=mode)),
         parallel_config=NS(
             world_size=2,

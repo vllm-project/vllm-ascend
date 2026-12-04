@@ -103,25 +103,3 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         "pool_buffers",
         "pool_threads",
     ]
-
-
-def test_healthy_graph_wait_has_no_recovery_deadline(monkeypatch):
-    import sys
-
-    wait = load_method("vllm_ascend/compilation/acl_graph.py", "ACLGraphWrapper", "_synchronize_before_replay")
-    stream = NS(query=Mock(side_effect=[False, False, True]))
-    check = Mock()
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.worker.sentinel.npu_worker_sentinel", NS(raise_if_worker_faulted=check)
-    )
-    wait.__globals__.update(
-        torch=NS(npu=NS(current_stream=lambda: stream)),
-        time=NS(sleep=Mock(), monotonic=Mock(side_effect=AssertionError("No elapsed-time fault inference"))),
-        _FT_STREAM_POLL_INTERVAL_SEC=0.001,
-    )
-    wait(NS(vllm_config=NS(parallel_config=NS(enable_fault_tolerance=True))))
-    assert check.call_count == 2
-    stream.query.side_effect = [False]
-    check.side_effect = RuntimeError("confirmed fault")
-    with pytest.raises(RuntimeError, match="confirmed fault"):
-        wait(NS(vllm_config=NS(parallel_config=NS(enable_fault_tolerance=True))))

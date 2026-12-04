@@ -60,15 +60,14 @@ if TYPE_CHECKING:
 _sentinel: "WorkerSentinel | None" = None
 
 
-def raise_if_worker_faulted() -> None:
-    if _sentinel is not None and _sentinel.worker_faulted and not _sentinel._graph_recovery_pending:
-        raise RuntimeError("Worker faulted while waiting for graph replay")
-
-
 def _agree_retry(
     store: torch.distributed.Store, rank_key: str, members: list[str], report: str, timeout: timedelta
 ) -> bytes:
-    """Publish one final result for every rank, including a timeout racing the last report."""
+    """Agree before restart so no rank rebuilds collectives while a peer rejects retry.
+
+    All DP/TP participants also need the same graph-recapture decision.
+    compare_set prevents late reports from reversing a timeout or rejection.
+    """
     store.set(rank_key, report)
     if store.check(members):
         reports = store.multi_get(members)
@@ -100,7 +99,7 @@ def fault_barrier_wrapper(func: Callable):
 
     On the first fault, quarantine the worker and propagate the original
     exception to EngineCore. Do not reset the device here: recovery starts
-    only when EngineCore dispatches the FT command selected by Motor.
+    only when EngineCore dispatches a coordinated recovery command.
     While quarantined, wrapped methods raise without touching the device.
     """
 
@@ -238,6 +237,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         return sorted(workers, key=lambda worker: not hasattr(worker, "m_store"))
 
     def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
+        """Stop device work and release transfers before inspecting UCE addresses.
+
+        Classify before restart repairs the device, then agree across workers;
+        EngineCore's later vote covers recovery completion and prefix reset.
+        """
         params = ft_request.params
         round_id = params["recovery_round"]
         dp_rank, dp_size = int(params["dp_group_rank"]), int(params["dp_group_size"])
@@ -290,7 +294,6 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
         self._graph_recovery_pending = decision == b"kv" or (
             not params.get("abort", False)
-            and self.worker.use_v2_model_runner
             and parallel.fault_tolerance_config.request_failure_policy == "recompute"
             and self.worker.model_runner.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         )
@@ -303,6 +306,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             ft_request.instruction,
             self.worker.rank,
         )
+        # The upstream scale_down path also calls retry with its original instruction.
         if ft_request.instruction == "retry":
             self._prepare_retry(ft_request)
             self._restart_device()

@@ -14,6 +14,11 @@ def take_prefix_reset_required(worker):
 
 
 class AscendEngineCoreSentinel(EngineCoreSentinel):
+    def __init__(self, engine, parallel_config):
+        self._check_prefix_cache = False
+        self._prefix_reset_failed = False
+        super().__init__(engine, parallel_config)
+
     def _recover_and_vote(self, ft_request, terminal):
         self._check_prefix_cache = ft_request.instruction == "retry" and ft_request.params.get("abort", False)
         try:
@@ -22,7 +27,7 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             self._check_prefix_cache = False
 
     def _drain_batch_queue(self):
-        if getattr(self, "_prefix_reset_failed", False):
+        if self._prefix_reset_failed:
             raise RuntimeError("Previous HBM prefix reset failed; engine restart required")
         self._prefix_reset_failed = self._check_prefix_cache
         super()._drain_batch_queue()

@@ -29,8 +29,6 @@ def recover_acl_graphs(worker, request_id: str) -> None:
         with set_current_vllm_config(runner.vllm_config):
             _rebuild_mc2_after_recovery(worker, request_id)
         return
-    if not worker.use_v2_model_runner:
-        raise RuntimeError("HBM UCE graph recapture requires the V2 model runner")
     _recover_v2_graphs(worker, request_id)
 
 

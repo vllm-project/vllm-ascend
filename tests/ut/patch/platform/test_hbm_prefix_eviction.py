@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU regression contracts for DP-local prefix reset before the recovery vote."""
 
+import runpy
+from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 
 def sentinel_for(manager, hits, events):
-    from vllm_ascend.core.hbm_recovery import AscendEngineCoreSentinel
+    # Load the patch without platform bootstrap, which requires NPU libraries.
+    path = Path(__file__).parents[4] / "vllm_ascend/patch/platform/patch_engine_core_sentinel.py"
+    AscendEngineCoreSentinel = runpy.run_path(str(path))["AscendEngineCoreSentinel"]
 
     workers = [NS(worker_sentinel=NS(prefix_reset_required=hit)) for hit in hits]
 
@@ -20,7 +24,9 @@ def sentinel_for(manager, hits, events):
             events.append("hits")
             return [method(worker) for worker in workers]
 
-    sentinel = AscendEngineCoreSentinel.__new__(AscendEngineCoreSentinel)
+    with patch.object(AscendEngineCoreSentinel.__bases__[0], "__init__", return_value=None):
+        sentinel = AscendEngineCoreSentinel(None, None)
+    assert not sentinel._check_prefix_cache and not sentinel._prefix_reset_failed
     sentinel.engine = NS(model_executor=NS(collective_rpc=rpc), batch_queue=None, scheduler=manager)
     sentinel._initial_dp_size = 1
     sentinel._reinit_groups = Mock()

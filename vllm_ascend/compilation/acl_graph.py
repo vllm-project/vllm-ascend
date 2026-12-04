@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
-import time
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -39,7 +38,6 @@ _STREAM_RESOURCE_ERROR_MARKERS = (
     "stream resources are insufficient",
 )
 _OLD_HDK_CAPTURE_ERROR_MARKERS = ("alloc sq cq fail",)
-_FT_STREAM_POLL_INTERVAL_SEC = 0.001
 
 
 def _is_stream_resource_capture_error(exc: RuntimeError) -> bool:
@@ -301,27 +299,13 @@ class ACLGraphWrapper:
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
         if not self.enable_enpu and need_sync:
-            self._synchronize_before_replay()
+            torch.npu.current_stream().synchronize()
         if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
             self._updatable_graph_replay(forward_context, entry.aclgraph)
         else:
             entry.aclgraph.replay()
         logger.info_once("ACL graph replay is active (logged once).")
         return entry.output
-
-    def _synchronize_before_replay(self) -> None:
-        stream = torch.npu.current_stream()
-        parallel = self.vllm_config.parallel_config
-        if not parallel.enable_fault_tolerance:
-            stream.synchronize()
-            return
-        # Lazy import avoids the graph recovery -> acl_graph import cycle.
-        from vllm_ascend.worker.sentinel.npu_worker_sentinel import raise_if_worker_faulted
-
-        # Execution duration alone does not establish a device fault.
-        while not stream.query():
-            raise_if_worker_faulted()
-            time.sleep(_FT_STREAM_POLL_INTERVAL_SEC)
 
     def _updatable_graph_replay(
         self,
