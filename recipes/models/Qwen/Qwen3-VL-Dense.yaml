@@ -9,13 +9,14 @@ meta:
   provider: "Qwen"
   description: "Qwen3-VL dense VLMs (8B/32B) on Ascend — A3 BF16 verified with vLLM Ascend 0.23.0."
   date_added: "2026-10-19"
-  date_updated: "2026-12-02"
+  date_updated: "2026-12-04"
   tasks:
     - multimodal
   performance_headline: "A3 BF16 image-text serving for Qwen3-VL 8B (TP1) and 32B (TP2)"
   default_hardware: ascend_910c
   hardware:
-    ascend_910c: verified
+    # Image-smoke only (no AISBench accuracy numbers yet); keep supported.
+    ascend_910c: supported
 
 model:
   model_id: "Qwen/Qwen3-VL-8B-Instruct"
