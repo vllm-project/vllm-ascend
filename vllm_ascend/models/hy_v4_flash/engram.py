@@ -452,14 +452,21 @@ class FlashEmbedding(nn.Module):
             requires_grad=False,
         )
         self.fp8 = dtype == torch.float8_e4m3fn
+        # INT8 tables store one FP32 scale per GROUP channels instead of a
+        # single BF16 row scale, so the scale tensor cannot be sized until the
+        # checkpoint's scale shard reveals the group count.
+        self.int8 = dtype == torch.int8
+        self.scale_group = None
         self.embedding.register_parameter("weight_scale_inv", None)
+        self.embedding.register_parameter("scale", None)
         if self.fp8:
             self.embedding.weight_scale_inv = nn.Parameter(
                 self._allocate_storage((rows,), torch.bfloat16, "weight_scale_inv"),
                 requires_grad=False,
             )
         for parameter in self.embedding.parameters():
-            set_weight_attrs(parameter, {"weight_loader": self._load_shard})
+            if parameter is not None:
+                set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
     def _allocate_storage(self, shape, dtype, leaf):
         if self._shared_group is not None and shape[0]:
@@ -548,27 +555,50 @@ class FlashEmbedding(nn.Module):
                 requires_grad=False,
             )
             set_weight_attrs(self.embedding.weight_scale_inv, {"weight_loader": self._load_shard})
+        if leaf == "scale" and self.embedding.scale is None:
+            # INT8-group tables name their FP32 group scales ``scale`` in the
+            # checkpoint. Size follows the shard's group count once it arrives.
+            self.embedding.scale = nn.Parameter(
+                self.embedding.weight.new_empty(0, dtype=torch.float32),
+                requires_grad=False,
+            )
+            set_weight_attrs(self.embedding.scale, {"weight_loader": self._load_shard})
         self._load_shard(getattr(self.embedding, leaf), value)
 
     def _load_shard(self, parameter, value):
         is_weight = parameter is self.embedding.weight
-        expected = (self.num_embeddings, self.dim) if is_weight else (self.num_embeddings,)
-        dtypes = (torch.bfloat16, torch.float8_e4m3fn) if is_weight else (torch.bfloat16,)
+        is_scale = parameter is getattr(self.embedding, "scale", None)
+        if is_scale:
+            expected = (self.num_embeddings, value.shape[1])
+            dtypes = (torch.float32,)
+            storage_dtype = torch.float32
+            leaf = "scale"
+        else:
+            expected = (self.num_embeddings, self.dim) if is_weight else (self.num_embeddings,)
+            dtypes = (
+                (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
+                if is_weight
+                else (torch.bfloat16,)
+            )
+            storage_dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
+            leaf = "weight" if is_weight else "weight_scale_inv"
         if tuple(value.shape) != expected or value.dtype not in dtypes:
             raise ValueError(f"Invalid Engram table: {tuple(value.shape)}/{value.dtype}")
-        storage_dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
         if parameter.numel() and parameter.dtype != storage_dtype:
             raise ValueError("Engram table dtype changed during weight reload")
         if is_weight:
             if value.dtype != torch.float8_e4m3fn and self.embedding.weight_scale_inv is not None:
                 raise ValueError("BF16 Engram table must not have FP8 row scales")
-        elif self.embedding.weight.numel() and not self.fp8:
+            if value.dtype == torch.int8 and self.scale_group is not None:
+                if self.dim % self.scale_group:
+                    raise ValueError("INT8 Engram group scale does not divide the row width")
+        elif not is_scale and self.embedding.weight.numel() and not (self.fp8 or self.int8):
             raise ValueError("BF16 Engram table must not have FP8 row scales")
         if parameter.numel() == 0:
             parameter.data = self._allocate_storage(
                 (self.vocab_end - self.vocab_start, *expected[1:]),
                 storage_dtype,
-                "weight" if is_weight else "weight_scale_inv",
+                leaf,
             )
         shard = value[self.vocab_start : self.vocab_end]
         if storage_dtype == torch.uint8:
@@ -576,16 +606,40 @@ class FlashEmbedding(nn.Module):
         self._copy_shared_weight(parameter, shard)
         if is_weight:
             self.fp8 = value.dtype == torch.float8_e4m3fn
+            self.int8 = value.dtype == torch.int8
+        elif is_scale:
+            self.scale_group = self.dim // int(value.shape[1])
         if is_weight and self.fp8 and self.embedding.weight_scale_inv is None:
             self.embedding.weight_scale_inv = nn.Parameter(
                 parameter.new_empty(0, dtype=torch.bfloat16), requires_grad=False
             )
             set_weight_attrs(self.embedding.weight_scale_inv, {"weight_loader": self._load_shard})
 
+    def _dequant_int8(self, rows, flat_local):
+        scale = self.embedding.scale
+        group = self.scale_group
+        width = rows.shape[-1]
+        if group is None or width % group:
+            raise ValueError("INT8 Engram table has no valid group scale")
+        scales = scale.index_select(0, flat_local).float()
+        codes = rows.float().unflatten(-1, (width // group, group))
+        scales = scales.view(*codes.shape[:-2], width // group, 1)
+        return (codes * scales).flatten(-2)
+
+    def _prefetch_int8(self, hashes):
+        local_hashes = hashes[:, self.head_start : self.head_end]
+        rows, flat_local = self.gather_rows(hashes)
+        rows = self._dequant_int8(rows, flat_local)
+        owned = (local_hashes >= self.vocab_start) & (local_hashes < self.vocab_end)
+        rows = rows.masked_fill(~owned.unsqueeze(-1).to(rows.device), 0)
+        return rows.to(hashes.device)
+
     def prefetch_rows(self, hashes):
         from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
         from vllm_ascend.ops.triton.engram_lookup import gather_flash_engram_rows
 
+        if self.int8:
+            return self._prefetch_int8(hashes)
         weight = self._host_buffers["weight"]
         scale = self._host_buffers.get("weight_scale_inv") if self.fp8 else None
         return gather_flash_engram_rows(
@@ -611,6 +665,8 @@ class FlashEmbedding(nn.Module):
 
     def forward(self, hashes):
         rows, flat_local = self.gather_rows(hashes)
+        if self.int8:
+            return self._dequant_int8(rows, flat_local).to(hashes.device)
         rows = rows.to(hashes.device)
         if self.fp8:
             scale = self.embedding.weight_scale_inv
@@ -686,7 +742,11 @@ class FlashEngram(nn.Module):
 
     def load_weight(self, leaf, value):
         embedding = self.multi_head_embedding
-        if leaf in {"multi_head_embedding.embedding.weight", "multi_head_embedding.embedding.weight_scale_inv"}:
+        if leaf in {
+            "multi_head_embedding.embedding.weight",
+            "multi_head_embedding.embedding.weight_scale_inv",
+            "multi_head_embedding.embedding.scale",
+        }:
             embedding.load_weight(leaf.rsplit(".", 1)[1], value)
         else:
             if leaf.startswith("lookup_per_head_norms."):
