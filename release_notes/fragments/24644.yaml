@@ -1,0 +1,8 @@
+# rename to release_notes/fragments/24644.yaml after the PR is opened
+pr: 24644
+entries:
+  - category: bugfix
+    text: >-
+      Qwen4Exp models now fall back to the legacy GBSA attention path when the
+      CANN build has no `aclnnQsaUnionInputs` symbol (CANN 9.3.0), instead of
+      failing at the first fused-QSA union dispatch.
