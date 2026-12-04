@@ -3,13 +3,23 @@
 meta:
   hardware:
     ascend_910b: verified
+    ascend_910c: verified
+  default_variant:
+    ascend_910c: ascend_a3_w8a8c8
 hardware_notes:
-   ascend_910b:
+  ascend_910b:
     title: W8A8C8 prefill/decode disaggregation on Ascend 910B
     body: Validated on 8 nodes x 8 NPU (64x Ascend 910B, 64 GB HBM each), prefill pool 4 nodes at PP 4 x TP8 x DP1 and decode pool 4 nodes at DP16 x TP2
     link:
       label: vLLM Ascend GLM-5.2 & 5.3 tutorial
       href: https://docs.vllm.ai/projects/ascend/en/v0.30.0/tutorials/models/GLM5.2.html      
+  ascend_910c:
+    title: GLM-5.2 on one, two or four A3 nodes
+    body: 'Validated W8A8C8 serving on 16-NPU A3 nodes with vLLM Ascend 0.30.0: single-node TP16, two-node data/expert
+      parallelism and four-node prefill/decode disaggregation.'
+    link:
+      label: v0.30.0 Ascend tutorial
+      href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md
 strategy_hardware:
   single_node_tep:
     npu: unsupported
@@ -21,9 +31,13 @@ strategy_hardware:
     npu: unsupported
   multi_node_dep:
     npu: unsupported
+    ascend_910c: supported
   pd_cluster:
     npu: unsupported
     ascend_910b: supported
+    ascend_910c: supported
+  single_node_tp:
+    ascend_910c: supported
 strategy_min_gpus:
   ascend_910b:
     pd_cluster: 64
@@ -75,6 +89,53 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
+  ascend_a3_w8a8c8:
+    model_id: Eco-Tech/GLM-5.2-w8a8c8
+    hub: modelscope
+    label: A3 W8A8C8
+    precision: int8
+    vram_minimum_gb: 893
+    description: ModelSlim checkpoint validated on Ascend A3 with vLLM Ascend 0.30.0.
+    supported_hardware:
+    - ascend_910c
+    supported_features: []
+    supported_frontends:
+    - python
+    tp: 16
+    base_args:
+    - --host
+    - 0.0.0.0
+    - --enable-expert-parallel
+    - --seed
+    - '1024'
+    - --served-model-name
+    - glm
+    - --tool-call-parser
+    - glm47
+    - --reasoning-parser
+    - glm47
+    - --enable-auto-tool-choice
+    - --trust-remote-code
+    - --quantization
+    - ascend
+    - --kv-cache-dtype
+    - int8
+    - --attention_config.indexer_kv_dtype
+    - int8
+    extra_env:
+      VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+      HCCL_OP_EXPANSION_MODE: AIV
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
+        docker_serve_command: vllm serve
+        docker_shm_size: 512g
+        install:
+          pip: false
+          docker:
+            vllm_version: 0.30.0
+            note: Validated vLLM / vLLM Ascend 0.30.0 A3 image.
 presets:
   ascend_a2_w8a8c8_pd:
     label: W8A8C8 PD (1P + 1D)
@@ -171,3 +232,302 @@ presets:
               decode:
                 dp_size: 16
                 tp_size: 2
+  ascend_a3_single:
+    label: A3 single-node TP16
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants:
+    - ascend_a3_w8a8c8
+    default: true
+    source:
+      label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
+      href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md
+      key: glm52/single-a3-v030/run01
+      revision: v0.30.0
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
+    select:
+      frontend: python
+      kv_offload: 'off'
+    tp: 16
+    args:
+    - --port
+    - '8000'
+    - --api-server-count
+    - '1'
+    - --max-num-seqs
+    - '12'
+    - --max-model-len
+    - '32768'
+    - --max-num-batched-tokens
+    - '8192'
+    - --gpu-memory-utilization
+    - '0.92'
+    - --compilation-config
+    - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    - --additional-config
+    - '{"enable_dsa_cp":true,"enable_balance_scheduling":true,"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
+    - --speculative-config
+    - '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}'
+    - --data-parallel-size
+    - '1'
+    env:
+      HCCL_BUFFSIZE: '200'
+    runbook: |
+      One A3 node (16 x 64 GB NPU), TP16 and DP1. Validated with real Eco-Tech/GLM-5.2-w8a8c8 weights, HTTP inference and a fixed 32-question GSM8K-Lite AISBench sample. 32/32 requests succeeded and 31/32 answers were correct.
+  ascend_a3_two_nodes:
+    label: A3 two-node DP8 TP4
+    hardware: ascend_910c
+    strategy: multi_node_dep
+    variants:
+    - ascend_a3_w8a8c8
+    default: true
+    source:
+      label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
+      href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md
+      key: glm52/two-a3-v030/run01
+      revision: v0.30.0
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
+    select:
+      frontend: python
+      kv_offload: 'off'
+      nodes: 2
+    data_parallel_lb: internal
+    args:
+    - --port
+    - '8000'
+    - --safetensors-load-strategy
+    - prefetch
+    - --api-server-count
+    - '1'
+    - --data-parallel-rpc-port
+    - '12980'
+    - --max-num-seqs
+    - '6'
+    - --max-model-len
+    - '202752'
+    - --max-num-batched-tokens
+    - '4096'
+    - --gpu-memory-utilization
+    - '0.90'
+    - --enable-chunked-prefill
+    - --enable-prefix-caching
+    - --async-scheduling
+    - --compilation-config
+    - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    - --additional-config
+    - '{"enable_dsa_cp":true,"enable_balance_scheduling":true,"enable_fused_mc2":1,"enable_flashcomm1":true}'
+    - --speculative-config
+    - '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}'
+    - --tensor-parallel-size
+    - '4'
+    - --data-parallel-size-local
+    - '4'
+    env:
+      HCCL_IF_IP: $LOCAL_IP
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_TRANSFER_TIMEOUT: '600'
+      HCCL_EXEC_TIMEOUT: '3600'
+      HCCL_CONNECT_TIMEOUT: '3600'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '1'
+      HCCL_BUFFSIZE: '400'
+      VLLM_ASCEND_ENABLE_MLAPO: '1'
+    runbook: |
+      Two A3 nodes with internal data-parallel load balancing. Set LOCAL_IP and IFACE_NAME separately on each host; HEAD_IP is the first host on both nodes. The second host runs headless. Each host has four TP4 ranks (global DP8). The fixed 32-question GSM8K-Lite evaluation completed 32/32 requests; 31/32 answers were correct.
+  ascend_a3_four_nodes_pd:
+    label: A3 four-node PD
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants:
+    - ascend_a3_w8a8c8
+    default: true
+    source:
+      label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
+      href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md
+      key: glm52/four-a3-v030/run02
+      revision: v0.30.0
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
+    select:
+      frontend: python
+      kv_offload: 'off'
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+    router_port: 8090
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: tp
+        tp: 16
+        pp: 2
+        args:
+        - --port
+        - '8000'
+        - --distributed-executor-backend
+        - mp
+        - --master-port
+        - '7060'
+        - --enable-chunked-prefill
+        - --enable-prefix-caching
+        - --max-model-len
+        - '200000'
+        - --max-num-batched-tokens
+        - '16384'
+        - --max-num-seqs
+        - '64'
+        - --gpu-memory-utilization
+        - '0.92'
+        - --async-scheduling
+        - --safetensors-load-strategy
+        - prefetch
+        - --enforce-eager
+        - --additional-config
+        - '{"enable_dsa_cp":true,"enable_fused_mc2":2,"enable_flashcomm1":true,"enable_shared_expert_dp":true}'
+        - --speculative-config
+        - '{"num_speculative_tokens":1,"method":"deepseek_mtp","enforce_eager":true}'
+        env:
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+          HCCL_EXEC_TIMEOUT: '1800'
+          HCCL_CONNECT_TIMEOUT: '1800'
+          ASCEND_TRANSFER_TIMEOUT: '10000'
+          VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_IF_IP: $PREFILL_NODE_1
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          LD_LIBRARY_PATH: $ASCEND_LIBRARY_PATH
+          HCCL_BUFFSIZE: '1024'
+          TASK_QUEUE_ENABLE: '1'
+          VLLM_USE_V2_MODEL_RUNNER: '0'
+          VLLM_USE_FASTOKENS: '1'
+          VLLM_PP_LAYER_PARTITION: 42,36
+          ASCEND_GLOBAL_RESOURCE_CONFIG: $ASCEND_COMM_CONFIG
+          ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_CONFIG
+        json_args:
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_connector: MooncakeConnectorV2
+              kv_role: kv_producer
+              engine_id: '0'
+              kv_port: '30000'
+              kv_connector_extra_config:
+                use_ascend_direct: true
+                prefill:
+                  dp_size: 1
+                  pp_size: 2
+                  tp_size: 16
+                  pp_layer_partition: 42,36
+                decode:
+                  dp_size: 16
+                  tp_size: 2
+                  pp_size: null
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 2
+        args:
+        - --port
+        - '8000'
+        - --data-parallel-rpc-port
+        - '16600'
+        - --enable-chunked-prefill
+        - --no-enable-prefix-caching
+        - --max-model-len
+        - '200000'
+        - --max-num-batched-tokens
+        - '256'
+        - --max-num-seqs
+        - '64'
+        - --gpu-memory-utilization
+        - '0.92'
+        - --async-scheduling
+        - --safetensors-load-strategy
+        - prefetch
+        - --additional-config
+        - '{"recompute_scheduler_enable":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"multistream_overlap_shared_expert":true}'
+        - --speculative-config
+        - '{"num_speculative_tokens":5,"method":"deepseek_mtp","enforce_eager":true}'
+        - --compilation-config
+        - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+        env:
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+          HCCL_EXEC_TIMEOUT: '1800'
+          HCCL_CONNECT_TIMEOUT: '1800'
+          ASCEND_TRANSFER_TIMEOUT: '10000'
+          VLLM_HOST_IP: $DECODE_NODE_1
+          HCCL_IF_IP: $DECODE_NODE_1
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          LD_LIBRARY_PATH: $ASCEND_LIBRARY_PATH
+          HCCL_BUFFSIZE: '1024'
+          TASK_QUEUE_ENABLE: '1'
+          VLLM_USE_V2_MODEL_RUNNER: '0'
+          OMP_PROC_BIND: 'false'
+          OMP_NUM_THREADS: '10'
+          LOCAL_WORLD_SIZE: '16'
+          ASCEND_GLOBAL_RESOURCE_CONFIG: $ASCEND_COMM_CONFIG
+          ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_CONFIG
+        json_args:
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_connector: MooncakeConnectorV2
+              kv_role: kv_consumer
+              engine_id: '2'
+              kv_port: '30100'
+              kv_connector_extra_config:
+                use_ascend_direct: true
+                prefill:
+                  dp_size: 1
+                  pp_size: 2
+                  tp_size: 16
+                  pp_layer_partition: 42,36
+                decode:
+                  dp_size: 16
+                  tp_size: 2
+                  pp_size: null
+    runbook: |
+      Four A3 nodes, two dedicated Prefill hosts and two dedicated Decode hosts. Prefill is a TP16 x PP2 engine spanning both hosts, partitioned into 42 and 36 layers; Decode is DP16 with eight TP2 engines per host. MooncakeConnectorV2 transfers KV over Ascend Direct. Decode uses npugraph_ex with enable_static_kernel=false, matching the successful run02. The connector uses engine ID 0 for Prefill and 2 for Decode; worker addresses and rank-specific KV ports identify individual processes.
+
+      The hardware run launched one process per external DP rank with the version-matched launch_online_dp.py. The generated deployment uses the same release's native multi-port external-DP supervisor: each child receives its global DP rank, consecutive HTTP port and disjoint TP-sized NPU slice. These child configurations are compared offline with the recorded launch scripts.
+
+      The Prefill head serves port 8000. Decode exposes 8000-8007 on each host; its DP RPC port is 16600. Prefill rendezvous uses port 7060. The router listens on 8090. Set IFACE_NAME to each host's communication NIC.
+
+      Before starting the generated containers, preserve the image's own library search path (not the host library path):
+
+      ```bash
+      export ASCEND_LIBRARY_PATH="/usr/local/python3.12.16/lib:/usr/local/lib:$(docker run --rm --entrypoint sh quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler -c 'printf %s "$LD_LIBRARY_PATH"')"
+      export ASCEND_COMM_CONFIG='{"comm_resource_config.protocol_desc":["hccs:device"]}'
+      export ASCEND_LOCAL_CONFIG='{"version":"1.2"}'
+      ```
+
+      Prefill enables `VLLM_USE_FASTOKENS=1`. Ensure `fastokens` is installed in the same Python environment as vLLM on both Prefill nodes: install with `python -m pip install fastokens` when needed, then check `python -c "import fastokens"` before starting the generated engine command. The recorded Prefill logs show successful fastokens initialization.
+
+      Cross-host KV transfer and HTTP requests passed. The fixed GSM8K-Lite 32-question sample completed all requests and scored 31/32 (96.875%).
+guide_sections:
+  ascend_a3: |
+    ## Ascend A3 validation
+
+    The A3 recipes use [Eco-Tech/GLM-5.2-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8) with
+    `quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler`. The recorded runtime was vLLM 0.30.0+empty and vLLM Ascend 0.30.0.
+    The single-node, two-node and four-node PD configurations were validated on
+    December 2-3, 2026 using 16 x 64 GB NPUs per host.
+
+    | Deployment | Topology | Successful requests | GSM8K-Lite correct |
+    | --- | --- | --- | --- |
+    | One A3 | TP16, DP1 | 32/32 | 31/32 (96.875%) |
+    | Two A3 | DP8 x TP4 | 32/32 | 31/32 (96.875%) |
+    | Four A3 PD | Prefill PP2 x TP16; Decode DP16 x TP2 | 32/32 | 31/32 (96.875%) |
+
+    Evaluation used the same fixed 32-question GSM8K-Lite subset, zero-shot CoT,
+    temperature 0, batch size 2 and an 8192-token output limit. These are subset
+    accuracy measurements; no throughput benchmark is reported. The presets also
+    record successful HTTP inference and the PD cross-host KV-transfer check.
+    Model length flags describe the server configuration, rather than measured
+    long-input coverage. MTP and parser flags are fixed to the recorded deployment.
+
+    See the [v0.30.0 tutorial](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md) for the source deployment instructions.
