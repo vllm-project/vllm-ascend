@@ -22,7 +22,12 @@ def _load_source(filename, namespace):
 
 @pytest.fixture
 def implementation():
-    namespace = {"torch": torch, "dataclass": dataclass, "__name__": __name__}
+    namespace = {
+        "torch": torch,
+        "dataclass": dataclass,
+        "__name__": __name__,
+        "envs": SimpleNamespace(VLLM_ASCEND_QSA_GBSA_NATIVE_HEAD_DIM=0),
+    }
     _load_source("gbsa.py", namespace)
     _load_source("fia.py", namespace)
     _load_source("attention_dispatch.py", namespace)

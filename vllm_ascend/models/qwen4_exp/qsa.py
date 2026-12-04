@@ -54,7 +54,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 )
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
-from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention, requires_qsa_fia_fallback
 from .lightning_indexer import qsa_select_paged_tokens_lightning_v2
 
 QSAKVCache: TypeAlias = tuple[torch.Tensor, torch.Tensor]
@@ -478,6 +478,12 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     # FULL_DECODE_ONLY captures a fixed GBSA path. Unlike sequence thresholds,
     # decode phase cannot cross into FIA when a request grows during replay.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec) -> AttentionCGSupport:
+        if requires_qsa_fia_fallback(kv_cache_spec.head_size):
+            return AttentionCGSupport.NEVER
+        return cls._cudagraph_support
 
     def build(self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)

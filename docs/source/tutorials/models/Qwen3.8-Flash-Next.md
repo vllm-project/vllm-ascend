@@ -14,6 +14,8 @@ This tutorial covers preparation, deployment, verification, and evaluation on A2
 
 Qwen3.8-Flash-Next (experimental) was first supported in `vllm-ascend:v0.26.0rc`. The examples use W4A8 checkpoints (W4A8-MXFP on 950DT products). For the best performance, it is recommended to use **vLLM-Ascend v0.32.0rc** (`releases/v0.32.0rc`).
 
+If the installed GBSA metadata operator rejects the model's 256-dimensional heads, see [QSA GBSA head-width compatibility](../../user_guide/qsa_gbsa_compatibility.md).
+
 !!! warning
 
     Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching --mamba-cache-mode align` and revalidate NPU memory capacity for the target context length and concurrency.
