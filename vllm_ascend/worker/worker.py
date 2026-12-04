@@ -1315,11 +1315,8 @@ class NPUWorker(GPUWorker):
         """Allocate NPU KV cache with the specified kv_cache_config."""
         # EngineCore resolves these after planning the cache groups. Adopt the
         # final values before building worker attention metadata.
-        cache_config = self.vllm_config.cache_config
-        cache_config.hash_block_size = getattr(kv_cache_config, "hash_block_size", cache_config.hash_block_size)
-        cache_config.cache_hit_alignment_tokens = getattr(
-            kv_cache_config, "cache_hit_alignment_tokens", cache_config.cache_hit_alignment_tokens
-        )
+        self.cache_config.hash_block_size = kv_cache_config.hash_block_size
+        self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
 
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
