@@ -1,0 +1,6 @@
+pr: 24623
+entries:
+  - category: performance
+    text: On Ascend 950, eligible DeepSeek V4.1 MRV2 batches reuse packed slot mappings and combine three packed DSpark context KV writes.
+    model: DeepSeek V4.1
+    hardware: [A5]
