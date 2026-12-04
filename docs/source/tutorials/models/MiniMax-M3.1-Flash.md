@@ -44,6 +44,10 @@ Prepare the business network and the NPU interconnect by following
 
 On each host, use `ip addr` or `ifconfig` to identify the host communication IP and the interface that owns it. Set `LOCAL_IP` to that IP and `NIC_NAME` to the interface name; for example, if the IP is assigned to `eth0`, set `NIC_NAME="eth0"`. The scripts use this interface for both `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME`. See [multi-node host configuration](../../developer_guide/contribution/multi_node_test.md#2-test-without-kubernetes) for selecting mutually reachable host IPs.
 
+### 3.3 MegaMoE Dependency
+
+For A3 and 950DT configurations that set `enable_fused_mc2=3`, ensure that `cann_ops_transformer` is available inside every container running that configuration. The PD launchers in [Section 5.3](#53-pd-disaggregation-1p1d) and [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool) use this mode on Prefill and both Decode hosts, so all three containers require the package.
+
 ## 4 Installation {: #4-installation }
 
 ### 4.1 Docker Image Installation
@@ -300,7 +304,7 @@ The examples enable graph execution for the target model on both platforms. A3 a
       --additional-config '{
           "enable_cpu_binding": true,
           "enable_flashcomm1": true,
-          "multistream_overlap_shared_expert": true,
+          "multistream_overlap_shared_expert": false,
           "enable_shared_expert_dp":true
       }' \
       --speculative-config '{
@@ -586,7 +590,7 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
 
     **Prefill Node (P)**
 
-    Save the following as `run_prefill.sh` on the Prefill node. The script selects CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and requires `cann_ops_transformer` in the Prefill environment.
+    Save the following as `run_prefill.sh` on the Prefill node. The A3 Prefill and Decode scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container.
 
     ```bash
     #!/usr/bin/env bash
@@ -977,10 +981,10 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
         --enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1081,10 +1085,10 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1184,10 +1188,10 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1466,7 +1470,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
 
     **1. Prefill node**
 
-    Save as `run_prefill.sh` alongside `mooncake.json`. This pooling script selects CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and requires `cann_ops_transformer` in the Prefill environment. Apply the same 4K and 16K input overrides from [Section 5.3](#53-pd-disaggregation-1p1d). For 16K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `8192` in this script.
+    Save as `run_prefill.sh` alongside `mooncake.json`. The A3 Prefill and Decode pooling scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container. Apply the same 4K and 16K input overrides from [Section 5.3](#53-pd-disaggregation-1p1d). For 16K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `8192` in this script.
 
     ```bash
     #!/usr/bin/env bash
@@ -1905,10 +1909,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2033,10 +2037,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2160,10 +2164,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "ascend_compilation_config": {
                 "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2678,10 +2682,10 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --no-enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2784,7 +2788,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
                 "fuse_norm_quant": false,
                 "fuse_qknorm_rope": true
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true
         }' \
@@ -2888,7 +2892,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
                 "fuse_norm_quant": false,
                 "fuse_qknorm_rope": true
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true
         }' \
