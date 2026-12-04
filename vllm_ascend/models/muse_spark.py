@@ -464,6 +464,9 @@ class AscendMuseSparkRouter(MuseSpark1xRouter):
         if (
             router_logits.device.type != "npu"
             or self.router_score_normalization != "sigmoid"
+            # With one group and group_select_mode=1, CANN requires at
+            # least two experts and supports at most 2048.
+            or not 2 <= router_logits.shape[-1] <= 2048
         ):
             return self._compute_routing_native(router_logits, indices_type)
         logits = router_logits
