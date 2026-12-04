@@ -404,6 +404,37 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
         _validate_target_dcp_config(config)
 
 
+def test_qwen_qsa_dcp_preserves_pcp_ownership():
+    from vllm_ascend.platform import validate_dcp_kv_interleave
+
+    parallel = SimpleNamespace(
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=2,
+        cp_kv_cache_interleave_size=128,
+        dcp_kv_cache_interleave_size=1,
+        _allow_auto_resolve_cp_interleave_size=False,
+    )
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(
+            architecture="Qwen4ExpForConditionalGeneration",
+            hf_text_config=SimpleNamespace(
+                layer_types=["indexed_attention"], indexer_n_heads=8, indexer_compress_ratio=4
+            ),
+        ),
+    )
+    _validate_target_dcp_config(config)
+    validate_dcp_kv_interleave(config, 512)
+    assert parallel.cp_kv_cache_interleave_size == 128
+    parallel.cp_kv_cache_interleave_size = 2
+    with pytest.raises(ValueError, match="divisible by compression ratio"):
+        validate_dcp_kv_interleave(config, 512)
+    parallel.decode_context_parallel_size = 4
+    with pytest.raises(ValueError, match="only the PCP axis"):
+        _validate_target_dcp_config(config)
+
+
 @pytest.mark.parametrize("dcp_size", [2, 16])
 def test_parallel_config_preserves_upstream_pcp_dcp_sizes(dcp_size):
     from vllm.config.parallel import ParallelConfig
