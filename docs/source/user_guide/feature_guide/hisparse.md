@@ -34,12 +34,15 @@ across requests.
 
 ### Constraints and Limitations
 
+The host mirroring constraint in this table applies to the RoPE setup.
+For GLM-5.3-Flash on A5, see the lazy mirroring configuration in the model example below.
+
 | Category | Constraint |
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. Requires a vLLM build with the platform HiSparse backend interface. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
-| Host storage | Use eager Host mirroring for the RoPE setup shown below. With PCP > 1, each worker has a private Host pool. |
+| Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
 
