@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -677,6 +677,7 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
+    memcache_key_shards: dict[str, StrictInt] = dataclasses.field(default_factory=dict)
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -799,6 +800,16 @@ class AscendConfig:
                 f"(MegaMoE + shared-expert fusion); got {self.enable_fused_mc2}"
             )
         return self
+
+    @field_validator("memcache_key_shards")
+    @classmethod
+    def _validate_memcache_key_shards(cls, shards: dict[str, int]) -> dict[str, int]:
+        if shards:
+            # Loading the KV transfer package also imports vLLM's connector factory.
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys import MemcacheKeyCodec
+
+            MemcacheKeyCodec(shards)
+        return shards
 
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a

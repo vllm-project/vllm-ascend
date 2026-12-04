@@ -1,0 +1,8 @@
+pr: 23979
+entries:
+  - category: feature
+    text: >-
+      AscendStore supports 55-byte MemCache keys for SHA-256 full blocks with
+      `--additional-config` option `memcache_key_shards`. Assign the same
+      shard IDs across pool participants and allow those shards to warm up
+      again. The default empty mapping keeps existing keys.

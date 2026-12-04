@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys import MemcacheKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -233,6 +234,15 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    _key_codec: MemcacheKeyCodec | None = None
+
+    def configure_key_shards(self, shards: dict[str, int]) -> None:
+        self._key_codec = MemcacheKeyCodec(shards)
+
+    def _wire_keys(self, keys: list[str]) -> list[str]:
+        if self._key_codec is None:
+            return keys
+        return [self._key_codec.encode(key) for key in keys]
 
     @classmethod
     def bind_layerwise_keys(
@@ -494,7 +504,7 @@ class MemcacheBackend(Backend):
             )
             return [0] * len(keys)
         assert self.store is not None
-        return self.store.batch_is_exist(keys)
+        return self.store.batch_is_exist(self._wire_keys(keys))
 
     def batch_get_key_info(self, keys: list[str], *, for_load: bool = False) -> list[Any]:
         if self._lazy_init and not self._store_initialized:
@@ -505,6 +515,7 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
+        keys = self._wire_keys(keys)
         infos = self.store.batch_get_key_info(keys)
         if not for_load:
             return infos
@@ -564,7 +575,7 @@ class MemcacheBackend(Backend):
             return None
         assert self.store is not None
         try:
-            res = self.store.batch_get_into(keys, addrs, sizes, direction)
+            res = self.store.batch_get_into(self._wire_keys(keys), addrs, sizes, direction)
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -617,19 +628,19 @@ class MemcacheBackend(Backend):
         """Return GVAs, 0 for allocation failures, and UINT64_MAX for SSD hits."""
         self.ensure_initialized()
         assert self.store is not None
-        return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
+        return self.store.batch_alloc(self._wire_keys(keys), sizes, 1, lease_ttl_ms)
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
         assert self.store is not None
-        return self.store.batch_add_lease(keys, lease_ttl_ms)
+        return self.store.batch_add_lease(self._wire_keys(keys), lease_ttl_ms)
 
     def batch_remove_lease(self, keys: list[str]) -> int:
         assert self.store is not None
-        return self.store.batch_remove_lease(keys)
+        return self.store.batch_remove_lease(self._wire_keys(keys))
 
     def batch_write_finish(self, keys: list[str], results: list[int]) -> list[int]:
         assert self.store is not None
-        return self.store.batch_write_finish(keys, results)
+        return self.store.batch_write_finish(self._wire_keys(keys), results)
 
     def get(
         self,
@@ -639,6 +650,7 @@ class MemcacheBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
+        key = self._wire_keys(key)
         if memory_location is not None:
             return self._get_registered(key, addr, size, memory_location=memory_location)
         if self._lazy_init and not self._store_initialized:
@@ -691,7 +703,7 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         try:
             direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
-            res = self.store.batch_put_from_layers(key, addr, size, direction.value)
+            res = self.store.batch_put_from_layers(self._wire_keys(key), addr, size, direction.value)
             if memory_location is not None:
                 res = require_aligned_batch_results("HiSparse Memcache PUT", key, res)
             failed_codes = [int(value) for value in res if value != 0]
@@ -731,7 +743,8 @@ class MemcacheBackend(Backend):
         self.ensure_initialized()
         assert self.store is not None
         try:
-            res = self.store.put_from(key, addr, size, direction)
+            wire_key = self._key_codec.encode(key) if self._key_codec is not None else key
+            res = self.store.put_from(wire_key, addr, size, direction)
             if res != 0:
                 logger.error(
                     "Failed to put key %s. error_code=%s. Check memory and store capacity.",

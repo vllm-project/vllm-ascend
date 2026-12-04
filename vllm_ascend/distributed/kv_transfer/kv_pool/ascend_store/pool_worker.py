@@ -454,6 +454,10 @@ class BaseKVPoolWorker(ABC):
             parallel_config,
             **backend_kwargs,
         )
+        if self.backend.lower() == "memcache":
+            shards = (getattr(self.vllm_config, "additional_config", None) or {}).get("memcache_key_shards")
+            if shards:
+                self.m_store.configure_key_shards(shards)
 
     def _init_kv_events(self, vllm_config) -> None:
         kv_event_config = vllm_config.kv_events_config
