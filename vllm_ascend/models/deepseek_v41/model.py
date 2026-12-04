@@ -671,11 +671,11 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
     )
 
 
-def build_prefill_moe_graph_plan(config: Any, vllm_config: VllmConfig):
+def build_prefill_moe_graph_plan(config: Any, vllm_config: VllmConfig) -> tuple[tuple[int, ...], int]:
     full = (
         vllm_config.scheduler_config.max_num_batched_tokens // vllm_config.parallel_config.prefill_context_parallel_size
     )
-    sizes = (full, config.sliding_window)
+    sizes: tuple[int, ...] = (full, config.sliding_window)
     if sizes != (1024, 128):
         sizes = ()
     return sizes, max(config.kv_source_layer_ids)

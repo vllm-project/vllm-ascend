@@ -75,8 +75,6 @@ class ParallelOProjection:
         )
         self._weight_switch_enabled = False
         self._load_prepared = False
-        self.cache_full_weights = False
-        self._full_weights_cached = False
 
     @staticmethod
     def _resolve_o_proj_weight_switch_method(layer: torch.nn.Module) -> WeightSwitchMixin:
@@ -95,14 +93,6 @@ class ParallelOProjection:
         return tuple((name, layer, self._resolve_o_proj_weight_switch_method(layer)) for name, layer in layers)
 
     def prepare_weight_load(self, vllm_config: "VllmConfig") -> None:
-        from vllm_ascend.ops.fused_moe.prefill_graph import prefill_moe_graph_sizes
-
-        self.cache_full_weights = (
-            hasattr(vllm_config, "parallel_config")
-            and bool(prefill_moe_graph_sizes(vllm_config))
-            and getattr(vllm_config, "weight_transfer_config", None) is None
-            and not getattr(vllm_config.model_config, "enable_sleep_mode", False)
-        )
         groups = self.num_input_groups
         if groups is not None and (groups <= 0 or groups % self.config.world_size != 0):
             raise ValueError(f"O-proj groups={groups} cannot be split across world_size={self.config.world_size}.")
@@ -137,7 +127,7 @@ class ParallelOProjection:
                 method.enable_weight_switch(
                     layer,
                     self.config,
-                    pool=None if self.cache_full_weights else self.o_proj_full_pools,
+                    pool=self.o_proj_full_pools,
                     pool_key_prefix=(type(method).__qualname__, name, self.o_proj_weight_switch_pool_key),
                     clone_local_tensors=self.clone_local_tensors,
                 ),
@@ -145,25 +135,6 @@ class ParallelOProjection:
             for name, layer, method in self._layers()
         )
         self._weight_switch_enabled = True
-        if self.cache_full_weights:
-            self._install_cache_invalidation()
-
-    def _install_cache_invalidation(self) -> None:
-        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-
-        # vLLM reloads parameters through these loaders after returning to the
-        # local views. Each rank invalidates before loading its new shard.
-        for layer, _, state in self._require_weight_switches():
-            for name in state.gather_parts:
-                parameter = getattr(layer, name)
-                loader = getattr(parameter, "weight_loader", default_weight_loader)
-
-                def load(*args, _loader=loader, **kwargs):
-                    self.wait_for_weights()
-                    self._full_weights_cached = False
-                    return _loader(*args, **kwargs)
-
-                parameter.weight_loader = load
 
     @property
     def uses_full_weight(self) -> bool:
@@ -215,15 +186,10 @@ class ParallelOProjection:
     def all_gather_weights(self) -> None:
         if not self.uses_full_weight:
             return
-        if self.cache_full_weights and self._full_weights_cached:
-            return
         switches = self._require_weight_switches()
         try:
             for _, method, state in switches:
                 method.all_gather_weight(state, self.config)
-            if self.cache_full_weights:
-                self.wait_for_weights()
-                self._full_weights_cached = True
         except Exception:
             with suppress(Exception):
                 self.wait_for_weights()

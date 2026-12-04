@@ -1295,7 +1295,6 @@ class TestNPUWorker(TestBase):
             worker.init_snapshot = mock_init_snapshot
             worker.requested_memory = 10000 * 0.8
             worker.model_runner = MagicMock()
-            worker.model_runner.prefill_moe_graph_pool_slack = 0
             worker.model_runner.get_kv_cache_layer_configs.return_value = {}
             worker.model_runner.model_memory_usage = 500
             worker.cache_config = MagicMock()
@@ -1320,11 +1319,6 @@ class TestNPUWorker(TestBase):
             self.assertEqual(result, expected_result)
             worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected_result)
 
-            # Reserved private-pool slack is unavailable to eager kernels;
-            # subtract it from KV without counting active graph tensors twice.
-            worker.model_runner.prefill_moe_graph_pool_slack = 512
-            self.assertEqual(worker.determine_available_memory(), expected_result - 512)
-
     @patch("vllm_ascend.worker.worker.maybe_apply_startup_plan")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.memory_profiling")
@@ -1348,7 +1342,6 @@ class TestNPUWorker(TestBase):
             worker.cache_config.kv_cache_memory_bytes = None
             worker.init_snapshot = MagicMock(free_memory=8 << 30)
             worker.model_runner = MagicMock()
-            worker.model_runner.prefill_moe_graph_pool_slack = 0
             worker.model_runner.get_kv_cache_layer_configs.return_value = {}
 
             def apply_plan(target_worker):
@@ -1410,7 +1403,6 @@ class TestNPUWorker(TestBase):
             worker.init_snapshot = mock_init_snapshot
             worker.requested_memory = 10000 * 0.9
             worker.model_runner = MagicMock()
-            worker.model_runner.prefill_moe_graph_pool_slack = 0
             worker.model_runner.get_kv_cache_layer_configs.return_value = {}
             worker.model_runner.model_memory_usage = 500
             worker.cache_config = MagicMock()
@@ -1462,7 +1454,6 @@ class TestNPUWorker(TestBase):
             worker.init_snapshot = mock_init_snapshot
             worker.requested_memory = 10000 * 0.8
             worker.model_runner = MagicMock()
-            worker.model_runner.prefill_moe_graph_pool_slack = 0
             worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
             worker.cache_config = MagicMock()
             worker.cache_config.gpu_memory_utilization = 0.8
@@ -1522,7 +1513,6 @@ class TestNPUWorker(TestBase):
             worker.init_snapshot = mock_init_snapshot
             worker.requested_memory = 10000 * 0.8
             worker.model_runner = MagicMock()
-            worker.model_runner.prefill_moe_graph_pool_slack = 0
             worker.model_runner.get_kv_cache_layer_configs.return_value = {}
             worker.model_runner.model_memory_usage = 500
             worker.cache_config = MagicMock()

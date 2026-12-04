@@ -431,6 +431,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     TP AG → Attn → TP RS → EP AG → MoE → EP RS
     """
 
+    flat_ep: bool = False
+
     def can_use_flat_ep(self) -> bool:
         return (
             self.moe_config.tp_size == 1
@@ -441,7 +443,12 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             and _EXTRA_CTX.max_tokens_across_pcp <= _EXTRA_CTX.max_tokens_across_dp * self.moe_config.dp_size
         )
 
-    def prepare_owner_routes(self, hidden_states, weights, ids) -> MoEPrepareOutput:
+    def prepare_owner_routes(
+        self,
+        hidden_states: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Quantize and gather owner-computed routes and hidden states."""
         self.flat_ep = True
         self.num_tokens = hidden_states.shape[0]
@@ -460,17 +467,16 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             active_expert_range=[0, 1],
             quant_mode=1,
         )
+        top_k = weights.shape[-1]
         # The guarded logical IDs are below 2**24, so FP32 preserves them.
         packed = torch.cat((weights, ids.to(torch.float32), pertoken_scale[:, None]), dim=-1)
         gathered_hidden = get_ep_group().all_gather(hidden_states, dim=0)
         gathered_routes = get_ep_group().all_gather(packed, dim=0)
-        pertoken_scale = gathered_routes[:, -1].contiguous()
-        return MoEPrepareOutput(
-            hidden_states=gathered_hidden,
-            router_logits=gathered_routes[:, :-1],
-            mc2_mask=None,
-            padded_hidden_states_shape=None,
-            pertoken_scale=pertoken_scale,
+        return (
+            gathered_hidden,
+            gathered_routes[:, :top_k].contiguous(),
+            gathered_routes[:, top_k:-1].to(torch.int32),
+            gathered_routes[:, -1].contiguous(),
         )
 
     def _use_ep_sequence_parallel(self) -> bool:

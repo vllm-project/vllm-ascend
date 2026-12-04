@@ -2,5 +2,6 @@ pr: 24351
 entries:
   - category: performance
     text: >-
-      Reduced DeepSeek V4.1 Flash W4A8 prefill communication and graph launch overhead
-      on Ascend A2 with Model Runner V2, TP1/PCP4/DP2, and bounded SWA replay.
+      Flattened eligible DP/PCP EP collectives, added owner-side W4A8 routing and
+      pre-quantization, added bounded eager-prefill MoE graphs with pool-slack
+      budgeting, and avoided redundant copies on contiguous PCP cache-row gathers.

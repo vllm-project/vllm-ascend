@@ -3,6 +3,8 @@
 """Bounded, model-owned MoE graphs for eager PCP prefill."""
 
 from dataclasses import replace
+from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 from vllm.logger import logger
@@ -12,8 +14,10 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.quantization.quant_type import QuantType
 
+_GRAPHS: WeakKeyDictionary[Any, "PrefillMoEGraphs"] = WeakKeyDictionary()
 
-def graph_pool_slack(segments, device):
+
+def graph_pool_slack(segments, device: int) -> int:
     """Private-pool free blocks cannot serve ordinary eager allocations."""
     return sum(
         segment["total_size"] - segment["allocated_size"]
@@ -22,7 +26,7 @@ def graph_pool_slack(segments, device):
     )
 
 
-def prefill_moe_graph_sizes(config):
+def prefill_moe_graph_sizes(config) -> tuple[int, ...]:
     parallel = config.parallel_config
     plan = getattr(config.model_config, "prefill_moe_graph_plan", None)
     if not (
@@ -42,14 +46,24 @@ def prefill_moe_graph_sizes(config):
     return plan[0]
 
 
+def run_prefill_moe_graph(method, plan, layer, hidden_states, router_logits, input_ids):
+    if method is None:
+        return None
+    graphs = _GRAPHS.get(method)
+    if graphs is None:
+        graphs = PrefillMoEGraphs(plan)
+        _GRAPHS[method] = graphs
+    return graphs.run(layer, hidden_states, router_logits, input_ids)
+
+
 class PrefillMoEGraphs:
     """Share scratch in serial layer order; copy outputs before pool reuse."""
 
-    def __init__(self, config):
-        self.sizes, self.cut = config.model_config.prefill_moe_graph_plan
+    def __init__(self, plan):
+        self.sizes, self.cut = plan
         self.pool = torch.npu.graph_pool_handle()
-        self.buffers = {}
-        self.graphs = {}
+        self.buffers: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
+        self.graphs: dict[tuple[str, tuple[Any, ...]], tuple[Any, Any]] = {}
 
     def run(self, layer, hidden_states, router_logits, input_ids):
         stride = _EXTRA_CTX.max_tokens_across_dp
@@ -66,8 +80,8 @@ class PrefillMoEGraphs:
         ):
             return None
         n = hidden_states.shape[0]
-        key = stride, hidden_states.dtype, router_logits.dtype, input_ids.dtype if input_ids is not None else None
-        graph_key = layer.layer_name, key
+        key = (stride, hidden_states.dtype, router_logits.dtype, input_ids.dtype if input_ids is not None else None)
+        graph_key = (layer.layer_name, key)
         # Runtime misses must not allocate beyond the profiled memory budget.
         if graph_key not in self.graphs and not _EXTRA_CTX.in_profile_run:
             return None
@@ -97,7 +111,7 @@ class PrefillMoEGraphs:
                     result = layer._forward_impl_eager(hidden_states=x, router_logits=logits, input_ids=ids)
             finally:
                 _EXTRA_CTX.in_profile_run = True
-            self.graphs[graph_key] = graph, result
+            self.graphs[graph_key] = (graph, result)
             logger.info("Captured eager-prefill MoE subgraph: layer=%s tokens=%d", layer.layer_name, stride)
         graph, result = self.graphs[graph_key]
         graph.replay()

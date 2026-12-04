@@ -49,7 +49,8 @@ def test_replay_clears_idle_padding_and_returns_owned_outputs_and_milestones():
         torch.testing.assert_close(short, torch.full_like(short, 6))
         assert torch.count_nonzero(cache.buffers[key][0][3:]) == 0
         assert torch.count_nonzero(cache.buffers[key][1][3:]) == 0
-        assert torch.count_nonzero(cache.buffers[key][2][3:]) == 0
+        ids_buf = cache.buffers[key][2]
+        assert ids_buf is not None and torch.count_nonzero(ids_buf[3:]) == 0
         assert returned_milestones is not milestones
         assert full.data_ptr() != scratch.data_ptr()
 

@@ -36,32 +36,39 @@ def test_owner_transport_preserves_routes_padding_and_ep_order(monkeypatch, loca
     monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=stride))
     monkeypatch.setattr(pf, "get_ep_group", lambda: SimpleNamespace(all_gather=gather))
     method = pf.PrepareAndFinalizeWithAllGather.__new__(pf.PrepareAndFinalizeWithAllGather)
-    result = method.prepare_owner_routes(hidden, weights, ids)
+    gathered_hidden, topk_weights, topk_ids, pertoken_scale = method.prepare_owner_routes(hidden, weights, ids)
     assert method.flat_ep and method.num_tokens == local_rows
-    assert torch.equal(result.hidden_states, torch.cat([quantized] * 8))
-    assert torch.equal(result.router_logits[:, :6], torch.cat([weights] * 8))
-    assert torch.equal(result.router_logits[:, 6:12].to(torch.int32), torch.cat([ids] * 8))
-    assert torch.equal(result.pertoken_scale, scales.repeat(8))
+    assert torch.equal(gathered_hidden, torch.cat([quantized] * 8))
+    assert torch.equal(topk_weights, torch.cat([weights] * 8))
+    assert torch.equal(topk_ids, torch.cat([ids] * 8))
+    assert torch.equal(pertoken_scale, scales.repeat(8))
     assert len(calls) == 2
 
 
 @pytest.mark.parametrize(
-    "enabled,force_load_balance,expected", [(True, False, True), (False, False, False), (True, True, False)]
+    "max_tokens,force_load_balance,apply_weight_on_input,expected",
+    [
+        (777, False, False, True),
+        (0, False, False, False),
+        (777, True, False, False),
+        (777, False, True, False),
+    ],
 )
-def test_owner_routing_respects_graph_mode_and_profile_load_balance(monkeypatch, enabled, force_load_balance, expected):
-    layer = SimpleNamespace(
-        _prefill_moe_graph_enabled=enabled,
-        quant_type=QuantType.W4A8,
-        moe_config=SimpleNamespace(is_sequence_parallel=False, num_experts=384),
-        router=routers.AscendFusedTopKRouter(top_k=6, global_num_experts=384, scoring_func="sqrtsoftplus"),
-        mix_placement=False,
-        n_shared_experts=0,
-    )
+def test_owner_routing_guards(monkeypatch, max_tokens, force_load_balance, apply_weight_on_input, expected):
+    layer = routed.AscendRoutedExperts.__new__(routed.AscendRoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=QuantType.W4A8))
+    layer.moe_config = SimpleNamespace(is_sequence_parallel=False, num_experts=384)
+    layer.router = routers.AscendFusedTopKRouter(top_k=6, global_num_experts=384, scoring_func="sqrtsoftplus")
+    layer.apply_router_weight_on_input = apply_weight_on_input
+    layer.mix_placement = False
     method = routed.AllGatherCommImpl.__new__(routed.AllGatherCommImpl)
-    method.prepare_finalize = SimpleNamespace(can_use_flat_ep=lambda: True)
-    monkeypatch.setattr(routed, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False, max_tokens_across_dp=1024))
+    pf_impl = pf.PrepareAndFinalizeWithAllGather.__new__(pf.PrepareAndFinalizeWithAllGather)
+    monkeypatch.setattr(pf_impl, "can_use_flat_ep", lambda: True)
+    method.prepare_finalize = pf_impl
+    monkeypatch.setattr(routed, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False, max_tokens_across_dp=max_tokens))
     monkeypatch.setattr(routed, "get_ascend_config", lambda: SimpleNamespace(enable_force_eplb=False))
-    assert routed.AscendRoutedExperts._can_route_on_owner(layer, method, force_load_balance) == expected
+    assert layer._can_route_on_owner(method, force_load_balance) == expected
 
 
 def test_owner_native_routes_do_not_read_stale_global_id_buffer(monkeypatch):
@@ -72,7 +79,8 @@ def test_owner_native_routes_do_not_read_stale_global_id_buffer(monkeypatch):
         tid2eid=torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32),
         bias_vl=torch.arange(8, dtype=torch.float32),
     )
-    router._prepare_routing_input_ids = Mock(side_effect=AssertionError("unexpected ID gather"))
+    prepare_ids = Mock(side_effect=AssertionError("unexpected ID gather"))
+    monkeypatch.setattr(router, "_prepare_routing_input_ids", prepare_ids)
     monkeypatch.setattr(routers, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: False))
     logits = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 10
     hidden = torch.empty(3, 5120)
@@ -84,4 +92,4 @@ def test_owner_native_routes_do_not_read_stale_global_id_buffer(monkeypatch):
         hidden, logits, torch.int32, input_ids=ids, input_ids_are_local=True
     )
     assert torch.equal(weights, expected[0]) and torch.equal(selected, expected[1].int())
-    router._prepare_routing_input_ids.assert_not_called()
+    prepare_ids.assert_not_called()
