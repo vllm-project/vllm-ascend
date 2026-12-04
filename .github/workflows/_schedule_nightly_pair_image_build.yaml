@@ -88,16 +88,6 @@ on:
         type: string
         default: ''
         description: "Optional git ref the whole source tree is built from (e.g. refs/pull/<n>/head). /presmoke passes the triggering PR so both layers are built from the code and Dockerfiles under review ('pre-merge'), while vllm_ascend_branch still decides the branch and the published tag. Default '' builds vllm_ascend_branch."
-      source_sha:
-        required: false
-        type: string
-        default: ''
-        description: "Expected commit for source_ref. When set, both layers verify the checkout matches this SHA before building."
-      fix_suffix:
-        required: false
-        type: string
-        default: ''
-        description: "Tag suffix applied when publishing a composed fix build (e.g. '-fix1a2b3c4d'). Empty keeps the standard tags."
     secrets:
       SWR_USERNAME:
         required: false
@@ -119,7 +109,6 @@ jobs:
       schedule_tag_pattern: 'main'
       branch_ref: ${{ inputs.vllm_ascend_branch || 'main' }}
       source_ref: ${{ inputs.source_ref }}
-      source_sha: ${{ inputs.source_sha }}
       swr_registry: ${{ inputs.swr_registry }}
       # An isolated build publishes the runtime image to its own '-presmoke' repo
       # while keeping the standard tag.
@@ -145,8 +134,6 @@ jobs:
       soc: ${{ inputs.soc }}
       isolated_build: ${{ inputs.isolated_build }}
       source_ref: ${{ inputs.source_ref }}
-      source_sha: ${{ inputs.source_sha }}
-      fix_suffix: ${{ inputs.fix_suffix }}
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
       SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}

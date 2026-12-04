@@ -70,11 +70,6 @@ on:
         required: false
         type: string
         default: ''
-      source_sha:
-        description: "Expected commit for source_ref. When set, the build verifies the checkout matches this SHA before building."
-        required: false
-        type: string
-        default: ''
     secrets:
       SWR_USERNAME:
         description: 'SWR username for pushing images'
@@ -131,15 +126,6 @@ jobs:
         # still decides the published tag. Empty on tag pushes and PR events, so the
         # default event ref is used.
         ref: ${{ inputs.source_ref || inputs.branch_ref }}
-
-    - name: Verify checked-out source
-      if: ${{ inputs.source_sha != '' }}
-      run: |
-        ACTUAL=$(git rev-parse HEAD)
-        if [ "$ACTUAL" != "${{ inputs.source_sha }}" ]; then
-          echo "::error::source_sha mismatch: expected ${{ inputs.source_sha }}, got $ACTUAL"
-          exit 1
-        fi
 
     - name: Compute cache tag
       id: cache-tag

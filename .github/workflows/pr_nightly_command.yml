@@ -54,10 +54,7 @@ jobs:
       presmoke_image: ${{ steps.resolve.outputs.presmoke_image }}
       pr_number: ${{ steps.resolve.outputs.pr_number }}
       source_ref: ${{ steps.resolve.outputs.source_ref }}
-      extra_prs: ${{ steps.resolve.outputs.extra_prs }}
-      extra_commits: ${{ steps.resolve.outputs.extra_commits }}
       publish: ${{ steps.resolve.outputs.publish }}
-      publish_tag_suffix: ${{ steps.resolve.outputs.publish_tag_suffix }}
       publish_authorized: ${{ steps.publish_check.outputs.publish_authorized }}
       download_path: ${{ steps.resolve.outputs.download_path }}
       blocked: ${{ steps.block_window.outputs.blocked }}
@@ -103,8 +100,8 @@ jobs:
               ;;
           esac
 
-          # Publishing a composed image reaches atlas_inference, so it needs
-          # a stronger role than the triage+ required to build presmoke.
+          # --publish writes the presmoke build into the standard nightly
+          # repositories, so it requires a stronger role than triage+.
           PUBLISH_ROLE_OK="false"
           case "$ROLE_NAME" in
             maintain|admin)
@@ -249,6 +246,7 @@ jobs:
           PROFILE_OPTIONS_JSON='{}'
           IS_A3_560T="false"
           IS_PRESMOKE_IMAGE="false"
+          PUBLISH="false"
           NEXT_IS_BRANCH=0
           NEXT_IS_DOWNLOAD=0
           DOWNLOAD_PATH=""
@@ -266,10 +264,6 @@ jobs:
           BISECT_NO_VERIFY_GOOD="false"
           BISECT_NO_VERIFY_BAD="false"
           BISECT_FORCE_INITIAL_BUILD="false"
-          EXTRA_PRS=""
-          EXTRA_COMMITS=""
-          PUBLISH="false"
-          PUBLISH_TAG_SUFFIX=""
           PENDING_OPTION=""
           # Preserve slash-command tokens literally; do not expand '*' or '?'
           # against files in the runner workspace.
@@ -296,15 +290,6 @@ jobs:
             elif [ "$NEXT_IS_DOWNLOAD" = "1" ]; then
               DOWNLOAD_PATH="$WORD"
               NEXT_IS_DOWNLOAD=0
-            elif [ "$PENDING_OPTION" = "--prs" ]; then
-              EXTRA_PRS="$WORD"
-              PENDING_OPTION=""
-            elif [ "$PENDING_OPTION" = "--commits" ]; then
-              EXTRA_COMMITS="$WORD"
-              PENDING_OPTION=""
-            elif [ "$PENDING_OPTION" = "--tag-suffix" ]; then
-              PUBLISH_TAG_SUFFIX="$WORD"
-              PENDING_OPTION=""
             elif [ "$PENDING_OPTION" = "--profile-start-after" ]; then
               PROFILE_OPTIONS_JSON=$(jq -c --arg value "$WORD" '.start_after = $value' <<< "$PROFILE_OPTIONS_JSON")
               PENDING_OPTION=""
@@ -388,14 +373,8 @@ jobs:
               BISECT_NO_VERIFY_BAD="true"
             elif [ "$WORD" = "--force-initial-build" ]; then
               BISECT_FORCE_INITIAL_BUILD="true"
-            elif [ "$WORD" = "--prs" ]; then
-              PENDING_OPTION="$WORD"
-            elif [ "$WORD" = "--commits" ]; then
-              PENDING_OPTION="$WORD"
             elif [ "$WORD" = "--publish" ]; then
               PUBLISH="true"
-            elif [ "$WORD" = "--tag-suffix" ]; then
-              PENDING_OPTION="$WORD"
             elif [[ "$WORD" == --* ]]; then
               echo "ERROR: unknown option: $WORD"
               exit 1
@@ -427,42 +406,9 @@ jobs:
             echo "ERROR: --presmoke is supported only by the /nightly command (use /presmoke to build the image)"
             exit 1
           fi
-
-          if [ -n "$EXTRA_PRS" ] || [ -n "$EXTRA_COMMITS" ] || [ "$PUBLISH" = "true" ] || [ -n "$PUBLISH_TAG_SUFFIX" ]; then
-            if [ "$COMMAND" != "presmoke" ]; then
-              echo "ERROR: --prs/--commits/--publish/--tag-suffix are supported only by /presmoke"
-              exit 1
-            fi
-          fi
-          if [ -n "$EXTRA_PRS" ]; then
-            for PR_NUM in $(echo "$EXTRA_PRS" | tr ',' ' '); do
-              if ! [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
-                echo "ERROR: --prs accepts comma-separated PR numbers, got: $PR_NUM"
-                exit 1
-              fi
-            done
-          fi
-          if [ -n "$EXTRA_COMMITS" ]; then
-            for EXTRA_SHA in $(echo "$EXTRA_COMMITS" | tr ',' ' '); do
-              if ! [[ "$EXTRA_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-                echo "ERROR: --commits accepts comma-separated commit SHAs, got: $EXTRA_SHA"
-                exit 1
-              fi
-            done
-          fi
-          if [ "$PUBLISH" = "true" ] && [ -z "$EXTRA_PRS" ] && [ -z "$EXTRA_COMMITS" ]; then
-            echo "ERROR: --publish requires --prs or --commits"
+          if [ "$PUBLISH" = "true" ] && [ "$COMMAND" != "presmoke" ]; then
+            echo "ERROR: --publish is supported only by /presmoke"
             exit 1
-          fi
-          if [ -n "$PUBLISH_TAG_SUFFIX" ]; then
-            if [ "$PUBLISH" != "true" ]; then
-              echo "ERROR: --tag-suffix requires --publish"
-              exit 1
-            fi
-            if [[ "$PUBLISH_TAG_SUFFIX" != -* ]]; then
-              echo "ERROR: --tag-suffix must start with '-'"
-              exit 1
-            fi
           fi
 
           if [ -n "$BISECT_GOOD_COMMIT" ] &&
@@ -520,10 +466,7 @@ jobs:
             echo "aop_enabled=$AOP_ENABLED"
             echo "profile_options_json=$PROFILE_OPTIONS_JSON"
             echo "presmoke_image=$IS_PRESMOKE_IMAGE"
-            echo "extra_prs=$EXTRA_PRS"
-            echo "extra_commits=$EXTRA_COMMITS"
             echo "publish=$PUBLISH"
-            echo "publish_tag_suffix=$PUBLISH_TAG_SUFFIX"
             echo "vllm_ref=$VLLM_REF"
             echo "bisect_good_commit=$BISECT_GOOD_COMMIT"
             echo "bisect_bad_commit=$BISECT_BAD_COMMIT"
@@ -634,7 +577,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: `--publish` requires maintain/admin permission; the image was not published. Re-run without `--publish` for an isolated presmoke build.
+            [Bot]: `--publish` requires maintain/admin permission; the image was not published.
           reactions: confused
 
       - name: Fail if publish unauthorized
@@ -767,17 +710,8 @@ jobs:
               if [ -n "$SOURCE_REF" ]; then
                 ARGS+=(-f "source_ref=$SOURCE_REF")
               fi
-              if [ -n '${{ needs.authorize.outputs.extra_prs }}' ]; then
-                ARGS+=(-f "extra_prs=${{ needs.authorize.outputs.extra_prs }}")
-              fi
-              if [ -n '${{ needs.authorize.outputs.extra_commits }}' ]; then
-                ARGS+=(-f "extra_commits=${{ needs.authorize.outputs.extra_commits }}")
-              fi
               if [ '${{ needs.authorize.outputs.publish }}' = 'true' ]; then
                 ARGS+=(-f publish=true)
-              fi
-              if [ -n '${{ needs.authorize.outputs.publish_tag_suffix }}' ]; then
-                ARGS+=(-f "publish_tag_suffix=${{ needs.authorize.outputs.publish_tag_suffix }}")
               fi
               ;;
             a2|a3|a3-560t|a5)

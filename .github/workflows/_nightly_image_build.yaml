@@ -80,16 +80,6 @@ on:
         type: string
         default: ''
         description: "Optional git ref the whole source tree is built from (e.g. refs/pull/<n>/head). When set, the build checks out this ref ('pre-merge') instead of the branch, but vllm_ascend_branch still decides the published tag. /presmoke passes the triggering PR so the test image contains the code under review. Default '' builds vllm_ascend_branch."
-      source_sha:
-        required: false
-        type: string
-        default: ''
-        description: "Expected commit for source_ref. When set, both the tag computation and the build verify the checkout matches this SHA."
-      fix_suffix:
-        required: false
-        type: string
-        default: ''
-        description: "Tag suffix for a published composed fix build (e.g. '-fix1a2b3c4d'). It is appended to the nightly tag and passed to the Dockerfile so FROM resolves to the composed base image."
       cann_swr_url:
         required: false
         type: string
@@ -133,15 +123,6 @@ jobs:
         with:
           fetch-depth: 1
           ref: ${{ inputs.source_ref || inputs.base_image_branch || inputs.vllm_ascend_branch }}
-
-      - name: Verify checked-out source
-        if: ${{ inputs.source_sha != '' }}
-        run: |
-          ACTUAL=$(git rev-parse HEAD)
-          if [ "$ACTUAL" != "${{ inputs.source_sha }}" ]; then
-            echo "::error::source_sha mismatch: expected ${{ inputs.source_sha }}, got $ACTUAL"
-            exit 1
-          fi
 
       - id: set-matrix
         run: |
@@ -243,15 +224,6 @@ jobs:
           # source_ref when set ('pre-merge', e.g. /presmoke), else the branch.
           ref: ${{ inputs.source_ref || inputs.vllm_ascend_branch }}
 
-      - name: Verify checked-out source
-        if: ${{ inputs.source_sha != '' }}
-        run: |
-          ACTUAL=$(git rev-parse HEAD)
-          if [ "$ACTUAL" != "${{ inputs.source_sha }}" ]; then
-            echo "::error::source_sha mismatch: expected ${{ inputs.source_sha }}, got $ACTUAL"
-            exit 1
-          fi
-
       - name: Record source commit
         if: ${{ inputs.should_push }}
         run: |
@@ -303,8 +275,7 @@ jobs:
           fi
           # Nightly tags carry no extra suffix now that dependency versions are
           # pinned in the Dockerfiles.
-          FIX_SUFFIX="${{ inputs.fix_suffix }}"
-          FULL_TAG="nightly-ci-${BRANCH_TAG}-${{ inputs.target }}${OS_MARK}${FIX_SUFFIX}"
+          FULL_TAG="nightly-ci-${BRANCH_TAG}-${{ inputs.target }}${OS_MARK}"
           # Same dual-tag rule as the mainline nightly builds: the stable tag is
           # overwritten by each nightly, while a unique tag (CANN version +
           # build date + run number) keeps the history of nightly images.
@@ -346,7 +317,6 @@ jobs:
             --build-arg VLLM_ASCEND_BRANCH="${BASE_BRANCH_TAG}"
             --build-arg BASE_IMAGE="${BASE_IMAGE}"
             --build-arg OS_MARK="${OS_MARK}"
-            --build-arg TAG_SUFFIX="${FIX_SUFFIX}"
           )
 
           if [ "${{ inputs.should_push }}" = "true" ]; then
@@ -438,7 +408,7 @@ jobs:
                 DESTS="${CI_REPO} ${ATLAS_REPO}"
               fi
             fi
-            TAG="nightly-ci-${BRANCH_TAG}-${TARGET}${OS_MARK}${{ inputs.fix_suffix }}"
+            TAG="nightly-ci-${BRANCH_TAG}-${TARGET}${OS_MARK}"
             # The build step pushed the per-arch images under the unique tag.
             UNIQUE_TAG="${TAG}${TAG_SUFFIX}"
             TEMP="${SWR_REGISTRY}/atlas_ci/vllm-atlas-temp:${UNIQUE_TAG}"
