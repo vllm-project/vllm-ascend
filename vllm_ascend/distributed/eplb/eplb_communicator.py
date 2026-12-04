@@ -73,11 +73,41 @@ def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
     return [getattr(view, "nz_cast_spec", None) for view in views]
 
 
+def _npu_storage_format(tensor: Any) -> Any:
+    """Return the NPU ACL storage format when the runtime can report one.
+
+    CPU-only runs (unit tests) and non-NPU tensors have no format identity;
+    ``None`` then keeps the layout key purely structural.
+    """
+    try:
+        return torch_npu.get_npu_format(tensor)
+    except Exception:
+        return None
+
+
 def _view_layout(view: Any) -> tuple:
-    """Describe the schema one weight view transfers each expert in."""
+    """Describe the schema one weight view transfers each expert in.
+
+    Strides and the NPU storage format are part of the identity: upstream may
+    reinterpret 1-byte dtypes (so ``nbytes`` is logical), unparameterized
+    FRACTAL_NZ casts keep ``nz_cast_spec=None``, and layers whose views differ
+    only in strides or ACL format must not share a receive buffer — HIXL reads
+    and ``copy_`` into the raw storage, so a cross-format or cross-stride
+    buffer would silently corrupt the moved weights.
+    """
     tensors = (view,) if hasattr(view, "data_ptr") else tuple(view)
+    if not tensors:
+        raise ValueError("an expert weight view must expose at least one tensor")
     first = tensors[0]
-    return (len(tensors), tuple(first.shape), first.dtype, first.nbytes, getattr(view, "nz_cast_spec", None))
+    return (
+        len(tensors),
+        tuple(first.shape),
+        tuple(first.stride()),
+        first.dtype,
+        first.nbytes,
+        getattr(view, "nz_cast_spec", None),
+        _npu_storage_format(first),
+    )
 
 
 def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
@@ -98,14 +128,27 @@ def _group_receive_buffers(
     buffers_by_layer: list[Sequence[Any]] = []
     group_buffers: list[Sequence[Any]] = [expert_buffer]
     layouts: dict[tuple, Sequence[Any]] = {}
+    if all_expert_weights:
+        # The caller hands over the layer-0 buffer, so its layout must describe
+        # what layer 0 actually transfers. Binding it blindly would send every
+        # layer sharing the first layout into a buffer with a different schema
+        # (including an empty one, which flattening can then hide from the
+        # communicator's empty-buffer checks until layer 0 migrates).
+        if not expert_buffer:
+            raise ValueError("EPLB expert receive buffer must be non-empty to receive layer 0 experts")
+        buffer_layout = tuple(_view_layout(view) for view in expert_buffer)
+        first_layout = tuple(_view_layout(view) for view in all_expert_weights[0])
+        if buffer_layout != first_layout:
+            raise ValueError(
+                "EPLB expert receive buffer layout must match the first MoE layer: "
+                f"buffer {buffer_layout} vs layer 0 {first_layout}"
+            )
+        layouts[first_layout] = expert_buffer
     for layer_views in all_expert_weights:
         layout = tuple(_view_layout(view) for view in layer_views)
         if layout not in layouts:
-            if layouts:
-                layouts[layout] = _allocate_receive_buffer(layer_views)
-                group_buffers.append(layouts[layout])
-            else:
-                layouts[layout] = expert_buffer
+            layouts[layout] = _allocate_receive_buffer(layer_views)
+            group_buffers.append(layouts[layout])
         buffers_by_layer.append(layouts[layout])
     return buffers_by_layer, group_buffers
 
