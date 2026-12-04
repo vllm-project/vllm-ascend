@@ -4,7 +4,7 @@
 """Dispatch contract of ``AscendKVCacheConfigBuilder``.
 
 Locks the grouping precedence (GLM-Next, Qwen4-Exp MTP, Ascend shared-tuple
-layouts, Kimi-K3 DSpark, then vLLM's generic grouping) and the TurboQuant pool
+layouts, Kimi-K3 DSpark, then vLLM's model-owned or default grouping) and the TurboQuant pool
 accounting, all of which now live in the builder rather than in a monkey patch.
 """
 
@@ -145,6 +145,26 @@ def test_generic_uniform_spec_falls_back_to_default_grouping():
     assert result == expected
     assert len(result) == 1
     assert set(result[0].layer_names) == {"layer.a", "layer.b"}
+
+
+def test_sfa_hisparse_grouping_reaches_core(monkeypatch):
+    runtime = make_runtime()
+    runtime.model_config.hf_config.model_type = "deepseek_v32"
+    runtime.attention_config.hisparse_config = object()
+    runtime.kv_transfer_config = None
+    specs = generic_specs()
+    inputs = builder_inputs(specs)
+    if vllm_version_is("0.34.0"):
+        groups = [KVCacheGroupSpec(["layer.a"], specs["layer.a"])]
+    else:
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        groups = [KVCacheGroup.from_layers({"layer.a": inputs["layer.a"]})]
+    hisparse_grouping = Mock(return_value=groups)
+    monkeypatch.setattr(kv_cache_planning, "get_hisparse_kv_cache_groups", hisparse_grouping)
+
+    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs) is groups
+    hisparse_grouping.assert_called_once_with(runtime, inputs)
 
 
 @pytest.mark.parametrize(

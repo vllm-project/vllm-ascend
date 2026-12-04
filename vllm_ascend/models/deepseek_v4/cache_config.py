@@ -11,8 +11,8 @@ into physical tuple slots that are shared across page-size buckets, with
 MTP/draft layers occupying trailing slots of their own.
 
 Ascend selects ``AscendKVCacheConfigBuilder`` on both the vLLM main pin and
-v0.33.0. The builder uses this layout for grouping and pool accounting.
-The builder uses the same layout for pool sizing and tensor descriptors.
+v0.34.0. The model owns grouping and the builder uses the resulting groups
+for pool sizing and tensor descriptors.
 
 This module intentionally does not touch Kimi-K3's cache planning: Kimi-K3
 uses its own mixed-group layout (``vllm_ascend.models.kimi_k3``) and never
@@ -21,17 +21,27 @@ constructs or consumes a ``DeepseekV4CacheLayout``.
 
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import _approximate_gcd, get_uniform_page_size
+from vllm.v1.core.kv_cache_planning import _approximate_gcd, get_kv_cache_groups, get_uniform_page_size
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_compat import (
+    KVCacheGroupSpec,
+    SlidingWindowMLASpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+)
 from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 
 @dataclass(frozen=True)
@@ -114,6 +124,31 @@ def group_and_unify_kv_cache_specs(
         swa_uniform_specs.append(uniform_spec)
 
     return [*mla_uniform_specs, *swa_uniform_specs]
+
+
+def get_deepseek_v4_kv_cache_groups(vllm_config: "VllmConfig", layers):
+    """Group DeepSeek V4 layers and retain the cache representation Core expects."""
+    release = vllm_version_is("0.34.0")
+    specs = layers if release else {name: layer.spec for name, layer in layers.items()}
+    grouped_specs = group_and_unify_kv_cache_specs(specs)
+    if grouped_specs is None or len(grouped_specs) < 2:
+        return get_kv_cache_groups(vllm_config, layers)
+
+    groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
+    if release:
+        return groups
+
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    return [
+        KVCacheGroup.from_layers(
+            {name: replace(layers[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
+            host_resident=group.host_resident,
+            enable_kv_transfer=group.enable_kv_transfer,
+            role=group.role,
+        )
+        for group in groups
+    ]
 
 
 def _get_kv_cache_groups_uniform_groups(

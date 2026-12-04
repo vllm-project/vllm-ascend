@@ -125,9 +125,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> list[KVCacheGroupSpec]:
         """Group layers, preferring the Ascend layout when one applies.
 
-        Precedence: Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
-        mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
-        then vLLM's generic grouping.
+        Precedence: Kimi-K3.1, Step5, GLM-Next, Qwen4-Exp MTP, DeepSeek V4.1,
+        DeepSeek V4 or mixed-page grouping, Kimi-K3 DSpark, then the core fallback.
         """
         if vllm_version_is("0.34.0"):
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
@@ -164,6 +163,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if groups is None and is_deepseek_v41_cache(kv_cache_spec):
             groups = make_cache_groups(group_cache_specs(kv_cache_spec))
+
+        if groups is None and _uses_deepseek_v4_model_grouping(vllm_config, kv_cache_spec):
+            groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
 
         if groups is None:
             grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
@@ -202,6 +204,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         elif any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
         else:
+            if _uses_deepseek_v4_model_grouping(vllm_config, specs):
+                return super().get_kv_cache_groups(vllm_config, configs)
             mixed_specs = group_and_unify_kv_cache_specs(specs)
             if mixed_specs is not None and len(mixed_specs) >= 2:
                 groups = _get_kv_cache_groups_uniform_groups(mixed_specs)
@@ -324,6 +328,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return deepseek_v4_pool_bytes_per_block(kv_cache_groups)
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
+
+
+def _uses_deepseek_v4_model_grouping(vllm_config: VllmConfig, specs: dict[str, KVCacheSpec]) -> bool:
+    return getattr(vllm_config.model_config, "supports_kv_cache_grouping", False) and any(
+        isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v4" for spec in specs.values()
+    )
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):
