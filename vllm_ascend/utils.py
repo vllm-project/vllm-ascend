@@ -958,6 +958,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         AscendRotaryEmbedding,
         AscendYaRNRotaryEmbedding,
     )
+    from vllm_ascend.ops.transformers_rms_norm import AscendTPAwareRMSNorm
     from vllm_ascend.ops.vocab_parallel_embedding import (
         AscendLogitsProcessor,
         AscendParallelLMHead,
@@ -984,6 +985,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "ParallelLMHead": AscendParallelLMHead,
         "LogitsProcessor": AscendLogitsProcessor,
         "RMSNorm": AscendRMSNorm,
+        "TPAwareRMSNorm": AscendTPAwareRMSNorm,
         "GemmaRMSNorm": AscendGemmaRMSNorm,
         "MultiHeadLatentAttentionWrapper": AscendMultiHeadLatentAttention,
         "MMEncoderAttention": AscendMMEncoderAttention,
@@ -1022,6 +1024,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         )
         from vllm_ascend._310p.ops.mm_encoder_attention import AscendMMEncoderAttention310
         from vllm_ascend._310p.ops.rotary_embedding import AscendMRotaryEmbedding310, AscendRotaryEmbedding310
+        from vllm_ascend._310p.ops.transformers_rms_norm import AscendTPAwareRMSNorm310
         from vllm_ascend._310p.ops.vocab_parallel_embedding import (
             AscendParallelLMHead310,
             AscendVocabParallelEmbedding310,
@@ -1032,6 +1035,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
                 "SiluAndMul": AscendSiluAndMul310,
                 "RotaryEmbedding": AscendRotaryEmbedding310,
                 "RMSNorm": AscendRMSNorm310,
+                "TPAwareRMSNorm": AscendTPAwareRMSNorm310,
                 "GemmaRMSNorm": AscendGemmaRMSNorm310,
                 "RMSNormGated": AscendRMSNormGated310,
                 "ParallelLMHead": AscendParallelLMHead310,
@@ -1050,7 +1054,10 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
-        CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
+        registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
+        if name == "TPAwareRMSNorm":
+            # Lookup uses the class name, while custom_ops uses the upstream RMSNorm switch.
+            registered_cls.name = "rms_norm"
 
     # NOTE: Keep this at last to ensure all custom actions are registered
     _ASCEND_CUSTOMOP_IS_REIGISTERED = True
@@ -2039,6 +2046,10 @@ def enable_sfa(vllm_config) -> bool:
     return hasattr(hf_text_config, "index_topk") and not hasattr(hf_text_config, "compress_ratios")
 
 
+def get_optional_path(model_path: str) -> Path:
+    return Path(model_path) / "optional"
+
+
 def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     quant_config = vllm_config.quant_config
     if quant_config is None:
@@ -2048,6 +2059,11 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
+        if get_optional_path(target_model_path).is_dir():
+            raise ValueError(
+                f"Invalid model weights for {target_model_path}. "
+                "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."
+            ) from None
         return None
     return Path(target_model_path) / rotation_relative_path
 

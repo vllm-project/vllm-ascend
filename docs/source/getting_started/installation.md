@@ -37,6 +37,9 @@ The following hardware and software stack is validated together for this release
     | Framework | TorchNPU | `{{ release_torch_npu_version }}` | Connects PyTorch to the Ascend runtime |
     | Kernel acceleration | Triton Ascend | `{{ release_triton_ascend_version }}` | Used on A2, A3, and 950DT Products; not used on Atlas 300I Duo or Atlas 200I Pro |
     | Kernel acceleration | FLA NPU | `{{ release_fla_npu_version }}` | Provides convolution and gated delta-rule operators on A2, A3, and 950DT Products; not required on Atlas 300I Duo or Atlas 200I Pro |
+    | KV transfer | mooncake-transfer-engine-npu | `{{ release_mooncake_version }}` | Transfers KV cache between Prefill and Decode nodes |
+    | KV Cache Pool | memfabric-hybrid | `{{ release_memfabric_hybrid_version }}` | Provides the hybrid memory communication layer |
+    | KV Cache Pool | memcache-hybrid | `{{ release_memcache_hybrid_version }}` | Provides the Memcache KV Cache Pool backend |
     | Inference engine | vLLM | `{{ release_vllm_version }}` | Model inference engine |
     | Hardware plugin | vLLM Ascend | `{{ release_vllm_ascend_version }}` | Connects vLLM to the Ascend software stack |
 

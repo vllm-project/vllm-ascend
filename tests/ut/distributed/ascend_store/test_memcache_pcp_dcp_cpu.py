@@ -235,7 +235,6 @@ class TestMemcachePCPDCP(unittest.TestCase):
             num_mamba_speculative_blocks_by_group={},
             tp_size=1,
             put_step=1,
-            layerwise_max_transfer_blocks=1,
             store_scheduler=SimpleNamespace(batch_is_readable=lambda keys: [key in available for key in keys]),
         )
         for group in (0, 1):
