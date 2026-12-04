@@ -13,10 +13,45 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
+from vllm_ascend.ops.triton.engram_gate import (
+    engram_gate_epilogue,
+    engram_gate_residual,
+    engram_gates,
+    engram_residual,
+    fused_engram_gate,
+)
 from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
+
+
+@pytest.mark.parametrize("tokens", [1, 32, 257])
+def test_flash_prefill_gate_rounding_and_residual(tokens):
+    device = "cpu" if INTERPRET else "npu"
+    generator = torch.Generator().manual_seed(193)
+    hidden = torch.randn(tokens, 4, 96, generator=generator).to(device, torch.bfloat16)
+    dots = tuple(torch.randn(tokens, generator=generator).to(device, torch.bfloat16) for _ in range(4))
+    for dot, edge in zip(dots, (0.0, -1e-6, 1e-6, -2.0), strict=True):
+        dot[0] = edge
+    scale = 96**-0.5
+    gates = engram_gates(dots, scale)
+    singles = torch.empty_like(gates)
+    for channel, dot in enumerate(dots):
+        engram_gate_epilogue(dot, singles, channel, scale)
+    torch.testing.assert_close(gates, singles, rtol=0, atol=0)
+    scaled = torch.stack(dots, dim=1).cpu() * scale
+    expected = (scaled.abs().clamp_min(1e-6).sqrt() * scaled.sign()).sigmoid()
+    torch.testing.assert_close(gates.cpu(), expected, rtol=0, atol=torch.finfo(torch.bfloat16).eps)
+    hashes = torch.arange(tokens * 3, dtype=torch.int32, device=device).reshape(tokens, 3)
+    hashes[::3] = -1
+    value = torch.randn(tokens, 96, generator=generator).to(device, torch.bfloat16)
+    gamma = torch.randn(96, generator=generator).to(device)
+    inverses = torch.rand(tokens, generator=generator).to(device)
+    scales = torch.randn(4, 96, generator=generator).to(device)
+    separate = engram_residual(hidden, hashes, singles, scales, value, gamma=gamma, inverse=inverses)
+    fused = engram_gate_residual(hidden, hashes, dots, scales, value, gamma, inverses, scale)
+    torch.testing.assert_close(fused, separate, rtol=0, atol=0)
+    torch.testing.assert_close(fused[::3], hidden[::3], rtol=0, atol=0)
 
 
 def _inputs(tokens, dim, dtype, strided, device):

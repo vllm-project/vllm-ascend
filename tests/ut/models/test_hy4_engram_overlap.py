@@ -32,7 +32,7 @@ method = load_definition(
     },
     True,
 )
-lookup = load_definition("engram_ops.py", "_lookup_engram_rows", {})
+lookup = load_definition("model_state.py", "_lookup_engram_rows", {})
 
 
 class Ticket:
