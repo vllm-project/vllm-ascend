@@ -262,6 +262,8 @@ class SendReqInfo:
     start_time: float = field(default_factory=time.monotonic)
     # Available end token and device fence for each persistent cache layer.
     available_layers: dict[str, tuple[int, Any]] = field(default_factory=dict)
+    # Ordered worklist: new readiness, delayed metadata, or an earlier WRITE.
+    layers_to_send: dict[str, None] = field(default_factory=dict)
     destinations: dict[WorkerRank, RemoteReqInfo] = field(default_factory=dict)
     expected_ranks: set[WorkerRank] | None = None
     consumer_engine_id: str | None = None
@@ -360,6 +362,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 state = self._reqs_send_state.get(request.request_id)
                 if state is None:
                     state = self._reqs_send_state[request.request_id] = SendReqInfo(local_request_id)
+                elif state.metadata is not None and state.metadata.num_prompt_tokens != request.num_prompt_tokens:
+                    # The final-chunk decision for already available KV may have changed.
+                    state.layers_to_send.update(dict.fromkeys(state.available_layers))
                 state.metadata = request
                 for destination in state.destinations.values():
                     destination.block_mapping_cache.clear()
@@ -380,6 +385,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.available_layers = {
                         name: (request.num_computed_tokens, prefix_event) for name in self._layer_indices
                     }
+                    state.layers_to_send.update(dict.fromkeys(state.available_layers))
             for state in self._reqs_send_state.values():
                 if state.local_request_id in metadata.requests_to_send:
                     state.inference_finished = True
@@ -699,7 +705,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         return local, remote
 
     def _build_layer_transfer_request(
-        self, request_id: str, state: SendReqInfo, destination: RemoteReqInfo, layer_name: str
+        self,
+        request_id: str,
+        state: SendReqInfo,
+        destination: RemoteReqInfo,
+        layer_name: str,
+        remote: MooncakeTransferMetadataGroups | None = None,
     ) -> tuple[LayerTransferRequest, Any] | None:
         meta = state.metadata
         assert meta is not None
@@ -709,8 +720,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         start = destination.sent_tokens.get(layer_name, params["num_computed_tokens"])
         if start >= end:
             return None
-        assert destination.metadata_future is not None
-        remote = destination.metadata_future.result()
+        if remote is None:
+            assert destination.metadata_future is not None
+            remote = destination.metadata_future.result()
         pp = remote.metadata_by_pp_rank[params["consumer_rank"][0]]
         local_index = self._layer_indices[layer_name]
         remote_index = pp.layer_name_to_index[layer_name]
@@ -990,12 +1002,16 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             assert state.consumer_engine_id is not None
             if not (wait or force) and state.consumer_engine_id in self._sending_futures:
                 continue
+            deferred_layers: set[str] = set()
             for rank, destination in state.destinations.items():
                 if state.error or destination.completion is not None:
+                    continue
+                if not state.layers_to_send and destination.required_layers is not None:
                     continue
                 assert destination.metadata_future is not None
                 # Shared sources wait for discovery while their slot is valid.
                 if not wait_for_metadata and not destination.metadata_future.done():
+                    deferred_layers.update(state.layers_to_send)
                     continue
                 try:
                     remote = destination.metadata_future.result()
@@ -1015,10 +1031,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                             for name in self._layer_indices
                             if self._get_transfer_partition(name, remote, rank) is not None
                         }
-                    for layer_name in state.available_layers:
-                        if layer_name not in destination.required_layers or layer_name in destination.pending_layers:
+                    for layer_name in state.layers_to_send:
+                        if layer_name not in destination.required_layers:
                             continue
-                        task = self._build_layer_transfer_request(request_id, state, destination, layer_name)
+                        if layer_name in destination.pending_layers:
+                            deferred_layers.add(layer_name)
+                            continue
+                        task = self._build_layer_transfer_request(request_id, state, destination, layer_name, remote)
                         if task is not None:
                             request, event = task
                             key = (state.consumer_engine_id, rank, layer_name, id(event))
@@ -1030,6 +1049,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 except Exception as exc:
                     state.error = str(exc) or type(exc).__name__
                     logger.exception("Failed to prepare Push transfer %s", request_id)
+            # Retain only work blocked by discovery or an earlier WRITE. A
+            # later readiness update requeues the layer with its new endpoint.
+            if deferred_layers:
+                state.layers_to_send = {name: None for name in state.layers_to_send if name in deferred_layers}
+            else:
+                state.layers_to_send.clear()
         for (engine_id, rank, layer_name, _), (remote, event, requests) in batches.items():
             # A later layer/destination may have failed while building this pass.
             active = []
@@ -1109,9 +1134,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._process_sending_requests(layer_hook=True, force=True, wait_for_metadata=True)
         # Remove shared entries so later hooks cannot send from a reused slot.
         for request_id in self._prefilling_request_ids:
-            available_layers = self._reqs_send_state[request_id].available_layers
+            state = self._reqs_send_state[request_id]
             for name in shared_names:
-                available_layers.pop(name, None)
+                state.available_layers.pop(name, None)
+                state.layers_to_send.pop(name, None)
 
     def wait_for_layer_reuse(self, layer_idx: int) -> None:
         # The source layer submits its WRITEs before the store's save completion.
@@ -1144,6 +1170,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         event = torch.npu.Event()
                         event.record()
                     state.available_layers[cache_name] = end, event
+                    state.layers_to_send[cache_name] = None
         last_layer = layer_index == self._last_layer_index
         if shared_names and event is not None:
             self._submit_shared_layer_writes(shared_names)
@@ -1177,6 +1204,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         event = torch.npu.Event()
                         event.record()
                     state.available_layers[layer_name] = end, event
+                    state.layers_to_send[layer_name] = None
         # A late metadata query must not leave this step's KV unsent when core
         # handles normal completion and immediately releases the source blocks.
         wait_futures(
