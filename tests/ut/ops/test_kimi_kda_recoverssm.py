@@ -143,3 +143,45 @@ def test_commit_launches_for_request_records(monkeypatch):
     plan.assert_called_once()
     compact.assert_called_once()
     assert len(commit.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "enabled,accepts,window", [(True, True, 4), (True, False, 4), (False, True, 4), (True, True, 8)]
+)
+def test_verify_parallel_dispatch_preserves_fallback(monkeypatch, enabled, accepts, window):
+    layer = make_layer()
+    records = layer.recoverssm_records
+    q = torch.randn(1, 4, 2, 4, dtype=torch.bfloat16)
+    beta = torch.randn(1, 4, 2, dtype=q.dtype)
+    out = torch.empty_like(q)
+    owner = Mock(return_value=out if accepts else None)
+    owner.window = window
+    fallback = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "is_950", lambda: enabled)
+    monkeypatch.setattr(recoverssm, "_kda_recoverssm_verify_kernel", fallback)
+    result = recoverssm.kda_recoverssm_verify(
+        q,
+        q,
+        q,
+        q,
+        beta,
+        layer.A_log,
+        layer.dt_bias,
+        -5.0,
+        layer.kv_cache[1],
+        records.correction,
+        records.key_gate,
+        torch.tensor([0, 4], dtype=torch.int32),
+        torch.tensor([7], dtype=torch.int32),
+        4,
+        out=out,
+        parallel_verify=owner,
+    )
+    assert result is out
+    selected = enabled and window == 4
+    assert owner.call_count == int(selected)
+    assert len(fallback.calls) == int(not (selected and accepts))
+    if selected:
+        assert owner.call_args.args[0] is q
+        assert owner.call_args.args[4] is beta
+        assert owner.call_args.args[10] is records.key_gate

@@ -208,6 +208,10 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
+    if HAS_TILELANG:
+        from vllm_ascend.ops.tilelang.kda_recoverssm import register_kda_verify_warmup
+
+        register_kda_verify_warmup(worker)
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend

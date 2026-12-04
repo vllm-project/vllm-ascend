@@ -683,6 +683,7 @@ def kda_recoverssm_verify(
     normalized_key_cache: torch.Tensor | None = None,
     *,
     store_raw_gate: bool = True,
+    parallel_verify: Any = None,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -757,6 +758,29 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     if total_tokens == 0:
         return out
+
+    if parallel_verify is not None and is_950() and parallel_verify.window == spec_query_len:
+        parallel_out = parallel_verify(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            lower_bound,
+            checkpoint_state,
+            correction_cache,
+            kg_cache,
+            query_start_loc,
+            state_indices,
+            out,
+            decay_cache,
+            normalized_key_cache,
+            store_raw_gate,
+        )
+        if parallel_out is not None:
+            return parallel_out
 
     block_k = triton.next_power_of_2(key_dim)
     # Grid specialization: large tiles halve redundant K-side loads and win once
