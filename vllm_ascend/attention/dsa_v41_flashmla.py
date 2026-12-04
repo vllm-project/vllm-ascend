@@ -18,7 +18,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
 
 
-def validate_native_config(vllm_config, config):
+def validate_flashmla_config(vllm_config, config):
     parallel = vllm_config.parallel_config
     if (
         not uses_a5_packed_cache()
@@ -31,7 +31,7 @@ def validate_native_config(vllm_config, config):
         or get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
         or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
     ):
-        raise ValueError("Native V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
+        raise ValueError("DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
 
 
 @triton.jit
@@ -113,7 +113,7 @@ def _logical_indices(indices, lengths):
 
 
 def _gather_range(cache, pages, first, end, output):
-    from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import gather
+    from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import gather
 
     if end <= first:
         return
@@ -131,7 +131,7 @@ def _rebase(indices, first, end, output_offset):
     return torch.where((indices >= first) & (indices < end), indices - first + output_offset, -1)
 
 
-class AscendDSAV41NativeImpl(AscendDSAV41Impl):
+class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     """Use pre-RoPE query rows and return MXFP8 attention outputs to WoA."""
 
     def __init__(self, *args, **kwargs):
@@ -141,10 +141,10 @@ class AscendDSAV41NativeImpl(AscendDSAV41Impl):
         if not flashmla.is_flashmla_available():
             raise RuntimeError(flashmla.UNAVAILABLE_REASON or "The bundled Ascend FlashMLA runtime is unavailable")
         # Check the writer dependencies during model setup, before KV is allocated.
-        from vllm_ascend.models.deepseek_v41.flashmla_native import native_kv
+        from vllm_ascend.models.deepseek_v41.flashmla_kv import cache
 
         self.flashmla = flashmla
-        self.native_kv = native_kv
+        self.kv_ops = cache
 
     @staticmethod
     def validate_output_projection(projector):
@@ -153,7 +153,7 @@ class AscendDSAV41NativeImpl(AscendDSAV41Impl):
             or getattr(projector.wo_a, "weight_scale", None) is None
             or projector.n_local_groups != 8
         ):
-            raise ValueError("Native V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
+            raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
 
     def _rotate_query(self, attn, query, cos, sin):
         # The native kernel applies Q RoPE. The indexer's own Q RoPE stays in
@@ -162,12 +162,12 @@ class AscendDSAV41NativeImpl(AscendDSAV41Impl):
 
     def _write_swa_cache(self, attn, metadata, value):
         if value.shape[0]:
-            self.native_kv.write(
+            self.kv_ops.write(
                 attn.dsa_attn.swa_cache_layer.kv_cache, metadata.flat_slot_mapping[: value.shape[0]], value
             )
 
     def _store_long_kv(self, attn, metadata, latent):
-        self.native_kv.write(attn.long_kv_cache.kv_cache, metadata.flat_slot_mapping[: latent.shape[0]], latent)
+        self.kv_ops.write(attn.long_kv_cache.kv_cache, metadata.flat_slot_mapping[: latent.shape[0]], latent)
 
     def _call_fused(self, kernel, attn, q, positions, **cache):
         values, scale, *_ = kernel(
@@ -260,7 +260,7 @@ class AscendDSAV41NativeImpl(AscendDSAV41Impl):
         q, indexer = self._prepare_inputs_and_caches(attn, hidden_states, metadata, context.attn_metadata)
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
         num_tokens = metadata.swa.num_actual_tokens
-        if num_tokens and not self.native_kv.idle_dp_step():
+        if num_tokens and not self.kv_ops.idle_dp_step():
             positions = metadata.positions[:num_tokens]
             selected = self._select_sparse_indices(attn, positions, metadata, prepared_indexer=indexer)
             long_cache, lengths = None, None

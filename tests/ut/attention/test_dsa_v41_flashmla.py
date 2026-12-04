@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from vllm.config import AttentionConfig
+
+from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
+from vllm_ascend.attention.context_parallel import dsa_v41_cp
+from vllm_ascend.models.deepseek_v41 import cache_config, model
+
+
+@pytest.mark.parametrize(
+    ("backend", "impl_cls", "swa_bytes", "long_bytes"),
+    [
+        (None, dsa_v41.AscendDSAV41Impl, 544, 320),
+        ("FLASHMLA_MEGA_ATTN_DSV41", dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
+    ],
+)
+def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, backend, impl_cls, swa_bytes, long_bytes):
+    vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(backend=backend),
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            use_sequence_parallel_moe=False,
+        ),
+    )
+    config = SimpleNamespace(
+        head_dim=512,
+        num_attention_heads=64,
+        qk_rope_head_dim=64,
+        num_hidden_layers=2,
+        compress_ratios=(2, 2),
+        kv_source_layer_ids=(0, 1),
+        index_source_layer_ids=(0,),
+        engram_layer_ids=(),
+        candidate_source_layer_id=0,
+        candidate_topk_blocks=32,
+        candidate_block_size=128,
+        index_topk=128,
+    )
+    ascend_config = SimpleNamespace(
+        finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=1),
+        multistream_dsv4_dsa_overlap=False,
+    )
+    monkeypatch.setattr(dsa_v41, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(dsa_v41_flashmla, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(model, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(model.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
+    monkeypatch.setattr(model, "DeepseekV41Compressor", lambda *_: None)
+    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: False)
+
+    def init_without_weights(self, *, vllm_config, config, prefix, use_flashmla, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.swa_cache = self.swa_cache_cls(
+            config.head_dim,
+            128,
+            torch.bfloat16,
+            f"{prefix}.swa_cache",
+            vllm_config.cache_config,
+            use_flashmla=use_flashmla,
+        )
+        projector = SimpleNamespace(
+            support_fp8_attention=True, wo_a=SimpleNamespace(weight_scale=torch.ones(1)), n_local_groups=8
+        )
+        self.dsa_attn = SimpleNamespace(dsa_attn=SimpleNamespace(impl=projector))
+
+    monkeypatch.setattr(model.DeepseekV41SWAAttention, "__init__", init_without_weights)
+    # Skip the bundled library load in the CPU test, preserving base implementation setup.
+    monkeypatch.setattr(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, "__init__", dsa_v41.AscendDSAV41Impl.__init__)
+    layer = model.DeepseekV41Attention(vllm_config, config, prefix="model.layers.1.self_attn")
+    assert type(layer.v41_impl) is impl_cls
+    assert layer.swa_cache.spec.head_size == swa_bytes
+    assert layer.long_kv_cache.spec.head_size == long_bytes
+
+
+@pytest.mark.parametrize("ratio, rows", [(1, 128), (2, 64)])
+def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    long = cache_config.make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=ratio, use_flashmla=True)
+    swa = cache_config.make_swa_cache_spec(
+        block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto", use_flashmla=True
+    )
+    assert (long.dtype, long.num_states, long.head_size, long.unpadded_page_size_bytes) == (
+        torch.uint8,
+        rows,
+        288,
+        rows * 288,
+    )
+    assert (swa.dtype, swa.head_size, swa.sliding_window) == (torch.uint8, 528, 128)
+
+
+def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    q = torch.ones((1, 64, 512), dtype=torch.bfloat16)
+    swa_cache = torch.zeros((4, 128, 1, 528), dtype=torch.uint8)
+    long_cache = torch.zeros((4, 64, 1, 288), dtype=torch.uint8)
+    qstart = torch.tensor([0, 1], dtype=torch.int32)
+    swa = SimpleNamespace(
+        num_actual_reqs=1,
+        num_reqs=1,
+        query_start_loc=qstart,
+        block_table=torch.tensor([[2]]),
+        ori_sparse_indices=torch.tensor([[[7]]]),
+        ori_topk_length=torch.tensor([[1]]),
+    )
+    long = SimpleNamespace(block_table=torch.tensor([[3]]), query_start_loc=qstart)
+    metadata = SimpleNamespace(swa=swa, attention=long)
+    selected = torch.tensor([[5]])
+    attn = SimpleNamespace(window_size=128)
+    positions = torch.tensor([7])
+    calls = []
+
+    def map_rows(indices, lengths, table, query_start_loc, requests, page_rows):
+        calls.append((requests, page_rows))
+        assert query_start_loc is qstart
+        return table * page_rows + indices.reshape(1, 1)
+
+    def fused(kernel, current_attn, query, token_positions, **kwargs):
+        assert current_attn is attn and query is q and token_positions is positions
+        assert kwargs["k_cache"] is swa_cache and kwargs["extra_k_cache"] is long_cache
+        assert kwargs["indices_in_kvcache"].item() == 263
+        assert kwargs["extra_indices_in_kvcache"].item() == 197
+        return query, None
+
+    monkeypatch.setattr(dsa_v41_flashmla, "physical_slots", map_rows)
+    impl.flashmla = SimpleNamespace(decode=object())
+    impl._call_fused = fused
+    assert impl._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, None) == (q, None)
+    assert calls == [(1, 128), (1, 64)]

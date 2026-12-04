@@ -16,7 +16,7 @@ else()
   set(flashmla_SOURCE_DIR "${FETCHCONTENT_SOURCE_DIR_FLASHMLA}")
 endif()
 
-# The pinned revision provides the five public TileLang leaves consumed by native_kv.
+# The pinned revision provides the five public TileLang leaves used by the FlashMLA cache adapters.
 # Fetch only the Git tree. DeepInfer's runtime, weights and submodules are unnecessary.
 if(FETCHCONTENT_SOURCE_DIR_DEEPINFER)
   set(deepinfer_SOURCE_DIR "${FETCHCONTENT_SOURCE_DIR_DEEPINFER}")

@@ -245,7 +245,7 @@ class ComplexExpRotaryEmbedding(nn.Module):
         scaling_factor: float,
         rope_groups: list[str] | None = None,
         *,
-        flashmla_native: bool = False,
+        use_flashmla: bool = False,
         **extra_kwargs,
     ) -> None:
         super().__init__()
@@ -304,7 +304,7 @@ class ComplexExpRotaryEmbedding(nn.Module):
         full_rope_cos, full_rope_sin = _ROPE_STATE.full_rope_cache[config_key]
         self.register_buffer("full_rope_cos", full_rope_cos, persistent=False)
         self.register_buffer("full_rope_sin", full_rope_sin, persistent=False)
-        if flashmla_native:
+        if use_flashmla:
             tables = _ROPE_STATE.flashmla_rope_cache
             if config_key not in tables:
                 tables[config_key] = torch.cat(

@@ -51,7 +51,7 @@ def uses_a5_packed_cache() -> bool:
 
 
 def make_swa_cache_spec(
-    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, flashmla_native=False
+    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
 ):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
@@ -60,7 +60,7 @@ def make_swa_cache_spec(
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
-        if flashmla_native:
+        if use_flashmla:
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     return AscendSlidingWindowMLASpec(
@@ -76,7 +76,7 @@ def make_swa_cache_spec(
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio, flashmla_native=False):
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=False):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -84,7 +84,7 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, flashmla_nativ
         head_size = head_size // 2 + (head_size // 16) * torch.bfloat16.itemsize
         dtype = torch.uint8
         scale_dtype = torch.bfloat16
-        if flashmla_native:
+        if use_flashmla:
             head_size = FLASHMLA_LONG_BYTES
             scale_dtype = torch.uint8
     else:

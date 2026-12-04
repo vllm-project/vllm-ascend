@@ -857,6 +857,15 @@ that includes that change to get the optimization with the same serving flags.
 
     ##### 950DT Deployment Extensions
 
+    ###### FlashMLA on Ascend 950
+
+    Add `--attention-backend FLASHMLA_MEGA_ATTN_DSV41` to both the Prefill and
+    Decode commands. This selects the FlashMLA attention implementation and its
+    packed KV layout for the target model. Use block size 128 and
+    `TP=PP=PCP=DCP=1`, with sequence parallelism disabled and the eight-group
+    MXFP8 output projection. The A5 wheel includes the FlashMLA library and the
+    TileLang KV reader and writer sources.
+
     ###### 950DT PCP Prefill (Experimental)
 
     For long prompts, PCP can distribute one Prefill request across all eight

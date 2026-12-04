@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Native FlashMLA KV read and write helpers for the shared paged allocator."""
+"""FlashMLA KV read and write helpers for the shared paged allocator."""
 
 import torch
 
-from vllm_ascend.models.deepseek_v41.flashmla_native.native_vendor import (
+from vllm_ascend.models.deepseek_v41.flashmla_kv.kernels import (
     cache_common,
     load_paged_kv_cache_tl,
     store_kv_cache_tl,

@@ -20,10 +20,8 @@ Ascend 950 images install TileLang and TileKernels. For a standalone wheel, inst
 `vllm-ascend[flashmla]` for TileLang, then
 `pip install --no-deps tile-kernels==2.1.0` for the KV reader and writer helpers.
 The A5 environment pins PyTorch and uses the TileKernels wheel's Python helpers
-with that pin. Enable the backend with `--additional-config '{"enable_flashmla_native": true}'`. Use the same attention
-backend for prefill and decode when transferring KV between instances.
-The optional `flashmla_native_kernel_path` points to a local copy of the pinned
-TileLang source directory for development.
+with that pin. Select the backend with `--attention-backend FLASHMLA_MEGA_ATTN_DSV41`.
+Use that setting on both prefill and decode when transferring KV between instances.
 
 Run `python tools/flashmla/verify_install.py --wheel path/to/a5.whl` to check a
 wheel's files or `python tools/flashmla/verify_install.py` to check the installed

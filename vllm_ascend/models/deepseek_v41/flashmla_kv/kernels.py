@@ -11,14 +11,7 @@ from types import ModuleType, SimpleNamespace
 
 import torch
 
-from vllm_ascend.ascend_config import get_ascend_config
-
-_OVERRIDE = get_ascend_config().flashmla_native_kernel_path
-_ROOT = (
-    Path(_OVERRIDE).resolve()
-    if _OVERRIDE is not None
-    else Path(__file__).resolve().parents[3] / "include" / "flashmla_kv"
-)
+_ROOT = Path(__file__).resolve().parents[3] / "include" / "flashmla_kv"
 if not _ROOT.is_dir():
     raise ImportError(
         f"FlashMLA TileLang cache sources are missing at {_ROOT}. Rebuild or reinstall the Ascend 950 wheel."
