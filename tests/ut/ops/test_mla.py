@@ -8,6 +8,7 @@ from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.mla import MLAModules
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
+from tests.ut.attention.mla_projection_cases import MLA_PROJECTION_LAYOUTS
 from tests.ut.base import TestBase
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
@@ -634,46 +635,34 @@ class TestAscendMultiHeadLatentAttention(TestBase):
             self.assertTrue(attn.skip_topk)
             self.assertEqual(mock_mla_attn_cls.call_args.kwargs.get("skip_topk"), True)
 
-    @patch("vllm_ascend.ops.mla.get_tensor_model_parallel_world_size")
+    @patch("vllm_ascend.ops.mla.get_tensor_model_parallel_world_size", return_value=1)
     @patch("vllm_ascend.ops.mla.get_current_vllm_config")
-    @patch("vllm_ascend.ops.mla.mark_fused_preprocess_weights")
     @patch("vllm_ascend.ops.mla.AscendMLAAttention")
-    def test_projection_container_follows_lora_config(
-        self, mock_backend, mock_mark_fused, mock_get_vllm_config, mock_tp_size
-    ):
-        mock_tp_size.return_value = 1
+    def test_projection_container_follows_lora_config(self, mock_backend, mock_get_vllm_config, _mock_tp_size):
+        config = mock_get_vllm_config.return_value
+        config.model_config.hf_text_config.num_hidden_layers = 1
 
-        direct = ("q_proj", "kv_a_proj_with_mqa", "o_proj")
-        low_rank = ("fused_qkv_a_proj", "q_b_proj", "o_proj", "g_proj")
-        for lora_enabled, q_lora_rank, names in ((True, None, direct), (True, 8, low_rank), (False, None, direct)):
-            with self.subTest(lora_enabled=lora_enabled, q_lora_rank=q_lora_rank):
-                config = MagicMock(spec=VllmConfig)
-                config.model_config.hf_text_config = MagicMock(num_hidden_layers=1)
+        direct, low_rank = MLA_PROJECTION_LAYOUTS
+        all_slots = {name for _, layout in MLA_PROJECTION_LAYOUTS for name in layout.values()}
+        for enabled, (rank, slots) in ((True, direct), (True, low_rank), (False, direct)):
+            with self.subTest(lora_enabled=enabled, q_lora_rank=rank):
                 config.compilation_config = CompilationConfig()
-                config.lora_config = object() if lora_enabled else None
-                mock_get_vllm_config.return_value = config
-
+                config.lora_config = object() if enabled else None
                 model = nn.Module()
-                modules = SimpleNamespace(
-                    q_proj=None,
-                    kv_a_proj_with_mqa=None,
-                    fused_qkv_a_proj=None,
-                    q_b_proj=None,
-                    g_proj=None,
-                    indexer=None,
-                    is_sparse=False,
+                model.kv_b_proj = nn.Identity()
+                for name in slots.values():
+                    model.add_module(name, nn.Identity())
+
+                modules = MLAModules(
+                    kv_a_layernorm=nn.Identity(),
+                    kv_b_proj=model.kv_b_proj,
                     rotary_emb=None,
                     q_a_layernorm=None,
-                    kv_a_layernorm=None,
-                    index_group_builder=None,
+                    indexer=None,
+                    is_sparse=False,
                     topk_indices_buffer=None,
+                    **{name: getattr(model, name, None) for name in all_slots},
                 )
-                # The model owns the original layers, including the absorbed KV-B projection.
-                for name in (*names, "kv_b_proj"):
-                    layer = nn.Linear(8, 8, bias=False)
-                    model.add_module(name, layer)
-                    setattr(modules, name, layer)
-
                 model.attn = AscendMultiHeadLatentAttention(
                     hidden_size=self.hidden_size,
                     num_heads=self.num_heads,
@@ -681,25 +670,19 @@ class TestAscendMultiHeadLatentAttention(TestBase):
                     qk_nope_head_dim=self.qk_nope_head_dim,
                     qk_rope_head_dim=self.qk_rope_head_dim,
                     v_head_dim=self.v_head_dim,
-                    q_lora_rank=q_lora_rank,
+                    q_lora_rank=rank,
                     kv_lora_rank=self.kv_lora_rank,
                     mla_modules=modules,
-                    cache_config=self.mock_cache_config,
-                    quant_config=self.mock_quant_config,
                     prefix=self.prefix,
                 )
-                projections = mock_backend.call_args.kwargs["projections"]
-                if not lora_enabled:
-                    self.assertIsNone(projections)
-                    self.assertFalse(hasattr(model.attn, "projections"))
-                    continue
 
-                self.assertIs(projections, model.attn.projections)
-                self.assertIsInstance(projections, nn.ModuleDict)
-                self.assertEqual(set(projections), set(names))
-                # LoRAModelManager visits both registered paths for each shared layer.
+                projections = mock_backend.call_args.kwargs["projections"]
                 tree = dict(model.named_modules(remove_duplicate=False))
-                for name in names:
-                    with self.subTest(projection=name):
-                        self.assertIs(projections[name], getattr(modules, name))
-                        self.assertIs(tree[f"attn.projections.{name}"], tree[name])
+                if enabled:
+                    self.assertIs(projections, tree["attn.projections"])
+                    self.assertEqual(set(projections), set(slots.values()))
+                    for name in slots.values():
+                        self.assertIs(tree[f"attn.projections.{name}"], tree[name], name)
+                else:
+                    self.assertIsNone(projections)
+                    self.assertNotIn("attn.projections", tree)
