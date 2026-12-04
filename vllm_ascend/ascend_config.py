@@ -65,6 +65,28 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class HixlECConfig:
+    """Scheduler-local HIXL resources; required only for ec_transport=hixl."""
+
+    endpoint: str
+    device: int = Field(ge=0)
+    options: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        host, separator, port = value.rpartition(":")
+        if not host or not separator or not port.isdigit() or not 0 < int(port) < 65536:
+            raise ValueError("ec_hixl.endpoint must be a reachable host:port")
+        return value
+
+    @classmethod
+    def from_vllm_config(cls, vllm_config: VllmConfig) -> HixlECConfig:
+        raw = (vllm_config.additional_config or {}).get("ec_hixl", {})
+        return TypeAdapter(cls).validate_python(raw)
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -734,6 +756,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    ec_hixl: HixlECConfig | None = None
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
