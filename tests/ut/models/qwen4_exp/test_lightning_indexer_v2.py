@@ -100,7 +100,6 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
         from tests.ut.models.qwen4_exp.test_input_adapter import (
             AscendQwen4ExpQSAAttention,
             _load_adapter,
-            _Model,
         )
 
         adapter_cls, _ = _load_adapter(monkeypatch)
@@ -108,7 +107,7 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
             torch.ops.cann_ops_transformer, "lightning_indexer_metadata", bindings.lightning_indexer_v2_metadata
         )
         layer = AscendQwen4ExpQSAAttention()
-        adapter = adapter_cls(_Model(layer))
+        adapter = adapter_cls([layer])
         inputs["attn_metadata"].num_actual_tokens = rows
         adapter._prepare_lightning(layer, inputs["attn_metadata"], prepared_this_step={})
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs)

@@ -301,14 +301,13 @@ class DeepseekV41MoE(nn.Module):
                 requires_grad=False,
             )
         if self.hash:
-            # Use zeros instead of empty to avoid garbage values causing
-            # invalid memory access in dummy mode (--load-format="dummy")
+            # MC2 dispatch/combine fails in dummy mode if a token repeats an
+            # expert id; assign distinct in-range experts per row.
+            token_ids = torch.arange(config.vocab_size, dtype=torch.int32).unsqueeze(1)
+            expert_offsets = torch.arange(config.num_experts_per_tok, dtype=torch.int32).unsqueeze(0)
+            token_to_expert = (token_ids + expert_offsets) % config.n_routed_experts
             self.gate.tid2eid = nn.Parameter(
-                torch.zeros(
-                    config.vocab_size,
-                    config.num_experts_per_tok,
-                    dtype=torch.int32,
-                ),
+                token_to_expert,
                 requires_grad=False,
             )
             self.gate.e_score_correction_bias = None
@@ -1369,11 +1368,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             storage_dtype = torch.int8
                     elif native_mxfp8 and vllm_config.quant_config is not None:
                         storage_dtype = torch.float8_e4m3fn
+                    is_dummy_load = vllm_config.load_config.load_format == "dummy"
                     local_vmm = (
                         cpu_offload
                         and self.engram_dp_shared_memory
                         and shared_config is None
-                        and vllm_config.load_config.load_format != "dummy"
                         and storage_dtype == torch.int8
                         and get_current_hardware_profile().supports(HardwareCapability.ENGRAM_LOCAL_HOST_VMM)
                     )
@@ -1392,6 +1391,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             shared_pool_endpoint=shared_pool_endpoint,
                             shared_pool_identity=shared_pool_identity,
                             shared_pool_key=f"layers.{layer_id}.engram.embed" if shared_pool_endpoint else None,
+                            dummy=is_dummy_load,
                         )
                     except EngramSharedInitError as init_error:
                         _rollback_local_engram_tables(self, init_error)
