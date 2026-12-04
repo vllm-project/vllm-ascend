@@ -24,6 +24,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
@@ -36,6 +37,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExp
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.ops.fused_moe.routed_experts_capture import collect_local_routing_rows
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
@@ -205,6 +207,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     expert_ids_per_ep_rank,
                     persistent=False,
                 )
+
+    def restore_routed_experts_rows(self, topk_ids: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+        return collect_local_routing_rows(
+            topk_ids,
+            ctx,
+            dp_rank=self.moe_config.dp_group.rank_in_group,
+            tp_size=self.moe_config.tp_group.world_size,
+        )
 
     def forward(
         self,
@@ -428,6 +438,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # Shared-expert layout-specific communication is handled by
     # AscendSharedExperts, so only standard TP weights need a separate
     # all-reduce when routed output has already been reduced.
+    # Expert parallelism makes the routed TP size 1 without shrinking the TP group.
     def _maybe_reduce_shared_expert_output(  # type: ignore[misc]
         self,
         shared_output: torch.Tensor | None,
@@ -435,6 +446,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     ) -> torch.Tensor | None:
         if (
             shared_output is None
+            or self.moe_config.tp_group.world_size == 1
             or self._get_shared_expert_parallel_mode() is not SharedExpertParallelMode.TENSOR_PARALLEL
         ):
             return shared_output
@@ -442,7 +454,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # model-static early-reduction policy may be tested outside the op.
         if self._should_reduce_routed_before_combine():
             return tensor_model_parallel_all_reduce(shared_output)
-        return torch.ops.vllm.maybe_all_reduce_shared_expert(shared_output, self.layer_name)
+        torch.ops.vllm.maybe_all_reduce_shared_expert(shared_output, self.layer_name)
+        return shared_output
 
     def _maybe_reduce_routed_output_before_transform(
         self,
@@ -450,7 +463,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         fused_output_is_reduced: bool,
     ) -> tuple[torch.Tensor, bool]:
         if self._should_reduce_routed_before_combine():
-            fused_output = torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(fused_output, self.layer_name)
+            if self.moe_config.tp_group.world_size > 1:
+                torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(fused_output, self.layer_name)
             return fused_output, True
         return fused_output, fused_output_is_reduced
 
@@ -463,8 +477,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Do not branch on output_is_reduced: it can describe the tracing
         # batch rather than the batch replaying this graph. Early reduction
         # and sequence parallelism are static properties of the layer.
-        if not self.moe_config.is_sequence_parallel and not self._should_reduce_routed_before_combine():
-            states = torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
+        if (
+            not self.moe_config.is_sequence_parallel
+            and not self._should_reduce_routed_before_combine()
+            and self.moe_config.tp_group.world_size > 1
+        ):
+            torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
         if trunc_size is not None and trunc_size > 0:
             return states[..., :trunc_size]
         return states
