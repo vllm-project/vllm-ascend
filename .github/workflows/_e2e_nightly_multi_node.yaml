@@ -177,12 +177,12 @@ defaults:
 # only cancel in-progress runs of the same workflow
 # and ignore the lint / 8 cards test type
 concurrency:
-  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
+  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path || inputs.tests }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   e2e:
-    name: ${{ inputs.config_file_path }}
+    name: ${{ inputs.config_file_path || inputs.name || inputs.tests }}
     # Stream logs enforces the test-run budget (120 min for scheduled runs,
     # 240 min or 1440 min with AOP for PR runs). The job timeout is the overall
     # budget and must also cover checkout, LWS creation, NPU queue wait and log
@@ -277,10 +277,21 @@ jobs:
       - name: Prepare scripts
         id: prepare-scripts
         run: |
-          install -D tests/e2e/common/multi_node/run.sh /root/.cache/tests/run.sh
-          install -D tests/e2e/common/multi_node/download_archive.sh /root/.cache/tests/download_archive.sh
-          install -D tests/e2e/nightly/scripts/bisect_args.sh /root/.cache/tests/bisect_args.sh
-          install -D .github/workflows/scripts/collect_download.py /root/.cache/tests/collect_download.py
+          # Concurrent nightly jobs share this PVC directory. Publish each
+          # helper with an atomic rename: a plain `install` unlinks the shared
+          # destination first, which can make a sibling job fail with ENOENT.
+          dest=/root/.cache/tests
+          mkdir -p "$dest"
+          for src in \
+            tests/e2e/common/multi_node/run.sh \
+            tests/e2e/common/multi_node/download_archive.sh \
+            tests/e2e/nightly/scripts/bisect_args.sh \
+            .github/workflows/scripts/collect_download.py; do
+            name=$(basename "$src")
+            tmp=$(mktemp "$dest/.${name}.XXXXXX")
+            install -m 755 "$src" "$tmp"
+            mv -f "$tmp" "$dest/$name"
+          done
           if ${{ startsWith(inputs.request_id, 'daily-') }} && bash .github/workflows/scripts/stage_ci_actions.sh; then
             echo 'daily_issue_action_ready=true' >> "$GITHUB_OUTPUT" || true
           fi
@@ -438,8 +449,16 @@ jobs:
               POD="${LWS_NAME}-0-${i}"
             fi
             echo "==== Collecting logs from worker pod: $POD ===="
-            kubectl logs -f "$POD" -n "$NAMESPACE" \
-              > "/tmp/${POD}_logs.txt" 2>&1 &
+            if [ "${i}" -eq 0 ] || [ -z "${{ inputs.tests }}" ]; then
+              # Leader stdout is streamed below with phase parsing; keep it file-only here.
+              kubectl logs -f "$POD" -n "$NAMESPACE" \
+                > "/tmp/${POD}_logs.txt" 2>&1 &
+            else
+              # KV pool PD harness output lives on the follower; tee it so
+              # failures are visible in the CI job log.
+              kubectl logs -f "$POD" -n "$NAMESPACE" \
+                2>&1 | tee "/tmp/${POD}_logs.txt" &
+            fi
 
             pids+=($!)
           done
