@@ -256,37 +256,6 @@ def _sampled_tensor(
     return tensor.to(device=device, dtype=dtype)
 
 
-def sample_checkpoint_tensors(
-    specs: dict[str, dict], *, norm_suffixes: tuple[str, ...], constant_suffixes: dict[str, float]
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Generate floating-point fixture tensors from their checkpoint names, shapes and storage dtypes."""
-    cpu = torch.device("cpu")
-    for name, spec in specs.items():
-        shape = tuple(spec["shape"])
-        dtype = SAFETENSORS_DTYPES[spec["dtype"]]
-        if not dtype.is_floating_point:
-            raise ValueError(f"{name}: expected a floating-point fixture tensor, got {dtype}")
-        for suffix, value in constant_suffixes.items():
-            if name.endswith(suffix):
-                yield name, torch.full(shape, value, dtype=dtype, device=cpu)
-                break
-        else:
-            yield (
-                name,
-                _sampled_tensor(
-                    name,
-                    shape,
-                    dtype,
-                    cpu,
-                    payload_seed=FIXED_WEIGHT_SEED,
-                    num_experts=0,
-                    sample_on_cpu=True,
-                    norm_suffixes=norm_suffixes,
-                    integer_topk_names=None,
-                ),
-            )
-
-
 class IndexedCheckpointSource(WeightSource):
     """Read an indexed safetensors checkpoint for the shared transfer transaction."""
 
@@ -577,6 +546,130 @@ class TensorSpec:
     name: str
     dtype: torch.dtype
     shape: tuple[int, ...]
+
+
+def sample_checkpoint_tensors(
+    specs: Iterator[TensorSpec], *, norm_suffixes: tuple[str, ...], constant_suffixes: dict[str, float]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Generate floating-point fixture tensors from their checkpoint names, shapes and storage dtypes."""
+    cpu = torch.device("cpu")
+    for spec in specs:
+        name, shape, dtype = spec.name, spec.shape, spec.dtype
+        if not dtype.is_floating_point:
+            raise ValueError(f"{name}: expected a floating-point fixture tensor, got {dtype}")
+        for suffix, value in constant_suffixes.items():
+            if name.endswith(suffix):
+                yield name, torch.full(shape, value, dtype=dtype, device=cpu)
+                break
+        else:
+            yield (
+                name,
+                _sampled_tensor(
+                    name,
+                    shape,
+                    dtype,
+                    cpu,
+                    payload_seed=FIXED_WEIGHT_SEED,
+                    num_experts=0,
+                    sample_on_cpu=True,
+                    norm_suffixes=norm_suffixes,
+                    integer_topk_names=None,
+                ),
+            )
+
+
+def _step5_tensor_specs(config: dict) -> Iterator[TensorSpec]:
+    """Checkpoint layout for the reduced Step5 VL model, including its DSA/MoE block."""
+
+    def params(
+        prefix: str, shape: tuple[int, ...], *names: str, dtype: torch.dtype = torch.bfloat16
+    ) -> Iterator[TensorSpec]:
+        for name in names:
+            yield TensorSpec(prefix + name, dtype, shape)
+
+    text = config["text_config"]
+    hidden = text["hidden_size"]
+    heads, kv_heads, head_dim = text["num_attention_heads"], text["num_attention_groups"], text["head_dim"]
+    yield from params("", (text["vocab_size"], hidden), "lm_head.weight", "model.embed_tokens.weight")
+    yield from params("model.", (hidden,), "norm.weight", dtype=torch.float32)
+
+    for layer, layer_type in enumerate(text["layer_types"]):
+        block = f"model.layers.{layer}."
+        attn = block + "self_attn."
+        yield from params(
+            block, (hidden,), "input_layernorm.weight", "post_attention_layernorm.weight", dtype=torch.float32
+        )
+        yield from params(attn, (head_dim,), "k_norm.weight", "q_norm.weight", dtype=torch.float32)
+        yield from params(attn, (heads, hidden), "g_proj.weight")
+        yield from params(attn, (heads * head_dim, hidden), "q_proj.weight")
+        yield from params(attn, (kv_heads * head_dim, hidden), "k_proj.weight", "v_proj.weight")
+        yield from params(attn, (hidden, heads * head_dim), "o_proj.weight")
+        if layer_type == "full_attention":
+            sparse = text["sparse_config"]
+            dim, index_heads = sparse["proxy_dim"], sparse["sparse_indexer_num_heads"]
+            indexer = attn + "sparse_indexer_"
+            yield from params(indexer, (dim,), "k_norm.bias", "k_norm.weight", "q_norm.weight", dtype=torch.float32)
+            yield from params(indexer, (index_heads, hidden), "w.weight", dtype=torch.float32)
+            yield from params(indexer, (dim, hidden), "k.weight", "z.weight")
+            yield from params(indexer, (index_heads * dim, hidden), "q.weight")
+            yield from params(attn, (heads,), "ssmax_s", dtype=torch.float32)
+
+        if layer in text["moe_layer_list"]:
+            experts, size = text["moe_num_experts"], text["moe_intermediate_size"]
+            moe = block + "moe."
+            yield from params(moe, (experts,), "router_bias", dtype=torch.float32)
+            yield from params(moe, (experts, hidden), "gate.weight")
+            yield from params(moe, (experts, size, hidden), "gate_proj.weight", "up_proj.weight")
+            yield from params(moe, (experts, hidden, size), "down_proj.weight")
+            mlp, inner = block + "share_expert.", text["share_expert_dim"]
+        else:
+            mlp, inner = block + "mlp.", text["intermediate_size"]
+        yield from params(mlp, (inner, hidden), "gate_proj.weight", "up_proj.weight")
+        yield from params(mlp, (hidden, inner), "down_proj.weight")
+
+    vision = config["vision_config"]
+    width, patch = vision["width"], vision["patch_size"]
+    prefix = "vision_model."
+    yield from params(prefix, (width, 3, patch, patch), "conv1.weight")
+    yield from params(prefix, (width,), "ln_pre.bias", "ln_pre.weight")
+    yield from params(prefix, ((vision["image_size"] // patch) ** 2, width), "positional_embedding")
+    # The published vision tower's MLP width is absent from vision_config.
+    vision_mlp_width = 8960
+    for layer in range(vision["layers"]):
+        block = f"{prefix}transformer.resblocks.{layer}."
+        yield from params(block, (3 * width,), "attn.in_proj_bias")
+        yield from params(block, (3 * width, width), "attn.in_proj_weight")
+        yield from params(block, (width, width), "attn.out_proj.weight")
+        yield from params(
+            block,
+            (width,),
+            "attn.out_proj.bias",
+            "ln_1.bias",
+            "ln_1.weight",
+            "ln_2.bias",
+            "ln_2.weight",
+            "ls_1.gamma",
+            "ls_2.gamma",
+            "mlp.c_proj.bias",
+        )
+        yield from params(block, (vision_mlp_width,), "mlp.c_fc.bias")
+        yield from params(block, (vision_mlp_width, width), "mlp.c_fc.weight")
+        yield from params(block, (width, vision_mlp_width), "mlp.c_proj.weight")
+    for stage in (1, 2):
+        downsampler = f"{prefix}vit_downsampler{stage}."
+        yield from params(downsampler, (2 * width,), "bias")
+        yield from params(downsampler, (2 * width, width, 3, 3), "weight")
+        width *= 2
+    yield from params("", (hidden, width), "vit_large_projector.weight")
+
+
+def write_step5_checkpoint(directory: Path, config: dict) -> None:
+    tensors = sample_checkpoint_tensors(
+        _step5_tensor_specs(config),
+        norm_suffixes=("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight"),
+        constant_suffixes={".gamma": 0.1, ".ssmax_s": 1.0, ".bias": 0.0},
+    )
+    _write_sharded_safetensors(directory, tensors, shard_limit=256 << 20)
 
 
 def download_modelscope_assets(output: Path, repository: str, revision: str, hashes: dict[str, str]) -> None:
