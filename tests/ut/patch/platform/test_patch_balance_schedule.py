@@ -70,7 +70,6 @@ from vllm.v1.structured_output import StructuredOutputManager
 from tests.ut.kv_offload.utils import create_request, create_vllm_config
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
-from vllm_ascend.utils import vllm_version_is
 
 _UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
 
@@ -764,7 +763,7 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             block_size=_BLOCK_SIZE,
-            **{"log_stats" if vllm_version_is("0.34.0") else "collect_stats": True},
+            collect_stats=True,
             structured_output_manager=MagicMock(spec=StructuredOutputManager),
         )
     scheduler.structured_output_manager.should_advance = MagicMock(return_value=False)
@@ -819,14 +818,7 @@ def test_balance_schedule_waiting_and_running_paths():
     scheduler.schedule(throttle_prefills=True)
 
 
-def test_balance_schedule_iteration_details_stay_main_only():
-    """Iteration logging must not build main-only ``IterationDetails`` on 0.34.0.
-
-    Regression guard for the v0.34.0 lane: the import and the output field are
-    version-gated, but the creation site used to run whenever iteration logging
-    was enabled, raising ``NameError: name 'IterationDetails' is not defined``
-    on the first request.
-    """
+def test_balance_schedule_records_iteration_details_when_logging_enabled():
     scheduler = _make_balance_scheduler()
     scheduler.observability_config.enable_logging_iteration_details = True
     scheduler.add_request(_create_requests(1, num_tokens=32, max_tokens=8)[0])
@@ -834,16 +826,11 @@ def test_balance_schedule_iteration_details_stay_main_only():
     output = scheduler.schedule()
 
     assert output.total_num_scheduled_tokens > 0
-    if vllm_version_is("0.34.0"):
-        assert not hasattr(output, "iteration_details")
-        assert output.scheduled_encoder_input_stats is None
-    else:
-        assert output.iteration_details is not None
-        assert output.iteration_details.num_prefill_requests == 1
+    assert output.iteration_details is not None
+    assert output.iteration_details.num_prefill_requests == 1
 
 
-def test_balance_schedule_profiler_does_not_build_iteration_details_on_release():
-    """The profiler also triggered the main-only ``IterationDetails`` creation."""
+def test_balance_schedule_records_iteration_details_when_profiling():
     scheduler = _make_balance_scheduler()
     scheduler.observability_config.enable_logging_iteration_details = False
     scheduler.vllm_config.profiler_config.profiler = "proton"
@@ -852,11 +839,7 @@ def test_balance_schedule_profiler_does_not_build_iteration_details_on_release()
     output = scheduler.schedule()
 
     assert output.total_num_scheduled_tokens > 0
-    if vllm_version_is("0.34.0"):
-        assert not hasattr(output, "iteration_details")
-        assert output.scheduled_encoder_input_stats is None
-    else:
-        assert output.iteration_details is not None
+    assert output.iteration_details is not None
 
 
 def test_balance_schedule_records_local_prefix_cache_stats():

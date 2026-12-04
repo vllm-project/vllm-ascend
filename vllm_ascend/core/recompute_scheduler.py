@@ -28,7 +28,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import IterationDetails, KVConnectorBlockState, NewRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
 )
@@ -48,10 +48,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     print_scheduler_summary,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data
-from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.sched.output import IterationDetails
+from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats
 
 
 def _normalize_encoder_schedule_result(
@@ -224,10 +221,9 @@ class RecomputeScheduler(Scheduler):
         preempted_reqs: list[Request] = []
 
         iteration_details = None
-        if not vllm_version_is("0.34.0") and (
-            (scheduler_collects_stats(self) and self.observability_config.enable_logging_iteration_details)
-            or self.vllm_config.profiler_config.profiler is not None
-        ):
+        if (
+            scheduler_collects_stats(self) and self.observability_config.enable_logging_iteration_details
+        ) or self.vllm_config.profiler_config.profiler is not None:
             iteration_details = IterationDetails()
         self._recomputed_reqs: list[RecomputeReqInfo] = []
 
@@ -275,9 +271,10 @@ class RecomputeScheduler(Scheduler):
             if (
                 request.num_output_placeholders > 0
                 # Exclude placeholders and count the output guaranteed by in-flight
-                # steps. v0.34.0 assumes one; main supports configurable async depth.
+                # steps at the configured async depth.
                 and request.num_computed_tokens
-                + (2 if vllm_version_is("0.34.0") else 1 + self._min_in_flight_output_tokens(request))
+                + 1
+                + self._min_in_flight_output_tokens(request)
                 - request.num_output_placeholders
                 >= request.num_prompt_tokens + request.max_tokens
             ):
@@ -968,15 +965,12 @@ class RecomputeScheduler(Scheduler):
             )
 
         schedule_metadata: dict[str, Any] = {}
-        if not vllm_version_is("0.34.0"):
-            if iteration_details is not None:
-                iteration_details.num_prefill_requests = (
-                    len(num_scheduled_tokens) - iteration_details.num_decode_requests
-                )
-                iteration_details.num_prefill_tokens = total_num_scheduled_tokens - iteration_details.num_decode_tokens
-                iteration_details.num_encoder_inputs = num_scheduled_encoder_inputs
-                iteration_details.num_encoder_output_tokens = self.max_num_encoder_input_tokens - encoder_compute_budget
-            schedule_metadata["iteration_details"] = iteration_details
+        if iteration_details is not None:
+            iteration_details.num_prefill_requests = len(num_scheduled_tokens) - iteration_details.num_decode_requests
+            iteration_details.num_prefill_tokens = total_num_scheduled_tokens - iteration_details.num_decode_tokens
+            iteration_details.num_encoder_inputs = num_scheduled_encoder_inputs
+            iteration_details.num_encoder_output_tokens = self.max_num_encoder_input_tokens - encoder_compute_budget
+        schedule_metadata["iteration_details"] = iteration_details
 
         kv_connector_block_state = None
         # #51358 drains boundary offers even without a connector.
@@ -1005,12 +999,6 @@ class RecomputeScheduler(Scheduler):
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(num_scheduled_tokens)]
-
-        if vllm_version_is("0.34.0"):
-            scheduled_encoder_input_stats = None
-            if scheduler_collects_stats(self) and self.observability_config.enable_logging_iteration_details:
-                scheduled_encoder_input_stats = self._make_scheduled_encoder_input_stats(scheduled_encoder_inputs)
-            schedule_metadata["scheduled_encoder_input_stats"] = scheduled_encoder_input_stats
 
         scheduler_output = RecomputeSchedulerOutput(
             scheduled_new_reqs=new_reqs_data,

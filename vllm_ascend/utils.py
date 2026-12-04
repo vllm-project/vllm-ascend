@@ -829,13 +829,10 @@ def vllm_version_is(target_vllm_version: str):
 
 def scheduler_collects_stats(scheduler: object) -> bool:
     """Read the stats flag shared by the scheduler and its KV cache manager."""
-    name = "log_stats" if vllm_version_is("0.34.0") else "collect_stats"
-    return bool(getattr(scheduler, name))
+    return bool(getattr(scheduler, "collect_stats"))
 
 
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
-    if vllm_version_is("0.34.0"):
-        return config.use_eagle()
     return config.uses_target_hidden_states
 
 
@@ -853,8 +850,8 @@ def uses_ascend_kv_store(vllm_config: VllmConfig) -> bool:
 
 
 def uses_external_mamba_prefix_cache(vllm_config: VllmConfig) -> bool:
-    """Main's AscendStore needs aligned Mamba states even with local reuse off."""
-    if vllm_version_is("0.34.0") or not uses_ascend_kv_store(vllm_config):
+    """AscendStore needs aligned Mamba states even with local reuse off."""
+    if not uses_ascend_kv_store(vllm_config):
         return False
     cache_config = getattr(vllm_config, "cache_config", None)
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
@@ -867,8 +864,6 @@ def uses_external_mamba_prefix_cache(vllm_config: VllmConfig) -> bool:
 
 def get_mamba_cache_mode(cache_config: CacheConfig, vllm_config: VllmConfig | None = None) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
-    if vllm_version_is("0.34.0"):
-        return cache_config.mamba_cache_mode
     aligned = cache_config.enable_prefix_caching or (
         vllm_config is not None and uses_external_mamba_prefix_cache(vllm_config)
     )
