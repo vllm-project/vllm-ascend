@@ -28,6 +28,9 @@ from vllm_ascend.utils import vllm_version_is
 if vllm_version_is("0.34.0"):
     import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
+    # v0.34.0 validates per-video fps as floats only.
+    import vllm_ascend.patch.platform.patch_qwen3vl_fps  # noqa
+
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
 else:
