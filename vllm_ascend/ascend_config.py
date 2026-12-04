@@ -394,6 +394,21 @@ class RlConfig:
 
 
 @config
+class KvCapacityCheckConfig:
+    """Configuration object for ``additional_config["kv_capacity_check"]``.
+
+    Controls the startup self-check that reports whether ``--max-model-len``
+    can actually be admitted by the KV cache. Hybrid caches that reserve a
+    length-independent block floor (for example the DeepSeek-V4 groups capped
+    at ``2 x --max-num-batched-tokens``) can pass the upstream byte guard while
+    every max-length request is still refused by the admission gate for the
+    whole life of the engine.
+    """
+
+    mode: Literal["off", "warn", "error"] = "warn"
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -621,6 +636,7 @@ class AscendConfig:
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
+    kv_capacity_check: KvCapacityCheckConfig = dataclasses.field(default_factory=KvCapacityCheckConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
