@@ -12,11 +12,11 @@ Qwen4-35B-A3B is a multimodal Mixture-of-Experts (MoE) model in the Qwen4 series
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated and PD separation deployment.
 
-`Qwen4-35B-A3B` is currently provided as an initial 0-day experimental adaptation for evaluation and validation rather than a production support commitment. Use the dedicated Qwen4 0-day container image or a `main`-based runtime that includes the `qwen4` tokenizer/parsers and `vllm_ascend` compilation extensions.
+`Qwen4-35B-A3B` is currently provided as an initial 0-day experimental adaptation for evaluation and validation rather than a production support commitment. Use the dedicated Qwen4 0-day container images and matching software versions listed in [Section 4.1](#41-docker-image-installation).
 
 !!! warning
 
-    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching --mamba-cache-mode align` and revalidate NPU memory capacity for the target context length and concurrency.
+    Automatic prefix caching is experimental. For the A2 series colocated deployment, enable it with `--enable-prefix-caching --mamba-cache-mode align` and revalidate NPU memory capacity for the target context length and concurrency.
 
 ## 2 Supported Features
 
@@ -37,19 +37,25 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. If the ch
 
 ### 4.1 Docker Image Installation
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+Use the dedicated Qwen4 0-day container image for your target hardware rather than an older commercial release tag. The deployments in this guide were validated with the following software stack:
 
-Select the image for your target hardware.
+| Hardware | Image Tag | Ascend HDK | CANN version | torch_npu version | vLLM | vLLM-Ascend version |
+| --- | --- | --- | --- | --- | --- | --- |
+| A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-910b-ubuntu` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
+| A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a3-ubuntu` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
+| 950DT products | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a5-ubuntu` | 25.6.RC3.1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
+
+Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
 
 !!! note
 
-    Run Docker on the host. `IMAGE` selects the image; `NAME` is the container name used by `docker exec`. Image versions follow the documentation release; for 0-day testing before a regular release cut, replace `IMAGE` with the published Qwen4 0-day image tag for your hardware (older release images such as `v0.32.0` do not register the `qwen4` parsers).
+    Run Docker on the host. `IMAGE` selects the validated 0-day image; `NAME` is the container name used by `docker exec`. Use matching vLLM, vLLM-Ascend, CANN, and `torch_npu` versions across all participating hosts.
 
 === "A2 series"
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
+    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-910b-ubuntu
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -67,7 +73,7 @@ Select the image for your target hardware.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a3-ubuntu
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -85,7 +91,7 @@ Select the image for your target hardware.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
+    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a5-ubuntu
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -140,7 +146,7 @@ Before starting:
 **Common settings:**
 
 - All three examples use Ascend quantized checkpoints (`--quantization ascend`), `--trust-remote-code`, prefix caching (`--enable-prefix-caching`), decode graph capture (`FULL_DECODE_ONLY`), three-token MTP (`--speculative-config`), tool calling (`--tool-call-parser qwen4`), and reasoning parsing (`--reasoning-parser qwen4`).
-- For A2 and A3 colocated deployments, `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching.
+- For the A2 colocated deployment, `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching.
 - For A3 and 950DT colocated deployments, `cpu_offload=true` in `--engram-config` places the n-gram embedding table in host memory; ensure sufficient host RAM.
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
@@ -190,43 +196,69 @@ Before starting:
 
 === "A3 series"
 
-    This W4A8 deployment uses TP8 × DP1, a maximum context length of 131072 tokens, and up to 8 active sequences.
+    This W4A8 colocated deployment uses one A3 physical card (two visible dies `0,1`) with TP2 × PP1 × DP1 and expert parallelism, a maximum context length of 1048576 tokens, up to 8 active sequences (smoke-tested up to 64), and 8192 batched tokens. Set `local_ip` to the serving host IP and `nic_name` to its network interface.
+
+    **Validated scope note:** This profile binds the HTTP endpoint to `127.0.0.1:18440` and sets `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt with video input disabled).
 
     ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
     export VLLM_USE_MODELSCOPE=True
-    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export PYTHONHASHSEED=0
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    export HCCL_NPU_SOCKET_PORT_RANGE=61300-61399
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export HCCL_BUFFSIZE=768
+    export HCCL_BUFFSIZE_EP=768
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
-        --host 0.0.0.0 \
-        --port 8088 \
-        --served-model-name qwen4-35b-a3b \
+        --host 127.0.0.1 \
+        --port 18440 \
+        --served-model-name Qwen4-35B-A3B \
         --trust-remote-code \
         --quantization ascend \
-        --tensor-parallel-size 8 \
-        --data-parallel-size 1 \
-        --enable-expert-parallel \
-        --max-model-len 131072 \
-        --max-num-seqs 8 \
-        --max-num-batched-tokens 4096 \
-        --gpu-memory-utilization 0.90 \
-        --enable-prefix-caching \
-        --mamba-cache-mode align \
-        --async-scheduling \
+        --dtype bfloat16 \
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
+        --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}' \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --pipeline-parallel-size 1 \
+        --enable-expert-parallel \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 19850 \
+        --master-addr "${local_ip}" \
+        --master-port 29950 \
+        --block-size 1024 \
+        --max-model-len 1048576 \
+        --max-num-seqs 8 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.9 \
+        --enable-chunked-prefill \
+        --enable-prefix-caching \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}' \
+        --additional-config '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}'
     ```
 
     **Key parameters:**
 
-    - TP8 × DP1 uses eight devices with Model Runner V2, async scheduling, expert parallelism, CPU binding, FlashComm1, shared expert DP, and shared expert overlap (`enable_fused_mc2=0`).
-    - MTP sets `enforce_eager=false` to allow graph execution; NPU graph extension and static kernels are enabled, while super kernels are disabled.
+    - TP2 × PP1 × DP1 uses two dies (`0,1`) with `--block-size 1024`, Model Runner V2, chunked prefill, prefix caching, Engram CPU offload (`dp_shared_memory=false`), shared expert DP, and shared expert multistream overlap (`enable_fused_mc2=0`).
+    - Uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]` and three-token MTP; static kernels and super kernels are disabled.
 
 === "950DT products"
 
@@ -274,10 +306,11 @@ Before starting:
 
 **Service Verification:**
 
-Wait for model loading and graph capture to complete, then check the service from the serving host. Use port `8000` for A2 series, `8088` for A3 series, or `8062` for 950DT:
+Wait for model loading and graph capture to complete, then check the service from the serving host. Use port `8000` for A2 series, `18440` for A3 series, or `8062` for 950DT:
 
 ```bash
-curl --fail "http://127.0.0.1:8000/v1/models"
+# Use 8000 for A2, 18440 for A3, or 8062 for 950DT.
+curl --fail "http://127.0.0.1:18440/v1/models"
 ```
 
 The response should list the configured model name. After startup, use [Section 6](#6-functional-verification) to verify generation.
@@ -739,14 +772,14 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 - Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
 - Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching (`--no-enable-prefix-caching`) and uses `FULL_DECODE_ONLY`.
-- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
+- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 **A3 series key parameters:**
 
 - Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
 - Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching (`--no-enable-prefix-caching`) and uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]`.
-- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert DP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
+- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert DP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 **950DT products key parameters:**
@@ -838,10 +871,10 @@ After the service is ready, run this basic text benchmark in a separate terminal
 export VLLM_USE_MODELSCOPE=True
 vllm bench serve \
     --backend openai-chat \
-    --base-url http://127.0.0.1:8088 \
+    --base-url http://127.0.0.1:18440 \
     --endpoint /v1/chat/completions \
     --model Eco-Tech/Qwen4-35B-A3B-w4a8 \
-    --served-model-name qwen4-35b-a3b \
+    --served-model-name Qwen4-35B-A3B \
     --dataset-name random \
     --random-input-len 1024 \
     --random-output-len 128 \
@@ -861,7 +894,7 @@ Use the configuration for your hardware. The table summarizes the deployment con
 | Hardware | Deployment / role | Devices | TP × PP × DP | Max model length | Max sequences | Batch tokens |
 | --- | --- | --- | --- | --- | --- | --- |
 | A2 series | Colocated | 0–1 | 2 × 1 × 1 | 1048576 | 32 | 4096 |
-| A3 series | Colocated | 0–7 | 8 × 1 × 1 | 131072 | 8 | 4096 |
+| A3 series | Colocated | 0–1 | 2 × 1 × 1 | 1048576 | 8 | 8192 |
 | 950DT products | Colocated | 2 | 1 × 1 × 1 | 131072 | 8 | 8192 |
 | A2 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A2 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
