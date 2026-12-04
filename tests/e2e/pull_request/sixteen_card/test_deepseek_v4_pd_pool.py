@@ -100,13 +100,15 @@ AB_LEG_GAP_SECONDS = 10
 HITS_METRICS = ("vllm:external_prefix_cache_hits", "vllm:external_prefix_cache_hits_total")
 
 
-def _pool_config(contribute: bool = True) -> MooncakeKVPoolConfig:
+def _pool_config(contribute: bool = True, master_port: int | None = None) -> MooncakeKVPoolConfig:
     # Same single-node mooncake pool as the colocated pool-watch cases of
     # PR #22849 (P1/P5). CI round 5 showed the 16-die runner has no memcache
     # AICPU kernel, so mooncake is the runnable pool backend there.
     # The decoder is a pure consumer (zero contributed capacity) per the
     # official PD pooling recipe: reserving pool DRAM on the decoder can
     # fail with rtsHostRegister OOM and reduces host memory for the engine.
+    # Both roles must connect to the SAME master (round 14 ran two masters
+    # and the pool data was isolated: D lookup never found P's writes).
     cfg: dict[str, Any] = {
         "metadata_server": "P2PHANDSHAKE",
         "protocol": "ascend",
@@ -121,7 +123,7 @@ def _pool_config(contribute: bool = True) -> MooncakeKVPoolConfig:
         cfg["local_buffer_size"] = "0"
     return MooncakeKVPoolConfig(
         config=cfg,
-        master_port=get_open_port(),
+        master_port=master_port if master_port is not None else get_open_port(),
         metrics_port=get_open_port(),
         # Official DeepSeek-V PD pooling master flag: keep slow-compiling
         # workers registered during the multi-minute engine startup.
@@ -250,12 +252,17 @@ def _pd_deployment(use_pool: bool, case_name: str):
             "HCCL_CONNECT_TIMEOUT": "120",
         }
         if use_pool:
-            # P contributes capacity; D is a pure consumer (zero capacity).
-            # Both roles need MOONCAKE_CONFIG_PATH and PYTHONHASHSEED=0:
-            # the pool key is derived from block hashes; if the two sides
-            # disagree, lookups never hit (official recipe, line 2834).
-            pool_p = stack.enter_context(SingleNodeMooncakeManager(_pool_config(contribute=True), f"{case_name}_p"))
-            pool_d = stack.enter_context(SingleNodeMooncakeManager(_pool_config(contribute=False), f"{case_name}_d"))
+            # One master, two configs: P contributes capacity, D is a pure
+            # consumer (zero capacity). Both connect to the same master so
+            # D's lookups find P's writes. PYTHONHASHSEED=0 on both roles
+            # keeps block-hash-derived pool keys aligned.
+            master_port = get_open_port()
+            pool_p = stack.enter_context(
+                SingleNodeMooncakeManager(_pool_config(contribute=True, master_port=master_port), f"{case_name}_p")
+            )
+            pool_d = stack.enter_context(
+                SingleNodeMooncakeManager(_pool_config(contribute=False, master_port=master_port), f"{case_name}_d")
+            )
             p_envs: dict[str, str] = {
                 "PYTHONHASHSEED": "0",
                 **pool_p.server_envs,
