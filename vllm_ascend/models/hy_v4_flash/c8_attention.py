@@ -99,10 +99,31 @@ def _write_window_output(context, row_max, row_sum, sink, output, first_head):
     )
 
 
-def attend_compact_c8(query, packed, selected, sink, scale):
-    """Treat each verification slot as one independent sparse-attention batch."""
+def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
+    """Run CANN sparse MLA with one packed C8 tensor as both key and value."""
     from cann_ops_transformer import kv_quant_sparse_flash_attention
 
+    context, _, _ = kv_quant_sparse_flash_attention(
+        query,
+        kv,
+        kv,
+        indices,
+        scale,
+        2,
+        2,
+        sparse_mode=0,
+        attention_mode=2,
+        quant_scale_repo_mode=1,
+        tile_size=128,
+        rope_head_dim=64,
+        sinks=sink,
+        **layout,
+    )
+    return context
+
+
+def attend_compact_c8(query, packed, selected, sink, scale):
+    """Treat each verification slot as one independent sparse-attention batch."""
     queries, heads, _ = query.shape
     width = selected.shape[-1]
     lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
@@ -111,23 +132,15 @@ def attend_compact_c8(query, packed, selected, sink, scale):
     # Valid candidates precede padding in both the sorted sparse history and
     # current partial group. Explicit lengths exclude padded tail positions.
     kv = packed.view(queries, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
-    context, _, _ = kv_quant_sparse_flash_attention(
+    context = c8_sparse_attention(
         query.view(queries, 1, heads, 576),
         kv,
-        kv,
         indices,
+        sink.contiguous(),
         scale,
-        2,
-        2,
         actual_seq_lengths_kv=lengths.clamp_min(1),
         layout_query="BSND",
         layout_kv="BSND",
-        sparse_mode=0,
-        attention_mode=2,
-        quant_scale_repo_mode=1,
-        tile_size=128,
-        rope_head_dim=64,
-        sinks=sink.contiguous(),
     )
     return context[:, 0].masked_fill(lengths[:, None, None] == 0, 0)
 
@@ -191,8 +204,6 @@ def attend_c8_v2(
             )
         )
     if compact_prefix < query.size(0):
-        from cann_ops_transformer import kv_quant_sparse_flash_attention
-
         query = query[compact_prefix:]
         indices = selected[compact_prefix:].to(torch.int32).unsqueeze(1).contiguous()
         native_dense = dense_shape and (
@@ -238,21 +249,13 @@ def attend_c8_v2(
             head_sink = sink[head_start:head_stop].contiguous()
             partials = []
             for q_tile, indices_tile in zip(query_tiles, index_tiles):
-                partial, _, _ = kv_quant_sparse_flash_attention(
+                partial = c8_sparse_attention(
                     q_tile.unsqueeze(0) if use_dense else q_tile,
                     kv,
-                    kv,
                     indices_tile.unsqueeze(0) if use_dense else indices_tile,
+                    head_sink,
                     scale,
-                    2,
-                    2,
                     sparse_block_size=1,
-                    sparse_mode=0,
-                    attention_mode=2,
-                    quant_scale_repo_mode=1,
-                    tile_size=128,
-                    rope_head_dim=64,
-                    sinks=head_sink,
                     **layout,
                 )
                 partials.append(partial.squeeze(0) if use_dense else partial)

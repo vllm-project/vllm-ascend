@@ -47,29 +47,21 @@ def draft_swiglu_quant(gate_up, scale_alg):
 
 def draft_c8_attention(query, rows, selected, sink, scale):
     """Fuse packed C8 dequantization and attention on gathered draft candidates."""
-    from cann_ops_transformer import kv_quant_sparse_flash_attention
+    from .c8_attention import c8_sparse_attention
 
     rows, indices, lengths, active = compact_draft_c8_rows(rows, selected)
     batch, width = rows.shape[:2]
     packed = rows.view(batch, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
-    result, _, _ = kv_quant_sparse_flash_attention(
+    result = c8_sparse_attention(
         query[:, None].contiguous(),
         packed,
-        packed,
         indices,
+        sink.contiguous(),
         scale,
-        2,
-        2,
         actual_seq_lengths_kv=lengths,
         sparse_block_size=1,
         layout_query="BSND",
         layout_kv="BSND",
-        sparse_mode=0,
-        attention_mode=2,
-        quant_scale_repo_mode=1,
-        tile_size=128,
-        rope_head_dim=64,
-        sinks=sink.contiguous(),
     )
     return result[:, 0].masked_fill(~active[:, None, None], 0)
 
@@ -106,9 +98,9 @@ class DFlyAttention(AscendHYV4FlashAttention):
         # part of draft weight traversal and post-processing.
         self.target_attention = ref(source)
 
-    def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out):
+    def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False):
         if self.context is None:
-            return
+            return out
         block_size, block_table, indices, query_positions = self.context
         source = self.target_attention()
         assert source is not None
@@ -171,6 +163,7 @@ class DFlyAttention(AscendHYV4FlashAttention):
                 self.scale,
             )
             out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+        return out
 
 
 class DFlyFeedForward(HYV4FeedForward):

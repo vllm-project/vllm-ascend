@@ -126,6 +126,16 @@ def gather_c8_rows(cache, block_table, block_size, positions, *, output=None):
     return output
 
 
+def cache_slots(block_table, block_size, positions):
+    """Translate logical positions using one shared table or one table per request."""
+    pages = positions // block_size
+    if block_table.ndim == 1:
+        blocks = block_table.index_select(0, pages.flatten()).view_as(positions)
+    else:
+        blocks = block_table.gather(1, pages)
+    return blocks.long() * block_size + positions % block_size
+
+
 def gather_c8_rows_torch(cache, block_table, block_size, positions, *, padding_mask=None):
     """Read selected C8 rows through the page table, zeroing padded positions."""
     if not positions.numel():
@@ -133,8 +143,7 @@ def gather_c8_rows_torch(cache, block_table, block_size, positions, *, padding_m
     if not block_table.numel() or not cache.shape[0]:
         return cache.new_zeros((*positions.shape, _LATENT + _ROPE), dtype=torch.float32)
     logical = positions.clamp_min(0).long().flatten()
-    pages = block_table.index_select(0, logical // block_size).long()
-    slots = pages * block_size + logical % block_size
+    slots = cache_slots(block_table, block_size, logical)
     if padding_mask is None:
         padding_mask = positions < 0
     else:
@@ -622,6 +631,20 @@ def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, 
     return PackedC8KV(values, mask)
 
 
+def write_packed_cache_rows(cache, slots, payload, keys, positions):
+    """Store KV and optional IndexPool state in the physical row's storage dtype."""
+    if keys is not None:
+        assert positions is not None
+        positions = positions[..., : slots.numel()]
+        coords = positions[:, None].expand(-1, 3) if positions.ndim == 1 else positions.T
+        coords = coords.to(torch.int64).contiguous().view(payload.dtype)
+        payload = torch.cat((payload, keys.contiguous().view(payload.dtype), coords), dim=-1)
+    rows = pad(payload, (0, cache.shape[-1] - payload.shape[-1]))
+    # Padding slots must leave the reserved row zero unchanged.
+    rows = torch.where(slots[:, None] >= 0, rows, cache[:1])
+    cache.index_copy_(0, slots.long().clamp_min(0), rows)
+
+
 def write_prefill_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None, *, index_norm=None):
     """Pack quantizer outputs and write them to their unique physical slots."""
     if not slots.numel():
@@ -639,16 +662,7 @@ def write_prefill_c8_rows(cache, slots, latent, rope, scales, keys=None, positio
         weight, inverse = index_norm
         keys = ((keys.float() * inverse[:, None]) * weight).bfloat16()
     payload = pack_c8_components(latent, rope.contiguous(), scales)
-    if keys is not None:
-        assert positions is not None
-        coords = positions[:, None].expand(-1, 3) if positions.ndim == 1 else positions.T
-        coords = coords.to(torch.int64).contiguous().view(torch.uint8)
-        payload = torch.cat((payload, keys.contiguous().view(torch.uint8), coords), dim=-1)
-
-    rows = pad(payload, (0, cache.shape[-1] - payload.shape[-1]))
-    # vLLM reserves page zero. All padding writes restore identical bytes there.
-    rows = torch.where(slots[:, None] >= 0, rows, cache[:1])
-    cache.index_copy_(0, slots.long().clamp_min(0), rows)
+    write_packed_cache_rows(cache, slots, payload, keys, positions)
     if index_norm is not None:
         return keys
 

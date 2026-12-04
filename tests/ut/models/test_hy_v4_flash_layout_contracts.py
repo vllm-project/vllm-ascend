@@ -274,3 +274,27 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
     )
     assert request_tiles == [min(8, batch - start) for start in range(0, batch, 8)]
     assert torch.equal(out, rows)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
+@pytest.mark.parametrize("axes", [0, 1, 3])
+def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
+    tokens = 4
+    slots = torch.tensor([2, -1, 5, -1])
+    payload = torch.arange(tokens * 8).reshape(tokens, 8).to(dtype)
+    keys = torch.arange(tokens * 6).reshape(tokens, 6).bfloat16()[:, ::2] if axes else None
+    positions = torch.arange(tokens) if axes <= 1 else torch.arange(3 * tokens).reshape(3, tokens)
+    cache = torch.full((7, 64), 3, dtype=dtype)
+    expected = cache.clone()
+    for i, slot in enumerate(slots.tolist()):
+        if slot < 0:
+            continue
+        parts = [payload[i].view(torch.uint8)]
+        if keys is not None:
+            coords = positions[i].repeat(3) if axes == 1 else positions[:, i]
+            parts.extend([keys[i].contiguous().view(torch.uint8), coords.contiguous().view(torch.uint8)])
+        row = torch.cat(parts)
+        expected[slot].zero_()
+        expected[slot].view(torch.uint8)[: row.numel()] = row
+    cache_ops.write_packed_cache_rows(cache, slots, payload, keys, positions)
+    assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))
