@@ -44,10 +44,6 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     validation remain untouched, so adding another GDN model type can not
     change the KDA RecoverSSM path.
     """
-    from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
-
-    if is_qwen4_exp_gdn_model(config):
-        return True
     model = config.model_config
     hf = getattr(model, "hf_text_config", None) if model is not None else None
     if hf is None:
@@ -199,5 +195,7 @@ def resolve_recovery_contract(config, *, strict: bool | None = None):
         spec_query_len=window,
         head_k_dim=hf.linear_key_head_dim,
         head_v_dim=hf.linear_value_head_dim,
-        commit_order="backward" if (family is GDNRecoverSSMTileLangFamily.A3 and state_dtype == "bfloat16") else "forward",
+        commit_order="backward"
+        if (family is GDNRecoverSSMTileLangFamily.A3 and state_dtype == "bfloat16")
+        else "forward",
     )

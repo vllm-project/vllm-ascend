@@ -180,4 +180,4 @@ def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
     monkeypatch.setattr(metadata_module.GDNRecoverSSMCommitContext, "create", create)
     assert builder._get_context() is create.return_value
     assert builder._get_context() is create.return_value
-    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12)
+    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12, bind_commit=None)
