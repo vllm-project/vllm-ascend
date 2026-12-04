@@ -13,12 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 from copy import copy
 from dataclasses import dataclass, replace
-from functools import lru_cache
-from importlib import import_module
-from pathlib import Path
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -56,39 +52,6 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
-
-
-@lru_cache(maxsize=1)
-def _supports_native_2d_recurrent_indices() -> bool:
-    """Require the selected FLA provider's V2 state-index contract."""
-    try:
-        from fla_npu.ops import ascendc
-
-        # Overlay wheels can replace the public callable without replacing
-        # ascendc._get_direct_op. Inspect the provider that will actually run.
-        provider_name = ascendc.recurrent_gated_delta_rule.__module__.removesuffix("._stable")
-        if not provider_name.endswith(".ops.ascendc"):
-            return False
-        provider = import_module(provider_name)
-        provider_file = provider.__file__
-        if provider_file is None:
-            return False
-        manifest_path = Path(provider_file).parents[2] / "layer_manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        contract = manifest["operators"]["npu_recurrent_gated_delta_rule"]["requires"]
-        if not {
-            "aclnnRecurrentGatedDeltaRuleV2",
-            "aclnnRecurrentGatedDeltaRuleV2GetWorkspaceSize",
-        }.issubset(contract):
-            return False
-        resolver = getattr(provider, "_get_direct_op", None)
-        if resolver is None:
-            return False
-        op = resolver("npu_recurrent_gated_delta_rule")
-        return callable(op)
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError, OSError, KeyError, IndexError):
-        # Older or unrecognized providers must not receive a 2-D tensor.
-        return False
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
@@ -703,24 +666,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # state offset on every supported adaptive backend.
                 use_upstream_recurrent = True
             else:
-                # A request near max_model_len may query fewer than K + 1
-                # tokens while accepted_prev still points into the full
-                # checkpoint row from the previous step.
-                num_spec_decode_tokens = attn_metadata.num_spec_decode_tokens
-                has_short_spec_query = (
-                    attn_metadata.num_spec_decodes > 0
-                    and num_spec_decode_tokens < attn_metadata.num_spec_decodes * (self.num_spec + 1)
-                )
+                # FLA recurrent GDN supports full 2-D checkpoint rows, including
+                # when accepted_prev exceeds the current query length.
                 # Graph replay does not re-execute this Python branch. Select
                 # the same index ABI for uniform capture and trimmed replay.
-                use_native_2d_state_indices = _supports_native_2d_recurrent_indices()
+                use_native_2d_state_indices = True
                 # Retain the existing hardware-specific numerical workaround.
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
                 )
-                if not use_native_2d_state_indices and (has_short_spec_query or self.use_full_cuda_graph):
-                    use_upstream_recurrent = True
         attn_metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
             use_upstream_recurrent=use_upstream_recurrent,
             use_native_2d_state_indices=use_native_2d_state_indices and not use_upstream_recurrent,

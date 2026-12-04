@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import json
-from collections.abc import Callable
 from dataclasses import dataclass, is_dataclass
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock, patch, sentinel
 
 import pytest
@@ -1631,81 +1628,9 @@ def test_static_trimmed_drafts_preserve_accepted_state(
     )
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        None,
-        "no_module_file",
-        "no_manifest",
-        "invalid_manifest",
-        "legacy_abi",
-        "no_fusion_signature",
-        "missing_launcher",
-        "load",
-        "unknown_provider",
-    ],
-)
-def test_native_2d_capability_requires_selected_provider_v2_contract(tmp_path, monkeypatch, failure):
-    from fla_npu.ops import ascendc
-
-    def op(*, use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel, A_log, dt_bias):
-        pass
-
-    manifest: dict[str, Any] = {
-        "operators": {
-            "npu_recurrent_gated_delta_rule": {
-                "requires": {
-                    "aclnnRecurrentGatedDeltaRuleV2": [],
-                    "aclnnRecurrentGatedDeltaRuleV2GetWorkspaceSize": [],
-                }
-            }
-        }
-    }
-    if failure == "legacy_abi":
-        manifest["operators"]["npu_recurrent_gated_delta_rule"]["requires"].pop("aclnnRecurrentGatedDeltaRuleV2")
-    if failure != "no_manifest":
-        (tmp_path / "layer_manifest.json").write_text(
-            "invalid" if failure == "invalid_manifest" else json.dumps(manifest), encoding="utf-8"
-        )
-    public = Mock(__module__="overlay.ops.ascendc" if failure != "unknown_provider" else "unknown")
-    launcher: Callable[..., Any] | None = op
-    if failure == "no_fusion_signature":
-        launcher = lambda: None
-    elif failure == "missing_launcher":
-        launcher = None
-    provider = SimpleNamespace(
-        __file__=None if failure == "no_module_file" else str(tmp_path / "ops" / "ascendc" / "__init__.py"),
-        _get_direct_op=Mock(return_value=launcher),
-    )
-    if failure == "load":
-        provider._get_direct_op.side_effect = RuntimeError("unavailable launcher")
-    monkeypatch.setattr(ascendc, "recurrent_gated_delta_rule", public)
-    # A base resolver must not accidentally establish an overlay's capability.
-    monkeypatch.setattr(ascendc, "_get_direct_op", Mock(side_effect=AssertionError("base provider")), raising=False)
-    imported = Mock(return_value=provider)
-    monkeypatch.setattr(ascend_gdn_attn_builder, "import_module", imported)
-    monkeypatch.setattr(
-        ascend_gdn_attn_builder,
-        "get_current_hardware_profile",
-        Mock(side_effect=AssertionError("fusion capability must not gate 2-D indices")),
-    )
-    probe = ascend_gdn_attn_builder._supports_native_2d_recurrent_indices
-    probe.cache_clear()
-    try:
-        expected = failure in (None, "no_fusion_signature")
-        assert probe() is expected
-        assert probe() is expected
-        if failure is None:
-            imported.assert_called_once_with("overlay.ops.ascendc")
-            provider._get_direct_op.assert_called_once_with("npu_recurrent_gated_delta_rule")
-    finally:
-        probe.cache_clear()
-
-
-@pytest.mark.parametrize("native_2d_supported", [False, True])
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
 @pytest.mark.parametrize("query_lens", [[4, 4], [4, 2], [1, 1]])
-def test_short_spec_query_preserves_previous_accepted_state_with_native_2d(native_2d_supported, graph_mode, query_lens):
+def test_short_spec_query_preserves_previous_accepted_state_with_native_2d(graph_mode, query_lens):
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1717,32 +1642,22 @@ def test_short_spec_query_preserves_previous_accepted_state_with_native_2d(nativ
     common.block_table_tensor = torch.arange(16, dtype=torch.int32).reshape(2, 8) + 10
     accepted = torch.tensor([1, 3], dtype=torch.int32)
 
-    with patch.object(
-        ascend_gdn_attn_builder,
-        "_supports_native_2d_recurrent_indices",
-        return_value=native_2d_supported,
-    ):
-        metadata = builder.build(
-            0,
-            common,
-            num_accepted_tokens=accepted,
-            num_decode_draft_tokens_cpu=torch.tensor(query_lens, dtype=torch.int32) - 1,
-        )
+    metadata = builder.build(
+        0,
+        common,
+        num_accepted_tokens=accepted,
+        num_decode_draft_tokens_cpu=torch.tensor(query_lens, dtype=torch.int32) - 1,
+    )
 
     spec = metadata.spec_decode_metadata
-    assert spec.use_native_2d_state_indices is native_2d_supported
-    expected_fallback = not native_2d_supported and (min(query_lens) < 4 or graph_mode != CUDAGraphMode.NONE)
-    assert spec.use_upstream_recurrent is expected_fallback
+    assert spec.use_native_2d_state_indices is True
+    assert spec.use_upstream_recurrent is False
     assert metadata.spec_state_indices_tensor.shape == (2, 4)
     assert metadata.spec_state_indices_tensor[1, accepted[1] - 1] == 20
-    if not expected_fallback:
-        assert spec.actual_seq_lengths.tolist() == [0, *query_lens]
-    else:
-        assert spec.actual_seq_lengths is None
+    assert spec.actual_seq_lengths.tolist() == [0, *query_lens]
 
 
-@pytest.mark.parametrize("native_2d_supported", [False, True])
-def test_native_spec_graph_capture_and_cached_replay_keep_index_abi(native_2d_supported):
+def test_native_spec_graph_capture_and_cached_replay_keep_index_abi():
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1750,21 +1665,18 @@ def test_native_spec_graph_capture_and_cached_replay_keep_index_abi(native_2d_su
         num_speculative_blocks=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
-    with patch.object(
-        ascend_gdn_attn_builder, "_supports_native_2d_recurrent_indices", return_value=native_2d_supported
-    ):
-        for step, lengths in enumerate(([4, 4], [4, 2], [4, 2], [1, 1])):
-            common = create_common_attn_metadata(BatchSpec([64, 64], lengths), 16, torch.device("cpu"))
-            common.block_table_tensor = torch.arange(16, dtype=torch.int32).reshape(2, 8) + step * 20
-            common.is_prefilling.zero_()
-            metadata = builder.build(
-                0, common, torch.tensor([1, 3], dtype=torch.int32), torch.tensor(lengths, dtype=torch.int32) - 1
-            )
-            spec = metadata.spec_decode_metadata
-            assert spec.use_native_2d_state_indices is native_2d_supported
-            assert spec.use_upstream_recurrent is not native_2d_supported
-            assert metadata.spec_state_indices_tensor[1, 2] == 10 + step * 20
-            assert metadata.num_accepted_tokens.tolist() == [1, 3]
+    for step, lengths in enumerate(([4, 4], [4, 2], [4, 2], [1, 1])):
+        common = create_common_attn_metadata(BatchSpec([64, 64], lengths), 16, torch.device("cpu"))
+        common.block_table_tensor = torch.arange(16, dtype=torch.int32).reshape(2, 8) + step * 20
+        common.is_prefilling.zero_()
+        metadata = builder.build(
+            0, common, torch.tensor([1, 3], dtype=torch.int32), torch.tensor(lengths, dtype=torch.int32) - 1
+        )
+        spec = metadata.spec_decode_metadata
+        assert spec.use_native_2d_state_indices is True
+        assert spec.use_upstream_recurrent is False
+        assert metadata.spec_state_indices_tensor[1, 2] == 10 + step * 20
+        assert metadata.num_accepted_tokens.tolist() == [1, 3]
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -1907,8 +1819,7 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("query_len", [1, 4])
-@pytest.mark.parametrize("native_2d_supported", [False, True])
-def test_static_capture_keeps_runtime_recurrent_route(builder_cls, query_len, native_2d_supported):
+def test_static_capture_keeps_runtime_recurrent_route(builder_cls, query_len):
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1917,22 +1828,19 @@ def test_static_capture_keeps_runtime_recurrent_route(builder_cls, query_len, na
         builder_cls=builder_cls,
     )
     common = create_common_attn_metadata(BatchSpec([64, 64], [query_len, query_len]), 16, torch.device("cpu"))
-    with patch.object(
-        ascend_gdn_attn_builder, "_supports_native_2d_recurrent_indices", return_value=native_2d_supported
-    ):
-        captured = builder.build_for_cudagraph_capture(common)
-        runtime = builder.build(
-            0,
-            common,
-            torch.tensor([1, 3], dtype=torch.int32),
-            torch.full((2,), query_len - 1, dtype=torch.int32),
-            num_actual_reqs=2,
-        )
+    captured = builder.build_for_cudagraph_capture(common)
+    runtime = builder.build(
+        0,
+        common,
+        torch.tensor([1, 3], dtype=torch.int32),
+        torch.full((2,), query_len - 1, dtype=torch.int32),
+        num_actual_reqs=2,
+    )
     for metadata in (captured, runtime):
         assert metadata.num_spec_decodes == 2
         assert metadata.num_decodes == 0
-        assert metadata.spec_decode_metadata.use_upstream_recurrent is not native_2d_supported
-        assert metadata.spec_decode_metadata.use_native_2d_state_indices is native_2d_supported
+        assert metadata.spec_decode_metadata.use_upstream_recurrent is False
+        assert metadata.spec_decode_metadata.use_native_2d_state_indices is True
 
 
 def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
@@ -2885,6 +2793,7 @@ def test_long_fixed_drafts_use_strided_recurrent_route(monkeypatch, builder_cls,
     assert metadata.num_spec_decodes == 2
     torch.testing.assert_close(metadata.spec_state_indices_tensor, state_slots[:, :query_len])
     assert metadata.spec_decode_metadata.use_upstream_recurrent is expected_fused
+    assert metadata.spec_decode_metadata.use_native_2d_state_indices
     assert not metadata.spec_decode_metadata.use_upstream_conv
     assert (metadata.spec_decode_metadata.actual_seq_lengths is None) is expected_fused
 
@@ -2914,6 +2823,7 @@ def test_adaptive_recurrent_route_is_hardware_independent(monkeypatch, builder_c
     )
     spec = metadata.spec_decode_metadata
     assert spec.use_upstream_recurrent and spec.use_upstream_conv
+    assert not spec.use_native_2d_state_indices
     assert spec.actual_seq_lengths is None
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 9]
     torch.testing.assert_close(metadata.spec_state_indices_tensor, common.block_table_tensor[:, :9])
@@ -2939,6 +2849,7 @@ def test_310p_never_selects_common_strided_recurrent_workaround(monkeypatch, ada
     spec = builder.build_for_cudagraph_capture(common).spec_decode_metadata
     assert not spec.use_upstream_recurrent
     assert not spec.use_upstream_conv
+    assert not spec.use_native_2d_state_indices
 
 
 def test_adaptive_fused_descriptors_keep_prepared_conv_indices():

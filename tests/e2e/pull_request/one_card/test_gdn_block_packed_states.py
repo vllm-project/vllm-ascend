@@ -8,7 +8,7 @@ from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule as native_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 
-from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths, _supports_native_2d_recurrent_indices
+from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths
 from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
@@ -149,8 +149,6 @@ def _reference_gdn_recurrent(q, k, v, g, beta, state, slots, lengths, accepted):
 @pytest.mark.parametrize("states", [4, (4, torch.bfloat16)], indirect=True)
 def test_native_recurrent_2d_slots_with_short_last_query(states):
     """Uniform capture replays short queries with full prior-state rows."""
-    if not _supports_native_2d_recurrent_indices():
-        pytest.skip("The selected FLA provider does not declare the recurrent V2 ABI")
     _, _, ssm, _, _ = states
     device = ssm.device
     tokens = 8
