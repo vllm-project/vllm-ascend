@@ -234,6 +234,7 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+        pcp_output_layer_name=prefix,
     )
 
 
@@ -608,8 +609,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
-        if pcp_group is not None:
-            out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
         return out

@@ -48,6 +48,7 @@ from vllm_ascend.ops.recurrent_pcp import (
     gather_recurrent_pcp_tokens,
     select_recurrent_pcp_tokens,
     uses_packed_pcp_tokens,
+    uses_pcp_reduce_scatter,
 )
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -425,8 +426,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
             # Sharded decodes have one owner, just like prefill chunks. Only
             # replicated mixed batches need the full AllReduce output.
-            use_pcp_reduce_scatter = isinstance(self.o_proj, HeadParallelRowLinear) and (
-                self.is_pcp_decode_sharded or bool(pcp_context.global_batch.is_prefilling_np.all())
+            use_pcp_reduce_scatter = isinstance(self.o_proj, HeadParallelRowLinear) and uses_pcp_reduce_scatter(
+                pcp_context, self.is_pcp_decode_sharded
             )
         if use_pcp_reduce_scatter:
             assert pcp_context is not None

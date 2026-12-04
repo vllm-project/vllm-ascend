@@ -41,7 +41,7 @@ def test_context_is_reused_only_while_all_layer_buffers_remain_bound(monkeypatch
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config(pcp_size):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, pcp_shard_decode_requests=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )
@@ -66,6 +66,7 @@ def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     builder = object.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
     builder.pcp_size = 2
     builder.pcp_rank = 0
+    builder._is_pcp_decode_sharded = False
     builder._pcp_restore_idx = torch.zeros(8, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(8, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(4, dtype=torch.long)
@@ -74,7 +75,7 @@ def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
         local_num_tokens=2,
         hidden_restore_idx=torch.tensor([0, 2, 1]),
         local_token_indices=torch.tensor([0, 2]),
-        global_batch=SimpleNamespace(num_tokens=3),
+        global_batch=SimpleNamespace(num_tokens=3, has_prefill=False),
     )
     common = SimpleNamespace(pcp_context=context)
     metadata = SimpleNamespace(pcp_context=context)
@@ -119,7 +120,7 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
         local_num_tokens=2,
         hidden_restore_idx=torch.tensor([0, 2, 1, 3]),
         local_token_indices=None if for_capture else torch.tensor([1, 3]),
-        global_batch=SimpleNamespace(num_tokens=4),
+        global_batch=SimpleNamespace(num_tokens=4, has_prefill=False),
     )
     common.pcp_context = context
 

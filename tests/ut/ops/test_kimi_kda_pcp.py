@@ -230,6 +230,8 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
     builder.pcp_rank = pcp_rank
+    builder._is_pcp_decode_sharded = False
+    builder._pcp_gather_indices = torch.empty(capacity * 2, dtype=torch.long)
     builder._pcp_restore_idx = torch.zeros(capacity * 2, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(capacity * 2, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(capacity, dtype=torch.long)
@@ -253,7 +255,7 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank_inputs, restore, loca
         builder = make_builder(rank)
         context = SimpleNamespace(
             local_num_tokens=count,
-            global_batch=SimpleNamespace(num_tokens=len(restore)),
+            global_batch=SimpleNamespace(num_tokens=len(restore), has_prefill=False),
             hidden_restore_idx=torch.tensor(restore),
             local_token_indices=torch.tensor(local_indices[rank], dtype=torch.long),
         )
@@ -276,7 +278,7 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
     builder = make_builder(0)
     context = SimpleNamespace(
         local_num_tokens=2,
-        global_batch=SimpleNamespace(num_tokens=3),
+        global_batch=SimpleNamespace(num_tokens=3, has_prefill=False),
         hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
         local_token_indices=torch.tensor([0, 2]),
     )
@@ -299,6 +301,31 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
     assert first.pcp_local_mask.tolist() == [True, False]
 
 
+@pytest.mark.parametrize(
+    ("prefills", "shard_decode", "use_reduce_scatter"),
+    [([True], False, True), ([False], True, True), ([False, True], False, False), ([False], False, False)],
+)
+def test_pcp_output_indices_use_glm_batch_policy(prefills, shard_decode, use_reduce_scatter):
+    builder = make_builder(1)
+    builder._is_pcp_decode_sharded = shard_decode
+    context = SimpleNamespace(
+        local_num_tokens=2,
+        global_batch=SimpleNamespace(num_tokens=3, has_prefill=any(prefills), is_prefilling_np=torch.tensor(prefills)),
+        hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
+        local_token_indices=torch.tensor([1]),
+        padded_gather_idx=torch.tensor([0, 2, 1, 0]),
+    )
+    first = builder._attach_pcp(SimpleNamespace(), context)
+    assert (first.pcp_output_indices is not None) == use_reduce_scatter
+    assert first.pcp_restore_idx.tolist() == [0, 2, 1, 0]
+    assert first.pcp_restore_mask.tolist() == [True, True, True, False]
+    if use_reduce_scatter:
+        context.padded_gather_idx = torch.tensor([2, 0, 1, 0])
+        replay = builder._attach_pcp(SimpleNamespace(), context)
+        assert replay.pcp_output_indices.data_ptr() == first.pcp_output_indices.data_ptr()
+        assert replay.pcp_output_indices.tolist() == [2, 0, 1, 0]
+
+
 @pytest.mark.parametrize("for_capture", [False, True])
 @pytest.mark.parametrize(
     ("builder_cls", "base_cls"),
@@ -311,7 +338,7 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
     builder = make_builder(0, builder_cls=builder_cls)
     context = SimpleNamespace(
         local_num_tokens=2,
-        global_batch=SimpleNamespace(num_tokens=3),
+        global_batch=SimpleNamespace(num_tokens=3, has_prefill=False),
         hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
         local_token_indices=None if for_capture else torch.tensor([0, 2]),
     )
@@ -344,11 +371,14 @@ def test_pcp_fake_ops_keep_shapes_traceable():
         global_tokens = torch.ops.vllm.pcp_gather_tokens(local, 2, "kda")
         assert global_tokens.shape == (14, 32)
         assert torch.ops.vllm.pcp_scatter_tokens(global_tokens, 2, "kda").shape == local.shape
+        output = torch.empty_like(local)
+        assert torch.ops.vllm.recurrent_pcp_reduce_output(global_tokens, output, False, "kda") is None
+        assert output.shape == local.shape
 
 
 def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, pcp_shard_decode_requests=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )

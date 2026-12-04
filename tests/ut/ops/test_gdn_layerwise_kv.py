@@ -34,6 +34,8 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNPrefillMetadata,
     _build_non_spec_chunked_prefill_metadata,
 )
+from vllm_ascend.ops import recurrent_pcp
+from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
 
 class _Linear(nn.Module):
@@ -111,11 +113,26 @@ def _run_gdn_forward(
 
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
-    model.out_proj.pcp_group = SimpleNamespace(world_size=2)
+    group = SimpleNamespace(world_size=2, reduce_scatter=Mock(side_effect=lambda rows, dim: rows[:2]))
+    projection = HeadParallelRowLinear.__new__(HeadParallelRowLinear)
+    nn.Module.__init__(projection)
+    projection.pcp_group = group
+    projection.tp_group = SimpleNamespace(world_size=1)
+    projection.pcp_output_layer_name = model.prefix
+    projection.input_is_parallel = True
+    projection.tp_rank = 0
+    projection.bias = None
+    projection.skip_bias_add = False
+    projection.reduce_results = True
+    projection.return_bias = True
+    projection.quant_method = SimpleNamespace(apply=lambda layer, rows, bias: rows)
+    model.out_proj = projection
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
     gather = Mock(return_value=global_hidden)
     output = torch.empty_like(local_hidden)
+    metadata = SimpleNamespace(pcp_output_indices=torch.tensor([0, 3, 1, 2]), pcp_local_mask=torch.tensor([True, True]))
+    forward_context = SimpleNamespace(attn_metadata={model.prefix: metadata})
 
     def core(qkv, b, a, out, prefix, use_aiter):
         torch.testing.assert_close(qkv, global_hidden)
@@ -124,11 +141,13 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     with (
         patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
         patch.object(torch.ops.vllm, "qwen_gdn_attention_core", side_effect=core),
-        patch.object(torch.ops.vllm, "pcp_scatter_tokens", side_effect=lambda rows, *_: rows[[0, 3]]),
+        patch.object(recurrent_pcp, "get_forward_context", return_value=forward_context),
+        patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
     ):
         result = model(local_hidden, output)
 
     gather.assert_called_once_with(local_hidden, 2, model.prefix)
+    assert group.reduce_scatter.call_count == 1
     torch.testing.assert_close(result, local_hidden + 1)
     torch.testing.assert_close(output, result)
 

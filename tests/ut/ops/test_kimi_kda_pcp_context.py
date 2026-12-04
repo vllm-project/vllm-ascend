@@ -43,7 +43,7 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
         local_indices = torch.arange(rank, 15, 8)
         context = SimpleNamespace(
             local_num_tokens=2,
-            global_batch=SimpleNamespace(num_tokens=15),
+            global_batch=SimpleNamespace(num_tokens=15, has_prefill=False),
             hidden_restore_idx=restore,
             local_token_indices=local_indices,
         )
