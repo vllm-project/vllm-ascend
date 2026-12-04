@@ -48,7 +48,6 @@ def initialize_kv_cache(
     if extensible:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
 
-    release_lane = vllm_version_is("0.34.0")
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
@@ -70,34 +69,11 @@ def initialize_kv_cache(
     dcp_sharded = []
     sliding_window_reach = []
     for kv_cache_group in kv_cache_config.kv_cache_groups:
-        if not release_lane:
-            block_sizes.append(kv_cache_group.block_size)
-            slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
-            dcp_sharded.append(kv_cache_group.dcp_sharded)
-            sliding_window_reach.append(kv_cache_group.sliding_window_reach)
-            max_num_blocks_per_group.append(
-                kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len)
-            )
-            continue
-        spec = kv_cache_group.kv_cache_spec
-        block_sizes.append(spec.block_size)
-        layer_spec = spec.first_spec if isinstance(spec, upstream.UniformTypeKVCacheSpecs) else spec
-        slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
-        dcp_sharded.append(spec.dcp_sharded)
-        sliding_window_reach.append(
-            layer_spec.num_retained_tokens if isinstance(layer_spec, upstream.SlidingWindowSpec) else 0
-        )
-        # Let each cache type account for CP. Attention KV is DCP-sharded,
-        # while Mamba/GDN recurrent state is replicated across DCP ranks.
-        max_num_blocks = spec.max_num_blocks_per_req(self.vllm_config, block_table_max_model_len)
-        # Preserve each cache type's alignment requirements after applying
-        # its topology-aware block-table width.
-        max_num_blocks = upstream.get_block_table_width(
-            max_num_blocks,
-            spec.block_size,
-            token_alignment=spec.block_table_token_alignment,
-        )
-        max_num_blocks_per_group.append(max_num_blocks)
+        block_sizes.append(kv_cache_group.block_size)
+        slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
+        dcp_sharded.append(kv_cache_group.dcp_sharded)
+        sliding_window_reach.append(kv_cache_group.sliding_window_reach)
+        max_num_blocks_per_group.append(kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len))
 
     target_attn_layer_names = None
     if isinstance(self.speculator, upstream.DraftModelSpeculator):
@@ -209,7 +185,7 @@ def initialize_kv_cache(
             self.block_tables,
             self.input_buffers,
             self.attn_groups,
-            **({} if release_lane else {"kernel_block_sizes": self.kernel_block_sizes}),
+            kernel_block_sizes=self.kernel_block_sizes,
         )
     if self.speculator is not None:
         # After set_attn, so the speculator can size its cudagraph mode
@@ -255,8 +231,8 @@ def initialize_kv_cache(
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    if release_lane:
-        # The release keeps trackers separate. Main includes them in the
+    if vllm_version_is("0.35.0rc0"):
+        # The candidate keeps trackers separate. Main includes them in the
         # Mamba cache views already held by self.kv_caches (vLLM #65510).
         self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
             self.compilation_config.static_forward_context
