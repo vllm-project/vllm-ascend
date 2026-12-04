@@ -236,9 +236,10 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
-            hidden_states, residual = self.input_layernorm.forward_fused(
-                hidden_states, residual, in_proj, use_sp, is_gdn
-            )
+            if use_sp or is_gdn:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            else:
+                hidden_states, residual = self.input_layernorm.forward_fused(hidden_states, residual, in_proj)
 
         if use_sp:
             # Attention (full and GDN) needs the full token sequence; the
@@ -266,15 +267,11 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             hidden_states = sp_reduce_scatter(hidden_states)
 
         # Fully Connected
-        if isinstance(self.mlp, Qwen3NextSparseMoeBlock):
+        if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
             hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         else:
             hidden_states, residual = self.post_attention_layernorm.forward_fused(
-                hidden_states,
-                residual,
-                self.mlp.gate_up_proj,
-                use_sp,
-                False,
+                hidden_states, residual, self.mlp.gate_up_proj
             )
 
         if use_sp:

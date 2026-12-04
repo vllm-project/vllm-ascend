@@ -17,18 +17,15 @@
 
 import torch
 from torch import nn
-from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
-    get_input_quant_key,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
+from vllm.model_executor.layers.linear import LinearBase
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.model_executor.fusion.kernels.fused_norm_quant import fused_norm_quant
-from vllm_ascend.ops.linear import AscendQKVParallelLinear
+from vllm_ascend.model_executor.fusion.fused_norm_quant import fused_norm_quant, get_ascend_input_quant_key
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op
 
@@ -123,16 +120,16 @@ class AscendRMSNorm(RMSNorm):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
-        linear: AscendQKVParallelLinear,
+        linear: LinearBase,
     ) -> tuple[QuantizedActivation, torch.Tensor] | tuple[torch.Tensor, torch.Tensor]:
-        key = get_input_quant_key(linear)
+        key = get_ascend_input_quant_key(linear)
         if (
-            get_ascend_config().ascend_compilation_config.fuse_norm_quant
-            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hidden_states.ndim == 2
+            and getattr(linear, "custom_op", None) is None
             and key is not None
-            and not envs.VLLM_BATCH_INVARIANT
         ):
-            return fused_norm_quant(key, self, hidden_states, residual, linear)
+            return fused_norm_quant(key, self, hidden_states, residual, linear, self.weight)
         return self(hidden_states, residual)
 
 
@@ -156,20 +153,16 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
-        linear: AscendQKVParallelLinear,
-        use_sp: bool,
-        is_gdn: bool,
+        linear: LinearBase,
     ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
-        key = get_input_quant_key(linear)
+        key = get_ascend_input_quant_key(linear)
         if (
-            get_ascend_config().ascend_compilation_config.fuse_norm_quant
-            and hidden_states.dtype in (torch.bfloat16, torch.float16)
-            and not use_sp
-            and not is_gdn
+            hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hidden_states.ndim == 2
+            and getattr(linear, "custom_op", None) is None
             and key is not None
-            and not envs.VLLM_BATCH_INVARIANT
         ):
-            return fused_norm_quant(key, self, hidden_states, residual, linear)
+            return fused_norm_quant(key, self, hidden_states, residual, linear, 1.0 + self.weight)
         return self(hidden_states, residual)
 
 

@@ -200,6 +200,6 @@ class TestAscendW8A8LinearMethod(TestBase):
 
         self.method.process_weights_after_loading(layer)
 
-        self.assertIs(layer._input_quant_key, kInt8StaticTensorSym)
+        self.assertIs(self.method.input_quant_key(), kInt8StaticTensorSym)
         self.assertIsNotNone(getattr(layer, "aclnn_input_scale", None))
         self.assertIsNotNone(getattr(layer, "aclnn_input_offset", None))

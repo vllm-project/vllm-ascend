@@ -25,7 +25,6 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
-    expose_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
@@ -171,10 +170,6 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
         layer.weight_scale.data = layer.weight_scale.data.flatten()
         layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
         layer.weight_offset.data = layer.weight_offset.data.flatten()
-
-        # TODO: Once all supported schemes declare input_quant_key(), hoist this
-        # expose call into the shared AscendLinearMethod path.
-        expose_input_quant_key(layer, self)
 
 
 @register_scheme("W8A8_DYNAMIC", "moe")

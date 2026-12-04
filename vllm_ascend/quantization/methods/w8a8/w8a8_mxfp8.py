@@ -26,7 +26,6 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
-    expose_input_quant_key,
 )
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -328,8 +327,6 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
 
         # Mark as transformed
         layer._mxfp8_transformed = True
-
-        expose_input_quant_key(layer, self)
 
     def restore_weights_for_rl_loading(self, layer):
         """Restore weights to original shapes for RL weight reloading.

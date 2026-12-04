@@ -23,7 +23,6 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
-    expose_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticTensorSym,
@@ -121,7 +120,7 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
         if isinstance(x, PreparedLinearInput):
             x = x.quantized
         elif qa is not None:
-            x = x.data
+            x = qa.data
         elif x.dtype != torch.int8:
             # quant
             x = torch.ops.vllm.quantize(
@@ -177,7 +176,3 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
                 # FP16 quant_matmul scales encode FP32 bits in the low 32 bits.
                 deq_scale = deq_scale.to(torch.int32).view(torch.float32)
             layer.weight_scale.data = deq_scale.float() / layer.input_scale.data.float()
-
-        # TODO: Once all supported schemes declare input_quant_key(), hoist this
-        # expose call into the shared AscendLinearMethod path.
-        expose_input_quant_key(layer, self)

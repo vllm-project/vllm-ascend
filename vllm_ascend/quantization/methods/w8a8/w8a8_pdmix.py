@@ -26,9 +26,6 @@ from typing import Any
 
 import torch
 from vllm.config import get_current_vllm_config
-from vllm.model_executor.layers.fusion.quant_activation import (
-    expose_input_quant_key,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kInt8StaticTensorSym
 
 from ..base import AscendLinearScheme, PreparedLinearInput
@@ -101,7 +98,3 @@ class AscendW8A8PDMixLinearMethod(AscendLinearScheme):
         self._static_method.process_weights_after_loading(layer)
         layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
         layer.is_kv_consumer = self._is_kv_consumer
-
-        # TODO: Once all supported schemes declare input_quant_key(), hoist this
-        # expose call into the shared AscendLinearMethod path.
-        expose_input_quant_key(layer, self)

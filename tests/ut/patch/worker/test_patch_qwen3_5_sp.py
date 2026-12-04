@@ -167,7 +167,7 @@ def _make_forward_layer(layer_type: str = "full_attention", use_sp: bool = True,
     def _input_norm(hidden, residual=None):
         return (hidden, hidden) if residual is None else (hidden, residual)
 
-    _input_norm.forward_fused = lambda hidden, residual, *args: (hidden, residual)
+    _input_norm.forward_fused = lambda hidden, residual, *args: (hidden, residual)  # type: ignore[attr-defined]
     layer = _ForwardLayer(
         layer_type=layer_type,
         use_attn_reduce_scatter_for_moe=use_sp,
@@ -293,6 +293,7 @@ class TestSpDecoderLayerForward:
             mlp_calls.append(x)
             return torch.full((4, 2), 5.0)
 
+        _mlp.gate_up_proj = lambda x: (x, None)  # type: ignore[attr-defined]
         layer = _make_forward_layer("full_attention", use_sp=False, mlp=_mlp)
 
         with (
