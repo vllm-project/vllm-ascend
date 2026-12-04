@@ -3934,7 +3934,10 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
 
-    specs = attn_utils.get_kv_cache_spec(config)
+    specs, resolved_configs = attn_utils._collect_cache_layouts(config)
+    assert attn_utils.get_kv_cache_spec(config) == specs
+    if not vllm_version_is("0.34.0"):
+        assert {name: lc.spec for name, lc in resolved_configs.items()} == specs
     hot_name = f"layer_0.self_attn{HISPARSE_HOT_SUFFIX}"
     resident_name = f"layer_0.self_attn{HISPARSE_RESIDENT_SUFFIX}"
     assert set(specs) == {"layer_0.self_attn", "layer_0.indexer", hot_name, resident_name}
