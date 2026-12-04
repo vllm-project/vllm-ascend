@@ -138,19 +138,56 @@ class TestAscendStoreKVEvents(unittest.TestCase):
             sharded_mamba_group_ids={2},
             group_uses_align_state=[False, True],
             put_step=2,
+            tp_rank=0,
+            tp_size=2,
+            pcp_rank=0,
             pcp_size=2,
             num_kv_cache_groups=3,
         )
         factor = BaseKVPoolWorker._group_tp_replication_factor
         self.assertEqual(tuple(factor(worker, group_id) for group_id in range(3)), (4, 2, 1))
 
+        # DCP with replicated KV (put_step == tp_size, MLA): ownership rotates
+        # across the tp*pcp/dcp replica groups, so the factor is the group
+        # count and the quorum closes when the duty group has reported.
         worker.dcp_size = 2
         worker.sharded_mamba_group_ids = set()
         worker.group_uses_align_state = [False]
         self.assertEqual(factor(worker, 0), 2)
 
-        worker.use_kvpp = True
+        # dcp == pcp * tp: a single group covering all ranks, no replicas.
+        worker.dcp_size = 4
         self.assertEqual(factor(worker, 0), 1)
+
+        # Multi-head KV (put_step < tp_size): per-rank-unique keys, full
+        # write, factor 1.
+        worker.dcp_size = 2
+        worker.put_step = 1
+        self.assertEqual(factor(worker, 0), 1)
+
+        # Align-state under DCP stays full-write (factor 1) until the model
+        # owner confirms rotation semantics.
+        worker.put_step = 2
+        worker.group_uses_align_state = [True]
+        self.assertEqual(factor(worker, 0), 1)
+
+        worker.use_kvpp = True
+        worker.group_uses_align_state = [False]
+        self.assertEqual(factor(worker, 0), 1)
+
+    def test_dcp_block_stored_publishes_once_after_all_shards(self):
+        # TP2/PCP4/DCP4 with MLA replicas: G = 2 replica groups, so the block
+        # completes exactly when the duty group's dcp_size = 4 members have
+        # each reported once (count * factor >= num_workers, 4*2 >= 8).
+        event = _cpu_event(b"block", group_idx=0)
+        combined = AscendStoreKVEvents(num_workers=8, group_tp_replication_factors=(2,))
+        # Three of the four duty-group shards reported: not ready yet.
+        combined.add_events([event, event, event])
+        self.assertEqual(combined.pop_common_events(), [])
+        # The fourth shard lands: ready, and published exactly once.
+        combined.add_events([event])
+        self.assertEqual(combined.pop_common_events(), [event])
+        self.assertEqual(combined.pop_common_events(), [])
 
 
 class TestLookupKeyServer(unittest.TestCase):

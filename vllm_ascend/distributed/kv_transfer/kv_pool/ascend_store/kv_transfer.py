@@ -64,6 +64,44 @@ def get_bulk_by_memory_location(
     return results
 
 
+def dcp_write_layout(
+    tp_rank: int,
+    tp_size: int,
+    pcp_rank: int,
+    pcp_size: int,
+    dcp_size: int,
+    put_step: int,
+    align_state: bool = False,
+) -> tuple[int, int, int]:
+    """Return (shard_rank, shard_size, block_stored_factor) for DCP block writes.
+
+    DCP stores a block as ``dcp_size`` interleaved context shards, and a
+    lookup counts a hit only when all shards exist. Ranks are grouped by
+    transposing the PCP/TP dims and chunking ``tp_size * pcp_size`` ranks by
+    ``dcp_size`` ("DCP spans PCP first, then TP"), so one group covers every
+    shard of a block, while different groups are full replicas of each other
+    when all TP ranks hold identical KV (``put_step == tp_size``, e.g. MLA
+    with a single KV head). Block ownership then rotates across the replica
+    groups: every shard key gets exactly one writer, and ``factor = groups``
+    closes the BlockStored quorum exactly when the duty group's ``dcp_size``
+    members have each reported (``count * factor >= num_workers`` with
+    ``num_workers = tp*pcp*pp`` ⟺ ``count >= dcp*pp``).
+
+    Align-state groups key by ``tp_rank``, and models with
+    ``put_step < tp_size`` have per-rank-unique keys (or only a pre-existing
+    non-DCP replication overlap for ``1 < put_step < tp_size``): all ranks
+    write every block and the factor is 1.
+    """
+    if not align_state and put_step == tp_size:
+        assert (tp_size * pcp_size) % dcp_size == 0, (
+            f"dcp_size={dcp_size} must divide tp_size*pcp_size={tp_size * pcp_size}"
+        )
+        groups = (tp_size * pcp_size) // dcp_size
+        my_group = (tp_rank * pcp_size + pcp_rank) // dcp_size
+        return my_group, groups, groups
+    return 0, 1, 1
+
+
 class KVTransferThread(threading.Thread):
     _invalid_block_ids: set[int]
     _invalid_block_ids_lock: threading.Lock
@@ -945,6 +983,43 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             return 1
         return self.put_step
 
+    def block_write_sharding(self, group_id: int = 0) -> tuple[int, int]:
+        """Return (shard_rank, shard_size) selecting the blocks this rank publishes.
+
+        With DCP the mapping is shared with the BlockStored quorum (see
+        dcp_write_layout): when all TP ranks hold identical KV
+        (put_step == tp_size, e.g. MLA), block ownership rotates across the
+        DCP replica groups so every @dcp shard key has exactly one writer and
+        no two ranks race on the same key; otherwise every rank writes every
+        block under its own unique keys.
+
+        Without DCP, blocks are distributed across PCP ranks and KV-head TP
+        replicas (put_step) so that each block is written exactly once:
+            PCP=2, TP=4, KV heads=2, tp_replicas=2:
+            PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
+             0        0 / 2            0      0, 4, ...
+             0        1 / 3            1      1, 5, ...
+             1        0 / 2            2      2, 6, ...
+             1        1 / 3            3      3, 7, ...
+        """
+        if self.dcp_size > 1:
+            align_state_group = (
+                group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+            )
+            shard_rank, shard_size, _ = dcp_write_layout(
+                self.tp_rank,
+                self.tp_size,
+                self.pcp_rank,
+                self.pcp_size,
+                self.dcp_size,
+                self.put_step,
+                align_state=align_state_group,
+            )
+            return shard_rank, shard_size
+        tp_replicas = self._tp_replicas(group_id)
+        shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+        return shard_rank, self.pcp_size * tp_replicas
+
     def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
         """Store missing KV chunks; log validation/PUT failures and return False."""
         if req_meta.can_save is False:
@@ -1009,19 +1084,11 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             ) -> bool:
                 return not should_skip(start, start + group_block_size, save_start)
 
-            tp_replicas = self._tp_replicas(group_id)
-            # PCP=2, TP=4, KV heads=2, tp_replicas=2:
-            # PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
-            #  0        0 / 2            0      0, 4, ...
-            #  0        1 / 3            1      1, 5, ...
-            #  1        0 / 2            2      2, 6, ...
-            #  1        1 / 3            3      3, 7, ...
             if group_id in self.sharded_mamba_group_ids:
                 # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
                 shard_rank, shard_size = 0, 1
             else:
-                shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
-                shard_size = self.pcp_size * tp_replicas
+                shard_rank, shard_size = self.block_write_sharding(group_id)
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,

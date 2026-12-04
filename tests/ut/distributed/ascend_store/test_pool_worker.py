@@ -4858,6 +4858,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
                         send_thread.is_live_store_job.return_value = True
                         send_thread.get_saved_offset.return_value = saved_offset
+                        # Production resolves sharding via the sending thread;
+                        # mirror the non-DCP PCP rotation (put_step == 1) here.
+                        send_thread.block_write_sharding.return_value = (pcp_rank, pcp_size)
                         send_thread.lookup.side_effect = lambda keys: [False] * len(keys)
                         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(
                             start, end
@@ -4958,6 +4961,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                 send_thread = MagicMock(spec=KVCacheStoreSendingThread)
                 send_thread.is_live_store_job.return_value = True
                 send_thread.get_saved_offset.return_value = 0
+                # Production resolves sharding via the sending thread; this
+                # worker is single-PCP so every block belongs to this rank.
+                send_thread.block_write_sharding.return_value = (0, 1)
                 send_thread.lookup.return_value = [False, True]
                 worker.kv_send_thread = send_thread
                 req = ReqMeta(
@@ -4984,6 +4990,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         send_thread.is_live_store_job.return_value = True
         send_thread.get_saved_offset.return_value = 0
+        # Production resolves sharding via the sending thread; this worker is
+        # single-PCP so every block belongs to this rank.
+        send_thread.block_write_sharding.return_value = (0, 1)
         # Two sub-keys per block: block 0 exists, block 1 is missing.
         send_thread.lookup.return_value = [True, True, False, False]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
@@ -5014,6 +5023,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         send_thread.is_live_store_job.return_value = True
         send_thread.get_saved_offset.return_value = 0
+        # Production resolves sharding via the sending thread; this worker is
+        # single-PCP so every block belongs to this rank.
+        send_thread.block_write_sharding.return_value = (0, 1)
         # One missing sub-key in each block; only block 0 is repaired.
         send_thread.lookup.return_value = [False, True, False, True]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)

@@ -53,6 +53,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    dcp_write_layout,
     get_bulk_by_memory_location,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -684,14 +685,24 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             for dcp_size, aligned, put_step in ((1, False, 1), (1, False, 2), (2, False, 2), (1, True, 2)):
                 with self.subTest(pcp_size=pcp_size, dcp_size=dcp_size, aligned=aligned, put_step=put_step):
                     tp_replicas = put_step if dcp_size == 1 and not aligned else 1
+                    # Under DCP with replicated KV (put_step == tp_size, MLA),
+                    # ownership rotates across the tp*pcp/dcp replica groups;
+                    # walk both TP ranks so the union covers every group.
+                    tp_ranks = range(2) if dcp_size > 1 else range(tp_replicas)
                     saved = []
                     for pcp_rank in range(pcp_size):
-                        for tp_rank in range(tp_replicas):
+                        for tp_rank in tp_ranks:
                             thread, store = self._make_thread([0] * 8)
                             thread.pcp_rank, thread.pcp_size = pcp_rank, pcp_size
                             thread.tp_rank, thread.put_step = tp_rank, put_step
                             thread.dcp_size = dcp_size
                             thread.group_uses_align_state = [aligned]
+                            if dcp_size > 1:
+                                thread.tp_size = 2
+                                # Keys embed the rank's own dcp shard id; mirror
+                                # production metadata (dcp_rank = idx % dcp).
+                                thread.token_database.metadata[0].dcp_rank = (
+                                    tp_rank * pcp_size + pcp_rank) % dcp_size
                             req = ReqMeta(
                                 req_id="r1",
                                 token_len_chunk=128,
@@ -703,16 +714,103 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                             thread.request_queue.put(req)
                             thread._handle_request(req)
                             keys = [key for call in store.put_calls for key in call[0]]
-                            expected = [
-                                hashes[i]
-                                for i in range(2, 8)
-                                if (i - 2) % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
-                            ]
+                            if dcp_size > 1:
+                                groups = 2 * pcp_size // dcp_size
+                                my_group = (tp_rank * pcp_size + pcp_rank) // dcp_size
+                                expected = [hashes[i] for i in range(2, 8) if (i - 2) % groups == my_group]
+                                # Each duty-group member publishes only its own
+                                # @dcp shard of the chunks its group owns.
+                                self.assertTrue(
+                                    all(f"@dcp:{(tp_rank * pcp_size + pcp_rank) % dcp_size}" in key for key in keys)
+                                )
+                            else:
+                                expected = [
+                                    hashes[i]
+                                    for i in range(2, 8)
+                                    if (i - 2) % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
+                                ]
                             self.assertEqual([key.rsplit("@", 1)[1] for key in keys], expected)
                             self.assertIn("r1", thread.finished_requests)
                             saved.extend(keys)
-                    self.assertEqual(len(saved), 6)
-                    self.assertEqual(len(set(saved)), 6)
+                    if dcp_size > 1:
+                        # Each chunk is owned by exactly one group; its members
+                        # write disjoint shard keys that together cover every
+                        # dcp shard of every chunk.
+                        self.assertEqual(len(saved), 6 * dcp_size)
+                        self.assertEqual(len(set(saved)), 6 * dcp_size)
+                    else:
+                        self.assertEqual(len(saved), 6)
+                        self.assertEqual(len(set(saved)), 6)
+
+    def test_dcp_pcp_stacked_group_rotation_writes_each_shard_once(self):
+        # TP2/PCP4/DCP4 (dcp == pcp, MLA): two replica groups (TP0 column /
+        # TP1 column). Block ownership rotates across groups; the duty
+        # group's members each write their own @dcp shard, so every shard key
+        # has exactly one writer and together they cover all dcp shards.
+        hashes = [f"h{i}" for i in range(4)]
+        tp_size, pcp_size, dcp_size = 2, 4, 4
+        groups = tp_size * pcp_size // dcp_size
+        keys_per_rank: dict[tuple[int, int], list[str]] = {}
+        for tp_rank in range(tp_size):
+            for pcp_rank in range(pcp_size):
+                thread, store = self._make_thread([0] * 4)
+                thread.tp_rank, thread.tp_size = tp_rank, tp_size
+                thread.pcp_rank, thread.pcp_size = pcp_rank, pcp_size
+                thread.dcp_size = dcp_size
+                thread.put_step = tp_size  # MLA: all TP ranks hold identical KV
+                thread.token_database.metadata[0].dcp_rank = (tp_rank * pcp_size + pcp_rank) % dcp_size
+                req = ReqMeta(
+                    req_id="r1",
+                    token_len_chunk=64,
+                    block_ids=list(range(1, 5)),
+                    block_hashes=hashes,
+                )
+                thread.add_stored_request(req)
+                thread.request_queue.put(req)
+                thread._handle_request(req)
+                keys_per_rank[(tp_rank, pcp_rank)] = [key for call in store.put_calls for key in call[0]]
+        for (tp_rank, pcp_rank), keys in keys_per_rank.items():
+            my_group = (tp_rank * pcp_size + pcp_rank) // dcp_size
+            dcp_rank = (tp_rank * pcp_size + pcp_rank) % dcp_size
+            expected = {hash_val for idx, hash_val in enumerate(hashes) if idx % groups == my_group}
+            self.assertEqual({key.rsplit("@", 1)[1] for key in keys}, expected)
+            self.assertTrue(all(f"@dcp:{dcp_rank}" in key for key in keys))
+        all_keys = [key for keys in keys_per_rank.values() for key in keys]
+        # Exactly one writer per shard key (no duplicate writes, no race).
+        self.assertEqual(len(all_keys), len(set(all_keys)))
+        # The union covers every @dcp shard of every chunk (lookup needs all).
+        for hash_val in hashes:
+            for dcp_rank in range(dcp_size):
+                self.assertTrue(
+                    any(key.endswith(f"@{hash_val}") and f"@dcp:{dcp_rank}" in key for key in all_keys)
+                )
+
+    def test_dcp_write_layout_matrix(self):
+        # (tp_size, pcp_size, dcp_size, put_step) -> expected group count.
+        # G = tp*pcp/dcp for replicated KV; G = 1 collapses to full write.
+        cases = [
+            (2, 4, 4, 2, 2),  # DCP == PCP: TP columns rotate
+            (2, 4, 8, 2, 1),  # DCP == PCP*TP: single group, unique shards
+            (8, 1, 4, 8, 2),  # pure DCP, dcp < tp: two groups rotate
+            (8, 1, 8, 8, 1),  # pure DCP, dcp == tp: no replicas
+            (1, 4, 4, 1, 1),  # TP1: one rank per shard already
+            (4, 2, 4, 2, 1),  # multi-head (put_step < tp): full write
+        ]
+        for tp_size, pcp_size, dcp_size, put_step, expected_groups in cases:
+            with self.subTest(tp=tp_size, pcp=pcp_size, dcp=dcp_size, put_step=put_step):
+                for tp_rank in range(tp_size):
+                    for pcp_rank in range(pcp_size):
+                        shard_rank, shard_size, factor = dcp_write_layout(
+                            tp_rank, tp_size, pcp_rank, pcp_size, dcp_size, put_step
+                        )
+                        if put_step == tp_size:
+                            self.assertEqual(shard_rank, (tp_rank * pcp_size + pcp_rank) // dcp_size)
+                        else:
+                            self.assertEqual(shard_rank, 0)
+                        self.assertEqual(shard_size, expected_groups)
+                        self.assertEqual(factor, expected_groups)
+        # Align-state stays full-write until the model owner confirms rotation.
+        self.assertEqual(dcp_write_layout(0, 2, 0, 4, 4, 2, align_state=True), (0, 1, 1))
 
     def test_handle_request_save_decisions(self):
         cases = [
