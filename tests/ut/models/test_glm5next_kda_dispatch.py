@@ -172,20 +172,21 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         # One request: the other PCP rank still advances its state heads.
         gathered_rows, restore, mapping = [0, -1, -1, -1, -1, -1, -1, -1], [0], [0] * 8
     pcp_context = SimpleNamespace(
-        global_batch=SimpleNamespace(is_prefilling_np=torch.tensor(is_prefilling), has_prefill=any(is_prefilling)),
+        global_batch=SimpleNamespace(
+            is_prefilling_np=torch.tensor(is_prefilling), has_prefill=any(is_prefilling), num_tokens=len(restore)
+        ),
         hidden_restore_idx=torch.tensor(restore),
         padded_gather_idx=torch.tensor(mapping),
     )
     gathers_pcp = pcp_size > 1 and (any(is_prefilling) or decode_sharded)
     use_reduce_scatter = gathers_pcp and (decode_sharded or not mixed)
+    local_valid = torch.tensor(gathered_rows).chunk(2)[pcp_rank] >= 0
     metadata = SimpleNamespace(
         pcp_context=pcp_context if pcp_size > 1 else None,
         pcp_needs_token_gather=gathers_pcp,
-        pcp_num_restored_tokens=len(restore),
-        pcp_restore_idx=torch.tensor(restore + [0] * (len(mapping) - len(restore))),
-        pcp_restore_mask=torch.arange(len(mapping)) < len(restore),
-        pcp_local_idx=pcp_context.padded_gather_idx.chunk(2)[pcp_rank],
-        pcp_local_mask=torch.tensor(gathered_rows).chunk(2)[pcp_rank] >= 0 if gathers_pcp else None,
+        pcp_fixed_hidden_restore_idx=torch.tensor(restore + [-1] * (len(mapping) - len(restore))),
+        pcp_local_output_indices=pcp_context.padded_gather_idx.chunk(2)[pcp_rank],
+        pcp_live_local_rows=local_valid.sum() if gathers_pcp else None,
         pcp_output_indices=pcp_context.padded_gather_idx if use_reduce_scatter else None,
     )
     monkeypatch.setattr(
@@ -223,7 +224,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     )
     expected = mapping[pcp_rank * 4 : (pcp_rank + 1) * 4] if gathers_pcp else local_input[:, 0].tolist()
     if gathers_pcp:
-        expected = [value if valid else 0 for value, valid in zip(expected, metadata.pcp_local_mask)]
+        expected = [value if valid else 0 for value, valid in zip(expected, local_valid)]
     assert output[:, 0].tolist() == expected
     assert torch.count_nonzero(output[:, 1]) == 0
     if pcp_projection:
@@ -268,18 +269,17 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     ]
     for requests, values, mapping, restore, expected_global in steps:
         metadata.request_ids = requests
-        metadata.pcp_num_restored_tokens = len(restore)
         metadata.pcp_context = SimpleNamespace(
             global_batch=SimpleNamespace(
-                is_prefilling_np=torch.zeros(len(requests), dtype=torch.bool), has_prefill=False
+                is_prefilling_np=torch.zeros(len(requests), dtype=torch.bool),
+                has_prefill=False,
+                num_tokens=len(restore),
             ),
             hidden_restore_idx=torch.tensor(restore),
             padded_gather_idx=torch.tensor(mapping),
         )
-        metadata.pcp_restore_idx = torch.tensor(restore + [0] * (len(mapping) - len(restore)))
-        metadata.pcp_restore_mask = torch.arange(len(mapping)) < len(restore)
-        metadata.pcp_local_idx = torch.tensor(mapping).chunk(2)[rank]
-        metadata.pcp_local_mask = torch.ones_like(metadata.pcp_local_idx, dtype=torch.bool)
+        metadata.pcp_local_output_indices = torch.tensor(mapping).chunk(2)[rank]
+        metadata.pcp_live_local_rows = torch.tensor(metadata.pcp_local_output_indices.numel())
         global_hidden = torch.tensor([[value, 0] for value in values], dtype=torch.float32)
         gathered = global_hidden[mapping]
         layer.pcp_group = SimpleNamespace(all_gather=Mock(return_value=gathered))

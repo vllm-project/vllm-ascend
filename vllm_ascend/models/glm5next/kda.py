@@ -45,7 +45,8 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.recurrent_pcp import (
     PCPGLMMetadataBuilderMixin,
-    finish_recurrent_pcp_output,
+    finish_recurrent_pcp_projection,
+    gather_fixed_recurrent_pcp_tokens,
     gather_recurrent_pcp_tokens,
 )
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
@@ -366,12 +367,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # request order. Every rank must advance its KDA state, including
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
-            restore_idx = attn_metadata.pcp_restore_idx
-            restore_mask = attn_metadata.pcp_restore_mask
             if forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE:
-                restore_idx = restore_idx[: attn_metadata.pcp_num_restored_tokens]
-                restore_mask = None
-            hidden_states = gather_recurrent_pcp_tokens(hidden_states, self.pcp_group, restore_idx, restore_mask)
+                context = attn_metadata.pcp_context
+                restore_idx = context.hidden_restore_idx[: context.global_batch.num_tokens]
+                hidden_states = gather_recurrent_pcp_tokens(hidden_states, self.pcp_group, restore_idx)
+            else:
+                hidden_states = gather_fixed_recurrent_pcp_tokens(
+                    hidden_states, self.pcp_group, attn_metadata.pcp_fixed_hidden_restore_idx
+                )
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -431,10 +434,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             output = self.o_proj(core_attn_out, pcp_output_indices=output_indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-            if self.projection_tp is not None and not gather_pcp_tokens:
-                output = output[:local_num_tokens]
-        local_output = finish_recurrent_pcp_output(
-            output, attn_metadata, select_rows=gather_pcp_tokens and not reduce_scatter, out=output_buffer
+        local_output = finish_recurrent_pcp_projection(
+            output,
+            attn_metadata,
+            local_num_tokens,
+            select_rows=gather_pcp_tokens and not reduce_scatter,
+            out=output_buffer,
         )
         return local_output if output_buffer is None else None
 

@@ -140,9 +140,8 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     indices = torch.tensor([0, 2, 1, 0])
     metadata = SimpleNamespace(
         pcp_needs_token_gather=True,
-        pcp_restore_idx=torch.tensor([0, 2, 1, 0]),
-        pcp_restore_mask=torch.tensor([True, True, True, False]),
-        pcp_local_mask=torch.tensor([True, True]),
+        pcp_fixed_hidden_restore_idx=torch.tensor([0, 2, 1, -1]),
+        pcp_live_local_rows=torch.tensor(2),
         pcp_output_indices=indices,
     )
     forward_context = SimpleNamespace(attn_metadata={model.prefix: metadata}, no_compile_layers={model.prefix: model})

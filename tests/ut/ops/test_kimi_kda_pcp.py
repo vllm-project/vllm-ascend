@@ -242,11 +242,7 @@ def make_builder(builder_cls=KimiKDAHostMetadataBuilder, *, shard_decode=False):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
     builder._is_pcp_decode_sharded = shard_decode
-    builder._pcp_gather_indices = torch.empty(16, dtype=torch.long)
-    builder._pcp_restore_idx = torch.empty(16, dtype=torch.long)
-    builder._pcp_restore_mask = torch.empty(16, dtype=torch.bool)
-    builder._pcp_local_idx = torch.empty(8, dtype=torch.long)
-    builder._pcp_local_mask = torch.empty(8, dtype=torch.bool)
+    builder._init_pcp_buffers(8, torch.device("cpu"))
     return builder
 
 
@@ -287,13 +283,14 @@ def test_pcp_causal_order_decode_sharding_and_padding(
     context = make_packed_context(restore, mapping, local_tokens, prefills)
     local_mapping = context.padded_gather_idx.chunk(2)[rank]
     context = replace(context, local_token_indices=local_mapping[local_input[:, 0] >= 0])
-    metadata = builder._attach_pcp(SimpleNamespace(), context)
     group = SimpleNamespace(
         rank_in_group=rank,
         all_gather=Mock(return_value=gathered),
         all_reduce=Mock(side_effect=lambda rows: rows),
         reduce_scatter=Mock(side_effect=lambda rows, dim: rows.chunk(2, dim=dim)[rank]),
     )
+    with patch.object(recurrent_pcp, "get_pcp_group", return_value=group):
+        metadata = builder._attach_pcp(SimpleNamespace(), context)
     positions = torch.arange(local_tokens)
 
     def project(hidden, passed_positions):
@@ -324,16 +321,24 @@ def test_pcp_causal_order_decode_sharding_and_padding(
 def test_pcp_metadata_refresh_preserves_captured_addresses(monkeypatch):
     monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = make_builder(shard_decode=True)
-    capture = make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False])
-    runtime = make_packed_context([2, 0, 0], [2, 0, 1, 0], 2, [False])
+    shared_restore = torch.empty(4, dtype=torch.long)
+    capture = replace(
+        make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False]),
+        _fixed_restore_buffer=lambda count: shared_restore[:count],
+    )
+    runtime = replace(
+        make_packed_context([2, 0, 1], [2, 0, 1, 0], 2, [False]),
+        local_token_indices=torch.tensor([2]),
+        _fixed_restore_buffer=capture._fixed_restore_buffer,
+    )
     first = builder._attach_pcp(SimpleNamespace(), capture)
     replay = builder._attach_pcp(SimpleNamespace(), runtime)
     assert first.pcp_output_indices.data_ptr() == replay.pcp_output_indices.data_ptr()
     assert replay.pcp_output_indices.tolist() == [2, 0, 1, 0]
-    assert first.pcp_restore_idx.data_ptr() == replay.pcp_restore_idx.data_ptr()
-    assert first.pcp_restore_mask.data_ptr() == replay.pcp_restore_mask.data_ptr()
-    assert replay.pcp_restore_idx.tolist() == [2, 0, 0, 0]
-    assert replay.pcp_restore_mask.tolist() == [True, True, True, False]
+    assert first.pcp_fixed_hidden_restore_idx.data_ptr() == replay.pcp_fixed_hidden_restore_idx.data_ptr()
+    assert replay.pcp_fixed_hidden_restore_idx.tolist() == [2, 0, 1, -1]
+    assert first.pcp_live_local_rows.data_ptr() == replay.pcp_live_local_rows.data_ptr()
+    assert replay.pcp_live_local_rows.item() == 1
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
@@ -365,9 +370,11 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
         else:
             result = builder.build(common_prefix_len=0, common_attn_metadata=common)
     assert result.pcp_needs_token_gather
-    assert result.pcp_restore_idx.tolist() == [0, 2, 1, 0]
-    assert result.pcp_restore_mask.tolist() == [True, True, True, False]
+    assert result.pcp_fixed_hidden_restore_idx.tolist() == [0, 2, 1, -1]
     assert result.pcp_output_indices.tolist() == [0, 2, 1, 0]
+    assert result.pcp_local_output_indices.data_ptr() == result.pcp_output_indices.data_ptr()
+    for buffer in ("_pcp_restore_idx", "_pcp_restore_mask", "_pcp_local_idx", "_pcp_local_mask"):
+        assert not hasattr(builder, buffer)
 
 
 def test_pcp_fake_ops_keep_shapes_traceable():

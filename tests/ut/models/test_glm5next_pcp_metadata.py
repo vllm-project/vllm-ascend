@@ -23,11 +23,7 @@ def _make_permutation_builder(builder_cls=PCPGLMMetadataBuilderMixin):
     builder = builder_cls.__new__(builder_cls)
     builder.pcp_size = 2
     builder._is_pcp_decode_sharded = True
-    builder._pcp_gather_indices = torch.empty(16, dtype=torch.int64)
-    builder._pcp_restore_idx = torch.empty(16, dtype=torch.long)
-    builder._pcp_restore_mask = torch.empty(16, dtype=torch.bool)
-    builder._pcp_local_idx = torch.empty(8, dtype=torch.long)
-    builder._pcp_local_mask = torch.empty(8, dtype=torch.bool)
+    builder._init_pcp_buffers(8, torch.device("cpu"))
     return builder
 
 
@@ -68,7 +64,7 @@ def test_glm_metadata_refreshes_capture_indices_without_mutating_pcp(
     )
     live = builder._attach_pcp(SimpleNamespace(pcp_context=live_context), live_context)
     assert live.pcp_output_indices.data_ptr() == indices.data_ptr()
-    assert live.pcp_restore_idx.data_ptr() == captured.pcp_restore_idx.data_ptr()
+    assert live.pcp_context.hidden_restore_idx is live_context.hidden_restore_idx
     assert indices.data_ptr() != source.data_ptr()
     torch.testing.assert_close(indices, source)
     assert live_context.padded_gather_idx is source
@@ -94,7 +90,6 @@ def test_glm_metadata_rejects_invalid_permutations(invalid, monkeypatch):
 def test_local_selection_builder_does_not_stage_packed_output(monkeypatch):
     monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = _make_permutation_builder(PCPRecurrentMetadataBuilderMixin)
-    del builder._pcp_gather_indices
     context = replace(_make_permutation_context(2, 4), padded_gather_idx=torch.tensor([0, 2, 1]))
     metadata = builder._attach_pcp(SimpleNamespace(), context)
     assert metadata.pcp_local_idx.tolist() == [0, 1]
@@ -123,7 +118,8 @@ def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls, monke
     assert context.padded_gather_idx is None
 
 
-def test_replicated_decode_skips_permutation_until_prefill():
+def test_replicated_decode_skips_permutation_until_prefill(monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = _make_permutation_builder()
     builder._is_pcp_decode_sharded = False
     builder._pcp_gather_indices.fill_(-1)
@@ -155,7 +151,12 @@ def test_replicated_decode_skips_permutation_until_prefill():
 
 @pytest.mark.parametrize(
     ("mode", "shard_decode", "expected_capture_size"),
-    [(CUDAGraphMode.PIECEWISE, True, 4), (CUDAGraphMode.FULL, False, 4), (CUDAGraphMode.FULL, True, 8)],
+    [
+        (CUDAGraphMode.NONE, True, 4),
+        (CUDAGraphMode.PIECEWISE, True, 4),
+        (CUDAGraphMode.FULL, False, 4),
+        (CUDAGraphMode.FULL, True, 8),
+    ],
 )
 def test_pcp_builder_scales_only_sharded_full_graph_capacity(mode, shard_decode, expected_capture_size):
     parallel = SimpleNamespace(prefill_context_parallel_size=2, pcp_shard_decode_requests=shard_decode)
@@ -171,6 +172,8 @@ def test_pcp_builder_scales_only_sharded_full_graph_capacity(mode, shard_decode,
         builder = Glm5NextGDNHostMetadataBuilder(None, [], config, torch.device("cpu"))
 
     assert builder.decode_cudagraph_max_bs == expected_capture_size
+    assert builder._uses_fixed_restore == (mode != CUDAGraphMode.NONE)
+    assert not hasattr(builder, "_pcp_restore_idx")
     assert builder._pcp_gather_indices.numel() == 2 * max(6, expected_capture_size)
     assert config.compilation_config is graph
     assert graph.max_cudagraph_capture_size == 4
@@ -193,7 +196,7 @@ def test_shared_reorder_masks_fixed_input_and_local_padding(monkeypatch):
 
     masked_tokens = recurrent_pcp.pcp_gather_tokens(rank_input, 2, "kda")
     torch.testing.assert_close(masked_tokens, torch.tensor([[10.0], [20.0], [30.0], [0.0]]))
-    local = recurrent_pcp.finish_recurrent_pcp_output(masked_tokens, masked, select_rows=True)
+    local = recurrent_pcp.finish_recurrent_pcp_projection(masked_tokens, masked, 2, select_rows=True)
     torch.testing.assert_close(local, torch.tensor([[20.0], [0.0]]))
 
 

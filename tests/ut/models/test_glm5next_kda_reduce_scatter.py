@@ -57,7 +57,9 @@ def test_pcp_projection_metadata_matches_explicit_glm_mapping(rank, use_mapping,
     local_indices = mapping.chunk(2)[rank]
     local_mask = torch.tensor([True, rank == 0])
     metadata = SimpleNamespace(
-        pcp_output_indices=mapping if use_mapping else None, pcp_local_idx=local_indices, pcp_local_mask=local_mask
+        pcp_output_indices=mapping if use_mapping else None,
+        pcp_local_output_indices=local_indices,
+        pcp_live_local_rows=local_mask.sum(),
     )
     forward_context = SimpleNamespace(attn_metadata={"kda": metadata})
     layer = HeadParallelRowLinear.__new__(HeadParallelRowLinear)

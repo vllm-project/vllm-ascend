@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -78,18 +79,19 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         if self._packed_output and self.pcp_size <= 1:
             return
         capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, self.decode_cudagraph_max_bs)
+        self._init_pcp_buffers(capacity, device)
+
+    def _init_pcp_buffers(self, capacity: int, device: torch.device) -> None:
         self._pcp_restore_idx = torch.zeros(capacity * self.pcp_size, dtype=torch.long, device=device)
         self._pcp_restore_mask = torch.zeros(capacity * self.pcp_size, dtype=torch.bool, device=device)
         self._pcp_local_idx = torch.zeros(capacity, dtype=torch.long, device=device)
         self._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool, device=device)
-        if self._packed_output and self.pcp_size > 1:
-            self._pcp_gather_indices = torch.empty(capacity * self.pcp_size, dtype=torch.long, device=device)
 
     def _attach_pcp(self, metadata, context: "AscendPCPAttentionContext | None"):
-        if context is None or (self._packed_output and self.pcp_size <= 1):
+        if context is None:
             return metadata
         local_tokens = context.local_num_tokens
-        if local_tokens is None or (self._packed_output and local_tokens <= 0):
+        if local_tokens is None:
             raise ValueError("Recurrent PCP metadata requires a positive padded local token count")
         global_actual_tokens = context.global_batch.num_tokens
         local_mask = self._pcp_local_mask[:local_tokens]
@@ -98,57 +100,22 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             # Capture/idle batches bypass partition_batch. Decode-sharded
             # dummies own disjoint requests; replicated dummies share them.
             start = get_pcp_group().rank_in_group * local_tokens if global_actual_tokens > local_tokens else 0
-            count = local_tokens
-            if self._packed_output:
-                count = min(count, max(0, global_actual_tokens - start))
-            indices = torch.arange(start, start + count, device=self._pcp_local_idx.device)
+            indices = torch.arange(start, start + local_tokens, device=self._pcp_local_idx.device)
         metadata.pcp_local_idx = _stage_pcp_indices(self._pcp_local_idx, local_tokens, indices)
         local_mask.zero_()
         local_mask[: indices.numel()].fill_(True)
         metadata.pcp_local_mask = local_mask
         metadata.pcp_needs_token_gather = needs_pcp_token_gather(context, self._is_pcp_decode_sharded)
-        if self._packed_output:
-            metadata.pcp_output_indices = None
-        if self._skip_replicated_decode_gather and not metadata.pcp_needs_token_gather:
+        if not metadata.pcp_needs_token_gather:
             return metadata
 
         gather_rows = local_tokens * self.pcp_size
         restore = context.hidden_restore_idx[:global_actual_tokens]
-        metadata.pcp_num_restored_tokens = restore.numel()
         metadata.pcp_restore_idx = _stage_pcp_indices(self._pcp_restore_idx, gather_rows, restore)
         metadata.pcp_restore_mask = self._pcp_restore_mask[:gather_rows]
         metadata.pcp_restore_mask.zero_()
         metadata.pcp_restore_mask[: restore.numel()].fill_(True)
-        if (
-            self._packed_output
-            and metadata.pcp_needs_token_gather
-            and uses_pcp_reduce_scatter(context, self._is_pcp_decode_sharded)
-        ):
-            metadata.pcp_output_indices = self._stage_packed_pcp_indices(context, gather_rows)
         return metadata
-
-    def _stage_packed_pcp_indices(self, context: "AscendPCPAttentionContext", count: int) -> torch.Tensor:
-        buffer = self._pcp_gather_indices
-        source = context.padded_gather_idx
-        if source is not None:
-            if source.numel() != count:
-                raise ValueError("Recurrent PCP packed permutation does not match the padded local token count")
-            indices = _stage_pcp_indices(buffer, count, source)
-        elif context.global_batch.is_dummy:
-            global_tokens = context.global_batch.num_tokens_after_padding
-            if count > buffer.numel() or global_tokens <= 0:
-                raise ValueError("Invalid recurrent PCP dummy packed permutation capacity")
-            indices = buffer[:count]
-            torch.arange(count, device=indices.device, out=indices)
-            if global_tokens == context.local_num_tokens:
-                # Nonuniform profiling and replicated decode share one global view.
-                indices.remainder_(global_tokens)
-            else:
-                # Sharded capture has disjoint rank segments, with capped global padding.
-                indices.masked_fill_(indices >= global_tokens, 0)
-        else:
-            raise ValueError("Recurrent PCP runtime metadata requires a packed token layout")
-        return indices
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
         metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
@@ -159,10 +126,86 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
 
 
 class PCPProjectionMetadataBuilderMixin(PCPRecurrentMetadataBuilderMixin):
-    """Prepare packed PCP output for layers with a head-sharded projection."""
+    """Use runner restore indices and stage the packed output layout for head-sharded layers."""
 
     _packed_output = True
     _skip_replicated_decode_gather = False
+    _uses_fixed_restore = True
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._uses_fixed_restore = (
+            not self._skip_replicated_decode_gather
+            or vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        )
+
+    def _init_pcp_buffers(self, capacity: int, device: torch.device) -> None:
+        self._pcp_gather_indices = torch.empty(capacity * self.pcp_size, dtype=torch.long, device=device)
+        self._pcp_live_local_rows = torch.empty((), dtype=torch.long, device=device)
+
+    def _attach_pcp(self, metadata, context: "AscendPCPAttentionContext | None"):
+        if context is None or self.pcp_size <= 1:
+            return metadata
+        local_tokens = context.local_num_tokens
+        if local_tokens is None or local_tokens <= 0:
+            raise ValueError("Recurrent PCP metadata requires a positive padded local token count")
+        rank = get_pcp_group().rank_in_group
+        start = rank * local_tokens
+        if context.local_token_indices is not None:
+            live_local_rows = context.local_token_indices.numel()
+            if live_local_rows > local_tokens:
+                raise ValueError("Recurrent PCP local token layout exceeds the padded local token count")
+        else:
+            global_tokens = context.global_batch.num_tokens
+            offset = start if global_tokens > local_tokens else 0
+            live_local_rows = min(local_tokens, max(0, global_tokens - offset))
+        self._pcp_live_local_rows.fill_(live_local_rows)
+        metadata.pcp_live_local_rows = self._pcp_live_local_rows
+        metadata.pcp_context = context
+        metadata.pcp_output_indices = None
+        metadata.pcp_local_output_indices = None
+        gather_tokens = needs_pcp_token_gather(context, self._is_pcp_decode_sharded)
+        metadata.pcp_needs_token_gather = gather_tokens
+        count = local_tokens * self.pcp_size
+        if self._uses_fixed_restore and (gather_tokens or not self._skip_replicated_decode_gather):
+            metadata.pcp_fixed_hidden_restore_idx = context.fixed_hidden_restore_idx(count)
+        if gather_tokens:
+            rank_rows = slice(start, start + local_tokens)
+            if uses_pcp_reduce_scatter(context, self._is_pcp_decode_sharded):
+                indices = self._stage_packed_pcp_indices(context, count)
+                metadata.pcp_output_indices = indices
+                metadata.pcp_local_output_indices = indices[rank_rows]
+            else:
+                metadata.pcp_local_output_indices = self._stage_packed_pcp_indices(context, count, rank_rows)
+        return metadata
+
+    def _stage_packed_pcp_indices(
+        self, context: "AscendPCPAttentionContext", count: int, rows: slice | None = None
+    ) -> torch.Tensor:
+        rows = slice(None) if rows is None else rows
+        buffer = self._pcp_gather_indices
+        if count > buffer.numel():
+            raise ValueError("Recurrent PCP packed permutation exceeds the input capacity")
+        indices = buffer[:count]
+        source = context.padded_gather_idx
+        if source is not None:
+            if source.numel() != count:
+                raise ValueError("Recurrent PCP packed permutation does not match the padded local token count")
+            indices[rows].copy_(source[rows])
+        elif context.global_batch.is_dummy:
+            global_tokens = context.global_batch.num_tokens_after_padding
+            if global_tokens <= 0:
+                raise ValueError("Invalid recurrent PCP dummy packed permutation capacity")
+            torch.arange(count, device=indices.device, out=indices)
+            if global_tokens == context.local_num_tokens:
+                # Nonuniform profiling and replicated decode share one global view.
+                indices.remainder_(global_tokens)
+            else:
+                # Sharded capture has disjoint rank segments, with capped global padding.
+                indices.masked_fill_(indices >= global_tokens, 0)
+        else:
+            raise ValueError("Recurrent PCP runtime metadata requires a packed token layout")
+        return indices[rows]
 
 
 class PCPGLMMetadataBuilderMixin(PCPProjectionMetadataBuilderMixin):
@@ -219,12 +262,20 @@ def gather_recurrent_pcp_tokens(
     return select_recurrent_pcp_tokens(gathered, restore_indices, valid_mask)
 
 
+def gather_fixed_recurrent_pcp_tokens(hidden_states: torch.Tensor, pcp_group, indices: torch.Tensor) -> torch.Tensor:
+    return gather_recurrent_pcp_tokens(hidden_states, pcp_group, indices.clamp_min(0), indices >= 0)
+
+
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
     """All-gather token rows and restore request order at the padded extent."""
     metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
+    group = get_pcp_group()
+    fixed_indices = getattr(metadata, "pcp_fixed_hidden_restore_idx", None)
+    if fixed_indices is not None:
+        return gather_fixed_recurrent_pcp_tokens(hidden_states, group, fixed_indices)
     return gather_recurrent_pcp_tokens(
         hidden_states,
-        get_pcp_group(),
+        group,
         metadata.pcp_restore_idx if metadata is not None else None,
         metadata.pcp_restore_mask if metadata is not None else None,
     )
@@ -242,6 +293,32 @@ def reduce_recurrent_pcp_projection(
     return pcp_group.all_reduce(partial)
 
 
+def finish_recurrent_pcp_projection(
+    output: torch.Tensor,
+    metadata,
+    local_tokens: int,
+    *,
+    select_rows: bool,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Use the rank's packed segment and clear padding using the staged row count."""
+    indices = getattr(metadata, "pcp_local_output_indices", None)
+    if select_rows and indices is not None:
+        output = torch.index_select(output, 0, indices, out=out)
+    else:
+        output = output[:local_tokens]
+        if out is not None:
+            out.copy_(output)
+            output = out
+    live_rows = getattr(metadata, "pcp_live_local_rows", None)
+    if live_rows is not None:
+        padding = torch.arange(local_tokens, device=output.device) >= live_rows
+        if out is None:
+            return output.masked_fill(padding[:, None], 0)
+        output.masked_fill_(padding[:, None], 0)
+    return output
+
+
 @eager_break_during_capture
 def recurrent_pcp_reduce_output(partial: torch.Tensor, output: torch.Tensor, reduce_tp: bool, layer_name: str) -> None:
     """Reduce head partials and write the current rank's padded token rows."""
@@ -250,9 +327,10 @@ def recurrent_pcp_reduce_output(partial: torch.Tensor, output: torch.Tensor, red
     reduced = reduce_recurrent_pcp_projection(partial, get_pcp_group(), indices)
     if reduce_tp:
         reduced = get_tp_group().all_reduce(reduced)
-    finish_recurrent_pcp_output(
-        reduced if metadata is not None else reduced[: output.shape[0]],
+    finish_recurrent_pcp_projection(
+        reduced,
         metadata,
+        output.shape[0],
         select_rows=metadata is not None and indices is None,
         out=output,
     )
