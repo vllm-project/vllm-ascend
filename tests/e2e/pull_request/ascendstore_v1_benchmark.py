@@ -148,19 +148,24 @@ def run_benchmark(server: RemoteOpenAIServer, tokenizer: TokenizerLike, samples:
 
 
 def reset_local_prefix_cache(server: RemoteOpenAIServer) -> dict[str, float | int]:
-    """Record the complete local-only reset, including bounded retries, outside serving benchmark timing."""
+    return reset_prefix_cache(server, external=False)
+
+
+def reset_prefix_cache(server: RemoteOpenAIServer, *, external: bool) -> dict[str, float | int]:
     start = time.perf_counter()
     attempts = 0
     while time.perf_counter() - start < CONTROL_TIMEOUT_SECONDS:
         response = requests.post(
-            server.url_for("reset_prefix_cache"), params={"reset_external": "false"}, timeout=HTTP_TIMEOUT_SECONDS
+            server.url_for("reset_prefix_cache"),
+            params={"reset_external": str(external).lower()},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         attempts += 1
         if response.json().get("success") is True:
             return {"duration_ms": (time.perf_counter() - start) * 1000, "attempts": attempts}
         time.sleep(POLL_INTERVAL_SECONDS)
-    raise AssertionError("Local prefix reset did not succeed after waiting for requests and retained Store blocks")
+    raise AssertionError("Prefix reset did not succeed after waiting for requests and retained Store blocks")
 
 
 def _read_serving_counters(server: RemoteOpenAIServer) -> tuple[dict[str, float], float]:
@@ -309,7 +314,7 @@ def run_byte_accuracy(producer, consumer, tokenizer, directory: Path, observatio
         call_worker_rpc(consumer, "stop_ascendstore_byte_accuracy", consumer_tp)
 
 
-def compare_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
+def compare_runs(runs: list[dict[str, Any]], candidate_name: str = "v1") -> dict[str, Any]:
     comparisons = {}
     for phase in ("cold_store", "external_load"):
         observations = {
@@ -319,9 +324,9 @@ def compare_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 if run["implementation"] == implementation
                 for row in run["measurements"]
             ]
-            for implementation, _ in CONNECTORS
+            for implementation in ("production", candidate_name)
         }
-        production, candidate = observations["production"], observations["v1"]
+        production, candidate = observations["production"], observations[candidate_name]
         comparison: dict[str, Any] = {"rounds_per_implementation": len(production), "text_comparisons": []}
         for expected, actual in zip(production, candidate, strict=True):
             differences = [
@@ -334,7 +339,7 @@ def compare_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
             comparison["text_comparisons"].append(
                 {
                     "production_run": expected[0],
-                    "v1_run": actual[0],
+                    f"{candidate_name}_run": actual[0],
                     "round_in_run": expected[1],
                     "generated_texts_equal": not differences,
                     "different_request_indices": differences,
@@ -345,9 +350,13 @@ def compare_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
             for implementation, rounds in observations.items():
                 values = [row[2][metric] for row in rounds]
                 summaries[implementation] = {"median": median(values), "min": min(values), "max": max(values)}
-            reference, actual = summaries["production"]["median"], summaries["v1"]["median"]
+            reference, actual = summaries["production"]["median"], summaries[candidate_name]["median"]
             ratio = actual / reference if reference > 0 else None
             improvement = None if ratio is None else 100 * (ratio - 1 if metric.endswith("throughput") else 1 - ratio)
-            comparison[metric] = {**summaries, "v1_over_production": ratio, "improvement_percent": improvement}
+            comparison[metric] = {
+                **summaries,
+                f"{candidate_name}_over_production": ratio,
+                "improvement_percent": improvement,
+            }
         comparisons[phase] = comparison
     return comparisons
