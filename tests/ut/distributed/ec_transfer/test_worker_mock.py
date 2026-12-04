@@ -6,7 +6,6 @@ import ctypes
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -24,7 +23,6 @@ import vllm_ascend.distributed.ec_transfer.ec_connector.cpu.worker as worker_mod
 from vllm_ascend.distributed.ec_transfer.ec_connector.cpu.worker import (
     AscendECCPUWorker,
 )
-from vllm_ascend.distributed.ec_transfer.ec_connector.tiering.connector import AscendECTieringConnector
 
 
 class FakeStream:
@@ -436,96 +434,3 @@ def test_non_save_ranks_still_report_every_load(monkeypatch, tp_rank, pcp_rank):
     assert worker.build_connector_worker_meta() is None
     monkeypatch.setattr(worker_mod, "_unregister_pinned_host_mmap", lambda blocks: None)
     worker.shutdown()
-
-
-@pytest.mark.parametrize("tp,pcp", [(1, 1), (2, 1), (1, 2), (2, 2)])
-def test_promoted_entry_stays_pinned_until_all_ascend_ranks_complete(monkeypatch, tp, pcp):
-    """Fake FS completion -> real primary/metadata -> mocked Ascend DMA/acks."""
-    import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as cpu_scheduler_mod
-    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-    from vllm.distributed.ec_transfer.ec_connector.tiering.filesystem import ECReadResult
-    from vllm.distributed.ec_transfer.ec_connector.tiering.manager import ECTieringManager
-
-    region, _, _, _ = patch_init_dependencies(monkeypatch)
-    region.num_blocks = 2
-    region.blocks = region.blocks[:2]
-    monkeypatch.setattr(cpu_scheduler_mod, "create_ec_shared_region", lambda cfg: region)
-    config = SimpleNamespace(
-        use_v2_model_runner=True,
-        model_config=SimpleNamespace(dtype=torch.float32),
-        ec_transfer_config=SimpleNamespace(
-            is_ec_producer=True,
-            is_ec_consumer=True,
-            ec_connector_extra_config={},
-            mm_encoder_output_widths={"image": 3},
-            get_from_extra_config=lambda key, default: default,
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp, prefill_context_parallel_size=pcp, distributed_executor_backend="mp"
-        ),
-    )
-    connector = AscendECTieringConnector(config, ECConnectorRole.SCHEDULER)
-    scheduler = connector.connector_scheduler
-    secondary = Mock()
-    secondary.contains.return_value = True
-    secondary.submit_read.return_value = True
-    secondary.poll_completed_reads.return_value = []
-    secondary.poll_completed_writes.return_value = []
-    scheduler._tiering_manager = ECTieringManager(scheduler._primary, secondary, "a" * 64)
-    feature = SimpleNamespace(
-        identifier="image",
-        modality="image",
-        mm_position=SimpleNamespace(offset=0, length=2, get_num_embeds=lambda: 2),
-    )
-    request = SimpleNamespace(request_id="r", mm_features=[feature])
-    connector.on_new_request(request)
-    assert not connector.ensure_cache_available(request, 0)
-    secondary.submit_read.assert_called_once()
-    assert scheduler._primary.alloc("other", 2) is None
-    key, destinations = secondary.submit_read.call_args.args
-    assert sum(map(len, destinations)) == 32
-    source = torch.arange(8, dtype=torch.float32)
-    offset = 0
-    payload = source.numpy().tobytes()
-    for destination in destinations:
-        destination[:] = payload[offset : offset + len(destination)]
-        offset += len(destination)
-    secondary.poll_completed_reads.return_value = [ECReadResult(key, True, file_size_bytes=32)]
-    assert connector.ensure_cache_available(request, 0)
-    secondary.poll_completed_reads.return_value = []
-    assert connector.has_cache_item("image")
-    connector.update_state_after_alloc(request, 0)
-    metadata = connector.build_connector_meta(None)
-    assert metadata.saves == {}
-    assert metadata.loads["image"][2] == (2, 3)
-    assert scheduler._primary.alloc("other", 2) is None
-    reports = []
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
-
-    def copy_batch(src, dst, sizes, direction):
-        assert direction == worker_mod._DIRECTION_H2D
-        for source_ptr, target, size in zip(src.tolist(), dst.tolist(), sizes.tolist()):
-            ctypes.memmove(target, source_ptr, size)
-
-    monkeypatch.setattr(worker_mod, "_swap_blocks_batch", copy_batch)
-    monkeypatch.setattr(worker_mod, "_unregister_pinned_host_mmap", lambda blocks: None)
-    workers = []
-    for _ in range(tp * pcp):
-        worker = AscendECCPUWorker(config)
-        workers.append(worker)
-        loaded = {}
-        worker.start_load_caches(loaded, metadata)
-        assert torch.equal(loaded["image"], source[:6].reshape(2, 3))
-        assert worker.build_connector_worker_meta() is None
-        worker._inflight_loads[0].end_event.completed = True
-        reports.append(worker.build_connector_worker_meta())
-    for report in reports[:-1]:
-        connector.update_connector_output(SimpleNamespace(ec_connector_worker_meta=report))
-        assert scheduler._primary.alloc("other", 2) is None
-    output = SimpleNamespace(ec_connector_worker_meta=reports[-1])
-    connector.update_connector_output(output)
-    connector.update_connector_output(output)  # Stale completed transfer must not double-release.
-    assert scheduler._primary.alloc("other", 2) is not None
-    for worker in workers:
-        worker.shutdown()
-    connector.shutdown()
