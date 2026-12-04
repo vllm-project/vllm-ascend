@@ -473,7 +473,7 @@ def _patched_forward(
 _ORIGINAL_DECODER_FORWARD = DeepseekV2DecoderLayer.forward
 
 
-def _supports_dense_norm_quant(layer, hidden_states):
+def _supports_dense_norm_quant(layer):
     """Select the decoder path before running attention or mutating residuals."""
     if not isinstance(layer.mlp, DeepseekV2MLP):
         return False
@@ -482,7 +482,6 @@ def _supports_dense_norm_quant(layer, hidden_states):
     return (
         type(projection) in (MergedColumnParallelLinear, AscendMergedColumnParallelLinear)
         and type(adapter) is AscendLinearMethod
-        and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and isinstance(layer.post_attention_layernorm, AscendRMSNorm)
     )
 
@@ -492,7 +491,7 @@ def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, l
     # Restrict the model-level override to the observed dense W8A8 path. Other
     # layers, sequence-parallel boundaries and unsupported consumers retain
     # upstream's complete forward, including its FP16 overflow handling.
-    if not _supports_dense_norm_quant(self, hidden_states):
+    if not _supports_dense_norm_quant(self):
         return _ORIGINAL_DECODER_FORWARD(self, positions, hidden_states, residual, llama_4_scaling)
 
     # Keep this forward aligned with DeepseekV2DecoderLayer.forward. Only the
