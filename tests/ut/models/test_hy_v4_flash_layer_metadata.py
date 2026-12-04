@@ -43,14 +43,44 @@ def test_explicit_metadata_ignores_dictionary_order(layer_context, first):
     assert attention.get_flash_attention_metadata("unrelated.attn") is None
 
 
-def test_native_decode_dispatch_uses_own_layer(layer_context):
+@pytest.mark.parametrize("own_decode", [True, False])
+def test_native_gate_dispatch_uses_own_layer(layer_context, monkeypatch, own_decode):
+    _, own, other = layer_context
+    own.prefill_reqs = (not own_decode,)
+    other.prefill_reqs = (own_decode,)
+    own.decode_seq_lens = torch.tensor([2])
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "layers.8.attn"
-    layer.native_decode_attention = True
-    layer._forward_native_decode = Mock(return_value="decode")
-    layer._forward_existing = Mock(side_effect=AssertionError("wrong layer selected Prefill"))
-    assert layer(torch.empty(2), torch.empty(2, 4)) == "decode"
+    layer.native_decode_attention = layer.fuse_attn_output_gate = True
+    layer.use_cann_prefill = layer.overlap_attn_output_gate = layer.sequence_parallel_output = False
+    layer.local_heads = 1
+    layer.latent_dim = layer.nope_dim = layer.rope_dim = layer.v_dim = 2
+    layer.post_proj_norm = None
+    layer._project_query = lambda h: (h, h)
+    layer.kv_a_proj_with_mqa = lambda h: (h,)
+    layer.kv_a_layernorm = lambda x: x
+    layer._rotate_qk = lambda pos, q, k: (q, k)
+    layer._forward_paged = lambda *args, **kwargs: torch.ones_like(args[-1])
+    layer._can_fuse_output_gate = lambda out: True
+    gate = torch.zeros(2, 2)
+    layer._project_output_gate = lambda h, fuse: gate
+    layer.o_proj = lambda x: (x,)
+    quantize = Mock(return_value=(torch.ones(2, 2), torch.ones(2, 1)))
+    layer.ops = SimpleNamespace(gate_dynamic_mx_quant=quantize)
+    cast = Mock(side_effect=lambda x, fmt: x)
+    monkeypatch.setattr(attention.torch_npu, "npu_format_cast", cast)
+    monkeypatch.setattr(attention.torch_npu, "get_npu_format", lambda g: -1)
+
+    result = layer(torch.arange(2), torch.ones(2, 4))
+    if own_decode:
+        cast.assert_called_once_with(gate, attention.ACL_FORMAT_ND)
+        quantize.assert_called_once()
+        assert isinstance(result, attention.PreparedLinearInput)
+    else:
+        cast.assert_not_called()
+        quantize.assert_not_called()
+        torch.testing.assert_close(result, gate.sigmoid())
 
 
 def test_native_context_receives_own_cache_group_metadata(layer_context, monkeypatch):

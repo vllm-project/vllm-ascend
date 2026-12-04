@@ -187,7 +187,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return [legacy_group_view(group) for group in native]
 
         if specs and all(is_hy4_packed_cache(s) for s in specs.values()):
-            groups = group_hy4_packed_cache(specs)
+            groups = group_hy4_packed_cache(configs)
             transfer = vllm_config.kv_transfer_config
             if (
                 transfer is not None
@@ -196,7 +196,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 and len(specs) == vllm_config.model_config.hf_text_config.num_hidden_layers
             ):
                 vllm_config.cache_config.hy4_kv_transfer_layout = hy4_transfer_layout(groups)
-        elif is_step5_kv_cache_spec(specs):
+            return groups
+        if is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
         elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, specs, layer_configs=configs)

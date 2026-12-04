@@ -10,7 +10,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash.reference import FP8_MAX, INDEX_DIM, sparse_candidates
 
-from .cache import copy_paged_cache_lanes, supports_paged_cache_copy
+from .cache import cache_slots, copy_paged_cache_lanes, supports_paged_cache_copy
 
 
 @triton.jit(do_not_specialize=["First", "Past", "Current", "Rows", "Destination", "HistoryIndex"])
@@ -124,8 +124,7 @@ def _pool_key_addresses(cache, block_table, groups, live, block_size, ratio):
     lanes_per_row = INDEX_DIM // ratio
     lane = torch.arange(INDEX_DIM, device=cache.device)
     token = (groups * ratio).masked_fill(~live, 0)
-    block = block_table.index_select(0, token // block_size).long()
-    slot = block * block_size + token % block_size
+    slot = cache_slots(block_table, block_size, token)
     row_width = cache.shape[-1]
     row = slot[:, None] + lane[None, :] // lanes_per_row
     column = row_width - lanes_per_row + lane % lanes_per_row

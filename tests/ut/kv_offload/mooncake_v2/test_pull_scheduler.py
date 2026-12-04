@@ -688,7 +688,7 @@ def test_hy4_pp_producer_uses_full_cache_layout(monkeypatch) -> None:
         kv_transfer_config=transfer,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="hy_v4_flash"),
-            hf_text_config=SimpleNamespace(num_hidden_layers=4),
+            hf_text_config=SimpleNamespace(num_hidden_layers=6),
         ),
         parallel_config=SimpleNamespace(pipeline_parallel_size=2),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
@@ -700,11 +700,18 @@ def test_hy4_pp_producer_uses_full_cache_layout(monkeypatch) -> None:
     swa = SlidingWindowMLASpec(**spec_args, sliding_window=512)
     full_config = FullAttentionManager.layer_config(dsa)
     sliding_config = SlidingWindowManager.layer_config(swa, sliding_window=512)
-    stage_zero_specs = {"attn.0": full_config, "attn.1": sliding_config}
+    stage_zero_specs = {"attn.0": full_config, "attn.1": sliding_config, "attn.2": full_config}
     builder = AscendKVCacheConfigBuilder()
     full_groups = builder.get_kv_cache_groups(
-        config, {**stage_zero_specs, "attn.2": full_config, "attn.3": sliding_config}, resolve_dcp_interleave=False
+        config,
+        {**stage_zero_specs, "attn.3": full_config, "attn.4": sliding_config, "attn.5": full_config},
+        resolve_dcp_interleave=False,
     )
+    assert [group.layer_names for group in full_groups] == [
+        ["attn.0", "attn.2"],
+        ["attn.3", "attn.5"],
+        ["attn.1", "attn.4"],
+    ]
     stage_zero_groups = _project_kv_cache_groups_to_worker(full_groups, stage_zero_specs)
     builder.get_kv_cache_groups(config, stage_zero_specs, resolve_dcp_interleave=False)
     assert hy4_transfer_layout(stage_zero_groups) != hy4_transfer_layout(full_groups)
