@@ -9,15 +9,15 @@
  */
 
 /*!
- * \file rms_norm_dynamic_quant_def.cpp
+ * \file vllm_ascend_rms_norm_dynamic_quant_def.cpp
  * \brief
  */
 #include "register/op_def_registry.h"
 
 namespace ops {
-class RmsNormDynamicQuant : public OpDef {
+class VllmAscendRmsNormDynamicQuant : public OpDef {
 public:
-    explicit RmsNormDynamicQuant(const char* name) : OpDef(name)
+    explicit VllmAscendRmsNormDynamicQuant(const char* name) : OpDef(name)
     {
         this->Input("x")
             .ParamType(REQUIRED)
@@ -81,5 +81,5 @@ public:
         this->AICore().AddConfig("ascend910_93");
     }
 };
-OP_ADD(RmsNormDynamicQuant);
+OP_ADD(VllmAscendRmsNormDynamicQuant);
 } // namespace ops

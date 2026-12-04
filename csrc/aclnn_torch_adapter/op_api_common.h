@@ -275,7 +275,7 @@ inline void *GetOpApiLibHandler(const char *libName) {
   return handler;
 }
 
-inline void *GetOpApiFuncAddr(const char *apiName)
+inline void *GetCustomOpApiFuncAddr(const char *apiName)
 {
     if (!g_custom_lib_path.empty()) {
         for (auto &it : g_custom_lib_path) {
@@ -309,6 +309,15 @@ inline void *GetOpApiFuncAddr(const char *apiName)
                 }
             }
         }
+    }
+
+    return nullptr;
+}
+
+inline void *GetOpApiFuncAddr(const char *apiName)
+{
+    if (auto *funcAddr = GetCustomOpApiFuncAddr(apiName)) {
+        return funcAddr;
     }
 
     // CANN 9.2 splits transformer ACLNN entry points out of libopapi.so.
@@ -702,11 +711,11 @@ typedef int (*InitHugeMemThreadLocal)(void *, bool);
 typedef void (*UnInitHugeMemThreadLocal)(void *, bool);
 typedef void (*ReleaseHugeMem)(void *, bool);
 
-#define EXEC_NPU_CMD(aclnn_api, ...)                                          \
+#define EXEC_NPU_CMD_WITH_RESOLVER(resolve, aclnn_api, ...)                    \
   do {                                                                        \
     static const auto getWorkspaceSizeFuncAddr =                              \
-        GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                      \
-    static const auto opApiFuncAddr = GetOpApiFuncAddr(#aclnn_api);           \
+        resolve(#aclnn_api "GetWorkspaceSize");                               \
+    static const auto opApiFuncAddr = resolve(#aclnn_api);                    \
     static const auto initMemAddr =                                           \
         GetOpApiFuncAddr("InitHugeMemThreadLocal");                           \
     static const auto unInitMemAddr =                                         \
@@ -768,5 +777,8 @@ typedef void (*ReleaseHugeMem)(void *, bool);
       unInitMemFunc(nullptr, false);                                          \
     }                                                                         \
   } while (false)
+
+#define EXEC_NPU_CMD(aclnn_api, ...) \
+  EXEC_NPU_CMD_WITH_RESOLVER(GetOpApiFuncAddr, aclnn_api, __VA_ARGS__)
 
 #endif

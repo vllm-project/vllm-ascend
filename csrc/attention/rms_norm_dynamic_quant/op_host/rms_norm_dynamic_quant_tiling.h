@@ -43,7 +43,7 @@ TILING_DATA_FIELD_DEF(float, avgFactor);
 TILING_DATA_FIELD_DEF(uint32_t, betaFlag);
 END_TILING_DATA_DEF;
 
-REGISTER_TILING_DATA_CLASS(RmsNormDynamicQuant, RmsNormDynamicQuantTilingData);
+REGISTER_TILING_DATA_CLASS(VllmAscendRmsNormDynamicQuant, RmsNormDynamicQuantTilingData);
 
 constexpr uint32_t TILING_TYPE_NORMAL = 0;
 constexpr uint32_t TILING_TYPE_SPILT = 1;

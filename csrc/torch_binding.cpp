@@ -31,6 +31,7 @@
 #include "ops.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
+#include "aclnn_torch_adapter/cann_a3_b076.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
@@ -1805,6 +1806,12 @@ void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const 
     EXEC_NPU_CMD(aclnnInplacePartialRotaryMul, x, r1, r2, it->second, partial_slice, negate_sin);
 }
 
+static void *GetOfficialRmsNormDynamicQuantApi(const char *name)
+{
+    static const auto handle = OpenCannA3B076Library("libopapi_nn.so");
+    return handle == nullptr ? nullptr : dlsym(handle, name);
+}
+
 std::tuple<at::Tensor, at::Tensor> npu_rms_norm_dynamic_quant_npu(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -1819,22 +1826,50 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_dynamic_quant_npu(
     TORCH_CHECK(epsilon > 0, "epsilon should be greater than 0.");
     TORCH_CHECK(x.dtype() == at::kHalf || x.dtype() == at::kBFloat16, "x should be FLOAT16, BFLOAT16.");
 
-    at::Tensor smooth_scale2{nullptr};
     auto options = x.options();
     at::Tensor y_out = at::empty_like(x, options.dtype(at::kChar));
-    at::Tensor y2_out = at::empty({1}, options.dtype(at::kChar));
 
     c10::SmallVector<int64_t, SIZE> scale_out_shape;
     for (size_t i = 0; i < x.sizes().size() - 1; i++) {
         scale_out_shape.push_back(x.sizes()[i]);
     }
     at::Tensor scale_out = at::empty(scale_out_shape, options.dtype(at::kFloat));
+    // The two providers export the same ACLNN name with different workspace ABIs.
+    // A prebuilt custom OPP can still register the legacy op when this extension is upgraded.
+    static const bool legacy_loaded =
+        GetCustomOpApiFuncAddr("aclnnRmsNormDynamicQuantGetWorkspaceSize") != nullptr ||
+        GetCustomOpApiFuncAddr("aclnnRmsNormDynamicQuant") != nullptr;
+    static const bool official_available =
+        GetOfficialRmsNormDynamicQuantApi("aclnnRmsNormDynamicQuantGetWorkspaceSize") != nullptr &&
+        GetOfficialRmsNormDynamicQuantApi("aclnnRmsNormDynamicQuant") != nullptr;
+    if (!legacy_loaded && official_available && IsCannA3B076() &&
+        x.dim() == 2 && x.scalar_type() == at::kBFloat16 && gamma.scalar_type() == x.scalar_type() &&
+        x.is_contiguous() && gamma.is_contiguous() && IsOpInputBaseFormat(x) && IsOpInputBaseFormat(gamma) &&
+        !smooth_scale.has_value() && !beta.has_value()) {
+        constexpr int64_t dst_type_int8 = ACL_INT8;
+        EXEC_NPU_CMD_WITH_RESOLVER(GetOfficialRmsNormDynamicQuantApi, aclnnRmsNormDynamicQuant,
+            x, gamma, smooth_scale, beta, epsilon, dst_type_int8, y_out, scale_out);
+        return std::make_tuple(y_out, scale_out);
+    }
+
+    at::Tensor smooth_scale2{nullptr};
+    at::Tensor y2_out = at::empty({1}, options.dtype(at::kChar));
     at::Tensor scale2_out = at::empty_like(scale_out);
     std::array<bool, 2>* output_mask = nullptr;
     int64_t* dst_type = nullptr;
 
-    EXEC_NPU_CMD(aclnnRmsNormDynamicQuant, x, gamma, smooth_scale, smooth_scale2, beta, epsilon, output_mask, dst_type,
-                 y_out, y2_out, scale_out, scale2_out);
+    static const bool namespaced_legacy_available =
+        GetCustomOpApiFuncAddr("aclnnVllmAscendRmsNormDynamicQuantGetWorkspaceSize") != nullptr &&
+        GetCustomOpApiFuncAddr("aclnnVllmAscendRmsNormDynamicQuant") != nullptr;
+    if (namespaced_legacy_available) {
+        EXEC_NPU_CMD_WITH_RESOLVER(GetCustomOpApiFuncAddr, aclnnVllmAscendRmsNormDynamicQuant,
+            x, gamma, smooth_scale, smooth_scale2, beta, epsilon, output_mask, dst_type,
+            y_out, y2_out, scale_out, scale2_out);
+    } else {
+        EXEC_NPU_CMD_WITH_RESOLVER(GetCustomOpApiFuncAddr, aclnnRmsNormDynamicQuant,
+            x, gamma, smooth_scale, smooth_scale2, beta, epsilon, output_mask, dst_type,
+            y_out, y2_out, scale_out, scale2_out);
+    }
 
     return std::make_tuple(y_out, scale_out);
 }

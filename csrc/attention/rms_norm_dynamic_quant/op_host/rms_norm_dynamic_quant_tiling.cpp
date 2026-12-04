@@ -532,7 +532,7 @@ bool RmsNormDynamicQuantTilingHelper::CheckInputOutputShape()
     return true;
 }
 
-IMPL_OP_OPTILING(RmsNormDynamicQuant)
+IMPL_OP_OPTILING(VllmAscendRmsNormDynamicQuant)
     .Tiling(Tiling4AddRmsNormDynamicQuant)
     .TilingParse<RmsNormDynamicQuantCompileInfo>(TilingPrepare4AddRmsNormDynamicQuant);
 
