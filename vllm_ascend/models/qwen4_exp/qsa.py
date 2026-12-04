@@ -14,6 +14,9 @@
 
 """Ascend QSA owner for Qwen3.8-Flash-Next."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
@@ -32,7 +35,7 @@ from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     get_dtype_size,
 )
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -58,6 +61,7 @@ from .topk_buffer import share_topk_buffer
 if TYPE_CHECKING:
     import vllm.models.qwen4_exp.amd.qsa_indexer as upstream_indexer
     import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
     from vllm.models.qwen4_exp.common.qsa_indexer import (
         QSAIndexerBackend,
         QSAIndexerMetadataBuilder,
@@ -81,6 +85,7 @@ else:
 # carries the resulting valid-type/misc ignores.
 UpstreamQSABackend = upstream_qsa.Qwen4ExpQSABackend  # type: ignore[attr-defined]
 
+QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
 QSAKVCache: TypeAlias = tuple[torch.Tensor, torch.Tensor]
 
 
@@ -455,7 +460,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         metadata: QSAIndexerMetadataProtocol,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
-        logger.info_once("QSA is using native request-batched LightningIndexerV2 through the CANN Torch interface.")
+        logger.info_once(
+            "QSA is using native request-batched LightningIndexerV2 through the CANN Torch interface (page_size=%d).",
+            self.compressed_key_cache.kv_cache.shape[1],
+        )
         return qsa_select_paged_tokens_lightning_v2(
             query,
             self.compressed_key_cache.kv_cache,
@@ -509,7 +517,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         layer: torch.nn.Module,
         query: torch.Tensor,
         kv_cache: QSAKVCache,
-        attn_metadata: QSAIndexerMetadataProtocol,
+        attn_metadata: "Qwen4ExpQSAMetadata",
         output: torch.Tensor,
         *,
         token_to_req: torch.Tensor,
@@ -539,7 +547,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         layer: torch.nn.Module,
         query: torch.Tensor,
         kv_cache: QSAKVCache,
-        attn_metadata: QSAIndexerMetadataProtocol,
+        attn_metadata: "Qwen4ExpQSAMetadata",
         output: torch.Tensor,
         token_to_req: torch.Tensor,
         logical_positions: torch.Tensor,
@@ -559,6 +567,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
             logger.info_once("QSA attention is using the CANN GBSA backend.")
+            cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
+            prepared = getattr(attn_metadata, "qsa_gbsa_metadata", None)
+            # Draft steps can keep an earlier top-k selection as positions advance.
+            # The per-row path recovers its residual length from the saved tail.
+            if getattr(layer.indexer, "skip_topk", False):
+                cu_q = None
+                prepared = None
             result = qsa_gbsa_attention(
                 query[:num_tokens],
                 key_cache,
@@ -569,11 +584,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 logical_positions[:num_tokens],
                 seq_lens,
                 output[:num_tokens],
-                prepared_metadata=getattr(
-                    attn_metadata,
-                    "qsa_gbsa_metadata",
-                    None,
-                ),
+                query_start_loc=cu_q,
+                max_query_len=max(attn_metadata.max_query_len, 1) if cu_q is not None else 1,
+                prepared_metadata=prepared,
             )
             if getattr(attn_metadata, "pcp_full_graph", False):
                 result.masked_fill_(logical_positions[:num_tokens, None, None] < 0, 0)
@@ -601,6 +614,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         draft_attn_metadatas=None,
     ):
         """QSA replay parameters live in persistent buffers; nothing to rebind."""
+
+
+_qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
+
+
+@contextmanager
+def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
+    """Expose the Qwen model state's replay mode during the parent metadata build."""
+    token = _qsa_full_graph_replay.set(full_graph)
+    try:
+        yield
+    finally:
+        _qsa_full_graph_replay.reset(token)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -669,6 +695,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         *,
         for_capture: bool = False,
     ):
+        full_graph_mode = _qsa_full_graph_replay.get()
         pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         full_pcp_graph = pcp_context is not None and common_attn_metadata.graph_pad_size >= 0
         if full_pcp_graph:
@@ -681,6 +708,21 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
+        if pcp_context is None and (for_capture or full_graph_mode):
+            if for_capture:
+                metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
+            else:
+                n = common_attn_metadata.num_reqs
+                starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
+                if (
+                    n > 0
+                    and n == metadata.block_table.shape[0]
+                    and len(starts) == n + 1
+                    and starts[0] == 0
+                    and starts[-1] == metadata.num_actual_tokens
+                    and all(end >= start for start, end in zip(starts, starts[1:]))
+                ):
+                    metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
         if for_capture or full_pcp_graph:
             return metadata
         phases = common_attn_metadata.is_prefilling
@@ -692,6 +734,21 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 common_attn_metadata.num_actual_tokens,
                 phases,
             )
+        # A packed query segment is the causal suffix of its request. Graph
+        # padding and PCP sharding can break that relationship.
+        elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
+            n = common_attn_metadata.num_reqs
+            starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
+            if (
+                # With nonempty segments, extra tokens imply at least one multi-query request.
+                0 < n < metadata.num_actual_tokens
+                and n == metadata.block_table.shape[0]
+                and len(starts) == n + 1
+                and starts[0] == 0
+                and starts[-1] == metadata.num_actual_tokens
+                and all(end > start for start, end in zip(starts, starts[1:]))
+            ):
+                metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata):
@@ -749,10 +806,32 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
 
+class AscendQSACompressedKeyBackend(QSAIndexerBackend):
+    selects_kernel_blocks_per_attention_group = True
+
+    @staticmethod
+    def get_name() -> str:
+        return "QWEN4_EXP_QSA_COMPRESSED_KEY_ASCEND"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        # A 512-token kernel block contains 128 keys at 4:1 compression.
+        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+
+
+class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        block_size = self.cache_config.block_size
+        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0:
+            return AscendQSACompressedKeyBackend
+        return super().get_attn_backend()
+
+
 # The upstream owner resolves these names from its module globals during
 # construction. Replace only the platform-specific components, leaving model
 # structure, cache specifications and weight mapping in upstream vLLM.
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
+upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
@@ -833,8 +912,24 @@ class AscendPCPQSARawKeyCache(QSARawKeyCache):
         return AscendPCPQSAIndexerBackend
 
 
+class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
+    selects_kernel_blocks_per_attention_group = True
+
+    @staticmethod
+    def get_name() -> str:
+        return "QWEN4_EXP_QSA_PCP_COMPRESSED_KEY_ASCEND"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        # A 512-token kernel block contains 128 keys at 4:1 compression.
+        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+
+
 class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
+        block_size = self.cache_config.block_size
+        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0:
+            return AscendPCPQSACompressedKeyBackend
         return AscendPCPQSAIndexerBackend
 
 
