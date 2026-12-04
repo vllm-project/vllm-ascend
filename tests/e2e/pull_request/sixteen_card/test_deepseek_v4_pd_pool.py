@@ -6,28 +6,22 @@ Extends the plain 1P1D PD case in ``test_deepseek_v4_pd.py`` (PR #24455) with
 the pool-watch coverage of PR #22849, on the same 16-die A3 host (prefiller on
 dies 0-7, decoder on dies 8-15, both TP8).
 
-Leg A serves PD with prefiller-side Mooncake KV cache pooling: the
-prefiller runs ``MultiConnector`` combining ``MooncakeHybridConnector``
-(the live P -> D transfer child) with an ``AscendStoreConnector`` child
-(pool lookup and reuse on the compute side, mooncake backend,
-non-layerwise) and the ``SingleNodeMooncakeManager`` pool service, with
-``kv_load_failure_policy: fail`` so a broken transfer fails loudly instead
-of serving garbage (measured in CI rounds 7/8). The decoder keeps the bare
-transfer child, identical to the green control leg: CI rounds 11/12 showed
-the decoder-side pool child cannot coexist with remote prefill (its save
-path asserts a missing Core block table for remotely prefilled requests).
-Both legs run the A3-family engine settings from the official PD recipe
-(HCCL op expansion AIV, task queue, V2 model runner, long PD timeouts,
-per-role HCCL_BUFFSIZE) plus the RoCE pair the colocated pool-watch cases
-of #22849 (P1/P5) set (fabric-mem off), which fixes the decoder-side pull
-failure (ret=-1 on every rank without it). The 16-die CI runner has no
+Leg A serves PD with Mooncake KV cache pooling following the official
+DeepSeek-V4-Flash PD + pooling recipe: each role runs ``MultiConnector``
+combining ``MooncakeHybridConnector`` (the live P -> D transfer child) with
+an ``AscendStoreConnector`` child (pool lookup and reuse, mooncake backend,
+non-layerwise). The prefiller contributes pool DRAM capacity; the decoder is
+a pure consumer (zero contributed capacity) that only reads the pool, per
+the official recipe. Both roles set ``MOONCAKE_CONFIG_PATH`` (each pointing
+at its own mooncake config) and ``PYTHONHASHSEED=0`` — the pool key is
+derived from block hashes, so a disagreement between the two sides makes
+lookups never hit. Both legs run the A3-family engine settings from the
+official PD recipe plus the RoCE pair (``ASCEND_ENABLE_USE_FABRIC_MEM=0`` /
+``HCCL_INTRA_ROCE_ENABLE=1``, the colocated pool-watch cases of #22849 set)
+which fixes the decoder-side pull failure. The 16-die CI runner has no
 memcache AICPU kernel, so mooncake is the pool backend that runner can
 actually serve. Leg B keeps the same PD deployment without the pool child
-as the no-pool recompute control: the prefiller trims a finished request's
-hashes after the PD transfer, so a local-prefix-cache control group (as the
-colocated pool-watch cases of PR #22849 use) is not representable in the PD
-flow - repeated prompts never hit the prefiller's local cache (measured:
-32,788 prefix tokens queried, 0 local hits).
+as the no-pool recompute control.
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -106,22 +100,27 @@ AB_LEG_GAP_SECONDS = 10
 HITS_METRICS = ("vllm:external_prefix_cache_hits", "vllm:external_prefix_cache_hits_total")
 
 
-def _pool_config() -> MooncakeKVPoolConfig:
+def _pool_config(contribute: bool = True) -> MooncakeKVPoolConfig:
     # Same single-node mooncake pool as the colocated pool-watch cases of
     # PR #22849 (P1/P5). CI round 5 showed the 16-die runner has no memcache
-    # AICPU kernel ("hybm ... load copy kernel failed, ret: -5"), which hangs
-    # the first device_sdma pool save, so the mooncake backend - whose
-    # transfer engine the same runner already serves the P -> D transfer on -
-    # is the runnable pool backend there.
+    # AICPU kernel, so mooncake is the runnable pool backend there.
+    # The decoder is a pure consumer (zero contributed capacity) per the
+    # official PD pooling recipe: reserving pool DRAM on the decoder can
+    # fail with rtsHostRegister OOM and reduces host memory for the engine.
+    cfg: dict[str, Any] = {
+        "metadata_server": "P2PHANDSHAKE",
+        "protocol": "ascend",
+        "preferred_segment": False,
+        "prefer_alloc_in_same_node": True,
+    }
+    if contribute:
+        cfg["global_segment_size"] = "2GB"
+        cfg["local_buffer_size"] = "5GB"
+    else:
+        cfg["global_segment_size"] = "0"
+        cfg["local_buffer_size"] = "0"
     return MooncakeKVPoolConfig(
-        config={
-            "metadata_server": "P2PHANDSHAKE",
-            "protocol": "ascend",
-            "global_segment_size": "2GB",
-            "local_buffer_size": "5GB",
-            "preferred_segment": False,
-            "prefer_alloc_in_same_node": True,
-        },
+        config=cfg,
         master_port=get_open_port(),
         metrics_port=get_open_port(),
         # Official DeepSeek-V PD pooling master flag: keep slow-compiling
@@ -157,26 +156,21 @@ def _server_args(port: int, kv_role: str, kv_port: int, engine_id: str, use_pool
             },
         }
     ]
-    if use_pool and kv_role == "kv_producer":
-        # Pool child on the prefiller only. CI rounds 11/12 isolated the two
-        # D-side pool failures: without the RoCE pair the decoder-side pull
-        # fails (ret=-1 on every rank); with it the pull works, but the
-        # decoder-side AscendStore child's save path asserts "Missing Core
-        # save block table" for remotely prefilled requests (Core emits no
-        # block table for remote-prefilled requests on the decoder), so the
-        # prefiller hosts the pool and the decoder keeps the bare transfer
-        # child (identical to the green control leg).
-        children.append(
-            {
-                "kv_connector": "AscendStoreConnector",
-                "kv_role": kv_role,
-                "kv_connector_extra_config": {
-                    "backend": "mooncake",
-                    "lookup_rpc_port": "0",
-                    "use_layerwise": False,
-                },
-            }
-        )
+    if use_pool:
+        # Pool children follow the official DeepSeek-V4-Flash PD + pooling
+        # recipe: mooncake backend, non-layerwise, lookup_rpc_port "0" on
+        # both roles. The prefiller contributes capacity; the decoder is a
+        # pure consumer (zero capacity) that only reads the pool.
+        pool_child = {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": kv_role,
+            "kv_connector_extra_config": {
+                "backend": "mooncake",
+                "lookup_rpc_port": "0",
+                "use_layerwise": False,
+            },
+        }
+        children.append(pool_child)
     kv_transfer_config = {
         "kv_connector": "MultiConnector",
         "kv_role": kv_role,
@@ -244,24 +238,6 @@ def _pd_deployment(use_pool: bool, case_name: str):
         _server_args(decode_port, "kv_consumer", DECODE_KV_PORT, "1", use_pool),
     ]
     with ExitStack() as stack:
-        pool_envs: dict[str, str] = {"PYTHONHASHSEED": "0"}
-        if use_pool:
-            pool = stack.enter_context(SingleNodeMooncakeManager(_pool_config(), case_name))
-            pool_envs.update(pool.server_envs)
-            # The A3 mooncake-pool env pair the colocated pool-watch cases
-            # of PR #22849 (P1/P5) set on their runners: force the RoCE path
-            # (fabric-mem off) for the AscendStore mooncake backend.
-            pool_envs.update(
-                {
-                    "ASCEND_ENABLE_USE_FABRIC_MEM": "0",
-                    "HCCL_INTRA_ROCE_ENABLE": "1",
-                }
-            )
-        # A3-family engine settings from the official DeepSeek-V4-Flash PD
-        # recipe: HCCL op expansion, task queue, V2 model runner, OMP pinning,
-        # and the long PD timeouts. The ASCEND_GLOBAL_RESOURCE_CONFIG /
-        # ASCEND_LOCAL_COMM_RES transport pair belongs to the A2/A5 recipes,
-        # not A3. Per-role HCCL_BUFFSIZE: prefill 1800, decode 2400.
         base_envs: dict[str, str] = {
             "VLLM_USE_V2_MODEL_RUNNER": "1",
             "TASK_QUEUE_ENABLE": "1",
@@ -273,13 +249,35 @@ def _pd_deployment(use_pool: bool, case_name: str):
             "HCCL_EXEC_TIMEOUT": "3600",
             "HCCL_CONNECT_TIMEOUT": "120",
         }
+        if use_pool:
+            # P contributes capacity; D is a pure consumer (zero capacity).
+            # Both roles need MOONCAKE_CONFIG_PATH and PYTHONHASHSEED=0:
+            # the pool key is derived from block hashes; if the two sides
+            # disagree, lookups never hit (official recipe, line 2834).
+            pool_p = stack.enter_context(SingleNodeMooncakeManager(_pool_config(contribute=True), f"{case_name}_p"))
+            pool_d = stack.enter_context(SingleNodeMooncakeManager(_pool_config(contribute=False), f"{case_name}_d"))
+            p_envs: dict[str, str] = {
+                "PYTHONHASHSEED": "0",
+                **pool_p.server_envs,
+                "ASCEND_ENABLE_USE_FABRIC_MEM": "0",
+                "HCCL_INTRA_ROCE_ENABLE": "1",
+            }
+            d_envs: dict[str, str] = {
+                "PYTHONHASHSEED": "0",
+                **pool_d.server_envs,
+                "ASCEND_ENABLE_USE_FABRIC_MEM": "0",
+                "HCCL_INTRA_ROCE_ENABLE": "1",
+            }
+        else:
+            p_envs = {}
+            d_envs = {}
         stack.enter_context(
             RemotePDServer(
                 servers,
                 env_dict={"VLLM_SERVER_DEV_MODE": "1", **base_envs},
                 env_dicts=[
-                    {**base_envs, "HCCL_BUFFSIZE": "1800", **pool_envs},
-                    {**base_envs, "HCCL_BUFFSIZE": "2400"},
+                    {**base_envs, "HCCL_BUFFSIZE": "1800", **p_envs},
+                    {**base_envs, "HCCL_BUFFSIZE": "2400", **d_envs},
                 ],
             )
         )
