@@ -4,6 +4,7 @@ from vllm.distributed import (
     get_dp_group,
     get_ep_group,
     get_pcp_group,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
@@ -55,6 +56,7 @@ def _pad_to_ep_local_size(x: torch.Tensor, max_local_size: int) -> torch.Tensor:
 
 def _maybe_all_gather_and_maybe_unpad_impl(x: torch.Tensor) -> torch.Tensor:
     """EP communication only: EP all_gather followed by unpad according to the DP token distribution."""
+    input_tensor = x
     forward_context = get_forward_context()
     dp_metadata = forward_context.dp_metadata
     ep_group = get_ep_group()
@@ -64,8 +66,10 @@ def _maybe_all_gather_and_maybe_unpad_impl(x: torch.Tensor) -> torch.Tensor:
         # all_gather requires equal-length inputs on every rank: pad to
         # max_local_size first, then trim back to each rank's real local size.
         x = _pad_to_ep_local_size(x, max_local_size)
-    # need to unpad from ep size
     x = ep_group.all_gather(x, 0)
+    # Copy a single-rank result before any trimming, which can return a view of it.
+    if x is input_tensor:
+        x = x.clone(memory_format=torch.contiguous_format)
     if dp_metadata is not None:
         if local_sizes is not None:
             # Uniform SP layout (ceil-div + repeat_interleave, the common
@@ -98,7 +102,7 @@ def _maybe_all_gather_and_maybe_unpad_impl(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _maybe_pad_and_reduce_impl(x: torch.Tensor) -> torch.Tensor:
+def _maybe_pad_and_reduce(x: torch.Tensor) -> torch.Tensor:
     """EP communication only: pad according to the DP token distribution, then EP reduce_scatter."""
     forward_context = get_forward_context()
 
@@ -150,6 +154,12 @@ def _maybe_pad_and_reduce_impl(x: torch.Tensor) -> torch.Tensor:
     return ep_group.reduce_scatter(padded_x.view(-1, *x.shape[1:]), 0)
 
 
+def _maybe_pad_and_reduce_impl(x: torch.Tensor) -> torch.Tensor:
+    output = _maybe_pad_and_reduce(x)
+    # The single-rank bypass can return x, so give the custom op an independent output.
+    return x.clone(memory_format=torch.contiguous_format) if output is x else output
+
+
 def _routed_output_is_reduced(layer_name: str) -> bool:
     runner = get_forward_context().no_compile_layers[layer_name]
     is_sequence_parallel = runner.moe_config.is_sequence_parallel
@@ -161,24 +171,37 @@ def _routed_output_is_reduced(layer_name: str) -> bool:
     } or (comm == MoECommType.ALLGATHER and is_sequence_parallel)
 
 
+def _tensor_model_parallel_all_reduce_inplace(tensor: torch.Tensor) -> None:
+    tp_group = get_tp_group()
+    if tp_group.world_size == 1:
+        return
+    comm = tp_group.device_communicator
+    if comm is None or getattr(comm, "quantized_ar", None) is not None:
+        reduced = tensor_model_parallel_all_reduce(tensor)
+        if reduced is not tensor:
+            tensor.copy_(reduced)
+        return
+    torch.distributed.all_reduce(tensor, group=tp_group.device_group)
+
+
 def _maybe_all_reduce_tensor_model_parallel_impl(
     states: torch.Tensor,
     layer_name: str,
-) -> torch.Tensor:
-    """Reduce routed/final output only if dispatch has not already reduced it."""
+) -> None:
+    """Reduce routed output in place only if dispatch has not already reduced it."""
     if _routed_output_is_reduced(layer_name):
-        return states
-    return tensor_model_parallel_all_reduce(states)
+        return
+    _tensor_model_parallel_all_reduce_inplace(states)
 
 
 def _maybe_all_reduce_shared_expert_impl(
     shared_output: torch.Tensor,
     layer_name: str,
-) -> torch.Tensor:
-    """Reduce shared TP output separately when routed output is already reduced."""
-    if _routed_output_is_reduced(layer_name):
-        return tensor_model_parallel_all_reduce(shared_output)
-    return shared_output
+) -> None:
+    """Reduce shared TP output in place when routed output is already reduced."""
+    if not _routed_output_is_reduced(layer_name):
+        return
+    _tensor_model_parallel_all_reduce_inplace(shared_output)
 
 
 def _maybe_all_gather_and_maybe_unpad_fake(x: torch.Tensor) -> torch.Tensor:
@@ -268,16 +291,16 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="maybe_all_reduce_tensor_model_parallel",
     op_func=_maybe_all_reduce_tensor_model_parallel_impl,
-    fake_impl=lambda states, layer_name: states,
-    mutates_args=[],
+    fake_impl=lambda states, layer_name: None,
+    mutates_args=["states"],
     dispatch_key="PrivateUse1",
 )
 
 direct_register_custom_op(
     op_name="maybe_all_reduce_shared_expert",
     op_func=_maybe_all_reduce_shared_expert_impl,
-    fake_impl=lambda shared_output, layer_name: shared_output,
-    mutates_args=[],
+    fake_impl=lambda shared_output, layer_name: None,
+    mutates_args=["shared_output"],
     dispatch_key="PrivateUse1",
 )
 
