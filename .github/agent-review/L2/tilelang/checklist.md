@@ -17,7 +17,12 @@ finding to a changed line and a concrete input or execution path.
   directly from L0C to paired AIV UB via `T.dual_copy` (checking the 1:2
   AIC/AIV split and UB capacity) or stage through global memory/workspace.
   Check explicit synchronization and `T.Pipelined` buffer reuse across
-  iterations.
+  iterations. Check that kernels start with the high-level Python DSL and use
+  TileLang Ascend primitives such as `T.simd.*` only where the DSL cannot express
+  the computation. For embedded Ascend C or changes to generated `kernel_source`,
+  check that profiling demonstrates the need, the DSL gap is reported upstream
+  in TileLang, and the PR description and operator document include a migration
+  or removal plan.
 - `L2-tilelang#write-ownership`: For in-place updates or persistent workspaces
   allocated via `current_workspace_manager()`, verify storage is retained across
   ACL Graph replay, output addresses stay stable, and writes stay within
@@ -28,6 +33,8 @@ finding to a changed line and a concrete input or execution path.
   movement or integer/index outputs, require exact comparison.
 - `L2-tilelang#warmup-and-specialization`: Check that `tilelang` is imported
   lazily inside worker-side methods and package detection uses `HAS_TILELANG`.
+  Verify that the wrapper subclasses `AscendTileLangJitKernel` and configures
+  `target="ascend"` with `execution_backend="tvm_ffi"`.
   Trace changing shapes, dtypes, strides, tiling choices, optional arguments and
   compiler options into the compile key and verify request counts or token rows
   are kept runtime where supported (or bounded and documented). Where warmup is

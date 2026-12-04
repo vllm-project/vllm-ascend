@@ -144,6 +144,8 @@ Call `register_warmup(...)` during the active registry window, then use the same
 
 #### 950PR&950DT Products kernel design
 
+- Start with TileLang's high-level Python DSL (`tilelang.ascend.language`). If it cannot express the required computation, use TileLang Ascend primitives such as `T.simd.*` in a `T.SimdVF` region, explicit data transfers, or synchronization and scheduling primitives.
+- Use embedded Ascend C or patch generated `kernel_source` only when profiling demonstrates the need. Report missing DSL capabilities upstream in TileLang and document the workaround and its migration or removal plan in the PR description and operator document.
 - Document how `T.Kernel` distributes work across blocks and how each block owns its output tiles. Test partial tiles, padding and the write boundaries of any in-place updates.
 - Describe the Cube and Vector split, including why Vector work uses SIMT (`T.SimtVF`) or SIMD (`T.SimdVF`) regions, as `T.Parallel` inside `T.SimtVF` does not auto-tensorize to SIMD instructions. By default, TileLang handles AIC/AIV assignment and Cube/Vector synchronization within one `T.Kernel`; explain any explicit synchronization and verify buffer reuse across iterations when using `T.Pipelined`.
 - For mixed Cube/Vector kernels, state whether Cube results pass directly from L0C to paired AIV UB via `T.dual_copy` or stage through global memory/workspace. Document the corresponding 1:2 AIC/AIV tile split, UB capacity limits, or workspace memory costs.
