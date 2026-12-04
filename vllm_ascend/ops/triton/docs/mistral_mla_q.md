@@ -89,6 +89,13 @@ if prepared is not None:
 
 ## Validation evidence
 
-See the [preparation validation report](mistral_preparation_validation.md) for
-device coverage, graph replay, historical performance, JIT analysis,
-service-log observations and their limits.
+## Validation results
+
+The combined MLA Q/K device suite passed 24 cases, including exact output comparison and changed-input graph replay at T=1 and T=8. The device validation used Ascend 950DT, CANN 9.3.0 and vLLM 0.34.0.
+
+The paired operator benchmark used nine AB/BA groups and 20 calls per group. Synchronized wall medians include Python, allocation and dispatch.
+
+| Tokens | Native (us) | Fused (us) | Latency change |
+| ---: | ---: | ---: | ---: |
+| 1 | 164.268 | 118.057 | -28.13% |
+| 8 | 168.426 | 117.013 | -30.53% |

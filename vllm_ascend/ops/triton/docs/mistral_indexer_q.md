@@ -69,7 +69,7 @@ The single-row stride-160 case remains logically contiguous and returns the
 input weights by alias. Graph replay verifies updated query and packed weights.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_indexer_q.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_decode_fusions.py
 ```
 
 ## Example
@@ -84,6 +84,15 @@ if prepared is not None:
 
 ## Validation evidence
 
-See the [preparation validation report](mistral_preparation_validation.md) for
-device coverage, graph replay, historical performance, JIT analysis,
-service-log observations and their limits.
+## Validation results
+
+The Indexer Q device suite passed 17 cases, covering both tilings, packed and contiguous weights, mixed parameter dtypes, fallback, and changed-input packed-weight graph replay. The device validation used Ascend 950DT, CANN 9.3.0 and vLLM 0.34.0.
+
+The paired operator benchmark used nine AB/BA groups and 20 calls per group. Synchronized wall medians include Python, allocation and dispatch.
+
+| Tokens | Native (us) | Fused (us) | Latency change |
+| ---: | ---: | ---: | ---: |
+| 8 | 147.901 | 82.265 | -44.38% |
+| 512 | 143.517 | 79.077 | -44.90% |
+
+The synthetic specialization audit reported five startup cache misses and zero additional replay misses. The hook can include disk-cache loads.

@@ -17,16 +17,16 @@ _DECODE_HEAD_TILE = 4
 
 
 @triton.jit(do_not_specialize=["tokens"])
-def _ssmax_rope_and_pack(
-    query,
-    query_out,
-    weights,
-    weights_out,
-    log_positions,
-    scale_weight,
-    scale_bias,
-    cos,
-    sin,
+def _fused_indexer_query_kernel(
+    query_ptr,
+    query_out_ptr,
+    weights_ptr,
+    weights_out_ptr,
+    log_positions_ptr,
+    scale_weight_ptr,
+    scale_bias_ptr,
+    cos_ptr,
+    sin_ptr,
     tokens,
     COS_STRIDE: tl.constexpr,
     SIN_STRIDE: tl.constexpr,
@@ -45,29 +45,29 @@ def _ssmax_rope_and_pack(
         head_tile = tile % head_tiles
         heads = head_tile * HEAD_TILE + tl.arange(0, HEAD_TILE)
         row = (token * HEADS + heads[:, None]) * HEAD_DIM
-        log_pos = _round_bf16(tl.load(log_positions + token).to(tl.float32))
-        slope = _round_bf16(tl.load(scale_weight + heads).to(tl.float32))
-        bias = _round_bf16(tl.load(scale_bias + heads).to(tl.float32))
+        log_pos = _round_bf16(tl.load(log_positions_ptr + token).to(tl.float32))
+        slope = _round_bf16(tl.load(scale_weight_ptr + heads).to(tl.float32))
+        bias = _round_bf16(tl.load(scale_bias_ptr + heads).to(tl.float32))
         # Preserve the BF16 rounding after each original SSMax operation.
         scale = _round_bf16(_round_bf16(log_pos * slope) + bias)[:, None]
 
         left = row + 2 * pair[None, :]
         right = left + 1
-        x = _round_bf16(tl.load(query + left).to(tl.float32) * scale)
-        y = _round_bf16(tl.load(query + right).to(tl.float32) * scale)
-        c = tl.load(cos + token * COS_STRIDE + pair).to(tl.float32)[None, :]
-        s = tl.load(sin + token * SIN_STRIDE + pair).to(tl.float32)[None, :]
-        tl.store(query_out + left, _round_bf16(x * c - y * s))
-        tl.store(query_out + right, _round_bf16(y * c + x * s))
+        x = _round_bf16(tl.load(query_ptr + left).to(tl.float32) * scale)
+        y = _round_bf16(tl.load(query_ptr + right).to(tl.float32) * scale)
+        c = tl.load(cos_ptr + token * COS_STRIDE + pair).to(tl.float32)[None, :]
+        s = tl.load(sin_ptr + token * SIN_STRIDE + pair).to(tl.float32)[None, :]
+        tl.store(query_out_ptr + left, _round_bf16(x * c - y * s))
+        tl.store(query_out_ptr + right, _round_bf16(y * c + x * s))
         offset = row + tail[None, :]
-        tl.store(query_out + offset, _round_bf16(tl.load(query + offset).to(tl.float32) * scale))
+        tl.store(query_out_ptr + offset, _round_bf16(tl.load(query_ptr + offset).to(tl.float32) * scale))
 
         if PACK_WEIGHTS:
             # One tile owns the entire aligned 64-byte output row.
             if head_tile == 0:
                 weight_columns = tl.arange(0, HEADS)
-                values = tl.load(weights + token * WEIGHT_STRIDE + weight_columns)
-                tl.store(weights_out + token * HEADS + weight_columns, values)
+                values = tl.load(weights_ptr + token * WEIGHT_STRIDE + weight_columns)
+                tl.store(weights_out_ptr + token * HEADS + weight_columns, values)
 
 
 def try_fused_indexer_query(
@@ -120,7 +120,7 @@ def try_fused_indexer_query(
     vector_cores = get_vectorcore_num()
     head_tile = _HEADS if tokens >= vector_cores else _DECODE_HEAD_TILE
     grid = (min(tokens * _HEADS // head_tile, vector_cores),)
-    _ssmax_rope_and_pack[grid](
+    _fused_indexer_query_kernel[grid](
         query,
         query_out,
         weights,
