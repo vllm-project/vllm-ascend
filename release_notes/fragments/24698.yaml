@@ -1,4 +1,0 @@
-pr: 24698
-entries:
-  - category: bugfix
-    text: Layerwise HiSparse KV push now accepts pipeline and context-parallel prefill stages with a different decode tensor-parallel size when validating transfer metadata.
