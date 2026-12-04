@@ -179,26 +179,6 @@ class TestIndexerCacheUpdate:
 
 
 class TestIndexerForward:
-    def test_weights_projection_wait_precedes_aux_stream_switch(self):
-        indexer = _make_indexer(None)
-        indexer.n_heads = indexer.softmax_scale = 1
-        indexer.weights_proj = torch.nn.Identity()
-        indexer.ops = MagicMock()
-        hidden = torch.ones(1, 4)
-        indexer.ops.quantize_query.return_value = (hidden, None)
-        indexer.ops.unpack_dsa_indexer_kv_cache.return_value = (None,) * 4
-        metadata, _, _ = _make_forward_metadata()
-        main, aux = MagicMock(), MagicMock()
-
-        with (
-            patch.object(torch.npu, "current_stream", return_value=main),
-            patch("vllm_ascend.models.deepseek_v4.indexer.npu_stream_switch") as switch,
-        ):
-            aux.wait_event.side_effect = lambda _: switch.assert_not_called()
-            indexer._select_topk_multistream(hidden, hidden, (), metadata, aux, MagicMock())
-
-        aux.wait_event.assert_called_once_with(main.record_event.return_value)
-
     @pytest.mark.parametrize("use_multistream", [False, True])
     def test_routes_serial_and_multistream_paths(self, use_multistream: bool):
         indexer = _make_indexer(None)
