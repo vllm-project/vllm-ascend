@@ -104,12 +104,6 @@ class AscendDeepseekV41ForCausalLM(
             config.mm_prefix_clamp_sliding_window = True
         self.config = config
         self.multimodal_config = model_config.multimodal_config
-        # Bound ordinary eager activation growth using the existing scheduler
-        # token budget, expressed in pre-merge patch rows. An oversized image
-        # still runs alone; images are never split across attention sequences.
-        self._eager_vision_patch_budget = (
-            vllm_config.scheduler_config.max_num_batched_tokens * config.vision_downsample_ratio**2
-        )
 
         image_enabled = config.vision_n_layers > 0 and self.multimodal_config.get_limit_per_prompt("image") > 0
         with self._mark_tower_model(vllm_config, {"image"}):
@@ -205,39 +199,22 @@ class AscendDeepseekV41ForCausalLM(
         if not image_grids:
             return ()
 
-        r = self.aligner.downsample_ratio
-        patch_sizes = [h * w for h, w in grids]
-        row_sizes = [-(-h // r) * -(-w // r) for h, w in grids]
-        span_sizes = [h * (w + 1) + 2 for h, w in llm_grids]
+        if len(grids) == 1:
+            h, w = grids[0]
+            image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
+        else:
+            # Reuse the graph mixin's eager packed forward for the whole batch.
+            r = self.aligner.downsample_ratio
+            row_sizes = [-(-h // r) * -(-w // r) for h, w in grids]
+            image_rows = self.encoder_eager_forward({"patches": patches, "vit_grid": grids}).split(row_sizes)
+
         embeds: list[torch.Tensor] = []
-        vit_offset = 0
         span_offset = 0
-        start = 0
-        while start < len(grids):
-            end = start + 1
-            n_patches = patch_sizes[start]
-            while end < len(grids) and n_patches + patch_sizes[end] <= self._eager_vision_patch_budget:
-                n_patches += patch_sizes[end]
-                end += 1
-            item_patches = patches[vit_offset : vit_offset + n_patches]
-            if end == start + 1:
-                # Preserve the existing single-image path and its dtype.
-                h, w = grids[start]
-                image_rows = (self._encode_image(item_patches.to(self.aligner.w1.weight.dtype), h, w),)
-            else:
-                # This mixin already prepares Ascend-compatible varlen metadata
-                # and runs the packed ViT/aligner, without the CUDA backend gate
-                # in upstream encode_images. No graph manager is involved here.
-                image_rows = self.encoder_eager_forward({"patches": item_patches, "vit_grid": grids[start:end]}).split(
-                    row_sizes[start:end]
-                )
-            for image_embeds, span_len in zip(image_rows, span_sizes[start:end], strict=True):
-                # Assemble each span separately: encoder cache may retain just
-                # one image, which must not keep the whole packed batch alive.
-                embeds.append(self._build_image_span(image_embeds, types[span_offset : span_offset + span_len]))
-                span_offset += span_len
-            vit_offset += n_patches
-            start = end
+        for image_embeds, (_, (h, w)) in zip(image_rows, image_grids, strict=True):
+            span_len = h * (w + 1) + 2
+            # Each cache item owns its storage, independently of the packed batch.
+            embeds.append(self._build_image_span(image_embeds, types[span_offset : span_offset + span_len]))
+            span_offset += span_len
         return tuple(embeds)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:

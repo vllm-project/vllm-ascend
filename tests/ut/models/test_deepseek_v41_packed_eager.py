@@ -39,12 +39,11 @@ class IsolatedBlock(nn.Module):
         return torch.cat(chunks) + (cos.mean((1, 2)) + sin.mean((1, 2))).to(x.dtype)[:, None]
 
 
-def make_model(dtype=torch.float32, budget=10000):
+def make_model(dtype=torch.float32):
     torch.manual_seed(12)
     model = AscendDeepseekV41ForCausalLM.__new__(AscendDeepseekV41ForCausalLM)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(vision_downsample_ratio=2, vision_dim=8, hidden_size=6)
-    model._eager_vision_patch_budget = budget
     model.vision = DeepseekV41ViT.__new__(DeepseekV41ViT)
     nn.Module.__init__(model.vision)
     model.vision.rope_dim = 4
@@ -125,13 +124,13 @@ def test_isolation_live_weights_and_cached_output():
 
 
 @torch.inference_mode()
-def test_budget_and_oversized_single_image():
-    model = make_model(budget=16)
+def test_multi_image_batch_uses_one_packed_pass():
+    model = make_model()
     data = inputs([[2, 4], [2, 4], [3, 7], [1, 1], [1, 1]])
     expected = serial(model, data)
     model.vision.blocks[0].calls = 0
     actual = model.embed_multimodal(**data)
-    assert model.vision.blocks[0].calls == 3
+    assert model.vision.blocks[0].calls == 1
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b)
 
