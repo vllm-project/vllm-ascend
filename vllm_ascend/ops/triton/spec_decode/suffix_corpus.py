@@ -36,8 +36,8 @@ def _corpus_draft(
     K_PO2: tl.constexpr,
 ):
     """Return (match length, draft tokens, valid count) for one request."""
-    CORPUS_POSITION_BITS = 32  # Low half of the packed int64 index entry.
-    CORPUS_POSITION_MASK = (1 << CORPUS_POSITION_BITS) - 1
+    # Extract the ring position without shifting an int32 by its full width.
+    CORPUS_POSITION_MASK: tl.constexpr = 0xFFFFFFFF
     DOCUMENT_SEPARATOR = -1
     INVALID_INDEX_ENTRY = -1
     MASKED_TAIL_TOKEN = -2  # Must differ from masked corpus tokens.
