@@ -41,6 +41,8 @@ from tests.e2e.common.rlhf.common import (
     wake,
 )
 
+COLD_START_TIMEOUT_SECONDS = 300.0
+
 # ---------------------------------------------------------------------------
 # TestPhysicalMemory
 # ---------------------------------------------------------------------------
@@ -55,7 +57,8 @@ class TestPhysicalMemory:
     """
 
     def test_sleep_level1_frees_npu_memory(self):
-        with server() as url:
+        # The first server also initializes the cold NPU and API runtime.
+        with server(timeout=COLD_START_TIMEOUT_SECONDS) as url:
             gen(url)  # warm up — allocate KV blocks
             free_awake = npu_free_bytes()
 

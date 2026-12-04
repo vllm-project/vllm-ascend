@@ -38,6 +38,7 @@ class AttentionLoadGate:
         self._condition = threading.Condition()
         self._event: torch.npu.Event | None = None
         self._cancelled = False
+        self.on_attention_enter: Callable[[], None] | None = None
 
     def record(
         self,
@@ -133,6 +134,10 @@ def attention_transfer_window():
         compute_gate = _attention_compute_start_gate
     if load_gate is not None:
         load_gate.record()
+        on_attention_enter = load_gate.on_attention_enter
+        if on_attention_enter is not None:
+            load_gate.on_attention_enter = None
+            on_attention_enter()
     if compute_gate is None:
         yield
         return
