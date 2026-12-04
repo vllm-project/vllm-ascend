@@ -752,6 +752,13 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
+#### Target Model Rotation with QuaRot
+
+When exporting a QuaRot-quantized target model for speculative decoding, set `export_extra_info: true`.
+Keep the exported `optional/quarot.safetensors` file in the target model directory and make sure `optional.quarot.rotation_map.global_rotation` in `quant_model_description.json` points to it.
+vLLM Ascend uses this matrix to align compatible draft models with the target model's rotated hidden states.
+See the [msModelSlim QuaRot export guide](https://gitcode.com/rookie_hongchuan/msmodelslim/blob/master/docs/zh/knowledge_base/quantization_format/ascendv1/term_ascendv1.md#33-%E5%8F%AF%E9%80%89%E5%AF%BC%E5%87%BAquarot-%E7%9B%B8%E5%85%B3%E6%96%87%E4%BB%B6) for details.
+
 #### Dynamic Speculative Decoding
 
 Add `num_speculative_tokens_per_batch_size` to `speculative_config`.
