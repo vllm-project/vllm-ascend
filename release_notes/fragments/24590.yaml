@@ -1,0 +1,9 @@
+pr: 24590
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in experimental HIXL transport for encoder-cache transfers
+      with AscendECCPUConnector. Enable ec_enable_p2p=true and ec_transport=hixl
+      in ec_connector_extra_config, and provide endpoint and device through
+      additional_config.ec_hixl; the official CANN HIXL Python binding is required.
+      Native NPU validation is pending, and existing transport defaults are unchanged.
