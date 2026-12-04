@@ -1152,6 +1152,19 @@ std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_t
     return std::tuple<at::Tensor, at::Tensor>(sparse_indices_out, sparse_values_out);
 }
 
+#ifdef VLLM_ASCEND_A5_CANN930_QLI
+static void* get_official_transformer_symbol(const char* name)
+{
+    static void* library = dlopen("libopapi_transformer.so", RTLD_NOW | RTLD_LOCAL);
+    TORCH_CHECK(library != nullptr, "Cannot load official libopapi_transformer.so");
+    return dlsym(library, name);
+}
+#define EXEC_QLI_CANN_OP(api, ...) \
+    EXEC_NPU_CMD_WITH_RESOLVER(get_official_transformer_symbol, api, __VA_ARGS__)
+#else
+#define EXEC_QLI_CANN_OP(api, ...) EXEC_NPU_CMD(api, __VA_ARGS__)
+#endif
+
 std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_npu(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
     const at::Tensor &query_dequant_scale, const at::Tensor &key_dequant_scale,
@@ -1188,7 +1201,7 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_npu(
                     "key_dequant_scale must be contiguous on all axes except axis 0");
     }
 
-    EXEC_NPU_CMD(aclnnQuantLightningIndexerV2, query, key, weights, query_dequant_scale, key_dequant_scale,
+    EXEC_QLI_CANN_OP(aclnnQuantLightningIndexerV2, query, key, weights, query_dequant_scale, key_dequant_scale,
         cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, block_table, output_idx_offset, metadata,
         topk, quant_mode, max_seqlen_q, query_layout_ptr, key_layout_ptr, mask_mode, cmp_ratio, return_value,
         sparse_indices_out, sparse_values_out);
@@ -1212,12 +1225,19 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
     int64_t mask_mode, int64_t cmp_ratio, int64_t return_value)
 {
     TORCH_CHECK(return_value == 0, "npu_quant_lightning_indexer_v2 only supports return_value=0");
+#ifdef VLLM_ASCEND_A5_CANN930_QLI
+    return npu_quant_lightning_indexer_v2_npu(
+        query, key, weights, query_dequant_scale, key_dequant_scale, topk, quant_mode,
+        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, block_table,
+        output_idx_offset, metadata, max_seqlen_q, layout_q, layout_k, mask_mode, cmp_ratio, return_value);
+#else
     auto outputs = qli_v2::QuantLightningIndexerCandidate(
         query, key, weights, query_dequant_scale, key_dequant_scale, topk, quant_mode,
         c10::nullopt, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k,
         block_table, output_idx_offset, metadata, max_seqlen_q, layout_q, layout_k,
         mask_mode, cmp_ratio, 3, 2048, 8);
     return {std::get<0>(outputs), std::get<1>(outputs)};
+#endif
 }
 
 std::tuple<at::Tensor, at::Tensor> construct_output_tensor(const at::Tensor &q, std::string layout,
@@ -1374,10 +1394,17 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_npu(
     std::string layout_k_str = std::string(layout_k);
     char *layout_k_ptr = const_cast<char *>(layout_k_str.c_str());
 
+#ifdef VLLM_ASCEND_A5_CANN930_QLI
+    EXEC_NPU_CMD_WITH_RESOLVER(get_official_transformer_symbol, aclnnQuantLightningIndexerV2Metadata,
+        cu_seqlens_q_val, cu_seqlens_k_val, seqused_q_val, seqused_k_val,
+        cmp_residual_k_val, num_heads_q, num_heads_k, head_dim, topk, quant_mode, batch_size, max_seqlen_q,
+        max_seqlen_k, layout_q_ptr, layout_k_ptr, mask_mode, cmp_ratio, output);
+#else
     EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2Metadata,
                  cu_seqlens_q_val, cu_seqlens_k_val, seqused_q_val, seqused_k_val,
                  cmp_residual_k_val, num_heads_q, num_heads_k, head_dim, topk, quant_mode, batch_size, max_seqlen_q,
                  max_seqlen_k, layout_q_ptr, layout_k_ptr, mask_mode, cmp_ratio, output);
+#endif
 
     return output;
 }
@@ -2975,6 +3002,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_quant_lightning_indexer_v2_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_quant_lightning_indexer_v2_metadata_npu);
+#ifndef VLLM_ASCEND_A5_CANN930_QLI
     ops.def(
         "npu_quant_lightning_indexer_v3(Tensor query, Tensor key, Tensor weights, "
         "Tensor query_dequant_scale, Tensor key_dequant_scale, int topk, int quant_mode, *, "
@@ -2989,6 +3017,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::qli_v2::QuantLightningIndexerCandidate);
     ops.impl("npu_quant_lightning_indexer_v3", torch::kMeta,
              &vllm_ascend::qli_v2::QuantLightningIndexerCandidate);
+#endif
 
     ops.def(
         "npu_sparse_flash_mla_metadata(int num_heads_q, int num_heads_kv, int head_dim, *, "
