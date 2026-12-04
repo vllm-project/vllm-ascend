@@ -928,6 +928,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.role = role
         self.topology = topology
         self.shared_state: DeepseekV41SharedAttentionState | None = None
+        self.qsli_metadata_producer: bool | None = None
         self.prefix = prefix
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         width = config.head_dim
@@ -1290,9 +1291,25 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             candidate_lengths,
             topk_lengths,
         )
+        parallel = vllm_config.parallel_config
+        reuse_qsli_metadata = (
+            vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and parallel.decode_context_parallel_size == 1
+            and not parallel.use_ubatching
+            and not uses_a5_packed_cache()
+        )
+        qsli_sources: set[str] = set()
         for layer in self.layers:
-            if isinstance(layer, DeepseekV41DecoderLayer):
-                layer.self_attn.shared_state = self.shared_attention_state
+            if not isinstance(layer, DeepseekV41DecoderLayer):
+                continue
+            attn = layer.self_attn
+            attn.shared_state = self.shared_attention_state
+            role = attn.role
+            if reuse_qsli_metadata and role.is_index_source and role.uses_candidate_filter:
+                source = attn.index_k_source_prefix
+                assert source is not None
+                attn.qsli_metadata_producer = source not in qsli_sources
+                qsli_sources.add(source)
         self.pp_cache_transport = make_pp_cache_transport(
             vllm_config, config, prefix, self.start_layer, self.end_layer, self.shared_attention_state, topology
         )

@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -240,6 +240,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
+    qsli_metadata_cache: dict[tuple[int, ...], torch.Tensor] | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -681,7 +682,7 @@ class AscendDSAV41Impl:
                 latent.squeeze(1),
             )
 
-    def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
+    def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer, qsli_metadata_cache=None):
         num_tokens = positions.shape[0]
         if not self.role.has_long_context:
             return None
@@ -715,6 +716,7 @@ class AscendDSAV41Impl:
             candidate_lengths=(None if shared.candidate_lengths is None else shared.candidate_lengths[:num_tokens]),
             topk_lengths=(None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens]),
             indices_output=shared.topk_indices[:num_tokens],
+            qsli_metadata_cache=qsli_metadata_cache,
         )
         # An empty long-context cache does not write the stable output buffer.
         if selected.shape[1] == 0:
@@ -841,6 +843,21 @@ class AscendDSAV41Impl:
                 projector._forward_o_proj(o_proj_input, output)
             return output
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
+        qsli_metadata_cache = None
+        qsli_metadata_producer = getattr(attn, "qsli_metadata_producer", None)
+        if (
+            qsli_metadata_producer is not None
+            and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            and torch.npu.is_current_stream_capturing()
+        ):
+            assert metadata.indexer is not None
+            source_metadata = metadata.indexer.cache
+            # Use the rank-local Index K metadata, including for sharded PCP.
+            # A new capture must record a producer even if the builder
+            # reuses the Python metadata object.
+            if qsli_metadata_producer or source_metadata.qsli_metadata_cache is None:
+                source_metadata.qsli_metadata_cache = {}
+            qsli_metadata_cache = source_metadata.qsli_metadata_cache
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
         q, prepared_indexer = self._prepare_inputs_and_caches(
             attn, hidden_states, metadata, forward_context.attn_metadata
@@ -850,7 +867,11 @@ class AscendDSAV41Impl:
             positions = metadata.positions[:num_tokens]
             cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
             compressed_indices = self._select_sparse_indices(
-                attn, positions, metadata, prepared_indexer=prepared_indexer
+                attn,
+                positions,
+                metadata,
+                prepared_indexer=prepared_indexer,
+                qsli_metadata_cache=qsli_metadata_cache,
             )
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
             AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
