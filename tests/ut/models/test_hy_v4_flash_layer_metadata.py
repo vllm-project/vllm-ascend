@@ -177,3 +177,32 @@ def test_model_binds_each_module_to_owner_and_head_to_last_layer():
         assert layer.mlp.metadata_layer_name == layer.mlp.gate.metadata_layer_name == expected
         assert layer.engram_layer.metadata_layer_name == expected
     assert head.metadata_layer_name == layers[-1].self_attn.layer_name
+
+
+def test_short_graph_checks_all_sparse_groups_and_ignores_other_layers():
+    from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
+
+    manager = object.__new__(FlashAclGraphManager)
+    manager._short_limits = {"sparse1": 8, "sparse2": 16}
+    groups = {"window": object(), "sparse2": metadata(starts=(0, 16)), "sparse1": metadata(starts=(0, 8))}
+    assert manager._can_replay_short_graph(groups)
+    groups["sparse2"] = metadata(starts=(0, 17))
+    assert not manager._can_replay_short_graph(groups)
+    del groups["sparse2"]
+    assert not manager._can_replay_short_graph(groups)
+
+
+@pytest.mark.parametrize(
+    ("flags", "prefill", "decode"),
+    [
+        (None, False, False),
+        ((), False, False),
+        ((True, True), True, False),
+        ((False, False), False, True),
+        ((False, True), False, False),
+    ],
+)
+def test_batch_classification_requires_known_uniform_request_flags(flags, prefill, decode):
+    batch = None if flags is None else SimpleNamespace(prefill_reqs=flags)
+    assert attention.is_prefill_batch(batch) is prefill
+    assert attention.is_decode_batch(batch) is decode

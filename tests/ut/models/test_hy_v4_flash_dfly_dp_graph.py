@@ -225,6 +225,9 @@ def test_nonuniform_target_queries_use_accepted_rows_and_request_state_mapping()
     assert spec.target_hidden_states[:3].tolist() == inputs.last_hidden_states[[2, 7, 8]].tolist()
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 30, 5)
     target = {"target.0": SimpleNamespace(block_table=torch.ones(3, 16, dtype=torch.int32))}
+    spec._init_attention_buffers()
+    spec.query_block_tables[0].fill_(17)
+    spec.query_indices[0].fill_(17)
     metadata = spec._query_attention_state(desc, 3, target)["draft.0"]
     assert metadata.indices[1:].eq(-1).all()
     assert metadata.block_table[3:].eq(0).all()

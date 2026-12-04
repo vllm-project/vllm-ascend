@@ -16,7 +16,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_decode_batch
+from .attention_ops import is_decode_batch, is_prefill_batch
 
 
 @triton.jit
@@ -427,9 +427,7 @@ class FlashHCPreLayer(HYV4HCPreLayer):
             return False
         batch = get_flash_attention_metadata(self.metadata_layer_name)
         return (
-            batch is not None
-            and bool(batch.prefill_reqs)
-            and not any(batch.prefill_reqs)
+            is_decode_batch(batch)
             and bool(batch.precise_decode_reqs)
             and all(batch.precise_decode_reqs)
             and bool(batch.query_start_loc)
@@ -468,9 +466,7 @@ class FlashHCPreLayer(HYV4HCPreLayer):
                 and weight.is_contiguous()
                 and scale.is_contiguous()
                 and bias.is_contiguous()
-                and batch is not None
-                and batch.prefill_reqs
-                and all(batch.prefill_reqs)
+                and is_prefill_batch(batch)
             ):
                 hidden, post, *_ = self.cann_pre_op(
                     x,
@@ -688,9 +684,7 @@ class FlashHCLayer(HYV4HCLayer):
                 and token_ids.is_contiguous()
                 and token_ids.device == hidden_states.device
                 and token_ids.numel() == hidden_states.shape[0]
-                and batch is not None
-                and batch.prefill_reqs
-                and all(batch.prefill_reqs)
+                and is_prefill_batch(batch)
             ):
                 return hidden_states
         return super().prepare_input(hidden_states)

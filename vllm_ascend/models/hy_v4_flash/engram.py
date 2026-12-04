@@ -30,8 +30,8 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_decode_batch, uses_decode_fusions
-from .config import uses_prefill_ops
+from .attention_ops import is_decode_batch, is_prefill_batch
+from .config import is_decode_consumer, uses_decode_fusions, uses_prefill_ops
 
 _CANN_ENGRAM_MAX_TOKENS = 512
 _CANN_RMS_ALIGNMENT = 32
@@ -105,28 +105,32 @@ def _engram_inverse_rms(value, weight, epsilon, use_cann, *, layer_name=None):
     return (value.square().mean(-1, keepdim=True) + epsilon).rsqrt()
 
 
-def batched_hashes(
-    input_ids, lookback, starts, token_map, multipliers, primes, offsets, pad_id, pad_token_id, visual_ids, output
+def _write_ngram_hashes(
+    current,
+    lookback,
+    request,
+    local,
+    position,
+    token_map,
+    multipliers,
+    primes,
+    offsets,
+    pad_id,
+    pad_token_id,
+    visual_ids,
+    output,
+    *,
+    live=None,
 ):
-    # Host request boundaries are already available at this caller.
-    lengths = [int(b) - int(a) for a, b in zip(starts, starts[1:])]
-    count = sum(lengths)
-    output.fill_(-1)
-    if count == 0:
-        return output
-    device = input_ids.device
-    request = torch.tensor([r for r, n in enumerate(lengths) for _ in range(n)], device=device, dtype=torch.long)
-    local = torch.tensor([i for n in lengths for i in range(n)], device=device, dtype=torch.long)
-    position = torch.arange(count, device=device)
-    current = input_ids[:count]
-    rolling = torch.zeros((multipliers.shape[0], count), dtype=torch.int64, device=device)
-    blocked = torch.zeros(count, dtype=torch.bool, device=device)
+    """Write the same request-local n-grams during eager execution and graph capture."""
+    rolling = torch.zeros((multipliers.shape[0], position.numel()), dtype=torch.int64, device=current.device)
+    blocked = torch.zeros_like(current, dtype=torch.bool)
     hashes = []
     for shift in range(multipliers.shape[1]):
         preceding = local - shift
         history_index = (-preceding - 1).clamp(0, lookback.shape[1] - 1)
         tokens = torch.where(
-            preceding >= 0, input_ids[(position - shift).clamp_min(0)], lookback[request, history_index]
+            preceding >= 0, current[(position - shift).clamp_min(0)], lookback[request, history_index]
         ).long()
         blocked = blocked | (tokens < 0) | (tokens >= token_map.numel())
         mapped = token_map[tokens.clamp(0, token_map.numel() - 1)].long()
@@ -139,7 +143,40 @@ def batched_hashes(
     invalid = (current < 0) | (current >= token_map.numel()) | (current == pad_token_id)
     for token in visual_ids:
         invalid = invalid | (current == token)
-    output[:, :count].copy_(torch.cat(hashes, dim=-1).masked_fill(invalid[None, :, None], -1).int())
+    if live is not None:
+        invalid = invalid | ~live
+    output.copy_(torch.cat(hashes, dim=-1).masked_fill(invalid[None, :, None], -1).int())
+
+
+def batched_hashes(
+    input_ids, lookback, starts, token_map, multipliers, primes, offsets, pad_id, pad_token_id, visual_ids, output
+):
+    # Host request boundaries are already available at this caller.
+    lengths = [int(b) - int(a) for a, b in zip(starts, starts[1:])]
+    count = sum(lengths)
+    output[:, count:].fill_(-1)
+    if count == 0:
+        return output
+    device = input_ids.device
+    request = torch.tensor([r for r, n in enumerate(lengths) for _ in range(n)], device=device, dtype=torch.long)
+    local = torch.tensor([i for n in lengths for i in range(n)], device=device, dtype=torch.long)
+    position = torch.arange(count, device=device)
+    current = input_ids[:count]
+    _write_ngram_hashes(
+        current,
+        lookback,
+        request,
+        local,
+        position,
+        token_map,
+        multipliers,
+        primes,
+        offsets,
+        pad_id,
+        pad_token_id,
+        visual_ids,
+        output[:, :count],
+    )
     return output
 
 
@@ -164,30 +201,22 @@ class DecodeHashGraph:
         self.output = output
 
         def forward():
-            rolling = torch.zeros((multipliers.shape[0], self.capacity), dtype=torch.int64, device=input_ids.device)
-            blocked = torch.zeros_like(self.live)
-            hashes = []
-            for shift in range(multipliers.shape[1]):
-                preceding = self.local - shift
-                history_index = (-preceding - 1).clamp(0, self.history.shape[1] - 1)
-                tokens = torch.where(
-                    preceding >= 0,
-                    self.ids[(self.position - shift).clamp_min(0)],
-                    self.history[self.request, history_index],
-                ).long()
-                blocked = blocked | (tokens < 0) | (tokens >= token_map.numel())
-                mapped = token_map[tokens.clamp(0, token_map.numel() - 1)].long()
-                mapped = torch.where(blocked, pad_id, mapped)
-                rolling = torch.bitwise_xor(rolling, mapped * multipliers[:, shift, None])
-                if shift:
-                    hashes.append(
-                        rolling.unsqueeze(-1) % primes[:, None, shift - 1]
-                        + offsets.reshape_as(primes)[:, None, shift - 1]
-                    )
-            invalid = (~self.live) | (self.ids < 0) | (self.ids >= token_map.numel()) | (self.ids == pad_token_id)
-            for token in visual_ids:
-                invalid = invalid | (self.ids == token)
-            output.copy_(torch.cat(hashes, dim=-1).masked_fill(invalid[None, :, None], -1).int())
+            _write_ngram_hashes(
+                self.ids,
+                self.history,
+                self.request,
+                self.local,
+                self.position,
+                token_map,
+                multipliers,
+                primes,
+                offsets,
+                pad_id,
+                pad_token_id,
+                visual_ids,
+                output,
+                live=self.live,
+            )
 
         # Capture only on a cache miss, outside measured steady-state windows.
         for _ in range(2):
@@ -244,8 +273,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             and starts_device.device == input_ids.device
             and self.layout.lookup_table is not None
             and lookback is not None
-            and batch.prefill_reqs
-            and all(batch.prefill_reqs)
+            and is_prefill_batch(batch)
             and 128 <= starts[-1] <= input_ids.numel()
             and lookback.shape == (len(starts) - 1, self.lookback_depth)
             and self.lookback_depth == 2
@@ -597,13 +625,7 @@ class FlashEngram(nn.Module):
     def __init__(self, vllm_config, layout, layer_id, prefix):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
-        transfer = vllm_config.kv_transfer_config
-        self.use_cann_inverse_rms = (
-            is_950()
-            and hasattr(torch_npu, "npu_rms_norm")
-            and transfer is not None
-            and transfer.kv_role == "kv_consumer"
-        )
+        self.use_cann_inverse_rms = is_950() and hasattr(torch_npu, "npu_rms_norm") and is_decode_consumer(vllm_config)
         index = layout.layer_ids.index(layer_id)
         sizes = [p for order in layout.primes[index] for p in order]
         storage = vllm_config.engram_config

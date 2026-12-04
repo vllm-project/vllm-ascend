@@ -13,7 +13,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 
@@ -22,6 +22,17 @@ def uses_prefill_ops(vllm_config) -> bool:
     """Select the optimized operator family for dedicated Prefill instances."""
     transfer = vllm_config.kv_transfer_config
     return transfer is not None and transfer.kv_role == "kv_producer"
+
+
+def is_decode_consumer(vllm_config) -> bool:
+    """Whether this instance receives KV from a dedicated prefill service."""
+    transfer = vllm_config.kv_transfer_config
+    return transfer is not None and transfer.kv_role == "kv_consumer"
+
+
+def uses_decode_fusions(vllm_config) -> bool:
+    """Ascend 950 supports these fusions in both mixed and dedicated decode services."""
+    return not uses_prefill_ops(vllm_config) and is_950()
 
 
 def uses_eager_prefill_fusions(vllm_config) -> bool:
@@ -94,3 +105,35 @@ def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCac
                 raise ValueError("HY4 packed cache layers in a group must have identical specs.")
             groups.append(KVCacheGroup.from_layers(layers))
     return groups
+
+
+def hy4_packed_cache_regions(
+    config: KVCacheConfig, specs: dict[str, KVCacheSpec]
+) -> tuple[int, dict[str, tuple[int, int]]]:
+    """Resolve per-layer byte views before the worker allocates the shared backing tensor."""
+    from vllm_ascend.utils import get_kv_cache_tensor_layers
+
+    descriptors = config.kv_cache_tensors
+    sizes = {descriptor.size for descriptor in descriptors}
+    if len(sizes) != 1:
+        raise ValueError("HY4 packed KV cache requires one shared backing allocation.")
+    size = sizes.pop()
+    regions = {}
+    for descriptor in descriptors:
+        for index, name in enumerate(get_kv_cache_tensor_layers(descriptor)):
+            if name not in specs or name in regions:
+                raise ValueError(f"Unexpected or duplicate HY4 packed KV cache layer: {name}.")
+            page_size = specs[name].page_size_bytes
+            length = config.num_blocks * page_size
+            start = descriptor.offset + index * descriptor.layer_stride
+            if (
+                descriptor.layer_stride != length
+                or descriptor.block_stride != page_size
+                or start < 0
+                or start + length > size
+            ):
+                raise ValueError(f"Invalid HY4 packed KV cache descriptor for {name}.")
+            regions[name] = (start, length)
+    if regions.keys() != specs.keys():
+        raise ValueError("HY4 packed KV cache descriptors must cover every layer.")
+    return size, regions
