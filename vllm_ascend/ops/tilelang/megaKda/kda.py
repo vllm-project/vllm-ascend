@@ -14,6 +14,8 @@ from .kda_projection import pack_weight, program
 from .kda_recurrent import small_batch_program
 from .kda_recurrent_simd import small_batch_program as simd_middle_program
 
+WEIGHT_REUSE_BATCHES_BY_TOKENS = {2: range(3, 6), 5: range(2, 5)}
+
 
 def abi_program(c):
     B, L, hidden_size, H, D = T.dynamic("B"), c.tokens, 4096, 64, 128
@@ -86,7 +88,7 @@ def abi_program(c):
     return main
 
 
-def compose(c, layout, lower, *, part):
+def compose(c, layout, lower, *, part, reuse_weights=False):
     names = ("q", "g", "mid", "o")
     m = c.tile_rows
     # Each phase reuses the physical L1, UB and L0 buffers.
@@ -103,7 +105,12 @@ def compose(c, layout, lower, *, part):
         lambda c, layout: program(4096, 24896, m, n, 256 if m in (96, 112) else 128, tokens=c.tokens, cache_hint=4),
         lambda c, layout: gate_projection_program(c),
         lambda c, layout: mid_program(
-            c, page_layout=layout, batch_gates=not inline_gates, fast_math=True, strided_history=c.strided_history
+            c,
+            page_layout=layout,
+            batch_gates=not inline_gates,
+            fast_math=True,
+            reuse_weights=reuse_weights,
+            strided_history=c.strided_history,
         ),
         lambda c, layout: program(8192, 4096, m, 128, out_k, tokens=c.tokens, k_group=c.output_k_group),
     )
@@ -211,6 +218,7 @@ def compile_hybrid(
     vector_checkpoint=False,
     *,
     part,
+    reuse_weights=False,
 ):
     from tilelang.jit.kernel import JITKernel
 
@@ -235,7 +243,7 @@ def compile_hybrid(
         def _compile_artifact(self, *args, **kwargs):
             lower = super()._compile_artifact
             helpers, shared_bytes, callee_fields = compose(
-                cfg, layout, lambda f: lower(f, *args[1:], **kwargs), part=part
+                cfg, layout, lambda f: lower(f, *args[1:], **kwargs), part=part, reuse_weights=reuse_weights
             )
             artifact = lower(*args, **kwargs)
             for symbol, func in list(artifact.device_mod.functions.items()):
@@ -429,7 +437,12 @@ class WholeKDA:
             input_part = "balanced_input" if paired and batch == 7 else "input"
             compile_hybrid(*schedule, vector_checkpoint=vector_checkpoint, part=input_part)(*args)
 
-        compile_hybrid(*schedule, vector_checkpoint=vector_checkpoint, part="middle")(*args)
+        # Each core revisits the same head pair across requests. Keep its
+        # convolution, decay, and bias weights resident across short batches.
+        reuse_weights = self.atlas_850e and batch in WEIGHT_REUSE_BATCHES_BY_TOKENS.get(tokens, ())
+        compile_hybrid(*schedule, vector_checkpoint=vector_checkpoint, part="middle", reuse_weights=reuse_weights)(
+            *args
+        )
 
         # Keep the staggered output schedule for two six-token requests.
         short_output = self.atlas_850e and m == 16 and batch <= 10 and tokens <= 8 and (batch, tokens) != (2, 6)

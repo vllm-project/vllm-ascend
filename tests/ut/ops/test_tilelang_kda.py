@@ -69,9 +69,21 @@ def operator(kda):
         (2, 6, True, 16, False, False, False, True, 4),
         (2, 8, True, 16, False, False, False, False, 0),
         (3, 6, True, 32, False, False, False, True, 4),
+        (2, 2, True, 16, False, False, False, False, 0),
+        (3, 2, True, 16, False, False, False, False, 0),
+        (3, 2, False, 16, False, False, False, False, 0),
+        (5, 2, True, 16, False, False, False, False, 0),
+        (6, 2, True, 16, False, False, False, False, 0),
+        (4, 4, True, 16, False, False, False, False, 0),
+        (2, 5, True, 16, False, False, False, False, 0),
+        (4, 5, True, 32, False, False, False, False, 0),
+        (5, 5, True, 32, False, False, False, False, 0),
+        (6, 5, True, 32, False, False, False, False, 0),
         (6, 6, True, 48, False, False, False, True, 4),
+        (7, 4, True, 32, False, False, False, False, 0),
         (7, 6, True, 64, True, True, True, False, 1),
         (9, 6, True, 64, True, True, True, False, 1),
+        (9, 8, True, 80, False, False, False, False, 0),
         (10, 6, True, 64, True, True, True, False, 1),
         (10, 6, False, 64, True, False, True, True, 0),
         (11, 6, True, 80, True, False, False, False, 0),
@@ -110,8 +122,11 @@ def test_whole_kda_dispatch(
     first = "balanced_input" if paired and batch == 7 else "input"
     short_output = atlas_850e and rows <= 16 and batch <= 10 and tokens <= 8 and (batch, tokens) != (2, 6)
     parts = (first, "middle") if short_output else (first, "middle", "output")
+    reuse_weights = atlas_850e and (batch, tokens) in {(3, 2), (4, 2), (5, 2), (2, 5), (3, 5), (4, 5)}
+    middle_options = {"reuse_weights": reuse_weights}
     assert compile_kernel.call_args_list == [
-        call(*schedule, vector_checkpoint=vector_checkpoint, part=part) for part in parts
+        call(*schedule, vector_checkpoint=vector_checkpoint, part=part, **(middle_options if part == "middle" else {}))
+        for part in parts
     ]
     assert compile_kernel.return_value.call_count == len(parts)
     args = compile_kernel.return_value.call_args.args
@@ -185,14 +200,20 @@ def test_each_window_length_dispatches_three_stages(kda, operator, tokens):
         {1: 4, 6: 1, 10: 4}.get(tokens, 0),
     )
     parts = ("input", "middle") if tokens == 1 else ("input", "middle", "output")
-    assert compile_kernel.call_args_list == [call(*schedule, vector_checkpoint=False, part=part) for part in parts]
+    assert compile_kernel.call_args_list == [
+        call(*schedule, vector_checkpoint=False, part=part, **({"reuse_weights": False} if part == "middle" else {}))
+        for part in parts
+    ]
     assert compile_kernel.return_value.call_count + compile_output.return_value.call_count == 3
 
 
-@pytest.mark.parametrize(("tokens", "separate_gates"), [(8, False), (9, True), (16, True)])
-def test_single_request_gate_schedule(kda, tokens, separate_gates):
+@pytest.mark.parametrize(
+    ("batch", "tokens", "separate_gates", "reuse_weights"),
+    [(1, 8, False, False), (1, 9, True, False), (1, 16, True, False), (2, 5, True, True)],
+)
+def test_middle_gate_schedule(kda, batch, tokens, separate_gates, reuse_weights):
     config = SimpleNamespace(
-        batch=1,
+        batch=batch,
         tokens=tokens,
         tile_rows=16,
         simd=False,
@@ -210,8 +231,9 @@ def test_single_request_gate_schedule(kda, tokens, separate_gates):
         patch.object(kda, "gate_projection_program"),
         patch.object(kda, "small_batch_program") as middle,
     ):
-        source, _, _ = kda.compose(config, (), lambda _: phase, part="middle")
+        source, _, _ = kda.compose(config, (), lambda _: phase, part="middle", reuse_weights=reuse_weights)
     assert middle.call_args.kwargs["batch_gates"] is separate_gates
+    assert middle.call_args.kwargs["reuse_weights"] is reuse_weights
     assert ("piece_g(B);" in source) is separate_gates
 
 
@@ -239,6 +261,7 @@ def test_long_window_with_padded_history(kda, operator, conv_row, atlas_850e, st
         4 if atlas_850e else 0,
         vector_checkpoint=False,
         part="middle",
+        reuse_weights=False,
     )
 
 

@@ -232,7 +232,20 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     ("batch", "tokens", "vendor_gemm"),
     [
         (batch, tokens, False)
-        for batch, tokens in ((1, 1), (2, 1), (4, 6), (7, 6), (10, 6), (2, 9), (10, 9), (8, 10), (1, 16), (10, 16))
+        for batch, tokens in (
+            (1, 1),
+            (2, 1),
+            (4, 5),
+            (4, 6),
+            (5, 2),
+            (7, 6),
+            (10, 6),
+            (2, 9),
+            (10, 9),
+            (8, 10),
+            (1, 16),
+            (10, 16),
+        )
     ]
     + [(8, 10, True), (32, 10, True)],
 )
