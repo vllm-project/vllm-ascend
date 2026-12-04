@@ -11,9 +11,7 @@ class AscendECCPUScheduler(ECCPUScheduler):
             from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import DataTransport
 
             if not hasattr(ECCPUScheduler, "_create_data_transport") or not hasattr(DataTransport, "region_in_use"):
-                raise RuntimeError(
-                    "HIXL EC requires vLLM with transport factory and DMA quarantine support; see prototype docs"
-                )
+                raise RuntimeError("HIXL EC requires vLLM with transport factory and DMA quarantine support")
         super().__init__(vllm_config)
 
     def _create_data_transport(self, engine_id):

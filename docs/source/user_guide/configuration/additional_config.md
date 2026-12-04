@@ -36,7 +36,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
-| `ec_hixl` | dict | `None` | Experimental ECCPU HIXL resources: required `endpoint: str` and `device: int >= 0`, optional `options: dict[str, str]` (default `{}`). Used with `ec_transport="hixl"`. See [ECCPU HIXL](../feature_guide/ec_cpu_hixl.md). |
+| `ec_hixl` | dict | `None` | Experimental ECCPU HIXL resources: required `endpoint: str` and `device: int >= 0`, optional `options: dict[str, str]` (default `{}`). Used with `ec_transport="hixl"`. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
