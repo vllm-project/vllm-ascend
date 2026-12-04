@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from importlib.util import find_spec
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from vllm.config import ModelConfig
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
@@ -10,7 +10,7 @@ from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM
 
 # vLLM main moved Qwen2 to the Transformers backend. Keep the native
 # implementation on supported release pins where it is still registered.
-if find_spec("vllm.model_executor.models.qwen2") is None:
+if TYPE_CHECKING or find_spec("vllm.model_executor.models.qwen2") is None:
     from vllm.model_executor.models.transformers import TransformersForCausalLM as Qwen2ForCausalLM
 else:
     from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
