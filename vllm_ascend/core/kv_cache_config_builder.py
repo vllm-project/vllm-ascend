@@ -41,8 +41,8 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_group_view,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    get_cache_reuse_policy,
     get_layerwise_offload_config,
-    get_spec_reuse_rules,
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -270,7 +270,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> int | None:
         """Return the device memory cost per global block ID."""
         extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
-        if extra_config is not None and kv_cache_groups and get_spec_reuse_rules(vllm_config) is not None:
+        if extra_config is not None and kv_cache_groups and get_cache_reuse_policy(vllm_config) is not None:
             probe = self.get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=1)
             backing_bytes = get_layerwise_reuse_backing_bytes(probe)
             if backing_bytes is not None:
