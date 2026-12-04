@@ -20,9 +20,10 @@ from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
+from .attention_metadata import flash_metadata_batch
 from .attention_ops import uses_decode_fusions
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
-from .prefill_rope import Hy4PrefillRopeState
+from .rope import Hy4PrefillRopeState
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -364,8 +365,6 @@ class FlashModelState(AscendModelState):
             and not getattr(input_batch, "has_prefill", True)
             and not kwargs.get("for_capture", False)
         ):
-            from .attention import flash_metadata_batch
-
             with flash_metadata_batch():
                 return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
         return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)

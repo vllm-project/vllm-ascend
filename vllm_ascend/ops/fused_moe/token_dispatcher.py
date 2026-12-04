@@ -482,7 +482,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             act_quant_type=act_quant_type,
         )
         if fuse_local_mask:
-            from vllm_ascend.models.hy_v4_flash.prefill_ops.moe import mask_local_experts
+            from vllm_ascend.models.hy_v4_flash.moe import mask_local_experts
 
             # MXFP8's second expert projection returns BF16 on this dispatch path.
             bf16_combine = quant_type == QuantType.W8A8MXFP and sorted_hidden_states.dtype in (

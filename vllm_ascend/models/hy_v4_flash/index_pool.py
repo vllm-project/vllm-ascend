@@ -13,7 +13,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash.reference import INDEX_DIM, indexpool_fp8, pooled_keys
 
-from . import ops as triton_ops
+from . import attention_ops as triton_ops
 from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import MAX_FUSED_INDEXPOOL_ROWS, is_decode_batch, native_indexpool_rope, reuse_prefill_metadata
 
@@ -30,7 +30,7 @@ def _indexpool_hadamard_basis(device, stream_handle):
 
 
 def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
-    from .prefill_ops.indexer import round_prefill_fp8_rows
+    from .indexer_prefill import round_prefill_fp8_rows
 
     stream = torch.npu.current_stream(vectors.device)
     basis = _indexpool_hadamard_basis(vectors.device, stream.npu_stream)
@@ -118,7 +118,7 @@ class FlashIndexPool(nn.Module):
             and positions.ndim in (1, 2)
             and (positions.ndim == 1 or (positions.shape[0] == 3 and self.sections))
         ):
-            from .prefill_ops.indexer import apply_factors, make_factors
+            from .indexer_prefill import apply_factors, make_factors
 
             stream = torch.npu.current_stream(vectors.device).npu_stream
             sections = tuple(self.sections) if self.sections else None
@@ -296,7 +296,7 @@ class FlashIndexPool(nn.Module):
             and self.key_norm.weight.is_contiguous()
             and 128 <= groups <= 1024
         ):
-            from .prefill_ops.indexer import pool_with_inverse_norm
+            from .indexer_prefill import pool_with_inverse_norm
 
             raw_fp32 = raw.float()
             values = self.key_value_projection(raw_fp32)

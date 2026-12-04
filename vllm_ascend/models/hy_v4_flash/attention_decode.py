@@ -12,7 +12,7 @@ from vllm_ascend.models.hy_v4_flash.reference import (
     window_candidates,
 )
 
-from . import ops as triton_ops
+from . import attention_ops as triton_ops
 from .attention_ops import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,

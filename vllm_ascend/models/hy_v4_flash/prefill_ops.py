@@ -8,61 +8,25 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
-from ..attention_ops import build_mla_logits as _build_window_logits
-from ..attention_ops import logical_positions, reuse_prefill_metadata
+from .attention_ops import build_mla_logits as _build_window_logits
+from .attention_ops import logical_positions, reuse_prefill_metadata
+from .cache import gather_c8_rows_torch as gather_c8_rows
+from .cache import gather_prefill_c8_qk as gather_c8_qk
+from .cache import write_prefill_c8_rows as write_c8_rows
+from .indexer_prefill import copy_pool_keys, encode_indexpool_fp8, read_prefill_pool
 
-
-@triton.jit(do_not_specialize=["rows"])
-def _gather_mrope_factors(
-    cache,
-    positions,
-    cosine,
-    sine,
-    rows,
-    POS_SIZE: tl.constexpr,
-    POS_AXIS: tl.constexpr,
-    POS_ROW: tl.constexpr,
-    HEIGHT_BITS: tl.constexpr,
-    WIDTH_BITS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    lane = tl.arange(0, 64)
-    channel = lane // 2
-    hbits = tl.full((), HEIGHT_BITS, tl.uint32)
-    wbits = tl.full((), WIDTH_BITS, tl.uint32)
-    axis = ((hbits >> channel) & 1) + 2 * ((wbits >> channel) & 1)
-    position = tl.load(positions + axis[None, :] * POS_AXIS + row[:, None] * POS_ROW, row[:, None] < rows, other=0)
-    position = tl.where(position < 0, position + POS_SIZE, position).to(tl.int32)
-    index = position * 64 + channel[None, :]
-    cos = tl.load(cache + index, row[:, None] < rows, other=0)
-    sin = tl.load(cache + index + 32, row[:, None] < rows, other=0)
-    offset = row[:, None] * 64 + lane[None, :]
-    tl.store(cosine + offset, cos, row[:, None] < rows)
-    tl.store(sine + offset, sin, row[:, None] < rows)
-
-
-def mrope_channel_bits(section):
-    return tuple(sum(1 << col for col in range(32) if col % 3 == axis and col < section[axis] * 3) for axis in (1, 2))
-
-
-def gather_mrope_factors(cache, positions, channel_bits):
-    rows = positions.shape[1]
-    cosine = torch.empty((1, rows, 1, 64), dtype=cache.dtype, device=cache.device)
-    sine = torch.empty_like(cosine)
-    block = 16
-    _gather_mrope_factors[(triton.cdiv(rows, block),)](
-        cache,
-        positions,
-        cosine,
-        sine,
-        rows,
-        cache.shape[0],
-        *positions.stride(),
-        *channel_bits,
-        block,
-    )
-    return cosine, sine
+__all__ = [
+    "build_mla_logits",
+    "gather_c8_qk",
+    "gather_c8_rows",
+    "write_c8_rows",
+    "copy_pool_keys",
+    "read_prefill_pool",
+    "encode_indexpool_fp8",
+    "gate_dynamic_mx_quant",
+    "attend_window_chunks",
+    "pack_attention_projections",
+]
 
 
 @triton.jit

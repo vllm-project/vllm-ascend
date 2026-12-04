@@ -177,7 +177,7 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
         and keys.device == cache.device
         and supports_paged_cache_copy(cache, block_table, block_size)
     ):
-        from ..indexer import copy_pool_keys as write_paged_pool
+        from .indexer import copy_pool_keys as write_paged_pool
 
         write_paged_pool(cache, block_table, keys, first_group, block_size, ratio, write=True)
         return

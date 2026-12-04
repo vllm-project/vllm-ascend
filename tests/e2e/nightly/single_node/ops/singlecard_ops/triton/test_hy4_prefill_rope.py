@@ -12,7 +12,7 @@ from vllm.v1.worker.gpu.mm.rope import RopeState
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash.engram_hash import fused_engram_hashes
-from vllm_ascend.models.hy_v4_flash.prefill_rope import Hy4PrefillRopeState
+from vllm_ascend.models.hy_v4_flash.rope import Hy4PrefillRopeState
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
 from vllm_ascend.worker.v2.hy4_prefill_inputs import prepare_hy4_prefill_inputs
 

@@ -4,15 +4,14 @@
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from vllm_ascend.models.hy_v4_flash import attention_metadata as metadata
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -22,20 +21,6 @@ def definition(file, names, namespace):
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), file, "exec"), namespace)
     return namespace
-
-
-ns = definition(
-    "attention.py",
-    ["flash_metadata_batch", "_flash_request_fields"],
-    {
-        "torch": torch,
-        "dataclass": dataclass,
-        "contextmanager": contextmanager,
-        "_metadata_batch_fields": ContextVar("test_metadata_fields", default=None),
-    },
-)
-definition("attention_metadata.py", ["FlashAttentionMetadata"], ns)
-fields, scope = ns["_flash_request_fields"], ns["flash_metadata_batch"]
 
 
 @pytest.mark.parametrize("n", [0, 1, 8, 32])
@@ -57,11 +42,11 @@ def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
         tuple(not x for x in prefill) if precise else (),
         prefill,
     )
-    with scope():
-        results = [fields(meta, precise) for _ in range(7)]
+    with metadata.flash_metadata_batch():
+        results = [metadata.flash_request_fields(meta, precise) for _ in range(7)]
         assert all(x == expected and x is results[0] for x in results)
         groups = [
-            ns["FlashAttentionMetadata"](
+            metadata.FlashAttentionMetadata(
                 results[i][0],
                 results[i][1],
                 torch.tensor([i]),
@@ -74,11 +59,11 @@ def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
         assert len({id(x) for x in groups}) == 7
         assert [x.block_table.item() for x in groups] == list(range(7))
         assert [x.slot_mapping.item() for x in groups] == list(range(1, 8))
-    assert ns["_metadata_batch_fields"].get() is None
+    assert metadata._metadata_batch_fields.get() is None
     # Same buffers contain the next batch: old values must never survive the scope.
     meta.seq_lens_cpu.add_(1)
-    with scope():
-        assert fields(meta, precise)[1] == tuple(meta.seq_lens_cpu.tolist())
+    with metadata.flash_metadata_batch():
+        assert metadata.flash_request_fields(meta, precise)[1] == tuple(meta.seq_lens_cpu.tolist())
 
 
 def test_distinct_sources_and_request_counts_do_not_alias():
@@ -90,21 +75,21 @@ def test_distinct_sources_and_request_counts_do_not_alias():
     )
     b = SimpleNamespace(**vars(a))
     b.seq_lens_cpu = torch.tensor([30, 40])
-    with scope():
-        assert fields(a, True)[1] == (10, 20)
-        assert fields(b, True)[1] == (30, 40)
+    with metadata.flash_metadata_batch():
+        assert metadata.flash_request_fields(a, True)[1] == (10, 20)
+        assert metadata.flash_request_fields(b, True)[1] == (30, 40)
         b.num_reqs = 1
-        assert fields(b, True)[1] == (30,)
+        assert metadata.flash_request_fields(b, True)[1] == (30,)
 
 
 def test_nested_and_failed_scopes_reset():
-    with scope():
-        outer = ns["_metadata_batch_fields"].get()
-        with pytest.raises(RuntimeError), scope():
-            assert ns["_metadata_batch_fields"].get() is not outer
+    with metadata.flash_metadata_batch():
+        outer = metadata._metadata_batch_fields.get()
+        with pytest.raises(RuntimeError), metadata.flash_metadata_batch():
+            assert metadata._metadata_batch_fields.get() is not outer
             raise RuntimeError("metadata failure")
-        assert ns["_metadata_batch_fields"].get() is outer
-    assert ns["_metadata_batch_fields"].get() is None
+        assert metadata._metadata_batch_fields.get() is outer
+    assert metadata._metadata_batch_fields.get() is None
 
 
 def test_download_dependency_runs_off_caller_and_precedes_lookup():

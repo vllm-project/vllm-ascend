@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_ascend.models.hy_v4_flash.fia_lengths import FIALengthProvider
+from vllm_ascend.models.hy_v4_flash.attention_metadata import FIALengthProvider
 
 
 def metadata(lengths, queries=6):

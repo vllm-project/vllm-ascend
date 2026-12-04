@@ -18,7 +18,7 @@ from vllm_ascend.models.hy_v4_flash.reference import (
 )
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
-from . import ops as triton_ops
+from . import attention_ops as triton_ops
 from .attention_ops import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
@@ -30,8 +30,7 @@ from .attention_ops import (
     reuse_prefill_metadata,
 )
 from .c8_attention import attend_c8_v2, attend_c8_window, supports_c8_prefill_heads
-from .cache import supports_c8_qk_heads
-from .prefill_ops.cache import copy_paged_cache_lanes, supports_paged_cache_copy
+from .cache import copy_paged_cache_lanes, supports_c8_qk_heads, supports_paged_cache_copy
 
 logger = init_logger_ascend(__name__)
 
@@ -60,7 +59,7 @@ class EagerAttentionMixin:
             score_pool = fallback_pool[:groups]
         select_candidates = sparse_candidates
         if use_cann_sparse:
-            from .prefill_ops.indexer import select_partial_prefill_pool
+            from .indexer_prefill import select_partial_prefill_pool
 
             select_candidates = select_partial_prefill_pool
         if use_cann_sparse or can_store_bf16:
@@ -82,7 +81,7 @@ class EagerAttentionMixin:
     def _write_early_prefill_windows(
         self, prefill_query, shared_kv, first_position, history_start, seq_len, start, dtype, wv, write_output
     ):
-        from .prefill_ops.fusions import attend_window_chunks
+        from .prefill_ops import attend_window_chunks
 
         early_contexts = attend_window_chunks(
             prefill_query,
@@ -352,7 +351,7 @@ class EagerAttentionMixin:
                 self.fuse_prefill_causal_prefix and is_prefill and snapshot is None and query.device.type == "npu"
             )
             if early_fusion and use_cann_sparse:
-                from .prefill_ops.indexer import build_full_recall_rows
+                from .indexer_prefill import build_full_recall_rows
 
                 history_budget = self.indexer.budget
                 ratio = self.indexer.ratio
