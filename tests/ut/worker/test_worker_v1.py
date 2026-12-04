@@ -2093,26 +2093,26 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.model_config.enable_sleep_mode = False
             worker.vllm_config.kv_transfer_config = None
 
-            # Create mock kv_cache_config
-            mock_kv_cache_config = MagicMock()
-            mock_kv_cache_config.needs_kv_cache_zeroing = False
-            mock_kv_cache_config.hash_block_size = 128
-            mock_kv_cache_config.cache_hit_alignment_tokens = 128
+            for fields, expected in (
+                ({"hash_block_size": 128, "cache_hit_alignment_tokens": 256}, (128, 256)),
+                ({"hash_block_size": 128}, (128, 1024)),
+                ({}, (512, 1024)),
+            ):
+                with self.subTest(fields=fields):
+                    cache_config = SimpleNamespace(hash_block_size=512, cache_hit_alignment_tokens=1024)
+                    worker.vllm_config.cache_config = cache_config
+                    kv_cache_config = SimpleNamespace(needs_kv_cache_zeroing=False, **fields)
+                    initialize = worker.model_runner.initialize_kv_cache
+                    initialize.reset_mock()
 
-            def check_resolved_metadata(*args, **kwargs):
-                assert worker.vllm_config.cache_config.hash_block_size == 128
-                assert worker.vllm_config.cache_config.cache_hit_alignment_tokens == 128
+                    def check_resolved_metadata(*args, _expected=expected, _cache=cache_config, **kwargs):
+                        self.assertEqual(
+                            (_cache.hash_block_size, _cache.cache_hit_alignment_tokens), _expected
+                        )
 
-            worker.model_runner.initialize_kv_cache.side_effect = check_resolved_metadata
-
-            # Test initialize_from_config
-            worker.initialize_from_config(mock_kv_cache_config)
-
-            # Verify calls
-            worker.model_runner.initialize_kv_cache.assert_called_once_with(
-                mock_kv_cache_config,
-                kv_cache_allocation_context=ANY,
-            )
+                    initialize.side_effect = check_resolved_metadata
+                    worker.initialize_from_config(kv_cache_config)
+                    initialize.assert_called_once_with(kv_cache_config, kv_cache_allocation_context=ANY)
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
     def test_initialize_from_config_initializes_kv_block_zeroer_for_mrv2_mamba(self, mock_ensure_kv_transfer):
