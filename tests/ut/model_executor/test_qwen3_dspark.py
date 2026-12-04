@@ -159,7 +159,7 @@ def test_quarot_draft_rebuild_preserves_vocab_layout(tmp_path, monkeypatch, mode
         model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=64, hidden_size=2)
     )
     group = SimpleNamespace(world_size=8, rank_in_group=0)
-    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config: "rotation")
+    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config, **_: "rotation")
     monkeypatch.setattr(qwen3_dflash2, "resolve_rotation_path", lambda config, **_: "rotation")
     monkeypatch.setattr(quarot_utils, "get_rotation_matrix", lambda path: rotation)
     monkeypatch.setattr(quarot_utils, "ParallelLMHead", vocab_ops.AscendParallelLMHead)

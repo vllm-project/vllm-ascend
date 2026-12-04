@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from vllm.config.vllm import set_current_vllm_config
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -17,6 +18,34 @@ from vllm_ascend.models.kimi_k3.kimi_k3_dspark import AscendK3DSparkForCausalLM
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as shared
+
+
+def test_align_draft_projection_with_cached_remote_quarot_matrix(tmp_path, monkeypatch):
+    rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]])
+    monkeypatch.setattr("vllm_ascend.quantization.utils.envs.VLLM_USE_MODELSCOPE", False)
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    cache_dir = tmp_path / "download-cache"
+    revision = "a" * 40
+    snapshot = cache_dir / "models--example--quarot-checkpoint" / "snapshots" / revision
+    cached_file = snapshot / "optional" / "quarot.safetensors"
+    cached_file.parent.mkdir(parents=True)
+    save_file({"global_rotation": rotation}, cached_file)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(model="example/quarot-checkpoint", revision=revision, hf_text_config=None),
+        load_config=SimpleNamespace(download_dir=str(cache_dir)),
+        quant_config=SimpleNamespace(
+            quant_description={
+                "optional": {"quarot": {"rotation_map": {"global_rotation": "optional/quarot.safetensors"}}}
+            }
+        ),
+    )
+    model = SimpleNamespace(model=object(), has_own_embed_tokens=True, has_own_lm_head=True)
+    projection = torch.nn.Linear(4, 2, bias=False)
+    original = projection.weight.detach().clone()
+
+    quarot_utils.align_draft_weights(model, projection, config)
+
+    torch.testing.assert_close(projection.weight, original @ torch.block_diag(rotation, rotation))
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -92,7 +121,7 @@ def test_post_process_aligns_weights_without_modifying_target(
         model_config=SimpleNamespace(model="/target", hf_text_config=SimpleNamespace(vocab_size=4, hidden_size=2))
     )
     rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64)
-    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda received: "/rotation" if rotated else None)
+    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda received, **kwargs: "/rotation" if rotated else None)
     monkeypatch.setattr(qwen3_dflash2, "resolve_rotation_path", lambda received, **_: "/rotation" if rotated else None)
     monkeypatch.setattr(quarot_utils, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size))
     loader = MagicMock(return_value=rotation)

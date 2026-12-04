@@ -191,7 +191,7 @@ def resolve_rotation_path(vllm_config, *, allow_fallback: bool = False) -> Path 
     a warning. Callers that must not change behavior keep the default
     ``allow_fallback=False``, which stays fully silent.
     """
-    rotation_path = get_rotation_path(vllm_config)
+    rotation_path = get_rotation_path(vllm_config, resolve_remote=True)
     if rotation_path is not None:
         return rotation_path
     if getattr(vllm_config, "quant_config", None) is None or not is_rot_weight_used(vllm_config):
