@@ -18,6 +18,8 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from pydantic import ValidationError
+from vllm.config import CacheConfig
 from vllm.model_executor.models.config import (
     HybridAttentionMambaModelConfig,
     MambaModelConfig,
@@ -31,7 +33,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import uses_external_mamba_prefix_cache
 
 
 def _model_config(**text_config):
@@ -83,7 +85,6 @@ def _config(
     connector=None,
     disable_hybrid=False,
     prefix_caching=False,
-    mamba_cache_mode="none",
     speculative_method=None,
 ):
     return SimpleNamespace(
@@ -96,7 +97,6 @@ def _config(
         cache_config=SimpleNamespace(
             block_size=128,
             mamba_page_size_padded=8192,
-            mamba_cache_mode=mamba_cache_mode,
             enable_prefix_caching=prefix_caching,
             mamba_block_size=None,
         ),
@@ -105,8 +105,9 @@ def _config(
 
 
 def _run(config):
-    native_verify = None if vllm_version_is("0.34.0") else MambaModelConfig.verify_and_update_config
-    with patch.object(MambaModelConfig, "verify_and_update_config", wraps=native_verify) as upstream:
+    with patch.object(
+        MambaModelConfig, "verify_and_update_config", wraps=MambaModelConfig.verify_and_update_config
+    ) as upstream:
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
     upstream.assert_called_once_with(config)
 
@@ -125,7 +126,7 @@ def test_hybrid_config_preserves_noncontiguous_page_sizes():
 @pytest.mark.parametrize("block_size", [None, 128, 2048])
 @pytest.mark.parametrize("use_mla", [True, False])
 def test_kpool_page_alignment_preserves_packed_and_regular_geometry(cache_dtype, block_size, use_mla):
-    config = _config(prefix_caching=True, mamba_cache_mode="align")
+    config = _config(prefix_caching=True)
     config.cache_config.cache_dtype = cache_dtype
     config.cache_config.block_size = block_size
     config.cache_config.mamba_page_size_padded = None
@@ -172,7 +173,7 @@ def test_kpool_page_alignment_preserves_packed_and_regular_geometry(cache_dtype,
 @pytest.mark.parametrize("cache_dtype", ["int8", "fp8"])
 @pytest.mark.parametrize("prefix_caching", [False, True])
 def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_caching):
-    config = _config(prefix_caching=prefix_caching, mamba_cache_mode="align" if prefix_caching else "none")
+    config = _config(prefix_caching=prefix_caching)
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     config.cache_config.cache_dtype = cache_dtype
     config.cache_config.user_specified_block_size = False
@@ -200,9 +201,8 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
         get_supported_kernel_block_sizes=lambda: [128],
     )
 
-    native_verify = None if vllm_version_is("0.34.0") else MambaModelConfig.verify_and_update_config
     with (
-        patch.object(MambaModelConfig, "verify_and_update_config", wraps=native_verify),
+        patch.object(MambaModelConfig, "verify_and_update_config", wraps=MambaModelConfig.verify_and_update_config),
         patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
         patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
     ):
@@ -240,10 +240,10 @@ def test_backend_alignment_delegates_regular_cache_geometry(use_mla, cache_dtype
 
 
 @pytest.mark.parametrize("tp_size", [8, 16])
-@pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
+@pytest.mark.parametrize("prefix_caching", [False, True])
 @pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8", "fp8", "turboquant_4bit_nc"])
-def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, mamba_cache_mode, cache_dtype):
-    config = _config(prefix_caching=mamba_cache_mode == "align", mamba_cache_mode=mamba_cache_mode)
+def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_caching, cache_dtype):
+    config = _config(prefix_caching=prefix_caching)
     config.parallel_config = SimpleNamespace(tensor_parallel_size=tp_size)
     config.cache_config.cache_dtype = cache_dtype
     config.cache_config.mamba_block_size = 131072
@@ -297,9 +297,7 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, mamba_cache
             NPUPlatform._align_hybrid_block_size(config, backend)
             assert config.cache_config.block_size == expected_block_size
             assert config.cache_config.mamba_page_size_padded == expected_block_size * token_bytes
-            assert config.cache_config.mamba_block_size == (
-                expected_block_size if mamba_cache_mode == "align" else 131072
-            )
+            assert config.cache_config.mamba_block_size == (expected_block_size if prefix_caching else 131072)
 
 
 @pytest.mark.parametrize(
@@ -341,10 +339,7 @@ def test_kv_store_aligns_mamba_cache_for_prefix_caching():
 
     _run(config)
 
-    if vllm_version_is("0.34.0"):
-        assert config.cache_config.mamba_cache_mode == "align"
-    else:
-        assert config.cache_config.enable_prefix_caching
+    assert config.cache_config.enable_prefix_caching
     assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
@@ -357,12 +352,8 @@ def test_disabled_hybrid_manager_does_not_force_align_mode():
 
     _run(config)
 
-    if vllm_version_is("0.34.0"):
-        assert config.cache_config.mamba_cache_mode == "none"
-        assert config.cache_config.mamba_block_size == config.model_config.max_model_len
-    else:
-        assert config.cache_config.enable_prefix_caching
-        assert config.cache_config.mamba_block_size == config.cache_config.block_size
+    assert config.cache_config.enable_prefix_caching
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
 def test_extract_hidden_states_does_not_force_align_mode():
@@ -374,23 +365,31 @@ def test_extract_hidden_states_does_not_force_align_mode():
 
     _run(config)
 
-    if vllm_version_is("0.34.0"):
-        assert config.cache_config.mamba_cache_mode == "none"
-        assert config.cache_config.mamba_block_size == config.model_config.max_model_len
-    else:
-        assert config.cache_config.enable_prefix_caching
-        assert config.cache_config.mamba_block_size == config.cache_config.block_size
+    assert config.cache_config.enable_prefix_caching
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
-def test_kv_store_rejects_non_align_explicit_mode():
+@pytest.mark.parametrize(
+    "disable_hybrid, speculative_method, external_prefix_cache",
+    [(False, None, True), (True, None, False), (False, "extract_hidden_states", False)],
+)
+def test_kv_store_respects_external_prefix_cache_without_local_reuse(
+    disable_hybrid, speculative_method, external_prefix_cache
+):
     config = _config(
         connector=SimpleNamespace(kv_connector="AscendStoreConnector"),
-        mamba_cache_mode="all",
+        disable_hybrid=disable_hybrid,
+        speculative_method=speculative_method,
     )
 
-    with (
-        patch.object(MambaModelConfig, "verify_and_update_config"),
-        patch("vllm_ascend.patch.platform.patch_mamba_config.vllm_version_is", return_value=True),
-        pytest.raises(AssertionError, match="only support 'align'"),
-    ):
-        HybridAttentionMambaModelConfig.verify_and_update_config(config)
+    _run(config)
+
+    assert not config.cache_config.enable_prefix_caching
+    assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+    assert uses_external_mamba_prefix_cache(config) is external_prefix_cache
+
+
+@pytest.mark.parametrize("legacy_mode", ["none", "align", "all"])
+def test_cache_config_rejects_removed_mamba_cache_mode(legacy_mode):
+    with pytest.raises(ValidationError, match="mamba_cache_mode"):
+        CacheConfig(**{"mamba_cache_mode": legacy_mode})
