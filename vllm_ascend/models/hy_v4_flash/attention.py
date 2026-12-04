@@ -3,13 +3,10 @@
 """Ascend MLA and IndexPool with cache pages owned by the vLLM scheduler."""
 
 import os
-from functools import lru_cache
-from typing import ClassVar
 
 import torch
 import torch_npu
 from torch import nn
-from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -21,13 +18,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
-from vllm.model_executor.models.extract_hidden_states import (
-    CacheOnlyAttentionBackend,
-    CacheOnlyAttentionImpl,
-)
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.triton_utils import HAS_TRITON
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
@@ -48,13 +40,14 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
 
 from . import attention_ops as triton_ops
-from .attention_decode import DecodeAttentionMixin
-from .attention_eager import EagerAttentionMixin
+from .attention_backend import FlashAttentionBackend, FlashAttentionImpl
+from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
 from .attention_metadata import (
     FIALengthProvider,
-    FlashAttentionMetadata,
-    flash_request_fields,
     get_flash_attention_metadata,
+)
+from .attention_metadata import (
+    FlashAttentionMetadata as FlashAttentionMetadata,
 )
 from .attention_ops import (
     ACL_FORMAT_ND,
@@ -71,13 +64,7 @@ from .attention_ops import (
     uses_decode_fusions,
 )
 from .cache import cache_slots, supports_paged_cache_copy, write_packed_cache_rows
-from .config import (
-    PACKED_CACHE_FORMAT,
-    has_cann_prefill_operators,
-    is_decode_consumer,
-    uses_eager_prefill_fusions,
-    uses_prefill_ops,
-)
+from .config import PACKED_CACHE_FORMAT, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
 from .index_pool import FlashIndexPool as FlashIndexPool
 from .indexer import INDEX_DIM
 
@@ -86,67 +73,7 @@ logger = init_logger_ascend(__name__)
 MAX_NATIVE_PREFILL_ROTARY_ROWS = 16384
 
 
-@lru_cache(maxsize=8)
-def _prefill_index_projection_stream(device):
-    return torch.npu.Stream(device=device)
-
-
-@lru_cache(maxsize=8)
-def _prefill_output_gate_stream(device):
-    return torch.npu.Stream(device=device)
-
-
-class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.precise_decode = vllm_config.speculative_config is not None
-
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        meta = common_attn_metadata
-        query_starts, seq_lens, precise_decode_reqs, prefill_reqs = flash_request_fields(meta, self.precise_decode)
-        return FlashAttentionMetadata(
-            query_starts,
-            seq_lens,
-            meta.block_table_tensor,
-            meta.slot_mapping,
-            precise_decode_reqs,
-            prefill_reqs=prefill_reqs,
-            query_start_loc_device=getattr(meta, "query_start_loc", None),
-        )
-
-    def build_for_cudagraph_capture(self, common_attn_metadata):
-        metadata = self.build(0, common_attn_metadata)
-        metadata.decode_seq_lens = common_attn_metadata.seq_lens
-        return metadata
-
-
-class FlashAttentionImpl(CacheOnlyAttentionImpl):
-    @staticmethod
-    def update_graph_params(*args, **kwargs):
-        # The captured operators read the runner's device metadata directly.
-        pass
-
-
-class FlashAttentionBackend(CacheOnlyAttentionBackend):
-    supports_updatable_graph = True
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
-
-    @staticmethod
-    def get_name():
-        return "HYV4_FLASH_ASCEND"
-
-    @staticmethod
-    def get_builder_cls():
-        return FlashMetadataBuilder
-
-    @staticmethod
-    def get_impl_cls():
-        return FlashAttentionImpl
-
-
-class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Module, AttentionLayerBase):
+class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
     supports_dcp = False
 
     def __init__(self, vllm_config, config, layer_idx, prefix, *, reuse_target=False):
@@ -204,20 +131,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self.fuse_c8_write = use_a5_c8
         self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)
         self.fuse_c8_prefill_window = self.use_cann_prefill and self.fuse_c8_qk
-        self.use_c8_prefill_li = (
-            self.use_cann_prefill
-            and self.fuse_c8_qk
-            and vllm_config.parallel_config.tensor_parallel_size == 1
-            and vllm_config.attention_config.indexer_kv_dtype in ("fp8", "fp8_e4m3")
-        )
-        self.use_expanded_window_prefill = (
-            self.fuse_c8_prefill_window
-            and self.is_window_layer
-            and vllm_config.model_config.enforce_eager
-            and self.window == 512
-            and (self.local_heads, self.nope_dim, self.rope_dim, self.v_dim) == (64, 192, 64, 256)
-            and has_cann_prefill_operators("flash_attn", "flash_attn_metadata")
-        )
         self.fuse_prefill_causal_prefix = self.use_cann_prefill and uses_eager_prefill_fusions(vllm_config)
         self.fuse_indexpool_select = use_a5_c8 and not reuse_target
         self.share_swa_c8_reads = use_a5_c8
@@ -296,7 +209,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         )
         # Absorbed MLA reads this projection's weight directly, as in DSV4.1 wo_a.
         self.kv_b_proj.skip_weight_nz_conversion = True
-        self._expanded_window_kv_projection = None
         self.register_buffer("_decode_key_projection", None, persistent=False)
         self.register_buffer("_decode_value_projection", None, persistent=False)
         self.linear_gate = ColumnParallelLinear(
@@ -549,19 +461,11 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
         out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
-        prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
-        overlap_gate = (
-            self.overlap_attn_output_gate and (graph_decode or prefill_overlap) and not self.sequence_parallel_output
-        )
+        overlap_gate = self.overlap_attn_output_gate and graph_decode and not self.sequence_parallel_output
         if overlap_gate:
-            if prefill_overlap:
-                logger.info_once("HYV4 Prefill overlaps the output gate projection with paged attention.")
-            else:
-                logger.info_once("HYV4 Flash overlaps the output gate projection with paged decode attention.")
-            main_stream = torch.npu.current_stream(hidden_states.device)
-            gate_stream = (
-                _prefill_output_gate_stream(hidden_states.device) if prefill_overlap else attention_calculation_stream()
-            )
+            logger.info_once("HYV4 Flash overlaps the output gate projection with paged decode attention.")
+            main_stream = torch.npu.current_stream()
+            gate_stream = attention_calculation_stream()
             gate_stream.wait_stream(main_stream)
             with npu_stream_switch(gate_stream, enabled=True):
                 hidden_states.record_stream(gate_stream)
@@ -619,117 +523,18 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
             return out
-        meta = metadata[self.layer_name]
-        cache = self.kv_cache.view(-1, self.cache_width)
-        block_size = self.kv_cache.shape[2]
-        num_tokens = meta.query_start_loc[-1]
-        if not num_tokens:
-            return out
-        snapshot = self.topk_snapshot
-        if snapshot is not None:
-            snapshot[:num_tokens].fill_(-1)
-        full_graph = meta.decode_seq_lens is not None
-        projected_index = None
-        index_stream = None
-        if (
-            reuse_prefill_output
-            and self.use_cann_prefill
-            and self.fuse_c8_qk
-            and not full_graph
-            and self.indexer is not None
-            and q_c is not None
-            and hidden.device.type == "npu"
-            and num_tokens >= 2048
-            and any((length - 1) // self.indexer.ratio > self.indexer.budget for length in meta.seq_lens)
-        ):
-            main_stream = torch.npu.current_stream(hidden.device)
-            index_stream = _prefill_index_projection_stream(hidden.device)
-            index_stream.wait_stream(main_stream)
-            with npu_stream_switch(index_stream, enabled=True):
-                hidden.record_stream(index_stream)
-                q_c.record_stream(index_stream)
-                projected_index = self.indexer.project_queries(hidden[:num_tokens], q_c[:num_tokens])
-            logger.info_once("HYV4 Prefill overlaps index query projections with the cache update.")
-        keys = self._write_cache_rows(
-            cache,
-            meta,
+        return FlashAttentionImpl.forward_paged(
+            self,
+            metadata[self.layer_name],
             hidden,
+            q_c,
+            q_nope,
+            q_pe,
             kv_c,
             k_pe,
             positions,
-            num_tokens,
-            full_graph=full_graph,
-        )
-        if (
-            getattr(self, "use_expanded_window_prefill", False)
-            and not full_graph
-            and snapshot is None
-            and block_size == 64
-        ):
-            from .window_flash256 import attend_expanded_window
-
-            value = attend_expanded_window(
-                q_nope[:num_tokens],
-                q_pe[:num_tokens],
-                cache,
-                meta,
-                self.kv_b_proj.weight,
-                self.learnable_sink_param,
-                self.scale,
-                projection_weights=self._expanded_window_kv_projection,
-            )
-            if value is not None:
-                logger.info_once("HYV4 Prefill uses native FlashAttn with expanded 256-wide K/V and sinks.")
-                value = value.reshape_as(out[:num_tokens])
-                if reuse_prefill_output:
-                    return value
-                out[:num_tokens].copy_(value)
-                return out
-        query, wv = self._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
-        if (
-            self.use_pd_decode
-            and self.use_fp8_cache
-            and self.indexer is not None
-            and self.incremental_index_pool
-            and self.fuse_indexpool_select
-            and block_size == 64
-            and (self.indexer.num_heads, self.indexer.ratio, self.indexer.budget) == (16, 4, 511)
-            and cache.device.type == "npu"
-            and self.decode_index_pages is None
-        ):
-            self.decode_index_pages = torch.zeros(
-                (cache.shape[0] // block_size, block_size // self.indexer.ratio, 1, INDEX_DIM),
-                dtype=torch.bfloat16,
-                device=cache.device,
-            )
-        if full_graph:
-            self._forward_decode_graph(meta, cache, block_size, hidden, q_c, positions, query, wv, out)
-            return out
-
-        if keys is not None and self.incremental_index_pool:
-            self._update_index_pool(cache, block_size, meta, keys, positions)
-        if self.decode_index_pages is not None:
-            from .indexer import refresh_pages
-
-            for request, length in enumerate(meta.seq_lens):
-                if meta.query_start_loc[request + 1] > meta.query_start_loc[request]:
-                    refresh_pages(cache, self.decode_index_pages, meta.block_table[request], block_size, length)
-        if index_stream is not None:
-            main_stream.wait_stream(index_stream)
-            for projection in projected_index:
-                projection.record_stream(main_stream)
-        return self._attend_eager(
-            meta,
-            cache,
-            block_size,
-            hidden,
-            q_c,
-            positions,
-            query,
-            wv,
             out,
-            reuse_output=reuse_prefill_output,
-            index_projections=projected_index,
+            reuse_prefill_output=reuse_prefill_output,
         )
 
     def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph):
@@ -1088,11 +893,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         if not (self.use_pd_decode or self.use_cann_prefill) or self.kv_b_proj.weight.device.type != "npu":
             return
         wk, wv = self._kv_b_weights()
-        if self.use_expanded_window_prefill and wk.dtype == wv.dtype == torch.bfloat16:
-            # Project straight into the FlashAttn K and V layouts. The final
-            # 64 K channels are filled with the position features at runtime.
-            key_weight = torch.nn.functional.pad(wk, (0, 0, 0, self.rope_dim))
-            self._expanded_window_kv_projection = (key_weight.flatten(0, 1), wv.contiguous().flatten(0, 1))
         wv = wv.transpose(1, 2)
         if self._decode_key_projection is None:
             self._decode_key_projection = wk.contiguous()

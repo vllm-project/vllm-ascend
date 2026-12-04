@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.models.hy_v4_flash import attention, attention_metadata, prefill_ops
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_metadata, prefill_ops
 from vllm_ascend.models.hy_v4_flash import cache as hy4_cache
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
 
@@ -202,8 +202,8 @@ def test_prefill_history_reuse_preserves_candidates_and_outputs(
 
         model._gather_attention_rows = recorded_gather
         out = torch.empty(starts[-1], heads * 4, dtype=torch.bfloat16)
-        model._attend_eager(
-            prefill_metadata, cache, block_size, query, query, torch.arange(starts[-1]), query, weight, out
+        attention_backend._attend_eager(
+            model, prefill_metadata, cache, block_size, query, query, torch.arange(starts[-1]), query, weight, out
         )
         outputs.append(out)
         snapshots.append(model.topk_snapshot.clone())

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash import attention, attention_decode, attention_ops
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
 from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
 from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
@@ -94,7 +94,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *args, device=None, **kwargs: arange(*args, device="cpu", **kwargs))
     monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
-    monkeypatch.setattr(attention_decode, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     calls = []
 
     def compact(query, packed, selected, sink, scale):
@@ -122,7 +122,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     cache = torch.zeros(1, 1000, dtype=torch.uint8)
     wv = torch.ones(heads, 512, 2, dtype=torch.bfloat16)
     out = torch.empty(3 * queries, heads * 2, dtype=torch.bfloat16)
-    layer._forward_decode_graph(meta, cache, 64, None, None, None, NativeQuery(), wv, out)
+    attention_backend._forward_decode_graph(layer, meta, cache, 64, None, None, None, NativeQuery(), wv, out)
 
     assert len(calls) == 1
     torch.testing.assert_close(layer.topk_snapshot, calls[0])
@@ -210,7 +210,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
         return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
 
     monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
-    got = layer._compact_c8_context(query, cache, table, block_size, ids)
+    got = attention_backend._compact_c8_context(layer, query, cache, table, block_size, ids)
     last = ids[..., -1].flatten()
     expected = torch.stack(
         (
@@ -243,7 +243,7 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
         assert visible.shape == (size, queries)
         return q.view(size, queries, 1)
 
-    def compact(q, kv, page_table, block_size, selected):
+    def compact(layer, q, kv, page_table, block_size, selected):
         torch.testing.assert_close(selected.view(-1, 1), rows)
         return selected.view(-1, 1)
 
@@ -260,18 +260,16 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
         fuse_indexpool_select=True,
         incremental_index_pool=True,
         decode_index_pages=object(),
-        ops=attention_decode.triton_ops,
+        ops=attention_backend.triton_ops,
         _short_indexpool_capture=False,
-        _update_decode_pool=lambda *args: None,
-        _compact_c8_context=compact,
     )
+    monkeypatch.setattr(attention_backend, "_update_decode_pool", lambda *args: None)
+    monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
     monkeypatch.setattr(indexer, "select_pages", select)
-    monkeypatch.setattr(attention_decode, "_head_bmm", lambda context, weight: context)
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
-    attention_decode.DecodeAttentionMixin._forward_decode_graph(
-        layer, meta, cache, 64, rows, rows, rows.T, query, None, out
-    )
+    attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
     assert request_tiles == [min(8, batch - start) for start in range(0, batch, 8)]
     assert torch.equal(out, rows)
 
