@@ -1,13 +1,15 @@
 import gc
 import math
 from dataclasses import dataclass
+from importlib import import_module
 
 import pytest
 import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 enable_custom_op()
 
@@ -309,3 +311,107 @@ def test_fused_sparse_attention_overlap_internal_planner_miss_then_all_hit_preci
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950 packed C8.")
+@pytest.mark.parametrize("cache_dtype", [torch.int8, torch.float8_e4m3fn])
+@pytest.mark.parametrize("bitmap", [False, True])
+@torch.inference_mode()
+def test_a5_packed_c8_host_write_duplicate_read_and_padding(cache_dtype: torch.dtype, bitmap: bool) -> None:
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    topk = 2048
+    scale = 0.125
+
+    def pack(values: torch.Tensor) -> torch.Tensor:
+        latent = values.view(-1, 1, 1).expand(-1, 1, KV_HEAD_DIM).to(cache_dtype).contiguous()
+        rope = torch.zeros(values.numel(), 1, ROPE_HEAD_DIM, dtype=torch.bfloat16)
+        scales = torch.full((values.numel(), 1, 4), scale, dtype=torch.float32)
+        return torch.cat((latent.view(torch.uint8), rope.view(torch.uint8), scales.view(torch.uint8)), dim=-1)
+
+    initial = pack(torch.ones(topk))
+    replacement = pack(torch.tensor([3.0, -2.0]))
+    key = initial.npu().view(cache_dtype)
+    host = allocate_mapped_host(tuple(replacement.shape), cache_dtype)
+    registration = host._hisparse_registration
+    try:
+        host.view(torch.uint8).copy_(replacement)
+        host_npu = torch.ops._C_ascend.hisparse_mapped_host_view(host, registration.address_of(host))
+        query = torch.zeros((4, 8, KV_HEAD_DIM + ROPE_HEAD_DIM), dtype=torch.bfloat16, device="npu")
+        indices = torch.full((4, 1, topk), -1, dtype=torch.int32)
+        indices[0, 0] = torch.arange(topk, dtype=torch.int32)
+        indices[1, 0, :129] = indices[0, 0, :129]
+        # Exclude the writer's destination so the duplicate has to read Host.
+        indices[1, 0, 35] = 129
+        indices[3, 0, 0] = topk  # The first invalid physical cache row.
+        plan = torch.full((4, 1, topk + 8 * bitmap), -1, dtype=torch.int32)
+        if bitmap:
+            plan[:, :, topk:] = 0
+            plan[0, 0, topk] = 1 << 1  # Position 35, group 1.
+            plan[0, 0, topk + 1] = -(1 << 31)  # Position 2047, group 63.
+            plan[1, 0, topk] = 1 << 4  # Position 128, group 4.
+            plan[3, 0, topk] = 1
+        plan[0, 0, 35] = 0
+        plan[0, 0, topk - 1] = 1
+        plan[1, 0, 128] = -2
+        plan[3, 0, 0] = 0  # An invalid destination must suppress Host read and writeback.
+        q_end = torch.tensor([4], dtype=torch.int32, device="npu")
+        kv_end = torch.tensor([topk], dtype=torch.int32, device="npu")
+
+        output, maximum, sums = torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+            query, key, indices.npu(), host_npu, plan.npu(), q_end, kv_end,
+            1.0 / math.sqrt(KV_HEAD_DIM + ROPE_HEAD_DIM),
+        )
+
+        expected = torch.tensor([scale * (topk - 1) / topk, scale * 131 / 129, 0.0, scale], dtype=torch.bfloat16)
+        torch.testing.assert_close(output.cpu(), expected.view(-1, 1, 1).expand(output.shape), rtol=0, atol=0.001)
+        assert maximum.numel() == sums.numel() == 0
+        initial[[35, 2047]] = replacement
+        torch.testing.assert_close(key.view(torch.uint8).cpu(), initial, rtol=0, atol=0)
+    finally:
+        torch.npu.synchronize()
+        registration.close()
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950 packed C8.")
+@torch.inference_mode()
+def test_a5_packed_c8_row_zero_write_before_fallback_read() -> None:
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    topk = 128
+    row_bytes = KV_HEAD_DIM + 2 * ROPE_HEAD_DIM + 16
+    pristine = torch.zeros((topk, 1, row_bytes), dtype=torch.uint8)
+    pristine[..., -16:] = torch.ones(topk, 1, 4, dtype=torch.float32).view(torch.uint8)
+    replacement = pristine[:1].clone()
+    replacement[..., :KV_HEAD_DIM] = torch.full((1, 1, KV_HEAD_DIM), 16, dtype=torch.int8).view(torch.uint8)
+    key = pristine.npu().view(torch.int8)
+    host = allocate_mapped_host(tuple(replacement.shape), torch.int8)
+    registration = host._hisparse_registration
+    graph = torch.npu.NPUGraph()
+    try:
+        host.view(torch.uint8).copy_(replacement)
+        host_npu = torch.ops._C_ascend.hisparse_mapped_host_view(host, registration.address_of(host))
+        query = torch.zeros((1, 8, KV_HEAD_DIM + ROPE_HEAD_DIM), dtype=torch.bfloat16, device="npu")
+        indices = torch.full((1, 1, topk), -1, dtype=torch.int32)
+        indices[..., :64] = torch.arange(64, dtype=torch.int32)
+        indices[..., 16] = topk
+        plan = torch.full_like(indices, -1)
+        plan[..., 0] = 0
+        plan[..., 16] = -2
+        indices, plan = indices.npu(), plan.npu()
+        q_end = torch.tensor([1], dtype=torch.int32, device="npu")
+        kv_end = torch.tensor([topk], dtype=torch.int32, device="npu")
+
+        with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+            output = torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+                query, key, indices, host_npu, plan, q_end, kv_end, 0.125,
+            )[0]
+        key.view(torch.uint8).copy_(pristine.npu())
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), torch.full_like(output.cpu(), 0.5), rtol=0, atol=0)
+        pristine[0] = replacement[0]
+        torch.testing.assert_close(key.view(torch.uint8).cpu(), pristine, rtol=0, atol=0)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+        registration.close()
