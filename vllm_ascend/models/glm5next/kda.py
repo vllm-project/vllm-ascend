@@ -37,7 +37,6 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
@@ -686,7 +685,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             binding = self._whole_kda_binding = (conv, state, records, verify)
 
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
         output = binding[3](hidden_states, packed)
         if records.decay_cache is not None and records.normalized_key_cache is not None:
             materialize_kda_verify_caches(
@@ -868,7 +866,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
         non_spec_state_indices_tensor = attn_metadata_narrowed.non_spec_state_indices_tensor  # noqa: E501
         num_actual_tokens = attn_metadata_narrowed.num_actual_tokens

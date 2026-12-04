@@ -434,7 +434,6 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch):
     context = SimpleNamespace(attn_metadata={layer.prefix: metadata}, cudagraph_runtime_mode=CUDAGraphMode.NONE)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda *_: None)
-    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: None)
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *_: None)
     output = torch.empty_like(expected)
     assert layer._forward(native.x, output) is None
