@@ -134,8 +134,8 @@ def test_textgr_legacy_padding_excludes_pad_shard_and_zeros_tail(monkeypatch, hc
     with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
         module = AscendTextGatedResidual()
 
-    assert down.shard_ids == (0, 1)
-    assert down.weight.weight_loader_numel == 6 * 16
+    assert getattr(down, "shard_ids", None) == (0, 1)
+    assert getattr(down.weight, "weight_loader_numel", None) == 6 * 16
     assert (down.weight[:6] == 1.0).all()
     assert not down.weight[6:].any()
 
@@ -148,9 +148,7 @@ def test_textgr_legacy_padding_excludes_pad_shard_and_zeros_tail(monkeypatch, hc
         if idx == len(parts):
             mod.text_gated_residual_op_builder = object()  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
-    monkeypatch.setattr(
-        torch.ops, "cann_ops_transformer", SimpleNamespace(text_gated_residual=object()), raising=False
-    )
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", SimpleNamespace(text_gated_residual=object()), raising=False)
 
     module.prepare_textgr_weights()
     assert not down.weight[6:].any()
@@ -177,6 +175,6 @@ def test_textgr_native_padding_leaves_upstream_linear_untouched():
         module = AscendTextGatedResidual()
 
     assert module._legacy_pad_size == 0
-    assert down.shard_ids == (0, 1)
+    assert getattr(down, "shard_ids", None) == (0, 1)
     assert not hasattr(down.weight, "weight_loader_numel")
     assert (down.weight == 1.0).all()
