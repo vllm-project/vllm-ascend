@@ -12,11 +12,11 @@ only accepts a fixed set of ``intermediate_hidden`` sizes; other shapes are reje
 ``_is_megamoe_supported_by_config`` and fall back to the non-fused MC2 path.  This
 module encodes no model-specific geometry: the shape comes from ``ExpertLayout``.
 """
+
 import dataclasses
 import os
 
 import torch
-
 from vllm.logger import logger
 
 # 内核 JIT 需要 GCC 兼容头；仅在内核调用前设置，避免影响 vllm-ascend 自身扩展的编译。
@@ -24,9 +24,7 @@ from vllm.logger import logger
 # The kernel JIT needs GCC-compatible headers; set only right before the first call so
 # vllm-ascend's own extension builds keep their include path. Override via
 # DEEP_GEMM_CXX_SHIM, since a hard-coded path breaks in non-root images.
-_CXX_SHIM = os.getenv(
-    "DEEP_GEMM_CXX_SHIM", "/root/cxx14:/root/cxx14/aarch64-target-linux-gnu"
-)
+_CXX_SHIM = os.getenv("DEEP_GEMM_CXX_SHIM", "/root/cxx14:/root/cxx14/aarch64-target-linux-gnu")
 
 # 每 rank 的 symmetric buffer 容量。必须是常量：构造以 barrier 结尾，各 rank 用量不一致会挂死。
 # Symmetric buffer capacity per rank. Must be a constant: the constructor ends in a
@@ -181,9 +179,7 @@ def will_serve(vllm_config) -> bool:
         enable_expert_parallel=bool(parallel_config.enable_expert_parallel),
         enable_eplb=bool(getattr(parallel_config, "enable_eplb", False)),
         has_lora=getattr(vllm_config, "lora_config", None) is not None,
-        fused_or_capacity_policy=(
-            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.FUSED_OR_CAPACITY
-        ),
+        fused_or_capacity_policy=(get_current_hardware_profile().moe_comm_policy is MoECommPolicy.FUSED_OR_CAPACITY),
         ep_world_size=int(get_ep_group().world_size),
     )
 
@@ -215,11 +211,10 @@ def _linear_placement(layer) -> bool:
         # linear 放置占一段连续的全局专家……/ linear placement owns one contiguous block
         if not bool(torch.equal(idx, expected_idx)):
             return False
-        local = expert_map[start:start + idx.numel()]
+        local = expert_map[start : start + idx.numel()]
         # ……其局部 id 从 0 递增，正好等于 expert_idx % num_experts_per_rank
         # ... whose local ids ascend from 0, matching expert_idx % num_experts_per_rank
-        return bool(torch.equal(local, torch.arange(local.numel(), device=local.device,
-                                                    dtype=local.dtype)))
+        return bool(torch.equal(local, torch.arange(local.numel(), device=local.device, dtype=local.dtype)))
     except Exception:
         return False
 
@@ -292,8 +287,7 @@ def is_supported_layer(layer) -> bool:
     return supported
 
 
-def _to_checkpoint_layout(weight: torch.Tensor, scale: torch.Tensor, layout: ExpertLayout,
-                          gate_up: bool):
+def _to_checkpoint_layout(weight: torch.Tensor, scale: torch.Tensor, layout: ExpertLayout, gate_up: bool):
     """把专家张量整理成内核要求的主机侧布局 ``[E, N, K/2]``。
 
     Bring the expert tensors into the host-side layout the kernel wants, ``[E, N, K/2]``.
@@ -302,8 +296,7 @@ def _to_checkpoint_layout(weight: torch.Tensor, scale: torch.Tensor, layout: Exp
     # 朝向由调用方给出，不做模型相关推断。/ Orientation comes from the caller.
     if layout.kn_major:
         assert int(weight.shape[1]) == packed_k and int(weight.shape[2]) == packed_n, (
-            f"expected [E, {packed_k}, {packed_n}] for the declared kn_major layout, "
-            f"got {tuple(weight.shape)}"
+            f"expected [E, {packed_k}, {packed_n}] for the declared kn_major layout, got {tuple(weight.shape)}"
         )
         weight = weight.transpose(1, 2)
     assert int(weight.shape[0]) == int(scale.shape[0]), "weight/scale expert count mismatch"
@@ -363,7 +356,7 @@ def build_and_release(layer) -> tuple:
     setattr(layer, _WEIGHTS_ATTR, weights)
     # 记下转换时的放置指纹：之后若动态 EPLB 改了专家映射，apply() 会据此报错而不是错路由。
     # Remember the placement at conversion time so apply() can refuse to run after a
-    # dynamic EPLB change instead of mis-routing.
+    # dynamic EPLB change instead of routing to the wrong experts.
     setattr(layer, _PLACEMENT_FP_ATTR, _placement_fingerprint(layer))
     logger.info("DeepGEMM MegaMoE: converted layer weights and released the vLLM copy")
     return weights
@@ -406,8 +399,7 @@ def _symm_buffer(comm, num_topk: int, max_tokens: int):
             0,
         )
         logger.info(
-            "DeepGEMM MegaMoE: allocated one shared symmetric buffer "
-            "(experts=%d topk=%d max_tokens_per_rank=%d)",
+            "DeepGEMM MegaMoE: allocated one shared symmetric buffer (experts=%d topk=%d max_tokens_per_rank=%d)",
             config.num_experts,
             num_topk,
             max_tokens,
@@ -421,9 +413,9 @@ def _quantize(hidden_states: torch.Tensor):
     Quantise the activations to MXFP8 and normalise the scales into the int16 pair
     layout the kernel expects.
     """
-    from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
-
     import torch_npu
+
+    from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 
     x8, scale = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
     centred = maybe_normalize_mxfp_scale_layout(scale)

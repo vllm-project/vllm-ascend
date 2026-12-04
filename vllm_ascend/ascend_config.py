@@ -943,9 +943,7 @@ class AscendConfig:
         if self.enable_deep_gemm_megamoe:
             # 用 find_spec 只探测是否安装，不加载 .so。/ Only probe the install, load nothing.
             if importlib.util.find_spec("deep_gemm") is None:
-                raise ValueError(
-                    "enable_deep_gemm_megamoe is enabled but the deep_gemm package is not installed."
-                )
+                raise ValueError("enable_deep_gemm_megamoe is enabled but the deep_gemm package is not installed.")
             # 上限即 deep_gemm_megamoe.MAX_DECODE_TOKENS；每个 rank 必须用同一常量，否则构造
             # symmetric buffer 时的 barrier 会挂死。
             # The cap is deep_gemm_megamoe.MAX_DECODE_TOKENS; every rank must use the same

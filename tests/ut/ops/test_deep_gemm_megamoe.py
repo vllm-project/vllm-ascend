@@ -4,6 +4,7 @@
 Unit tests for the DeepGEMM MegaMoE backend selection logic. CPU only: nothing here
 imports deep_gemm or touches an NPU.
 """
+
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,7 @@ EP_SIZE = 8
 def _linear_map(rank: int) -> torch.Tensor:
     local = NUM_EXPERTS // EP_SIZE
     expert_map = torch.full((NUM_EXPERTS,), -1, dtype=torch.int32)
-    expert_map[rank * local:(rank + 1) * local] = torch.arange(local, dtype=torch.int32)
+    expert_map[rank * local : (rank + 1) * local] = torch.arange(local, dtype=torch.int32)
     return expert_map
 
 
@@ -93,8 +94,13 @@ def test_packed_geometry(gate_up, packed_n, packed_k):
         ({"expert_map": "round_robin"}, False),
         ({"redundant": 8}, False),
         # 声明了 kn_major 时允许 [E, K/2, N]
-        ({"w13_shape": (NUM_EXPERTS // EP_SIZE, HIDDEN // 2, 2 * INTERMEDIATE),
-          "layout": backend.ExpertLayout(HIDDEN, INTERMEDIATE, kn_major=True)}, True),
+        (
+            {
+                "w13_shape": (NUM_EXPERTS // EP_SIZE, HIDDEN // 2, 2 * INTERMEDIATE),
+                "layout": backend.ExpertLayout(HIDDEN, INTERMEDIATE, kn_major=True),
+            },
+            True,
+        ),
         # 与声明布局不符的 N/K
         ({"w13_shape": (NUM_EXPERTS // EP_SIZE, 4096, HIDDEN // 2)}, False),
         ({"w13_shape": (2 * INTERMEDIATE, HIDDEN // 2)}, False),
