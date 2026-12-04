@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 """Check the Ascend DFlash2 MLA draft's attention settings and context KV path."""
 
+from dataclasses import fields
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -13,9 +14,22 @@ from torch import nn
 
 upstream_dflash = pytest.importorskip("vllm.model_executor.models.qwen3_dflash")
 
+from vllm.compilation.caching import aot_compile_hash_factors
+from vllm.compilation.decorators import support_torch_compile
+from vllm.compilation.passes.utility.fix_functionalization import FixFunctionalizationPass
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    PassConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.models.kimi_k3.amd import linear as upstream_kimi
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
+from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.models import qwen3_dflash2 as dflash2
 from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
@@ -23,10 +37,17 @@ from vllm_ascend.ops import mla
 
 def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
     hidden_states = torch.tensor([[1.0, 1.0], [torch.nan, torch.inf], [2.0, 3.0], [5.0, 7.0]])
-    output = dflash2._grouped_conv(
-        hidden_states, torch.zeros(4, 2, 1), torch.ones(2, 2), block_size=2, num_groups=1, group_size=2, taps=2
-    )
-    torch.testing.assert_close(output[2:], torch.tensor([[2.0, 3.0], [7.0, 10.0]]))
+    for block_size in (2, torch.tensor([2], dtype=torch.int64)):
+        output = dflash2._grouped_conv(
+            hidden_states,
+            torch.zeros(4, 2, 1),
+            torch.ones(2, 2),
+            block_size=block_size,
+            num_groups=1,
+            group_size=2,
+            taps=2,
+        )
+        torch.testing.assert_close(output[2:], torch.tensor([[2.0, 3.0], [7.0, 10.0]]))
 
 
 @pytest.mark.parametrize(("num_tokens", "block_size"), [(8, 8), (8, 4), (4, 2), (2, 2), (2, 1)])
@@ -51,7 +72,6 @@ def test_grouped_conv_dynamic_runtime_block_size_matches_static(num_tokens: int,
     conv.group_size = group_size
     conv.register_buffer("base_kernel", torch.stack([base, base]), persistent=False)
     conv.register_buffer("runtime_block_size", torch.tensor([8], dtype=torch.int64), persistent=False)
-    conv._dynamic_block_size = True
 
     model = dflash2.DFlash2Qwen3Model.__new__(dflash2.DFlash2Qwen3Model)
     nn.Module.__init__(model)
@@ -61,6 +81,123 @@ def test_grouped_conv_dynamic_runtime_block_size_matches_static(num_tokens: int,
     assert conv.runtime_block_size.data_ptr() == ptr_before
     assert int(conv.runtime_block_size.item()) == block_size
     torch.testing.assert_close(conv._convolve(hidden_states, delta, side=0), expected)
+
+
+def test_grouped_conv_tensor_width_masks_invalid_fp16_overflow_taps():
+    """Width < taps must mask the full tap term so an overflowing FP16 coefficient cannot produce NaN."""
+    hidden_states = torch.tensor([[1.0], [2.0], [10.0], [20.0]], dtype=torch.float16)
+    base = torch.tensor([[1.0], [1.0], [40000.0]], dtype=torch.float16)
+    delta = torch.zeros((4, 3, 1), dtype=torch.float16)
+    delta[:, 2, 0] = 40000.0
+
+    expected = dflash2._grouped_conv(hidden_states, delta, base, 2, num_groups=1, group_size=1, taps=3)
+    actual = dflash2._grouped_conv(
+        hidden_states, delta, base, torch.tensor([2], dtype=torch.int64), num_groups=1, group_size=1, taps=3
+    )
+    torch.testing.assert_close(expected.flatten(), torch.tensor([1.0, 3.0, 10.0, 30.0], dtype=torch.float16))
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected)
+
+
+@support_torch_compile
+class _CompiledDFlashConvProbe(nn.Module):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        conv = dflash2.DFlashGroupedConv.__new__(dflash2.DFlashGroupedConv)
+        nn.Module.__init__(conv)
+        conv.block_size = 4
+        conv.taps = 3
+        conv.group_size = 2
+        conv.num_groups = 2
+        conv.base_kernel = nn.Parameter(torch.zeros(2, 3, 4, dtype=torch.float32), requires_grad=False)
+        conv.base_kernel.data[0, 0].fill_(1.0)
+        conv.base_kernel.data[0, 1].fill_(10.0)
+        conv.register_buffer("runtime_block_size", torch.tensor([4], dtype=torch.int64), persistent=False)
+        self.conv = conv
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        delta = torch.zeros(hidden_states.shape[0], 3, 2, dtype=hidden_states.dtype, device=hidden_states.device)
+        return self.conv._convolve(hidden_states, delta, 0)
+
+
+def test_dflash2_grouped_conv_shares_aot_cache_across_static_and_dynamic_launches(monkeypatch, tmp_path):
+    """Static and dynamic launches share the vLLM AOT compile key and must both read runtime_block_size."""
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setattr(type(current_platform), "pass_key", property(lambda _self: "post_grad_custom_post_pass"))
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_pass_manager_cls",
+        classmethod(lambda _cls: "vllm.compilation.passes.pass_manager.PostGradPassManager"),
+    )
+    monkeypatch.setattr(FixFunctionalizationPass, "__call__", lambda _self, _graph: None)
+
+    def _make_spec_cfg(schedule: list[tuple[int, int, int]] | None) -> SpeculativeConfig:
+        spec = object.__new__(SpeculativeConfig)
+        for dc_field in fields(SpeculativeConfig):
+            default = dc_field.default
+            raw_default = getattr(default, "default", default)
+            factory = getattr(default, "default_factory", dc_field.default_factory)
+            if isinstance(raw_default, (bool, int, float, str)) or raw_default is None:
+                setattr(spec, dc_field.name, raw_default)
+            elif callable(factory):
+                setattr(spec, dc_field.name, factory())
+            else:
+                setattr(spec, dc_field.name, None)
+        spec.method = "dflash"
+        spec.num_speculative_tokens = 3
+        spec.num_speculative_tokens_per_batch_size = schedule
+        return spec
+
+    static_spec = _make_spec_cfg(None)
+    dynamic_spec = _make_spec_cfg([(1, 1, 3), (2, 4, 1)])
+    assert static_spec.compile_factors() == dynamic_spec.compile_factors()
+
+    def _make_cfg(spec: SpeculativeConfig) -> VllmConfig:
+        cfg = VllmConfig(
+            compilation_config=CompilationConfig(
+                mode=CompilationMode.VLLM_COMPILE,
+                backend="inductor",
+                pass_config=PassConfig(
+                    fuse_norm_quant=False,
+                    fuse_act_quant=False,
+                    fuse_attn_quant=False,
+                    fuse_allreduce_rms=False,
+                    eliminate_noops=False,
+                ),
+            )
+        )
+        cfg.speculative_config = spec
+        return cfg
+
+    static_cfg = _make_cfg(static_spec)
+    dynamic_cfg = _make_cfg(dynamic_spec)
+    assert aot_compile_hash_factors(static_cfg) == aot_compile_hash_factors(dynamic_cfg)
+
+    hidden_states = torch.tensor([[1.0] * 4, [2.0] * 4, [10.0] * 4, [20.0] * 4], dtype=torch.float32)
+    try:
+        init_ascend_config(static_cfg)
+        with set_current_vllm_config(static_cfg):
+            static_model = _CompiledDFlashConvProbe(vllm_config=static_cfg)
+            static_out = static_model(hidden_states)
+        assert static_model.was_aot_compile_fn_loaded_from_disk is False
+        torch.testing.assert_close(static_out[:, 0], torch.tensor([1.0, 12.0, 30.0, 120.0]))
+
+        init_ascend_config(dynamic_cfg)
+        with set_current_vllm_config(dynamic_cfg):
+            dynamic_model = _CompiledDFlashConvProbe(vllm_config=dynamic_cfg)
+            dynamic_model.conv.runtime_block_size.fill_(2)
+            narrowed_out = dynamic_model(hidden_states)
+            assert dynamic_model.was_aot_compile_fn_loaded_from_disk is True
+            # At query width 2, token 2 starts request 2 and must not read token 1 from request 1.
+            torch.testing.assert_close(narrowed_out[:, 0], torch.tensor([1.0, 12.0, 10.0, 120.0]))
+
+            dynamic_model.conv.runtime_block_size.fill_(4)
+            restored_out = dynamic_model(hidden_states)
+            torch.testing.assert_close(restored_out[:, 0], torch.tensor([1.0, 12.0, 30.0, 120.0]))
+    finally:
+        clear_ascend_config()
 
 
 @pytest.fixture

@@ -573,12 +573,4 @@ class AscendDSparkSpeculator(DynamicDraftWidthMixin, LmheadTPDraftSamplingMixin,
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
-        max_steps = getattr(self, "_max_speculative_steps", getattr(self, "num_speculative_steps", None))
-        if (
-            num_draft_steps is not None
-            and max_steps is not None
-            and num_draft_steps < max_steps
-            and draft_tokens.shape[-1] == num_draft_steps
-        ):
-            return self._full_draft_tokens[: draft_tokens.shape[0]]
-        return draft_tokens
+        return self._finalize_narrowed_draft_outputs(draft_tokens, num_draft_steps)

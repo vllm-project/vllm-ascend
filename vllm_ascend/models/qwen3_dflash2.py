@@ -68,9 +68,9 @@ def _grouped_conv(
     # prefix also keeps single-request short drafts from outgrowing the input.
     for tap in range(1, num_taps):
         shifted = F.pad(blocks, (0, 0, 0, 0, tap, 0))[:num_tokens]
-        # Multiplying a cross-request NaN or Inf by zero would retain a NaN.
-        shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, 0)
-        output += coefficients[:, tap] * shifted
+        # Mask the full tap contribution so invalid taps (including tap >= block_size)
+        # cannot turn an overflowing/NaN coefficient or cross-request value into NaN.
+        output += torch.where((position >= tap).view(-1, 1, 1), coefficients[:, tap] * shifted, 0)
     return output.flatten(-2)
 
 
@@ -79,18 +79,16 @@ class DFlashGroupedConv(UpstreamDFlashGroupedConv):
         super().__init__(*args, **kwargs)
         self.register_buffer(
             "runtime_block_size",
-            torch.tensor([self.block_size], dtype=torch.int64),
+            torch.full((1,), self.block_size, dtype=torch.int64, device=self.base_kernel.device),
             persistent=False,
         )
-        self._dynamic_block_size = False
 
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        block_size: int | torch.Tensor = self.runtime_block_size if self._dynamic_block_size else self.block_size
         return _grouped_conv(
             hidden_states,
             delta,
             self.base_kernel[side],
-            block_size,
+            self.runtime_block_size,
             self.num_groups,
             self.group_size,
             self.taps,
@@ -297,11 +295,6 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 prefix=maybe_prefix(prefix, "candidate_selector"),
             )
         self._grouped_convs = tuple(module for module in self.modules() if isinstance(module, DFlashGroupedConv))
-        speculative_config = vllm_config.speculative_config
-        uses_dynamic = getattr(speculative_config, "uses_dynamic_speculative_decoding", None)
-        if speculative_config is not None and callable(uses_dynamic) and uses_dynamic():
-            for conv in self._grouped_convs:
-                conv._dynamic_block_size = True
 
     def set_draft_block_size(self, block_size: int) -> None:
         """Update the active query-block width used by DFlash2 grouped convolutions."""

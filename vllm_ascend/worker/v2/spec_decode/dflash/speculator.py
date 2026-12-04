@@ -342,6 +342,28 @@ class DynamicDraftWidthMixin:
         with self._draft_block_width(query_len - offset):
             yield
 
+    def _finalize_narrowed_draft_outputs(
+        self,
+        draft_tokens: torch.Tensor,
+        num_draft_steps: int | None,
+    ) -> torch.Tensor:
+        max_steps = getattr(self, "_max_speculative_steps", getattr(self, "num_speculative_steps", None))
+        if (
+            num_draft_steps is not None
+            and max_steps is not None
+            and num_draft_steps < max_steps
+            and draft_tokens.shape[-1] == num_draft_steps
+        ):
+            num_reqs = draft_tokens.shape[0]
+            full_conf = getattr(self, "_full_draft_token_confidence_probs", None)
+            if full_conf is not None:
+                # Match AdaptiveVerificationManager's unpredicted-slot fallback (1.0) so
+                # record_confidences() never publishes stale or NaN trailing columns that
+                # a later wider step reads when computing the verification budget.
+                full_conf[:num_reqs, num_draft_steps:].fill_(1.0)
+            return self._full_draft_tokens[:num_reqs]
+        return draft_tokens
+
     def _lmhead_tp_max_num_logits(self) -> int:
         # Keep LM-head TP collective capacity fixed at the maximum configured K.
         max_steps = int(getattr(self, "_max_speculative_steps", self.num_speculative_steps))
@@ -694,12 +716,4 @@ class AscendDFlashSpeculator(DynamicDraftWidthMixin, LmheadTPDraftSamplingMixin,
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
-        max_steps = getattr(self, "_max_speculative_steps", getattr(self, "num_speculative_steps", None))
-        if (
-            num_draft_steps is not None
-            and max_steps is not None
-            and num_draft_steps < max_steps
-            and draft_tokens.shape[-1] == num_draft_steps
-        ):
-            return self._full_draft_tokens[: draft_tokens.shape[0]]
-        return draft_tokens
+        return self._finalize_narrowed_draft_outputs(draft_tokens, num_draft_steps)

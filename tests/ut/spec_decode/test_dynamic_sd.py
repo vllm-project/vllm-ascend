@@ -9,12 +9,15 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
+from vllm.v1.worker.gpu.spec_decode import adaptive_verification as upstream_av_mod
+from vllm.v1.worker.gpu.spec_decode.adaptive_verification import AdaptiveVerificationManager
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash_mod
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
@@ -26,6 +29,7 @@ import vllm_ascend.worker.v2.spec_decode.dflash.speculator as ascend_dflash_mod
 import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as ascend_dflash2_mod
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as ascend_dspark_mod
 from vllm_ascend.models.qwen3_dflash2 import _score_edges
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
@@ -308,6 +312,127 @@ def test_propose_narrows_width_and_restores_state(monkeypatch, cls, base_cls, sa
         )
     assert spec.num_speculative_steps == 7
     assert spec.num_query_per_req == (7 if sample_from_anchor else 8)
+
+
+@pytest.mark.parametrize(
+    ("cls", "base_cls", "sample_from_anchor"),
+    [
+        (AscendDFlashSpeculator, DFlashSpeculator, False),
+        (AscendDSparkSpeculator, DSparkSpeculator, True),
+    ],
+)
+def test_narrowed_propose_fills_unpredicted_confidences_for_k_growth_budget(
+    monkeypatch, cls, base_cls, sample_from_anchor
+) -> None:
+    """K=1 -> K=3 growth must not inherit NaN or stale trailing confidences into verification budgeting."""
+    schedule = [(1, 1, 3), (2, 4, 1)]
+    spec = _make_dynamic_speculator(
+        cls, max_steps=3, max_num_reqs=4, schedule=schedule, sample_from_anchor=sample_from_anchor
+    )
+    spec.enable_adaptive_verification = True
+    spec.input_buffers = SimpleNamespace(positions=torch.zeros(16, dtype=torch.int64))
+    monkeypatch.setattr(
+        cls,
+        "attn_vllm_config",
+        property(lambda self: SimpleNamespace(parallel_config=SimpleNamespace())),
+    )
+    monkeypatch.setattr(ascend_dflash_mod, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(ascend_dspark_mod, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(ascend_dspark_mod, "build_attn_metadata_factory", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(ascend_dspark_mod, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(ascend_dspark_mod, "embedding_tp_enable", lambda: False)
+
+    # Mark unwritten trailing columns with NaN on req 0 and stale low values on req 1.
+    spec.draft_token_confidence_probs.fill_(float("nan"))
+    spec.draft_token_confidence_probs[1, 1:] = 0.01
+
+    def fake_super_propose(self, input_batch, *args, **kwargs):
+        num_reqs = input_batch.num_reqs
+        self.draft_tokens[:num_reqs] = 7
+        # Narrowed K=1 view only updates column 0.
+        self.draft_token_confidence_probs[:num_reqs] = 0.95
+        return self.draft_tokens[:num_reqs]
+
+    monkeypatch.setattr(base_cls, "propose", fake_super_propose)
+    batch_k1 = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int64),
+        is_prefilling_np=np.zeros(2, dtype=bool),
+    )
+    dummy_t = torch.zeros(2)
+    spec.propose(
+        batch_k1, {}, {}, dummy_t, None, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, num_speculative_tokens=1
+    )
+
+    torch.testing.assert_close(
+        spec.draft_token_confidence_probs[:2],
+        torch.tensor([[0.95, 1.0, 1.0], [0.95, 1.0, 1.0]], dtype=torch.float32),
+    )
+
+    # Publish the K=1 snapshot through real AdaptiveVerificationManager.record_confidences()
+    # across the ring-buffer delay, then grow K from 1 to 3 and verify the chosen budget.
+    class _CpuSlot:
+        def __init__(self, max_reqs: int, steps: int) -> None:
+            self.gpu = torch.ones((max_reqs, steps), dtype=torch.float32)
+            self.np = np.ones((max_reqs, steps), dtype=np.float32)
+
+        def copy_to_cpu(self) -> None:
+            self.np[...] = self.gpu.numpy()
+
+    class _NoopEvent:
+        def synchronize(self) -> None:
+            pass
+
+        def record(self) -> None:
+            pass
+
+    class _NoopStream:
+        def wait_stream(self, _other: Any) -> None:
+            pass
+
+    mgr = object.__new__(AdaptiveVerificationManager)
+    mgr.req_states = SimpleNamespace(
+        max_num_reqs=4,
+        num_speculative_steps=3,
+        max_num_batched_tokens=64,
+        device=torch.device("cpu"),
+        req_id_to_index={"r0": 0, "r1": 1},
+        num_computed_tokens_np=np.array([10, 10, 0, 0], dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.array([10, 10, 0, 0], dtype=np.int32)),
+    )
+    mgr.num_speculative_steps = 3
+    mgr.num_bonus_tokens = 1
+    mgr._max_total_logits = 64
+    mgr._confidence_probs = torch.ones((4, 3), dtype=torch.float32)
+    mgr._stale_confidences = [_CpuSlot(4, 3), _CpuSlot(4, 3)]
+    mgr._copy_events = [_NoopEvent(), _NoopEvent()]
+    mgr._copy_stream = _NoopStream()
+    mgr._pending_resets = [] if vllm_version_is("0.34.0") else [[], []]
+    mgr._stale_idx = 0
+    mgr.cost_tables = (np.full(5, 10.0), np.array([10.0 + 0.5 * t for t in range(65)]))
+
+    monkeypatch.setattr(upstream_av_mod, "stream", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(
+        upstream_av_mod,
+        "get_tp_group",
+        lambda: SimpleNamespace(broadcast_object=lambda obj, src=0: obj),
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_kw: _NoopStream(), raising=False)
+    if hasattr(torch, "accelerator"):
+        monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_a, **_kw: _NoopStream(), raising=False)
+
+    # Step t (K=1): publish narrowed confidences into ring slot 0.
+    mgr.record_confidences(spec.draft_token_confidence_probs, batch_k1)
+    # Step t+1 (K=3): publish next step so slot 0 (the K=1 snapshot) becomes active for budgeting.
+    batch_k3 = SimpleNamespace(num_reqs=1, idx_mapping=torch.tensor([0], dtype=torch.int64))
+    mgr.record_confidences(torch.full((4, 3), 0.95, dtype=torch.float32), batch_k3)
+
+    # Step t+2: K has grown to 3, reading the delayed K=1 snapshot from slot 0 (covering both NaN & stale rows).
+    for req_id in ("r0", "r1"):
+        num_tokens = mgr.get_num_tokens({req_id: 4}, {req_id: [1, 2, 3]})
+        assert mgr._batch_budget is not None
+        assert mgr._batch_budget[2] == 3
+        assert num_tokens == 4
 
 
 def test_aclgraph_multi_width_capture_and_run_fullgraph(monkeypatch) -> None:
