@@ -285,7 +285,11 @@ def test_run_model_verify_launches_pure_tilelang_and_drains_task_queue(monkeypat
         current_device=lambda: 0,
     )
     monkeypatch.setattr(module, "_get_step_meta_kernel", lambda has_pt: _make_kernel(f"step_meta_pt{int(has_pt)}"))
-    monkeypatch.setattr(module, "_get_pack_kernel", lambda exp: _make_kernel(f"pack_exp{int(exp)}"))
+    monkeypatch.setattr(
+        module,
+        "_get_pack_kernel",
+        lambda exp, a_bf16=False, b_bf16=False: _make_kernel(f"pack_exp{int(exp)}_a{int(a_bf16)}_b{int(b_bf16)}"),
+    )
     monkeypatch.setattr(module, "_get_kernel", lambda *args, **kwargs: _make_kernel("cube"))
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
     fake_torch_npu = SimpleNamespace(
@@ -302,7 +306,7 @@ def test_run_model_verify_launches_pure_tilelang_and_drains_task_queue(monkeypat
         torch.zeros((24,), dtype=torch.float32),
         torch.zeros((1, tokens, 24), dtype=torch.bfloat16),
         torch.zeros((1, tokens, 24), dtype=torch.bfloat16),
-        torch.zeros((24,), dtype=torch.float32),
+        torch.zeros((24,), dtype=torch.bfloat16),
         torch.zeros((1, tokens, 8, 128), dtype=torch.bfloat16),
         torch.zeros((1, tokens, 8, 128), dtype=torch.bfloat16),
         torch.zeros((1, tokens, 24, 128), dtype=torch.bfloat16),
@@ -322,7 +326,7 @@ def test_run_model_verify_launches_pure_tilelang_and_drains_task_queue(monkeypat
         "drain:0",
         "step_meta_pt0:303",
         "drain:0",
-        "pack_exp0:303",
+        "pack_exp0_a0_b1:303",
         "drain:0",
         "cube:303",
     ]

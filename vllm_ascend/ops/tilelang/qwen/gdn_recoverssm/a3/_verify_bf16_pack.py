@@ -125,14 +125,16 @@ auto alog_ub = ascend_ub.GetWithOffset<float>(32, 8256);
 auto bias_ub = ascend_ub.GetWithOffset<float>(32, 8384);
 
 GlobalTensor<bfloat16_t> q_g, k_g, a_g, b_g, packed_g;
-GlobalTensor<float> alog_g, bias_g, gates_g;
+GlobalTensor<@ALOG_CTYPE@> alog_g;
+GlobalTensor<@BIAS_CTYPE@> bias_g;
+GlobalTensor<float> gates_g;
 GlobalTensor<int32_t> meta_g;
 q_g.SetGlobalBuffer((__gm__ bfloat16_t*)q_handle);
 k_g.SetGlobalBuffer((__gm__ bfloat16_t*)k_handle);
 a_g.SetGlobalBuffer((__gm__ bfloat16_t*)a_handle);
 b_g.SetGlobalBuffer((__gm__ bfloat16_t*)b_handle);
-alog_g.SetGlobalBuffer((__gm__ float*)alog_handle);
-bias_g.SetGlobalBuffer((__gm__ float*)bias_handle);
+alog_g.SetGlobalBuffer((__gm__ @ALOG_CTYPE@*)alog_handle);
+bias_g.SetGlobalBuffer((__gm__ @BIAS_CTYPE@*)bias_handle);
 meta_g.SetGlobalBuffer((__gm__ int32_t*)meta_handle);
 packed_g.SetGlobalBuffer((__gm__ bfloat16_t*)packed_handle);
 gates_g.SetGlobalBuffer((__gm__ float*)gates_handle);
@@ -151,11 +153,15 @@ const int total_jobs = meta_g.GetValue(0) * 8;
 if (vid < total_jobs) {
     Duplicate(alog_ub, 0.0f, 32);
     Duplicate(bias_ub, 0.0f, 32);
+    Duplicate(ab_bf, bfloat16_t(0), 64);
     BV();
     SYNC(V_MTE2);
-    G2U(alog_ub, alog_g[0], 1, 24, 24, float);
-    G2U(bias_ub, bias_g[0], 1, 24, 24, float);
+    @LOAD_ALOG@
+    @LOAD_BIAS@
     SYNC(MTE2_V);
+    @CAST_ALOG@
+    @CAST_BIAS@
+    BV();
     if (!@PRECOMPUTED_EXP@) {
         Exp(alog_ub, alog_ub, 32);
         BV();
@@ -294,12 +300,32 @@ def _get_step_meta_kernel(has_page_table: bool):
     )
 
 
-@lru_cache(maxsize=2)
-def _get_pack_kernel(precomputed_exp: bool):
+@lru_cache(maxsize=8)
+def _get_pack_kernel(precomputed_exp: bool, alog_bf16: bool = False, bias_bf16: bool = False):
     import tilelang
     from tilelang import language as T
 
-    code = _PACK_VERIFY_SOURCE.replace("@PRECOMPUTED_EXP@", "true" if precomputed_exp else "false")
+    alog_dtype = "bfloat16" if alog_bf16 else "float32"
+    bias_dtype = "bfloat16" if bias_bf16 else "float32"
+    code = (
+        _PACK_VERIFY_SOURCE.replace("@PRECOMPUTED_EXP@", "true" if precomputed_exp else "false")
+        .replace("@ALOG_CTYPE@", "bfloat16_t" if alog_bf16 else "float")
+        .replace("@BIAS_CTYPE@", "bfloat16_t" if bias_bf16 else "float")
+        .replace(
+            "@LOAD_ALOG@",
+            "G2U(ab_bf[0], alog_g[0], 1, 24, 24, bfloat16_t);"
+            if alog_bf16
+            else "G2U(alog_ub, alog_g[0], 1, 24, 24, float);",
+        )
+        .replace(
+            "@LOAD_BIAS@",
+            "G2U(ab_bf[32], bias_g[0], 1, 24, 24, bfloat16_t);"
+            if bias_bf16
+            else "G2U(bias_ub, bias_g[0], 1, 24, 24, float);",
+        )
+        .replace("@CAST_ALOG@", "Cast(alog_ub, ab_bf[0], RoundMode::CAST_NONE, 32);" if alog_bf16 else "")
+        .replace("@CAST_BIAS@", "Cast(bias_ub, ab_bf[32], RoundMode::CAST_NONE, 32);" if bias_bf16 else "")
+    )
 
     @T.prim_func
     def pack_verify(
@@ -307,8 +333,8 @@ def _get_pack_kernel(precomputed_exp: bool):
         k: T.Tensor((1,), "bfloat16"),
         a: T.Tensor((1,), "bfloat16"),
         b: T.Tensor((1,), "bfloat16"),
-        alog: T.Tensor((1,), "float32"),
-        bias: T.Tensor((1,), "float32"),
+        alog: T.Tensor((1,), alog_dtype),
+        bias: T.Tensor((1,), bias_dtype),
         meta: T.Tensor((1,), "int32"),
         packed: T.Tensor((1,), "bfloat16"),
         gates: T.Tensor((1,), "float32"),
@@ -323,7 +349,10 @@ def _get_pack_kernel(precomputed_exp: bool):
 
     sig = sha256(code.encode()).hexdigest()[:12]
     return tilelang.compile(
-        pack_verify.with_attr("global_symbol", f"a3_verify_pack_exp{int(precomputed_exp)}_{sig}"),
+        pack_verify.with_attr(
+            "global_symbol",
+            f"a3_verify_pack_exp{int(precomputed_exp)}_a{int(alog_bf16)}_b{int(bias_bf16)}_{sig}",
+        ),
         target="ascendc",
         platform="A3",
     )
@@ -494,13 +523,18 @@ def run_model_verify(
             meta_tensor = owned_meta
         else:
             meta_tensor = step_meta.view(-1)
+        alog_tensor = exp_a_log if exp_a_log is not None else A_log
         launch_a3(
-            _get_pack_kernel(exp_a_log is not None),
+            _get_pack_kernel(
+                exp_a_log is not None,
+                alog_tensor.dtype == torch.bfloat16,
+                dt_bias.dtype == torch.bfloat16,
+            ),
             q,
             k,
             a,
             b,
-            exp_a_log if exp_a_log is not None else A_log,
+            alog_tensor,
             dt_bias,
             meta_tensor,
             packed,
