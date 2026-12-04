@@ -37,7 +37,9 @@ on:
       - completed
 
 permissions:
-  actions: read # download the gate-result artifact
+  # actions: download the gate-result artifact, and re-run the ci-gate job to
+  # reconcile a stale nightly-failure verdict (write implies read).
+  actions: write
   issues: write # PR comments are issue comments
   pull-requests: write
 
@@ -96,11 +98,14 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
+          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           python3 - <<'PY'
           import json
           import os
           import sys
+          import time
+          import urllib.error
           import urllib.request
           from datetime import datetime, timedelta, timezone
 
@@ -128,6 +133,12 @@ jobs:
           )
           run_url = os.environ["RUN_URL"]
           marker = "<!-- vllm-ascend-ci-gate-failure -->"
+          IN_FLIGHT_STATUSES = {"queued", "requested", "waiting", "in_progress", "pending"}
+          # The gate job reads the PR labels live; when that read failed it
+          # failed open (so a GitHub outage cannot block every PR) and recorded
+          # the bypass in the result artifact. Surface that on the PR instead
+          # of leaving it only in the run log.
+          label_check_failed = bool(result.get("nightly_label_check_failed"))
           # A failed "CI Gate Refresh" run is not a gate failure - the gate
           # itself is untouched and the review retrigger could not do its
           # job. State that, so the reader does not look for a red ci-gate
@@ -153,9 +164,63 @@ jobs:
                       "Content-Type": "application/json",
                   },
               )
-              with urllib.request.urlopen(request) as response:
+              # 30s timeout: a hung connection must not pin the bot until
+              # the job timeout - the try/except guards below catch raised
+              # errors, not hangs.
+              with urllib.request.urlopen(request, timeout=30) as response:
                   data = response.read()
                   return json.loads(data) if data else {}
+
+          def find_gate_job(run_id):
+              # The run may list more than 100 jobs (matrix expansion) and
+              # ci-gate runs last: paginate until found or the pages run out.
+              page = 1
+              while True:
+                  jobs = api(
+                      f"/repos/{repo}/actions/runs/{run_id}/jobs"
+                      f"?per_page=100&page={page}"
+                  )
+                  entries = jobs.get("jobs", [])
+                  gate_job = next(
+                      (job for job in entries if job.get("name") == "ci-gate"),
+                      None,
+                  )
+                  if gate_job or len(entries) < 100:
+                      return gate_job
+                  page += 1
+
+          def rerun_gate_job(gate_job):
+              # A 403 is ambiguous - already re-running, a token without
+              # actions: write, or a rate limit - so confirm it with a job read
+              # before treating it as a concurrent re-run (the nightly-result
+              # bot does the same). Transient 5xx and network errors retry once.
+              for attempt in (1, 2):
+                  try:
+                      api(
+                          f"/repos/{repo}/actions/jobs/{gate_job['id']}/rerun",
+                          method="POST",
+                      )
+                      print("re-ran the ci-gate job so it re-reads the live label")
+                      return
+                  except urllib.error.HTTPError as error:
+                      if error.code == 409:
+                          print("the ci-gate job is already being re-run (HTTP 409); nothing to do")
+                          return
+                      if error.code == 403:
+                          live_job = api(f"/repos/{repo}/actions/jobs/{gate_job['id']}")
+                          if live_job.get("status") in IN_FLIGHT_STATUSES:
+                              print("the ci-gate job is already being re-run (HTTP 403); nothing to do")
+                              return
+                          raise
+                      if 500 <= error.code < 600 and attempt == 1:
+                          time.sleep(2)
+                          continue
+                      raise
+                  except urllib.error.URLError:
+                      if attempt == 1:
+                          time.sleep(2)
+                          continue
+                      raise
 
           # Staleness guard: `workflow_run` fires for runs of ANY commit on
           # this PR. If newer commits were pushed while this run was in
@@ -167,6 +232,57 @@ jobs:
               print(f"result is for stale head {head_sha[:7]} "
                     f"(current: {current_head[:7]}); skipping")
               sys.exit(0)
+
+          # Reconciliation of the nightly-failure label: the nightly-result
+          # bot re-runs the ci-gate job whenever the label changes, but
+          # GitHub refuses to re-run a job that is still in progress, so a
+          # gate that read the label just before the bot removed it can
+          # finish red with the label now gone. When that block is the only
+          # failure left, re-run just the ci-gate job here: its fresh
+          # completion re-triggers this bot with an up-to-date verdict (no
+          # polling, and it cannot loop - a re-run with the label absent
+          # produces no nightly block to reconcile). When other failures
+          # remain, the gate stays red for real reasons and only the stale
+          # nightly line is dropped from the comment below.
+          NIGHTLY_LINE = "The 'nightly-failure' label is set"
+          if (
+              os.environ.get("TRIGGER_WORKFLOW") == "E2E"
+              and conclusion == "failure"
+              and any(NIGHTLY_LINE in line for line in reason.splitlines())
+          ):
+              # The reconciliation is best-effort and guarded as a whole: the
+              # failure comment below is the gate's user-facing verdict, so a
+              # transient API error in here must not abort the step and
+              # swallow it together with every unrelated reason (the success
+              # branch below guards its mirror-image read the same way). On
+              # error the nightly line is kept in the comment: the label was
+              # set when the gate read it, and only a fresh successful read
+              # may drop it. A later event (new push, nightly bot, review
+              # retrigger) re-runs the gate and re-triggers this bot.
+              try:
+                  live_labels = api(f"/repos/{repo}/issues/{pr}/labels?per_page=100")
+                  if "nightly-failure" not in {label["name"] for label in live_labels}:
+                      lines = [line for line in reason.splitlines() if line.strip()]
+                      if all(NIGHTLY_LINE in line for line in lines):
+                          gate_job = find_gate_job(os.environ["TRIGGER_RUN_ID"])
+                          if gate_job and gate_job.get("status") != "completed":
+                              # A re-run is already in flight (the nightly bot or
+                              # a concurrent reconciliation); its completion
+                              # re-triggers this bot with a fresh verdict.
+                              print("the ci-gate job is already being re-run; nothing to do")
+                              sys.exit(0)
+                          if gate_job:
+                              print("the nightly-failure label is gone but its block is the only "
+                                    "failure left; re-running the ci-gate job so it re-reads the live label")
+                              rerun_gate_job(gate_job)
+                              sys.exit(0)
+                      else:
+                          reason = "\n".join(
+                              line for line in reason.splitlines() if NIGHTLY_LINE not in line
+                          )
+              except (urllib.error.HTTPError, urllib.error.URLError, OSError) as error:
+                  print(f"::warning::could not reconcile the nightly-failure block ({error}); "
+                        "posting the failure comment with the nightly line kept")
 
           # Find the previous failure comment (hidden marker). Comments are
           # paginated: a busy PR can push the marker comment past page 1.
@@ -181,7 +297,7 @@ jobs:
                       "Accept": "application/vnd.github+json",
                   },
               )
-              with urllib.request.urlopen(request) as response:
+              with urllib.request.urlopen(request, timeout=30) as response:
                   comments = json.load(response)
                   link = response.headers.get("Link", "")
               for comment in comments:
@@ -197,6 +313,62 @@ jobs:
               url = nxt[len("https://api.github.com"):] if nxt else None
 
           if conclusion == "success":
+              # Mirror of the reconciliation above: the nightly bot cannot
+              # re-run an in-flight ci-gate job, so a label set after the gate
+              # read it leaves the required check green under a blocking
+              # label. Re-read the live label here and re-run the gate when it
+              # is still set; the re-run's completion re-triggers this bot and
+              # the failure branch above then posts the comment. The label read
+              # is guarded: a transient API error must not take down the bot.
+              #
+              # "not label_check_failed" prevents a re-run loop: when the
+              # gate's own label read failed open, re-running it would pass
+              # the same bypass again while this bot's read still sees the
+              # label. The warning comment below is the visible mitigation;
+              # the next clean gate re-run (new push, nightly bot, review
+              # retrigger) enforces the label.
+              if os.environ.get("TRIGGER_WORKFLOW") == "E2E" and not label_check_failed:
+                  try:
+                      live_labels = api(f"/repos/{repo}/issues/{pr}/labels?per_page=100")
+                  except (urllib.error.HTTPError, urllib.error.URLError, OSError) as error:
+                      print(f"::warning::could not re-read PR labels ({error}); "
+                            "cannot confirm the nightly-failure gate is clear")
+                  else:
+                      if "nightly-failure" in {label["name"] for label in live_labels}:
+                          gate_job = find_gate_job(os.environ["TRIGGER_RUN_ID"])
+                          if gate_job and gate_job.get("status") == "completed":
+                              print("the ci-gate passed but the nightly-failure label is still "
+                                    "set; re-running the gate so it re-reads the live label")
+                              rerun_gate_job(gate_job)
+                              sys.exit(0)
+                          print("the ci-gate job is not finished or not found; "
+                                "a pending re-run's completion re-triggers this bot")
+              if label_check_failed:
+                  # The gate could not enforce the label in this run; say so
+                  # on the PR instead of only annotating the run log.
+                  warned_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
+                  warning = (
+                      f"{marker}\n"
+                      f"*Last updated: {warned_at} for commit "
+                      f"`{(head_sha or '')[:7]}`.*\n\n"
+                      "**Warning: the ci-gate could not read the PR labels.** The "
+                      "`nightly-failure` gate was not enforced by this run, so the "
+                      "check may pass while a nightly run is still failing. See the "
+                      f"[workflow run]({run_url}) for the API error; re-run the gate "
+                      "once the GitHub API recovers."
+                  )
+                  if old_id:
+                      if warning == old_body:
+                          print("gate warning unchanged; existing comment already up to date")
+                      else:
+                          api(f"/repos/{repo}/issues/comments/{old_id}", method="PATCH",
+                              payload={"body": warning})
+                          print("updated the gate warning comment")
+                  else:
+                      api(f"/repos/{repo}/issues/{pr}/comments", method="POST",
+                          payload={"body": warning})
+                      print("posted a gate warning comment")
+                  sys.exit(0)
               if old_id:
                   # Flip the failure comment to a 'passed' state instead of
                   # deleting it: a comment that silently vanishes looks like
@@ -248,6 +420,13 @@ jobs:
               "marked as passed once the gate passes (it is kept for "
               "history, not deleted)."
           )
+          if label_check_failed:
+              body += (
+                  "\n\n**Warning:** this run could not read the PR labels, so the "
+                  "`nightly-failure` gate was not enforced; the check may pass "
+                  "while a nightly run is still failing. Re-run it once the "
+                  "GitHub API recovers."
+              )
           # Per-file CODEOWNERS details: files still missing owner
           # approvals (with the exact owners to ask) and files with no
           # owner at all (no approval required for them).
