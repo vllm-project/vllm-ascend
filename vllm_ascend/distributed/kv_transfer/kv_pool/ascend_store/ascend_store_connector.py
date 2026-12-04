@@ -228,6 +228,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
+        self._defer_layerwise_prepare = False
         self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
         self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
@@ -425,7 +426,25 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # Target hooks have advanced current_layer by then, so preparing
             # the step there would reset the current layer before MTP.
             self._loaded_layer = None
-            cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
+            if not getattr(self, "_defer_layerwise_prepare", False):
+                cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
+
+    def configure_composite_early_load(self, slots_are_safe: bool) -> bool:
+        if not self.use_layerwise or self.layerwise_data_plane != "gva":
+            return False
+        assert self.connector_worker is not None
+        cast(LayerwiseKVPoolWorker, self.connector_worker)._allow_early_layer_load = slots_are_safe
+        self._defer_layerwise_prepare = slots_are_safe
+        return slots_are_safe
+
+    def prepare_deferred_layerwise_step(self) -> None:
+        assert self.connector_worker is not None
+        cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(self._get_connector_metadata())
+
+    def clear_connector_metadata(self) -> None:
+        if self.use_layerwise and self.connector_worker is not None:
+            cast(LayerwiseKVPoolWorker, self.connector_worker).finish_early_layer_load()
+        super().clear_connector_metadata()
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

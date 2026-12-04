@@ -629,8 +629,12 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                         enqueue(task)
 
                     meta = metadata(worker, load=True, save=False)
-                    worker.prepare_layerwise_step(meta)
                     with patch.object(worker.kv_recv_thread, "add_request", side_effect=record):
+                        worker.prepare_layerwise_step(meta)
+                        if not bounded:
+                            # L0 SWA owns its slot even when later layers
+                            # share KV sources, so only it may enqueue here.
+                            self.assertEqual(submitted, [(0, 0)])
                         for layer in range(worker.num_layers):
                             forward_layer(worker, meta)
                     worker.get_finished(set(), meta)
