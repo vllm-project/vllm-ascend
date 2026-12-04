@@ -746,7 +746,11 @@ def test_packed_dequant_preserves_signed_codes_and_scales(scale_dtype, row_bytes
     import vllm_ascend.ops  # noqa: F401
     from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
 
-    torch.npu.set_device(1 if torch.npu.device_count() > 1 else 0)
+    device_count = torch.npu.device_count()
+    # The CPU UT session mocks torch.npu; the NPU kernels below cannot run.
+    if not isinstance(device_count, int) or torch.npu.is_available() is not True:
+        pytest.skip("requires a real NPU backend")
+    torch.npu.set_device(1 if device_count > 1 else 0)
     codes = torch.arange(-128, 128, dtype=torch.int16).to(torch.int8).repeat(3, 1)
     if code_dtype == "F8_E4M3":
         codes = codes.float().div(8).to(torch.float8_e4m3fn)
