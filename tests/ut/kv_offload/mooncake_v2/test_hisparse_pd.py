@@ -124,6 +124,57 @@ def pull_layout():
     return thread, remote
 
 
+@pytest.mark.parametrize("local_stride,remote_stride", [(6, 6), (8, 6), (6, 8)])
+def test_pull_coalesces_only_byte_contiguous_host_pages(local_stride, remote_stride):
+    thread, remote = pull_layout()
+    thread.block_strides = [[local_stride]]
+    remote.block_lens = [[6]]
+    remote.block_strides = [[remote_stride]]
+    remote.block_shapes = [[(1, 2, 3)]]
+    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr = [[1000]]
+    local: list[npt.NDArray[np.uint64]] = []
+    peer: list[npt.NDArray[np.uint64]] = []
+    sizes: list[npt.NDArray[np.uint64]] = []
+    entries = [("r1", [1, 2, 4, 5], [3, 4, 5, 7]), ("r2", [6], [8])]
+
+    after_read = thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): entries}, remote, local, peer, sizes)
+
+    assert after_read is None
+    local_addrs, peer_addrs, lengths = _flatten_chunks(local, peer, sizes)
+    if local_stride == remote_stride == 6:
+        assert list(zip(local_addrs, peer_addrs, lengths, strict=True)) == [
+            (106, 1018, 12),
+            (124, 1030, 6),
+            (130, 1042, 6),
+            (136, 1048, 6),
+        ]
+    else:
+        assert local_addrs == [100 + block * local_stride for block in (1, 2, 4, 5, 6)]
+        assert peer_addrs == [1000 + block * remote_stride for block in (3, 4, 5, 7, 8)]
+        assert lengths == [6] * 5
+
+
+def test_pull_coalesces_matching_descending_host_pages():
+    thread, remote = pull_layout()
+    thread.block_strides = [[6]]
+    remote.block_lens = remote.block_strides = [[6]]
+    remote.block_shapes = [[(1, 2, 3)]]
+    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr = [[1000]]
+    local: list[npt.NDArray[np.uint64]] = []
+    peer: list[npt.NDArray[np.uint64]] = []
+    sizes: list[npt.NDArray[np.uint64]] = []
+    entries = [("r", [5, 4, 3, 8, 9, 11, 10], [12, 11, 10, 18, 19, 25, 26])]
+
+    thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): entries}, remote, local, peer, sizes)
+
+    assert list(zip(*_flatten_chunks(local, peer, sizes), strict=True)) == [
+        (118, 1060, 18),
+        (148, 1108, 12),
+        (166, 1150, 6),
+        (160, 1156, 6),
+    ]
+
+
 def test_pull_reads_split_mla_components_into_one_host_page():
     thread, remote = pull_layout()
     local: list[npt.NDArray[np.uint64]] = []
