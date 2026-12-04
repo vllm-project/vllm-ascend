@@ -1,0 +1,4 @@
+pr: 24615
+entries:
+  - category: bugfix
+    text: MC2 scale-down now rejects unsupported MoE draft checkpoints and expert-parallel size mismatches before recovery changes worker state.
