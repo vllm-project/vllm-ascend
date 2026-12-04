@@ -586,8 +586,8 @@ class TestPCPPoolWorker(unittest.TestCase):
                         "llama-7b@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@h0",
                     )
                     worker._start_kv_transfer_threads()
-                    self.assertEqual(send_thread.call_args.args[5], pcp_rank)
-                    self.assertEqual(send_thread.call_args.args[6], pcp_size)
+                    self.assertEqual(send_thread.call_args.args[4], pcp_rank)
+                    self.assertEqual(send_thread.call_args.args[5], pcp_size)
                     self.assertEqual(recv_thread.call_args.args[3], worker.tp_rank)
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
@@ -864,7 +864,6 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
                 sender.save_disabled = threading.Event()
                 sender.sync_save_events = worker.sync_save_events
                 sender.write_results = {}
-                sender.max_transfer_blocks = sender.max_transfer_bytes = 0
                 builder = MagicMock()
                 builder.build_addrs.return_value = LayerBatchReqMeta(
                     req_ids=["r1"],
@@ -874,9 +873,7 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
                     gvas_array=np.asarray([100, 200]),
                 )
                 sender.group_builders = [builder]
-                sender._batch_copy_with_limits = MagicMock(
-                    side_effect=lambda *args, order=order: order.append("copy") or 0
-                )
+                sender._batch_copy = MagicMock(side_effect=lambda *args, order=order: order.append("copy") or 0)
                 sender.m_store = MagicMock()
                 sender.m_store.batch_write_finish.side_effect = lambda *args, order=order: (
                     order.append("finish") or [0, 0]
@@ -1445,8 +1442,8 @@ class TestKVPPPoolWorker(unittest.TestCase):
                     worker._start_kv_transfer_threads()
                     # Layer owners are independent shards, so token striping
                     # over either PCP or replicated TP must be disabled.
-                    self.assertEqual(send_thread.call_args.args[5:7], (0, 1))
-                    self.assertEqual(send_thread.call_args.args[8], 1)
+                    self.assertEqual(send_thread.call_args.args[4:6], (0, 1))
+                    self.assertEqual(send_thread.call_args.args[7], 1)
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
 
