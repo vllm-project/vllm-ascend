@@ -113,7 +113,7 @@ class SleepWakeupManager:
                 raise RuntimeError("ACL graph offload requires the CaMem sleep backend")
             # Both offloaded and resident graphs retain their captured HCCL groups.
             groups = tuple(self.hccl.iter_alive_group_coordinators())
-            backend.keep_graphs_resident = not self.graph_reuse.prepare_sleep(level, groups)
+            self.graph_reuse.prepare_sleep(level, groups)
             return
         free_bytes_before_cleanup = torch.npu.mem_get_info()[0]
         if model_runner.use_aclgraph:
