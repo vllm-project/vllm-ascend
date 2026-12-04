@@ -119,7 +119,12 @@ def test_support_decision_is_cached(monkeypatch):
     """
     calls = []
     original = backend._linear_placement
-    monkeypatch.setattr(backend, "_linear_placement", lambda layer: calls.append(1) or original(layer))
+
+    def counting_placement(layer):
+        calls.append(1)
+        return original(layer)
+
+    monkeypatch.setattr(backend, "_linear_placement", counting_placement)
     layer = _layer()
     for _ in range(3):
         assert backend.is_supported_layer(layer) is True
