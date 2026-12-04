@@ -50,6 +50,15 @@ def test_v2_consumer_selects_existing_lim_copy_backend():
     assert resolved.enabled and resolved.use_fused_copy_sfa
 
 
+@pytest.mark.parametrize("indexer_dtype", ["auto", "bf16"])
+def test_a5_v2_consumer_selects_existing_lim_copy_backend(monkeypatch, indexer_dtype):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: True)
+    cfg = config()
+    cfg.attention_config = SimpleNamespace(indexer_kv_dtype=indexer_dtype)
+    resolved = resolve_config(cfg, {"enabled": True})
+    assert resolved.enabled and resolved.use_fused_copy_sfa
+
+
 @pytest.mark.parametrize("consumer", [False, True])
 def test_pull_alias_rejects_sparse_offload_with_v2_migration_message(consumer):
     cfg = config()

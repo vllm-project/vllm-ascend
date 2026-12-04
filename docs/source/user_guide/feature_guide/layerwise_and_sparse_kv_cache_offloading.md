@@ -136,11 +136,15 @@ Layerwise reuse uses one ...-byte device backing; independent layers=...
 
 Requirements and limitations:
 
-- Sparse Decode Offload is currently not supported on 950PR&950DT Products. We are actively working on it to support it in the near future.
+- Sparse Decode Offload supports Atlas A3 and an initial A5 (950 DT/950PR)
+  integration with BF16 main/indexer KV and LIM + Copy-SFA. A5 requires matching
+  operators and a compatible MemFabric runtime; hardware validation is pending.
+  See the [A5 preparation notes](mooncake_sfa_v2.md#environment-preparation).
 - Use disaggregated Prefill/Decode deployment and enable sparse offload only on Decode.
 - The main SFA KV cache must use BF16. Packed main KV caches (C8 or TQ4) are
-  not supported. INT8 indexer KV is supported separately through
-  `--attention_config.indexer_kv_dtype int8`; it does not enable main-cache C8.
+  not supported. A3 also supports INT8 indexer KV separately through
+  `--attention-config '{"indexer_kv_dtype":"int8"}'`; it does not enable main-cache C8.
+  Use `--attention-config '{"indexer_kv_dtype":"bf16"}'` on A5.
 - Sparse Decode Offload supports DP and TP on Decode; CP are not supported.
 - Sparse Decode Offload and `PreemptOffloadConnector` are mutually exclusive,
   including when the connector is configured inside `MultiConnector`. Use only

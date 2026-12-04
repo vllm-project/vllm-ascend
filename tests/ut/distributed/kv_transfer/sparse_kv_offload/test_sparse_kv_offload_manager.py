@@ -7,6 +7,7 @@ import torch
 from torch import Tensor
 
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (
     sparse_kv_offload_manager as manager_module,
 )
@@ -205,13 +206,32 @@ def _make_memory_plan_inputs(max_num_seqs=2):
 
 
 class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
-    def test_non_a3_is_rejected(self):
-        with (
-            patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None),
-            patch.object(manager_module, "get_ascend_device_type", return_value=AscendDeviceType.A2),
-            self.assertRaisesRegex(RuntimeError, "Sparse KV offload is only support on A3"),
-        ):
-            manager_module.init_sparse_kv_offload_manager(None, None, None)
+    def test_unsupported_hardware_is_rejected_before_pool_allocation(self):
+        for device in (AscendDeviceType.A2, AscendDeviceType._310P):
+            with (
+                self.subTest(device=device),
+                patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None),
+                patch.object(manager_module, "get_current_hardware_profile", return_value=get_hardware_profile(device)),
+                patch.object(manager_module, "SparseKVOffloadManager") as manager,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "only supported on Atlas A3/A5"):
+                    manager_module.init_sparse_kv_offload_manager(None, None, None)
+                manager.assert_not_called()
+
+    def test_a3_and_a5_initialize_and_reuse_the_shared_manager(self):
+        for device in (AscendDeviceType.A3, AscendDeviceType.A5):
+            with (
+                self.subTest(device=device),
+                patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None),
+                patch.object(manager_module, "get_current_hardware_profile", return_value=get_hardware_profile(device)),
+                patch.object(manager_module, "SparseKVOffloadManager") as manager,
+            ):
+                config, caches, sparse = object(), object(), object()
+                first = manager_module.init_sparse_kv_offload_manager(config, caches, sparse)
+                second = manager_module.init_sparse_kv_offload_manager(config, caches, sparse)
+                self.assertIs(first, manager.return_value)
+                self.assertIs(second, first)
+                manager.assert_called_once_with(config, caches, sparse)
 
     def test_memory_plan_is_limited_by_active_workload(self):
         specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()

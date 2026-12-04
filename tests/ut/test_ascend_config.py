@@ -1165,21 +1165,56 @@ class TestShortRequestFirstConfig(TestBase):
 
 class TestSparseKVOffloadConfig(TestBase):
     @patch("vllm_ascend.ascend_config.is_950", return_value=True)
-    def test_950_rejects_sparse_offload(self, mock_is_950):
+    def test_a5_rejects_sparse_offload_overlap(self, mock_is_950):
         for keep_device_kv_cache in (False, True):
-            for use_fused_overlap in (False, True):
-                with (
-                    self.subTest(keep_device_kv_cache=keep_device_kv_cache, use_fused_overlap=use_fused_overlap),
-                    self.assertRaisesRegex(ValueError, "not supported on 950PR&950DT Products"),
-                ):
-                    SparseKVOffloadConfig.from_additional_config(
-                        SimpleNamespace(speculative_config=None),
-                        {
-                            "enabled": True,
-                            "keep_device_kv_cache": keep_device_kv_cache,
-                            "use_fused_overlap": use_fused_overlap,
-                        },
+            with (
+                self.subTest(keep_device_kv_cache=keep_device_kv_cache),
+                self.assertRaisesRegex(ValueError, "requires LIM \\+ Copy-SFA"),
+            ):
+                SparseKVOffloadConfig.from_additional_config(
+                    SimpleNamespace(speculative_config=None),
+                    {
+                        "enabled": True,
+                        "keep_device_kv_cache": keep_device_kv_cache,
+                        "use_fused_overlap": True,
+                    },
+                )
+        mock_is_950.assert_called()
+
+    @patch("vllm_ascend.ascend_config.is_950", return_value=True)
+    def test_a5_accepts_lim_copy_with_bf16_indexer(self, mock_is_950):
+        for indexer_dtype in ("auto", "bf16"):
+            for keep_device_kv_cache in (False, True):
+                with self.subTest(indexer_dtype=indexer_dtype, keep_device_kv_cache=keep_device_kv_cache):
+                    vllm_config = SimpleNamespace(
+                        speculative_config=None,
+                        attention_config=SimpleNamespace(indexer_kv_dtype=indexer_dtype),
+                        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, has_connector=lambda _: False),
+                        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+                        parallel_config=SimpleNamespace(
+                            prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+                        ),
                     )
+                    config = SparseKVOffloadConfig.from_additional_config(
+                        vllm_config, {"enabled": True, "keep_device_kv_cache": keep_device_kv_cache}
+                    )
+                    self.assertTrue(config.use_fused_copy_sfa)
+                    self.assertEqual(config.topk, 2048)
+        mock_is_950.assert_called()
+
+    @patch("vllm_ascend.ascend_config.is_950", return_value=True)
+    def test_a5_rejects_quantized_offload_indexer(self, mock_is_950):
+        for indexer_dtype in ("fp8", "int8", "mxfp4", "nvfp4"):
+            with (
+                self.subTest(indexer_dtype=indexer_dtype),
+                self.assertRaisesRegex(ValueError, "requires a BF16 indexer cache"),
+            ):
+                SparseKVOffloadConfig.from_additional_config(
+                    SimpleNamespace(
+                        speculative_config=None, attention_config=SimpleNamespace(indexer_kv_dtype=indexer_dtype)
+                    ),
+                    {"enabled": True},
+                )
         mock_is_950.assert_called()
 
     @patch("vllm_ascend.ascend_config.is_950", return_value=True)
