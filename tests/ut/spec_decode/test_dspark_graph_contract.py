@@ -56,8 +56,8 @@ def _speculator(**attributes):
     return speculator
 
 
-@pytest.mark.parametrize(("version", "expected_kwargs"), [("0.34.0", {}), ("main", {"kernel_block_sizes": [128]})])
-def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwargs):
+@pytest.mark.parametrize("expected_kernel_block_sizes", [[128], [64, 128]])
+def test_set_attn_preserves_cache_group_order(monkeypatch, expected_kernel_block_sizes):
     draft_config = object()
     active_context = []
 
@@ -70,9 +70,9 @@ def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwa
         finally:
             active_context.pop()
 
-    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, **kwargs):
+    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, *, kernel_block_sizes):
         assert active_context == [draft_config]
-        assert kwargs == expected_kwargs
+        assert kernel_block_sizes is expected_kernel_block_sizes
         self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
         self.attn_groups = [[SimpleNamespace(backend=_BackendA)]]
 
@@ -81,15 +81,17 @@ def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwa
         return {name: SimpleNamespace(get_attn_backend=lambda: _BackendA) for name in names}
 
     monkeypatch.setattr(speculator_module, "set_current_vllm_config", config_context)
-    monkeypatch.setattr(speculator_module, "vllm_version_is", lambda candidate: candidate == version)
     monkeypatch.setattr(speculator_module.DSparkSpeculator, "set_attn", parent_set_attn)
     monkeypatch.setattr(speculator_module, "get_layers_from_vllm_config", get_layers)
+    monkeypatch.setattr(speculator_module, "install_ascend_dflash_input_preparation", MagicMock())
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: draft_config))
     vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
-    speculator = _speculator(vllm_config=vllm_config, draft_attn_layer_names={"draft.2", "draft.0"})
+    speculator = _speculator(
+        vllm_config=vllm_config, draft_attn_layer_names={"draft.2", "draft.0"}, context_kv_only=False
+    )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft.2", "target.0", "draft.0"])])
 
-    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=expected_kernel_block_sizes)
 
     assert list(speculator.attn_backends) == ["draft.2", "draft.0"]
     assert speculator._context_slot_mappings.dtype == torch.int32
