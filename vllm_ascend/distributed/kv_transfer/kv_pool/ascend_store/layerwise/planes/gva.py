@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -42,6 +43,35 @@ MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
 MEMCACHE_UNMATCHED_STATE = -3101
 PARTIAL_LEASE_RETRY_COUNT = 10
 PARTIAL_LEASE_RETRY_INTERVAL_S = 0.001
+
+
+@dataclass(slots=True)
+class _SaveCandidate:
+    """One request's candidate to write a Memcache KV page.
+
+    Full block-hash keys can share a writer across requests. Snapshot keys
+    belong to their request, including snapshots that use a regular block slot.
+    """
+
+    key: str
+    alloc_size: int
+    group_id: int
+    block_index: int | None  # None selects the separately allocated partial tail.
+    shareable: bool
+    gva: int = 0
+
+
+_SaveCandidatesByKey = dict[str, deque[_SaveCandidate]]
+
+
+@dataclass(slots=True)
+class _SavePlan:
+    request: ReqMeta
+    partial_tail_gvas_by_group: list[int]
+    snapshots: dict[int, dict[int, str]] | None
+    block_ids_by_group: list[np.ndarray] = field(default_factory=list)
+    block_gvas_by_group: list[np.ndarray] = field(default_factory=list)
+    candidates: list[_SaveCandidate] = field(default_factory=list)
 
 
 @dataclass
@@ -93,243 +123,204 @@ class GvaDataPlane(LayerwiseDataPlane):
             return
         if worker.kv_role == "kv_consumer" and not worker.save_decode_cache:
             return
-        hash_strings: dict[BlockHash | str, str] = {}
-        # A request can allocate a public key before the key is published.
-        public_allocated: set[str] = set()
-        for request in requests:
-            if worker._save_disabled.is_set():
-                break
-            if not request.can_save:
-                continue
-            if worker.layerwise_offload and (
-                request.load_spec is None or not request.load_spec.layerwise_previous_step
-            ):
-                worker._snapshot_keys.pop(request.req_id, None)
-            if self._alloc_gvas_for_save_for_request([request], hash_strings, public_allocated) is False:
-                logger.error("Memcache save preparation failed for %s", request.req_id)
+        if not worker._save_disabled.is_set():
+            hash_strings: dict[BlockHash | str, str] = {}
+            plans = [self._plan_save_gvas(request, hash_strings) for request in requests if request.can_save]
+            if not self._allocate_save_gvas(plans):
                 worker._save_disabled.set()
-        if worker._save_disabled.is_set():
-            # batch_alloc may return a shared allocation. Stop this step's
-            # saves without deleting keys that another writer may have published.
-            for request in requests:
-                if worker.layerwise_offload and request.can_save:
-                    worker._record_failed_request(request)
-                    worker._snapshot_keys.pop(request.req_id, None)
-                request.can_save = False
-                request.save_keys = []
-
-    def _alloc_gvas_for_save_for_request(
-        self, requests: list[ReqMeta], hash_strings: dict[BlockHash | str, str], public_allocated: set[str]
-    ) -> bool | None:
-        """Allocate per-group GVA on the worker side right before batch_copy.
-
-        For multi-group models, iterates all KV cache groups and allocates
-        per-group GVAs. Key format: model@group_id@hash@head_or_tp_rank
-        (multi-group) or model@hash@head_or_tp_rank (single-group, backward
-        compat with PR #11585).
-
-        Public keys are allocated at most once per step. Allocations are not
-        cached across steps. Blocks already committed in the pool are filtered
-        out with a medium-agnostic exists check to avoid re-transferring them.
-        """
-        worker = self._worker
-        if not worker.use_layerwise_transfer:
-            return None
-        if not worker.can_put:
-            return None
+            if not worker._save_disabled.is_set():
+                for plan in plans:
+                    self._apply_save_plan(plan)
+                return
+        # Allocations may be shared with another writer. Keep them in the pool.
         for request in requests:
-            if request.can_save is None or not request.can_save:
+            if worker.layerwise_offload and request.can_save:
+                worker._record_failed_request(request)
+                worker._snapshot_keys.pop(request.req_id, None)
+            request.can_save = False
+            request.save_keys = []
+
+    def _plan_save_gvas(self, request: ReqMeta, hash_strings: dict[BlockHash | str, str]) -> _SavePlan:
+        worker = self._worker
+        snapshots = None
+        if worker.layerwise_offload:
+            previous = worker._snapshot_keys.get(request.req_id, {})
+            snapshots = (
+                {group_id: pages.copy() for group_id, pages in previous.items()}
+                if request.load_spec is not None and request.load_spec.layerwise_previous_step
+                else {}
+            )
+        plan = _SavePlan(request, [0] * worker.num_kv_cache_groups, snapshots)
+        if not worker.can_put:
+            return plan
+
+        for group_id in range(worker.num_kv_cache_groups):
+            block_ids = (
+                request.block_ids_by_group_np[group_id]
+                if request.block_ids_by_group_np is not None and group_id < len(request.block_ids_by_group_np)
+                else request.block_ids_np
+            )
+            if block_ids is None:
+                raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
+            plan.block_ids_by_group.append(np.asarray(block_ids, dtype=np.int64))
+            plan.block_gvas_by_group.append(np.zeros(len(block_ids), dtype=np.int64))
+            save_owner = worker._is_layerwise_save_owner(group_id)
+            if group_id not in worker.cacheable_group_ids or (not save_owner and not worker.layerwise_offload):
                 continue
-            block_hashes = request.block_hashes
 
-            all_group_gvas: list[np.ndarray] = []
-            all_group_block_ids: list[np.ndarray] = []
-            all_group_save_keys: list[str] = []
-            request.partial_save_gva_per_group = [0] * worker.num_kv_cache_groups
-            for group_id in range(worker.num_kv_cache_groups):
-                block_ids_by_group = (
-                    request.block_ids_by_group_np[group_id]
-                    if (request.block_ids_by_group_np is not None and group_id < len(request.block_ids_by_group_np))
-                    else request.block_ids_np
-                )
-                if block_ids_by_group is None:
-                    raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
-                save_owner = worker._is_layerwise_save_owner(group_id)
-                if group_id not in worker.cacheable_group_ids or (not save_owner and not worker.layerwise_offload):
-                    all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
-                    all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
+            assert worker.layerwise_keys is not None
+            block_size = worker.grouped_block_size[group_id]
+            if (
+                worker.layerwise_offload
+                and request.target_token_len > 0
+                and worker.group_uses_align_state[group_id]
+                and group_id in worker._reused_layers_by_group
+            ):
+                endpoint_block = (request.target_token_len - 1) // block_size
+                if endpoint_block >= len(block_ids) or block_ids[endpoint_block] == 0:
+                    raise ValueError("Recurrent cache endpoint has no allocated state page")
+
+            alloc_size = worker._global_group_alloc_size(group_id)
+            group_hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+            num_hashes = len(group_hashes)
+            save_start = request.save_start_token // block_size
+            partial_index = get_partial_block_index(
+                request.target_token_len, block_size, num_hashes, worker.layerwise_offload
+            )
+            save_end = min(worker._layerwise_save_full_end(request, block_size, partial_index), len(block_ids))
+            if request.load_spec is not None and not request.load_spec.layerwise_previous_step:
+                save_start = request.load_spec.clamp_save_start(save_start, block_size)
+            if not worker.layerwise_offload or worker.group_uses_align_state[group_id]:
+                save_end = min(save_end, num_hashes)
+            group_mask = (
+                request.store_masks[group_id]
+                if request.store_masks is not None and group_id < len(request.store_masks)
+                else None
+            )
+            # Non-writers need the snapshot directory for the next step too.
+            pages = snapshots.setdefault(group_id, {}) if snapshots is not None else None
+            rank = worker.metadata[group_id].head_or_tp_rank
+            for block_idx in range(save_start, save_end):
+                if group_mask is not None and block_idx < len(group_mask) and not group_mask[block_idx]:
                     continue
-                effective_block_size = worker.grouped_block_size[group_id]
-                if (
-                    worker.layerwise_offload
-                    and request.target_token_len > 0
-                    and worker.group_uses_align_state[group_id]
-                    and group_id in worker._reused_layers_by_group
-                ):
-                    endpoint_block = (request.target_token_len - 1) // effective_block_size
-                    if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == 0:
-                        raise ValueError("Recurrent cache endpoint has no allocated state page")
-                alloc_size = worker._global_group_alloc_size(group_id)
-                group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
-
-                save_start_block = request.save_start_token // effective_block_size
-                partial_block_index = get_partial_block_index(
-                    request.target_token_len, effective_block_size, len(group_block_hashes), worker.layerwise_offload
-                )
-                save_end_block = worker._layerwise_save_full_end(request, effective_block_size, partial_block_index)
-                if request.load_spec is not None and not request.load_spec.layerwise_previous_step:
-                    save_start_block = request.load_spec.clamp_save_start(save_start_block, effective_block_size)
-                group_store_mask = (
-                    request.store_masks[group_id]
-                    if request.store_masks is not None and group_id < len(request.store_masks)
-                    else None
-                )
-                end_limit = min(save_end_block, len(block_ids_by_group))
-                if not worker.layerwise_offload or worker.group_uses_align_state[group_id]:
-                    end_limit = min(end_limit, len(group_block_hashes))
-                candidate_blocks = [
-                    block_idx
-                    for block_idx in range(save_start_block, end_limit)
-                    if group_store_mask is None or block_idx >= len(group_store_mask) or group_store_mask[block_idx]
-                ]
-                assert worker.layerwise_keys is not None
-                make_full_key = worker.layerwise_keys.make_full_key
-                rank = worker.metadata[group_id].head_or_tp_rank
-                num_hashes = len(group_block_hashes)
-                candidate_keys = []
-                for block_idx in candidate_blocks:
-                    if block_idx >= num_hashes:
-                        key = worker._make_layerwise_partial_key(request, group_id, block_idx, request.target_token_len)
-                    else:
-                        block_hash = group_block_hashes[block_idx]
-                        hash_str = hash_strings.get(block_hash)
-                        if hash_str is None:
-                            hash_str = block_hash_to_str(block_hash)
-                            hash_strings[block_hash] = hash_str
-                        key = make_full_key(group_id, hash_str, rank, worker.pp_rank, worker.pcp_rank, worker.dcp_rank)
-                    candidate_keys.append(key)
-                partial_key = None
-                if (
-                    worker.layerwise_offload
-                    and partial_block_index is not None
-                    and partial_block_index < len(block_ids_by_group)
-                ):
-                    partial_key = worker._make_layerwise_partial_key(
-                        request, group_id, partial_block_index, request.target_token_len
+                shareable = block_idx < num_hashes
+                if shareable:
+                    block_hash = group_hashes[block_idx]
+                    hash_str = hash_strings.get(block_hash)
+                    if hash_str is None:
+                        hash_str = block_hash_to_str(block_hash)
+                        hash_strings[block_hash] = hash_str
+                    key = worker.layerwise_keys.make_full_key(
+                        group_id, hash_str, rank, worker.pp_rank, worker.pcp_rank, worker.dcp_rank
                     )
-                if worker.layerwise_offload:
-                    pages = worker._snapshot_keys.setdefault(request.req_id, {}).setdefault(group_id, {})
-                    for block_idx, key in zip(candidate_blocks, candidate_keys):
-                        if block_idx < len(group_block_hashes):
-                            pages.pop(block_idx, None)
-                        else:
-                            pages[block_idx] = key
-                    if partial_key is not None:
-                        assert partial_block_index is not None
-                        pages[partial_block_index] = partial_key
-                if not save_owner:
-                    all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
-                    all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
-                    continue
-                # Skip blocks already committed in the pool. The exists check
-                # is medium-agnostic on purpose: a committed block (DRAM or
-                # SSD) does not need re-saving, and the load path rewarms
-                # SSD blocks on read.
+                    if pages is not None:
+                        pages.pop(block_idx, None)
+                else:
+                    key = worker._make_layerwise_partial_key(request, group_id, block_idx, request.target_token_len)
+                    if pages is not None:
+                        pages[block_idx] = key
+                # A block without a full hash may still use the regular block slot.
+                if save_owner:
+                    plan.candidates.append(_SaveCandidate(key, alloc_size, group_id, block_idx, shareable))
+
+            if worker.layerwise_offload and partial_index is not None and partial_index < len(block_ids):
+                partial_key = worker._make_layerwise_partial_key(
+                    request, group_id, partial_index, request.target_token_len
+                )
+                assert pages is not None
+                pages[partial_index] = partial_key
+                if save_owner:
+                    plan.candidates.append(_SaveCandidate(partial_key, alloc_size, group_id, None, False))
+        return plan
+
+    def _allocate_save_gvas(self, plans: list[_SavePlan]) -> bool:
+        regular_block_candidates: _SaveCandidatesByKey = {}
+        partial_tail_candidates: _SaveCandidatesByKey = {}
+        for plan in plans:
+            for candidate in plan.candidates:
+                candidates_by_key = (
+                    partial_tail_candidates if candidate.block_index is None else regular_block_candidates
+                )
+                writers = candidates_by_key.get(candidate.key)
+                if writers is None:
+                    candidates_by_key[candidate.key] = deque([candidate])
+                elif candidate.shareable and writers[0].shareable and writers[0].alloc_size == candidate.alloc_size:
+                    writers.append(candidate)
+                else:
+                    logger.error("Conflicting Memcache save candidates for key %s", candidate.key)
+                    return False
+        if regular_block_candidates.keys() & partial_tail_candidates.keys():
+            logger.error("Memcache save key occurs in both the regular and partial batches")
+            return False
+
+        return self._allocate_save_candidates(
+            regular_block_candidates, check_exists=True
+        ) and self._allocate_save_candidates(partial_tail_candidates, check_exists=False)
+
+    def _allocate_save_candidates(self, pending_candidates: _SaveCandidatesByKey, *, check_exists: bool) -> bool:
+        worker = self._worker
+        while pending_candidates:
+            if worker._save_disabled.is_set():
+                return False
+            candidate_keys = list(pending_candidates)
+            if check_exists:
                 missing_keys = worker._pool_keys_missing(candidate_keys)
-                missing_keys.difference_update(public_allocated)
-                transfer_blocks = [
-                    block_idx for block_idx, key in zip(candidate_blocks, candidate_keys) if key in missing_keys
-                ]
-
-                # batch_alloc is idempotent: allocating an existing key
-                # returns its current, client-registered GVA. Every write
-                # target is therefore allocated fresh within this step; no
-                # cross-step GVA cache is kept.
-                block_gvas: list[int] = []
-                if transfer_blocks:
-                    transfer_keys = [key for key in candidate_keys if key in missing_keys]
-                    transfer_gvas = worker.m_store.batch_alloc(
-                        transfer_keys, [alloc_size] * len(transfer_keys), LAYERWISE_READ_LEASE_TTL_MS
-                    )
-                    if transfer_gvas is None or len(transfer_gvas) != len(transfer_keys):
-                        return False
-                    if any(gva <= 0 for gva in transfer_gvas):
-                        logger.error(
-                            "alloc_gvas FAIL: req=%s group=%d alloc_size=%d alloc_keys=%d gvas_sample=%s fail_count=%d",
-                            request.req_id,
-                            group_id,
-                            alloc_size,
-                            len(transfer_keys),
-                            transfer_gvas[:5],
-                            sum(1 for g in transfer_gvas if g <= 0),
-                        )
-                    # 0 means allocation failed; UINT64_MAX means a readable
-                    # SSD hit. Filter both before converting GVAs to np.int64.
-                    block_gvas = [gva if 0 < gva < MEMCACHE_SSD_HIT_GVA else 0 for gva in transfer_gvas]
-                    for block_idx, key, gva in zip(transfer_blocks, transfer_keys, block_gvas, strict=True):
-                        if gva > 0:
-                            all_group_save_keys.append(key)
-                            if block_idx < len(group_block_hashes):
-                                public_allocated.add(key)
-                    if worker.layerwise_offload and any(gva <= 0 for gva in transfer_gvas):
-                        return False
-
-                if partial_key is not None:
-                    # Partial keys are request-scoped: allocate fresh each step.
-                    allocated = worker.m_store.batch_alloc(
-                        [partial_key],
-                        [alloc_size],
-                        LAYERWISE_READ_LEASE_TTL_MS,
-                    )
-                    if not allocated or len(allocated) != 1:
-                        return False
-                    partial_gva = allocated[0]
-                    if 0 < partial_gva < MEMCACHE_SSD_HIT_GVA:
-                        all_group_save_keys.append(partial_key)
-                    elif partial_gva <= 0:
-                        logger.error(
-                            "alloc_gvas: partial allocation failed req=%s group=%d block=%d gva=%d",
-                            request.req_id,
-                            group_id,
-                            partial_block_index,
-                            partial_gva,
-                        )
-                    if worker.layerwise_offload and partial_gva <= 0:
-                        return False
-                    request.partial_save_gva_per_group[group_id] = (
-                        partial_gva if 0 < partial_gva < MEMCACHE_SSD_HIT_GVA else 0
-                    )
-
-                logger.debug(
-                    "alloc_gvas: req=%s group=%d eff_bs=%d save_blocks=[%d,%d) "
-                    "transfer_keys=%d committed=%d masked=%s alloc_size=%d",
-                    request.req_id,
-                    group_id,
-                    effective_block_size,
-                    save_start_block,
-                    save_end_block,
-                    len(transfer_blocks),
-                    len(candidate_blocks) - len(transfer_blocks),
-                    group_store_mask is not None,
-                    alloc_size,
+                candidate_keys = [key for key in candidate_keys if key in missing_keys]
+            retry_candidates: _SaveCandidatesByKey = {}
+            for batch_keys in worker._layerwise_key_batches(candidate_keys):
+                if worker._save_disabled.is_set():
+                    return False
+                batch_candidates = [pending_candidates[key][0] for key in batch_keys]
+                allocated_gvas = worker.m_store.batch_alloc(
+                    batch_keys, [candidate.alloc_size for candidate in batch_candidates], LAYERWISE_READ_LEASE_TTL_MS
                 )
+                if allocated_gvas is None or len(allocated_gvas) != len(batch_candidates):
+                    logger.error("Invalid Memcache batch_alloc result for %d save keys", len(batch_candidates))
+                    return False
+                failed = sum(gva <= 0 for gva in allocated_gvas)
+                if failed:
+                    logger.error("Memcache batch_alloc failed for %d of %d save keys", failed, len(batch_candidates))
+                    if worker.layerwise_offload:
+                        return False
+                for candidate, gva in zip(batch_candidates, allocated_gvas, strict=True):
+                    if 0 < gva < MEMCACHE_SSD_HIT_GVA:
+                        candidate.gva = gva
+                    elif gva <= 0:
+                        remaining_writers = pending_candidates[candidate.key]
+                        remaining_writers.popleft()
+                        if remaining_writers:
+                            retry_candidates[candidate.key] = remaining_writers
+                    # An SSD hit already represents a readable object.
+            pending_candidates = retry_candidates
+        return True
 
-                # Pad block_gvas to match block_ids length (fill 0 for non-transferred blocks)
-                full_gvas = [0] * len(block_ids_by_group)
-                for blk_idx, gva in zip(transfer_blocks, block_gvas):
-                    if blk_idx < len(full_gvas):
-                        full_gvas[blk_idx] = gva
+    def _apply_save_plan(self, plan: _SavePlan) -> None:
+        worker = self._worker
+        request = plan.request
+        if plan.snapshots is not None:
+            if plan.snapshots:
+                worker._snapshot_keys[request.req_id] = plan.snapshots
+            else:
+                worker._snapshot_keys.pop(request.req_id, None)
+        if not plan.block_gvas_by_group:
+            return
 
-                all_group_gvas.append(np.asarray(full_gvas, dtype=np.int64))
-                all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
+        save_keys = []
+        for candidate in plan.candidates:
+            if candidate.gva <= 0:
+                continue
+            if candidate.block_index is None:
+                plan.partial_tail_gvas_by_group[candidate.group_id] = candidate.gva
+            else:
+                plan.block_gvas_by_group[candidate.group_id][candidate.block_index] = candidate.gva
+            save_keys.append(candidate.key)
 
-            if all_group_gvas:
-                request.save_keys = all_group_save_keys
-                request.block_gvas_by_group_np = all_group_gvas
-                request.block_ids_by_group_np = all_group_block_ids
-                request.block_gvas_np = all_group_gvas[0]
-                request.gva_block_offset = 0
-        return None
+        request.save_keys = save_keys
+        request.block_gvas_by_group_np = plan.block_gvas_by_group
+        request.block_ids_by_group_np = plan.block_ids_by_group
+        request.block_gvas_np = plan.block_gvas_by_group[0]
+        request.partial_save_gva_per_group = plan.partial_tail_gvas_by_group
+        request.gva_block_offset = 0
 
     # --- load path -----------------------------------------------------------
 
