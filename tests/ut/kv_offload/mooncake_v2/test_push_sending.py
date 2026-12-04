@@ -970,6 +970,8 @@ def test_failed_layer_waits_for_other_submitted_writes_before_done(worker, monke
 
 @pytest.mark.parametrize("worker", ["multi_cache", "longcat"], indirect=True)
 def test_layer_hook_sends_all_caches_across_groups(worker, monkeypatch):
+    build_request = Mock(wraps=worker._build_layer_transfer_request)
+    monkeypatch.setattr(worker, "_build_layer_transfer_request", build_request)
     monkeypatch.setattr(worker, "_get_remote_metadata", lambda message: multi_cache_remote(worker))
     message = destination_message()
     message["block_ids"] = [[20, 21], [10, 11]]
@@ -999,6 +1001,7 @@ def test_layer_hook_sends_all_caches_across_groups(worker, monkeypatch):
     worker.wait_for_save()
     wait_for_completions(worker)
     assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert build_request.call_count == 3
 
 
 @pytest.mark.parametrize("worker", ["mtp", "eagle3", "dspark"], indirect=True)

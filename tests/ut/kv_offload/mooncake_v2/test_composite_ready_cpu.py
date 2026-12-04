@@ -49,7 +49,10 @@ def test_target_and_draft_use_their_own_ready_hooks(draft_alias, target_name):
         )
     load(PUSH, "_register_composite_layer_aliases", {}, OWNER)(obj)
     state = SimpleNamespace(
-        error=None, metadata=SimpleNamespace(num_computed_tokens=16, num_scheduled_tokens=16), available_layers={}
+        error=None,
+        metadata=SimpleNamespace(num_computed_tokens=16, num_scheduled_tokens=16),
+        available_layers={},
+        layers_to_send={},
     )
     obj._reqs_send_state = {"r": state}
     save = load(PUSH, "save_kv_layer", {"torch": SimpleNamespace(npu=SimpleNamespace(Event=Mock))}, OWNER)
@@ -71,6 +74,8 @@ def test_hbm_prefix_is_ready_while_external_prefix_waits_in_same_batch(num_exter
         name: SimpleNamespace(
             destinations={1: SimpleNamespace(block_mapping_cache={})},
             available_layers={},
+            layers_to_send={},
+            metadata=None,
             local_request_id=name,
             error=None,
         )
@@ -163,6 +168,7 @@ def test_last_shared_hook_submits_writes_once():
     )
     state = SimpleNamespace(
         available_layers={resident: (32, event)},
+        layers_to_send={resident: None},
         destinations={target: destination},
         metadata=SimpleNamespace(num_computed_tokens=16, num_scheduled_tokens=16),
         consumer_engine_id="d",
