@@ -106,6 +106,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.gaad.gaad_config import GaadConfig
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
@@ -200,6 +201,16 @@ class NPUModelRunner(GPUModelRunner):
                     "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
                 )
         self.sparse_kv_offload_manager = None
+        # GaaD (additional_config["gaad"]): the scheduler plans structured
+        # requests' draft rows, and the model drafter runs this many steps.
+        self.gaad_draft_tokens: int | None = None
+        gaad_config = GaadConfig.from_vllm_config(vllm_config)
+        if (
+            gaad_config is not None
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.num_speculative_tokens
+        ):
+            self.gaad_draft_tokens = gaad_config.num_draft_tokens(vllm_config.speculative_config.num_speculative_tokens)
         self.kvpp = KVPPRuntime()
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
@@ -878,6 +889,8 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
+        if not dummy_run and not is_profile and getattr(self, "gaad_draft_tokens", None) is not None:
+            self._cap_gaad_draft_steps()
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -1074,6 +1087,8 @@ class NPUModelRunner(GPUModelRunner):
                 dtype=np.int32,
                 count=num_reqs,
             )
+            if getattr(self, "gaad_draft_tokens", None) is not None:
+                self._write_scheduled_draft_tokens(req_ids, batch_req_state.idx_mapping_np, draft_tokens)
             num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
             total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
@@ -1302,6 +1317,53 @@ class NPUModelRunner(GPUModelRunner):
             # Preserve upstream canvas allocation and its zero bonus tokens.
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+
+    def _write_scheduled_draft_tokens(
+        self,
+        req_ids: list[str],
+        idx_mapping_np: np.ndarray,
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+    ) -> None:
+        """Copies scheduled non-placeholder draft rows into ``req_states.draft_tokens``.
+
+        Model Runner V2 builds the verify input from the drafter's tokens on
+        the device, not from ``scheduled_spec_decode_tokens``. With GaaD the
+        scheduler replaces an eligible structured request's row with real token
+        ids (up to ``num_speculative_tokens``), so those rows are copied over.
+        Rows containing negative ``-1`` placeholders (emitted by upstream
+        ``DraftTokensHandler.get_draft_tokens()`` for unstructured requests
+        whose drafts stay on-device) are skipped so device-resident drafts are
+        never overwritten.
+        """
+        draft_buffer = self.req_states.draft_tokens
+        rows_dtype = np.int32 if draft_buffer.dtype == torch.int32 else np.int64
+        rows = np.full((len(req_ids), draft_buffer.shape[1]), -1, dtype=rows_dtype)
+        has_row = np.zeros(len(req_ids), dtype=bool)
+        for i, req_id in enumerate(req_ids):
+            tokens = scheduled_spec_decode_tokens.get(req_id)
+            if tokens and all(t >= 0 for t in tokens):
+                rows[i, : len(tokens)] = tokens
+                has_row[i] = True
+        if not has_row.any():
+            return
+        index = torch.from_numpy(idx_mapping_np[has_row].astype(np.int64)).to(draft_buffer.device)
+        draft_buffer[index] = torch.from_numpy(rows[has_row]).to(draft_buffer.device, draft_buffer.dtype)
+
+    def _cap_gaad_draft_steps(self) -> None:
+        """Caps scheduled draft proposals to ``gaad.draft_tokens``.
+
+        The verify row is ``num_speculative_tokens`` wide and the grammar fills
+        the slots after the drafter's. Only sync scheduling is supported with
+        GaaD, so the scheduler does not rely on the step count it sent.
+        ``draft_tokens == 1`` skips multi-step draft decode, eager draft decode
+        runs ``draft_tokens - 1`` steps, and upstream ``sample_tokens`` masks
+        slots ``[draft_tokens:]`` to ``-1``.
+        """
+        gaad_draft_tokens = getattr(self, "gaad_draft_tokens", None)
+        state = getattr(self, "execute_model_state", None)
+        if gaad_draft_tokens is None or state is None or state.num_spec_tokens_to_schedule <= gaad_draft_tokens:
+            return
+        self.execute_model_state = state._replace(num_spec_tokens_to_schedule=gaad_draft_tokens)
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
