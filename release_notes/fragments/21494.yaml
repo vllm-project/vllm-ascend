@@ -1,0 +1,4 @@
+pr: 21494
+entries:
+  - category: bugfix
+    text: Fixed a batch invariance issue in SFA that could change generated tokens for the same prompt when a prefill batch reached 65,536 tokens.
