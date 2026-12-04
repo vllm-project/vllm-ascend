@@ -198,6 +198,11 @@ class AscendStoreAttemptEvidence:
     # this request), captured during key enumeration.
     block_ids: dict = field(default_factory=dict)
     terminal: bool = False
+    # The attempt's batch GET produced NO per-key outcome (the backend caught
+    # an exception, or returned a wrong-shaped result): which store objects
+    # actually failed is unknown, and the transport writer state is not known
+    # to be finished. No per-region geometry may be claimed from it.
+    batch_outcome_unknown: bool = False
 
     def note_expected_block(self, logical_block: int) -> None:
         self.expected_blocks.add(logical_block)
@@ -217,6 +222,18 @@ class AscendStoreAttemptEvidence:
     def note_blocks_failed(self, logical_blocks: Iterable) -> None:
         for block in logical_blocks:
             self.note_block_outcome(block, False)
+
+    def note_batch_outcome_unknown(self) -> None:
+        """Record that the batch GET gave NO per-key outcome.
+
+        The backend raised (the transport may still have a native writer
+        running -- the lifetime contract), or returned a result of the
+        wrong shape. Every expected block is accounted as failed (the
+        conservative floor), but the per-object geometry the repair
+        contract would consume does not exist: an attempt in this state
+        must emit no region report.
+        """
+        self.batch_outcome_unknown = True
 
     def finalize(self) -> None:
         """Mark the attempt terminal. Called exactly once, when the load
@@ -357,8 +374,12 @@ class AscendStoreAttemptEvidence:
         Returns None (emit NOTHING for this attempt -- the scheduler's
         evidence gates fail the delivery closed) when ANY failed block is
         unrepresentable: a partially reported attempt would let the repair
-        cover a hole the connector never named. The published single-block
-        case is byte-identical to to_failure_report().
+        cover a hole the connector never named. The same holds when the
+        attempt's batch GET gave NO per-key outcome at all (the backend
+        raised or returned a wrong-shaped result): the transport writer
+        state is unknown then, so no region geometry may be claimed. The
+        published single-block case is byte-identical to
+        to_failure_report().
 
         Lifetime contract (terminality): only a COMPLETE attempt may
         report. The per-block outcomes of an attempt that has not reached
@@ -373,6 +394,8 @@ class AscendStoreAttemptEvidence:
         if KVLoadFailureReport is None:
             return None
         if not self.terminal:
+            return None
+        if self.batch_outcome_unknown:
             return None
         if not self.failed_blocks:
             return None

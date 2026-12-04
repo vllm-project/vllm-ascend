@@ -1082,19 +1082,25 @@ class BaseKVPoolWorker(ABC):
         if evidence is not None and logical_ids is None:
             # Defensive: an evidence-active load must always supply the
             # logical indices; fail every expected block rather than
-            # attributing outcomes to the wrong physical ids.
+            # attributing outcomes to the wrong physical ids, and record
+            # that no per-key outcome exists.
+            evidence.note_batch_outcome_unknown()
             evidence.note_blocks_failed(sorted(evidence.expected_blocks))
             return True
         if evidence is not None:
             if ret is None:
                 # Whole-batch failure: the backend caught an exception or
-                # was uninitialized; every expected block failed.
+                # was uninitialized; every expected block failed, but no
+                # per-key outcome exists (the transport may still be
+                # writing), so no region report may be built.
+                evidence.note_batch_outcome_unknown()
                 evidence.note_blocks_failed(sorted(evidence.expected_blocks))
                 return True
             if len(ret) != len(block_ids):
                 # Malformed backend result: an honest accounting is
                 # impossible, so treat the attempt as entirely failed
                 # rather than inventing per-block outcomes.
+                evidence.note_batch_outcome_unknown()
                 evidence.note_blocks_failed(sorted(evidence.expected_blocks))
                 return True
             for logical, code in zip(logical_ids or [], ret):

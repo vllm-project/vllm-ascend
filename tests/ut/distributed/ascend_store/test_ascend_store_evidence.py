@@ -259,7 +259,12 @@ class TestAttemptEvidenceAccounting(unittest.TestCase):
         att = ev.to_attestation()
         self.assertEqual(att.failed_objects, 2 * LAYERS)
         self.assertEqual(att.loaded_objects, 1 * LAYERS)
-        self.assertTrue(att.well_formed())
+        # The synthetic hole is not an accounted outcome (the worker records
+        # exactly one outcome per expected block), so the terminal cells do
+        # not reconcile; the truthful reading is that this state is NOT
+        # well-formed evidence. The case pins the report geometry tier only.
+        self.assertEqual(att.expected_objects, N_BLOCKS * LAYERS)
+        self.assertFalse(att.well_formed())
 
     def test_multi_block_with_unmapped_failed_block_returns_no_reports(self):
         # [2] one of the failed blocks has no physical id: emit nothing for
@@ -359,6 +364,34 @@ class TestAttemptEvidenceAccounting(unittest.TestCase):
         ev = fill_attempt(make_attempt(extent=50), failed=(3,))
         ev.finalize()
         self.assertIsNone(ev.to_failure_report())
+
+    def test_unknown_batch_outcome_emits_no_regions(self):
+        # [3/lifetime] the backend raised (or returned a wrong-shaped
+        # result): no per-key outcome exists and the transport writer state
+        # is not known to be finished. The published single-region shape is
+        # unchanged, but the multi-region entry point claims NO region for
+        # such an attempt -- a repair must never be authorized over blocks a
+        # native writer may still be writing.
+        ev = fill_attempt(make_attempt(), n=1, failed=(0,))
+        ev.note_batch_outcome_unknown()
+        ev.finalize()
+        self.assertIsNotNone(ev.to_failure_report())
+        self.assertIsNone(ev.to_failure_reports())
+
+    def test_unknown_batch_outcome_with_many_blocks_emits_no_regions(self):
+        # [3] the whole-batch failure shape (every expected block accounted
+        # failed, no per-key outcome) is not a per-region geometry: the
+        # multi-region producer refuses it instead of inventing one report
+        # per (possibly not-failed) store object.
+        ev = fill_attempt(make_attempt(), failed=(0, 1, 2, 3))
+        ev.note_batch_outcome_unknown()
+        ev.finalize()
+        self.assertIsNone(ev.to_failure_reports())
+        self.assertIsNone(ev.to_failure_report())
+        att = ev.to_attestation()
+        self.assertEqual(att.failed_objects, N_BLOCKS * LAYERS)
+        self.assertEqual(att.loaded_objects, 0)
+        self.assertTrue(att.well_formed())
 
     def test_non_terminal_attempt_never_reports(self):
         # [3] incomplete: no terminal attestation is emitted (stays buffered).
@@ -808,9 +841,10 @@ class TestSyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         self.assertTrue(att.well_formed())
 
     def test_whole_batch_exception_fails_all_expected_blocks(self):
-        # [3] backend caught an exception: every expected block failed;
-        # unrepresentable (multi-block) -> no report; flat channel
-        # suppressed.
+        # [3] backend caught an exception: every expected block failed, but
+        # no per-key outcome exists (the transport writer state is unknown),
+        # so the attempt is NOT representable as regions -> no report; the
+        # truthful attestation arrives and the flat channel is suppressed.
         worker = self._make_evidence_worker()
         worker.m_store.get = MagicMock(return_value=None)
         worker.token_database.set_group_buffers({0: [1000]}, {0: [BLOCK]})
@@ -825,7 +859,8 @@ class TestSyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
     def test_whole_batch_exception_with_partial_hash_hits_keeps_the_evidence_fold(self):
         # [3'] main's fine-grained prefix matching (#21167) turns on
         # enable_partial_hash_hits and widens the flat whole-batch predicate;
-        # the evidence path folds the failure before that predicate runs.
+        # the evidence path folds the failure before that predicate runs, and
+        # the unknown batch outcome still emits no region report.
         worker = self._make_evidence_worker()
         worker.enable_partial_hash_hits = True
         worker.m_store.get = MagicMock(return_value=None)
@@ -1123,6 +1158,11 @@ class TestAsyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         att = ev.to_attestation()
         self.assertEqual(att.failed_objects, N_BLOCKS * LAYERS)
         self.assertEqual(att.loaded_objects, 0)
+        # The unknown batch outcome is recorded by the real receive path, so
+        # the producer refuses the per-region geometry for this attempt.
+        self.assertTrue(ev.batch_outcome_unknown)
+        self.assertIsNone(ev.to_failure_reports())
+        self.assertTrue(att.well_formed())
 
     def test_async_exception_handler_drops_identity_matched_evidence(self):
         # [3/4] exception during cleanup: the crashed attempt's entry is

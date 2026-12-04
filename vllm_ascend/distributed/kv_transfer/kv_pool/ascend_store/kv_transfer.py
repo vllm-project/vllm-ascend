@@ -1421,6 +1421,11 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 # finished signal, so the drained pass observes a final
                 # accounting.
                 if ret is None or len(ret) != len(block_id_list):
+                    # No per-key outcome exists (a backend exception leaves
+                    # the transport writer state unknown, and a wrong-shaped
+                    # result cannot be attributed): the accounting takes the
+                    # failed floor, but no region geometry may be claimed.
+                    evidence.note_batch_outcome_unknown()
                     evidence.note_blocks_failed(sorted(evidence.expected_blocks))
                 else:
                     for logical, code in zip(logical_id_list, ret):
