@@ -1170,13 +1170,17 @@ class BaseKVPoolWorker(ABC):
     def get_load_failure_reports(self) -> list:
         """Drain the terminal attempts' structured failure reports.
 
-        A report is emitted only when the actual failure geometry fits the
-        v1 single-region contract (exactly one failed block with a captured
-        physical id and a healthy block-aligned prefix). Any other shape --
-        multi-block failures, whole-request exceptions, unaligned final
-        blocks -- emits nothing for that attempt, the truthful attestation
-        still arrives, and the scheduler's evidence gates fail the delivery
-        closed to recomputation.
+        One report is emitted per failed block with a captured physical id
+        and a block-aligned span inside the restoration target (the
+        Holemiss P2 multi-region producer contract: the scheduler turns the
+        distinct reports of one attempt into the ordered, disjoint recovery
+        regions of ONE plan). When ANY failed block of an attempt is
+        unrepresentable -- an unmapped physical id, an unaligned final
+        block, a hole the attempt cannot account for -- the attempt emits
+        NOTHING: a partially reported attempt would let the repair cover a
+        hole the connector never named, so the truthful attestation still
+        arrives and the scheduler's evidence gates fail the delivery closed
+        to recomputation.
         """
         if self.evidence_buffer is None:
             return []
@@ -1184,15 +1188,15 @@ class BaseKVPoolWorker(ABC):
         for evidence in self._evidence_step_attempts():
             if not evidence.failed_blocks:
                 continue
-            report = evidence.to_failure_report()
-            if report is not None:
-                reports.append(report)
+            block_reports = evidence.to_failure_reports()
+            if block_reports:
+                reports.extend(block_reports)
             else:
                 logger.warning(
                     "AscendStore load failure for req=%s affects %d blocks "
-                    "(generation=%r): not representable by the v1 "
-                    "single-region repair contract -> no report, the "
-                    "scheduler will fail the delivery closed to "
+                    "(generation=%r): not representable by the repair "
+                    "contract (an unmapped or unaligned failed block) -> no "
+                    "report, the scheduler will fail the delivery closed to "
                     "recomputation",
                     evidence.req_id,
                     len(evidence.failed_blocks),

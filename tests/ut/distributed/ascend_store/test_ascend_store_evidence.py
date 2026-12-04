@@ -222,14 +222,60 @@ class TestAttemptEvidenceAccounting(unittest.TestCase):
         self.assertEqual(att.failed_objects, 1 * LAYERS)
         self.assertTrue(att.well_formed())
 
-    def test_multi_block_failure_not_representable(self):
-        # [2] v1 supports exactly one region: no report, honest attestation.
+    def test_multi_block_failure_is_one_report_per_region(self):
+        # [2] Holemiss P2: one report per failed block; the scheduler turns
+        # them into the ordered, disjoint recovery regions of one plan.
         ev = fill_attempt(make_attempt(), failed=(0, 3))
         ev.finalize()
+        # The published single-region entry point keeps its refusal.
         self.assertIsNone(ev.to_failure_report())
+        reports = ev.to_failure_reports()
+        self.assertIsNotNone(reports)
+        self.assertEqual([r.failed_block_ids for r in reports], [[100], [103]])
+        self.assertEqual([r.token_span for r in reports], [(0, 16), (48, 64)])
+        # The first failed block anchors region 0 at its own start; the
+        # later one certifies its prefix (the earlier failure is its own
+        # reported region, the rest loaded).
+        self.assertEqual([r.rollback_boundary for r in reports], [0, 48])
+        self.assertTrue(all(r.healthy_above_span for r in reports))
+        self.assertEqual({r.restored_extent for r in reports}, {TOKEN_LEN})
+        self.assertEqual({r.transfer_generation for r in reports}, {1})
         att = ev.to_attestation()
         self.assertEqual(att.failed_objects, 2 * LAYERS)
         self.assertTrue(att.well_formed())
+
+    def test_multi_block_with_unreported_hole_below_reports_the_floor(self):
+        # [2] a never-loaded block between the failed regions: the later
+        # report states the full-recompute floor (0) instead of claiming
+        # the gap is certified. The scheduler's multi-region geometry
+        # refuses a later region whose rollback sits below its own start,
+        # so the delivery fails closed -- never a plan over the gap.
+        ev = fill_attempt(make_attempt(), failed=(0, 3))
+        ev.loaded_blocks.discard(1)
+        ev.finalize()
+        reports = ev.to_failure_reports()
+        self.assertIsNotNone(reports)
+        self.assertEqual([r.rollback_boundary for r in reports], [0, 0])
+        att = ev.to_attestation()
+        self.assertEqual(att.failed_objects, 2 * LAYERS)
+        self.assertEqual(att.loaded_objects, 1 * LAYERS)
+        self.assertTrue(att.well_formed())
+
+    def test_multi_block_with_unmapped_failed_block_returns_no_reports(self):
+        # [2] one of the failed blocks has no physical id: emit nothing for
+        # the attempt, never a partial report set.
+        ev = fill_attempt(make_attempt(), failed=(1, 3))
+        del ev.block_ids[3]
+        ev.finalize()
+        self.assertIsNone(ev.to_failure_reports())
+        self.assertIsNone(ev.to_failure_report())
+
+    def test_multi_block_unaligned_block_returns_no_reports(self):
+        # [2] a failed block whose span exceeds the restoration target:
+        # emit nothing for the attempt.
+        ev = fill_attempt(make_attempt(extent=50), failed=(1, 3))
+        ev.finalize()
+        self.assertIsNone(ev.to_failure_reports())
 
     def test_unaligned_final_block_not_representable(self):
         # [2] restored_extent inside the failed block's span: padding would

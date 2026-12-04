@@ -278,37 +278,25 @@ class AscendStoreAttemptEvidence:
             transfer_generation=self.transfer_generation,
         )
 
-    def to_failure_report(self):
-        """Build the v1 single-region failure report for this attempt.
+    def _failure_report_for_block(self, logical: int):
+        """The single-region failure report of ONE failed logical block.
 
-        Returns None when the actual failure geometry cannot be represented
-        by the single-region contract, and the caller emits no report: the
-        scheduler's evidence gates then fail the delivery closed to
-        recomputation -- never an invented repairable region.
-        Unrepresentable shapes:
+        The rollback boundary is the block-aligned start of that block iff
+        every preceding expected block of the attempt loaded, OR is itself
+        a failed block reported by this same attempt (its own region
+        repairs it); any other hole below it (a masked-out or
+        never-enumerated block) forces the full-recompute floor (0).
+        Blocks below the attempt's delta start are the request's LOCAL
+        prefix, not external content, so they need no transfer evidence.
 
-        * more than one failed block (v1 supports exactly one region);
-        * a failed block without a captured physical id;
-        * a failed block whose block-aligned span would exceed the
-          attempt's restoration target (the unaligned final block: the
-          battery requires span end <= restored_extent and both
-          block-aligned, and padding the extent would claim content the
-          attempt never vouched for).
-
-        The rollback boundary is the block-aligned start of the failed
-        block iff EVERY preceding expected block of the attempt loaded; any
-        hole below the failure (a masked-out, never-enumerated, or failed
-        block) forces the full-recompute floor (rollback 0). Blocks below
-        the attempt's delta start are the request's LOCAL prefix, not
-        external content, so they need no transfer evidence.
+        Returns None when the block cannot be mapped to a physical id or
+        its block-aligned span would exceed the attempt's restoration
+        target (the unaligned final block: the battery requires span end
+        <= restored_extent and both block-aligned, and padding the extent
+        would claim content the attempt never vouched for).
         """
         if KVLoadFailureReport is None:
-            # Core without the PR1-3 contract: produce no report
-            # (fail-closed; the activation gate disables the path).
             return None
-        if len(self.failed_blocks) != 1:
-            return None
-        logical = next(iter(self.failed_blocks))
         block_id = self.block_ids.get(logical)
         if block_id is None:
             return None
@@ -320,7 +308,12 @@ class AscendStoreAttemptEvidence:
         for idx in sorted(self.expected_blocks):
             if idx >= logical:
                 break
-            if idx in self.failed_blocks or idx not in self.loaded_blocks:
+            if idx in self.failed_blocks:
+                # A preceding failed block is its own recovery region:
+                # the scheduler repairs it separately and the certified
+                # gap above it is reused. It does not force the floor.
+                continue
+            if idx not in self.loaded_blocks:
                 rollback = 0
                 break
         return KVLoadFailureReport(
@@ -333,6 +326,49 @@ class AscendStoreAttemptEvidence:
             restored_extent=self.restored_extent,
             transfer_generation=self.transfer_generation,
         )
+
+    def to_failure_report(self):
+        """Build the v1 single-region failure report for this attempt.
+
+        Kept as the published single-region producer shape: returns None
+        unless the attempt has EXACTLY one failed block, and also when that
+        block is unrepresentable (see _failure_report_for_block). The
+        multi-region producer entry point is to_failure_reports.
+        """
+        if KVLoadFailureReport is None:
+            return None
+        if len(self.failed_blocks) != 1:
+            return None
+        return self._failure_report_for_block(next(iter(self.failed_blocks)))
+
+    def to_failure_reports(self):
+        """Build the attempt's failure reports, ONE per failed block.
+
+        The multi-region producer contract (Holemiss P2): the distinct
+        failed blocks of one attempt are the ordered, disjoint recovery
+        regions of ONE recovery plan; the scheduler merges adjacent blocks
+        into one natural region and refuses an unverified gap between two
+        regions (a later report whose rollback sits below its own span
+        start). Each report keeps the single-region shape: one physical
+        failed block, its block-aligned span, all observed layers.
+
+        Returns None (emit NOTHING for this attempt -- the scheduler's
+        evidence gates fail the delivery closed) when ANY failed block is
+        unrepresentable: a partially reported attempt would let the repair
+        cover a hole the connector never named. The published single-block
+        case is byte-identical to to_failure_report().
+        """
+        if KVLoadFailureReport is None:
+            return None
+        if not self.failed_blocks:
+            return None
+        reports = []
+        for logical in sorted(self.failed_blocks):
+            report = self._failure_report_for_block(logical)
+            if report is None:
+                return None
+            reports.append(report)
+        return reports
 
 
 class EvidenceBuffer:
