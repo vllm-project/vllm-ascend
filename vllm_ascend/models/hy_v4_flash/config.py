@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import lru_cache
 from math import gcd
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,15 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+
+
+@lru_cache
+def has_cann_prefill_operators(*names: str) -> bool:
+    try:
+        from cann_ops_transformer import ops
+    except ImportError:
+        return False
+    return all(hasattr(ops, name) for name in names)
 
 
 def uses_prefill_ops(vllm_config) -> bool:
