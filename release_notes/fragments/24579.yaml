@@ -1,0 +1,8 @@
+pr: 24579
+entries:
+  - category: bugfix
+    text: >-
+      Hybrid models using synchronous bulk AscendStore loads can recover from
+      missing or failed KV reads with kv_load_failure_policy="recompute" and
+      the companion vLLM recovery fix. Set this policy on the top-level
+      MultiConnector configuration; all child connectors use the same policy.
