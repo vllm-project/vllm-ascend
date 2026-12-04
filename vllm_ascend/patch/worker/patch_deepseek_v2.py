@@ -495,21 +495,6 @@ def _supports_dense_norm_quant(layer, hidden_states):
     )
 
 
-def _maybe_fused_add_rms_norm_quant(norm, hidden_states, residual, linear):
-    """Prepare the dense MLP input with fused add/norm/quant when supported."""
-    if (
-        hidden_states.ndim != 2
-        or hidden_states.dtype != torch.bfloat16
-        or residual.dtype != hidden_states.dtype
-        or hidden_states.shape != residual.shape
-        or not hidden_states.is_contiguous()
-        or not residual.is_contiguous()
-    ):
-        return norm(hidden_states, residual)
-
-    return norm.forward_fused(hidden_states, residual, linear)
-
-
 def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, llama_4_scaling=None):
     """Explicit dense-MLP norm/quant fusion; remove when upstream owns it."""
     # Restrict the model-level override to the observed dense W8A8 path. Other
@@ -556,12 +541,19 @@ def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, l
             residual = sequence_parallel_chunk(residual)
 
     # Fully Connected
-    hidden_states, residual = _maybe_fused_add_rms_norm_quant(
-        self.post_attention_layernorm,
-        hidden_states,
-        residual,
-        self.mlp.gate_up_proj,
-    )
+    if (
+        hidden_states.ndim == 2
+        and hidden_states.dtype == torch.bfloat16
+        and residual.dtype == hidden_states.dtype
+        and hidden_states.shape == residual.shape
+        and hidden_states.is_contiguous()
+        and residual.is_contiguous()
+    ):
+        hidden_states, residual = self.post_attention_layernorm.forward_fused(
+            hidden_states, residual, self.mlp.gate_up_proj
+        )
+    else:
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
     if self.use_sequence_parallel_moe:
         hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
     else:
