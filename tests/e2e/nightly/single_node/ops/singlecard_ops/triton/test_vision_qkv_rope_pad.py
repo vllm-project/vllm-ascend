@@ -105,6 +105,6 @@ def test_vision_qkv_rope_pad_multi_sequence_fia(boundaries: list[int]):
     lengths = boundaries[1:]
     actual = vision_qkv_rope_pad(*inputs)
     expected = reference(*inputs)
-    fused_output = _fia(*actual, lengths)
-    reference_output = _fia(*expected, lengths)
+    fused_output = _fia(actual[0], actual[1], actual[2], lengths)
+    reference_output = _fia(expected[0], expected[1], expected[2], lengths)
     torch.testing.assert_close(fused_output, reference_output, atol=1e-2, rtol=1e-2)
