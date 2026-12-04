@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.distributed as dist
 import torch_npu
 from torch import nn
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.cache import CacheConfig
 from vllm.distributed import (
     get_ep_group,
@@ -13,6 +15,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import ColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -22,6 +25,8 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.utils import maybe_prefix
 
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.models.ergo.config import ErgoConfig
 from vllm_ascend.models.ergo.mxfp4 import expert_linear, pack_scale, pack_weight
 from vllm_ascend.models.ergo.parallel import group_fixed_ep_routes, pack_fixed_ep_routes, split_replicated_ep_input
@@ -30,7 +35,60 @@ from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchInput
 from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithAll2AllV
 
+if TYPE_CHECKING:
+    from cann_ops_transformer.ops import MoeDistributeBuffer  # type: ignore[import-not-found,import-untyped]
+
 MX_BLOCK_SIZE = 32
+MC2_MIN_GPU_MEMORY_UTILIZATION = 0.95
+MC2_DSPARK_TOKENS = 8
+logger = init_logger(__name__)
+
+
+def mc2_decode_token_limit(vllm_config: VllmConfig) -> int:
+    parallel = vllm_config.parallel_config
+    compilation = vllm_config.compilation_config
+    spec = vllm_config.speculative_config
+    if (
+        not parallel.enable_expert_parallel
+        or parallel.tensor_parallel_size != 8
+        or vllm_config.model_config.enforce_eager
+        or vllm_config.cache_config.gpu_memory_utilization < MC2_MIN_GPU_MEMORY_UTILIZATION
+        or compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+        or spec is None
+        or spec.method != "dspark"
+        or spec.num_speculative_tokens != MC2_DSPARK_TOKENS
+        or spec.enable_adaptive_verification
+    ):
+        return 0
+    return min(compilation.max_cudagraph_capture_size or 0, MC2_DSPARK_TOKENS + 1)
+
+
+def create_mc2_buffer(config: ErgoConfig, token_limit: int) -> "MoeDistributeBuffer | None":
+    if not token_limit or not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+        return None
+
+    try:
+        from cann_ops_transformer.ops import MoeDistributeBuffer  # type: ignore[import-not-found,import-untyped]
+    except ImportError:
+        logger.warning("Ergo MC2 requires CANN MoeDistributeBuffer. Using all-to-all.")
+        return None
+
+    ep_group = get_ep_group()
+    mc2_group = get_mc2_group()
+    if mc2_group.ranks != ep_group.ranks:
+        logger.warning("Ergo MC2 and EP rank order differ. Using all-to-all.")
+        return None
+    group = mc2_group.device_group
+    backend = group._get_backend(torch.device("npu"))
+    backend.get_hccl_comm_name(mc2_group.rank_in_group, init_comm=True)
+    world = mc2_group.world_size
+    rows_per_rank = ((token_limit + world - 1) // world) * config.num_experts_per_tok
+    capacity = MoeDistributeBuffer.get_low_latency_ccl_buffer_size(
+        world, rows_per_rank, config.hidden_size, config.num_experts, 1
+    )
+    buffer = MoeDistributeBuffer(group, capacity)
+    logger.info("Ergo uses native low-latency MC2 up to %d tokens per forward", token_limit)
+    return buffer
 
 
 def frozen_parameter(*shape: int, dtype: torch.dtype = torch.float32) -> nn.Parameter:
@@ -136,7 +194,13 @@ class ErgoExperts(nn.Module):
     packed_weights = frozenset(("up_proj", "down_proj"))
     packed_scales = frozenset(("up_proj_scale", "down_proj_scale"))
 
-    def __init__(self, vllm_config: VllmConfig, config: ErgoConfig, prefix: str) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        config: ErgoConfig,
+        prefix: str,
+        mc2_buffer: "MoeDistributeBuffer | None" = None,
+    ) -> None:
         super().__init__()
         hidden, intermediate = config.hidden_size, config.moe_intermediate_size
         self.ep_group = get_ep_group() if vllm_config.parallel_config.enable_expert_parallel else None
@@ -155,6 +219,8 @@ class ErgoExperts(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.route_scale = config.moe_routed_scaling_factor
         self.eps = config.rms_norm_eps
+        self.mc2_buffer = mc2_buffer
+        self.mc2_token_limit = mc2_decode_token_limit(vllm_config)
         self.graph_token_limit = (
             0
             if vllm_config.model_config.enforce_eager
@@ -266,6 +332,42 @@ class ErgoExperts(nn.Module):
         per_route = returned.view(group.world_size, ids.numel(), -1).sum(dim=0, dtype=torch.float32)
         return (per_route * weights.flatten()[:, None]).view(hidden_states.shape[0], self.top_k, -1).sum(dim=1)
 
+    def _mc2_ep(
+        self, hidden_states: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, valid_tokens: torch.Tensor
+    ) -> torch.Tensor:
+        buffer = self.mc2_buffer
+        assert buffer is not None
+        # Return one expert result per route so the weighted FP32 sum keeps its original order.
+        route_inputs = hidden_states.repeat_interleave(self.top_k, dim=0)
+        route_ids = ids.flatten().unsqueeze(1)
+        route_mask = valid_tokens.repeat_interleave(self.top_k)
+        expanded, _, assist, counts, received, scales = buffer.low_latency_dispatch(
+            route_inputs,
+            route_ids,
+            self.num_experts,
+            x_active_mask=route_mask,
+            shared_expert_num=0,
+        )
+        counts = counts.to(torch.int64)
+        rows = torch.arange(expanded.shape[0], device=expanded.device)
+        ends = counts.cumsum(dim=0)
+        valid_rows = rows < ends[-1]
+        expert_ids = torch.searchsorted(ends, rows, right=True).clamp_max(self.local_experts - 1)
+        projected = self._expert_mlp(expanded.masked_fill(~valid_rows[:, None], 0), counts, valid_rows)
+        normalized = self._normalize_routes(projected, expert_ids).to(hidden_states.dtype)
+        per_route = buffer.low_latency_combine(
+            normalized.masked_fill(~valid_rows[:, None], 0),
+            route_ids,
+            None,
+            assist,
+            received,
+            num_experts=self.num_experts,
+            x_active_mask=route_mask,
+            expand_scales=scales,
+            shared_expert_num=0,
+        )
+        return (per_route.float() * weights.flatten()[:, None]).view(hidden_states.shape[0], self.top_k, -1).sum(dim=1)
+
     def _dispatch_experts(self, hidden_states: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         group = self.ep_group
         assert group is not None and self.prefill_dispatcher is not None
@@ -273,7 +375,9 @@ class ErgoExperts(nn.Module):
         local_hidden, local_ids, local_weights, local_mask = split_replicated_ep_input(
             hidden_states, ids, weights, group.rank_in_group, group.world_size
         )
-        if tokens <= self.graph_token_limit:
+        if tokens <= self.mc2_token_limit and self.mc2_buffer is not None:
+            combined = self._mc2_ep(local_hidden, local_ids, local_weights, local_mask)
+        elif tokens <= self.graph_token_limit:
             combined = self._fixed_ep(local_hidden, local_ids, local_weights, local_mask)
         else:
             dispatcher = self.prefill_dispatcher
@@ -324,7 +428,14 @@ class ErgoExperts(nn.Module):
 
 
 class ErgoDecoderLayer(nn.Module):
-    def __init__(self, vllm_config: VllmConfig, config: ErgoConfig, layer: int, prefix: str) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        config: ErgoConfig,
+        layer: int,
+        prefix: str,
+        mc2_buffer: "MoeDistributeBuffer | None" = None,
+    ) -> None:
         super().__init__()
         hidden, eps = config.hidden_size, config.rms_norm_eps
         self.attention_norm = ErgoRMSNorm(hidden, eps)
@@ -337,7 +448,7 @@ class ErgoDecoderLayer(nn.Module):
         if layer < config.num_dense_blocks:
             self.feed_forward = ErgoDense(hidden, config.first_dense_intermediate_size, f"{prefix}.feed_forward")
         else:
-            self.feed_forward = ErgoExperts(vllm_config, config, f"{prefix}.feed_forward")
+            self.feed_forward = ErgoExperts(vllm_config, config, f"{prefix}.feed_forward", mc2_buffer)
         self.post_ffn_norm = ErgoRMSNorm(hidden, eps)
         self.post_ffn_residual = ErgoResidual(hidden)
 
@@ -372,8 +483,9 @@ class AscendErgoForCausalLM(nn.Module, EagleModelMixin, SupportsEagle3):
             params_dtype=torch.float32,
             prefix=maybe_prefix(prefix, "tok_embeddings"),
         )
+        mc2_buffer = create_mc2_buffer(config, mc2_decode_token_limit(vllm_config))
         self.layers = nn.ModuleList(
-            ErgoDecoderLayer(vllm_config, config, index, maybe_prefix(prefix, f"layers.{index}"))
+            ErgoDecoderLayer(vllm_config, config, index, maybe_prefix(prefix, f"layers.{index}"), mc2_buffer)
             for index in range(config.num_hidden_layers)
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)

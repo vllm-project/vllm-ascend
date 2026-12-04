@@ -41,9 +41,13 @@ vllm serve Amazon-FMR/Ergo \
 
 For EP8, append `--enable-expert-parallel` to the TP8 command. Attention and
 the draft continue to use TP8 while the target's experts are sharded across
-all eight devices. Decode uses fixed-size HCCL all-to-all dispatch and combine
-inside the ACL graph. Prefill uses the variable-size all-to-all dispatcher.
-This recipe uses one data-parallel replica on a single node.
+all eight devices. This recipe uses one data-parallel replica on a single node.
+
+With CANN 9.3.0.P257 and its `cann_ops_transformer` package, set
+`--gpu-memory-utilization 0.95` to use MC2 for the single-request decode graph
+with fixed DSpark K=8. This setting was validated at the 524,288-token limit.
+The default memory setting and larger decode graphs use fixed-size HCCL
+all-to-all. Larger prefill batches use variable-size all-to-all.
 
 ## Functional verification
 

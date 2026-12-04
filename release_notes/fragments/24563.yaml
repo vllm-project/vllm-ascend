@@ -1,5 +1,5 @@
 pr: 24563
 entries:
   - category: feature
-    text: Added Amazon Ergo MXFP4 support on eight Ascend 950DT devices with a 524,288-token context and DSpark. Use `--enable-expert-parallel` to shard the experts across all eight devices.
+    text: Added Amazon Ergo MXFP4 support on eight Ascend 950DT devices with a 524,288-token context and DSpark. Use `--enable-expert-parallel` to shard the experts across all eight devices. With CANN 9.3.0.P257, use `--gpu-memory-utilization 0.95` to enable MC2 for single-request EP8 decode with fixed DSpark K=8.
     model: amazon-ergo
