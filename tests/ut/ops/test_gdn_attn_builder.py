@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, is_dataclass
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch, sentinel
 
 import pytest
@@ -1649,7 +1651,7 @@ def test_native_2d_capability_requires_selected_provider_v2_contract(tmp_path, m
     def op(*, use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel, A_log, dt_bias):
         pass
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "operators": {
             "npu_recurrent_gated_delta_rule": {
                 "requires": {
@@ -1666,7 +1668,7 @@ def test_native_2d_capability_requires_selected_provider_v2_contract(tmp_path, m
             "invalid" if failure == "invalid_manifest" else json.dumps(manifest), encoding="utf-8"
         )
     public = Mock(__module__="overlay.ops.ascendc" if failure != "unknown_provider" else "unknown")
-    launcher = op
+    launcher: Callable[..., Any] | None = op
     if failure == "no_fusion_signature":
         launcher = lambda: None
     elif failure == "missing_launcher":
