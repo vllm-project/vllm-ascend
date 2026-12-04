@@ -386,10 +386,14 @@ Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& ou
     const auto m = input.size(0);
     const auto rows = m / ctx->world_size;
     const auto half = kKimiHidden / 2;
+    using GetFormat = int64_t(const Tensor&);
+    static auto get_format = c10::Dispatcher::singleton().findSchemaOrThrow("npu::get_npu_format", "").typed<GetFormat>();
     TORCH_CHECK(out.sizes() == at::IntArrayRef({rows, kKimiHidden}) && out.device() == input.device() &&
                 out.scalar_type() == input.scalar_type() && out.is_contiguous() &&
-                reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 == 0,
-                "Expected a contiguous aligned BF16 Kimi output shard");
+                get_format.call(out) == kNDFormat && reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 == 0,
+                "Expected a contiguous aligned ND BF16 Kimi output shard");
+    TORCH_CHECK(!out.is_alias_of(input) && !out.is_alias_of(weight),
+                "Kimi output storage must be separate from the input and weight");
     if (m == 0) {
         return out;
     }
