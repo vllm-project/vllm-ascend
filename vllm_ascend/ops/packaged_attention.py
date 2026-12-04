@@ -18,6 +18,10 @@ from importlib import import_module
 
 import torch
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+_MXFP4_CANN_QUANT_MODE = 5
+
 
 @cache
 def _get_dsl_ops(name: str):
@@ -26,6 +30,52 @@ def _get_dsl_ops(name: str):
     compute = import_module(f"ops.{name}{suffix}")
     metadata = import_module(f"ops.{name}_metadata{suffix}")
     return getattr(compute, name), getattr(metadata, f"{name}_metadata")
+
+
+@cache
+def _get_cann_candidate_qli_ops():
+    try:
+        cann_ops = import_module("cann_ops_transformer.ops")
+    except ModuleNotFoundError as exc:
+        if exc.name != "cann_ops_transformer":
+            raise
+        return None
+
+    def compute(q, k, w, descale_q, descale_k, *, quant_mode, **kwargs):
+        # The arena dispatcher uses mode 1 and passes E8M0 scales as raw bytes.
+        return cann_ops.quant_lightning_indexer(
+            q,
+            k,
+            w,
+            descale_q.view(torch.float8_e8m0fnu),
+            descale_k.view(torch.float8_e8m0fnu),
+            quant_mode=_MXFP4_CANN_QUANT_MODE if quant_mode == 1 else quant_mode,
+            **kwargs,
+        )
+
+    def metadata(cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, **kwargs):
+        return cann_ops.quant_lightning_indexer_metadata(
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            quant_mode=_MXFP4_CANN_QUANT_MODE,
+            **kwargs,
+        )
+
+    return compute, metadata
+
+
+def _get_qli_ops(candidate_topk_blocks: int, candidate_block_size: int):
+    # CANN's A5 candidate implementation supports this fixed block geometry.
+    if (candidate_topk_blocks, candidate_block_size) == (2048, 8) and get_current_hardware_profile().supports(
+        HardwareCapability.DSV41_PACKED_CACHE
+    ):
+        cann_ops = _get_cann_candidate_qli_ops()
+        if cann_ops is not None:
+            return cann_ops
+    return _get_dsl_ops("quant_lightning_indexer")
 
 
 torch.library.define(
@@ -154,10 +204,10 @@ def _quant_lightning_indexer_impl(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    """Run the CANNBotDSL QLI kernel through the Torch NPU dispatcher."""
-    dsl_quant_lightning_indexer, _ = _get_dsl_ops("quant_lightning_indexer")
+    """Run QLI through the Torch NPU dispatcher."""
+    compute, _ = _get_qli_ops(candidate_topk_blocks, candidate_block_size)
 
-    return dsl_quant_lightning_indexer(
+    return compute(
         q,
         k,
         w,
@@ -206,9 +256,9 @@ def _quant_lightning_indexer_metadata_impl(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    _, dsl_metadata = _get_dsl_ops("quant_lightning_indexer")
+    _, build_metadata = _get_qli_ops(candidate_topk_blocks, candidate_block_size)
 
-    return dsl_metadata(
+    return build_metadata(
         cu_seqlens_q,
         cu_seqlens_k,
         seqused_q,
