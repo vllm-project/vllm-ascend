@@ -910,8 +910,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
-            for request_id in self._async_loading_req_ids & connector_output.failed_recving:
+        if connector_output.failed_recving:
+            for request_id in connector_output.failed_recving:
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
                     self._failed_external_load_req_ids.add(request_id)

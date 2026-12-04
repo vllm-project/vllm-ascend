@@ -57,8 +57,9 @@ KV Cache supports the following three external storage backends, choose the stor
 For synchronous bulk loading (`use_layerwise=false`, `load_async=false`), a failed
 hybrid Store read is reported by request ID. With `kv_load_failure_policy="recompute"`,
 vLLM discards the failed step's request output and restarts the request through
-its normal preemption path. The retry bypasses both local and external prefix
-cache reads. Successful requests in the batch continue normally.
+its normal preemption path. Valid local prefixes remain reusable; AscendStore
+skips further pool lookups for that request to avoid repeating the failed read.
+Successful requests in the batch continue normally.
 
 This requires vLLM's request-level synchronous failure recovery and worker-output
 aggregation support. Set the failure policy once on the top-level `MultiConnector`
@@ -1629,7 +1630,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` restarts a failed hybrid synchronous bulk load locally and bypasses cache reads on retry; `fail` terminates the request. With MultiConnector, set this on the top-level `kv-transfer-config`; every child inherits the same policy and a conflicting child value is rejected. |
+| `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` retries a failed hybrid synchronous bulk load with valid local prefixes and no further Store reads for that request; `fail` terminates the request. With MultiConnector, set this on the top-level `kv-transfer-config`; children inherit it unless explicitly configured otherwise. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
