@@ -344,7 +344,7 @@ def test_fused_and_permute_wrappers_forward_arguments(fake_ops):
 
 
 def test_builder_compiles_only_the_ascend_sources(tmp_path, monkeypatch):
-    builder = load_file("test_flashmla_builder", ROOT / "tools/flashmla/build.py")
+    builder = load_file("test_flashmla_builder", ROOT / "cmake/external_projects/flashmla_build.py")
     cann = tmp_path / "cann"
     cann_lib = cann / "aarch64-linux" / "lib64"
     runtime = cann_lib / "libascendc_runtime.a"
@@ -377,7 +377,7 @@ def test_builder_compiles_only_the_ascend_sources(tmp_path, monkeypatch):
 
     monkeypatch.setattr(builder, "run_command", record)
     build_dir = tmp_path / "build"
-    builder.build(source, build_dir)
+    builder.build(source, build_dir, "g++")
 
     compiles = [command for command in commands if "-c" in command]
     assert {Path(command[command.index("-c") + 1]) for command in compiles} == {
@@ -385,8 +385,11 @@ def test_builder_compiles_only_the_ascend_sources(tmp_path, monkeypatch):
         source / kernel,
     }
     for command in compiles:
-        assert command[0] == "bisheng" and "-fPIC" in command and "-std=c++20" in command
-        assert "-DFLASH_MLA_IS_BUILD_ON_ASCEND" in command and "--npu-arch=dav-3510" in command
+        is_device = Path(command[command.index("-c") + 1]).suffix == ".asc"
+        assert command[0] == ("bisheng" if is_device else "g++")
+        assert "-fPIC" in command and "-std=c++20" in command
+        assert "-DFLASH_MLA_IS_BUILD_ON_ASCEND" in command
+        assert ("--npu-arch=dav-3510" in command) == is_device
         assert "-DTORCH_TARGET_VERSION=0x020a000000000000" in command
         includes = [command[i + 1] for i, flag in enumerate(command) if flag == "-isystem"]
         assert str(source / "csrc") in includes and str(torch_npu_home / "include") in includes
@@ -396,6 +399,6 @@ def test_builder_compiles_only_the_ascend_sources(tmp_path, monkeypatch):
 
     link = commands[-1]
     assert link[0] == "bisheng" and link[1] == "-shared" and link[-1] == str(build_dir / "_flashmla_C.so")
-    assert link[2 : 2 + len(objects)] == objects
+    assert set(link[2 : 2 + len(objects)]) == set(objects)
     assert str(runtime) in link and "-ltorch_npu" in link and "-lascendcl" in link
     assert f"-L{torch_npu_lib}" in link and f"-L{cann_lib}" in link

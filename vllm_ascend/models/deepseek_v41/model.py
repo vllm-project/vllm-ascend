@@ -918,11 +918,12 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         layer_idx = int(prefix.split(".")[-2])
         topology = build_layer_plan(config)
         role = topology.layer(layer_idx)
-        native_kernel_path = get_ascend_config().flashmla_native_kernel_path
+        ascend_config = get_ascend_config()
+        flashmla_native = ascend_config.enable_flashmla_native or ascend_config.flashmla_native_kernel_path is not None
         from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 
         impl_class = get_v41_cp_classes()[1]
-        if native_kernel_path is not None:
+        if flashmla_native:
             from vllm_ascend.attention.dsa_v41_native import AscendDSAV41NativeImpl, validate_native_config
 
             validate_native_config(vllm_config, config)
@@ -937,7 +938,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
-            flashmla_native=native_kernel_path is not None,
+            flashmla_native=flashmla_native,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role
@@ -955,7 +956,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     block_size=block_size,
                     head_size=width,
                     compress_ratio=role.compress_ratio,
-                    flashmla_native=native_kernel_path is not None,
+                    flashmla_native=flashmla_native,
                 ),
             )
         self.compressor = (
@@ -982,7 +983,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.long_kv_source_prefix = f"{source}.long_kv_cache" if role.has_long_context else None
         self.index_k_source_prefix = f"{source}.indexer.k_cache" if role.has_long_context else None
         self.index_source_layer = role.index_source_layer
-        if native_kernel_path is not None:
+        if flashmla_native:
             impl_class.validate_output_projection(self.dsa_attn.dsa_attn.impl)
         self.v41_impl = impl_class(
             prefix=prefix,

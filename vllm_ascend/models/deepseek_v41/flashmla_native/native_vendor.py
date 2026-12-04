@@ -13,7 +13,16 @@ import torch
 
 from vllm_ascend.ascend_config import get_ascend_config
 
-_ROOT = Path(get_ascend_config().flashmla_native_kernel_path).resolve()
+_OVERRIDE = get_ascend_config().flashmla_native_kernel_path
+_ROOT = (
+    Path(_OVERRIDE).resolve()
+    if _OVERRIDE is not None
+    else Path(__file__).resolve().parents[3] / "include" / "flashmla_kv"
+)
+if not _ROOT.is_dir():
+    raise ImportError(
+        f"FlashMLA TileLang cache sources are missing at {_ROOT}. Rebuild or reinstall the Ascend 950 wheel."
+    )
 _PACKAGE = __name__ + "._kernels"
 _UPSTREAM = "deepinfer.model_executor.layers.tilelang_ops"
 _PINNED = {
@@ -42,6 +51,9 @@ def _leaf(relative):
     data = file.read_bytes()
     if hashlib.sha256(data).hexdigest() != _PINNED[relative]:
         raise ImportError(f"DeepInfer source hash differs from the pinned revision: {file}")
+    if relative == "cache_common":
+        # The pinned upstream file appends two pytest tests to the runtime definitions.
+        data = data.split(b"\n@pytest.mark.parametrize", 1)[0].replace(b"import pytest\n", b"")
     spec = importlib.util.spec_from_file_location(leaf_name, file)
     module = importlib.util.module_from_spec(spec)
     module.__builtins__ = {**vars(builtins), "__import__": _imports}

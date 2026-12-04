@@ -51,6 +51,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     grep -q -- '--force --install-path' csrc/build_aclnn.sh && \
     git update-index --assume-unchanged csrc/build_aclnn.sh && \
     python3 setup.py bdist_wheel && \
+    python3 tools/flashmla/verify_install.py --wheel dist/*.whl && \
     ls -l dist && \
     test -n "$(find vllm_ascend/_cann_ops_custom -name 'libcust_opmaster_rt2.0.so' -print -quit)"
 

@@ -282,7 +282,8 @@ class cmake_build_ext(build_ext):
         install_path = os.path.join(ROOT_DIR, self.build_lib)
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             install_path = os.path.join(ROOT_DIR, "vllm_ascend")
-        # add CMAKE_INSTALL_PATH
+        package_dir = os.path.abspath(os.path.join(self.build_lib, "vllm_ascend"))
+        cmake_args += [f"-DVLLM_ASCEND_PACKAGE_DIR={package_dir}"]
         cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
 
         cmake_args += [f"-DCMAKE_PREFIX_PATH={pybind11_cmake_path}"]
@@ -377,7 +378,9 @@ class cmake_build_ext(build_ext):
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             import shutil
 
-            for root, _, files in os.walk(self.build_temp):
+            for root, dirs, files in os.walk(self.build_temp):
+                if root == self.build_temp and "flashmla_C" in dirs:
+                    dirs.remove("flashmla_C")  # CMake installs FlashMLA straight into the package.
                 for file in files:
                     if file.endswith(".so"):
                         src_path = os.path.join(root, file)
@@ -395,6 +398,20 @@ class cmake_build_ext(build_ext):
                 shutil.rmtree(dst_cann_ops_custom)
             shutil.copytree(src_cann_ops_custom, dst_cann_ops_custom)
             print(f"Copy: {src_cann_ops_custom} -> {dst_cann_ops_custom}")
+
+    def copy_extensions_to_source(self):
+        super().copy_extensions_to_source()
+        if (
+            envs.COMPILE_CUSTOM_KERNELS
+            and hardware.device_type_from_soc_version(envs.SOC_VERSION) == hardware.AscendDeviceType.A5
+        ):
+            import shutil
+
+            src = os.path.join(self.build_lib, "vllm_ascend")
+            dest = os.path.join(ROOT_DIR, "vllm_ascend")
+            shutil.copy2(os.path.join(src, "_flashmla_C.so"), dest)
+            leaf_dir = os.path.join("include", "flashmla_kv")
+            shutil.copytree(os.path.join(src, leaf_dir), os.path.join(dest, leaf_dir), dirs_exist_ok=True)
 
     def run(self):
         if envs.COMPILE_CUSTOM_KERNELS:
@@ -502,7 +519,7 @@ setup(
     install_requires=get_requirements(),
     ext_modules=ext_modules,
     cmdclass=cmdclass,
-    extras_require={},
+    extras_require={"flashmla": ["tilelang==0.1.15", "apache-tvm-ffi==0.1.12"]},
     entry_points={
         "vllm.platform_plugins": ["ascend = vllm_ascend:register"],
         "vllm.general_plugins": [

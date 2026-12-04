@@ -320,7 +320,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tilelang-a5"
           python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
             --index-url https://pypi.org/simple \
-            --report "$RUNNER_TEMP/tilelang-a5/manifest.json" "${tilelang_packages[@]}"
+            --report "$RUNNER_TEMP/tilelang-a5/manifest.json" "${tilelang_packages[@]}" "tile-kernels==2.1.0"
           python3 -m pip install "${tilelang_packages[@]}" \
             "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
             "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')"

@@ -4,11 +4,12 @@
 
 This mirrors the Ascend branch of FlashMLA's ``setup.py`` at the pinned revision: the
 stable-dispatcher definitions in ``csrc/api`` and the AscendC kernel instantiations are
-compiled with ``bisheng`` and linked into a single ``_flashmla_C.so`` that registers
-``torch.ops.flash_mla::*``. Dense (CUDA-only) kernels, the ``flash_mla`` Python package, tests
+compiled with CMake's C++ compiler and ``bisheng`` respectively. A shared
+library, ``_flashmla_C.so``, registers ``torch.ops.flash_mla::*``.
+Dense (CUDA-only) kernels, the ``flash_mla`` Python package, tests
 and docs of the upstream project are intentionally left out.
 
-Usage: ``python tools/flashmla/build.py <FlashMLA source dir> <build dir>``
+Usage: ``python cmake/external_projects/flashmla_build.py <FlashMLA source dir> <build dir> <host C++ compiler>``
 """
 
 import os
@@ -74,14 +75,20 @@ def include_flags(source: Path, cann: Path, torch_npu_home: Path) -> list[str]:
     return [flag for directory in include_dirs for flag in ("-isystem", str(directory))]
 
 
-def compile_flags() -> list[str]:
+def common_compile_flags(cxx11_abi: bool) -> list[str]:
     return [
         "-fPIC",  # the objects end up in a shared library
         f"-DTORCH_TARGET_VERSION={TORCH_TARGET_VERSION}",
+        f"-D_GLIBCXX_USE_CXX11_ABI={int(cxx11_abi)}",
         "-Ofast",
         "-std=c++20",
-        f"--npu-arch={NPU_ARCH}",
         "-DFLASH_MLA_IS_BUILD_ON_ASCEND",
+    ]
+
+
+def device_compile_flags() -> list[str]:
+    return [
+        f"--npu-arch={NPU_ARCH}",
         "-mllvm",
         "-enable-hiipu-vf-loop-unroll",
         "--cce-res-usage",
@@ -121,7 +128,7 @@ def run_command(command: list[str], cwd: Path) -> None:
         raise RuntimeError(f"Command failed with exit code {result.returncode}: {' '.join(command)}")
 
 
-def build(source: Path, build_dir: Path) -> None:
+def build(source: Path, build_dir: Path, host_compiler: str) -> None:
     import torch
     import torch_npu
 
@@ -130,7 +137,7 @@ def build(source: Path, build_dir: Path) -> None:
     torch_home = Path(torch.__file__).resolve().parent
     torch_npu_home = Path(torch_npu.__file__).resolve().parent
     include = include_flags(source, cann, torch_npu_home)
-    flags = compile_flags()
+    common = common_compile_flags(torch.compiled_with_cxx11_abi())
 
     kernel_sources = sorted(source.glob(KERNEL_SOURCES_GLOB))
     if not kernel_sources:
@@ -150,12 +157,20 @@ def build(source: Path, build_dir: Path) -> None:
     build_dir.mkdir(parents=True, exist_ok=True)
 
     jobs = int(os.environ.get("MAX_JOBS", DEFAULT_MAX_JOBS))
-    print(f"Compiling {len(sources)} FlashMLA translation units with {jobs} parallel bisheng jobs")
+    print(f"Compiling {len(sources)} FlashMLA translation units with {jobs} parallel jobs", flush=True)
     failures = []
+    # Host files use the same C++ toolchain as vLLM Ascend. In particular,
+    # Bisheng's device-only concept overrides can break GCC 12 host headers.
+    host_command = [host_compiler, *common]
+    device_command = [compiler, *common, *device_compile_flags()]
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = [
-            pool.submit(run_command, [compiler, *flags, *include, "-c", str(src), "-o", str(obj)], build_dir)
-            for src, obj in zip(sources, objects)
+            pool.submit(
+                run_command,
+                [*(device_command if src.suffix == ".asc" else host_command), *include, "-c", str(src), "-o", str(obj)],
+                build_dir,
+            )
+            for src, obj in zip(sources, objects, strict=True)
         ]
         for future in as_completed(futures):
             try:
@@ -172,6 +187,6 @@ def build(source: Path, build_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         sys.exit(__doc__)
-    build(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    build(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3])

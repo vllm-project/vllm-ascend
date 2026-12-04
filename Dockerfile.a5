@@ -118,7 +118,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     mkdir -p /opt/tilelang && \
     python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
         --index-url https://pypi.org/simple --report /opt/tilelang/manifest.json \
-        "${tilelang_packages[@]}" && \
+        "${tilelang_packages[@]}" "tile-kernels==2.1.0" && \
     python3 -m pip install "${tilelang_packages[@]}" \
         "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
         "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')" && \
