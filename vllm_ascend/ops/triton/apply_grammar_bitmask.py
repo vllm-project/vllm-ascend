@@ -90,14 +90,16 @@ def apply_grammar_bitmask_npu(
     bitmask_stride,
     vocab_size,
     MASK_STRIDE,
-    BLOCK_SIZE,
+    BLOCK_SIZE=8192,
 ):
     """Plain-callable launch adapter for the kernel dispatcher.
 
     The dispatcher's KernelOverride drops the launch grid, so the
     VectorCore grid remap that used to live in the retired launcher's
     __getitem__ is derived here from the launch arguments -- the same
-    expressions the upstream caller uses for its logical grid.
+    expressions the upstream caller uses for its logical grid. vLLM
+    #65708 supplies the default block size in a Triton heuristic, which
+    the plain-callable override does not execute.
     """
     num_masks = bitmask_ptr.shape[0]
     num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)

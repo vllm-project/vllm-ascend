@@ -28,6 +28,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+import vllm_ascend.ops.triton.apply_grammar_bitmask as grammar_bitmask_module
 import vllm_ascend.worker.v2.sample.apply_top_k_top_p as topk_topp_impl_module
 from vllm_ascend.triton_kernel_overrides import (
     TRITON_KERNEL_OVERRIDES,
@@ -107,6 +108,38 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
         assert registered[_TOPK_TOPP_KEY] is topk_topp_impl_module.apply_top_k_top_p
     finally:
         overrides.register_triton_kernels.cache_clear()
+
+
+def test_grammar_bitmask_launch_without_upstream_heuristic(monkeypatch):
+    from vllm.triton_utils.dispatcher import KernelOverride
+
+    kernel = MagicMock()
+    monkeypatch.setattr(grammar_bitmask_module, "_apply_grammar_bitmask_kernel_impl", kernel)
+    monkeypatch.setattr(grammar_bitmask_module, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(grammar_bitmask_module, "get_vectorcore_num", lambda: 32)
+    key = "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel"
+    host, attr, _ = _resolve(key)
+    override = KernelOverride(getattr(host, attr), TRITON_KERNEL_OVERRIDES[key])
+    bitmask = torch.empty((2, 512), dtype=torch.int32)
+
+    override[lambda meta: (2, 2)](None, 16384, None, None, bitmask, bitmask.stride(0), 16384, MASK_STRIDE=3)
+
+    kernel.__getitem__.assert_called_once_with((4,))
+    kernel.__getitem__.return_value.assert_called_once_with(
+        None,
+        16384,
+        None,
+        None,
+        bitmask,
+        bitmask.stride(0),
+        16384,
+        4,
+        NUM_PROGRAMS=4,
+        NUM_VOCAB_BLOCKS=2,
+        MASK_STRIDE=3,
+        BLOCK_SIZE=8192,
+        multibuffer=False,
+    )
 
 
 def _original_from_logits(dummy):
