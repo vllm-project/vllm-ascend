@@ -1,14 +1,19 @@
 # yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
-# Ascend-owned Qwen3-Reranker recipe. Verified on Atlas 800 A3 (LightFight1).
+# Ascend-owned multi-size Qwen3-Reranker recipe (0.6B / 4B / 8B) on Atlas 800 A3.
+# Complements the historical single-size entry recipes/models/Qwen/Qwen3-Reranker-0.6B.yaml
+# (v0.23.0rc1 pin). Prefer that entry for the historical pin; use this entry for
+# 4B/8B or the v0.23.0-a3 multi-size verification.
 meta:
-  title: "Qwen3-Reranker (Ascend)"
-  slug: "qwen3-reranker"
+  title: "Qwen3-Reranker 0.6B/4B/8B (Ascend)"
+  slug: "qwen3-reranker-0.6b-4b-8b"
   provider: "Qwen"
-  description: "Qwen3 Reranker (0.6B / 4B / 8B) on Ascend with pooling runner and /v1/rerank. Verified on Atlas 800 A3 (single NPU)."
+  description: "Multi-size Qwen3 Reranker (0.6B / 4B / 8B) on Ascend with pooling runner and /v1/rerank, verified on Atlas 800 A3 (single NPU, v0.23.0-a3). Complements the historical Qwen3-Reranker-0.6B recipe (v0.23.0rc1 pin)."
   date_added: "2026-11-04"
-  date_updated: "2026-12-03"
+  date_updated: "2026-12-04"
   tasks:
     - embedding
+  related_recipes:
+    - "qwen3-reranker-0.6b"
   performance_headline: "A3 single-NPU Qwen3-Reranker 0.6B/4B/8B with pooling runner and /v1/rerank"
   default_hardware: ascend_910c
   hardware:
@@ -20,7 +25,7 @@ model:
   install:
     docker:
       command: "docker pull quay.io/ascend/vllm-ascend:v0.23.0-a3"
-      note: "Official Ascend A3 image used for lab verification."
+      note: "Official Ascend A3 image used for lab verification. Qwen3-Reranker is discontinued in vLLM Ascend v0.30.0 and later."
     pip: false
   architecture: dense
   parameter_count: "0.6B"
@@ -31,8 +36,6 @@ model:
     - "pooling"
     - "--hf-overrides"
     - '{"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
-    - "--served-model-name"
-    - "Qwen/Qwen3-Reranker-0.6B"
     - "--dtype"
     - "bfloat16"
     - "--max-model-len"
@@ -49,7 +52,7 @@ variants:
   default:
     precision: bf16
     vram_minimum_gb: 2
-    description: "BF16 Qwen3-Reranker-0.6B, single NPU, Atlas 800 A3 (verified)"
+    description: "BF16 Qwen3-Reranker-0.6B, single NPU, Atlas 800 A3 (verified on v0.23.0-a3)"
     supported_hardware: [ascend_910c]
     hardware_overrides:
       ascend_910c:
@@ -86,10 +89,16 @@ strategy_overrides:
 guide: |
   ## Overview
 
-  Qwen3-Reranker on Ascend Atlas 800 A3 with the pooling runner and
-  `/v1/rerank`. LightFight1 verified **0.6B / 4B / 8B** on A3 single NPU
-  (`TP=1`): `/v1/models` and `/v1/rerank` HTTP 200 with the official Instruct
+  Multi-size Qwen3-Reranker on Ascend Atlas 800 A3 with the pooling runner and
+  `/v1/rerank`. Verified **0.6B / 4B / 8B** on A3 single NPU (`TP=1`) with
+  `v0.23.0-a3`: `/v1/models` and `/v1/rerank` HTTP 200 with the official Instruct
   templates.
+
+  This entry complements the historical single-size
+  [`Qwen3-Reranker-0.6B`](https://docs.vllm.ai/projects/ascend/en/latest/)
+  recipe (v0.23.0rc1 pin). Prefer that entry for the historical pin; use this
+  entry for 4B/8B or the v0.23.0-a3 multi-size path. Qwen3-Reranker is
+  discontinued in vLLM Ascend v0.30.0 and later.
 
   | Model | Beijing | Gravity |
   |---|---|---|
@@ -99,6 +108,9 @@ guide: |
 
   ## Launch (A3 single NPU)
 
+  The served model name defaults to the selected `model_id` (do not hard-code
+  a fixed `--served-model-name`).
+
   ```bash
   export ASCEND_RT_VISIBLE_DEVICES=0
   export OMP_PROC_BIND=false
@@ -106,7 +118,6 @@ guide: |
   export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
   vllm serve Qwen/Qwen3-Reranker-0.6B \
-    --served-model-name Qwen/Qwen3-Reranker-0.6B \
     --runner pooling \
     --hf-overrides '{"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}' \
     --dtype bfloat16 \
@@ -114,12 +125,13 @@ guide: |
     --port 8000
   ```
 
-  Replace the model id / `--served-model-name` with `Qwen/Qwen3-Reranker-4B`
-  or `Qwen/Qwen3-Reranker-8B` as needed (still single NPU).
+  Replace the model id with `Qwen/Qwen3-Reranker-4B` or
+  `Qwen/Qwen3-Reranker-8B` as needed (still single NPU).
 
   ## Smoke
 
-  Use the official Instruct templates (required for sharp 4B/8B scores):
+  Use the official Instruct templates (required for sharp 4B/8B scores). Set
+  `"model"` to the same id you served:
 
   ```bash
   python3 - <<'PY'
@@ -132,8 +144,9 @@ guide: |
       "The capital of China is Beijing.",
       "Gravity is a force that attracts two bodies towards each other. It gives weight to physical objects and is responsible for the movement of planets around the sun.",
   ]
+  model = "Qwen/Qwen3-Reranker-0.6B"
   body = {
-      "model": "Qwen/Qwen3-Reranker-0.6B",
+      "model": model,
       "query": f"{prefix}<Instruct>: {instruction}\n<Query>: {query}\n",
       "documents": [f"<Document>: {d}{suffix}" for d in docs],
   }
@@ -146,4 +159,5 @@ guide: |
   PY
   ```
 
-  For 4B/8B, change `"model"` to the matching served model name.
+  For 4B/8B, change both the serve model id and `"model"` to
+  `Qwen/Qwen3-Reranker-4B` or `Qwen/Qwen3-Reranker-8B`.
