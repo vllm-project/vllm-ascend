@@ -157,7 +157,7 @@ def test_raw_draft_tensor_flows_to_kernels(inputs, launches):
     utils.rejection_sample(**inputs, use_entropy_verify=False)
     call = launches["_compute_block_stats_kernel"].call_args
     assert call.args[12] is draft
-    assert call.args[15 if vllm_version_is("0.34.0") else 16] is None
+    assert call.args[15 if vllm_version_is("0.35.0rc0") else 16] is None
     assert call.kwargs["HAS_DRAFT_LOGITS"] is True
 
 
@@ -174,7 +174,7 @@ def test_unsharded_draft_logits_cache_values_flow_to_kernels(inputs, launches):
     utils.rejection_sample(**inputs, use_entropy_verify=False)
     call = launches["_compute_block_stats_kernel"].call_args
     assert call.args[12] is draft
-    assert call.args[15 if vllm_version_is("0.34.0") else 16] is None
+    assert call.args[15 if vllm_version_is("0.35.0rc0") else 16] is None
 
 
 def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
