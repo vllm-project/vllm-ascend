@@ -41,9 +41,9 @@ Use the dedicated Qwen4 0-day container image for your target hardware rather th
 
 | Hardware | Image Tag | Ascend HDK | CANN version | torch_npu version | vLLM | vLLM-Ascend version |
 | --- | --- | --- | --- | --- | --- | --- |
-| A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
-| A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a3` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
-| 950DT products | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a5` | 25.6.RC3.1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
+| A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
+| A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
+| 950DT products | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5` | 25.6.RC3.1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
 
 Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
 
@@ -55,7 +55,7 @@ Refer to [using docker](../../getting_started/installation.md#installation-prebu
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204
+    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -73,7 +73,7 @@ Refer to [using docker](../../getting_started/installation.md#installation-prebu
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a3
+    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -91,7 +91,7 @@ Refer to [using docker](../../getting_started/installation.md#installation-prebu
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-20261204-a5
+    export IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5
     export NAME=vllm-ascend
 
     docker run --rm \
