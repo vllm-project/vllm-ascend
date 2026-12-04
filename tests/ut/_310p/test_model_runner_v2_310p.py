@@ -850,6 +850,46 @@ def test_sampler_logprobs_returns_sampled_and_topk() -> None:
     assert out.logprobs_tensors.logprobs.shape == (1, 3)
 
 
+@pytest.mark.parametrize("requested", [None, 0, -1])
+def test_sampler_full_vocab_logprobs_are_distinct_from_disabled(requested: int | None) -> None:
+    sampler = Ascend310PSampler(max_num_reqs=1, device="cpu")
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0, logprobs=requested))
+    sampler.apply_staged_writes()
+    logits = torch.tensor([[1.0, 5.0, 2.0, 0.0]])
+    output = sampler(logits, _make_sampler_batch())
+    result = output.logprobs_tensors
+
+    if requested is None:
+        assert result is None
+        return
+
+    assert result is not None
+    expected_ids = [1, 1, 2, 0, 3] if requested == -1 else [1]
+    assert result.logprob_token_ids[0].tolist() == expected_ids
+    torch.testing.assert_close(result.logprobs[0], logits.log_softmax(-1)[0, expected_ids])
+
+
+def test_rejection_logprobs_include_full_vocab_in_mixed_batch() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=3, device="cpu", vocab_size=4)
+    for req_idx, requested in enumerate((-1, 1, None)):
+        _add_request(sampler, req_idx, 1, SamplingParams(temperature=0, logprobs=requested))
+    rejection = RejectionSampler310V2.__new__(RejectionSampler310V2)
+    rejection.sampler = sampler
+    logits = torch.tensor([[3.0, 2.0, 1.0, 0.0], [0.0, 2.0, 3.0, 1.0], [1.0, 2.0, 0.0, 3.0]])
+    result = rejection._build_logprobs_tensors(
+        logits=logits,
+        sampled=torch.tensor([[0], [2], [3]], dtype=torch.int32),
+        num_sampled=torch.tensor([1, 1, 1], dtype=torch.int32),
+        cu_num_logits_np=np.array([0, 1, 2, 3], dtype=np.int32),
+        idx_mapping_np=np.array([0, 1, 2], dtype=np.int32),
+    )
+
+    assert result is not None
+    assert result.cu_num_generated_tokens == [0, 1, 2, 3]
+    assert result.logprob_token_ids[0].tolist() == [0, 0, 1, 2, 3]
+    torch.testing.assert_close(result.logprobs[0], logits.log_softmax(-1)[0, [0, 0, 1, 2, 3]])
+
+
 def _init_packed_copy_buffers(
     rejection: RejectionSampler310V2,
     max_num_reqs: int,
