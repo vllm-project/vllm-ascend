@@ -68,6 +68,9 @@ configuration rather than the runner input or sampling interface.
 
 | Module | Functional area |
 | --- | --- |
+| [mistral/mla_q.py](mistral/mla_q.py) | Mistral MLA query preparation; [operator document](docs/mistral_mla_q.md) |
+| [mistral/mla_k_rope.py](mistral/mla_k_rope.py) | Mistral MLA key RoPE; [operator document](docs/mistral_mla_k_rope.md) |
+| [mistral/indexer_q.py](mistral/indexer_q.py) | Mistral Indexer query/weight preparation; [operator document](docs/mistral_indexer_q.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Shared JIT warmup infrastructure |

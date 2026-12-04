@@ -828,6 +828,24 @@ def test_draft_window_and_local_rope_refresh_reuse_graph_buffers(runtime):
     assert flash.cos[3, 0, 0, 0] == cache[10, 0]
 
 
+def test_windowed_draft_replay_clears_inactive_requests_and_padding(runtime):
+    builder = runtime.builder(size=1, window=135)
+    batch = common([277, 0, 17], [2, 0, 1], tokens=8, causal=False)
+    flash = builder.build(batch, 3, 3, False, retain_for_graph=True)
+    window = flash.draft_window
+    assert window.used_q.tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
+    assert window.cache_lens.tolist() == [149, 149, 17, 0, 0, 0, 0, 0]
+    addresses = (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr())
+
+    batch.seq_lens[0] = 0
+    replay = builder.build(batch, 3, 3, False)
+    assert replay is flash
+    assert (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr()) == addresses
+    assert window.used_q.tolist() == [0, 0, 1, 0, 0, 0, 0, 0]
+    assert window.cache_lens.tolist() == [0, 0, 17, 0, 0, 0, 0, 0]
+    assert flash.slots[:2].tolist() == [-1, -1]
+
+
 def test_draft_window_graph_provider_refreshes_the_visible_tail():
     window_cls = runpy.run_path(str(ROOT / "vllm_ascend/attention/mla_draft_window.py"))["MLADraftWindow"]
     resolve = load_method("vllm_ascend/attention/mla_v1.py", "MLAParamProvider", "resolve", {"Any": object})

@@ -574,7 +574,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         if not self._enable_indexer_query_fusion or self.ssmax is None or self.log_positions is None:
             return self.project_query(q_c, hidden_states, cos, sin), weights
 
-        from vllm_ascend.ops.triton.mistral_indexer_q import try_fused_indexer_query
+        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         log_positions = self._step_log_positions(q.shape[0])
