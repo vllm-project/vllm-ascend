@@ -21,13 +21,14 @@ from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention
         (torch.bfloat16, False),
         (torch.float16, True),
         (torch.float16, False),
+        (torch.float32, False),
     ],
 )
-def test_run_chunk_kda_upcasts_non_fp32_initial_state_to_contiguous_fp32(
+def test_run_chunk_kda_normalizes_initial_state_to_contiguous_fp32(
     dtype: torch.dtype,
     contiguous: bool,
 ) -> None:
-    """Non-FP32 initial_state inputs are upcast to contiguous FP32 for chunk_kda_fwd."""
+    """Non-FP32 or non-contiguous initial_state inputs become contiguous FP32 for chunk_kda_fwd."""
     q = torch.randn(1, 4, 2, 16, dtype=torch.bfloat16)
     k = torch.randn_like(q)
     v = torch.randn_like(q)
@@ -73,7 +74,7 @@ def test_run_chunk_kda_upcasts_non_fp32_initial_state_to_contiguous_fp32(
 
 
 def test_run_chunk_kda_preserves_fp32_and_none_initial_state_zero_copy() -> None:
-    """FP32 initial_state passes through without copying, and None stays None."""
+    """Contiguous FP32 initial_state passes through without copying, and None stays None."""
     q = torch.randn(1, 4, 1, 16, dtype=torch.bfloat16)
     k = torch.randn_like(q)
     v = torch.randn_like(q)
@@ -85,6 +86,7 @@ def test_run_chunk_kda_preserves_fp32_and_none_initial_state_zero_copy() -> None
     expected_final = torch.randn(1, 1, 16, 16, dtype=torch.float32)
 
     fp32_state = torch.randn(1, 1, 16, 16, dtype=torch.float32)
+    assert fp32_state.is_contiguous()
     for initial_state in (fp32_state, None):
         chunk_kda_fwd = MagicMock(return_value=(expected_output, expected_final, *([None] * 10)))
         with (

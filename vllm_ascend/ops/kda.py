@@ -86,10 +86,11 @@ def run_chunk_kda(
         q = l2norm_fwd(q.contiguous())
         k = l2norm_fwd(k.contiguous())
 
-    if initial_state is not None and initial_state.dtype != torch.float32:
+    if initial_state is not None:
         # aclnnChunkKdaFwd requires a contiguous float32 initial_state even
-        # when callers store the recurrent cache in bfloat16.
-        initial_state = initial_state.float().contiguous()
+        # when callers store the recurrent cache in bfloat16 or pass a
+        # non-contiguous float32 view; this is zero-copy for contiguous FP32.
+        initial_state = initial_state.to(dtype=torch.float32).contiguous()
 
     output, final_state, *_ = chunk_kda_fwd(
         q,
