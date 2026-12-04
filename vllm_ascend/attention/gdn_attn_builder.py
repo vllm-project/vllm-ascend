@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from importlib import import_module
 from inspect import signature
+from pathlib import Path
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -58,19 +61,34 @@ _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
 
 @lru_cache(maxsize=1)
 def _supports_native_2d_recurrent_indices() -> bool:
-    """The fused FLA V2 ABI also accepts a strided checkpoint table."""
+    """Require the selected FLA provider's explicit V2 contract, not just fusion."""
     if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
         return False
     try:
         from fla_npu.ops import ascendc
 
-        resolver = getattr(ascendc, "_get_direct_op", None)
+        # Overlay wheels can replace the public callable without replacing
+        # ascendc._get_direct_op. Inspect the provider that will actually run.
+        provider_name = ascendc.recurrent_gated_delta_rule.__module__.removesuffix("._stable")
+        if not provider_name.endswith(".ops.ascendc"):
+            return False
+        provider = import_module(provider_name)
+        manifest_path = Path(provider.__file__).parents[2] / "layer_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        contract = manifest["operators"]["npu_recurrent_gated_delta_rule"]["requires"]
+        if not {
+            "aclnnRecurrentGatedDeltaRuleV2",
+            "aclnnRecurrentGatedDeltaRuleV2GetWorkspaceSize",
+        }.issubset(contract):
+            return False
+        resolver = getattr(provider, "_get_direct_op", None)
         if resolver is None:
             return False
         op = resolver("npu_recurrent_gated_delta_rule")
         required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
         return callable(op) and required.issubset(signature(op).parameters)
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError, OSError, KeyError, IndexError):
+        # Older or unrecognized providers must not receive a 2-D tensor.
         return False
 
 
@@ -204,10 +222,10 @@ class GDNSpecDecodeMetadata:
     # Adaptive graphs must retain the state-table row stride independently
     # of the current query length, including accepted_prev > query_len.
     use_upstream_recurrent: bool = False
-    # V2 can keep the full state table when accepted_prev exceeds query_len.
-    use_native_2d_state_indices: bool = False
     # Adaptive FULL graphs retain padded token tensors as query lengths vary.
     use_upstream_conv: bool = False
+    # V2 keeps the same full-table layout during capture and short-query replay.
+    use_native_2d_state_indices: bool = False
 
 
 def _build_actual_seq_lengths(
@@ -694,14 +712,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     attn_metadata.num_spec_decodes > 0
                     and num_spec_decode_tokens < attn_metadata.num_spec_decodes * (self.num_spec + 1)
                 )
-                use_native_2d_state_indices = has_short_spec_query and _supports_native_2d_recurrent_indices()
-                # Fixed-length verification only opts into the workaround
-                # on profiles with an observed native numerical failure.
+                # Graph replay does not re-execute this Python branch. Select
+                # the same index ABI for uniform capture and trimmed replay.
+                use_native_2d_state_indices = _supports_native_2d_recurrent_indices()
+                # Retain the existing hardware-specific numerical workaround.
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
                 )
-                if has_short_spec_query and not use_native_2d_state_indices:
+                if not use_native_2d_state_indices and (has_short_spec_query or self.use_full_cuda_graph):
                     use_upstream_recurrent = True
         attn_metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
             use_upstream_recurrent=use_upstream_recurrent,
@@ -1078,9 +1097,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             adaptive = bool(
                 self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
             )
-            if not adaptive and not runtime_batch and not torch.any(num_decode_draft_tokens_cpu > 0).item():
-                # Static graph capture uses one-token dummy rows without
-                # runtime request metadata; retain its native decode route.
+            if (
+                not self._USE_COMMON_KERNEL_METADATA
+                and not adaptive
+                and not runtime_batch
+                and not torch.any(num_decode_draft_tokens_cpu > 0).item()
+            ):
+                # Preserve the legacy 310P capture route. Common-kernel
+                # backends must retain the speculative route even at length 1.
                 spec_sequence_masks_cpu.zero_()
             num_spec_decodes = int(spec_sequence_masks_cpu.sum())
             if num_spec_decodes == 0:

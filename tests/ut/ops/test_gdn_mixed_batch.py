@@ -733,7 +733,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     meta = _make_mixed_metadata()
     tokens = 3 if mode in ("mixed", "spec_short_native") else 2 * query_len if is_spec else 4
     if is_spec:
-        layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(tokens, 1, 128, 128))
+        layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(2 * query_len, 1, 128, 128))
     if mode != "mixed":
         meta.num_prefills = meta.num_prefill_tokens = 0
         meta.num_decodes = 4 if mode in ("decode", "decode_no_bias") else 0

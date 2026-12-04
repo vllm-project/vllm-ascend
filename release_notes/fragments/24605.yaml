@@ -1,4 +1,0 @@
-pr: 24605
-entries:
-  - category: bugfix
-    text: Fixed GDN speculative decoding failures when a request approaches the maximum model length and its current query is shorter than the previous accepted token count.
