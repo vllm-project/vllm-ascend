@@ -96,6 +96,7 @@ from vllm_ascend.utils import (
     normalize_deepseek_v41_config,
     oproj_tp_enable,
     speculator_uses_target_hidden_states,
+    use_deepgemm_output_projection,
     vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
@@ -2175,6 +2176,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
                 )
+                self.lm_head.use_deepgemm = use_deepgemm_output_projection(vllm_config)
             else:
                 self.lm_head = PPMissingLayer()
             self.logits_processor = LogitsProcessor(config.vocab_size)

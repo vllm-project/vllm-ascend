@@ -33,6 +33,37 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     _resolve_vocab_parallel_plan,
 )
 
+
+@pytest.mark.parametrize(
+    ("rows", "tp_size", "use_native"), [(192, 1, True), (256, 1, True), (128, 1, False), (256, 2, False)]
+)
+def test_replicated_deepgemm_head_dispatch(monkeypatch, rows, tp_size, use_native):
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from vllm_ascend.device import device_config
+    from vllm_ascend.models.deepseek_v41 import deepgemm_lmhead
+
+    hidden = torch.empty((rows, 5120), device="meta", dtype=torch.bfloat16)
+    head = SimpleNamespace(
+        use_deepgemm=True,
+        tp_size=tp_size,
+        weight=torch.empty((129280, 5120), device="meta", dtype=torch.bfloat16),
+    )
+    native = MagicMock()
+    fallback = MagicMock()
+    monkeypatch.setattr(device_config, "is_950", lambda: True)
+    monkeypatch.setattr(deepgemm_lmhead, "project", native)
+    monkeypatch.setattr(LogitsProcessor, "_apply_head", fallback)
+    processor = AscendLogitsProcessor(129280)
+    processor._apply_head(head, hidden, None)
+    if use_native:
+        native.assert_called_once_with(head, hidden)
+        fallback.assert_not_called()
+    else:
+        native.assert_not_called()
+        fallback.assert_called_once_with(head, hidden, None)
+
+
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 128
 
 

@@ -1,0 +1,10 @@
+pr: 24480
+entries:
+  - category: performance
+    text: DeepSeek V4.1 on Ascend 950 can opt into DeepGEMM for replicated BF16 vocabulary projection in the target and DSpark models by selecting the DeepGEMM linear backend.
+    model: DeepSeek V4.1
+    hardware: [A5]
+  - category: performance
+    text: DeepSeek V4.1 on Ascend 950 can opt into fused DeepGEMM WoA and WoB for supported 1–256 row batches. Native FlashMLA decode can pass packed FP8 activations directly to this projection.
+    model: DeepSeek V4.1
+    hardware: [A5]
