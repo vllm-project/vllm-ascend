@@ -22,11 +22,6 @@ import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_pp_mtp  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.utils import vllm_version_is
-
-# These patches operate on the old spec-based planning and scheduler APIs.
-if vllm_version_is("0.34.0"):
-    import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
@@ -88,23 +83,6 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       Remove this patch when vLLM supports backend-specific block and page
 #       alignment constraints.
 #
-# ** File: platform/patch_mamba_block_aligned_split.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
-#    Why:
-#       For sparse index-kpool models, upstream splits prefill chunks using the
-#       Mamba block size instead of the resolved common cache-group boundary,
-#       which can produce incorrect cache-state mappings.
-#    How:
-#       Align sparse index-kpool prefill chunks to the scheduler block size while
-#       preserving small chunks and the existing PD speculative-window behavior.
-#    Related PR (if no, explain why):
-#       No upstream PR currently covers this Ascend-specific behavior.
-#       Related issue: https://github.com/vllm-project/vllm/issues/54392
-#    Future Plan:
-#       Remove this patch when upstream supports per-group or backend-defined
-#       prefill boundaries.
-
 # ** File: platform/patch_kv_cache_admission.py **
 # Targets SWA and chunked-local admission in SingleTypeKVCacheManager.
 # First-time admission shifts the cap past skipped prefix entries. Existing

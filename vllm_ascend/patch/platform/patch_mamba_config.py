@@ -11,7 +11,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
 from vllm_ascend.utils import uses_ascend_kv_store as _using_kv_store
-from vllm_ascend.utils import uses_external_mamba_prefix_cache, vllm_version_is
+from vllm_ascend.utils import uses_external_mamba_prefix_cache
 
 
 def _get_sparse_index_kpool(model_config) -> int | None:
@@ -139,10 +139,9 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 "Padding mamba page size by %.2f%% to align the sparse indexer and recurrent-state cache pages.",
                 mamba_padding_pct,
             )
-    if not vllm_version_is("0.34.0"):
-        if cache_config.enable_prefix_caching and explicit_mamba_block_size is None:
-            cache_config.mamba_block_size = cache_config.block_size
-        return
+    if cache_config.enable_prefix_caching and explicit_mamba_block_size is None:
+        cache_config.mamba_block_size = cache_config.block_size
+    return
 
     # The extract_hidden_states connector (ExampleHiddenStatesConnector) only
     # manages the dedicated hidden-state cache-only layer; it does not migrate
@@ -170,17 +169,18 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config
 
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.scheduler import Scheduler
 
-    _original_scheduler_init = Scheduler.__init__
+_original_scheduler_init = Scheduler.__init__
 
-    @functools.wraps(_original_scheduler_init)
-    def _init_scheduler_with_external_mamba_cache(self, vllm_config, *args, **kwargs):
-        _original_scheduler_init(self, vllm_config, *args, **kwargs)
-        # Main uses the local prefix cache flag for chunk splitting as well.
-        # The external store still needs reusable state at the block boundary.
-        if self.has_mamba_layers and uses_external_mamba_prefix_cache(vllm_config):
-            self.need_mamba_block_aligned_split = True
 
-    Scheduler.__init__ = _init_scheduler_with_external_mamba_cache
+@functools.wraps(_original_scheduler_init)
+def _init_scheduler_with_external_mamba_cache(self, vllm_config, *args, **kwargs):
+    _original_scheduler_init(self, vllm_config, *args, **kwargs)
+    # Main uses the local prefix cache flag for chunk splitting as well.
+    # The external store still needs reusable state at the block boundary.
+    if self.has_mamba_layers and uses_external_mamba_prefix_cache(vllm_config):
+        self.need_mamba_block_aligned_split = True
+
+
+Scheduler.__init__ = _init_scheduler_with_external_mamba_cache

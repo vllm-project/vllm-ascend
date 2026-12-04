@@ -42,7 +42,7 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
-from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
@@ -409,8 +409,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
     ) -> torch.Tensor:
-        if vllm_version_is("0.34.0"):
-            return mamba_get_block_table_tensor(block_table, seq_lens, self.kv_cache_spec, cache_mode)
         return mamba_get_block_table_tensor(
             block_table, seq_lens, self.kv_cache_spec, cache_mode == "align", self.num_speculative_blocks
         )
@@ -942,8 +940,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
     @property
     def _num_mamba_speculative_blocks(self) -> int:
-        if vllm_version_is("0.34.0"):
-            return self.kv_cache_spec.num_speculative_blocks
         return self.num_speculative_blocks
 
     def build(  # type: ignore[override]
