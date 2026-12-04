@@ -1297,7 +1297,7 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 
 ### 9.1 Recommended Configurations
 
-The table summarizes the deployment examples in [Section 5](#5-online-service-deployment--5-online-service-deployment-). Follow the linked scripts for the complete configuration, and tune the values for your workload. NPUs are allocated to the listed role on each host; the A3 PD roles share one host with 8 NPUs each. DP is shown as global/local. `Max Num Seqs` and `Max Num Batched Tokens` apply to each DP group.
+The table summarizes the deployment examples in [Section 5](#5-online-service-deployment). Follow the linked scripts for the complete configuration, and tune the values for your workload. NPUs are allocated to the listed role on each host; the A3 PD roles share one host with 8 NPUs each. DP is shown as global/local. `Max Num Seqs` and `Max Num Batched Tokens` apply to each DP group.
 
 | Deployment Example | Node Role | NPUs | TP | DP (global/local) | Max Model Len | Max Num Seqs | Max Num Batched Tokens | MTPs | Prefix Cache |
 | ------------------ | --------- | ---- | -- | ----------------- | ------------- | ------------ | ---------------------- | ---------- | ------------ |
@@ -1319,6 +1319,10 @@ Refer to [Public Performance Tuning Documentation](../../developer_guide/perform
 2. Set `--max-model-len` for the workload, then balance `--max-num-seqs` and `--gpu-memory-utilization` against KV cache capacity and runtime memory usage.
 3. Tune `--max-num-batched-tokens` separately for Prefill and Decode. Compare throughput, TTFT, and TPOT using the methods in [Section 8](#8-performance-evaluation).
 4. Compare MTP, ACLGraph, and the optimizations below one at a time, checking output correctness as well as performance.
+
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ### 9.3 Model-Specific Optimizations
 
