@@ -247,6 +247,7 @@ TITLES = {
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
+    "user_guide/feature_guide/qwen_shared_ple.md": {"en": "Shared Qwen PLE Table", "zh": "共享 Qwen PLE 表"},
     "user_guide/feature_guide/rfork.md": {"en": "RFork", "zh": "RFork"},
     "user_guide/feature_guide/sequence_parallelism.md": {"en": "Sequence Parallelism", "zh": "序列并行"},
     "user_guide/feature_guide/short_request_first.md": {
@@ -262,6 +263,10 @@ TITLES = {
     "user_guide/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
     "user_guide/release_notes.md": {"en": "Release Notes", "zh": "发布说明"},
     "user_guide/support_matrix/feature_matrix.md": {"en": "Feature Matrix", "zh": "特性矩阵"},
+    "user_guide/support_matrix/structured_decisions_models.md": {
+        "en": "Structured Decisions Models",
+        "zh": "结构化决策模型",
+    },
     "user_guide/support_matrix/supported_features.md": {"en": "Supported Features", "zh": "支持的特性"},
     "user_guide/support_matrix/supported_models.md": {"en": "Supported Models", "zh": "支持的模型"},
 }

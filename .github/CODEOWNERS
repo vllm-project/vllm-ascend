@@ -43,8 +43,11 @@
 /.github/agent-review/L1/ @wangxiyuan
 /.github/agent-review/L2/ci/ @zhangxinyuehfad
 /.github/agent-review/L2/doc-quality/ @liqian79
+/.github/agent-review/L2/model-tutorial/ @liqian79
+/.github/agent-review/L2/feature-guide/ @liqian79
 /.github/agent-review/L2/release-note/ @wangxiyuan
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
+/.github/agent-review/L2/triton/ @ShyRa1n
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -176,7 +179,7 @@
 /vllm_ascend/config_utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 /vllm_ascend/cpu_binding.py @zouyida2052
 /vllm_ascend/envs.py @ningjingbengxiaohai @zzzzwwjj
-/vllm_ascend/logger.py @wangxiyuan
+/vllm_ascend/logger.py @wangxiyuan @wenjinhust
 /vllm_ascend/meta_registration.py @ZT-AIA
 /vllm_ascend/platform.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 # /vllm_ascend/profiling_config.py
@@ -189,7 +192,6 @@
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
-/vllm_ascend/patch/worker/patch_routed_experts_capture.py @freyfwt
 /vllm_ascend/patch/worker/patch_kimi_k25.py @Dawn952 @hust17yixuan
 /vllm_ascend/patch/worker/patch_minimax_m2.py @CXY-Katrina
 /vllm_ascend/patch/worker/patch_step3p5.py @earthmanylf
@@ -292,7 +294,7 @@
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 
 # observability
-# /vllm_ascend/observability
+/vllm_ascend/observability @wenjinhust
 
 # profiler
 # /vllm_ascend/profiler
