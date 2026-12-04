@@ -112,7 +112,28 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {
+        "load_collection_phase",
+        "mode",
+        "expert_placement_path",
+        "stair_config",
+        # LPLB（Ascend EplbConfig 扩展，distributed/eplb/lplb）：MRv2 路径与
+        # 上游 4 字段同走 additional_config.eplb_config，必须进白名单，
+        # 否则 _validate_eplb_config 会把 enable_lplb 等静默剥掉。
+        "enable_lplb",
+        "lplb_min_tokens",
+        "lplb_dikin_iters",
+        "lplb_debug",
+        "lplb_use_npu_solve",
+        "lplb_use_npu_count_map",
+        "lplb_refine_from",
+        "lplb_use_fused_solve",
+        "lplb_use_relief_solve",
+        "lplb_relief_passes",
+        "lplb_fail_fast",
+    }
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
