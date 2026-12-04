@@ -1,0 +1,110 @@
+# GLM5.3 A5 Memcache pool watch
+
+The deployment reference is `glm5.3-a5.yaml`. Run the PR #22099-style A/B watch
+from the repository root on an otherwise idle eight-NPU A5 host:
+
+```bash
+pytest -sv tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_mxfp8_memcache_a5.py
+```
+
+The test runs Memcache and its local-prefix-cache control, without Mooncake.
+It uses the downloaded checkpoint `/home/weight/GLM-5.3-Flash-w8a8-mxfp8`.
+TP8, EP, W8A8 quantization, FP8 KV/indexer cache, MTP5, memory utilization 0.7,
+max model length 133120, batch token limit 8192, and FULL_DECODE_ONLY graphs
+follow the YAML. Serving-only host/port and chat parser switches are omitted
+from direct token-ID generation. Transfer is non-layerwise device_urma with
+10GB DRAM per client and TEST_MF_TRANSPORT_FULL_MESH=1 on the prepared 26 host.
+
+GLM5.3 has recurrent state. Both legs keep prefix caching enabled for align
+mode, and ReplaySSM is disabled. Pool hit rounds and each pool performance
+wave reset local cache while preserving the external connector. This is the
+hybrid-model protocol used by the Qwen case in PR #22099.
+
+The A5 TP8 FP8 engine configuration selects a 1152-token hybrid cache block;
+the test checks that alignment after startup. Accuracy and hit prompts are
+about 64K tokens, and the extracted secret must equal 7391. R2/R3 must satisfy
+the external-hit lower bound and the unrelated R4 must report zero hits.
+MTP remains enabled, so semantic answers are checked without token identity.
+
+Performance uses 65536-token inputs with a shared 58752-token prefix (89.65%),
+aligned to 51 hybrid blocks, and unique tails. Both legs must report the same
+probe hit count. The common helper runs two warmup rounds, eight waves of 16
+requests at concurrency 16, discards three waves and times five. Pool input
+throughput must be at least 85% of the local-cache control. This replaces the
+YAML's AISBench workload with the same synthetic A/B method used previously;
+the YAML remains a serving and AISBench deployment reference.
+
+Validation artifacts and hardware results are stored outside the repository
+under `/home/c00893695/glm53-memcache.*` on 26.
+
+## Validation on 26
+
+YAML parsing, Python syntax, pytest collection and whitespace checks passed.
+The shared helper matches the PR version used on 26 (Git blob
+`d3ace1ca4b9365928e1da8071fb056b6f4255e9f`).
+
+The full run failed after 759.84 seconds (one failed test, exit code 1).
+Target and MTP graph capture completed. The secret answer was 7391; pool
+R2/R3 each hit 63360 tokens, and the unrelated-input isolation check passed.
+The 16-request performance seed batch then failed before throughput sampling.
+The first Python exception was in `kv_transfer.py::_store_boundary_puts`, at
+`current_event.synchronize()`: `aclrtSynchronizeEvent` returned 107000 / EE1016
+because the event in the stream bound to the model was not supported.
+The engine exited and the control leg was skipped. No A/B performance result
+is claimed. Graph mode, MTP5, and non-layerwise transfer remain enabled; runtime
+model and connector code was not patched to hide the failure.
+
+Artifacts: `/home/c00893695/glm53-memcache.3aggokrt/` on 26. The case snapshot,
+test log and A/B report preserve the failure. The failed run's orphan workers
+were explicitly cleaned up after pytest reported its result.
+
+### Earlier HCCL failure found in CANN logs
+
+The event exception above was preceded by a communication failure. All eight
+rank plogs report a 120-second channel-initialization timeout. The failing
+algorithm was `AicpuAllGatherSoleMeshConcur`, requesting 14 channels in
+`group_name_3`; an earlier `AicpuAllGatherSoleMesh` used seven channels.
+The failed channel table includes mesh and CLOS/superpod addresses.
+HcclAllGather returned 9 before both the pool-save thread and the upstream
+async-output thread reported event synchronization errors.
+
+The run used the default `HCCL_OP_EXPANSION_MODE=AICPU_TS`. The repository's
+GLM5.3 A5 deployment guide specifies `AIV`. A communication algorithm/path
+incompatible with the prepared host's connectivity is the leading hypothesis;
+the exact topology/HCCL cause is not yet isolated. An identical rerun with
+`HCCL_OP_EXPANSION_MODE=AIV` is the next controlled comparison, not a verified
+fix. TEST_MF_TRANSPORT_FULL_MESH configures the MemFabric transport and did not
+prevent this HCCL algorithm from selecting the additional paths.
+
+Detailed evidence is in `root_cause_analysis.json` in the run directory and
+`/root/ascend/log/debug/plog/plog-85288_20261203161014370.log` in the container.
+
+### Same-configuration reproduction
+
+An unchanged-case rerun on 26 reproduced the failure: one failed test, exit
+code 1, in 351.68 seconds. FULL target/MTP graph capture, accuracy and the
+63360-token R2/R3 hit checks passed again. The 16-request performance seed
+batch triggered AicpuAllGatherSoleMeshConcur; all eight ranks timed out while
+initializing 14 channels after 120 seconds, followed by 107000 / EE1016 event
+errors. The control leg was skipped. This is two failures in two observed
+runs of the original configuration, not a guarantee for all executions.
+
+The test file matched the first run's snapshot byte for byte. The topology
+hash was unchanged and no AIV override was introduced. The failed run's
+orphan workers were cleaned up. Artifacts and per-rank HCCL evidence are under
+`/home/c00893695/glm53-memcache-repro.at87bujc/` on 26.
+
+### No-pool control
+
+A diagnostic run invoked the original case's B-leg builder and accuracy
+callback, followed by the shared helper's local-hit and identical performance
+seed/warmup/wave routine. It asserted that `kv_transfer_config` was None;
+Memcache was not started. TP8, MTP5, FULL_DECODE_ONLY and default HCCL mode
+were retained. Accuracy and local caching passed (64512 local hit tokens).
+
+The same 16-request seed batch failed: all eight ranks timed out establishing
+14 HCCL channels, followed by event synchronization errors and engine death.
+Pytest reported one failure, exit code 1, in 344.42 seconds. Memcache is
+therefore not required to trigger this failure. Logs, the diagnostic wrapper
+and per-rank HCCL evidence are under `/home/c00893695/glm53-no-pool.smz9mtn_/`
+on 26. The topology hash was unchanged.

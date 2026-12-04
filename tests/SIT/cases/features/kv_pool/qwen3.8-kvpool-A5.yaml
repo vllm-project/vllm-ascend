@@ -1,0 +1,108 @@
+# A5 local validation on 109, container cjw-a5-1127.
+# Four 128K text prompts, followed by the same four prompts, with one output token.
+# For pooled runs, the launcher clears only local prefix cache between rounds.
+test_cases:
+  - name: Qwen3.8-27B-W8A8-MXFP8-A5-no-pool-128k
+    model: &model /home/weight/Qwen3.8-27B-w8a8-mxfp8
+    envs: &envs
+      ASCEND_RT_VISIBLE_DEVICES: "2"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      PYTHONHASHSEED: "0"
+      HCCL_BUFFSIZE: "512"
+      OMP_NUM_THREADS: "1"
+      SERVER_PORT: DEFAULT_PORT
+    server_cmd: &server_cmd
+      - --host
+      - 127.0.0.1
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - "1"
+      - --tensor-parallel-size
+      - "1"
+      - --quantization
+      - ascend
+      - --trust-remote-code
+      - --language-model-only
+      - --gpu-memory-utilization
+      - "0.85"
+      - --max-model-len
+      - "133120"
+      - --max-num-seqs
+      - "8"
+      - --max-num-batched-tokens
+      - "4096"
+      - --mamba-cache-mode
+      - align
+      - --no-disable-hybrid-kv-cache-manager
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - --additional-config
+      - '{"enable_cpu_binding": true, "ascend_compilation_config": {"enable_static_kernel": false}}'
+    #    test_content: []
+    benchmarks: &benchmarks
+      warmup_128k: &batch
+        case_type: performance
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 4
+        max_out_len: 1
+        batch_size: 1
+        request_rate: 0
+        temperature: 0
+        ignore_eos: true
+        baseline: 0
+        threshold: 0.95
+      repeat_128k: *batch
+
+  - name: Qwen3.8-27B-W8A8-MXFP8-A5-mooncake-128k
+    model: *model
+    envs: &pool_envs
+      <<: *envs
+      VLLM_SERVER_DEV_MODE: "1"
+    server_cmd: *server_cmd
+    server_cmd_extra:
+      - --no-enable-prefix-caching
+      - --kv-transfer-config
+      - '{"kv_connector": "AscendStoreConnector", "kv_role": "kv_both", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backend": "mooncake", "lookup_rpc_port": "0", "use_layerwise": false}}'
+    kv_pool:
+      type: mooncake
+      master_port: 50088
+      metrics_port: 50089
+      config:
+        metadata_server: P2PHANDSHAKE
+        protocol: ascend
+        device_name: ""
+        global_segment_size: 16GB
+        local_buffer_size: 1GB
+        preferred_segment: false
+        prefer_alloc_in_same_node: true
+        enable_ssd_offload: false
+        test_content: []
+    benchmarks: *benchmarks
+
+  - name: Qwen3.8-27B-W8A8-MXFP8-A5-memcache-128k
+    model: *model
+    envs: *pool_envs
+    server_cmd: *server_cmd
+    server_cmd_extra:
+      - --no-enable-prefix-caching
+      - --kv-transfer-config
+      - '{"kv_connector": "AscendStoreConnector", "kv_role": "kv_both", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backend": "memcache", "lookup_rpc_port": "0", "use_layerwise": true}}'
+    kv_pool:
+      type: memcache
+      meta_service_port: 5000
+      config_store_port: 6000
+      config:
+        meta:
+          ock.mmc.log_level: info
+        local:
+          ock.mmc.log_level: info
+          ock.mmc.local_service.world_size: 256
+          ock.mmc.local_service.protocol: device_urma
+          ock.mmc.local_service.dram.size: 16GB
+          ock.mmc.local_service.max.dram.size: 16GB
+    test_content: [ ]
+    benchmarks: *benchmarks

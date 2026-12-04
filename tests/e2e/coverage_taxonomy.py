@@ -98,6 +98,7 @@ ALLOWED_VALUES: dict[str, set[str]] = {
     },
     "quantization": {
         "FP16",
+        "FP8",
         "BF16",
         "W8A8",
         "W4A8",

@@ -1,0 +1,218 @@
+_envs: &shared_envs
+  VLLM_USE_MODELSCOPE: 'true'
+  VLLM_USE_V2_MODEL_RUNNER: '1'
+  PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+  HCCL_BUFFSIZE: '1024'
+  PYTHONHASHSEED: '0'
+  SERVER_PORT: DEFAULT_PORT
+_benchmarks: &shared_benchmarks
+  warmup_128k:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K-in131072-bs500-prefix90-glm51
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 1
+    batch_size: 1
+    request_rate: 0
+    temperature: 0
+    ignore_eos: true
+    baseline: 0
+    threshold: 0.95
+  perf_128k_prefix90:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K-in131072-bs500-prefix90-glm51
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 1
+    batch_size: 1
+    request_rate: 0
+    temperature: 0
+    ignore_eos: true
+    baseline: 0
+    threshold: 0.95
+    input_throughput_baseline: 0
+    input_throughput_threshold: 0.95
+test_cases:
+
+  # No KV pool
+  - name: GLM-5.3-Flash-A5-no-pool-128k
+    model: Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8
+    envs: *shared_envs
+    server_cmd:
+    - --host
+    - 0.0.0.0
+    - --port
+    - $SERVER_PORT
+    - --data-parallel-size
+    - '1'
+    - --tensor-parallel-size
+    - '8'
+    - --enable-expert-parallel
+    - --seed
+    - '1024'
+    - --quantization
+    - ascend
+    - --kv-cache-dtype
+    - fp8
+    - --attention-config.indexer_kv_dtype
+    - fp8
+    - --max-num-seqs
+    - '32'
+    - --max-model-len
+    - '133120'
+    - --max-num-batched-tokens
+    - '8192'
+    - --trust-remote-code
+    - --gpu-memory-utilization
+    - '0.7'
+    - --enable-chunked-prefill
+    - --tool-call-parser
+    - glm47
+    - --reasoning-parser
+    - glm47
+    - --enable-auto-tool-choice
+    - --limit-mm-per-prompt
+    - '{"image":1,"video":0}'
+    - --compilation-config
+    - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    - --speculative-config
+    - '{"num_speculative_tokens":5,"method":"deepseek_mtp"}'
+    server_cmd_extra:
+    - --enable-prefix-caching
+    test_content: []
+    benchmarks: *shared_benchmarks
+
+  # Mooncake KV pool
+  - name: GLM-5.3-Flash-A5-Mooncake-128k
+    model: Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8
+    envs: *shared_envs
+    server_cmd:
+    - --host
+    - 0.0.0.0
+    - --port
+    - $SERVER_PORT
+    - --data-parallel-size
+    - '1'
+    - --tensor-parallel-size
+    - '8'
+    - --enable-expert-parallel
+    - --seed
+    - '1024'
+    - --quantization
+    - ascend
+    - --kv-cache-dtype
+    - fp8
+    - --attention-config.indexer_kv_dtype
+    - fp8
+    - --max-num-seqs
+    - '32'
+    - --max-model-len
+    - '133120'
+    - --max-num-batched-tokens
+    - '8192'
+    - --trust-remote-code
+    - --gpu-memory-utilization
+    - '0.7'
+    - --enable-chunked-prefill
+    - --tool-call-parser
+    - glm47
+    - --reasoning-parser
+    - glm47
+    - --enable-auto-tool-choice
+    - --limit-mm-per-prompt
+    - '{"image":1,"video":0}'
+    - --compilation-config
+    - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    - --speculative-config
+    - '{"num_speculative_tokens":5,"method":"deepseek_mtp"}'
+    server_cmd_extra:
+    - --no-enable-prefix-caching
+    - --kv-transfer-config
+    - '{"kv_connector": "AscendStoreConnector", "kv_role": "kv_both", "kv_load_failure_policy":
+      "fail", "kv_connector_extra_config": {"backend": "mooncake", "lookup_rpc_port":
+      "0", "use_layerwise": false}}'
+    kv_pool:
+      type: mooncake
+      master_port: 50088
+      metrics_port: 50089
+      config:
+        metadata_server: P2PHANDSHAKE
+        protocol: ascend
+        device_name: ''
+        global_segment_size: 10GB
+        local_buffer_size: 1GB
+        preferred_segment: false
+        prefer_alloc_in_same_node: true
+        enable_ssd_offload: false
+    test_content: []
+    benchmarks: *shared_benchmarks
+
+  # Memcache KV pool
+  # PR-style A/B watch: test_glm53_flash_w8a8_mxfp8_memcache_a5.py
+  - name: GLM-5.3-Flash-A5-Memcache-128k
+    model: Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8
+    envs:
+      <<: *shared_envs
+      TEST_MF_TRANSPORT_FULL_MESH: '1'
+    server_cmd:
+    - --host
+    - 0.0.0.0
+    - --port
+    - $SERVER_PORT
+    - --data-parallel-size
+    - '1'
+    - --tensor-parallel-size
+    - '8'
+    - --enable-expert-parallel
+    - --seed
+    - '1024'
+    - --quantization
+    - ascend
+    - --kv-cache-dtype
+    - fp8
+    - --attention-config.indexer_kv_dtype
+    - fp8
+    - --max-num-seqs
+    - '32'
+    - --max-model-len
+    - '133120'
+    - --max-num-batched-tokens
+    - '8192'
+    - --trust-remote-code
+    - --gpu-memory-utilization
+    - '0.7'
+    - --enable-chunked-prefill
+    - --tool-call-parser
+    - glm47
+    - --reasoning-parser
+    - glm47
+    - --enable-auto-tool-choice
+    - --limit-mm-per-prompt
+    - '{"image":1,"video":0}'
+    - --compilation-config
+    - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    - --speculative-config
+    - '{"num_speculative_tokens":5,"method":"deepseek_mtp"}'
+    server_cmd_extra:
+    - --enable-prefix-caching
+    - --kv-transfer-config
+    - '{"kv_connector": "AscendStoreConnector", "kv_role": "kv_both", "kv_load_failure_policy":
+      "fail", "kv_connector_extra_config": {"backend": "memcache", "lookup_rpc_port":
+      "0", "use_layerwise": false}}'
+    kv_pool:
+      type: memcache
+      meta_service_port: 5000
+      config_store_port: 6000
+      config:
+        meta:
+          ock.mmc.log_level: info
+        local:
+          ock.mmc.log_level: info
+          ock.mmc.local_service.world_size: 256
+          ock.mmc.local_service.protocol: device_urma
+          ock.mmc.local_service.dram.size: 10GB
+          ock.mmc.local_service.max.dram.size: 10GB
+    test_content: []
+    benchmarks: *shared_benchmarks
