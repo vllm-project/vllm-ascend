@@ -2121,6 +2121,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     _oproj_send_buf: torch.Tensor
     turboquant: TurboQuantLatent | None = None
     _tq_kv_plan: DsaAttnKvPlan | None = None
+    selected_kv_cache_hook: Any = None
 
     def get_kv_plan(self) -> DsaAttnKvPlan:
         # Only TQ modules cache their fixed execution plan. Other cache modes
@@ -2194,6 +2195,36 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         ascend_config = get_ascend_config()
         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
+        self.selected_kv_cache_hook: Any = None
+
+    def sparse_kv_spec(self) -> Any:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.sparse_column_layout import (
+            SparseImplSpec,
+        )
+
+        pfx = str(
+            getattr(self.swa_cache_layer, "prefix", "")
+            or getattr(getattr(self.indexer, "k_cache", None), "prefix", "")
+            or getattr(self.indexer, "prefix", "")
+        )
+        if self.compress_ratio != 4 or self.turboquant is not None or self.indexer is None or ".mtp." in f".{pfx}.":
+            return None
+        skip = bool(getattr(self.indexer, "skip_topk", False))
+        buf = getattr(self.indexer, "topk_indices_buffer", None)
+        use_ic = bool(getattr(self.indexer, "use_index_cache", False) or skip)
+        w = getattr(self.indexer, "index_topk", None)
+        if not (type(w) is int and w > 0):
+            w = getattr(self.indexer, "topk_tokens", None)
+        if not (type(w) is int and w > 0):
+            mc = getattr(self.vllm_config, "model_config", None)
+            hf = getattr(mc, "hf_text_config", None) or getattr(mc, "hf_config", None)
+            w = getattr(hf, "index_topk", None)
+        return SparseImplSpec(
+            reuses_prev_topk=skip,
+            topk_buffer_ptr=int(buf.data_ptr()) if isinstance(buf, torch.Tensor) else None,
+            use_index_cache=use_ic,
+            topk_width=int(w) if not skip and type(w) is int and w > 0 else None,
+        )
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
         if self.turboquant is not None:
@@ -2997,6 +3028,19 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         if self.turboquant is not None:
             q = self.turboquant.forward(q)
+        hook = self.selected_kv_cache_hook if self.compress_ratio == 4 else None
         with attention_transfer_window():
+            if hook is not None:
+                assert compress_topk_idxs is not None
+                hook.before_attention(
+                    layer_name,
+                    compress_topk_idxs,
+                    (compress_kv_cache,),
+                    block_table=common_metadata.block_table,
+                    num_actual_tokens=common_attn_metadata.num_actual_tokens,
+                    page_rows=common_metadata.storage_block_size,
+                )
             result = attn_op(q, **attn_kwargs)[0]
+            if hook is not None:
+                hook.after_attention(layer_name)
         return self.turboquant.inverse(result) if self.turboquant is not None else result

@@ -1,0 +1,5 @@
+pr: 23121
+entries:
+  - category: feature
+    text: Added opt-in selected Main-KV prefill (`selected_kv_config`) with configurable `min_history_tokens` (default 32768, up to 1M tokens) and `max_query_ratio` (default 0.015) thresholds over synchronous MemCache layerwise `AscendStoreConnector` on Atlas A3 without changing HBM or DDR cache layouts.
+    hardware: [A3]

@@ -336,6 +336,9 @@ class GvaDataPlane(LayerwiseDataPlane):
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
         if not self._worker.use_layerwise_transfer:
             return
+        leased_meta = getattr(self._worker, "_step_leased_gva_meta", None)
+        if leased_meta is not None:
+            leased_meta.clear()
 
         plans: list[_LoadPlan] = []
         for request in requests:
@@ -471,9 +474,20 @@ class GvaDataPlane(LayerwiseDataPlane):
             infos = worker.m_store.batch_get_key_info([keys[index] for index in leased_indices])
             if infos is None or len(infos) != len(leased_indices):
                 return None
+            hooks_fn = getattr(worker, "_hooks", None)
+            leased_meta = (
+                None if callable(hooks_fn) and not hooks_fn() else getattr(worker, "_step_leased_gva_meta", None)
+            )
             for index, info in zip(leased_indices, infos, strict=True):
                 if info is not None:
-                    gvas[index] = next((address for address in info.gva_list() if address > 0), 0)
+                    for address in info.gva_list():
+                        if address > 0:
+                            gva = int(address)
+                            gvas[index] = gva
+                            if leased_meta is not None:
+                                sz_fn = getattr(info, "size", None)
+                                leased_meta[gva] = int(sz_fn()) if callable(sz_fn) else 0
+                            break
         return gvas
 
     def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
