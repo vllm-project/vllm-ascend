@@ -6,7 +6,7 @@ def register_model():
 
     target_configs = getattr(speculator_config, "_CONFIG_BY_TARGET_MODEL_TYPE", {}).get("dfly", {})
     if "hy_v4_flash" in target_configs:
-        target_configs["hy_v4_flash"] = "vllm_ascend.models.hy_v4_flash.dfly_config.AscendFlashDFlyConfig"
+        target_configs["hy_v4_flash"] = "vllm_ascend.worker.v2.spec_decode.dfly.config.AscendFlashDFlyConfig"
     ModelRegistry.register_model(
         "HYV4FlashForCausalLM",
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashForCausalLM",
