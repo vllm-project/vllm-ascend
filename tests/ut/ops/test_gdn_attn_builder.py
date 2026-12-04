@@ -1631,7 +1631,17 @@ def test_static_trimmed_drafts_preserve_accepted_state(
 
 @pytest.mark.parametrize(
     "failure",
-    [None, "no_manifest", "invalid_manifest", "legacy_abi", "old_signature", "load", "hardware", "unknown_provider"],
+    [
+        None,
+        "no_module_file",
+        "no_manifest",
+        "invalid_manifest",
+        "legacy_abi",
+        "old_signature",
+        "load",
+        "hardware",
+        "unknown_provider",
+    ],
 )
 def test_native_2d_capability_requires_selected_provider_v2_contract(tmp_path, monkeypatch, failure):
     from fla_npu.ops import ascendc
@@ -1657,7 +1667,7 @@ def test_native_2d_capability_requires_selected_provider_v2_contract(tmp_path, m
         )
     public = Mock(__module__="overlay.ops.ascendc" if failure != "unknown_provider" else "unknown")
     provider = SimpleNamespace(
-        __file__=str(tmp_path / "ops" / "ascendc" / "__init__.py"),
+        __file__=None if failure == "no_module_file" else str(tmp_path / "ops" / "ascendc" / "__init__.py"),
         _get_direct_op=Mock(return_value=(lambda: None) if failure == "old_signature" else op),
     )
     if failure == "load":

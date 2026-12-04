@@ -73,7 +73,10 @@ def _supports_native_2d_recurrent_indices() -> bool:
         if not provider_name.endswith(".ops.ascendc"):
             return False
         provider = import_module(provider_name)
-        manifest_path = Path(provider.__file__).parents[2] / "layer_manifest.json"
+        provider_file = provider.__file__
+        if provider_file is None:
+            return False
+        manifest_path = Path(provider_file).parents[2] / "layer_manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         contract = manifest["operators"]["npu_recurrent_gated_delta_rule"]["requires"]
         if not {
