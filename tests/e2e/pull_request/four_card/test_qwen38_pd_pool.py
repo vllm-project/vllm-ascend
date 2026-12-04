@@ -80,6 +80,10 @@ SERVER_ENV = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "36000",
     "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "30000",
     "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": "1800",
+    # Cover the Ascend write budget (33s per attempt, retried twice) so a batch
+    # transfer cannot report completion while the target buffer is still being
+    # written.
+    "MC_TRANSFER_TIMEOUT": "120",
     "HCCL_BUFFSIZE": "1024",
     "HCCL_OP_EXPANSION_MODE": "AIV",
     "OMP_PROC_BIND": "false",
