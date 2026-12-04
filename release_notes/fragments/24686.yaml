@@ -1,0 +1,9 @@
+pr: 24686
+entries:
+  - category: performance
+    text: >-
+      Kimi K3/K3.1 speculative decoding on Ascend 950 can verify four- and
+      eight-token KDA windows with overlapping Cube and Vector work, reducing
+      verification latency. Eligible RecoverSSM deployments select the path
+      automatically when Ascend TileLang is available; no additional
+      configuration is required.
