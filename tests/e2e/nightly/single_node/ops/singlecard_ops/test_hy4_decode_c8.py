@@ -121,3 +121,23 @@ def test_paged_indexer_replays_short_long_reused_and_updated_pages(batch):
             )
             expected = select_pool_candidates(scores, visible[i], groups, 4, 511)
             assert torch.equal(actual[i].sort(-1).values, expected.sort(-1).values)
+
+
+@pytest.mark.parametrize("rows", [0, 17, 3072, 98304])
+@pytest.mark.parametrize("per_request", [False, True])
+def test_gather_paged_field_matches_dense_rows(rows, per_request):
+    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+    from vllm_ascend.models.hy_v4_flash.cache import cache_slots
+
+    cache = torch.randint(256, (2048, 1000), dtype=torch.uint8, device="npu")
+    shape = (2, rows // 2) if per_request else (rows,)
+    positions = torch.randint(2048, shape, dtype=torch.int64, device="npu")
+    table = torch.randperm(32, dtype=torch.int32, device="npu")
+    if per_request:
+        table = torch.stack((table, table.roll(1)))
+    slots = cache_slots(table, 64, positions)
+    dense = cache.index_select(0, slots.flatten())
+    for start, end in ((0, 656), (656, 912), (912, 1000)):
+        expected = dense[:, start:end].reshape(*shape, end - start)
+        actual = AscendHYV4FlashAttention._gather(cache, table, 64, positions, slice(start, end))
+        assert torch.equal(actual, expected)
