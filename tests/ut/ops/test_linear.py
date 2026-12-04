@@ -304,6 +304,31 @@ class TestAscendRowParallelLinear(BaseLinearTest):
 
 
 class TestAscendMergedColumnParallelLinear(BaseLinearTest):
+    def test_shared_expert_weights_use_standard_tp_with_dense_mlp_tp_enabled(self):
+        config = MagicMock()
+        config.model_config.hf_text_config = SimpleNamespace(n_routed_experts=256)
+        standard_tp = SimpleNamespace(rank_in_group=0, world_size=1)
+        mlp_tp = SimpleNamespace(rank_in_group=0, world_size=8)
+        with (
+            patch("vllm.config.get_current_vllm_config", return_value=config),
+            patch("vllm_ascend.ops.linear_op.mlp_tp_enable", return_value=True),
+            patch("vllm_ascend.ops.linear_op.shared_expert_tp_enable", return_value=False),
+            patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False),
+            patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=standard_tp),
+            patch("vllm_ascend.ops.linear_op.get_mlp_tp_group", return_value=mlp_tp),
+        ):
+            for prefix in ("model.layers.0.mlp.shared_experts", "mtp.0.mlp.shared_experts"):
+                with self.subTest(prefix=prefix):
+                    gate_up = AscendMergedColumnParallelLinear(
+                        input_size=16, output_sizes=[8, 8], prefix=f"{prefix}.gate_up_proj"
+                    )
+                    down = AscendRowParallelLinear(input_size=8, output_size=16, prefix=f"{prefix}.down_proj")
+
+                    self.assertIsNone(gate_up.custom_op)
+                    self.assertIsNone(down.custom_op)
+                    self.assertEqual(gate_up.weight.shape, (16, 16))
+                    self.assertEqual(down.weight.shape, (16, 8))
+
     def test_shared_tp_loads_paired_gate_up_and_matching_down_shard(self):
         with (
             patch("vllm_ascend.ops.linear_op.shared_expert_tp_enable", return_value=True),
