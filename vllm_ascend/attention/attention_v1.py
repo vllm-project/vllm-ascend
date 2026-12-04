@@ -262,6 +262,13 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+    # Per-step scratch for the QFA INT8 (int8_qfa) backend, the same
+    # step-cache pattern as qfa_metadata_cache: built once per step by the
+    # first layer and shared by all layers. The current layer is published
+    # by AscendQFA3Int8Impl.forward for the write path's per-layer V scale
+    # resolution (the write runs before the attention call that owns it).
+    qfa_int8_step_cache: dict = field(default_factory=dict)
+    qfa_int8_current_layer: Any = None
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
