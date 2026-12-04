@@ -176,7 +176,7 @@ def will_serve(vllm_config) -> bool:
     ascend_config = get_ascend_config()
     parallel_config = vllm_config.parallel_config
     return _serving_preconditions_ok(
-        enabled=bool(ascend_config.enable_deep_gemm_megamoe),
+        enabled=bool(getattr(ascend_config, "enable_deep_gemm_megamoe", False)),
         fused_mc2=int(ascend_config.enable_fused_mc2),
         enable_expert_parallel=bool(parallel_config.enable_expert_parallel),
         enable_eplb=bool(getattr(parallel_config, "enable_eplb", False)),

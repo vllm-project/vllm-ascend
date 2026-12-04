@@ -323,7 +323,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # NZ / scale transformations below are skipped for its layers.
         from vllm_ascend.ascend_config import get_ascend_config
 
-        if get_ascend_config().enable_deep_gemm_megamoe:
+        if getattr(get_ascend_config(), "enable_deep_gemm_megamoe", False):
             from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
 
             # 只有本后端保证被选中时才释放原始权重；否则运行时可能走 MC2/ALLGATHER/

@@ -665,7 +665,7 @@ class FusedMC2CommImpl(MoECommMethod):
         # 因此必须先于 get_fused_mc2_weights 判断。
         # This backend carries its own weights, so it decides before the MC2 payload is
         # fetched - that payload needs weight lists this backend never builds.
-        if get_ascend_config().enable_deep_gemm_megamoe:
+        if getattr(get_ascend_config(), "enable_deep_gemm_megamoe", False):
             from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
 
             deep_gemm_result = deep_gemm_megamoe.apply(self, fused_experts_input)
