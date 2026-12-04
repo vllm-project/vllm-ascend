@@ -10,8 +10,8 @@ from vllm_ascend.ops.triton.spec_decode import suffix_local_scan as ops
 def test_local_scan_uses_active_mapping_and_tensor_strides(monkeypatch):
     kernel = MagicMock()
     monkeypatch.setattr(ops, "_suffix_local_scan_kernel", kernel)
-    token_ids = SimpleNamespace(shape=(128, 2048), stride=lambda axis: 2056)
-    scratch = SimpleNamespace(shape=(128, 8), stride=lambda axis: 12)
+    token_ids = SimpleNamespace(shape=(128, 2048), stride=lambda axis: (2056, 1)[axis])
+    scratch = SimpleNamespace(shape=(128, 8), stride=lambda axis: (12, 1)[axis])
     mapping = SimpleNamespace(shape=(7,))
     total_len, num_sampled = object(), object()
 

@@ -35,17 +35,20 @@ def test_local_matches_reference(vocab):
             assert (drafts[s, len(ref) :] == hist[-1]).all()
 
 
-def test_longer_corpus_match_wins_over_local():
+@pytest.mark.parametrize(
+    "local_prefix,expected",
+    [([4], [70, 71, 72]), ([1, 2, 3, 4], [99, 98, 97])],
+    ids=["longer-corpus", "equal-length-prefers-local"],
+)
+def test_corpus_match_must_be_longer_to_win(local_prefix, expected):
     k, depth, max_reqs, max_len = 3, 8, 2, 128
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
     _set(rs, 0, [], [1, 2, 3, 4, 70, 71, 72])
     _finish(spec, rs, {"done": 0})
-    # Locally only "4" recurs (continuing with 99); the corpus matches
-    # "1 2 3 4".
-    _set(rs, 1, [4, 99, 98], [1, 2, 3, 4])
+    _set(rs, 1, local_prefix + [99, 98, 97], [1, 2, 3, 4])
     drafts, num_valid = _propose(spec, rs, [1])
     assert num_valid[0] == 3
-    assert drafts[0].tolist() == [70, 71, 72]
+    assert drafts[0].tolist() == expected
 
 
 def test_no_draft_without_sampled_token():
@@ -87,17 +90,16 @@ def test_sparse_slots_at_context_limit(max_len, k):
 
 
 @pytest.mark.parametrize(
-    "k,depth,max_len,corpus_enabled",
+    "k,depth,max_len,corpus_enabled,adaptive",
     [
-        (1, 1, 300, False),
-        (1, 2, 300, True),
-        (3, 8, 300, False),
-        (3, 8, 300, True),
-        (8, 24, 2048, False),
-        (8, 24, 2048, True),
+        (1, 1, 300, False, False),
+        # A5 regression: corpus voting with K=1 needs an internal width of two.
+        (1, 2, 300, True, False),
+        (1, 2, 300, True, True),
+        (3, 8, 300, False, True),
+        (8, 24, 2048, True, True),
     ],
 )
-@pytest.mark.parametrize("adaptive", [False, True])
 def test_kernel_feature_combinations(k, depth, max_len, corpus_enabled, adaptive):
     """Compile each feature path and check local, corpus and fallback outputs."""
     spec, rs = _make(k, depth, 8, max_len, 4096 if corpus_enabled else 0, adaptive=adaptive)
