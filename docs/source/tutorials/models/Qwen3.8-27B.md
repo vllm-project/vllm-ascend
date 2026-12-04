@@ -298,6 +298,7 @@ Before starting the service:
     export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
@@ -351,6 +352,7 @@ Before starting the service:
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
+    - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
 
 === "Atlas 300I Duo"
 
@@ -889,6 +891,10 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 > **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96 GB HBM per NPU on 950DT Products, 128 GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144** in the same TP=1 + DP=8 layout.
 
 ### 9.2 Tuning Guidelines {: #92-tuning-guidelines }
+
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 #### 9.2.1 General Tuning Reference
 

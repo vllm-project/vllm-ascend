@@ -21,6 +21,7 @@ from vllm_ascend.distributed.eplb.placement import (
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
 
@@ -141,8 +142,12 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
     ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup(0, 2), device_group=dev_group)
     pp_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=_FakeCpuGroup(0, 2))
     target_cfg = SimpleNamespace(model="t", compile_factors=lambda: ["t"])
-    draft_cfg = SimpleNamespace(model="d", compile_factors=lambda: ["d"])
+    draft_cfg = SimpleNamespace(model="d", compile_factors=lambda: ["d"], is_moe=True)
     spec_cfg = SimpleNamespace(draft_model_config=draft_cfg, method="mtp", prefill_context_kv_only=False)
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+        spec_cfg.speculator_config = object.__new__(MTPSpeculatorConfig)
     vllm_cfg = SimpleNamespace(
         load_config=SimpleNamespace(load_format="safetensors"),
         parallel_config=SimpleNamespace(enable_eplb=True),

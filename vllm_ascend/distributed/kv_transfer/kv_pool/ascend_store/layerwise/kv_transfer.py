@@ -861,6 +861,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         invalid_block_ids: set[int] | None = None,
         invalid_block_ids_lock: threading.Lock | None = None,
         load_abort_event: threading.Event | None = None,
+        load_session_lock: threading.Lock | None = None,
     ):
         super().__init__(
             m_store,
@@ -884,6 +885,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
+        self._load_session_lock = load_session_lock or threading.Lock()
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
@@ -963,13 +965,14 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self.max_transfer_blocks,
                 self.max_transfer_bytes,
             ):
-                results.extend(
-                    require_aligned_batch_results(
-                        "batch_copy_get",
-                        keys,
-                        self.m_store.batch_copy_get(keys, buffers, sizes, offsets),
-                    )
-                )
+                # Session cleanup on the worker thread must wait for an
+                # in-flight range read. Recheck abort under the same lock so
+                # a queued batch cannot start after cleanup closed the session.
+                with self._load_session_lock:
+                    if self._load_abort_event.is_set():
+                        return
+                    batch_results = self.m_store.batch_copy_get(keys, buffers, sizes, offsets)
+                results.extend(require_aligned_batch_results("batch_copy_get", keys, batch_results))
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
@@ -988,7 +991,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 return False
             if self.save_failure_checker is not None:
                 self.save_failure_checker()
-            # CPU completion on a non-writing rank only records the NPU event.
+            # Saves record this event at the layer end, after compute has read
+            # the cache. Even a source with no PUT tasks must finish that work
+            # before a future layer can overwrite its shared buffer.
             self.sync_save_events[source].synchronize()
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(source)

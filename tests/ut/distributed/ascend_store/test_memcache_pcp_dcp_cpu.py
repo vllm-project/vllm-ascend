@@ -56,6 +56,7 @@ def _load_production():
         "copy": copy,
         "hash_config": _config_hash,
         "get_pp_indices": lambda total, rank, size: (rank * total // size, (rank + 1) * total // size),
+        "vllm_version_is": lambda version: version == "0.34.0",
     }
     key_source = (_STORE / "backend/layerwise_keys.py").read_text(encoding="utf-8")
     exec(compile(key_source, "layerwise_keys.py", "exec"), namespace)
@@ -76,6 +77,10 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
+    load(
+        str(_ROOT / "vllm_ascend/core/kv_cache_compat.py"),
+        {"get_group_layer_layouts", "get_group_layout"},
+    )
     load("metadata.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))

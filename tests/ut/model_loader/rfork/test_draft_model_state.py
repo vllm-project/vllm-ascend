@@ -11,6 +11,7 @@ import pytest
 import regex as re
 import torch
 from torch.nn import Module
+from vllm.model_executor.models.utils import WeightsMapper
 
 from .rfork_test_support import MODELS_ROOT, _exec_source_definitions, _stub
 
@@ -81,10 +82,21 @@ def deepseek_dspark(request, monkeypatch, eagle_utils):
     _exec_source_definitions(
         MODELS_ROOT / "deepseek_v4" / "dspark.py", {"_CONTEXT_WKV_RE", "_duplicate_context_wkv_weights"}, namespace
     )
-    methods = {"load_weights", "_remap_dspark_name"}
+    definitions = {"load_weights", "_remap_dspark_name"}
+    if family == "deepseek_v4":
+        # Include the real mapper and its target-model dependency, not just methods.
+        namespace["WeightsMapper"] = WeightsMapper
+        _exec_source_definitions(
+            MODELS_ROOT / family / "model.py",
+            {"hf_to_vllm_mapper"},
+            namespace,
+            "AscendDeepseekV4ForCausalLM",
+        )
+        namespace["AscendDeepseekV4ForCausalLM"] = SimpleNamespace(hf_to_vllm_mapper=namespace.pop("hf_to_vllm_mapper"))
+        definitions.add("hf_to_vllm_mapper")
     if family == "deepseek_v41":
-        methods.add("_remap_checkpoint_name")
-    _exec_source_definitions(MODELS_ROOT / family / "dspark.py", methods, namespace, class_name)
+        definitions.add("_remap_checkpoint_name")
+    _exec_source_definitions(MODELS_ROOT / family / "dspark.py", definitions, namespace, class_name)
 
     class DraftModel(Module):
         has_own_embed_tokens = False
@@ -101,10 +113,26 @@ def deepseek_dspark(request, monkeypatch, eagle_utils):
             self.model.embed_tokens = torch.nn.Embedding(2, 2)
             self.lm_head = torch.nn.Linear(2, 2, bias=False)
 
-    for method in methods:
-        setattr(DraftModel, method, namespace[method])
+    for name in definitions:
+        setattr(DraftModel, name, namespace[name])
     _stub(monkeypatch, f"vllm_ascend.models.{family}.dspark", **{class_name: DraftModel})
     return DraftModel
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("embed.weight", "model.embed_tokens.weight"),
+        ("model.embed.weight", "model.embed_tokens.weight"),
+        ("model.layers.5.markov_head.embed.weight", "model.layers.5.markov_head.embed.weight"),
+        ("model.layers.4.embed.weight", "model.layers.4.embed.weight"),
+    ],
+)
+@pytest.mark.parametrize("deepseek_dspark", ["deepseek_v4"], indirect=True)
+def test_deepseek_v4_mapper_preserves_nested_embeddings(deepseek_dspark, name, expected):
+    model = deepseek_dspark("rotation", 3)
+
+    assert model.hf_to_vllm_mapper._map_name(name) == expected
 
 
 @pytest.mark.parametrize(

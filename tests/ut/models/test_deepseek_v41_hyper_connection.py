@@ -106,11 +106,15 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     )
 
 
-def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch):
+@pytest.mark.parametrize("o_proj_owns_rs", [False, True], ids=["decoder_rs", "o_proj_mmrs"])
+def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj_owns_rs):
     layer = _layer()
     layer.use_sequence_parallel = True
+    layer.fuse_o_proj_mm_reduce_scatter = o_proj_owns_rs
     hidden_states = torch.randn(2, 4, 8, dtype=torch.bfloat16)
     collapsed = torch.randn(2, 8, dtype=torch.bfloat16)
+    gathered = torch.randn(4, 8, dtype=torch.bfloat16)
+    attn_shard = torch.randn(2, 8, dtype=torch.bfloat16)
     post = torch.randn(2, 4, dtype=torch.float32)
     comb = torch.randn(2, 4, 4, dtype=torch.float32)
     pre = torch.randn(2, 4, dtype=torch.float32)
@@ -123,19 +127,24 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch):
     layer.hc_pre = MagicMock(side_effect=[(collapsed, post, comb, pre)] * 2)
     layer.input_layernorm = MagicMock(side_effect=lambda value: value)
     layer.post_attention_layernorm = MagicMock(return_value=collapsed)
-    layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: value)
+    layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: attn_shard if o_proj_owns_rs else value)
     layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: value)
     layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
-    all_gather = MagicMock(return_value=collapsed)
-    reduce_scatter = MagicMock(return_value=collapsed)
+    all_gather = MagicMock(return_value=gathered)
+    reduce_scatter = MagicMock(return_value=attn_shard)
     monkeypatch.setattr(deepseek_v41_module, "sp_all_gather", all_gather)
     monkeypatch.setattr(deepseek_v41_module, "sp_reduce_scatter", reduce_scatter)
 
-    layer.forward(torch.arange(2), hidden_states, pre, input_ids=torch.tensor([1, 2]))
+    layer.forward(torch.arange(4), hidden_states, pre, input_ids=torch.tensor([1, 2]))
 
     all_gather.assert_called_once_with(collapsed)
-    reduce_scatter.assert_called_once()
-    torch.testing.assert_close(reduce_scatter.call_args.args[0], collapsed)
+    torch.testing.assert_close(layer.self_attn.call_args.args[1], gathered)
+    if o_proj_owns_rs:
+        reduce_scatter.assert_not_called()
+    else:
+        reduce_scatter.assert_called_once()
+        torch.testing.assert_close(reduce_scatter.call_args.args[0], gathered)
+    assert layer.hc_post.call_args_list[0].args[0] is attn_shard
     assert layer.mlp.call_args.kwargs["already_sequence_parallel"] is True
 
 
