@@ -695,7 +695,8 @@ def test_idle_hashes_have_no_valid_rows(num_tokens):
 @pytest.mark.parametrize("remote_group", ["tp", "edp"])
 def test_engram_rejects_nonlocal_groups_before_allocation(monkeypatch, shared, remote_group):
     monkeypatch.setattr(embedding_mod, "get_tp_group", lambda: SimpleNamespace(cpu_group="tp"))
-    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: SimpleNamespace(cpu_group="edp"))
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: SimpleNamespace(cpu_group="edp", world_size=2))
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda pg: [True, pg != remote_group])
     error = "TP ranks" if remote_group == "tp" else "same node and shared-memory namespace"
     with pytest.raises(ValueError, match=error):
