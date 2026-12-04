@@ -63,7 +63,7 @@ from .attention_ops import (
     native_rms_norm,
     uses_decode_fusions,
 )
-from .cache import cache_slots, supports_paged_cache_copy, write_packed_cache_rows
+from .cache import cache_slots, gather_paged_field, supports_paged_cache_copy, write_packed_cache_rows
 from .config import PACKED_CACHE_FORMAT, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
 from .index_pool import FlashIndexPool as FlashIndexPool
 from .indexer import INDEX_DIM
@@ -1000,6 +1000,27 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
 
     @staticmethod
     def _gather(cache, block_table, block_size, positions, columns: slice):
+        start, end, step = columns.indices(cache.shape[-1])
+        if (
+            HAS_TRITON
+            and cache.device.type == "npu"
+            and cache.dtype == torch.uint8
+            and cache.ndim == 2
+            and cache.is_contiguous()
+            and cache.storage_offset() % 4 == 0
+            and cache.shape[-1] % 4 == 0
+            and step == 1
+            and 0 < end - start <= 1024
+            and start % 4 == end % 4 == 0
+            and positions.device == block_table.device == cache.device
+            and positions.dtype in (torch.int32, torch.int64)
+            and block_table.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and block_table.ndim in (1, 2)
+            and block_table.stride(-1) == 1
+            and (block_table.ndim == 1 or (positions.ndim == 2 and positions.shape[0] <= block_table.shape[0]))
+        ):
+            return gather_paged_field(cache, block_table, positions, block_size, start, end)
         # Gather from dense rows before slicing fields. A column slice of the
         # full cache can cause torch-npu to materialize every page for each read.
         slots = cache_slots(block_table, block_size, positions)
