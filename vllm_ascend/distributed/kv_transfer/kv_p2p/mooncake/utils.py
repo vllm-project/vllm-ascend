@@ -9,7 +9,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -401,6 +401,86 @@ def ensure_zmq_recv(
                 raise RuntimeError(f"Failed to receive data after {max_retries} retries: {e}")
 
 
+def resolve_transfer_kernel_block_split(
+    *,
+    local_layer_block_size: int,
+    local_block_size_scale: int,
+    remote_layer_block_size: int,
+    remote_block_size_scale: int,
+    local_block_strides: Sequence[int],
+    local_block_lens: Sequence[int],
+    local_block_shapes: Sequence[tuple[int, ...]],
+    remote_block_strides: Sequence[int],
+    remote_block_lens: Sequence[int],
+    remote_block_shapes: Sequence[tuple[int, ...]],
+    allow_split: bool,
+) -> tuple[int, int, int] | None:
+    """Resolve a common kernel block size and per-side sub-block split factors.
+
+    When P and D use different kernel block sizes for a contiguous, token-major
+    whole-block cache (for example, Qwen3.8 QSA compressed keys with 512-token
+    pages on one side and 128-token pages on the other under asymmetric TP),
+    virtually split the larger kernel block into integer sub-blocks matching
+    the smaller kernel block size.
+    """
+    local_kernel_block_size = local_layer_block_size // local_block_size_scale
+    remote_kernel_block_size = remote_layer_block_size // remote_block_size_scale
+    if local_kernel_block_size == remote_kernel_block_size:
+        return local_kernel_block_size, 1, 1
+    if not allow_split or local_kernel_block_size <= 0 or remote_kernel_block_size <= 0:
+        return None
+    if local_kernel_block_size > remote_kernel_block_size:
+        if local_kernel_block_size % remote_kernel_block_size != 0:
+            return None
+        local_split = local_kernel_block_size // remote_kernel_block_size
+        remote_split = 1
+        effective_kernel_block_size = remote_kernel_block_size
+    else:
+        if remote_kernel_block_size % local_kernel_block_size != 0:
+            return None
+        local_split = 1
+        remote_split = remote_kernel_block_size // local_kernel_block_size
+        effective_kernel_block_size = local_kernel_block_size
+
+    if not local_block_lens or len(local_block_lens) != len(remote_block_lens):
+        return None
+    if (
+        len(local_block_strides) != len(local_block_lens)
+        or len(remote_block_strides) != len(remote_block_lens)
+        or len(local_block_shapes) != len(local_block_lens)
+        or len(remote_block_shapes) != len(remote_block_lens)
+    ):
+        return None
+
+    for local_stride, local_len, local_shape, remote_stride, remote_len, remote_shape in zip(
+        local_block_strides,
+        local_block_lens,
+        local_block_shapes,
+        remote_block_strides,
+        remote_block_lens,
+        remote_block_shapes,
+        strict=True,
+    ):
+        if local_split > 1 and (local_stride != local_len or local_len % local_split != 0):
+            return None
+        if remote_split > 1 and (remote_stride != remote_len or remote_len % remote_split != 0):
+            return None
+        if local_len // local_split != remote_len // remote_split:
+            return None
+        # Only multi-dimensional token-major blocks (dim 0 = tokens/keys per
+        # page) can be linearly subdivided. 1D flat component-major MLA pages
+        # interleave components across the page and must not be split.
+        if (
+            len(local_shape) < 2
+            or len(local_shape) != len(remote_shape)
+            or local_shape[1:] != remote_shape[1:]
+            or local_shape[0] * remote_split != remote_shape[0] * local_split
+        ):
+            return None
+
+    return effective_kernel_block_size, local_split, remote_split
+
+
 __all__ = [
     "SizedDict",
     "as_kv_cache_tensors",
@@ -408,6 +488,7 @@ __all__ = [
     "ensure_zmq_recv",
     "ensure_zmq_send",
     "group_concurrent_contiguous",
+    "resolve_transfer_kernel_block_split",
     "split_if_not_byte_contiguous",
     "string_to_int64_hash",
     "worker_rank_to_dcp_rank",
