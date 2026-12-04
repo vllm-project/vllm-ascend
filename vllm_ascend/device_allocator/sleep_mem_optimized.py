@@ -18,8 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, MutableMapping
-from dataclasses import fields
+from collections.abc import Callable
 from typing import Any
 
 import torch

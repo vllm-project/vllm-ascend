@@ -214,7 +214,6 @@ def torch_npu_graph_wrapper(*args, **kwargs):
         logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
 
 
-
 def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
     """Prepare V4.1 RoPE and stable PCP buffer owners before capture."""
     # Lazy imports avoid the model/cache registration cycle.
