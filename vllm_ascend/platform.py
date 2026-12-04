@@ -814,10 +814,10 @@ class NPUPlatform(Platform):
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging, file_log_section
 
         # 1.Configure logging
-        additional_config = vllm_config.additional_config or {}
+        ascend_config = init_ascend_config(vllm_config)
         configure_ascend_file_logging(
-            additional_config.get("ascend_log_path"),
-            file_log_section(additional_config),
+            ascend_config.ascend_log_path,
+            file_log_section(ascend_config.ascend_log),
         )
         configure_ascend_logging()
 
@@ -870,10 +870,8 @@ class NPUPlatform(Platform):
         # 4.Make sure the config is compatible with Ascend
         _fix_incompatible_config(vllm_config)
 
-        # 5.Initialize Ascend config and validate Ascend-specific options
-        # (fused MC2 exclusivity + scheduler extension policies)
+        # 5.Validate Ascend-specific options
         # ascend_config is only used for verification, this object must NOT be modified here
-        ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)

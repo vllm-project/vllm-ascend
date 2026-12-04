@@ -33,7 +33,7 @@ _LOG_MAX_BYTES = 20 * 1024 * 1024
 _DEFAULT_MAX_FILES = 4
 # Directory budget for every ``vllm_ascend_*.log``.
 _DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024
-_FILE_LOG_KEYS = frozenset({"enabled", "level", "enable_prune", "max_files", "max_total_bytes"})
+_FILE_LOG_KEYS = frozenset({"enabled", "level", "enable_prune", "max_files", "max_bytes", "max_total_bytes"})
 _DISABLED_STRINGS = {"0", "false", "no", "off"}
 
 
@@ -51,12 +51,14 @@ class FileLogSettings:
         level: int | None,
         enable_prune: bool,
         max_files: int,
+        max_bytes: int,
         max_total_bytes: int,
     ) -> None:
         self.enabled = enabled
         self.level = level
         self.enable_prune = enable_prune
         self.max_files = max_files
+        self.max_bytes = max_bytes
         self.max_total_bytes = max_total_bytes
 
 
@@ -80,19 +82,16 @@ def _non_negative_int(value: Any, field: str) -> int:
     return value
 
 
-def file_log_section(additional_config: dict | None) -> dict:
-    """File-log options from ``--additional-config``.
+def file_log_section(section: dict | None) -> dict:
+    """File-log options from the ``ascend_log`` section (AscendConfig field).
 
-    Only ``additional_config.ascend_log.file`` is read. The file sink is created
-    in ``NPUPlatform.check_and_update_config``.
+    Reads ``section.file`` directly. The file sink is created in
+    ``NPUPlatform.check_and_update_config``.
     """
-    if not isinstance(additional_config, dict):
-        return {}
-    section = additional_config.get("ascend_log")
     if section is None:
         return {}
-    if not isinstance(section, dict):
-        raise ValueError(f"ascend_log must be a JSON object, got {type(section).__name__}")
+    elif not isinstance(section, dict):
+        raise ValueError('ascend_log must be a JSON object, e.g. \'{"ascend_log":{"file":{"enabled":true}}}\'')
     file_cfg = section.get("file", {})
     if file_cfg is None:
         return {}
@@ -122,11 +121,13 @@ def resolve_file_log_settings(file_cfg: dict | None) -> FileLogSettings:
         level = _resolve_log_level(level_name.strip())
 
     max_files = _configured_limit(cfg, "max_files", _DEFAULT_MAX_FILES)
+    max_bytes = _configured_limit(cfg, "max_bytes", _LOG_MAX_BYTES)
     max_total = _configured_limit(cfg, "max_total_bytes", _DEFAULT_MAX_TOTAL_BYTES)
     if not enable_prune:
         max_files = 0
         max_total = 0
-    return FileLogSettings(enabled, level, enable_prune, max_files, max_total)
+        max_bytes = _LOG_MAX_BYTES
+    return FileLogSettings(enabled, level, enable_prune, max_files, max_bytes, max_total)
 
 
 def _configured_limit(cfg: dict, key: str, default: int) -> int:
@@ -374,6 +375,27 @@ def _log_series(name: str) -> tuple[str, int] | None:
     return None
 
 
+def _extract_pid(name: str) -> int | None:
+    """Extract the PID from a log or stack-dump filename.
+
+    Supported formats:
+        vllm_ascend_{date}_{time}_{pid}[_NNN].log  -> pid
+        VLLM_STACK_DUMP_for_{engine|worker}_{n}_{pid}.log -> pid
+    """
+    if name.startswith("vllm_ascend_") and name.endswith(".log"):
+        parts = name[:-4].split("_")
+        if len(parts) in (5, 6):
+            return _ascii_int(parts[4])
+    if name.startswith("VLLM_STACK_DUMP_for_") and name.endswith(".log"):
+        parts = name[:-4].split("_")
+        if len(parts) == 7:
+            pid = _ascii_int(parts[6])
+            if pid is not None and pid == os.getpid():
+                return None
+            return pid
+    return None
+
+
 def _pid_alive(pid: int) -> bool:
     """True when ``pid`` still exists. Signal 0 does not deliver a signal.
 
@@ -467,7 +489,7 @@ class RotatingAscendFileHandler(logging.FileHandler):
         found.sort()
         return found
 
-    def _directory_logs(self) -> list[tuple[float, int, str]]:
+    def _directory_logs(self) -> list[tuple[float, int, str, int]]:
         """Every service log in the directory, oldest mtime first."""
         found: list[tuple[float, int, str]] = []
         try:
@@ -475,7 +497,8 @@ class RotatingAscendFileHandler(logging.FileHandler):
         except OSError:
             return found
         for name in names:
-            if not (name.startswith("vllm_ascend_") and name.endswith(".log")):
+            file_pid = _extract_pid(name)
+            if file_pid is None:
                 continue
             path = os.path.join(self._log_dir, name)
             try:
@@ -484,45 +507,32 @@ class RotatingAscendFileHandler(logging.FileHandler):
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            found.append((st.st_mtime, st.st_size, path))
+            found.append((st.st_mtime, st.st_size, path, file_pid))
         found.sort()
         return found
 
-    def _live_active_paths(self) -> set[str]:
-        """Newest segment of every series whose pid is still running.
+    def _live_active_pids(self, directory: list[tuple[float, int, str, int]]) -> set[int]:
+        """PIDs from the directory snapshot whose processes are still alive.
 
-        After rotation the open file is ``_NNN.log``, not the unsuffixed one.
-        Protecting every unsuffixed file of a live pid would keep this
-        process from deleting its own already-closed first segment.
+        Files belonging to these PIDs carry live-process protection and
+        must not be deleted.
         """
-        newest: dict[str, tuple[int, str]] = {}
-        try:
-            names = os.listdir(self._log_dir)
-        except OSError:
-            return set()
-        for name in names:
-            parsed = _log_series(name)
-            if parsed is None:
-                continue
-            key, seq = parsed
-            path = os.path.join(self._log_dir, name)
-            held = newest.get(key)
-            if held is None or seq >= held[0]:
-                newest[key] = (seq, path)
-        protected: set[str] = set()
-        for key, (_, path) in newest.items():
-            pid = _ascii_int(key.rsplit("_", 1)[-1])
-            if pid is not None and _pid_alive(pid):
-                protected.add(os.path.abspath(path))
-        return protected
+        my_pid = os.getpid()
+        pids: set[int] = set()
+        for _mtime, _size, _path, pid in directory:
+            if pid is not None and pid != my_pid:
+                pids.add(pid)
+        return {pid for pid in pids if _pid_alive(pid)}
 
-    def _unlink_closed(self, path: str, live_active: set[str]) -> bool:
+    def _unlink_closed(self, path: str) -> bool:
         abspath = os.path.abspath(path)
-        if abspath == os.path.abspath(self.baseFilename) or abspath in live_active:
+        if abspath == os.path.abspath(self.baseFilename):
             return False
         try:
             os.remove(path)
+            print(f"[vllm-ascend][{os.getpid()}][debug]Removed log file success: {path}")
         except OSError:
+            print(f"[vllm-ascend][{os.getpid()}][error]Removed log file failed: {path}")
             return False
         return True
 
@@ -541,27 +551,31 @@ class RotatingAscendFileHandler(logging.FileHandler):
             return
         owned = self._series_segments() if self._max_files > 0 else []
         directory = self._directory_logs() if self._max_total_bytes > 0 else []
-        live_active = self._live_active_paths()
+        live_pids: set[int] = set()
+        if directory:
+            live_pids = self._live_active_pids(directory)
         removed: set[str] = set()
         freed = 0
         if self._max_files > 0:
             overflow = len(owned) - self._max_files
             if overflow > 0:
-                sizes = {os.path.abspath(path): size for _, size, path in directory}
+                sizes = {os.path.abspath(path): size for _, size, path, _ in directory}
                 for _, path in owned[:overflow]:
-                    if not self._unlink_closed(path, live_active):
+                    if not self._unlink_closed(path):
                         continue
                     abspath = os.path.abspath(path)
                     removed.add(abspath)
                     freed += sizes.get(abspath, 0)
         if self._max_total_bytes > 0:
-            total = sum(size for _, size, _ in directory) - freed
-            for _, size, path in directory:
+            total = sum(size for _, size, _, _ in directory) - freed
+            for _, size, path, _pid in directory:
+                if _pid in live_pids:
+                    continue
                 if total <= self._max_total_bytes:
                     break
                 if os.path.abspath(path) in removed:
                     continue
-                if self._unlink_closed(path, live_active):
+                if self._unlink_closed(path):
                     total -= size
 
 
@@ -592,6 +606,7 @@ def _setup_file_logging(log_dir: str | None = None, file_cfg: dict | FileLogSett
     file_handler = RotatingAscendFileHandler(
         target_dir,
         max_files=settings.max_files,
+        max_bytes=settings.max_bytes,
         max_total_bytes=settings.max_total_bytes,
     )
     vllm_logger = logging.getLogger("vllm")
