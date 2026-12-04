@@ -16,7 +16,6 @@ from dataclasses import dataclass, field, fields, replace
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
-    _approximate_gcd,
     unify_hybrid_kv_cache_specs,
 )
 from vllm.v1.core.kv_cache_planning import (
