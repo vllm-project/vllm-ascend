@@ -68,7 +68,8 @@ CASE_NAME = "qwen38_tp2_pd_mooncake_pool_watch"
 os.environ.setdefault("HCCL_INTRA_PCIE_ENABLE", "0")
 os.environ.setdefault("HCCL_INTRA_ROCE_ENABLE", "1")
 
-MTP_CONFIG = {"method": "qwen3_5_mtp", "num_speculative_tokens": 3}
+# This case guards PD disaggregation + KV pool on four cards; MTP is out of
+# scope here so the pool path stays the only variable under test.
 COMPILATION_CONFIG = {"cudagraph_mode": "FULL_DECODE_ONLY"}
 
 SERVER_ENV = {
@@ -155,8 +156,6 @@ def _common_args(port: int, role: str, *, use_pool: bool, kv_port: str) -> list[
         str(MAX_MODEL_LEN),
         "--gpu-memory-utilization",
         "0.9",
-        "--speculative-config",
-        json.dumps(MTP_CONFIG),
         "--kv-transfer-config",
         _transfer_config(role, kv_port, use_pool=use_pool),
     ]
@@ -181,7 +180,7 @@ def _prefill_args(port: int, *, use_pool: bool, kv_port: str) -> list[str]:
 
 
 def _decode_args(port: int, *, use_pool: bool, kv_port: str) -> list[str]:
-    """Decode node: one spec step per schedule and FULL_DECODE_ONLY graphs.
+    """Decode node: FULL_DECODE_ONLY graphs with async scheduling.
 
     Both legs keep the decode local prefix cache on so the hybrid Mamba state
     uses the attention block size. The case clears it before every measured
@@ -364,7 +363,7 @@ def _leg(use_pool: bool, case_name: str):
 @pytest.mark.e2e_model(POOL_MODEL)
 @pytest.mark.e2e_coverage(
     arch="dense",
-    feature="mtp,kvpp,prefix_caching,chunked_prefill",
+    feature="kvpp,prefix_caching,chunked_prefill",
     parallel="TP",
     deploy="pd_disaggregation",
     hardware="A3",
