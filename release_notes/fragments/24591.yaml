@@ -1,5 +1,5 @@
 pr: 24591
 entries:
   - category: feature
-    text: Added Qwen4 Python frontend support, including `--tokenizer-mode qwen4` (auto-selected for `Qwen4MoeForConditionalGeneration`), native chat rendering, and `--reasoning-parser qwen4` / `--tool-call-parser qwen4`.
+    text: Added Qwen4 Python frontend support, including `--tokenizer-mode qwen4` (auto-selected for `Qwen4MoeForConditionalGeneration`), native chat rendering, `--reasoning-parser qwen4` / `--tool-call-parser qwen4`, and PLE Engram config validation support for `Qwen4MoeForConditionalGeneration`.
     model: Qwen4

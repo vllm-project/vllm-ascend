@@ -14,13 +14,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Allow Engram host table sharing across PCP replicas."""
+"""Allow Engram host table sharing across PCP replicas and Qwen4 MoE PLE config."""
 
 import importlib.util
 
 # Older vLLM builds have no Engram config to patch.
 if importlib.util.find_spec("vllm.config.engram") is not None:
+    from vllm.config import engram as vllm_engram
     from vllm.config.engram import EngramConfig
+
+    # TODO: Remove once all supported vLLM versions include
+    # Qwen4MoeForConditionalGeneration in _NGRAM_LAYER_FIELDS (vllm#71659).
+    ngram_layer_fields = getattr(vllm_engram, "_NGRAM_LAYER_FIELDS", None)
+    if isinstance(ngram_layer_fields, dict):
+        ngram_layer_fields.setdefault("Qwen4MoeForConditionalGeneration", "ple_layer_ids")
 
     # TODO: Remove this override once all supported vLLM versions natively
     # support Engram PCP, including DP x PCP groups and parallel validation.
