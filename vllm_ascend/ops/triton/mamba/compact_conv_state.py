@@ -8,6 +8,7 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.device.device_config import is_950
 
 RECOVERSSM_CONV_TILE = 4096
+RECOVERSSM_CONV_A3_TILE = 1024
 RECOVERSSM_CONV_STRIDED_TILE = 256
 
 
@@ -159,8 +160,11 @@ def compact_conv_state(
     conv_dim = conv_state_ref.shape[1]
     num_layers = conv_state_base_addrs.numel()
     is_a5 = is_950()
-    # A3 strided gathers need smaller tiles to fit the UB.
-    block_d = RECOVERSSM_CONV_TILE if is_a5 or dim_stride == 1 else RECOVERSSM_CONV_STRIDED_TILE
+    # Non-950 devices cap contiguous tiles at 1024 channels (or 256 strided)
+    # so PLE history=9 fits within the 192 KiB UB budget.
+    block_d = (
+        RECOVERSSM_CONV_TILE if is_a5 else RECOVERSSM_CONV_A3_TILE if dim_stride == 1 else RECOVERSSM_CONV_STRIDED_TILE
+    )
     grid = (triton.cdiv(conv_dim, block_d), batch, num_layers)
     _compact_conv_state_kernel[grid](
         conv_state_ref,

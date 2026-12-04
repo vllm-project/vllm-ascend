@@ -1,0 +1,8 @@
+pr: 24608
+entries:
+  - category: feature
+    text: >-
+      Added standalone Ascend A3 FP32 TileLang GDN RecoverSSM operators under
+      ops/tilelang/qwen/gdn_recoverssm/a3/ (Verify, forward Commit, and dynamic
+      multilayer BF16 Compact) for Qwen3.5-397B, along with HardwareProfile
+      TileLang family and A3 Triton UB protections.
