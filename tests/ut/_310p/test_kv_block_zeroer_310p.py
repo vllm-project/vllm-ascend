@@ -14,6 +14,7 @@
 #
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -40,6 +41,41 @@ class TestAscendKVBlockZeroer310(TestBase):
         self.zeroer._logical_page_ratio = 2
 
         self.zeroer.zero_block_ids([1])
+
+        self.assertTrue(torch.all(kv[:2] == 1))
+        self.assertTrue(torch.all(kv[2:4] == 0))
+        self.assertTrue(torch.all(kv[4:] == 1))
+
+    def test_zero_block_ids_enqueues_one_memset_for_adjacent_pages(self):
+        kv = torch.ones(8, 2, 3)
+        block_bytes = kv[0].numel() * kv.element_size()
+        self.zeroer._kv_tensors = [kv]
+        self.zeroer._kv_meta = [(2, kv.data_ptr(), block_bytes, True)]
+
+        with (
+            patch("vllm_ascend._310p.kv_block_zeroer._get_acl_memset") as get_memset,
+            patch("torch.npu.current_stream", return_value=SimpleNamespace(npu_stream=123)) as current_stream,
+        ):
+            memset = get_memset.return_value
+            memset.return_value = 0
+            self.zeroer.zero_block_ids([2, 1, 2])
+
+        current_stream.assert_called_once_with(self.zeroer.device)
+        memset.assert_called_once_with(kv.data_ptr() + 2 * block_bytes, 6 * block_bytes, 0, 4 * block_bytes, 123)
+        self.assertTrue(torch.all(kv == 1))
+
+    def test_zero_block_ids_falls_back_after_acl_error(self):
+        kv = torch.ones(6, 2, 3)
+        block_bytes = kv[0].numel() * kv.element_size()
+        self.zeroer._kv_tensors = [kv]
+        self.zeroer._kv_meta = [(2, kv.data_ptr(), block_bytes, True)]
+
+        with (
+            patch("vllm_ascend._310p.kv_block_zeroer._get_acl_memset") as get_memset,
+            patch("torch.npu.current_stream", return_value=SimpleNamespace(npu_stream=123)),
+        ):
+            get_memset.return_value.return_value = 1
+            self.zeroer.zero_block_ids([1])
 
         self.assertTrue(torch.all(kv[:2] == 1))
         self.assertTrue(torch.all(kv[2:4] == 0))
