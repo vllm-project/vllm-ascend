@@ -51,9 +51,12 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
+    fused_gdn_prepare,
+    supports_gdn_prepare,
+)
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
@@ -546,6 +549,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
+        core_attn_out = None
         packed_z = None
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
@@ -561,6 +565,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
+                local_v_heads = self.num_v_heads // self.tp_size
                 if (
                     pcp_group is None
                     and get_current_hardware_profile().supports(HardwareCapability.GDN_PACKED_Z_NORM)
@@ -571,7 +576,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     # Only use signed 32-bit packed offsets when the bound is known.
                     and statically_known_true((num_tokens - 1) * mixed_qkvz.stride(0) + mixed_qkvz.size(-1) < 2**31)
                     and qkv_size % self.head_v_dim == 0
-                    and z_size == (self.num_v_heads // self.tp_size) * self.head_v_dim
+                    and z_size == local_v_heads * self.head_v_dim
                     and self.norm.norm_before_gate
                     and self.norm.group_size is None
                     and self.norm.bias is None
@@ -579,18 +584,28 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and self.norm.weight.stride(-1) == 1
                     and self.norm.activation in ("silu", "swish", "sigmoid")
                 ):
-                    # The recurrent core consumes only QKV. Keep the packed
-                    # projection alive for the output norm to read Z directly.
-                    mixed_qkv = mixed_qkvz.narrow(-1, 0, qkv_size)
+                    # The output norm reads Z directly from the original projection.
                     packed_z = (mixed_qkvz, qkv_size // self.head_v_dim)
-                else:
-                    mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-                    z = z.reshape(z.size(0), -1, self.head_v_dim)
                 ba, _ = self.in_proj_ba(hidden_states)
-                b, a = self._split_ba_for_tp(ba)
-
-                b = b.contiguous()
-                a = a.contiguous()
+                # A single packed row already yields contiguous QKV/B/A views.
+                # Use those views when tracing cannot prove there are multiple rows.
+                if (
+                    statically_known_true(num_tokens > 1)
+                    and mixed_qkvz.dtype == hidden_states.dtype
+                    and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
+                ):
+                    mixed_qkv, z, b, a, core_attn_out = fused_gdn_prepare(
+                        mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
+                    )
+                else:
+                    if packed_z is None:
+                        mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+                        z = z.reshape(z.size(0), -1, self.head_v_dim)
+                    else:
+                        mixed_qkv = mixed_qkvz.narrow(-1, 0, qkv_size)
+                    b, a = self._split_ba_for_tp(ba)
+                    b = b.contiguous()
+                    a = a.contiguous()
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -610,11 +625,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        if core_attn_out is None:
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
 
         torch.ops.vllm.qwen_gdn_attention_core(
             mixed_qkv,
@@ -682,7 +698,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # graph. Waiting here still orders the deferred mamba state copy and
         # the layer load before conv/attention kernels touch mamba state.
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
 
         assert isinstance(attn_metadata, dict)
         attn_metadata = attn_metadata[self.prefix]

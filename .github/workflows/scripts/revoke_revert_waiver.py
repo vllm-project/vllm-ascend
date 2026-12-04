@@ -153,7 +153,7 @@ def reject_invalid_label(repo: str, token: str, signal: dict) -> None:
         current, protected_paths = inspect_pr_paths(f"{repo_url}/pulls/{pr_number}", token, pull)
         if not protected_paths:
             return
-        reason = "this PR changes `.github/`"
+        reason = "this PR changes protected paths under `.github/`"
 
     label = skip_ci_label(current)
     if not label or current["state"] != "open":

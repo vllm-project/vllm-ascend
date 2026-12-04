@@ -31,6 +31,7 @@ if HAS_TRITON:
 # Apply before model construction on every device, including 310P.
 
 import vllm_ascend.patch.worker.patch_distributed  # noqa
+import vllm_ascend.patch.worker.patch_dummy_weight  # noqa
 import vllm_ascend.patch.worker.patch_minimax_m2  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
 import vllm_ascend.patch.worker.patch_bind_kv_cache  # noqa
@@ -77,8 +78,6 @@ if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKE
     _ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
     _shared_ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
 
-# only patch routed experts capture in main2main.
-import vllm_ascend.patch.worker.patch_routed_experts_capture  # noqa
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa

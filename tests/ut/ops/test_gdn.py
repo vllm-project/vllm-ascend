@@ -174,24 +174,33 @@ def test_head_first_conv_split_preserves_values_and_token_axis():
 
 
 @pytest.mark.parametrize(
-    ("token_upper_bound", "use_packed"),
-    [(None, True), (8192, True), (sys.maxsize, False)],
-    ids=["concrete", "bounded-symbol", "unbounded-symbol"],
+    ("token_count", "use_packed", "use_fused_prepare"),
+    [
+        (0, True, False),
+        (1, True, False),
+        (300, True, True),
+        ((2, 8192), True, True),
+        ((1, 8192), True, False),
+        ((1, sys.maxsize), False, False),
+    ],
+    ids=["empty", "one-token", "concrete", "bounded-multiple-rows", "bounded-symbol", "unbounded-symbol"],
 )
-def test_gdn_forward_packed_z_symbolic_token_count(monkeypatch, token_upper_bound, use_packed):
+def test_gdn_forward_packed_z_symbolic_token_count(monkeypatch, token_count, use_packed, use_fused_prepare):
     head_size = 128
     num_value_heads = 2
     key_dim = head_size
     value_dim = num_value_heads * head_size
     packed_width = 2 * key_dim + 2 * value_dim
     shape_env = ShapeEnv()
-    tokens = 300
-    if token_upper_bound is not None:
+    tokens = token_count
+    if isinstance(token_count, tuple):
         tokens = shape_env.create_unbacked_symint()
-        shape_env.constrain_symbol_range(tokens.node.expr, 1, token_upper_bound)
+        shape_env.constrain_symbol_range(tokens.node.expr, *token_count)
 
     packed_norm = Mock(side_effect=lambda x, *_: x.flatten(1))
+    fused_prepare = Mock(wraps=gdn.fused_gdn_prepare)
     monkeypatch.setattr(gdn, "gdn_rms_norm_packed_z", packed_norm)
+    monkeypatch.setattr(gdn, "fused_gdn_prepare", fused_prepare)
     monkeypatch.setattr(gdn, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", lambda *args: None, raising=False)
 
@@ -221,6 +230,7 @@ def test_gdn_forward_packed_z_symbolic_token_count(monkeypatch, token_upper_boun
 
         output = gdn.AscendGatedDeltaNetAttention.forward(layer, hidden_states)
 
+    assert fused_prepare.call_count == int(use_fused_prepare)
     assert packed_norm.call_count == int(use_packed)
     assert norm.call_count == int(not use_packed)
     assert output.shape == (tokens, value_dim)
