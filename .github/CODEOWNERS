@@ -318,4 +318,6 @@
 # SKIP(owner): /tests/deepseek_v41_utils.py
 # SKIP(owner): /tests/ut/
 # SKIP(owner): /tests/e2e/pull_request/
+
+# Targeted PR E2E operator tests for development validation.
 /tests/e2e/pull_request/two_card/ops/ @Foriv @shiqiangA
