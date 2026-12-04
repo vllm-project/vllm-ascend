@@ -763,9 +763,19 @@ class NPUWorker(WorkerBase):
             moe_slot_count=get_ascend_config().moe_offload_config.slot_count,
             num_local_experts=num_local_experts,
         )
+        _mirror_dev = None
+        try:
+            # Same source as native bind_cpus below: the physical NPU of
+            # this worker's local_rank -- correct in every TP/PP/DP
+            # topology (TP-group-local rank is NOT; see manager).
+            _mirror_dev = current_platform.device_id_to_physical_device_id(
+                self.local_rank)
+        except Exception:
+            _mirror_dev = None
         MoEOffloadManager.get_instance(
             topology=topology,
             pin_mirror=get_ascend_config().moe_offload_config.pin_memory,
+            device_id=_mirror_dev,
         )
 
     def load_model(self) -> None:

@@ -70,19 +70,80 @@ _DIAG: dict[str, Any] = {
 # affinity; restored by finalize_and_prime() after all mirrors are allocated.
 _ORIGINAL_CPU_AFFINITY: set[int] | None = None
 
+# Cached npu-smi Bus-Id list in table order (index = logical NPU id).
+_PCI_BUSES_CACHE: list[str] | None = None
 
-def _numa_bind_for_mirror():
+
+def _npu_pci_buses() -> list[str]:
+    """Bus-Ids from `npu-smi info` in table order (index = logical NPU id).
+
+    Fallback NPU -> NUMA resolution for hosts where `npu-smi info -t topo`
+    reports no CPU affinity (e.g. A3): the PCI function's local_cpulist
+    names the node the NPU actually attaches to.
+    """
+    global _PCI_BUSES_CACHE
+    if _PCI_BUSES_CACHE is not None:
+        return _PCI_BUSES_CACHE
+    buses: list[str] = []
+    try:
+        from vllm_ascend.cpu_binding import execute_command
+
+        out, _rc = execute_command(["npu-smi", "info"])
+        for line in out.splitlines():
+            cells = [c.strip() for c in line.split("|")]
+            if len(cells) >= 4 and cells[1].isdigit() and cells[2].upper().startswith("0000:"):
+                buses.append(cells[2].lower())
+    except Exception:
+        buses = []
+    _PCI_BUSES_CACHE = buses
+    return buses
+
+
+def _pci_local_cpus(npu_id: int, allowed: set[int]) -> list[int]:
+    """CPUs of the NUMA node the NPU's PCI function attaches to.
+
+    Only trusts the sysfs topology when the kernel actually knows the
+    device's node (numa_node >= 0). Some hosts report NUMA_NO_NODE (-1)
+    for NPU PCI functions (e.g. A3): their local_cpulist degenerates to
+    the full CPU set, which carries no locality information.
+    """
+    buses = _npu_pci_buses()
+    if npu_id >= len(buses):
+        return []
+    try:
+        node = int(open(f"/sys/bus/pci/devices/{buses[npu_id]}/numa_node").read().strip())
+        if node < 0:
+            return []
+        raw = open(f"/sys/bus/pci/devices/{buses[npu_id]}/local_cpulist").read().strip()
+    except (OSError, ValueError):
+        return []
+    cpus: list[int] = []
+    for part in raw.split(","):
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        elif part:
+            cpus.append(int(part))
+    return [c for c in cpus if c in allowed]
+
+
+def _numa_bind_for_mirror(device_id=None):
     """Bind the MAIN thread to the NPU-local CPU pool BEFORE any pinned
     mirror allocation, so the mirrors' first-touch lands on the NPU's
     NUMA node (migratepages later cannot move mlocked pages).
 
     All pool math and hardware dispatch are DELEGATED to vllm-ascend's
-    cpu_binding.CpuAlloc — the exact allocator bind_cpus() runs at the
-    end of load_model — so the early binding is idempotent with the
-    later one and inherits the per-device role split (A2/A3/A5/310P each
-    get their own allocation mode inside CpuAlloc.allocate). The later
-    bind_cpus() additionally binds acl/release threads, IRQs, and memory
-    migration; re-binding the same main pool is a no-op.
+    cpu_binding.CpuAlloc. The FINAL binding (bind_cpus() at the end of
+    load_model) is native and untouched: finalize_and_prime() restores
+    the original full affinity BEFORE bind_cpus() runs, so bind_cpus()
+    reads an un-narrowed Cpus_allowed_list and applies its own per-device
+    role split (main/acl/release/IRQ + migratepages) exactly as in
+    stock vllm-ascend. This early bind is deliberately TEMPORARY and
+    intentionally NOT the compute pool: it targets the NPU's
+    PCIe-local node so the pinned mirrors (which migratepages cannot
+    move) land H2D-local. Threads spawned inside the bind window
+    inherit the narrowed affinity and keep it (native would give them
+    the full set) — accepted trade-off for mirror locality.
     """
     if getattr(_numa_bind_for_mirror, "_done", False):
         return
@@ -145,19 +206,48 @@ def _numa_bind_for_mirror():
             return
 
         binder = None
+        _dev_idx = local_rank
+        _npu = device_id
+        _npu_src = "worker-explicit" if _npu is not None else None
         try:
-            # v0.26+ signature: CpuAlloc(rank_id, npu_id) — derive the
-            # npu_id the same way the 0.23 allocator does internally
-            # (index into the sorted visible set).
+            # v0.26+ signature: CpuAlloc(rank_id, npu_id). npu_id must be
+            # the worker's ACTUAL physical NPU. Resolution order:
+            #   1) explicit device_id from the worker call site (physical
+            #      NPU; same source as vllm-ascend native bind_cpus --
+            #      correct in every TP/PP/DP topology)
+            #   2) torch.npu.current_device() (device set by worker init)
+            #   3) local_rank chain (env LOCAL_RANK > TP-group > global;
+            #      WRONG when one host runs multiple TP groups in one
+            #      executor, e.g. single-machine PP2xTP8 / DPxTP)
             visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
             if visible:
                 running_npus = sorted(int(x) for x in visible.split(","))
             else:
                 running_npus = list(range(16))
+            if _npu is None:
+                try:
+                    import torch
+                    _d = torch.npu.current_device()
+                    if 0 <= _d < len(running_npus):
+                        _dev_idx = _d
+                        _npu = running_npus[_d]
+                        _npu_src = "current_device"
+                except Exception:
+                    pass
+            if _npu is None and 0 <= local_rank < len(running_npus):
+                _npu = running_npus[local_rank]
+                _npu_src = _src
             if local_rank >= len(running_npus):
                 logger.info("NUMA mirror-bind skipped: local_rank=%s >= npu count=%s", local_rank, len(running_npus))
                 return
-            binder = CpuAlloc(local_rank, npu_id=running_npus[local_rank])
+            if _npu is None:
+                logger.info("NUMA mirror-bind skipped: cannot resolve NPU (local_rank=%s)", local_rank)
+                return
+            if _npu not in running_npus:
+                logger.info("NUMA mirror-bind skipped: resolved NPU=%s (src=%s) not in visible %s", _npu, _npu_src, running_npus)
+                return
+            logger.info("NUMA mirror-bind: npu=%s src=%s (local_rank=%s)", _npu, _npu_src, local_rank)
+            binder = CpuAlloc(local_rank, npu_id=_npu)
         except TypeError:
             binder = CpuAlloc(local_rank)  # type: ignore[call-arg]  # v0.23 signature
 
@@ -169,8 +259,25 @@ def _numa_bind_for_mirror():
 
         current_npu = getattr(binder, "current_npu", None)
         if current_npu is None:
-            current_npu = binder.device_info.running_npu_list[local_rank]
-        main_cpus = binder.assign_main.get(current_npu) or []
+            current_npu = _npu if _npu is not None else binder.device_info.running_npu_list[_dev_idx]
+        # Mirror placement must be H2D-local: bind to the NPU's
+        # PCIe-local NUMA node, NOT the compute pool. topo_affinity
+        # splits same-node NPU pairs across the socket's two nodes
+        # (CPU oversubscription avoidance -- right for compute threads,
+        # wrong for memory: one NPU of each pair gets a node with no
+        # PCIe attach). Resolution order:
+        #   1) the NPU's raw npu-smi affinity list (A2)
+        #   2) PCI local_cpulist via the npu-smi table (no-affinity hosts)
+        #   3) the compute pool (status-quo fallback)
+        allowed = set(binder.device_info.allowed_cpus)
+        main_cpus = [c for c in binder.device_info.npu_affinity.get(current_npu, []) if c in allowed]
+        pool_src = "npu-smi-affinity"
+        if not main_cpus and len(binder.device_info.running_npu_list) == len(_npu_pci_buses()):
+            main_cpus = _pci_local_cpus(current_npu, allowed)
+            pool_src = "pci-localcpulist"
+        if not main_cpus:
+            main_cpus = binder.assign_main.get(current_npu) or []
+            pool_src = "compute-pool"
         if not main_cpus:
             logger.info("NUMA mirror-bind skipped: empty main pool for NPU=%s", current_npu)
             return
@@ -187,9 +294,10 @@ def _numa_bind_for_mirror():
         nodes = {_cpu_node[c] for c in main_cpus if c in _cpu_node}
         node_str = str(nodes) if nodes else "?"
         logger.info(
-            "NUMA mirror-bind: local_rank=%s NPU=%s main(%dcpus) NUMA=%s pool=%d-%d",
+            "NUMA mirror-bind: local_rank=%s NPU=%s src=%s main(%dcpus) NUMA=%s pool=%d-%d",
             local_rank,
             current_npu,
+            pool_src,
             len(main_cpus),
             node_str,
             min(main_cpus),
@@ -232,6 +340,10 @@ def compute_folded_topology(offset: int, count: int, slots: int):
 class FullLayerExpertWeights:
     params: list  # flat pinned CPU mirrors: w13, w2, scales...
     expert_count: int
+    # EPLB structure: per-expert NPU tensors (clones) are the kernel-facing
+    # weights; params[0]/params[1] H2D goes expert-by-expert into them.
+    # Flat structure (default): single flat NPU slots via _offload_ refs.
+    per_expert: bool = False
 
 
 @dataclass
@@ -264,7 +376,7 @@ class MoEOffloadManager:
             cls._instance._initialized = False
         return cls._instance
 
-    def _initialize(self, topology, pin_mirror: bool) -> None:
+    def _initialize(self, topology, pin_mirror: bool, device_id=None) -> None:
         self.topology = topology
         self.pin_mirror = bool(pin_mirror)
         # v0.18 fields, sourced from the worker-supplied (PP-aware) topology
@@ -308,7 +420,7 @@ class MoEOffloadManager:
         # mlocked (pinned) pages once they are first-touched elsewhere.
         # Universal placement: covers every quant method registering
         # mirrors through this manager (w4a8 / w8a8 / future).
-        _numa_bind_for_mirror()
+        _numa_bind_for_mirror(device_id)
         logger.info(
             "MoE offload: init: offset=%d layers=%d rotating=%d slots=%d resident_tail=%s",
             self.moe_layer_offset,
@@ -319,11 +431,11 @@ class MoEOffloadManager:
         )
 
     @classmethod
-    def get_instance(cls, topology=None, pin_mirror=True):
+    def get_instance(cls, topology=None, pin_mirror=True, device_id=None):
         if cls._instance is None:
             cls._instance = cls()
         if not getattr(cls._instance, "_initialized", False):
-            cls._instance._initialize(topology, pin_mirror)
+            cls._instance._initialize(topology, pin_mirror, device_id)
             cls._instance._initialized = True
         return cls._instance
 
@@ -409,6 +521,15 @@ class MoEOffloadManager:
         return int(tensor.untyped_storage().nbytes())
 
     def _validate_packed_nz_tensor(self, layer_prefix: str, weight_name: str, tensor: torch.Tensor) -> None:
+        """Verify a packed-NZ weight destination carries the FRACTAL_NZ
+        descriptor the WeightNZ kernels require.
+
+        npu_format_cast(NZ) is a REAL physical ND->NZ conversion gated on
+        ALLOW_INTERNAL_FORMAT (enabled by the engine at model_runner
+        import). With the option on, the cast converts the bytes AND sets
+        the fractal storage descriptor; the NPU destinations below are
+        always true NZ. This check runs identically on all platforms.
+        """
         if tensor.device.type != "npu" and tensor.device.type != "cpu":
             raise RuntimeError(f"{layer_prefix} {weight_name} is not on npu/cpu")
         import torch_npu
@@ -487,7 +608,22 @@ class MoEOffloadManager:
     # ------------------------------------------------------------------ #
     # 0.23 shim registration: only w13/w2 are mirrored                   #
     # ------------------------------------------------------------------ #
-    def register_layer(self, layer_prefix, expert_params, param_names=None, global_ids=None):
+    def register_layer(self, layer_prefix, expert_params, param_names=None, global_ids=None, per_expert=False):
+        if self.pin_mirror and not getattr(self, "_host_pinned_cache_flushed", False):
+            # torch_npu's host caching allocator reuses FREED pinned
+            # blocks for new allocations regardless of the allocating
+            # thread's NUMA binding: blocks freed during un-bound
+            # startup (context init / weight staging) would donate their
+            # (wrong-node) placement to the mirrors. Flush once so every
+            # mirror is a FRESH block that follows the mirror-bind.
+            self._host_pinned_cache_flushed = True
+            try:
+                import torch_npu
+
+                torch_npu.npu.host_empty_cache()
+                logger.info("MoE offload: host pinned cache flushed before mirror allocation")
+            except Exception as e:
+                logger.warning("host_empty_cache unavailable (non-fatal): %s", e)
         w13_t = expert_params[0]
         w2_t = expert_params[1]
         if w13_t is None or w2_t is None:
@@ -512,6 +648,7 @@ class MoEOffloadManager:
         self.full_layer_expert_params[layer_prefix] = FullLayerExpertWeights(
             params=mirrors,
             expert_count=int(w13_t.shape[0]),
+            per_expert=bool(per_expert),
         )
         self.layer_to_prefix[self._parse_layer_idx(layer_prefix)] = layer_prefix
         self.param_names[layer_prefix] = list(param_names) if param_names is not None else ["w13_weight", "w2_weight"]
@@ -564,6 +701,79 @@ class MoEOffloadManager:
                 f"slot={slot_idx} bytes={size_bytes} acl_error={ret}"
             )
 
+    # ------------------------------------------------------------------ #
+    # Per-expert copy path (EPLB structure). The kernel-facing weights  #
+    # are per-expert clones (independent storages, per-expert 4-D NZ     #
+    # fractal descriptors). The flat mirror's per-expert region is      #
+    # contiguous (E is the outermost dim of the fractal storage), so    #
+    # expert e's bytes are mirror[e*stride : (e+1)*stride] and the clone #
+    # contents are byte-identical to that slice (clones were made from  #
+    # the same flat via unbind+clone). Raw memcpy keeps both sides in   #
+    # true NZ bytes; descriptors are untouched by the copies.          #
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _per_expert_dsts(module, name: str):
+        """Kernel-facing per-expert tensors for `name` (e.g. w13_weight ->
+        module.w13_weight_list). Non-slot layers share the slot layer's
+        list objects, so this always yields the destination set the
+        kernel will read."""
+        return getattr(module, f"{name}_list", None)
+
+    def _enqueue_per_expert_copy(
+        self,
+        layer_prefix,
+        weight_name,
+        slot_idx,
+        source_flat,
+        dsts,
+        copy_stream,
+        d2d: bool,
+    ):
+        import acl.rt
+
+        expert_count = len(dsts)
+        if expert_count == 0:
+            raise RuntimeError(f"{layer_prefix} {weight_name}: empty per-expert destination set")
+        src_base = source_flat.data_ptr()
+        src_bytes = self._raw_storage_size(source_flat)
+        stride = src_bytes // expert_count
+        if stride * expert_count != src_bytes:
+            raise RuntimeError(
+                f"{layer_prefix} {weight_name}: flat source size {src_bytes} "
+                f"not divisible by expert count {expert_count}"
+            )
+        if not d2d:
+            if source_flat.device.type != "cpu" or source_flat.dtype != torch.uint8 or source_flat.dim() != 1:
+                raise RuntimeError(f"{layer_prefix} {weight_name} per-expert CPU mirror must be 1-D uint8")
+            if not source_flat.is_pinned() and not getattr(self, "_pageable_warned", False):
+                logger.warning("MoE offload: CPU mirror is PAGEABLE (pin off)")
+                self._pageable_warned = True
+        # Format check on the first clone (all clones share construction).
+        if not d2d:
+            self._validate_packed_nz_tensor(layer_prefix, weight_name, dsts[0])
+        kind = ACL_MEMCPY_DEVICE_TO_DEVICE if d2d else ACL_MEMCPY_HOST_TO_DEVICE
+        for e, dst in enumerate(dsts):
+            dst_bytes = self._raw_storage_size(dst)
+            if dst_bytes != stride:
+                raise RuntimeError(
+                    f"{layer_prefix} {weight_name} expert {e}: clone bytes "
+                    f"{dst_bytes} != mirror slice bytes {stride}"
+                )
+            ret = acl.rt.memcpy_async(
+                dst.data_ptr(),
+                stride,
+                src_base + e * stride,
+                stride,
+                kind,
+                copy_stream.npu_stream,
+            )
+            if ret != 0:
+                raise RuntimeError(
+                    "Per-expert raw memcpy_async failed: "
+                    f"layer={layer_prefix} weight={weight_name} expert={e} "
+                    f"slot={slot_idx} bytes={stride} acl_error={ret}"
+                )
+
     def _enqueue_layer_copy(
         self,
         layer_prefix,
@@ -597,6 +807,24 @@ class MoEOffloadManager:
                     copy_stream.wait_event(recv_ev)
                 for pid, src_flat in enumerate(staging_flats):
                     if src_flat is None or pid >= len(names):
+                        continue
+                    if source.per_expert and pid < 2:
+                        # EPLB structure: staging flat -> per-expert clones.
+                        dsts = self._per_expert_dsts(module, names[pid])
+                        if dsts is None:
+                            raise RuntimeError(
+                                f"{layer_prefix} p{pid}: per-expert destination "
+                                f"list {names[pid]}_list missing on module"
+                            )
+                        self._enqueue_per_expert_copy(
+                            layer_prefix,
+                            f"p{pid}",
+                            slot_idx,
+                            src_flat,
+                            dsts,
+                            copy_stream,
+                            d2d=True,
+                        )
                         continue
                     dst = getattr(module, f"_offload_{names[pid]}", None)
                     if dst is None:
@@ -644,6 +872,35 @@ class MoEOffloadManager:
             first = True
             for pid, src_t in enumerate(source.params):
                 if src_t is None or pid >= len(names):
+                    continue
+                if source.per_expert and pid < 2:
+                    # EPLB structure: mirror slice -> per-expert clones.
+                    # The kernel reads the clones (per-expert 4-D NZ
+                    # descriptors); H2D directly into them keeps the data
+                    # fresh across slot rotations. Scales (pid >= 2) stay
+                    # flat: their lists are views into the flat storage.
+                    dsts = self._per_expert_dsts(module, names[pid])
+                    if dsts is None:
+                        raise RuntimeError(
+                            f"{layer_prefix} p{pid}: per-expert destination "
+                            f"list {names[pid]}_list missing on module"
+                        )
+                    _m0 = _diag_time()
+                    self._enqueue_per_expert_copy(
+                        layer_prefix,
+                        f"p{pid}",
+                        slot_idx,
+                        src_t,
+                        dsts,
+                        copy_stream,
+                        d2d=False,
+                    )
+                    _dt = _diag_time() - _m0
+                    if first:
+                        _DIAG["p0"] += _dt
+                        first = False
+                    else:
+                        _DIAG["p1"] += _dt
                     continue
                 dst = getattr(module, f"_offload_{names[pid]}", None)
                 if dst is None:
