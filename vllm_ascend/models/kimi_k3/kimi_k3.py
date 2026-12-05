@@ -105,7 +105,7 @@ from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
-from vllm_ascend.ops.linear_op import CustomRowParallelOp, OProjRowParallelOp
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -274,43 +274,52 @@ def _kimi_cann_prefill(
     return result if out is None else out.copy_(result[: out.shape[0]])
 
 
-class _KimiLocalTPOProj(OProjRowParallelOp):
-    def __init__(self, layer, project: _KimiOProjCall):
+class _KimiOProj(OProjRowParallelOp):
+    def __init__(
+        self,
+        layer,
+        group: GroupCoordinator,
+        project: _KimiOProjCall,
+        *,
+        exchange_input: bool,
+        output_sp_shard: bool,
+    ):
         super().__init__(layer)
-        self.update_attrs()
+        self._comm_group = group
         self.project = project
+        self.requires_input_exchange = exchange_input
+        self.output_sp_shard = output_sp_shard
+        self.update_attrs()
 
-    def _project_and_reduce(self, input_parallel, bias, output=None):
-        result = self.project(input_parallel, output)
-        if result is not None:
-            return result
-        return super()._project_and_reduce(input_parallel, bias, output)
+    @property
+    def comm_group(self) -> GroupCoordinator:
+        return self._comm_group
 
     def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
-        self._project_and_reduce(self._exchange_input(input_), None, output)
-        return True
-
-
-class _KimiSPOProj(CustomRowParallelOp):
-    def __init__(self, layer, project: _KimiOProjCall):
-        super().__init__(layer)
-        self.update_attrs()
-        self.project = project
-
-    def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
+        if self.requires_input_exchange:
+            # Once the input has been exchanged, finish here even on fallback.
+            self.apply_into(input_, output)
+            return True
         return self.project(self.get_input_parallel(input_), output) is not None
 
     def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
-        return self._apply_with_fallback(input_, None), None
+        result = self._apply_with_fallback(input_, None)
+        if not self.output_sp_shard:
+            result = result.view(input_.shape[0], self.layer.output_size)
+        return result, None
 
     def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         return self._apply_with_fallback(input_, output)
 
     def _apply_with_fallback(self, input_: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:
-        input_parallel = self.get_input_parallel(input_)
+        input_parallel = (
+            self._exchange_input(input_) if self.requires_input_exchange else self.get_input_parallel(input_)
+        )
         result = self.project(input_parallel, output)
         if result is not None:
             return result
+        if not self.output_sp_shard:
+            return self._project_and_reduce(input_parallel, None, output)
 
         assert self.quant_method is not None
         partial = self.quant_method.apply(self.layer, input_parallel, None)
@@ -1033,7 +1042,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             return False
 
         original_op = getattr(o_proj, "custom_op", None)
-        localtp = isinstance(original_op, OProjRowParallelOp)
+        localtp = isinstance(original_op, OProjRowParallelOp) and original_op.requires_input_exchange
         if localtp:
             group = original_op.comm_group
         else:
@@ -1070,16 +1079,13 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             use_native=use_native,
             cann_tp_size=group.world_size if use_prefill else None,
         )
-        if localtp:
-            o_proj.custom_op = _KimiLocalTPOProj(o_proj, project)
-            return False
-
-        o_proj.custom_op = _KimiSPOProj(o_proj, project)
-        if isinstance(self.self_attn, AscendKimiMLAAttention):
+        o_proj_owns_sp_rs = not localtp
+        o_proj.custom_op = _KimiOProj(o_proj, group, project, exchange_input=localtp, output_sp_shard=o_proj_owns_sp_rs)
+        if o_proj_owns_sp_rs and isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.
             self.self_attn.mla_attn.output_token_shard_size = o_proj.tp_size
-        return True
+        return o_proj_owns_sp_rs
 
     def forward(
         self,

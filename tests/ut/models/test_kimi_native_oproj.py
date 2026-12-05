@@ -116,7 +116,10 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp):
         get_tp.assert_not_called()
         get_otp.assert_not_called()
     else:
-        assert isinstance(projection.custom_op, kimi_k3._KimiLocalTPOProj if localtp else kimi_k3._KimiSPOProj)
+        assert isinstance(projection.custom_op, kimi_k3._KimiOProj)
+        assert projection.custom_op.comm_group is group
+        assert projection.custom_op.requires_input_exchange is localtp
+        assert projection.custom_op.output_sp_shard is not localtp
         x = torch.empty(16, 256)
         assert projection.custom_op.project(x, None) is None
         route.assert_called_once_with(
@@ -131,7 +134,6 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp):
 def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
     projection = layer()
     group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object(), reduce_scatter=Mock())
-    monkeypatch.setattr(linear_op, "get_otp_group", lambda: group)
 
     def exchange(dst, src, *, group):
         dst.copy_(src)
@@ -147,7 +149,7 @@ def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
         return pre_exchange.new_full((2, 7168), 3) if native else None
 
     route = Mock(side_effect=dispatch)
-    op = kimi_k3._KimiLocalTPOProj(projection, route)
+    op = kimi_k3._KimiOProj(projection, group, route, exchange_input=True, output_sp_shard=False)
     projection.quant_method.apply.return_value = torch.empty(16, 7168)
     group.reduce_scatter.return_value = torch.full((2, 7168), 3.0)
     output, bias = op.apply_impl(x)
@@ -165,7 +167,6 @@ def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
 def test_sp_returns_its_token_shard(monkeypatch, native, into):
     projection = layer()
     group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object())
-    monkeypatch.setattr(linear_op, "get_tp_group", lambda: group)
     x = torch.empty(16, 1536)
     out = torch.empty(2, 7168)
 
@@ -177,7 +178,7 @@ def test_sp_returns_its_token_shard(monkeypatch, native, into):
         return shard if output is None else output.copy_(shard)
 
     route = Mock(side_effect=dispatch)
-    op = kimi_k3._KimiSPOProj(projection, route)
+    op = kimi_k3._KimiOProj(projection, group, route, exchange_input=False, output_sp_shard=True)
     projection.quant_method.apply.return_value = torch.zeros(16, 7168)
     rs_into = Mock(side_effect=lambda dst, src, group: dst.copy_(shard))
     rs_ret = Mock(return_value=shard)
@@ -199,9 +200,8 @@ def test_sp_prefill_uses_cann_with_token_padding(monkeypatch):
     projection = layer()
     projection.weight = torch.zeros(7168, 1536, dtype=torch.bfloat16)
     group = SimpleNamespace(world_size=8, rank_in_group=0)
-    monkeypatch.setattr(linear_op, "get_tp_group", lambda: group)
     project = partial(kimi_k3._kimi_o_proj, projection, "hccl", localtp=False, use_native=True, cann_tp_size=8)
-    op = kimi_k3._KimiSPOProj(projection, project)
+    op = kimi_k3._KimiOProj(projection, group, project, exchange_input=False, output_sp_shard=True)
     x = torch.empty(10, 1536, dtype=torch.bfloat16)
     out = torch.empty(2, 7168)
     prefill = Mock(return_value=(out, None))
@@ -231,13 +231,31 @@ def _sfa_layer():
     return projection
 
 
+@pytest.mark.parametrize("localtp", [False, True])
+def test_kimi_sfa_pads_only_the_projection_that_exchanges_input(monkeypatch, localtp):
+    from vllm_ascend.attention import sfa_v1
+
+    projection = layer()
+    group = SimpleNamespace(world_size=8, rank_in_group=0)
+    projection.custom_op = kimi_k3._KimiOProj(
+        projection, group, Mock(), exchange_input=localtp, output_sp_shard=not localtp
+    )
+    hidden = torch.empty(2, 1536)
+    output = torch.empty_like(hidden)
+    dummy = Mock(return_value=output)
+    impl = SimpleNamespace(o_proj=projection, enable_sparse_sfa_turboquant=False, _forward_dummy=dummy)
+    monkeypatch.setattr(sfa_v1, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=4))
+
+    assert sfa_v1.AscendSFAImpl._forward_impl(impl, "kda", hidden, (), None, output) is output
+    dummy.assert_called_once_with(hidden, output, None, 4 if localtp else None)
+
+
 @pytest.mark.parametrize("native", [True, False])
 def test_kimi_sfa_localtp_writes_the_caller_output(monkeypatch, native):
     from vllm_ascend.attention import sfa_v1
 
     projection = _sfa_layer()
     group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object(), reduce_scatter=Mock())
-    monkeypatch.setattr(linear_op, "get_otp_group", lambda: group)
     exchange = Mock(side_effect=lambda dest, src, group: dest.copy_(src))
     monkeypatch.setattr(linear_op.dist, "all_to_all_single", exchange)
     out = torch.zeros(2, 7168)
@@ -254,7 +272,7 @@ def test_kimi_sfa_localtp_writes_the_caller_output(monkeypatch, native):
         return None
 
     route = Mock(side_effect=project)
-    op = projection.custom_op = kimi_k3._KimiLocalTPOProj(projection, route)
+    op = projection.custom_op = kimi_k3._KimiOProj(projection, group, route, exchange_input=True, output_sp_shard=False)
     # The fallback still uses the same exchanged input.
     op.quant_method = Mock()
     op.quant_method.apply.return_value = partial
@@ -271,7 +289,6 @@ def test_kimi_sfa_sp_uses_the_existing_output_shard(monkeypatch):
 
     projection = _sfa_layer()
     group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object())
-    monkeypatch.setattr(linear_op, "get_tp_group", lambda: group)
     out = torch.zeros(2, 7168)
 
     def project(x, output):
@@ -281,7 +298,7 @@ def test_kimi_sfa_sp_uses_the_existing_output_shard(monkeypatch):
         return output
 
     route = Mock(side_effect=project)
-    projection.custom_op = kimi_k3._KimiSPOProj(projection, route)
+    projection.custom_op = kimi_k3._KimiOProj(projection, group, route, exchange_input=False, output_sp_shard=True)
     with torch.inference_mode():
         result = sfa_v1.AscendSFAImpl._project_o_proj_full(
             SimpleNamespace(o_proj=projection), torch.ones(16, 1536), out

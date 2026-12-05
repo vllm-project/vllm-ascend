@@ -72,7 +72,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
-from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -2290,7 +2289,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Build the transform tensors outside graph capture.
             self.turboquant._initialize(hidden_states.device)
         o_capacity = None
-        if isinstance(getattr(self.o_proj, "custom_op", None), OProjRowParallelOp):
+        o_proj_op = getattr(self.o_proj, "custom_op", None)
+        if getattr(o_proj_op, "requires_input_exchange", False):
             o_capacity = hidden_states.shape[0]
             dp_tokens = _EXTRA_CTX.max_tokens_across_dp
             if dp_tokens is not None:

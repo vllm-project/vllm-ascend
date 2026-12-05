@@ -269,6 +269,8 @@ class DSV4OProjRowParallelOp(CustomRowParallelOp):
 
 
 class OProjRowParallelOp(CustomRowParallelOp):
+    requires_input_exchange = True
+
     @property
     def comm_group(self):
         return get_otp_group()
