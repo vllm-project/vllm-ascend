@@ -210,6 +210,8 @@ class HardwareCapability(Enum):
     UNRESTRICTED_MLAPO = auto()
     # The device OPP provides the A8W4 GroupedMatmulSituQuantMsd operator.
     GMM1_SITU_QUANT_MSD = auto()
+    # The W4A8 SwiGLU path can use the official packed-NZ descriptor adapter.
+    W4A8_OFFICIAL_GMM_SWIGLU_QUANT_V2 = auto()
 
 
 class WeightFormat(Enum):
@@ -411,6 +413,7 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.W4A8_OFFICIAL_GMM_SWIGLU_QUANT_V2,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.NATIVE_INT8_SPARSE,

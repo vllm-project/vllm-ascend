@@ -1,16 +1,22 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import regex as re
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
     AscendW4A8DynamicLinearMethod,
+    _supports_official_gmm_swiglu_quant_v2,
 )
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_METHOD
 
@@ -237,6 +243,98 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
 
         with self.assertRaisesRegex(AssertionError, re.escape(expected_message)):
             self.quant_method._pack_to_int32(weight)
+
+    def test_official_gmm_requires_matching_installation_manifests(self):
+        cases = (
+            ("9.3.0.P257", "9.3.0", "V100R001C13B076", True),
+            ("9.3.0.P257", "9.3.0.P257", "V100R001C13SPC001B202", False),
+            ("9.3.0.P257", "9.3.0", "V100R001C13B075", False),
+            ("9.3.0.P258", "9.3.0", "V100R001C13B076", False),
+            ("9.3.0.P257", "9.3.0", None, False),
+        )
+        for toolkit_version, ops_version, ops_build, expected in cases:
+            with (
+                self.subTest(toolkit=toolkit_version, ops_version=ops_version, ops_build=ops_build),
+                TemporaryDirectory() as home,
+            ):
+                manifest_dir = Path(home) / "aarch64-linux"
+                manifest_dir.mkdir()
+                (manifest_dir / "ascend_toolkit_install.info").write_text(
+                    f"package_name=Ascend-cann-toolkit\nversion={toolkit_version}\n",
+                    encoding="utf-8",
+                )
+                if ops_build is not None:
+                    (manifest_dir / "ascend_ops_install.info").write_text(
+                        f"package_name=Ascend-cann-A3-ops\nversion={ops_version}\ninnerversion={ops_build}\n",
+                        encoding="utf-8",
+                    )
+                self.assertEqual(_supports_official_gmm_swiglu_quant_v2(home), expected)
+        self.assertFalse(_supports_official_gmm_swiglu_quant_v2(None))
+
+    def test_official_gmm_only_routed_for_a3_silu_without_clamp(self):
+        cases = (
+            (AscendDeviceType.A3, True, True, MoEActivation.SILU, 0.0, True),
+            (AscendDeviceType.A3, True, False, MoEActivation.SILU, 0.0, False),
+            (AscendDeviceType.A3, False, True, MoEActivation.SILU, 0.0, False),
+            (AscendDeviceType.A2, True, True, MoEActivation.SILU, 0.0, False),
+            (AscendDeviceType.A5, True, True, MoEActivation.SILU, 0.0, False),
+            (AscendDeviceType.A3, True, True, MoEActivation.SILU, 10.0, False),
+            (AscendDeviceType.A3, True, True, MoEActivation.SITU, 0.0, False),
+        )
+        for hardware, matching_manifests, matching_schema, activation, limit, use_official in cases:
+            with self.subTest(
+                hardware=hardware,
+                manifests=matching_manifests,
+                schema=matching_schema,
+                activation=activation,
+                limit=limit,
+            ):
+                hidden = torch.zeros(2, self.input_size, dtype=torch.int8)
+                scale = torch.ones(2)
+                result = (hidden, scale)
+                compute_input = SimpleNamespace(
+                    hidden_states=hidden,
+                    dynamic_scale=scale,
+                    layer=self.build_layer(),
+                    group_list=torch.tensor([2] + [0] * (self.experts - 1), dtype=torch.int64),
+                    group_list_type=1,
+                    activation=activation,
+                    activation_situ_beta=None,
+                    activation_situ_linear_beta=0.0,
+                    swiglu_limit=limit,
+                )
+                argument_names = ("swiglu_limit", "use_official") if matching_schema else ("swiglu_limit",)
+                schema = SimpleNamespace(arguments=[SimpleNamespace(name=name) for name in argument_names])
+                kernel = Mock(return_value=result, default=SimpleNamespace(_schema=schema))
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.w4a8.w4a8.get_current_hardware_profile",
+                        return_value=get_hardware_profile(hardware),
+                    ),
+                    patch(
+                        "vllm_ascend.quantization.methods.w4a8.w4a8._supports_official_gmm_swiglu_quant_v2",
+                        return_value=matching_manifests,
+                    ),
+                    patch("vllm_ascend.quantization.methods.w4a8.w4a8.dispose_tensor"),
+                    patch.object(self.quant_method, "_quant_hidden_states", return_value=result),
+                    patch.object(self.quant_method, "_apply_gmm1_situ_quant", return_value=result) as situ,
+                    patch.object(
+                        torch.ops._C_ascend, "grouped_matmul_swiglu_quant_v2", new=kernel, create=True
+                    ),
+                ):
+                    output, output_scale = self.quant_method.apply_gmm1_act_quant(compute_input)
+                self.assertIs(output, hidden)
+                self.assertIs(output_scale, scale)
+                if activation == MoEActivation.SITU:
+                    situ.assert_called_once()
+                    kernel.assert_not_called()
+                    continue
+                kernel.assert_called_once()
+                self.assertEqual(kernel.call_args.kwargs["swiglu_limit"], limit)
+                if use_official:
+                    self.assertIs(kernel.call_args.kwargs["use_official"], True)
+                else:
+                    self.assertNotIn("use_official", kernel.call_args.kwargs)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8._EXTRA_CTX")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.build_fused_experts_input")
