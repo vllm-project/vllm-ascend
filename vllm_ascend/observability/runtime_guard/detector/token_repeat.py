@@ -269,20 +269,22 @@ class TokenRepeatDetector(ConfigBackedDetector):
         window = self._window
         thresh = self._repeat_sum_threshold
         ignore = self._ignore_token_ids
-        hit = False
         last_score = 0
+        # Fold every new id into the window BEFORE the over-threshold verdict.
+        # ``consecutive_hits`` counts consecutive over-threshold STEPS (schema
+        # help), so the verdict is taken once per chunk at its END state. A
+        # multi-token chunk (spec decode accepts a burst in one step) can no
+        # longer satisfy the counter inside a single step; an intermediate
+        # spike that settles by chunk end is not a step-level signal.
         for tid in ids_list:
             last_score = push_token_repeat(state, int(tid), window=window, ignore=ignore)
-            warmed = state.content_tokens_seen >= self._min_tokens
-            over = warmed and state.repeat_sum > thresh
-            if over:
-                state.consecutive_hits += 1
-            else:
-                state.consecutive_hits = 0
-            if state.consecutive_hits >= self._consecutive_hits_thresh:
-                hit = True
-                # Keep pushing remaining ids so window state matches the full
-                # cumulative delta already committed via _consumed_len.
+        warmed = state.content_tokens_seen >= self._min_tokens
+        over = warmed and state.repeat_sum > thresh
+        if over:
+            state.consecutive_hits += 1
+        else:
+            state.consecutive_hits = 0
+        hit = state.consecutive_hits >= self._consecutive_hits_thresh
 
         if not hit:
             return None

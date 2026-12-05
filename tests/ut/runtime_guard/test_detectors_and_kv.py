@@ -160,6 +160,74 @@ def test_token_repeat_detector_hit_and_miss(tmp_path: Path):
         assert det.check_all([[7]], req_ids=["off"]) == []
 
 
+def test_token_repeat_consecutive_hits_counts_steps_not_tokens(tmp_path: Path):
+    """``consecutive_hits>1`` counts over-threshold STEPS, not tokens.
+
+    One step delivering a multi-token burst (spec decode accepts several
+    drafts in one step) must not satisfy ``consecutive_hits=2`` by itself;
+    the verdict is taken once per chunk at its end state. A second
+    over-threshold step fires, and an under-threshold step resets the
+    counter.
+    """
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c_steps.json",
+        report_dir=tmp_path / "r_steps",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    tr = cfg._data["detector"]["token_repeat"]
+    tr["enabled"] = True
+    tr["window"] = 8
+    tr["repeat_sum_threshold"] = 4
+    tr["min_tokens"] = 3
+    tr["consecutive_hits"] = 2
+
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    # Warmup: one row of three unique tokens crosses min_tokens.
+    assert det.check_all([[10, 11, 12]], req_ids=["rep"]) == []
+
+    # Step 1: one burst row of six repeats — repeat_sum ends far over
+    # threshold. Under per-token counting this step alone would reach
+    # consecutive_hits >= 2 and fire; per-step counting keeps it at 1.
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["rep"]) == []
+    state = det._states["rep"]
+    assert state.repeat_sum > 4
+    assert state.consecutive_hits == 1
+
+    # Step 2: still over at step end → second consecutive step → alert.
+    alerts = det.check_all([[7]], req_ids=["rep"])
+    assert len(alerts) == 1
+    assert alerts[0].incident_type == "token_repeat"
+    assert alerts[0].detail["consecutive_hits"] == 2
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+    # Reset semantics: under-threshold steps in between clear the counter.
+    assert det.check_all([[10, 11, 12]], req_ids=["rst"]) == []
+    # Burst ends over → hits = 1, no alert yet.
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["rst"]) == []
+    # Flush the repeats out of the window with unique tokens → under → hits = 0.
+    assert det.check_all([[21, 22, 23, 24, 25, 26, 27, 28]], req_ids=["rst"]) == []
+    assert det._states["rst"].consecutive_hits == 0
+    # Burst again → hits = 1, still no alert.
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["rst"]) == []
+    # Second consecutive over step → alert.
+    alerts = det.check_all([[7]], req_ids=["rst"])
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "rst"
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
 def test_w1_1_r04_second_append_is_kept_and_seen_follows_store(tmp_path: Path):
     """A second append of the same row is another token.
 
