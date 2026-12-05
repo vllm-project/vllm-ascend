@@ -22,6 +22,14 @@ Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& receivedGat
   const int64_t headDim = receivedGate.size(3);
   TORCH_CHECK(headDim == 128 && tpSize > 0 && capacity >= 0 && rankHeads > 0 && rankHeads <= 12,
               "fused_transpose_gated_rmsnorm unsupported gate shape");
+  TORCH_CHECK(receivedGate.device().type() == c10::DeviceType::PrivateUse1 &&
+                  x.device() == receivedGate.device() && weight.device() == receivedGate.device(),
+              "fused_transpose_gated_rmsnorm expects x, received_gate and weight on the same NPU device");
+  // Device token partitioning uses int32, and the 2D x copy stores its stride in 32-byte blocks.
+  const int64_t width = rankHeads * headDim;
+  TORCH_CHECK(capacity <= std::numeric_limits<int32_t>::max() - 64 &&
+                  tpSize - 1 <= std::numeric_limits<uint16_t>::max() / (width / 16),
+              "fused_transpose_gated_rmsnorm gate shape exceeds kernel limits");
   TORCH_CHECK(x.scalar_type() == at::kBFloat16, "fused_transpose_gated_rmsnorm expects bfloat16 x");
   TORCH_CHECK(numActualTokens >= 0 && numActualTokens <= capacity,
               "fused_transpose_gated_rmsnorm invalid num_actual_tokens");
@@ -31,7 +39,6 @@ Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& receivedGat
 
   c10_npu::NPUGuard guard(receivedGate.device());
   Tensor xContig = x.contiguous();
-  const int64_t width = rankHeads * headDim;
   const bool directlyStrided = out.defined() && tpSize == 1 && receivedGate.stride(3) == 1 &&
                                receivedGate.stride(2) == headDim && receivedGate.stride(1) >= width &&
                                receivedGate.stride(1) <= std::numeric_limits<int32_t>::max() / 2;
@@ -108,5 +115,5 @@ TORCH_LIBRARY_IMPL(_C_ascend, Meta, m) {
   m.impl("fused_transpose_gated_rmsnorm.out",
          [](const Tensor&, const Tensor&, const Tensor&, int64_t, double, bool, const Tensor& out) { return out; });
   m.impl("fused_transpose_gated_rmsnorm", [](const Tensor&, const Tensor& receivedGate, const Tensor&, int64_t, double,
-                                             bool) { return at::empty_like(receivedGate); });
+                                             bool) { return at::empty(receivedGate.sizes(), receivedGate.options()); });
 }

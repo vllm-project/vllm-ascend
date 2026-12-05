@@ -42,3 +42,26 @@ def test_fused_transpose_gated_rmsnorm(tokens, capacity, rank_heads, weight_dtyp
     assert actual.shape == gate.shape
     torch.testing.assert_close(actual[:, :tokens], expected, rtol=2e-3, atol=2e-3)
     torch.testing.assert_close(actual[:, tokens:], torch.zeros_like(gate[:, tokens:]), rtol=0, atol=0)
+
+
+def test_fused_transpose_gated_rmsnorm_rejects_mixed_devices():
+    x = torch.ones((2, 1, 128), dtype=torch.bfloat16, device="npu")
+    gate = torch.zeros((1, 2, 1, 128), dtype=torch.bfloat16, device="npu")
+    weight = torch.ones(128, device="cpu")
+    with pytest.raises(RuntimeError, match="same NPU device"):
+        torch.ops._C_ascend.fused_transpose_gated_rmsnorm(x, gate, weight, 2, 1e-6, False)
+
+
+def test_fused_transpose_gated_rmsnorm_strided_gate():
+    x = torch.ones((3, 2, 128), dtype=torch.bfloat16, device="npu")
+    gate = torch.zeros((1, 2, 3, 128), dtype=torch.bfloat16, device="npu").transpose(1, 2)
+    weight = torch.ones(128, device="npu")
+    op = torch.ops._C_ascend.fused_transpose_gated_rmsnorm
+    actual = op(x, gate, weight, 3, 1e-6, False)
+    meta = op(x.to("meta"), gate.to("meta"), weight.to("meta"), 3, 1e-6, False)
+    out = x.view_as(actual)
+    result = op.out(x, gate, weight, 3, 1e-6, False, out=out)
+
+    assert meta.stride() == actual.stride()
+    assert result.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(result.cpu(), actual.cpu(), rtol=0, atol=0)
