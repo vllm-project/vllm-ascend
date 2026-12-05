@@ -369,6 +369,7 @@ class RuntimeGuardDumpMixin:
                         req_id=req_id,
                         manager_block_ids_by_group=rows,
                         out_dir=out_dir,
+                        request_num_tokens=store.request_token_count(req_id),
                     ):
                         produced += 1
                         # Stamp incident meta for async save failure markers.
@@ -452,6 +453,7 @@ class RuntimeGuardDumpMixin:
                                 detail={
                                     **(job.get("detail") or {}),
                                     "block_ids": pages,
+                                    "request_num_tokens": store.request_token_count(req_id),
                                 },
                                 rank_tag=rank_tag,
                                 wave=wave_i,

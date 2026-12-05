@@ -541,6 +541,24 @@ class RequestGuardStore:
             state = self._by_req.get(rid)
             return bool(state is not None and state.finished)
 
+    def request_token_count(self, req_id: str) -> int | None:
+        """Best-effort prompt + tracked output token count at call time.
+
+        Feeds ``write_plan`` in dump_kv shards so offline consumers can tell
+        allocated-but-not-yet-written zero pages from anomalies. Output ids are
+        only tracked while output sampling is active, so for in-flight requests
+        without it this is a lower bound (prompt length). ``None`` when the
+        prompt was never cached (Store row missing or hot-reload off).
+        """
+        if not req_id:
+            return None
+        rid = str(req_id)
+        with self._lock:
+            state = self._by_req.get(rid)
+            if state is None or state.prompt_token_ids is None:
+                return None
+            return len(state.prompt_token_ids) + len(state.output_token_ids)
+
     def kv_dump_allowed(self, req_id: str) -> bool:
         """False only when reaped (blocks may already be reused by a new owner).
 

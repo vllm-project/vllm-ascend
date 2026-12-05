@@ -1,0 +1,224 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# mypy: ignore-errors
+"""UT: dump_kv shards record content_check + write_plan provenance.
+
+Issue #24607: DeepSeek-V4 C128 ``…self_attn.attn`` pools only gain a state
+every ``tokens_per_state`` (128) tokens, so a dump early in a request's life
+legitimately reads all-zero pages. Consumers must be able to tell that apart
+from a pool that was never written.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+
+from vllm_ascend.observability.runtime_guard.dump import (
+    KvCacheReader,
+    _page_zero_stats,
+    _pool_tokens_per_state,
+)
+from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+
+# ---- _page_zero_stats ------------------------------------------------------
+
+
+def test_page_zero_stats_all_zero_pages():
+    t = torch.zeros(1, 64, 1, 16, dtype=torch.bfloat16)
+    total, nonzero = _page_zero_stats(t)
+    assert (total, nonzero) == (64, 0)
+
+
+def test_page_zero_stats_partial_pages():
+    t = torch.zeros(2, 64, 1, 16, dtype=torch.bfloat16)
+    t[0, 3] = 1.0  # one non-zero state in block 0
+    t[1, 63] = 2.0  # one non-zero state in block 1
+    total, nonzero = _page_zero_stats(t)
+    assert (total, nonzero) == (128, 2)
+
+
+def test_page_zero_stats_2d_and_1d_pools():
+    t2 = torch.zeros(4, 8)
+    t2[1] = 1.0
+    assert _page_zero_stats(t2) == (4, 1)
+    assert _page_zero_stats(torch.zeros(7)) == (1, 0)
+    assert _page_zero_stats(torch.ones(7)) == (1, 1)
+
+
+def test_page_zero_stats_uint8_pool():
+    t = torch.zeros(1, 32, 2, 8, dtype=torch.uint8)
+    t[0, 5, 0, 0] = 255
+    assert _page_zero_stats(t) == (32, 1)
+
+
+# ---- _pool_tokens_per_state ------------------------------------------------
+
+
+def _spec_runner(groups):
+    return SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=groups))
+
+
+class _Spec:
+    def __init__(self, *, tokens_per_state=None, block_size=0, num_states=0, layer_specs=None):
+        self.tokens_per_state = tokens_per_state
+        self.block_size = block_size
+        self.num_states = num_states
+        self.kv_cache_specs = layer_specs or {}
+
+
+class _Group:
+    def __init__(self, spec, layer_names=()):
+        self.kv_cache_spec = spec
+        self.layer_names = layer_names
+
+
+def test_pool_tokens_per_state_explicit_ratio():
+    # DeepSeek-V4 C128 …self_attn.attn style spec.
+    runner = _spec_runner([_Group(_Spec(tokens_per_state=128, block_size=8192, num_states=64))])
+    assert _pool_tokens_per_state(runner, 0) == 128
+
+
+def test_pool_tokens_per_state_derived_from_block_geometry():
+    # Spec without tokens_per_state: block_size tokens / num_states rows.
+    runner = _spec_runner([_Group(_Spec(block_size=64, num_states=64))])
+    assert _pool_tokens_per_state(runner, 0) == 1
+
+
+def test_pool_tokens_per_state_layer_override_and_missing():
+    layer_spec = _Spec(tokens_per_state=128, block_size=8192, num_states=64)
+    base = _Spec(tokens_per_state=4, layer_specs={"a.attn": layer_spec})
+    runner = _spec_runner([_Group(base, layer_names=("a.attn",))])
+    assert _pool_tokens_per_state(runner, 0, "a.attn") == 128
+    # Missing group index / spec stays unknown (never "written").
+    assert _pool_tokens_per_state(runner, 7) is None
+    empty = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=[]))
+    assert _pool_tokens_per_state(empty, 0) is None
+
+
+# ---- iter_request_snapshots payload fields ---------------------------------
+
+
+def _fake_runner():
+    runner = MagicMock()
+    for attr in ("dp_rank", "tp_rank", "pp_rank", "pcp_rank", "dcp_rank"):
+        setattr(runner, attr, 0)
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    return runner
+
+
+def _pool_tensor(nonzero_states: int) -> torch.Tensor:
+    t = torch.zeros(8, 64, 1, 16, dtype=torch.bfloat16)
+    for i in range(nonzero_states):
+        t[1, i] = 1.0  # block 1 is the one the dump slices
+    return t
+
+
+@pytest.mark.parametrize(
+    "num_tokens,expected_states",
+    [
+        (70, 0),  # #24607 case: <128 tokens → no complete state yet
+        (128, 1),
+        (700, 5),
+    ],
+)
+def test_iter_request_snapshots_records_write_plan(num_tokens, expected_states):
+    reader = KvCacheReader(_fake_runner())
+    tensor = _pool_tensor(nonzero_states=max(expected_states, 1))
+    rows = [[1]]
+    yielded = [
+        ("static_forward_context", "model.layers.11.self_attn.attn", tensor, 1, [1], False),
+    ]
+    with (
+        patch.object(KvCacheReader, "_request_tensors", return_value=iter(yielded)),
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._pool_tokens_per_state",
+            return_value=128,
+        ),
+    ):
+        snaps = list(
+            reader.iter_request_snapshots(
+                req_id="cmpl-x",
+                manager_block_ids_by_group=rows,
+                out_dir=Path("/tmp/ut-dump-write-plan"),
+                request_num_tokens=num_tokens,
+            )
+        )
+    assert len(snaps) == 1
+    payload = snaps[0].payload
+    assert payload["write_plan"]["tokens_per_state"] == 128
+    assert payload["write_plan"]["request_num_tokens"] == num_tokens
+    assert payload["write_plan"]["expected_written_states"] == expected_states
+    assert payload["write_plan"]["states_dumped"] == 64
+    assert payload["content_check"]["pages_total"] == 64
+    assert payload["content_check"]["pages_nonzero"] == max(expected_states, 1)
+
+
+def test_iter_request_snapshots_write_plan_unknown_without_token_count():
+    reader = KvCacheReader(_fake_runner())
+    tensor = _pool_tensor(nonzero_states=1)
+    yielded = [
+        ("static_forward_context", "model.layers.11.self_attn.attn", tensor, 1, [1], False),
+    ]
+    with (
+        patch.object(KvCacheReader, "_request_tensors", return_value=iter(yielded)),
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._pool_tokens_per_state",
+            return_value=128,
+        ),
+    ):
+        snaps = list(
+            reader.iter_request_snapshots(
+                req_id="cmpl-x",
+                manager_block_ids_by_group=[[1]],
+                out_dir=Path("/tmp/ut-dump-write-plan"),
+            )
+        )
+    plan = snaps[0].payload["write_plan"]
+    assert plan["request_num_tokens"] is None
+    assert plan["expected_written_states"] is None
+    # Content check is still recorded so consumers can fall back to it.
+    assert snaps[0].payload["content_check"]["pages_nonzero"] == 1
+
+
+# ---- RequestGuardStore.request_token_count ---------------------------------
+
+
+def test_request_token_count_tracks_prompt_and_output():
+    store = RequestGuardStore()
+    try:
+        store.set_prompt_token_ids("cmpl-a", list(range(62)))
+        assert store.request_token_count("cmpl-a") == 62
+        store.append_output_ids("cmpl-a", [1, 2, 3])
+        assert store.request_token_count("cmpl-a") == 65
+        assert store.request_token_count("cmpl-missing") is None
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_request_token_count_none_without_prompt_cache():
+    store = RequestGuardStore()
+    try:
+        # Row exists (output tracked) but prompt never cached → unknown.
+        store.append_output_ids("cmpl-b", [1])
+        assert store.request_token_count("cmpl-b") is None
+    finally:
+        RequestGuardStore.reset_for_tests()
