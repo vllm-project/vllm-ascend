@@ -24,44 +24,53 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.worker.gpu import spec_decode as upstream_spec_decode
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
 _NGRAM_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
+_UPSTREAM_PACKAGE = "vllm.v1.worker.gpu.spec_decode"
+_ASCEND_PACKAGE = "vllm_ascend.worker.v2.spec_decode"
 
+_NPU_SPECULATORS: dict[str, str] = {
+    f"{_UPSTREAM_PACKAGE}.dspark.speculator.DSparkSpeculator": (
+        f"{_ASCEND_PACKAGE}.dspark.speculator.AscendDSparkSpeculator"
+    ),
+    f"{_UPSTREAM_PACKAGE}.lilicorr.speculator.LiLiCorrSpeculator": (
+        f"{_ASCEND_PACKAGE}.lilicorr.speculator.AscendLiLiCorrSpeculator"
+    ),
+    f"{_UPSTREAM_PACKAGE}.dflash2.speculator.DFlash2Speculator": (
+        f"{_ASCEND_PACKAGE}.dflash2.speculator.AscendDFlash2Speculator"
+    ),
+    f"{_UPSTREAM_PACKAGE}.dflash.speculator.DFlashSpeculator": (
+        f"{_ASCEND_PACKAGE}.dflash.speculator.AscendDFlashSpeculator"
+    ),
+    f"{_UPSTREAM_PACKAGE}.gemma4.speculator.Gemma4Speculator": (
+        f"{_ASCEND_PACKAGE}.gemma4.speculator.AscendGemma4Speculator"
+    ),
+    f"{_UPSTREAM_PACKAGE}.multi_module_mtp.speculator.MultiModuleMTPSpeculator": (
+        f"{_ASCEND_PACKAGE}.multi_module_mtp.speculator.AscendMultiModuleMTPSpeculator"
+    ),
+    f"{_UPSTREAM_PACKAGE}.mtp.speculator.MTPSpeculator": f"{_ASCEND_PACKAGE}.mtp.speculator.AscendMTPSpeculator",
+    f"{_UPSTREAM_PACKAGE}.eagle.speculator.EagleSpeculator": (
+        f"{_ASCEND_PACKAGE}.eagle.speculator.AscendEagleSpeculator"
+    ),
+    f"{_UPSTREAM_PACKAGE}.standalone_ar.speculator.StandaloneARSpeculator": (
+        f"{_ASCEND_PACKAGE}.standalone_ar.speculator.AscendStandaloneARSpeculator"
+    ),
+}
+_SHARED_SPECULATORS = frozenset(
+    (
+        _NGRAM_SPECULATOR_QUALNAME,
+        f"{_UPSTREAM_PACKAGE}.extract_hidden_states.ExtractHiddenStatesSpeculator",
+    )
+)
+# Mutable mapping so platform patches (e.g. 310P MTP) can override a specific
+# entry without adding hardware-specific branches here.
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
-    _NGRAM_SPECULATOR_QUALNAME: _NGRAM_SPECULATOR_QUALNAME,
-    "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator": (
-        "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.dspark.speculator.DSparkSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.dspark.speculator.AscendDSparkSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator.AscendLiLiCorrSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator": (
-        "vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.gemma4.speculator.Gemma4Speculator": (
-        "vllm_ascend.worker.v2.spec_decode.gemma4.speculator.AscendGemma4Speculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator.MultiModuleMTPSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator.AscendMultiModuleMTPSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.mtp.speculator.MTPSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.mtp.speculator.AscendMTPSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.eagle.speculator.EagleSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.eagle.speculator.AscendEagleSpeculator"
-    ),
-    "vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator.StandaloneARSpeculator": (
-        "vllm_ascend.worker.v2.spec_decode.standalone_ar.speculator.AscendStandaloneARSpeculator"
-    ),
+    **{qualname: qualname for qualname in _SHARED_SPECULATORS},
+    **_NPU_SPECULATORS,
 }
 
 
@@ -94,24 +103,21 @@ def init_speculator(
             return factory(vllm_config, device, req_states)
         return factory(vllm_config, device)
 
+    if qualname.startswith(f"{_UPSTREAM_PACKAGE}.") and qualname not in _SHARED_SPECULATORS:
+        raise NotImplementedError(f"No Ascend adapter for speculator_class '{qualname}'.")
+
+    # Delegate out-of-tree custom speculators to upstream init_speculator so
+    # constructor signature validation and BaseSpeculator checks stay unified.
     custom_method = getattr(speculative_config, "custom_method", None)
-    if custom_method is not None:
+    if req_states is None and custom_method is not None:
         from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
-        speculator_cls = resolve_obj_by_qualname(qualname)
-        if not (isinstance(speculator_cls, type) and issubclass(speculator_cls, BaseSpeculator)):
-            raise TypeError(
-                f"speculator_class '{qualname}' of {type(speculator_config).__name__} "
-                f"must be a subclass of {BaseSpeculator.__module__}."
-                f"{BaseSpeculator.__qualname__}."
-            )
-        factory = cast(Callable[..., Any], speculator_cls)
-        if "req_states" in inspect.signature(factory).parameters:
-            if req_states is None:
-                raise ValueError(f"MRV2 {custom_method} speculative decoding requires request states")
-            return factory(vllm_config, device, req_states=req_states)
-        return factory(vllm_config, device)
+        speculator_cls = upstream_spec_decode.resolve_obj_by_qualname(qualname)
+        if (
+            isinstance(speculator_cls, type)
+            and issubclass(speculator_cls, BaseSpeculator)
+            and "req_states" in inspect.signature(speculator_cls).parameters
+        ):
+            raise ValueError(f"MRV2 {custom_method} speculative decoding requires request states")
 
-    raise NotImplementedError(
-        f"Speculator class '{qualname}' (method='{speculative_config.method}') is not supported on Ascend MRV2 yet."
-    )
+    return upstream_spec_decode.init_speculator(vllm_config, device, req_states)  # type: ignore[arg-type]
