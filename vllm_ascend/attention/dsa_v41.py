@@ -758,9 +758,9 @@ class AscendDSAV41Impl:
             if prepared_indexer.dense_mqa_inputs is not None:
                 sf, weights = prepared_indexer.dense_mqa_inputs
             if self.role.compress_ratio == 1:
-                from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c1_indexer import select_c1
+                from vllm_ascend.models.deepseek_v41.mixed_quant_attention import select_c1_mqa
 
-                selected = select_c1(
+                selected = select_c1_mqa(
                     source_cache,
                     self.index_k_source_prefix,
                     self.role.layer_idx,
@@ -777,9 +777,9 @@ class AscendDSAV41Impl:
                     plan=plan,
                 )
             else:
-                from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import page_view, select
+                from vllm_ascend.models.deepseek_v41.mixed_quant_attention import page_view, select_c2_mqa
 
-                selected = select(
+                selected = select_c2_mqa(
                     page_view(source_cache),
                     query,
                     sf,
@@ -1865,7 +1865,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         if id(attn_metadata) in prepared_metadata_ids:
             return
         prepared_metadata_ids.add(id(attn_metadata))
-        from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import prepare_mqa_sources
+        from vllm_ascend.models.deepseek_v41.mixed_quant_attention import prepare_mqa_sources
 
         config = self.vllm_config.model_config.hf_text_config
         # Separate from the legacy QLI event on the same INDEXER stream.
