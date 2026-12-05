@@ -874,7 +874,7 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
 
     def process_weights_after_loading(self, layer):
         if getattr(layer, "_flashmla_fused_wo", False):
-            from vllm_ascend.attention.deepgemm_wo_projection import prepare_wo_weight
+            from vllm_ascend.attention.dsa_v41_flashmla import prepare_wo_weight
 
             block_size = self.group_size if self.quant_method == ASCEND_QUANTIZATION_METHOD else self.block_size
             prepare_wo_weight(layer, block_size)

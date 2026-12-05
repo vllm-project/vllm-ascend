@@ -6,6 +6,7 @@ import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -16,7 +17,8 @@ from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
+@pytest.mark.parametrize(("flashmla", "pd_recompute"), [(False, True), (True, False), (True, True)])
+def test_kernel_warmup_order(enforce_eager, flashmla, pd_recompute):
     from vllm_ascend.worker.worker import NPUWorker
 
     events: list[tuple[str] | tuple[str, int]] = []
@@ -26,8 +28,13 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         get_compile_ranges=lambda: [],
         compilation_time=0.0,
     )
+    backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
     worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(compilation_config=compilation_config),
+        vllm_config=SimpleNamespace(
+            compilation_config=compilation_config,
+            attention_config=SimpleNamespace(backend=backend),
+        ),
+        device=torch.device("meta"),
         model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
         model_runner=SimpleNamespace(
@@ -36,6 +43,11 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         ),
     )
     with (
+        patch("vllm_ascend.worker.worker.is_pd_decode_recompute_scheduler_enabled", return_value=pd_recompute),
+        patch(
+            "vllm_ascend.attention.dsa_v41_flashmla.warmup_wo",
+            side_effect=lambda device: events.append(("wo_cache",)),
+        ) as warmup_wo,
         patch(
             "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",
             side_effect=lambda worker: events.append(("kernels",)),
@@ -47,6 +59,11 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         profile.return_value.supports.return_value = False
         NPUWorker.compile_or_warm_up_model(worker)
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
+    if flashmla and pd_recompute:
+        warmup_wo.assert_called_once_with(worker.device)
+        expected.insert(0, ("wo_cache",))
+    else:
+        warmup_wo.assert_not_called()
     if not enforce_eager:
         expected.append(("capture",))
     assert events == expected

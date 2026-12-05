@@ -2,25 +2,110 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the complete native FlashMLA attention forward for Ascend 950."""
 
+from functools import cache
+from time import perf_counter
 from typing import NamedTuple
 
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.deepgemm_wo_projection import project_wo
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.input_projections import (
+    MX_GROUP_SIZE,
+    WO_MAX_ROWS,
+    load_deepgemm,
+    scan_projection_kernels,
+)
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
+
+_WO_CUBE_CORES = 32
+_WO_GROUPS = 8
+_WO_GROUP_IN = 4096
+_WO_GROUP_OUT = 1024
+_WO_HIDDEN = 5120
+_WO_MID = _WO_GROUPS * _WO_GROUP_OUT
+
+
+@cache
+def warmup_wo(device: torch.device) -> None:
+    """Populate missing fused Decode kernels before dummy runs and graph capture."""
+    dg = load_deepgemm()
+    with torch.npu.device(device):
+        if dg._C.get_num_sms() != _WO_CUBE_CORES:
+            raise RuntimeError("FlashMLA fused Wo on PD Decode requires 32 Cube cores")
+    started = perf_counter()
+    try:
+        scan_projection_kernels(dg, device, cache_only=False, c2_rows=0, qkv_rows=0, wo=True)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            "FlashMLA fused Wo warmup failed. Make the matching CANN compiler and a writable "
+            "DeepGEMM cache available, or install a wheel with precompiled FlashMLA projections."
+        ) from exc
+    logger.info("FlashMLA fused Wo warmup on %s took %.2fs", device, perf_counter() - started)
+
+
+def prepare_wo_weight(layer, block_size: int) -> None:
+    """Keep the checkpoint's FP8 storage and install its packed DeepGEMM scale."""
+    weight, scale = layer.weight.detach(), layer.weight_scale.detach()
+    if scale.dtype == torch.int16:
+        # Postprocessing can be called on a layer that is already prepared.
+        return
+    is_wo_a = layer.prefix.endswith(".wo_a")
+    rows, cols = (_WO_MID, _WO_GROUP_IN) if is_wo_a else (_WO_HIDDEN, _WO_MID)
+    if (
+        weight.shape != (rows, cols)
+        or weight.dtype != torch.float8_e4m3fn
+        or not weight.is_contiguous()
+        or block_size <= 0
+        or block_size % MX_GROUP_SIZE
+        or layer.bias is not None
+    ):
+        raise ValueError(f"Unsupported FlashMLA fused Wo checkpoint layout for {layer.prefix}")
+    block_scale_shape = (rows // block_size, cols // block_size)
+    row_scale_shape = (rows, cols // MX_GROUP_SIZE)
+    if scale.shape != block_scale_shape and (block_size != MX_GROUP_SIZE or scale.shape != row_scale_shape):
+        raise ValueError(f"Unsupported FlashMLA fused Wo checkpoint scale shape for {layer.prefix}")
+    if scale.dtype == torch.float8_e8m0fnu:
+        scale = scale.view(torch.uint8)
+    elif scale.dtype == torch.float32:
+        scale = ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
+    elif scale.dtype != torch.uint8:
+        raise ValueError(f"Unsupported FlashMLA fused Wo scale dtype for {layer.prefix}: {scale.dtype}")
+
+    if scale.shape == block_scale_shape:
+        scale = scale.repeat_interleave(block_size, dim=0).repeat_interleave(block_size // MX_GROUP_SIZE, dim=1)
+    if is_wo_a:
+        weight = weight.view(_WO_GROUPS, _WO_GROUP_OUT, _WO_GROUP_IN)
+        scale = scale.reshape(_WO_GROUPS, _WO_GROUP_OUT, cols // MX_GROUP_SIZE)
+    scale = scale.contiguous().view(torch.int16).transpose(-1, -2).contiguous().transpose(-1, -2)
+    layer.weight.data = weight
+    layer.weight_scale.data = scale
+
+
+def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
+    project = load_deepgemm().experimental.v41f_wv_o_proj
+    wa = (projector.wo_a.weight, projector.wo_a.weight_scale)
+    wb = (projector.wo_b.weight, projector.wo_b.weight_scale)
+    rows = values.shape[0]
+    if rows <= WO_MAX_ROWS:
+        project((values, scale), wa, wb, out)
+        return
+    for start in range(0, rows, WO_MAX_ROWS):
+        stop = start + WO_MAX_ROWS
+        # Preserve the parent's scale pitch in the chunk views.
+        project((values[start:stop], scale[start:stop]), wa, wb, out[start:stop])
 
 
 class FlashMLAPrefillWorkspace(NamedTuple):

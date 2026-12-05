@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_ascend.attention import deepgemm_wo_projection as wo
+from vllm_ascend.attention import dsa_v41_flashmla as wo
 from vllm_ascend.models.deepseek_v41.input_projections import scan_projection_kernels
 
 
@@ -46,17 +46,19 @@ def test_wo_build_and_lookup_use_the_same_single_tile_keys(monkeypatch):
         ("wo_b", 5120, 8192, (5120, 8192), (1, 5120)),
     ],
 )
-def test_fused_wo_keeps_one_weight_storage(name, rows, cols, shape, scale_stride):
+@pytest.mark.parametrize(("block_size", "rowwise"), [(128, False), (32, False), (32, True)])
+def test_fused_wo_keeps_one_weight_storage(name, rows, cols, shape, scale_stride, block_size, rowwise):
+    scale_rows = rows if rowwise else rows // block_size
     layer = SimpleNamespace(
         prefix=f"layer.{name}",
         bias=None,
         weight=nn.Parameter(torch.empty((rows, cols), dtype=torch.float8_e4m3fn), requires_grad=False),
-        weight_scale=nn.Parameter(torch.full((rows // 128, cols // 128), 2.0), requires_grad=False),
+        weight_scale=nn.Parameter(torch.full((scale_rows, cols // block_size), 2.0), requires_grad=False),
     )
     weight_ptr = layer.weight.data_ptr()
-    wo.prepare_wo_weight(layer, 128)
+    wo.prepare_wo_weight(layer, block_size)
     scale_ptr = layer.weight_scale.data_ptr()
-    wo.prepare_wo_weight(layer, 128)
+    wo.prepare_wo_weight(layer, block_size)
 
     assert layer.weight.shape == shape
     assert layer.weight.data_ptr() == weight_ptr
@@ -92,21 +94,35 @@ def test_fused_wo_decode_chunks_stay_within_precompiled_rows(monkeypatch, rows, 
 
 
 @pytest.mark.parametrize("cores", [24, 32])
-def test_fused_wo_cache_failure_stops_startup(monkeypatch, cores):
-    class ProjectionCacheMiss(RuntimeError):
-        pass
-
+def test_fused_wo_warmup_failure_stops_startup(monkeypatch, cores):
     device = torch.device("meta")
-    native = SimpleNamespace(get_num_sms=lambda: cores, ProjectionCacheMiss=ProjectionCacheMiss)
+    native = SimpleNamespace(get_num_sms=lambda: cores)
     monkeypatch.setattr(wo, "load_deepgemm", lambda: SimpleNamespace(_C=native))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext()), raising=False)
-    scan = Mock(side_effect=ProjectionCacheMiss("missing kernel"))
+    scan = Mock(side_effect=RuntimeError("compiler failed"))
     monkeypatch.setattr(wo, "scan_projection_kernels", scan)
 
-    with pytest.raises(RuntimeError, match="32 Cube cores" if cores == 24 else "matching cache"):
-        wo._require_wo_cache(device)
+    with pytest.raises(RuntimeError, match="32 Cube cores" if cores == 24 else "warmup failed"):
+        wo.warmup_wo(device)
 
     if cores == 32:
-        scan.assert_called_once_with(wo.load_deepgemm(), device, cache_only=True, c2_rows=0, qkv_rows=0, wo=True)
+        scan.assert_called_once_with(wo.load_deepgemm(), device, cache_only=False, c2_rows=0, qkv_rows=0, wo=True)
     else:
         scan.assert_not_called()
+
+
+def test_fused_wo_warmup_scans_once_per_device(monkeypatch):
+    dg = Mock()
+    dg._C.get_num_sms.return_value = 32
+    monkeypatch.setattr(wo, "load_deepgemm", lambda: dg)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext()), raising=False)
+    scan = Mock()
+    monkeypatch.setattr(wo, "scan_projection_kernels", scan)
+    device = torch.device("meta:0")
+    wo.warmup_wo.cache_clear()
+    try:
+        wo.warmup_wo(device)
+        wo.warmup_wo(device)
+        scan.assert_called_once_with(dg, device, cache_only=False, c2_rows=0, qkv_rows=0, wo=True)
+    finally:
+        wo.warmup_wo.cache_clear()

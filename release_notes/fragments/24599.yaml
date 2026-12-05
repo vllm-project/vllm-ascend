@@ -10,5 +10,5 @@ entries:
   - category: performance
     text: >-
       The FlashMLA backend uses precompiled Q-A/SWA KV and C2 score/KV projections on Ascend 950. PD Decode
-      workers with recompute scheduling enabled use precompiled fused WoA/WoB and keep one Wo weight layout.
-      Prefill uses the standard two-stage output projection.
+      workers with recompute scheduling enabled use fused WoA/WoB, compile missing Wo kernels during warmup,
+      and keep one Wo weight layout. Prefill uses the standard two-stage output projection.
