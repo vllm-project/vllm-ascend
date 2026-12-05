@@ -37,12 +37,17 @@ constexpr uint64_t resolver_hash_capacity(uint64_t hot, uint64_t union_rows, uin
     return hash_size < max_hash_size ? hash_size : max_hash_size;
 }
 
-// arch22 kernels use TPipe buffers without the SIMT DCache reservation.
-// Leave 16 KiB outside the resolver allocation.
+// arch22 kernels use scalar/vector UB storage without the SIMT DCache
+// reservation; the runtime reserve is 16 KiB. Hot tags are streamed from GM
+// into a 1-bit hit bitmap instead of keeping a full hot-tag row resident in UB,
+// and hash values plus the LRU permutation store int16 slot IDs. Keeping 10
+// tiles of vector scratch above the permutation preserves vectorized union,
+// and emit while fitting MTP7+ (hot >= 16384) inside 176 KiB UB.
 inline constexpr uint64_t kResolverArch22ReserveBytes = 16 * 1024;
 inline constexpr uint64_t kResolverArch22Tile = 256;
-inline constexpr uint64_t kResolverArch22EmitTiles = 6;
-inline constexpr uint64_t kResolverArch22MaxResidentColumns = 1024;
+inline constexpr uint64_t kResolverArch22MinResidentHot = 3072;
+inline constexpr uint64_t kResolverArch22MaxResidentColumns = 2048;
+inline constexpr uint64_t kResolverArch22OrderScratchWords = 10 * kResolverArch22Tile;
 
 inline constexpr uint64_t resolver_arch22_ub_budget(uint64_t platform_ub_bytes) {
     return platform_ub_bytes > kResolverArch22ReserveBytes ?
@@ -59,22 +64,33 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_align(uint64_t bytes) {
     return (bytes + 31) / 32 * 32;
 }
 
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_perm_words(uint64_t hot) {
+    return (hot + 15) / 16 * 8;
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_words(uint64_t hot) {
+    return resolver_arch22_perm_words(hot) + kResolverArch22OrderScratchWords;
+}
+
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_bytes(uint64_t hot) {
-    // The int16 LRU permutation stays live through emit. Reserve up to six
-    // int32 tiles and one bit mask above it, capped at the old int32 layout
-    // so geometry using the small-Hot fallback keeps its original limits.
-    const uint64_t full = resolver_arch22_align(hot * sizeof(int32_t));
-    const uint64_t emit = kResolverArch22EmitTiles * kResolverArch22Tile * sizeof(int32_t) +
-                          kResolverArch22Tile / 8;
-    const uint64_t packed = resolver_arch22_align(hot * sizeof(int16_t)) + emit;
-    return packed < full ? packed : full;
+    return resolver_arch22_order_words(hot) * sizeof(int32_t);
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_values_bytes(uint64_t hot, uint64_t hash_size) {
+    const uint64_t resident_cols = hash_size < kResolverArch22MaxResidentColumns
+        ? hash_size : kResolverArch22MaxResidentColumns;
+    const uint64_t slots_bytes = hash_size * sizeof(int16_t);
+    const uint64_t resident_bytes = hot >= kResolverArch22MinResidentHot
+        ? resident_cols * sizeof(int32_t) : 0;
+    return resolver_arch22_align(slots_bytes > resident_bytes ? slots_bytes : resident_bytes);
 }
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size) {
     return resolver_arch22_align(hash_size * sizeof(int32_t)) +
-           resolver_arch22_align(hash_size * sizeof(int16_t)) +
-           resolver_arch22_align(hot * sizeof(int32_t)) + resolver_arch22_order_bytes(hot) +
-           2 * kResolverArch22Tile * sizeof(int32_t) + kResolverDescriptorBytes;
+           resolver_arch22_values_bytes(hot, hash_size) +
+           resolver_arch22_order_bytes(hot) +
+           2 * kResolverArch22Tile * sizeof(int32_t) +
+           kResolverDescriptorBytes;
 }
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows, uint64_t ub_budget) {

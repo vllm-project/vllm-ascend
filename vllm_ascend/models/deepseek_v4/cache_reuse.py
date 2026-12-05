@@ -14,7 +14,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 
 DEEPSEEK_V4_CACHE_REUSE_POLICY = CacheReusePolicy(
     spec_reuse_rules=MappingProxyType({AscendMLAAttentionSpec: True, AscendSlidingWindowMLASpec: True}),
-    supported_backends=("memcache",),
+    supported_backends=("memcache", "mooncake"),
 )
 
 
