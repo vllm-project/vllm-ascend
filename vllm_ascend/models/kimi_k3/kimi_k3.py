@@ -1043,7 +1043,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             return False
 
         original_op = getattr(o_proj, "custom_op", None)
-        localtp = isinstance(original_op, OProjRowParallelOp) and original_op.requires_input_exchange
+        localtp = getattr(original_op, "requires_input_exchange", False)
         if localtp:
             group = original_op.comm_group
         else:
