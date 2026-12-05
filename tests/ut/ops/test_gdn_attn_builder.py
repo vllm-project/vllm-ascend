@@ -31,7 +31,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBuilder,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.core.kv_cache_compat import HAS_DETACHED_MAMBA_CHECKPOINTS, LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
@@ -1316,7 +1316,10 @@ def test_host_builder_materializes_device_chunks_for_checkpoint_enabled_prefill(
     )
     builder._ascend_gdn_checkpoints = True
     checkpoint = (
-        SimpleNamespace(checkpoint_offsets=torch.tensor([64]), state_indices=torch.tensor([NULL_BLOCK_ID]))
+        SimpleNamespace(
+            checkpoint_offsets=torch.tensor([0 if HAS_DETACHED_MAMBA_CHECKPOINTS else 64]),
+            state_indices=torch.tensor([NULL_BLOCK_ID]),
+        )
         if creates_checkpoint
         else None
     )
@@ -1351,6 +1354,8 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
             spec=AscendGatedDeltaNetAttention,
             _ascend_internal_checkpoint_enabled=True,
             get_kv_cache_checkpoint_alignment=lambda _: 16,
+            get_cache_checkpoint_alignment=lambda: 16,
+            requires_grid_checkpoint_alignment=False,
         )
         for name in ("g0", "g1")
     }
@@ -1367,7 +1372,13 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
+        if HAS_DETACHED_MAMBA_CHECKPOINTS:
+            common.mamba_prefill_checkpoints = {0: (128, page)} if page else None
         checkpoint = builder.build(0, common).checkpoint
+        if HAS_DETACHED_MAMBA_CHECKPOINTS and not page:
+            assert checkpoint is None
+            offsets.append(0)
+            continue
         assert checkpoint.state_indices.tolist() == [page]
         offsets.extend(checkpoint.checkpoint_offsets.tolist())
     assert offsets == [0, 128]

@@ -51,6 +51,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_native_checkpoint import run_native_checkpoint_prefill
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
     fused_gdn_prepare,
@@ -1105,7 +1106,44 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             # Keep the same numerical recurrence on cold requests and
             # cache-hit tails, even when the tail creates no new checkpoint.
-            if use_checkpoint_prefill:
+            native_checkpoint = (
+                use_checkpoint_prefill
+                and query_non_spec.dtype == torch.bfloat16
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+                and get_pcp_group().world_size == 1
+                and _get_fla_gdn_prefill_op() is not None
+                and (
+                    attn_metadata.checkpoint is None
+                    or (
+                        attn_metadata.checkpoint.query_lens is not None and attn_metadata.checkpoint.offsets is not None
+                    )
+                )
+            )
+            if native_checkpoint:
+                initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
+                raw_beta = b.unsqueeze(0)
+                if has_spec_decode:
+                    raw_beta = raw_beta.index_select(1, non_spec_token_indx)
+                if split_non_spec:
+                    raw_beta = raw_beta[:, num_decode_tokens:]
+                core_attn_out_non_spec, last_recurrent_state = run_native_checkpoint_prefill(
+                    self,
+                    attn_metadata,
+                    raw_prefill_qkv,
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    raw_beta,
+                    initial_state,
+                    key_non_spec.shape[-1] ** -0.5,
+                    _get_fla_gdn_prefill_op(),
+                    DeviceOperator,
+                )
+                scatter_ssm_states_(
+                    ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype).contiguous()
+                )
+            elif use_checkpoint_prefill:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,

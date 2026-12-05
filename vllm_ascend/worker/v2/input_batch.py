@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 
 import numpy as np
@@ -23,6 +24,7 @@ import torch
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.core.kv_cache_compat import HAS_DETACHED_MAMBA_CHECKPOINTS
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 
 
@@ -66,6 +68,25 @@ class AscendInputBuffers(InputBuffers):
         self.dummy_num_tokens: int | None = None
 
 
+if HAS_DETACHED_MAMBA_CHECKPOINTS:
+    from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
+else:
+
+    def align_mamba_prefill_checkpoints(
+        checkpoints: Mapping[int, Mapping[str, tuple[int, int]]] | None,
+        req_ids: Sequence[str],
+    ) -> dict[int, dict[int, tuple[int, int]]] | None:
+        if not checkpoints:
+            return None
+        rows = {req_id: row for row, req_id in enumerate(req_ids)}
+        aligned = {}
+        for group_id, group in checkpoints.items():
+            by_row = {rows[req_id]: value for req_id, value in group.items() if req_id in rows}
+            if by_row:
+                aligned[group_id] = by_row
+        return aligned or None
+
+
 @dataclass
 class AscendInputBatch(InputBatch):
     """Input batch for Ascend NPUs."""
@@ -78,6 +99,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
     @classmethod
     def make_dummy(

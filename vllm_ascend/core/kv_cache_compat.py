@@ -11,8 +11,12 @@ from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING
 
 from vllm.v1 import kv_cache_interface as kvi
+from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_ascend.utils import vllm_version_is
+
+HAS_DETACHED_MAMBA_CHECKPOINTS = "mamba_prefill_checkpoints" in SchedulerOutput.__dataclass_fields__
+
 
 if not TYPE_CHECKING and vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec as ChunkedLocalAttentionSpec

@@ -439,6 +439,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -529,6 +530,7 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    bound_checkpoint_groups: set[int] = set()
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -544,6 +546,8 @@ def build_attn_metadata(
             if model_specific_attn_metadata is not None
             else {}
         )
+        if mamba_prefill_checkpoints and i in mamba_prefill_checkpoints:
+            common_attn_metadata_extra_kwargs["mamba_prefill_checkpoints"] = mamba_prefill_checkpoints[i]
         v41_prefill_override = "is_prefilling" in common_attn_metadata_extra_kwargs
         common_is_prefilling = common_attn_metadata_extra_kwargs.pop(
             "is_prefilling",
@@ -674,6 +678,8 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                        if mamba_prefill_checkpoints and i in mamba_prefill_checkpoints:
+                            bound_checkpoint_groups.add(i)
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,
@@ -685,6 +691,8 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+    if mamba_prefill_checkpoints and bound_checkpoint_groups != mamba_prefill_checkpoints.keys():
+        raise RuntimeError("GDN checkpoint pages were not consumed by every target group")
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
