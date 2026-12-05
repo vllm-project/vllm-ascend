@@ -239,14 +239,20 @@ def _pool_kernel(
     NO_PAD: tl.constexpr,
     HAS_PREV_ROWS: tl.constexpr,
     TOKEN_ALIGNED: tl.constexpr = False,
+    group_tasks_ptr=None,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
     if not TOKEN_ALIGNED:
         norm_w = tl.load(norm_w_ptr + offs_h).to(tl.float32)
     for task_id in range(pid, total_group_slots, tl.num_programs(0)):
-        batch = task_id // group_slots_per_batch
-        local_group = task_id - batch * group_slots_per_batch
+        if group_tasks_ptr is not None:
+            task = tl.load(group_tasks_ptr + task_id)
+            batch = task.to(tl.int32)
+            local_group = (task >> 32).to(tl.int32)
+        else:
+            batch = task_id // group_slots_per_batch
+            local_group = task_id - batch * group_slots_per_batch
         start_pos = tl.load(meta_ptr + batch)  # [0, num_batch)
         used_len = tl.load(meta_ptr + num_batch + batch)  # [num_batch, 2*num_batch)
         groups_in_batch = (start_pos + used_len) // RATIO - start_pos // RATIO
@@ -735,7 +741,7 @@ def write_pcp_ring_rows(
 
 
 def compressor_from_projected(
-    kv, scores, state_cache, metadata, out, *, max_query_len, num_cores, prev_rows, prev_row_indices
+    kv, scores, state_cache, metadata, out, *, max_query_len, num_cores, prev_rows, prev_row_indices, group_tasks=None
 ):
     """Pool C2 into token-aligned BF16 rows; PCP updates the ring after gathering.
 
@@ -745,6 +751,8 @@ def compressor_from_projected(
     have used length and block ID zero. No tensor contents are read by the host.
     With prev_rows, chunk predecessors come from the gather or the old ring,
     and the caller writes the global request tails after all local reads.
+    A compact task encodes the pair index in the high 32 bits and the local
+    segment index in the low 32 bits.
     """
     if kv.dtype != torch.float32 or scores.dtype != torch.float32 or state_cache.dtype != torch.float32:
         raise ValueError("Aurora projections and ring state must be FP32")
@@ -768,6 +776,10 @@ def compressor_from_projected(
         if prev_row_indices.dtype != torch.int64 or prev_row_indices.shape != (metadata.shape[1],):
             raise ValueError("Expected one INT64 predecessor index per local chunk")
         tensors.extend((prev_rows, prev_row_indices))
+    if group_tasks is not None:
+        if prev_rows is None or group_tasks.dtype != torch.int64 or group_tasks.ndim != 1 or group_tasks.numel() == 0:
+            raise ValueError("Expected nonempty INT64 tasks with gathered predecessor rows")
+        tensors.append(group_tasks)
     if not all(t.is_contiguous() for t in tensors):
         raise ValueError("Compressor requires contiguous projections, ring pages and controls")
     if not all(t.device == kv.device for t in tensors):
@@ -782,8 +794,9 @@ def compressor_from_projected(
         raise ValueError("Projected Triton compressor requires an NPU")
     groups = (max_query_len + 1) // 2
     writes = min(max_query_len, STATE_RING_ROWS)
+    total_groups = batches * groups if group_tasks is None else group_tasks.numel()
     # Same-stream launch order is required: residual reads precede ring writes.
-    _pool_kernel[(min(num_cores, batches * groups),)](
+    _pool_kernel[(min(num_cores, total_groups),)](
         out,
         kv,
         scores,
@@ -793,7 +806,7 @@ def compressor_from_projected(
         out,
         metadata,
         metadata[4],
-        batches * groups,
+        total_groups,
         groups,
         batches,
         num_cache_blocks=state_cache.shape[0],
@@ -807,6 +820,7 @@ def compressor_from_projected(
         NO_PAD=True,
         HAS_PREV_ROWS=prev_rows is not None,
         TOKEN_ALIGNED=True,
+        group_tasks_ptr=group_tasks,
     )
     if prev_rows is not None:
         return out

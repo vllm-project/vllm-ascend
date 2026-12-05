@@ -603,7 +603,12 @@ class TestPCPMetadata:
             batch.graph = True
             metadata = _build_planes(owners, batch)
             c2_metadata = metadata[PREFIXES["swa"]].c2_metadata
-            current = tuple(getattr(c2_metadata, name).data_ptr() for name in c2_metadata.__dataclass_fields__)
+            assert c2_metadata.group_tasks is None
+            current = tuple(
+                getattr(c2_metadata, field.name).data_ptr()
+                for field in fields(c2_metadata)
+                if field.name != "group_tasks"
+            )
             if addresses is None:
                 addresses = current
             assert current == addresses
