@@ -673,6 +673,16 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
     )
 
 
+def build_prefill_moe_graph_plan(config: Any, vllm_config: VllmConfig) -> tuple[tuple[int, ...], int]:
+    full = (
+        vllm_config.scheduler_config.max_num_batched_tokens // vllm_config.parallel_config.prefill_context_parallel_size
+    )
+    sizes: tuple[int, ...] = (full, config.sliding_window)
+    if sizes != (1024, 128):
+        sizes = ()
+    return sizes, max(config.kv_source_layer_ids)
+
+
 CANDIDATES = "pp_transport_v41_candidates"
 CANDIDATE_LENGTHS = "pp_transport_v41_candidate_lengths"
 TOPK = "pp_transport_v41_topk"
@@ -2161,6 +2171,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
+        vllm_config.model_config.prefill_moe_graph_plan = build_prefill_moe_graph_plan(config, vllm_config)
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config

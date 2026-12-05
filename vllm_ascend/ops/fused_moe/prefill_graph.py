@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Bounded, model-owned MoE graphs for eager PCP prefill."""
+
+from dataclasses import replace
+from typing import Any
+from weakref import WeakKeyDictionary
+
+import torch
+from vllm.logger import logger
+
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
+from vllm_ascend.quantization.quant_type import QuantType
+
+_GRAPHS: WeakKeyDictionary[Any, "PrefillMoEGraphs"] = WeakKeyDictionary()
+
+
+def graph_pool_slack(segments, device: int) -> int:
+    """Private-pool free blocks cannot serve ordinary eager allocations."""
+    return sum(
+        segment["total_size"] - segment["allocated_size"]
+        for segment in segments
+        if segment["device"] == device and tuple(segment["segment_pool_id"]) != (0, 0)
+    )
+
+
+def prefill_moe_graph_sizes(config) -> tuple[int, ...]:
+    parallel = config.parallel_config
+    plan = getattr(config.model_config, "prefill_moe_graph_plan", None)
+    if not (
+        config.model_config.enforce_eager
+        and plan is not None
+        and getattr(config.cache_config, "swa_bounded_replay", False)
+        and parallel.tensor_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 4
+        and parallel.data_parallel_size == 2
+        and not parallel.use_ubatching
+        and config.lora_config is None
+        and not parallel.enable_eplb
+        and not get_ascend_config().multistream_overlap_shared_expert
+        and get_current_hardware_profile().moe_comm_policy == MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
+    ):
+        return ()
+    return plan[0]
+
+
+def run_prefill_moe_graph(method, plan, layer, hidden_states, router_logits, input_ids):
+    if method is None:
+        return None
+    graphs = _GRAPHS.get(method)
+    if graphs is None:
+        graphs = PrefillMoEGraphs(plan)
+        _GRAPHS[method] = graphs
+    return graphs.run(layer, hidden_states, router_logits, input_ids)
+
+
+class PrefillMoEGraphs:
+    """Share scratch in serial layer order; copy outputs before pool reuse."""
+
+    def __init__(self, plan):
+        self.sizes, self.cut = plan
+        self.pool = torch.npu.graph_pool_handle()
+        self.buffers: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
+        self.graphs: dict[tuple[str, tuple[Any, ...]], tuple[Any, Any]] = {}
+
+    def run(self, layer, hidden_states, router_logits, input_ids):
+        stride = _EXTRA_CTX.max_tokens_across_dp
+        parts = layer.layer_name.rsplit(".layers.", 1)
+        if len(parts) != 2 or not parts[1].split(".", 1)[0].isdecimal():
+            return None
+        index = int(parts[1].split(".", 1)[0])
+        if (
+            stride != self.sizes[1 if index > self.cut else 0]
+            or _EXTRA_CTX.is_draft_model
+            or _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER
+            or layer.quant_type != QuantType.W4A8
+            or layer.router.eplb_state is not None
+        ):
+            return None
+        n = hidden_states.shape[0]
+        key = (stride, hidden_states.dtype, router_logits.dtype, input_ids.dtype if input_ids is not None else None)
+        graph_key = (layer.layer_name, key)
+        # Runtime misses must not allocate beyond the profiled memory budget.
+        if graph_key not in self.graphs and not _EXTRA_CTX.in_profile_run:
+            return None
+        if key not in self.buffers:
+            self.buffers[key] = (
+                hidden_states.new_empty((stride, hidden_states.shape[-1])),
+                router_logits.new_empty((stride, router_logits.shape[-1])),
+                input_ids.new_empty(stride) if input_ids is not None else None,
+            )
+        x, logits, ids = self.buffers[key]
+        if n < stride:
+            x[n:].zero_()
+            logits[n:].zero_()
+            if ids is not None:
+                ids[n:].zero_()
+        x[:n].copy_(hidden_states)
+        logits[:n].copy_(router_logits)
+        if ids is not None:
+            ids[:n].copy_(input_ids)
+        if graph_key not in self.graphs:
+            _EXTRA_CTX.in_profile_run = False
+            try:
+                layer._forward_impl_eager(hidden_states=x, router_logits=logits, input_ids=ids)
+                torch.npu.synchronize()
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, pool=self.pool):
+                    result = layer._forward_impl_eager(hidden_states=x, router_logits=logits, input_ids=ids)
+            finally:
+                _EXTRA_CTX.in_profile_run = True
+            self.graphs[graph_key] = (graph, result)
+            logger.info("Captured eager-prefill MoE subgraph: layer=%s tokens=%d", layer.layer_name, stride)
+        graph, result = self.graphs[graph_key]
+        graph.replay()
+        if isinstance(result, tuple):
+            return result[0][:n].clone(), replace(result[1])
+        return result[:n].clone()
