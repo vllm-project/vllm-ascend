@@ -1189,13 +1189,6 @@ class NPUWorker(GPUWorker):
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
 
-        # Dummy forwards can poison the reserved null page with NaNs. Paged
-        # sliding-window attention may still load its masked K/V tiles, so
-        # restore that page after all warmup and graph-capture writes.
-        kv_block_zeroer = getattr(self.model_runner, "kv_block_zeroer", None)
-        if kv_block_zeroer is not None:
-            kv_block_zeroer.zero_block_ids([0])
-
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
