@@ -160,6 +160,10 @@ TITLES = {
         "en": "Qwen3.8-Flash-Next",
         "zh": "Qwen3.8-Flash-Next",
     },
+    "tutorials/models/Qwen4-35B-A3B.md": {
+        "en": "Qwen4-35B-A3B (Experimental)",
+        "zh": "Qwen4-35B-A3B (实验性支持)",
+    },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",
         "zh": "Qwen3-Omni-30B-A3B-Thinking",
@@ -263,6 +267,10 @@ TITLES = {
     "user_guide/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
     "user_guide/release_notes.md": {"en": "Release Notes", "zh": "发布说明"},
     "user_guide/support_matrix/feature_matrix.md": {"en": "Feature Matrix", "zh": "特性矩阵"},
+    "user_guide/support_matrix/structured_decisions_models.md": {
+        "en": "Structured Decisions Models",
+        "zh": "结构化决策模型",
+    },
     "user_guide/support_matrix/supported_features.md": {"en": "Supported Features", "zh": "支持的特性"},
     "user_guide/support_matrix/supported_models.md": {"en": "Supported Models", "zh": "支持的模型"},
 }

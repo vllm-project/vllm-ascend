@@ -14,7 +14,7 @@ from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as utils
 def inputs():
     return dict(
         target_logits=torch.zeros(2, 3),
-        draft_logits=None,
+        draft_logits_cache=None,
         draft_sampled=torch.zeros(2, dtype=torch.int64),
         cu_num_logits=torch.tensor([0, 2], dtype=torch.int32),
         pos=torch.arange(2, dtype=torch.int32),
@@ -142,3 +142,35 @@ def test_disabled_entropy_preserves_upstream_block(monkeypatch, inputs, launches
     launches["_entropy_partials_kernel"].assert_not_called()
     assert launches["_probabilistic_rejection_kernel"].call_args.kwargs["USE_BLOCK_VERIFICATION"] is True
     assert launches["resample"].call_args.kwargs["use_block_verification"] is True
+
+
+# Upstream's draft slot name must bind keyword calls. The unpacking
+# block and the sharding guard below it split the slot's values into
+# four shapes: None, raw tensor, sharded cache, unsharded cache. The
+# three tests below cover the last three, in code order. None needs no
+# dedicated test: the fixture defaults to it, so every test above
+# already runs it.
+def test_raw_draft_tensor_flows_to_kernels(inputs, launches):
+    draft = torch.zeros(1, 1, 3)
+    inputs["draft_logits_cache"] = draft
+    utils.rejection_sample(**inputs, use_entropy_verify=False)
+    call = launches["_compute_block_stats_kernel"].call_args
+    assert call.args[12] is draft
+    assert call.args[15] is None
+    assert call.kwargs["HAS_DRAFT_LOGITS"] is True
+
+
+def test_sharded_draft_logits_cache_rejected_before_launch(inputs, launches):
+    inputs["draft_logits_cache"] = SimpleNamespace(values=torch.zeros(1, 1, 3), row_mapping=torch.zeros(1))
+    with pytest.raises(NotImplementedError, match="Batch-sharded"):
+        utils.rejection_sample(**inputs, use_entropy_verify=False)
+    launches["_compute_block_stats_kernel"].assert_not_called()
+
+
+def test_unsharded_draft_logits_cache_values_flow_to_kernels(inputs, launches):
+    draft = torch.zeros(1, 1, 3)
+    inputs["draft_logits_cache"] = SimpleNamespace(values=draft, row_mapping=None)
+    utils.rejection_sample(**inputs, use_entropy_verify=False)
+    call = launches["_compute_block_stats_kernel"].call_args
+    assert call.args[12] is draft
+    assert call.args[15] is None

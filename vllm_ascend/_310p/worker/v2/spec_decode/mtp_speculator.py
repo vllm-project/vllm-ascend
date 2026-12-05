@@ -32,7 +32,12 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 )
 
 from vllm_ascend._310p.ops.rotary_embedding import AscendRotaryEmbedding310
-from vllm_ascend._310p.worker.v2.spec_utils import set_draft_step_host
+from vllm_ascend._310p.worker.v2.spec_utils import (
+    get_async_mtp_commit,
+    prepare_decode_inputs_cpu,
+    set_async_mtp_commit,
+    set_draft_step_host,
+)
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory
 from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
@@ -245,8 +250,39 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                 self._update_decode_attn_metadata(attn_metadata, step, num_reqs)
         return attn_metadata
 
+    def _prepare_decode_inputs(
+        self,
+        input_batch: Any,
+        num_rejected: torch.Tensor,
+        num_reqs: int,
+        skip_attn: bool,
+        batch_desc: Any,
+    ) -> None:
+        """Override upstream Triton _prepare_decode_inputs_kernel for 310P."""
+        del skip_attn
+        prepare_decode_inputs_cpu(
+            self.draft_tokens[:num_reqs, 0],
+            input_batch.seq_lens,
+            num_rejected,
+            self.input_buffers,
+            self.sample_src_positions,
+            self.max_model_len,
+            self.max_num_reqs,
+            self.advance_draft_positions,
+        )
+        num_tokens_padded = getattr(batch_desc, "num_tokens", num_reqs) if batch_desc is not None else num_reqs
+        num_tokens_padded = min(num_tokens_padded, self.input_buffers.input_ids.shape[0])
+        if num_tokens_padded > num_reqs:
+            # FULL decode graphs embed padded rows as well. Clear them after the
+            # prefix copy so stale step-0 IDs (or 310P unaligned tail writes)
+            # are never embedded.
+            self.input_buffers.input_ids[num_reqs:num_tokens_padded].zero_()
+
     @torch.inference_mode()
     def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if get_async_mtp_commit() is not None:
+            # Async MTP step 0 prepares inputs on device; skip pre-step0 host D2H.
+            return super().propose(*args, **kwargs)
         num_rejected = kwargs.get("num_rejected")
         if num_rejected is None and len(args) >= 7:
             num_rejected = args[6]
@@ -304,6 +340,11 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         num_speculative_steps: int | None = None,
     ) -> None:
         """K>1 draft decode: per-step FULL replay or eager CPU slot mappings."""
+        commit = get_async_mtp_commit()
+        if commit is not None:
+            commit()
+            set_async_mtp_commit(None)
+
         assert seq_lens_cpu_upper_bound is not None
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
@@ -314,7 +355,11 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             seq_ub = seq_lens_cpu_upper_bound.clone()
             seq_ub[:num_reqs] = seq_ub[:num_reqs] - rejected[:num_reqs].to(seq_ub.dtype)
 
-        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
+        assert num_speculative_steps is not None
+        # The captured single-step decode graph writes only to draft_tokens[:, 1]
+        # and does not advance inputs between steps, so keep K>2 draft decode eager.
+        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL and num_speculative_steps <= 2
+        draft_cg_mode = CUDAGraphMode.FULL if use_full else CUDAGraphMode.NONE
         attn_metadata = None
         slot_mappings_by_layer = None
         # vLLM #60335 passes the per-batch step count on main.
@@ -333,7 +378,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                     num_tokens_padded=batch_desc.num_tokens,
                     seq_lens_cpu_upper_bound=seq_ub,
                     step=step,
-                    cg_mode=batch_desc.cg_mode,
+                    cg_mode=draft_cg_mode,
                 )
                 if attn_metadata is not None:
                     for meta in attn_metadata.values():
