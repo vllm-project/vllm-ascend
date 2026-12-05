@@ -48,6 +48,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.graph_guard import verify_python_only_ops_graph_safe
 
 # isort: off
 from vllm_ascend.utils import (
@@ -1808,6 +1809,10 @@ def _setup_compile_backend(
                 "vllm::step5_sparse_attention_forward",
             ]
         )
+        # Python-only custom ops captured into a piecewise graph are not
+        # dispatched during replay and their in-place outputs stay zero-filled
+        # (issue #23792); fail loud instead of silently producing wrong numbers.
+        verify_python_only_ops_graph_safe(compilation_config)
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.
