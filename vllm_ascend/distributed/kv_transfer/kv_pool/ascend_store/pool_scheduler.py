@@ -915,6 +915,18 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
                     self._failed_external_load_req_ids.add(request_id)
+        # The ordinary store fails a one-group load through the per-block
+        # channel instead. A key stays visible to lookup while its GET fails,
+        # and Core reschedules the request with zero computed tokens right
+        # after: offered the same hit again, it would reload and fail every
+        # step instead of recomputing.
+        invalid_block_ids = connector_output.invalid_block_ids
+        if invalid_block_ids:
+            for request_id in self._async_loading_req_ids:
+                request_and_blocks = self._unfinished_requests.get(request_id)
+                if request_and_blocks is not None and not request_and_blocks[0].is_finished():
+                    if any(block in invalid_block_ids for group in request_and_blocks[1] for block in group):
+                        self._failed_external_load_req_ids.add(request_id)
         super().update_connector_output(connector_output)
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:

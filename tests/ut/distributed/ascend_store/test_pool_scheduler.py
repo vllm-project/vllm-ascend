@@ -1852,6 +1852,53 @@ def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_re
     assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
 
 
+def test_failed_single_group_load_skips_repeated_get():
+    """The ordinary store fails a one-group load through the per-block channel.
+    A key stays visible to lookup while its GET fails, and Core reschedules the
+    request with zero computed tokens right after: the same hit must not be
+    offered again, or the request reloads and fails every step."""
+    config = make_config()
+    config.kv_transfer_config.kv_connector_extra_config["load_async"] = True
+    scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config))
+    scheduler.client = MagicMock(closed=False)
+    scheduler.client.lookup.return_value = StoreLookupResult(256)
+    request = SimpleNamespace(
+        request_id="req",
+        num_tokens=512,
+        prompt_token_ids=list(range(512)),
+        block_hashes=[b"key"] * 32,
+        is_finished=MagicMock(return_value=False),
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([1, 2, 3, 4],)
+    scheduler.update_state_after_alloc(request, blocks, 256)
+
+    # A block of another request fails first: this request keeps its hit.
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={99}))
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+
+    # The load of this request's block 3 fails and the receive completes.
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"req"}, invalid_block_ids={3}))
+    assert not scheduler._async_loading_req_ids
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    lookups = scheduler.client.lookup.call_count
+    for _ in range(3):
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler.client.lookup.call_count == lookups
+
+    # Another request with the same prompt is still served from the store.
+    peer_request = SimpleNamespace(**vars(request))
+    peer_request.request_id = "peer"
+    assert scheduler.get_num_new_matched_tokens(peer_request, 0) == (256, True)
+
+    # The record dies with the request.
+    scheduler.request_finished_all_groups(request, ([1, 2, 3, 4],))
+    assert not scheduler._failed_external_load_req_ids
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+
+
 @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
 def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     config = make_config(kv_role="kv_both", extra_config={"load_async": True})
