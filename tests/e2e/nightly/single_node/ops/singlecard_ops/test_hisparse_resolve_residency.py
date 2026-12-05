@@ -1149,7 +1149,8 @@ def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
     requests = torch.arange(request_count, device=device, dtype=torch.int32).repeat_interleave(queries)
     states = torch.tensor([2, 0, 3, 1], device=device, dtype=torch.int32)
     table = torch.arange(80, device=device, dtype=torch.int32).repeat(request_count, 1) + 32
-    source = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]], device=device, dtype=torch.int32)
+    source = torch.zeros((request_count, 18), device=device, dtype=torch.int32)
+    source[:, :2] = torch.arange(1, 9, device=device, dtype=torch.int32).view(request_count, 2)
     resident = torch.tensor([[0, 10], [0, 11], [0, 12], [0, 13]], device=device, dtype=torch.int32)
     live = torch.full((1,), rows, device=device, dtype=torch.int32)
     tags = torch.full((request_count, hot), -1, device=device, dtype=torch.int32)
@@ -1237,6 +1238,25 @@ def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
             assert_replay_matches_reference()
             assert state.miss_count[:queries].sum().item() == 0
             assert state.status[0, :3].tolist() == [0, miss_count, 0]
+
+        # Exercise the largest reference ID with distinct Host rows. Multi-query
+        # layouts cover an odd-start pair and a hole between miss-bearing rows.
+        source[0, 2:] = torch.arange(9, 25, device=device, dtype=torch.int32)
+        distinct = torch.arange(256, 256 + topk, device=device, dtype=torch.int32)
+        live_logical.fill_(128)
+        if queries == 1:
+            logical[0].copy_(distinct)
+        else:
+            midpoint = topk // 2
+            logical[1, :midpoint].copy_(distinct[:midpoint])
+            logical[queries - 1, :midpoint].copy_(distinct[midpoint:])
+        assert_replay_matches_reference()
+        assert state.miss_count[:queries].sum().item() == topk
+        assert state.status[0, :3].tolist() == [0, 0, topk]
+
+        assert_replay_matches_reference()
+        assert state.miss_count[:queries].sum().item() == 0
+        assert state.status[0, :3].tolist() == [0, topk, 0]
     finally:
         torch.npu.synchronize()
         graph.reset()
