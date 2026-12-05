@@ -14,7 +14,6 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.logger import logger
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -61,6 +60,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     SharedBlockData,
     get_partial_block_index,
     masked_block_runs,
+    sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -1142,13 +1142,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for spec, groups, manager in self.cache_coordinator.attention_groups:
             if manager is not SlidingWindowManager:
                 continue
-            first = max(0, end - spec.num_retained_tokens) // spec.block_size
-            stop = cdiv(end, spec.block_size)
+            window = sliding_window_pages(end, spec.num_retained_tokens, spec.block_size)
             for group in groups:
                 if group not in self._reused_layers_by_group:
                     continue
                 ids = blocks[group]
-                pages.append((group, spec.block_size, ids, slice(first, stop)))
+                pages.append((group, spec.block_size, ids, window))
         return pages
 
     @staticmethod
