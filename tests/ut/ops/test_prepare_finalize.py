@@ -14,6 +14,7 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
@@ -423,3 +424,188 @@ class TestSequenceParallelPCP(unittest.TestCase):
             reduce.assert_called_once_with(gathered_inputs)
             config.dp_group.all_gather.assert_not_called()
             pcp_group.assert_not_called()
+
+
+def reference_dynamic_quant(x: torch.Tensor, dst_type=None):
+    """CPU stand-in for ``npu_dynamic_quant``: per-token symmetric int8 quant."""
+    max_abs = x.abs().float().amax(dim=-1, keepdim=True)
+    scale = (max_abs / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
+    quantized = torch.round(x.float() / scale).clamp(-128, 127).to(torch.int8)
+    return quantized, scale
+
+
+def reference_dynamic_mx_quant(x: torch.Tensor, dst_type=None, scale_alg=None):
+    """CPU stand-in for ``npu_dynamic_mx_quant`` with one scale per row."""
+    scale = x.abs().float().amax(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    quantized = (x.float() / scale).to(dst_type)
+    return quantized, scale
+
+
+class TestAllGatherActivationPrequant(unittest.TestCase):
+    """Activation quantization must happen before the DP/PCP all-gathers."""
+
+    def setUp(self):
+        self.events = []
+        self.moe_config = MagicMock(spec=FusedMoEConfig)
+        self.moe_config.is_sequence_parallel = False
+        self.moe_config.tp_size = 1
+        self.moe_config.tp_group = MagicMock()
+        self.moe_config.ep_size = 1
+
+        self.dp_group = MagicMock()
+        self.dp_group.all_gather.side_effect = self._gather("dp")
+        self.pcp_group = MagicMock()
+        self.pcp_group.all_gather.side_effect = self._gather("pcp")
+        self.moe_config.dp_group = self.dp_group
+
+        self.mx_quant = MagicMock(side_effect=self._mx_quant)
+        self.int_quant = MagicMock(side_effect=self._int_quant)
+        patches = (
+            patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_dynamic_mx_quant_scale_alg", return_value=0),
+            patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_pcp_group", return_value=self.pcp_group),
+            patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_quant", new=self.int_quant),
+            patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_mx_quant", new=self.mx_quant),
+        )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _gather(self, group_name):
+        def gather(tensor, dim):
+            self.events.append(("gather", group_name, tensor.dtype))
+            return torch.cat((tensor, tensor), dim=dim)
+
+        return gather
+
+    def _int_quant(self, x, dst_type=None):
+        self.events.append(("quant", None, x.dtype))
+        return reference_dynamic_quant(x)
+
+    def _mx_quant(self, x, dst_type=None, scale_alg=None):
+        self.events.append(("mx_quant", None, x.dtype))
+        return reference_dynamic_mx_quant(x, dst_type=dst_type)
+
+    def _layer(self, dp_size, pcp_size, max_tokens_dp=0, max_tokens_pcp=0, lora_context=None):
+        self.moe_config.dp_size = dp_size
+        self.moe_config.pcp_size = pcp_size
+        forward_context = MagicMock()
+        forward_context.additional_kwargs = {
+            "max_tokens_across_dp": max_tokens_dp,
+            "max_tokens_across_pcp": max_tokens_pcp,
+        }
+        patcher = patch("vllm_ascend.ascend_forward_context.get_forward_context", return_value=forward_context)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+        layer.set_lora_context(lora_context)
+        return layer
+
+    def _inputs(self):
+        torch.manual_seed(0)
+        hidden_states = torch.randn(3, 8)
+        router_logits = torch.randn(3, 2)
+        return hidden_states, router_logits
+
+    def test_dp_prequantizes_before_gather(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        # The quantizer runs on the local padded rows before any collective.
+        self.assertEqual(self.events[0], ("quant", None, torch.float32))
+        self.assertFalse(any(event[0] == "gather" for event in self.events[:1]))
+        self.assertEqual(out.hidden_states.dtype, torch.int8)
+        self.assertEqual(out.hidden_states.shape[0], 8)
+        self.assertIsNotNone(out.pertoken_scale)
+        self.assertEqual(out.pertoken_scale.shape[0], 8)
+
+        gathered_dtypes = [event[2] for event in self.events if event[0] == "gather"]
+        self.assertEqual(gathered_dtypes, [torch.int8, torch.float32, torch.float32])
+        self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 3)
+
+        # Padding rows use the neutral scale and a zero payload.
+        self.assertTrue(torch.equal(out.pertoken_scale[3], torch.ones(1)))
+        self.assertTrue(torch.equal(out.hidden_states[3], torch.zeros(8, dtype=torch.int8)))
+        self.assertTrue(torch.equal(out.hidden_states[7], torch.zeros(8, dtype=torch.int8)))
+
+    def test_dp_pcp_prequant_gathers_payload_and_scale(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=2, max_tokens_dp=4, max_tokens_pcp=8)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        self.assertEqual(out.hidden_states.dtype, torch.int8)
+        self.assertEqual(out.hidden_states.shape[0], 16)
+        self.assertEqual(out.pertoken_scale.shape[0], 16)
+        self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 3)
+        self.assertEqual(self.pcp_group.all_gather.call_count, 3)
+        # Only one quantization: the DP pass covers the PCP gather input too.
+        self.assertEqual(self.int_quant.call_count, 1)
+        self.assertEqual(self.int_quant.call_args.args[0].shape[0], 4)
+
+    def test_pcp_only_covers_w4a8(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=1, pcp_size=2, max_tokens_pcp=8)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W4A8)
+
+        self.assertEqual(out.hidden_states.dtype, torch.int8)
+        self.assertEqual(out.hidden_states.shape[0], 16)
+        self.assertEqual(out.pertoken_scale.shape[0], 16)
+        self.assertEqual(self.pcp_group.all_gather.call_count, 3)
+        self.moe_config.dp_group.all_gather.assert_not_called()
+        self.assertEqual(self.int_quant.call_args.kwargs.get("dst_type"), torch.int8)
+        # 3 real rows, 5 padding rows per rank; padding scales are neutral.
+        self.assertTrue(torch.equal(out.pertoken_scale[3:8, 0], torch.ones(5)))
+
+    def test_pcp_only_w4a8_mxfp_keeps_gather_then_quantize(self):
+        # W4A8MXFP activation quantization stays in dispatch for now; the
+        # prepare path must leave the floating-point payload untouched.
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=1, pcp_size=2, max_tokens_pcp=8)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W4A8MXFP)
+
+        self.assertEqual(out.hidden_states.dtype, torch.float32)
+        self.assertEqual(out.hidden_states.shape[0], 16)
+        self.assertIsNone(out.pertoken_scale)
+        self.assertEqual(self.mx_quant.call_count, 0)
+
+    def test_dp_prequant_equivalent_to_gather_then_quantize(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        legacy_input = torch.nn.functional.pad(hidden_states, (0, 0, 0, 1)).repeat(2, 1)
+        legacy_quant, legacy_scale = reference_dynamic_quant(legacy_input)
+        torch.testing.assert_close(out.hidden_states.float() * out.pertoken_scale, legacy_quant.float() * legacy_scale)
+
+    def test_lora_context_keeps_bf16_path(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4, lora_context=MagicMock())
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        self.assertEqual(out.hidden_states.dtype, torch.float32)
+        self.assertIsNone(out.pertoken_scale)
+        self.int_quant.assert_not_called()
+        # Hidden states and router logits only; no scale gather.
+        self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 2)
+
+    def test_unsupported_quant_type_keeps_bf16_path(self):
+        hidden_states, router_logits = self._inputs()
+        for quant_type in (QuantType.NONE, QuantType.W4A16, QuantType.W4A4MXFP):
+            with self.subTest(quant_type=quant_type):
+                self.events.clear()
+                self.dp_group.all_gather.reset_mock()
+                layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+                out = layer.prepare(hidden_states, router_logits, quant_type=quant_type)
+
+                self.assertEqual(out.hidden_states.dtype, torch.float32)
+                self.assertIsNone(out.pertoken_scale)
+                self.int_quant.assert_not_called()
+                self.mx_quant.assert_not_called()
+                self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 2)
