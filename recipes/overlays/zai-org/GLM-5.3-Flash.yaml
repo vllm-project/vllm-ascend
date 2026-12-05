@@ -87,6 +87,10 @@ variants:
     description: 'ModelSlim INT8 W8A8 checkpoint measured on a 4-node Ascend 910B, prefill/decode cluster: prefill DP2 + TP1 + PCP8 across 2 nodes, decode DP8 + TP2 across 2 nodes. Requires --quantization ascend. Published on ModelScope at https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8.'
     supported_hardware:
       - ascend_910b
+    supported_features:
+      - tool_calling
+      - reasoning
+      - spec_decoding
     default_modes:
       spec_decoding: mtp
     min_vllm_version: '0.32.0'
@@ -134,6 +138,10 @@ variants:
     description: 'ModelSlim mxfp8 W8A8 checkpoint measured on a 2 nodes Ascend 950DT, prefill/decode cluster: prefill DP1 + TP1 + PCP8 across 1 node, decode DP8 + TP1 + PCP1 across 1 node. Requires --quantization ascend. Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8.'
     supported_hardware:
       - ascend_950dt
+    supported_features:
+      - tool_calling
+      - reasoning
+      - spec_decoding
     default_modes:
       spec_decoding: mtp
     min_vllm_version: '0.32.0'
@@ -178,7 +186,7 @@ presets:
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w8a8]
-    default: false
+    default: true
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -199,7 +207,8 @@ presets:
       prefill:
         nodes: 2
         parallelism: dep
-        tp: 8
+        pcp: 8
+        tp: 1
         args:
           - '--max-num-seqs'
           - '32'
@@ -226,13 +235,16 @@ presets:
               use_ascend_direct: true
               prefill:
                 dp_size: 2
-                tp_size: 8
+                tp_size: 1
+                pcp_size: 8
               decode:
                 dp_size: 8
                 tp_size: 2
+                pcp_size: 1
       decode:
         nodes: 2
         parallelism: dep
+        pcp: 1
         tp: 2
         args:
           - '--max-num-seqs'
@@ -259,16 +271,18 @@ presets:
               use_ascend_direct: true
               prefill:
                 dp_size: 2
-                tp_size: 8
+                tp_size: 1
+                pcp_size: 8
               decode:
                 dp_size: 8
                 tp_size: 2
+                pcp_size: 1
   ascend_a5_w8a8_mxfp8_pd:
     label: W8A8 MXFP8 PD (1P + 1D)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w8a8_mxfp8]
-    default: false
+    default: true
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
