@@ -288,8 +288,15 @@ def test_kimi_sfa_localtp_writes_the_caller_output(monkeypatch, native):
 @pytest.mark.parametrize("native", [True, False])
 def test_kimi_sfa_sp_uses_the_existing_output_shard(monkeypatch, native):
     from vllm_ascend.attention import sfa_v1
+    from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+    class WrappedLinearMethod(AscendUnquantizedLinearMethod):
+        pass
 
     projection = _sfa_layer()
+    quant_method = WrappedLinearMethod()
+    quant_method.apply = Mock(return_value=torch.zeros(16, 7168))
+    projection.quant_method = quant_method
     group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object())
     out = torch.zeros(2, 7168)
 
@@ -304,8 +311,6 @@ def test_kimi_sfa_sp_uses_the_existing_output_shard(monkeypatch, native):
     route = Mock(side_effect=project)
     monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
     projection.custom_op = kimi_k3._KimiOProj(projection, group, "hccl", exchange_input=False)
-    quant_method = projection.custom_op.quant_method = Mock()
-    quant_method.apply.return_value = torch.zeros(16, 7168)
     reduce_scatter = Mock(return_value=torch.full_like(out, 7))
     monkeypatch.setattr(kimi_k3, "sp_reduce_scatter", reduce_scatter)
     with torch.inference_mode():

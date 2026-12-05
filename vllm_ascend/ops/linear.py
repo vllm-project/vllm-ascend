@@ -423,13 +423,7 @@ class AscendRowParallelLinear(RowParallelLinear):
         The caller selects a supported hardware path and supplies an output
         buffer that does not alias x or weight.
         """
-        if (
-            type(self) is not AscendRowParallelLinear
-            or type(self.quant_method) is not AscendUnquantizedLinearMethod
-            or self.bias is not None
-            or not self.return_bias
-            or self.out_dtype is not None
-        ):
+        if type(self) is not AscendRowParallelLinear:
             return False
 
         # Direct dispatch bypasses the ordinary module call.
@@ -440,7 +434,6 @@ class AscendRowParallelLinear(RowParallelLinear):
             or module._global_forward_hooks
             or module._global_forward_pre_hooks
             or "forward" in vars(self)
-            or "apply" in vars(self.quant_method)
             or self._compiled_call_impl is not None
             or torch.is_grad_enabled()
             or torch.is_autocast_enabled("npu")
@@ -455,7 +448,16 @@ class AscendRowParallelLinear(RowParallelLinear):
             custom_op.apply_impl(x, out)
             return True
 
-        if not self.input_is_parallel or (self.reduce_results and self.tp_size > 1):
+        # Raw matmul bypasses the linear method and its output handling.
+        if (
+            type(self.quant_method) is not AscendUnquantizedLinearMethod
+            or "apply" in vars(self.quant_method)
+            or self.bias is not None
+            or not self.return_bias
+            or self.out_dtype is not None
+            or not self.input_is_parallel
+            or (self.reduce_results and self.tp_size > 1)
+        ):
             return False
         weight = self.weight
         if not (
