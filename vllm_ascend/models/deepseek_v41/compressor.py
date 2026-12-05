@@ -17,6 +17,8 @@ from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a
 
 
 class DeepseekV41Compressor(nn.Module):
+    c2_projection_weight: torch.Tensor | None
+
     def __init__(self, config, ratio, vllm_config=None, prefix="compressor"):
         super().__init__()
         self.ratio = ratio
@@ -59,17 +61,19 @@ class DeepseekV41Compressor(nn.Module):
 
     def refresh_c2_projection_weight(self):
         with torch.no_grad():
-            if self.c2_projection_weight is None:
-                self.c2_projection_weight = self.wkv.weight.new_empty(
-                    (2 * self.width, self.wkv.in_features), dtype=torch.bfloat16
-                )
-            self.c2_projection_weight[: self.width].copy_(self.wgate.weight)
-            self.c2_projection_weight[self.width :].copy_(self.wkv.weight)
+            weight = self.c2_projection_weight
+            if weight is None:
+                weight = self.wkv.weight.new_empty((2 * self.width, self.wkv.in_features), dtype=torch.bfloat16)
+                self.c2_projection_weight = weight
+            weight[: self.width].copy_(self.wgate.weight)
+            weight[self.width :].copy_(self.wkv.weight)
 
     def project_c2(self, hidden_states):
         from vllm_ascend.models.deepseek_v41.input_projections import c2_project
 
-        score, kv = c2_project(hidden_states, self.c2_projection_weight).split(self.width, dim=-1)
+        weight = self.c2_projection_weight
+        assert weight is not None
+        score, kv = c2_project(hidden_states, weight).split(self.width, dim=-1)
         return kv, score
 
     def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):

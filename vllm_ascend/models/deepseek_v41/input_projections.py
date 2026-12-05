@@ -133,7 +133,11 @@ def prepare_flashmla_input_projections(layers):
 
 
 def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata):
-    from tile_kernels.quant import norm_forward, norm_forward_and_per_token_cast, per_token_cast
+    from tile_kernels.quant import (  # type: ignore[import-not-found]
+        norm_forward,
+        norm_forward_and_per_token_cast,
+        per_token_cast,
+    )
 
     # The kernel consumes an M-aligned packed input. Truncate back to live rows
     # before metadata-based writes and before the Q-B projection.
