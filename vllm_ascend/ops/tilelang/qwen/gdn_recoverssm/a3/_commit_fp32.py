@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: disable-error-code="valid-type"
 """A3 RecoverSSM commit for FP32 checkpoint and dense 128x128 heads."""
 
 from hashlib import sha256

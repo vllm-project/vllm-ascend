@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: disable-error-code="valid-type"
 """Unified shape-independent A3 BF16 Compact with UB table caching and active-row filtering."""
 
 from functools import lru_cache, wraps

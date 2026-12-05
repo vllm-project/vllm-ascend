@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: disable-error-code="valid-type"
 """Qwen A3 MTP3 verify, with four-token DMA and vectorized gate preprocessing."""
 
 from hashlib import sha256
