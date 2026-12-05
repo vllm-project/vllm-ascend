@@ -122,10 +122,13 @@ class EngramModelState(AscendModelState):
             self.decoder_replay_state.keeps_rows[req_index] = params is not None and (
                 params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
             )
-            prompt_ids = getattr(new_req_data, "prompt_token_ids", None)
-            if prompt_ids is None:
-                prompt_ids = getattr(new_req_data, "prefill_token_ids", None)
-            self.decoder_replay_state.prefill_ends[req_index] = len(prompt_ids) if prompt_ids is not None else 0
+            # Prefer prefill_token_ids over prompt_token_ids so preempted+resumed
+            # requests (P + O tokens) keep decoder SWA active over the full
+            # resumed tail instead of truncating prefill_ends at P.
+            prefill_ids = getattr(new_req_data, "prefill_token_ids", None)
+            if prefill_ids is None:
+                prefill_ids = getattr(new_req_data, "prompt_token_ids", None)
+            self.decoder_replay_state.prefill_ends[req_index] = len(prefill_ids) if prefill_ids is not None else 0
             self.decoder_replay_state.prefill_prefix_hits[req_index] = int(
                 getattr(new_req_data, "num_computed_tokens", 0) or 0
             )

@@ -172,14 +172,29 @@ class _LosslessDecoderReplayCacheGuard:
             if not keeps_rows:
                 hits = getattr(self, "_lossless_replay_hit_tokens", None)
                 real_hit = hits.get(request.request_id, 0) if hits else 0
+                prefill_ends = getattr(self, "_lossless_replay_prefill_ends", None)
+                if prefill_ends is None:
+                    prefill_ends = {}
+                    self._lossless_replay_prefill_ends = prefill_ends
+                eff_prefill_end = prefill_ends.get(request.request_id)
+                if eff_prefill_end is None:
+                    # On preemption resumption, DecoderReplayState warms the tail of
+                    # P + O tokens (request.num_tokens), not the original prompt P.
+                    # Snapshot once per admission so later decode blocks stay cacheable.
+                    eff_prefill_end = (
+                        getattr(request, "num_tokens", request.num_prompt_tokens)
+                        if getattr(request, "num_preemptions", 0) > 0
+                        else request.num_prompt_tokens
+                    )
+                    prefill_ends[request.request_id] = eff_prefill_end
                 get_cacheable = getattr(self, "get_num_cacheable_tokens", None)
                 for group_id, window, warmup_tokens in groups:
-                    if request.num_prompt_tokens <= window:
+                    if eff_prefill_end <= window:
                         continue
                     manager = self.single_type_managers[group_id]  # type: ignore[attr-defined]
                     if not manager.enable_caching:
                         continue
-                    win_start = request.num_prompt_tokens - window
+                    win_start = eff_prefill_end - window
                     if real_hit >= win_start:
                         continue
                     first_exact_block = cdiv(win_start + warmup_tokens, manager.block_size)
@@ -197,6 +212,9 @@ class _LosslessDecoderReplayCacheGuard:
         hits = getattr(self, "_lossless_replay_hit_tokens", None)
         if hits is not None:
             hits.pop(request_id, None)
+        prefill_ends = getattr(self, "_lossless_replay_prefill_ends", None)
+        if prefill_ends is not None:
+            prefill_ends.pop(request_id, None)
         super().free(request_id)  # type: ignore[misc]
 
 

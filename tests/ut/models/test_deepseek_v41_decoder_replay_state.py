@@ -914,3 +914,53 @@ def test_lossless_warmup_ramp_cache_guard():
     coord.allocate_new_computed_blocks("lp", ((), ()), 0, 0)
     coord.cache_blocks(lp_req, 6144)
     assert coord.cached_ranges == [(0, 48), (0, 48)]
+
+    # Preempted+resumed request (P=20000, P+O=24000, hit=19968 < win_start=21184):
+    # guard must use resumed length (24000), blocking unwarmed [156, 185)/[156, 186)
+    # while caching exact tail [185, 187)/[186, 187) and later decode blocks [187, 189).
+    coord.cached_ranges.clear()
+    resumed_req = SimpleNamespace(request_id="resumed", num_prompt_tokens=20000, num_tokens=24000, num_preemptions=1)
+    coord.allocate_new_computed_blocks("resumed", ((), ()), 19968, 0)
+    coord.cache_blocks(resumed_req, 24000)
+    assert coord.cached_ranges == [(185, 187), (186, 187)]
+    coord.cached_ranges.clear()
+    resumed_req.num_tokens = 29000
+    coord.cache_blocks(resumed_req, 24256)
+    assert coord.cached_ranges == [(187, 189), (187, 189)]
+    coord.free("resumed")
+    assert "resumed" not in coord._lossless_replay_hit_tokens
+    assert "resumed" not in coord._lossless_replay_prefill_ends
+
+
+def test_engram_add_request_prefers_prefill_token_ids_for_preempted_resumption(monkeypatch):
+    from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    monkeypatch.setattr(AscendModelState, "add_request", lambda *_args, **_kwargs: None)
+    engram_state = EngramModelState.__new__(EngramModelState)
+    engram_state._replay_start_np = np.zeros(4, dtype=np.int32)
+    engram_state.decoder_replay_state = SimpleNamespace(
+        keeps_rows=np.zeros(4, dtype=np.bool_),
+        prefill_ends=np.zeros(4, dtype=np.int32),
+        prefill_prefix_hits=np.zeros(4, dtype=np.int32),
+    )
+
+    resumed_req = SimpleNamespace(
+        sampling_params=None,
+        prompt_token_ids=[1] * 20000,
+        prefill_token_ids=[1] * 24000,
+        num_computed_tokens=19968,
+        replay_start=0,
+    )
+    engram_state.add_request(0, resumed_req)
+    assert int(engram_state.decoder_replay_state.prefill_ends[0]) == 24000
+    assert int(engram_state.decoder_replay_state.prefill_prefix_hits[0]) == 19968
+
+    fresh_req = SimpleNamespace(
+        sampling_params=None,
+        prompt_token_ids=[1] * 12000,
+        num_computed_tokens=0,
+        replay_start=0,
+    )
+    engram_state.add_request(1, fresh_req)
+    assert int(engram_state.decoder_replay_state.prefill_ends[1]) == 12000
