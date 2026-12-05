@@ -139,11 +139,6 @@ variants:
           - '--served-model-name'
           - dsv41
           - Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
-          - '--reasoning-parser'
-          - deepseek_v41
-          - '--tool-call-parser'
-          - deepseek_v41
-          - '--enable-auto-tool-choice'
         extra_env:
           HCCL_OP_EXPANSION_MODE: AIV
           HCCL_CONNECT_TIMEOUT: '1200'
@@ -249,8 +244,9 @@ presets:
       drafts five tokens. The rendered commands carry this layout directly:
       prefill starts two HTTP servers on ports 8001-8002, decode one on 8002,
       and the DP RPC ports are taken from `$PREFILL_DP_RPC_PORT` and
-      `$DECODE_DP_RPC_PORT`, which must be reachable between the two nodes and
-      must not collide with the HTTP ports.
+      `$DECODE_DP_RPC_PORT`. Each pool runs its own local DP group, so a port
+      only has to be free on that pool's node, and must not collide with the
+      pool's HTTP ports.
 
       The preset pins the Ascend proxy to port 2999, the port the tutorial
       uses. That matters when the proxy runs on the prefill node: the builder's
