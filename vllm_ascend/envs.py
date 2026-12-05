@@ -90,6 +90,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Whether to enable the INT8 MsaIndexScore A8C8 index-scoring path for
+    # MiniMax-M3 sparse attention (additionally requires an A2/A3 device and
+    # an operator build whose msa_index_score_v2 carries the A8C8 scales).
+    # If not set, the default value is False and the BF16 path is used.
+    "VLLM_ASCEND_MSA_INDEX_A8C8": lambda: _bool_env("VLLM_ASCEND_MSA_INDEX_A8C8", False),
 }
 
 # end-env-vars-definition
