@@ -191,6 +191,7 @@ def _qfa_v_scale_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor)
     param.data.copy_(loaded_weight.to(param.dtype).view_as(param.data))
 
 
+@register_scheme("QK_INT8_DYNAMIC_V_INT8", "attention")
 class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
     """Static per-head V cache scale for the QFA INT8 KV cache.
 
@@ -199,10 +200,6 @@ class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
     width) map onto ``layer.v_cache_scale``; K stays dynamic per-token
     descale inside the packet cache.
     """
-
-    def __init__(self, quant_description: dict, prefix: str):
-        self.quant_description = quant_description
-        self.prefix = prefix
 
     def create_weights(self, layer: torch.nn.Module) -> None:
         weight_param = torch.nn.Parameter(
