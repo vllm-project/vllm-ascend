@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -54,6 +54,19 @@ class _LoadGroup:
 
 
 _LoadPlan = tuple[ReqMeta, list[_LoadGroup], dict[str, None]]
+
+
+def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> range | list[int]:
+    """Select visible blocks, allowing the region beyond a short mask."""
+    if mask is None or start >= min(end, len(mask)):
+        return range(start, end)
+    mask_end = min(end, len(mask))
+    if isinstance(mask, np.ndarray):
+        selected = (np.flatnonzero(mask[start:mask_end]) + start).tolist()
+    else:
+        selected = [index for index in range(start, mask_end) if mask[index]]
+    selected.extend(range(mask_end, end))
+    return selected
 
 
 class GvaDataPlane(LayerwiseDataPlane):
@@ -187,11 +200,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 end_limit = min(save_end_block, len(block_ids_by_group))
                 if not worker.layerwise_offload or worker.group_uses_align_state[group_id]:
                     end_limit = min(end_limit, len(group_block_hashes))
-                candidate_blocks = [
-                    block_idx
-                    for block_idx in range(save_start_block, end_limit)
-                    if group_store_mask is None or block_idx >= len(group_store_mask) or group_store_mask[block_idx]
-                ]
+                candidate_blocks = _select_block_indices(save_start_block, end_limit, group_store_mask)
                 assert worker.layerwise_keys is not None
                 make_full_key = worker.layerwise_keys.make_full_key
                 rank = worker.metadata[group_id].head_or_tp_rank
@@ -423,8 +432,11 @@ class GvaDataPlane(LayerwiseDataPlane):
         self, keys: list[str], *, retry_private: bool = False, missing_keys: set[str] | None = None
     ) -> list[int] | None:
         worker = self._worker
-        infos = worker.m_store.batch_get_key_info(keys, for_load=True)
+        infos = worker.m_store.batch_get_key_info(keys)
         if infos is None or len(infos) != len(keys):
+            logger.error("Memcache key-info response length mismatch")
+            if missing_keys is not None:
+                missing_keys.update(keys)
             return None
         readable_indices = []
         for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
@@ -564,9 +576,8 @@ class GvaDataPlane(LayerwiseDataPlane):
             )
             block_indices = [
                 block_idx
-                for block_idx in range(load_start_block, full_blocks)
+                for block_idx in _select_block_indices(load_start_block, full_blocks, group_load_mask)
                 if block_idx != partial_block_index
-                and (group_load_mask is None or block_idx >= len(group_load_mask) or group_load_mask[block_idx])
             ]
             if any(block_idx >= full_len for block_idx in block_indices):
                 logger.error(

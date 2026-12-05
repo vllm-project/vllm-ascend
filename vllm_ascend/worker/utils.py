@@ -39,6 +39,11 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
+    source_ids = {copy.src_block_id for copy in kv_cache_block_copies}
+    destination_ids = {copy.dst_block_id for copy in kv_cache_block_copies}
+    independent_copies = source_ids.isdisjoint(destination_ids) and all(
+        0 <= block_id < num_blocks for block_id in source_ids | destination_ids
+    )
     cache_tensors: list[torch.Tensor] = []
     seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
     for entry in kv_caches:
@@ -115,6 +120,14 @@ def copy_kv_cache_blocks_inplace(
             stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
             storage_offset=tensor.storage_offset(),
         )
+        if independent_copies:
+            # The strided view may have holes within the page. Check its
+            # entire address span before reading directly from any source.
+            page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
+            if page_span <= blocks.stride(0):
+                for copy in kv_cache_block_copies:
+                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+                continue
         source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
         for index, copy in enumerate(kv_cache_block_copies):
             blocks[copy.dst_block_id].copy_(source_blocks[index])

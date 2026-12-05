@@ -34,7 +34,7 @@ class Store:
     def batch_is_exist(self, keys):
         return [int(key in self.committed) for key in keys]
 
-    def batch_get_key_info(self, keys, **kwargs):
+    def batch_get_key_info(self, keys):
         self.queries.extend(keys)
         return [
             SimpleNamespace(size=lambda: 4096, gva_list=lambda k=k: [self.data[k]])
@@ -130,11 +130,11 @@ def save(w, meta):
 
 
 @pytest.mark.parametrize(
-    "previous_step,public_ready",
-    [(True, False), (False, False), (True, True)],
-    ids=["continuation-fallback", "external-prefix", "public-preferred"],
+    "previous_step,public_state",
+    [(True, "missing"), (False, "missing"), (True, "ready"), (True, "incomplete")],
+    ids=["continuation-fallback", "external-prefix", "public-preferred", "incomplete-public-response"],
 )
-def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, public_ready):
+def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, public_state):
     w = worker()
     t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12]], num_prompt_tokens=130)
     save(w, step(t, 128, []))
@@ -143,20 +143,28 @@ def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, 
     del w._compute_reachable_load_masks
     reset(w)
     w.m_store.missing_info = SimpleNamespace(size=lambda: 0)
-    if public_ready:
+    if public_state == "ready":
         w.m_store.data["full:h0"] = 999
         w.m_store.committed.add("full:h0")
     m = step(t, 129, ["h0"], cached=128)
     m.load_spec.layerwise_previous_step = previous_step
-    w._data_plane._prepare_load_gvas([m])
+    query = w.m_store.batch_get_key_info
+
+    def get_key_info(keys):
+        if public_state == "incomplete" and keys == ["full:h0"]:
+            return []
+        return query(keys)
+
+    with patch.object(w.m_store, "batch_get_key_info", side_effect=get_key_info):
+        w._data_plane._prepare_load_gvas([m])
 
     assert m.load_spec.can_load == previous_step
-    key = "full:h0" if public_ready else private_key
+    key = "full:h0" if public_state == "ready" else private_key
     assert w._step_load_keys == ({key} if previous_step else set())
     if previous_step:
         w._process_load_for_layer_batch([m], 1)
         assert transferred(w, False) == {11: w.m_store.data[key]}
-    if public_ready or not previous_step:
+    if public_state == "ready" or not previous_step:
         assert private_key not in w.m_store.queries
 
 

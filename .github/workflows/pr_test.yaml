@@ -63,6 +63,16 @@ concurrency:
         && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  # PR title lookups (pre-commit), the PR diff fetch in recommend-tests
+  # (test_selector.py), and dorny/paths-filter inside _selected_tests.yaml
+  # all read PR data via the API. This scope also forms the permission
+  # ceiling GitHub applies to the reusable workflows called below: a callee
+  # may not request a scope that is absent here, or the whole workflow fails
+  # to parse (startup failure, zero jobs).
+  pull-requests: read
+
 jobs:
   check-revert-waiver:
     if: >-
@@ -101,6 +111,10 @@ jobs:
           fi
 
   pre-commit:
+    # Fetches the PR title via the GitHub API, which needs pull-requests: read.
+    permissions:
+      contents: read
+      pull-requests: read
     needs: check-revert-waiver
     # Every test entry point requires this job to succeed. Unrelated labels
     # skip CI; an ineligible or failed waiver falls back to regular CI.
@@ -456,6 +470,11 @@ jobs:
           )
         )
       }}
+    # test_selector.py fetches the PR diff via the GitHub API, which needs
+    # pull-requests: read.
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: linux-amd64-cpu-4-hk
     outputs:
       coverage_paths: ${{ steps.export-paths.outputs.coverage_paths }}
