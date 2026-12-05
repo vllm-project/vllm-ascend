@@ -27,7 +27,6 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
-from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -116,7 +115,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
-    supports_deferred_shared_add = True
 
     def __init__(
         self,
@@ -224,9 +222,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
-        *,
-        defer_shared_add: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
 
@@ -330,22 +326,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             result = self.apply_routed_output_transform(fused_output, residual=shared_output)
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
-            # Sequence parallelism leaves only an optional trim after the add.
-            # Return the two outputs once both are ready on the consumer stream.
-            if (
-                defer_shared_add
-                and self._plain_tail_add
-                and self.moe_config.is_sequence_parallel
-                and shared_output is not None
-                and shared_output.dtype == fused_output.dtype == torch.bfloat16
-                and shared_output.device == fused_output.device
-                and shared_output.shape == fused_output.shape
-                and shared_output.is_contiguous()
-                and fused_output.is_contiguous()
-                and (not og_hidden_dim_post_xform or og_hidden_dim_post_xform >= fused_output.shape[-1])
-                and not isinstance(self.router, ZeroExpertRouter)
-            ):
-                return shared_output, fused_output
             result = (
                 fused_output
                 if shared_output is None

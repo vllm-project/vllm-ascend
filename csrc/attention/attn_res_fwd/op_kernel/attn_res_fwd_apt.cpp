@@ -31,7 +31,7 @@ using namespace AttnResFwd;
 
 extern "C" __global__ __aicore__ void attn_res_fwd(
     GM_ADDR prefixSum, GM_ADDR blockResidual, GM_ADDR projWeight, GM_ADDR normWeight,
-    GM_ADDR addend, GM_ADDR outputNorm, GM_ADDR expertAddend, GM_ADDR hiddenStates, GM_ADDR prefixOut,
+    GM_ADDR addend, GM_ADDR outputNorm, GM_ADDR hiddenStates, GM_ADDR prefixOut,
     GM_ADDR materialized, GM_ADDR workspaceGM, GM_ADDR tilingGM)
 {
     REGISTER_TILING_DEFAULT(AttnResFwdTilingData);
@@ -44,12 +44,6 @@ extern "C" __global__ __aicore__ void attn_res_fwd(
     AttnResFwdInitParams initParams{prefixSum, blockResidual, projWeight, normWeight, hiddenStates, nullptr, nullptr,
         tilingData.fusedAdd != 0 ? addend : nullptr, prefixOut,
         tilingData.outputNormEps > 0.0f ? outputNorm : nullptr, materialized};
-
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
-    if (tilingData.fusedAdd == FUSED_EXPERT_ADD) {
-        initParams.expertAddend = expertAddend;
-    }
-#endif
 
     if (TILING_KEY_IS(TILING_KEY_BF16_TOKEN_GROUP)) {
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220

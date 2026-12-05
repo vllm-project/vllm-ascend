@@ -29,6 +29,8 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -96,6 +98,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
@@ -495,20 +498,62 @@ class AscendKimiMoE(nn.Module):
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
-        can_defer = (
+        runner = self.experts
+        if (
             defer_shared_add
-            and self.routed_output_transform is not None
-            and getattr(self.experts, "supports_deferred_shared_add", False)
-        )
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            **({"defer_shared_add": True} if can_defer else {}),
-        )
-        if can_defer and isinstance(final_hidden_states, tuple):
-            shared, routed = final_hidden_states
-            return shared.view(num_tokens, hidden_size), routed.view(num_tokens, hidden_size)
+            and self.shared_experts is not None
+            and isinstance(runner, AscendMoERunner)
+            and runner.routed_output_transform is not None
+            and not getattr(runner.routed_output_transform, "accumulates_residual", False)
+            and runner._plain_tail_add
+            and runner.moe_config.is_sequence_parallel
+            and not runner._megamoe_shared_expert_fused
+            and not isinstance(runner.router, ZeroExpertRouter)
+        ):
+            return self._forward_with_deferred_add(runner, hidden_states, router_logits)
+        final_hidden_states = runner(hidden_states=hidden_states, router_logits=router_logits)
         return final_hidden_states.view(num_tokens, hidden_size)
+
+    @staticmethod
+    def _forward_with_deferred_add(
+        runner: AscendMoERunner, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> PrefixDelta:
+        # Follow the runner's stages for SP latent MoE with a standalone tail add.
+        # The runner owns expert execution, collectives, and projection stream waits.
+        routed_input, shared_input = runner.apply_routed_input_transform(hidden_states)
+        routed_input, dim_before_transform, dim_after_transform = runner._maybe_pad_hidden_states(
+            shared_input, routed_input
+        )
+        shared, routed = _unpack(
+            runner._forward_entry(
+                routed_input,
+                router_logits,
+                shared_input,
+                None,
+                runner._encode_layer_name(),
+                runner.moe_config.hidden_dim_unpadded if runner._quant_method.has_unpadded_output else 0,
+            )
+        )
+        if dim_before_transform is not None:
+            routed = routed[..., :dim_before_transform]
+        routed, reduced = runner._maybe_reduce_routed_output_before_transform(routed, runner._fused_output_is_reduced)
+        shared = runner._maybe_reduce_shared_expert_output(shared, reduced)
+        shared, routed = runner._maybe_apply_routed_scale_to_output(shared, routed)
+        routed = runner.apply_routed_output_transform(routed)
+        if (
+            shared is not None
+            and shared.dtype == routed.dtype == hidden_states.dtype == torch.bfloat16
+            and shared.device == routed.device == hidden_states.device
+            and shared.shape == routed.shape == hidden_states.shape
+            and shared.is_contiguous()
+            and routed.is_contiguous()
+            and (dim_after_transform is None or dim_after_transform <= 0 or dim_after_transform >= routed.size(-1))
+        ):
+            return shared, routed
+
+        result = routed if shared is None else runner._combine_shared_and_routed_output(shared, routed)
+        result = runner._maybe_reduce_final_output(result, dim_after_transform, reduced)
+        return result.view_as(hidden_states)
 
 
 def store_mla_draft_context_kv(
@@ -997,23 +1042,24 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # second result, whereas upstream's `_apply_attn_res` mutates
         # `prefix_sum` in place; capture it explicitly to mirror upstream.
         if isinstance(prefix_delta, tuple):
-            attn_res_fwd = torch.ops._C_ascend.attn_res_fwd_with_expert_add
-            addends = prefix_delta
+            shared, routed = prefix_delta
+            hidden_states, prefix_sum = torch.ops._C_ascend.attn_res_fwd_with_expert_add(
+                hidden_states,
+                shared,
+                routed,
+                block_residual,
+                self.self_attention_res_proj.weight,
+                self.self_attention_res_norm.weight,
+                self.self_attention_res_norm.variance_epsilon,
+                self.prev_valid_blocks,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+                self.block_write_idx if self.is_block_write_layer else -1,
+            )
         else:
-            attn_res_fwd = torch.ops._C_ascend.attn_res_fwd
-            addends = (prefix_delta,)
-        hidden_states, prefix_sum, _ = attn_res_fwd(
-            hidden_states,
-            *addends,
-            block_residual,
-            self.self_attention_res_proj.weight,
-            self.self_attention_res_norm.weight,
-            self.self_attention_res_norm.variance_epsilon,
-            self.prev_valid_blocks,
-            self.input_layernorm.weight,
-            self.input_layernorm.variance_epsilon,
-            self.block_write_idx if self.is_block_write_layer else -1,
-        )
+            hidden_states, prefix_sum, _ = self.prepare_attn_residual(
+                hidden_states, block_residual, addend=prefix_delta
+            )
         if self.is_block_write_layer:
             prefix_sum = None
 
@@ -1391,6 +1437,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             self.use_sequence_parallel
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
+            and not get_ascend_config().ascend_compilation_config.enable_super_kernel
             and get_current_hardware_profile().supports(HardwareCapability.ATTN_RES_EXPERT_ADD)
             and hasattr(torch.ops._C_ascend, "attn_res_fwd_with_expert_add")
         )

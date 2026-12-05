@@ -18,7 +18,6 @@
 #include "kernel_tiling/kernel_tiling.h"
 
 namespace AttnResFwd {
-constexpr uint32_t FUSED_EXPERT_ADD = 2U;
 #pragma pack(push, 8)
 struct alignas(8) AttnResFwdTilingData {
     uint32_t numTokens;

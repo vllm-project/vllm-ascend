@@ -44,6 +44,14 @@ struct AttnResFwdInitParams {
     GM_ADDR expertAddend{nullptr};
 };
 
+template <typename D_IN, bool EXPERT_ADD>
+struct ExpertInput {};
+
+template <typename D_IN>
+struct ExpertInput<D_IN, true> {
+    GlobalTensor<D_IN> tensor;
+};
+
 template <typename D_IN, typename InputQueue>
 __aicore__ inline void LoadRowAsFloat(InputQueue &inQueue, const GlobalTensor<D_IN> &src, uint64_t offset,
                                      const LocalTensor<float> &dst, uint32_t count)
@@ -80,7 +88,7 @@ __aicore__ inline void PrepareExpertPrefix(InputQueue &inQueue, const GlobalTens
     PipeBarrier<PIPE_V>();
 }
 
-template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false>
+template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false, bool EXPERT_ADD = false>
 class AttnResFwdReload {
 public:
     __aicore__ inline AttnResFwdReload(TPipe *pipe, const AttnResFwdTilingData *tilingData)
@@ -127,8 +135,8 @@ public:
             addendGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.addend));
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
         }
-        if (params.expertAddend != nullptr) {
-            expertAddendGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.expertAddend));
+        if constexpr (EXPERT_ADD) {
+            expertAddendGm_.tensor.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.expertAddend));
         }
         if (tiling_->fusedChain != 0) {
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
@@ -437,8 +445,8 @@ private:
             return;
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
-        if (tiling_->fusedAdd == FUSED_EXPERT_ADD) {
-            PrepareExpertPrefix(inQue_, prefixSumGm_, addendGm_, expertAddendGm_, offset, hiddenSize_,
+        if constexpr (EXPERT_ADD) {
+            PrepareExpertPrefix(inQue_, prefixSumGm_, addendGm_, expertAddendGm_.tensor, offset, hiddenSize_,
                                 fusedPrefix_, vRow_, outFp32_);
             WriteFusedPrefix(tokenIdx, offset);
             return;
@@ -565,7 +573,7 @@ private:
     GlobalTensor<float> invRmsGm_;
     GlobalTensor<float> probsGm_;
     GlobalTensor<D_IN> addendGm_;
-    GlobalTensor<D_IN> expertAddendGm_;
+    ExpertInput<D_IN, EXPERT_ADD> expertAddendGm_;
     GlobalTensor<D_IN> prefixOutGm_;
     GlobalTensor<D_IN> outputNormGm_;
     GlobalTensor<D_IN> materializedGm_;

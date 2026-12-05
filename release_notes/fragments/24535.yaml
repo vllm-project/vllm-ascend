@@ -1,4 +1,4 @@
 pr: 24535
 entries:
   - category: performance
-    text: Kimi K3.1 on Ascend A3 uses one fewer kernel launch between eligible sequence-parallel MoE and attention layers. No configuration changes are required.
+    text: Kimi K3.1 on Ascend A3 and A5 can use one fewer kernel launch between eligible sequence-parallel MoE and attention layers. No configuration changes are required.

@@ -15,26 +15,14 @@ if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnnExc PRIVATE
         attn_res_fwd_def.cpp
     )
+    set(ATTN_RES_FWD_OPTIONS -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel
+        -g --cce-auto-sync=off -Wno-deprecated-declarations -Werror)
     if(CONDITION_UNIT STREQUAL "ascend950")
-        add_ops_compile_options(
-            OP_NAME AttnResFwd
-            OPTIONS -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel
-                    -g
-                    --cce-auto-sync=off
-                    -Wno-deprecated-declarations
-                    -Werror
-                    -mllvm
-                    -cce-aicore-dcci-before-kernel-end=false
-        )
-    else()
-        add_ops_compile_options(
-            OP_NAME AttnResFwd
-            OPTIONS -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel
-                    -g
-                    --cce-auto-sync=off
-                    -Wno-deprecated-declarations
-                    -Werror
-        )
+        list(APPEND ATTN_RES_FWD_OPTIONS -mllvm -cce-aicore-dcci-before-kernel-end=false)
+    endif()
+    add_ops_compile_options(OP_NAME AttnResFwd OPTIONS ${ATTN_RES_FWD_OPTIONS})
+    if(CONDITION_UNIT STREQUAL "ascend910_93" OR CONDITION_UNIT STREQUAL "ascend950")
+        add_ops_compile_options(OP_NAME AttnResFwdWithExpertAdd OPTIONS ${ATTN_RES_FWD_OPTIONS})
     endif()
 endif()
 
