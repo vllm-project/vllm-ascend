@@ -16,12 +16,28 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from dataclasses import fields
+
 from vllm.config import VllmConfig, replace
+from vllm.config.parallel import EPLBConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
 )
+
+
+def _zero_redundant_experts(eplb_config: EPLBConfig) -> EPLBConfig:
+    """Copy ``eplb_config`` with ``num_redundant_experts`` forced to zero.
+
+    Only dataclass fields are carried over, so non-field bookkeeping attributes
+    on the source are dropped. Ascend's ``ParallelConfig`` post-init hook tags
+    the shared ``EPLBConfig`` with ``_vllm_ascend_eplb_auto_selected`` during
+    dynamic-EPLB setup, and ``vllm.config.replace`` refuses to walk such keys.
+    """
+    copied = {f.name: getattr(eplb_config, f.name) for f in fields(EPLBConfig)}
+    copied["num_redundant_experts"] = 0
+    return EPLBConfig(**copied)
 
 
 class AscendEagleSpeculator(AscendTargetDependentARSpeculator, EagleSpeculator):
@@ -37,9 +53,9 @@ class AscendEagleSpeculator(AscendTargetDependentARSpeculator, EagleSpeculator):
             draft_vllm_config.parallel_config,
             enable_expert_parallel=False,
             enable_eplb=False,
-            eplb_config=replace(
-                draft_vllm_config.parallel_config.eplb_config,
-                num_redundant_experts=0,
+            # ParallelConfig rejects a non-zero redundancy once EPLB is off.
+            eplb_config=_zero_redundant_experts(
+                draft_vllm_config.parallel_config.eplb_config
             ),
         )
         return draft_vllm_config
