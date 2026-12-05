@@ -1088,8 +1088,42 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
         # After the settle window the hit rounds read back the mixed
         # ~80% DRAM / ~20% SSD prefix - the production-realistic mixed-hit
         # pattern.
-        for sentence in PRESSURE_SENTENCES[:SSD_PRESSURE_PROMPTS]:
-            _round(_natural_tokens(runner, sentence, POOL_PROMPT_TOKENS), 1)
+        pressure_ids = [
+            _natural_tokens(runner, sentence, POOL_PROMPT_TOKENS)
+            for sentence in PRESSURE_SENTENCES[:SSD_PRESSURE_PROMPTS]
+        ]
+        # The whole scenario hinges on these prompts being *new* payload. A
+        # pressure prompt that merely repeats the shared prefix is served from
+        # the pool, adds no working set, never crosses the watermark, and lets
+        # the case pass on DRAM alone - asserting the exact hit count would then
+        # prove nothing about the storage tier. The 2026-12-05 review of the A3
+        # sibling case found exactly that shape (two prompts built with the same
+        # arguments and secret as the shared prefix), so guard both properties
+        # here: distinct sequences, and zero external hits on the pressure round.
+        assert all(ids != prompt_a for ids in pressure_ids), (
+            f"[{tag}] a pressure prompt repeats the shared prefix, so it adds no payload and the "
+            "watermark can never be crossed; give each pressure prompt distinct content"
+        )
+        assert len({tuple(ids) for ids in pressure_ids}) == len(pressure_ids), (
+            f"[{tag}] the pressure prompts are not distinct from each other, so only one of them "
+            "adds payload; use one distinct source sentence per prompt"
+        )
+        before_pressure = snapshot_metrics(runner)
+        for ids in pressure_ids:
+            _round(ids, 1)
+        after_pressure = snapshot_metrics(runner)
+        pressure_hits = before_pressure.delta_hits(after_pressure)
+        print(
+            f"[kv_pool_a2] {tag} pressure: {len(pressure_ids)} cold prompts "
+            f"queries={before_pressure.delta_queries(after_pressure):.0f} "
+            f"external_hits={pressure_hits:.0f}",
+            flush=True,
+        )
+        assert pressure_hits <= 0, (
+            f"[{tag}] the pressure rounds were served from the pool "
+            f"({pressure_hits:.0f} external hit tokens); they must be cold writes that grow the "
+            "working set, otherwise the tier-3 verdict does not cover the storage tier"
+        )
         time.sleep(SSD_SETTLE_SECONDS)
 
     if reset_local:
