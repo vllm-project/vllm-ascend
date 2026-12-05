@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
+from vllm.distributed.parallel_state import get_node_count
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
 from vllm.v1.utils import CpuGpuBuffer
@@ -18,10 +19,17 @@ from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import (
+    PCP_REPLAY_BROADCAST_KEY,
+    PCPReplayBroadcast,
+    get_mc2_mask,
+    get_mrv2_in_profile_run,
+)
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
@@ -83,6 +91,7 @@ class DecoderReplayState:
         self.num_actual_tokens = 0
         self.dp_tokens: torch.Tensor | None = None
         self.replay_pcp_context: AscendPCPAttentionContext | None = None
+        self.pcp_replay_broadcast: PCPReplayBroadcast | None = None
 
     def _pcp_kept_lengths(self, inputs: DecoderReplayInputs) -> tuple[np.ndarray, int, torch.Tensor] | None:
         context = inputs.pcp_context
@@ -136,6 +145,43 @@ class DecoderReplayState:
         assert kept_lens.sum() <= replay_num_tokens, "PCP replay retains more rows than its padded width"
         return kept_lens, replay_num_tokens, replay_start
 
+    def _get_pcp_replay_owner(self, context: "AscendPCPAttentionContext", kept_lens: np.ndarray) -> int | None:
+        parallel = self.config.parallel_config
+        if (
+            parallel.data_parallel_size != 1
+            or context.rank_segments is None
+            or parallel.enable_eplb
+            or self.config.aux_output_config.enable_return_routed_experts
+            or get_ascend_config().enable_force_eplb
+            or not get_current_hardware_profile().supports(HardwareCapability.HCCL_EAGER_AIV_BROADCAST)
+            or get_node_count() != 1
+        ):
+            return None
+
+        batch = context.global_batch
+        prefill = apply_prefill_as_decode_mask(
+            batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+        )
+        if not prefill[: batch.num_reqs].all():
+            return None
+
+        # DCP=1 pure-prefill segments are disjoint and in scheduler order on
+        # each rank. A single owner's compact rows therefore need no reorder.
+        retained_starts = batch.query_start_loc_np[1 : batch.num_reqs + 1] - kept_lens
+        num_retained = int(kept_lens.sum())
+        for rank, segments in enumerate(context.rank_segments):
+            num_local_retained = sum(
+                max(
+                    0,
+                    segment.global_batch_slice.stop
+                    - max(segment.global_batch_slice.start, retained_starts[segment.global_batch_req_idx]),
+                )
+                for segment in segments
+            )
+            if num_local_retained:
+                return rank if num_local_retained == num_retained else None
+        return None
+
     def _build_replay_pcp_context(
         self, inputs: DecoderReplayInputs, global_kept_lens: np.ndarray
     ) -> "AscendPCPAttentionContext":
@@ -181,6 +227,10 @@ class DecoderReplayState:
                 max_query_len=int(global_kept_lens.max(initial=0)),
             ),
         )
+        owner_rank = self._get_pcp_replay_owner(context, global_kept_lens)
+        if owner_rank is not None:
+            self.pcp_replay_broadcast = PCPReplayBroadcast(owner_rank, compact_batch.input_ids)
+
         return replace(
             context,
             global_batch=compact_batch,
@@ -250,6 +300,7 @@ class DecoderReplayState:
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
         self.replay_pcp_context = None
+        self.pcp_replay_broadcast = None
         self.dp_tokens = None
         self.metadata = {}
 
@@ -538,6 +589,8 @@ class DecoderReplayState:
                 context = get_forward_context()
                 # The replay tail continues the outer forward's MoE dispatch order.
                 context.moe_layer_index = outer.moe_layer_index
+                if self.pcp_replay_broadcast is not None:
+                    context.additional_kwargs[PCP_REPLAY_BROADCAST_KEY] = self.pcp_replay_broadcast
                 replay_mask = context.additional_kwargs.get("mc2_mask")
                 if replay_mask is not None:
                     replay_mask[self.num_actual_tokens :].fill_(False)

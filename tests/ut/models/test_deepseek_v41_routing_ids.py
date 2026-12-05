@@ -316,3 +316,25 @@ def test_replay_prefix_and_tail_refresh_their_own_rows(monkeypatch):
         torch.testing.assert_close(tail, torch.cat((replay_ids, replay_ids + 100)))
         torch.testing.assert_close(prefix, prefix_snapshot)
     assert gather.call_count == 4
+
+
+def test_broadcast_replay_uses_compact_ids_for_both_cached_routers(monkeypatch):
+    routers = [_router(), _router()]
+    _model(routers, replay_start=0)._init_routing_input_ids_cache(_config(dp=1, tp=1))
+    assert routers[0].is_routing_input_ids_producer
+    assert routers[1].routing_input_ids_buffer is routers[0].routing_input_ids_buffer
+    gather = MagicMock()
+    retained_ids = torch.tensor([11, 22], dtype=torch.int32)
+    context = SimpleNamespace(
+        moe_comm_type=MoECommType.ALLGATHER,
+        moe_comm_method=SimpleNamespace(prepare_finalize=SimpleNamespace(all_gather_input_ids=gather)),
+        additional_kwargs={afc.PCP_REPLAY_BROADCAST_KEY: afc.PCPReplayBroadcast(1, retained_ids)},
+    )
+    monkeypatch.setattr(afc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(afc, "get_forward_context", lambda: context)
+    monkeypatch.setattr(router_module, "_EXTRA_CTX", context)
+
+    local_ids = torch.tensor([31, 32], dtype=torch.int32)
+    for router in routers:
+        assert router._prepare_routing_input_ids(local_ids, retained_ids.numel()) is retained_ids
+    gather.assert_not_called()

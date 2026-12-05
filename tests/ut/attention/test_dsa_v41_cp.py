@@ -58,6 +58,25 @@ def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, p
     assert dsa_v41_cp.get_v41_cp_classes() == (dsa_v41.AscendDSAV41MetadataBuilder, dsa_v41.AscendDSAV41Impl)
 
 
+def test_pcp_replay_writes_broadcast_rows_to_global_swa_cache(monkeypatch):
+    metadata = Mock(spec=dsa_v41_cp.AscendDSAV41PCPMetadata, global_metadata=object())
+    local_rows = torch.zeros(3, 2)
+    retained_rows = torch.arange(4, dtype=torch.float32).view(2, 2)
+    group = object()
+    replay = Mock()
+    replay.broadcast_rows.return_value = retained_rows
+    monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(dsa_v41_cp, "get_pcp_replay_broadcast", lambda: replay)
+    write = Mock()
+    monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_write_swa_cache", write)
+
+    attn = object()
+    dsa_v41_cp.AscendDSAV41PCPImpl._write_swa_cache(attn, metadata, local_rows)
+
+    replay.broadcast_rows.assert_called_once_with(local_rows, group)
+    write.assert_called_once_with(attn, metadata.global_metadata, retained_rows)
+
+
 LAYER = "model.layers.0.attn"
 PREFIXES = {
     "swa": "model.layers.0.swa_cache",

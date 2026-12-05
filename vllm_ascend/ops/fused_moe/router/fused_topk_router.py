@@ -22,7 +22,7 @@ import torch_npu
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_pcp_replay_broadcast
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
@@ -132,6 +132,10 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
 
     def _prepare_routing_input_ids(self, input_ids: torch.Tensor, num_tokens: int) -> torch.Tensor:
         comm_type = _EXTRA_CTX.moe_comm_type
+        if comm_type == MoECommType.ALLGATHER:
+            replay = get_pcp_replay_broadcast()
+            if replay is not None:
+                return replay.input_ids
         buffer = self.routing_input_ids_buffer if comm_type == MoECommType.ALLGATHER else None
         if buffer is not None:
             # Both supported ID widths share one graph-stable allocation.
