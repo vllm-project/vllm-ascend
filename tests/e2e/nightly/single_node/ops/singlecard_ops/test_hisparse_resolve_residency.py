@@ -549,6 +549,8 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
 @pytest.mark.parametrize(
     "query_rows,hot_size,cross_stream,compact",
     [
+        (4, 8192, False, True),
+        (4, 16384, True, True),
         (4, 10240, False, False),
         (6, 12288, False, False),
         (8, 16384, False, False),

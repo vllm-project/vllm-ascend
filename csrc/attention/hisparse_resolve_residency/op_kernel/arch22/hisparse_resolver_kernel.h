@@ -888,6 +888,8 @@ public:
     // needed here, so this works for any table width.
     __aicore__ inline void EmitHandoff(int32_t emitBase, int32_t maskBase, int32_t tagStageBase, bool deferTags)
     {
+        const bool compact = d.geometry[23] != 0;
+        const int64_t attentionCapacity = d.geometry[23];
         const int32_t gap = int32_t(d.geometry[19]);
         const int64_t attentionStride = d.geometry[18];
         const uint64_t deviceOut = d.pointers[8];
@@ -931,7 +933,7 @@ public:
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_MTE2>();
         for (int32_t row = first; row < end; ++row) {
-            int32_t count = 0;
+            int32_t count = 0, compactCount = 0;
             for (int32_t base = 0; base < topk; base += kTile) {
                 const int32_t extent = topk - base < kTile ? topk - base : kTile;
                 // staging (physical) is dense; the staged device ids live in the
@@ -1013,6 +1015,38 @@ public:
                     }
                     devPtr[local] = physical;
                 }
+                if (compact) {
+                    // C8 consumes a stable compaction of in-capacity mapped IDs.
+                    // Reuse the union's resolved device IDs instead of translating
+                    // resident references through both page tables again. Keep
+                    // the mapping in int64, matching the scalar fallback even
+                    // for out-of-range device IDs and large attention strides.
+                    auto *resPtr = reinterpret_cast<__ubuf__ int32_t *>(result.GetPhyAddr());
+                    int32_t kept = 0;
+                    if (gap == 128) {
+                        for (int32_t i = 0; i < extent; ++i) {
+                            const int32_t device = devPtr[i];
+                            if (device >= 0 && int64_t(device) < attentionCapacity) {
+                                resPtr[kept++] = device;
+                            }
+                        }
+                    } else {
+                        const int64_t gap64 = int64_t(gap);
+                        for (int32_t i = 0; i < extent; ++i) {
+                            const int32_t device = devPtr[i];
+                            if (device < 0) continue;
+                            const int64_t mapped = int64_t(device >> 7) * gap64 + (device & 127);
+                            if (mapped >= 0 && mapped < attentionCapacity) {
+                                resPtr[kept++] = int32_t(mapped);
+                            }
+                        }
+                    }
+                    Store(deviceOut, stageAt, devV, extent);
+                    Store(attentionOut, int64_t(row) * attentionStride + compactCount, result, kept);
+                    compactCount += kept;
+                    Sync<HardEvent::S_MTE2>();
+                    continue;
+                }
                 Sync<HardEvent::S_V>();
                 Cast(scratch.ReinterpretCast<float>(), devV, RoundMode::CAST_NONE, extent);
                 PipeBarrier<PIPE_V>();
@@ -1036,6 +1070,14 @@ public:
                 Store(deviceOut, stageAt, devV, extent);
                 Store(attentionOut, int64_t(row) * attentionStride + base, result, extent);
                 Sync<HardEvent::S_MTE2>();
+            }
+            if (compact) {
+                // Fill only after every staged device tile in this row was read.
+                for (int32_t base = compactCount; base < topk; base += kTile) {
+                    const int32_t extent = topk - base < kTile ? topk - base : kTile;
+                    Store(attentionOut, int64_t(row) * attentionStride + base, minusOne, extent);
+                }
+                count = compactCount;
             }
             rowOut.SetValue(0, count);
             Store(d.pointers[11], int64_t(row) * d.geometry[20], rowOut, 1);
@@ -1155,7 +1197,7 @@ public:
         // The scalar union stages in order[0 .. kTile] and order[kTile .. 2 * kTile],
         // so handoff checks orderWords covers both tiles.
         const bool handoff = !d.pointers[15] && d.pointers[9] && d.pointers[10] &&
-            d.geometry[23] == 0 && d.geometry[16] == 128 &&
+            d.geometry[16] == 128 &&
             d.geometry[18] >= topk && d.geometry[19] <= int64_t(INT32_MAX) &&
             orderWords >= 2 * kTile;
         const int32_t emitBase = permWords;
