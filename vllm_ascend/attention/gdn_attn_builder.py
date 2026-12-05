@@ -33,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -130,6 +131,13 @@ def _treat_single_token_prefills_with_state_as_decodes(
 
 
 @dataclass
+class KDAChunk32Metadata:
+    cu_seqlens: torch.Tensor
+    chunk_indices: torch.Tensor
+    chunk_offsets: torch.Tensor
+
+
+@dataclass
 class GDNChunkedPrefillMetadata:
     cu_seqlens_host: tuple[int, ...]
     chunk_indices_chunk64_host: tuple[int, ...]
@@ -145,6 +153,7 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    kda_chunk32: KDAChunk32Metadata | None = None
 
 
 @dataclass
@@ -296,6 +305,7 @@ def _build_non_spec_chunked_prefill_metadata(
     cu_seqlens_cpu: torch.Tensor,
     device: torch.device,
     build_device_metadata: bool = True,
+    build_kda_chunk32_metadata: bool = False,
 ) -> GDNChunkedPrefillMetadata:
     chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
     head_sharded_pcp = isinstance(builder, AscendGDNPCPMetadataBuilder)
@@ -336,16 +346,23 @@ def _build_non_spec_chunked_prefill_metadata(
     else:
         cu_seqlens_kern = tuple(cu_seqlens_kern)
 
-    # Use the same index builder as chunk64, with the compacted sequence IDs
-    # passed to the A5 kernel. Every GDN layer reuses this metadata instance.
+    # Chunk32 kernels consume the compacted sequence order used by the state gather.
     chunk_indices_chunk32_host = None
-    if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
-        chunk_cu_seqlens_cpu = cu_seqlens_cpu if cu_seqlens_kern is None else cu_seqlens_cpu.new_tensor(cu_seqlens_kern)
-        if chunk_cu_seqlens_cpu.numel() > 1:
-            chunk_indices_chunk32 = prepare_chunk_indices(chunk_cu_seqlens_cpu, _GDN_CHUNK32_SIZE)
-            chunk_indices_chunk32_host = tuple(chunk_indices_chunk32.to(torch.int64).reshape(-1).tolist())
-        else:
-            # With no nonempty sequences, prepare_chunk_indices would call torch.cat([]).
+    kda_chunk32 = None
+    native_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+    if native_chunk32 or build_kda_chunk32_metadata:
+        compact_cu = cu_seqlens_cpu if cu_seqlens_kern is None else cu_seqlens_cpu.new_tensor(cu_seqlens_kern)
+        if compact_cu.numel() > 1:
+            indices = prepare_chunk_indices(compact_cu, _GDN_CHUNK32_SIZE)
+            if native_chunk32:
+                chunk_indices_chunk32_host = tuple(indices.to(torch.int64).reshape(-1).tolist())
+            if build_kda_chunk32_metadata:
+                kda_chunk32 = KDAChunk32Metadata(
+                    cu_seqlens=compact_cu.to(device=device, dtype=torch.int64, non_blocking=True),
+                    chunk_indices=indices.to(device=device, non_blocking=True),
+                    chunk_offsets=prepare_chunk_offsets(compact_cu, _GDN_CHUNK32_SIZE).to(device, non_blocking=True),
+                )
+        elif native_chunk32:
             chunk_indices_chunk32_host = ()
 
     if build_device_metadata:
@@ -371,6 +388,7 @@ def _build_non_spec_chunked_prefill_metadata(
         cu_seqlens_host=cu_seqlens_host,
         chunk_indices_chunk64_host=tuple(chunk_indices_chunk64.to(torch.int64).reshape(-1).tolist()),
         chunk_indices_chunk32_host=chunk_indices_chunk32_host,
+        kda_chunk32=kda_chunk32,
         **device_chunk_metadata,
         cu_seqlens_kern=cu_seqlens_kern,
         keep_meta=keep_meta,
@@ -433,6 +451,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+        self._kda_triton_chunk32 = (
+            getattr(text_config, "model_type", None) == "glm5_next_text"
+            and get_ascend_config().kda_prefill_chunk_size == _GDN_CHUNK32_SIZE
+        )
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
@@ -1264,6 +1287,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     prefill_query_start_loc_cpu,
                     query_start_loc.device,
                     build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+                    build_kda_chunk32_metadata=self._kda_triton_chunk32,
                 )
                 # Common GDN/KDA callers also consume the upstream chunk fields.
                 chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
@@ -1850,6 +1874,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 non_spec_query_cpu[num_decodes:] - num_decode_tokens,
                 m.seq_lens.device,
                 build_device_metadata=False,
+                build_kda_chunk32_metadata=self._kda_triton_chunk32,
             )
         self._attach_non_spec_prefill_metadata(metadata, chunk, non_spec_states)
         self._attach_spec_decode_metadata(metadata, spec_lengths, self._spec_conv_indices)

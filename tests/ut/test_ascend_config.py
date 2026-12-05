@@ -2536,6 +2536,69 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         with self.assertRaises(ValueError):
             init_ascend_config(vc)
 
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kda_prefill_chunk_size_preserves_chunk64(self, _mock_fix):
+        for additional_config in ({}, {"kda_prefill_chunk_size": 64}):
+            with self.subTest(additional_config=additional_config):
+                vc = VllmConfig()
+                vc.additional_config = additional_config
+                self.assertEqual(init_ascend_config(vc).kda_prefill_chunk_size, 64)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kda_prefill_chunk_size_accepts_chunk32_on_a2_and_a3(self, _mock_fix):
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with (
+                self.subTest(device_type=device_type),
+                patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device_type),
+                ),
+            ):
+                vc = VllmConfig()
+                vc.model_config.hf_text_config.model_type = "glm5_next_text"
+                vc.additional_config = {"kda_prefill_chunk_size": 32}
+                self.assertEqual(init_ascend_config(vc).kda_prefill_chunk_size, 32)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kda_prefill_chunk_size_rejects_invalid_values(self, _mock_fix):
+        for value in (16, 128, "32"):
+            with self.subTest(value=value):
+                vc = VllmConfig()
+                vc.additional_config = {"kda_prefill_chunk_size": value}
+                with self.assertRaisesRegex(ValueError, "kda_prefill_chunk_size"):
+                    init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kda_prefill_chunk_size_rejects_unsupported_combinations(self, _mock_fix):
+        cases = (
+            ("qwen3", AscendDeviceType.A3, 1, 1, "align", r"GLM-5\.3-Flash"),
+            ("glm5_next_text", AscendDeviceType.A5, 1, 1, "align", "Ascend A2 or A3"),
+            ("glm5_next_text", AscendDeviceType._310P, 1, 1, "align", "Ascend A2 or A3"),
+            ("glm5_next_text", AscendDeviceType.A3, 2, 1, "align", "context parallel sizes of 1"),
+            ("glm5_next_text", AscendDeviceType.A3, 1, 2, "align", "context parallel sizes of 1"),
+            ("glm5_next_text", AscendDeviceType.A3, 1, 1, "all", "Mamba prefill checkpoints"),
+        )
+        for model_type, device_type, pcp, dcp, cache_mode, expected_error in cases:
+            with (
+                self.subTest(model_type=model_type, device_type=device_type, pcp=pcp, dcp=dcp, cache_mode=cache_mode),
+                patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device_type),
+                ),
+            ):
+                vc = VllmConfig()
+                vc.model_config.hf_text_config.model_type = model_type
+                vc.parallel_config.prefill_context_parallel_size = pcp
+                vc.parallel_config.decode_context_parallel_size = dcp
+                vc.cache_config.mamba_cache_mode = cache_mode
+                vc.additional_config = {"kda_prefill_chunk_size": 32}
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    init_ascend_config(vc)
+
 
 class TestKVPPConfig(TestBase):
     def test_graph_modes(self):

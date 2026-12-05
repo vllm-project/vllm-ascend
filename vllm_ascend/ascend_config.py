@@ -537,6 +537,7 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "kda_prefill_chunk_size": 64,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -663,6 +664,8 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # Experimental Triton prefill for supported KDA layers.
+    kda_prefill_chunk_size: Literal[32, 64] = 64
     shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
@@ -807,6 +810,19 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.kda_prefill_chunk_size == 32:
+            text_config = getattr(vc.model_config, "hf_text_config", None)
+            if getattr(text_config, "model_type", None) != "glm5_next_text":
+                raise ValueError("kda_prefill_chunk_size=32 currently requires GLM-5.3-Flash.")
+            if not get_current_hardware_profile().supports(HardwareCapability.TRITON_KDA_PREFILL_CHUNK32):
+                raise ValueError("kda_prefill_chunk_size=32 currently requires Ascend A2 or A3.")
+            if (
+                vc.parallel_config.prefill_context_parallel_size != 1
+                or vc.parallel_config.decode_context_parallel_size != 1
+            ):
+                raise ValueError("kda_prefill_chunk_size=32 requires prefill and decode context parallel sizes of 1.")
+            if vc.cache_config.mamba_cache_mode == "all":
+                raise ValueError("kda_prefill_chunk_size=32 does not support internal Mamba prefill checkpoints.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
