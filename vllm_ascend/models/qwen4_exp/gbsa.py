@@ -8,6 +8,7 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention_metadata,
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
+from vllm_ascend.ops.triton.qwen4_exp.hisparse import pack_qsa_gbsa_rows
 
 GBSA_COMPRESS_RATIO = 4
 GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
@@ -33,9 +34,6 @@ def qsa_gbsa_attention(
         raise ValueError("QSA GBSA requires 4-D K/V caches")
     if key_cache.shape != value_cache.shape:
         raise ValueError("QSA GBSA requires matching K/V cache shapes")
-    # The table width counts logical kernel pages; pool rows also include
-    # packed gaps and therefore do not describe the sequence-length bound.
-    logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
     num_kv_heads = key_cache.shape[2]
     if query.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("QSA GBSA requires FP16/BF16 query")
@@ -45,8 +43,8 @@ def qsa_gbsa_attention(
         raise ValueError("QSA GBSA requires compact LI-v2 indices")
     if min(key_cache.shape[:3]) == 0 or min(block_table.shape) == 0:
         raise ValueError("QSA GBSA requires nonempty KV cache and block table")
-    if key_cache.shape != value_cache.shape or key_cache.shape[-1] != query.shape[-1]:
-        raise ValueError("QSA GBSA requires matching KV shapes and Q/K head dimensions")
+    if key_cache.shape[-1] != query.shape[-1]:
+        raise ValueError("QSA GBSA requires matching Q/K head dimensions")
     if key_cache.shape[1] != GBSA_PAGE_SIZE:
         raise ValueError("QSA GBSA requires 128-token paged KV cache")
     if query.shape[1] % num_kv_heads:
@@ -83,12 +81,48 @@ def qsa_gbsa_attention(
         # Single-token draft graphs replay one query per row, including padded requests.
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
-    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
+    prepared = prepare_qsa_gbsa_inputs(
         compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, query_start_loc
     )
+    return run_prepared_qsa_gbsa(
+        query, key_cache, value_cache, *prepared, output, prepared_metadata, max_query_len=effective_max_query_len
+    )
+
+
+def run_packed_qsa_gbsa(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+    visible: torch.Tensor,
+    source_table: torch.Tensor | None,
+    cu_q: torch.Tensor,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    keys, values, groups, lengths, table = pack_qsa_gbsa_rows(
+        cache, indices, counts, visible, source_table, query.shape[-1]
+    )
+    run_prepared_qsa_gbsa(query, keys, values, groups, counts, lengths, cu_q, table, output)
+    return lengths
+
+
+def run_prepared_qsa_gbsa(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    sparse_idx: torch.Tensor,
+    sparse_count: torch.Tensor,
+    row_visible_lens: torch.Tensor,
+    cu_q: torch.Tensor,
+    row_block_table: torch.Tensor,
+    output: torch.Tensor,
+    prepared_metadata: torch.Tensor | None = None,
+    *,
+    max_query_len: int = 1,
+) -> torch.Tensor:
     common = dict(
         cu_seqlens_q=cu_q,
-        seqused_kv=kv_lengths,
+        seqused_kv=row_visible_lens,
         layout_q="TND",
         layout_kv="PA_BBND",
         layout_sparse_pattern=4,
@@ -100,15 +134,16 @@ def qsa_gbsa_attention(
     )
     metadata = prepared_metadata
     if metadata is None:
+        # Use logical pages from the table. The cache can include packed gaps.
         metadata = generic_block_sparse_attention_metadata(
             sparse_idx,
             sparse_count,
             query.shape[1],
-            num_kv_heads,
+            key_cache.shape[2],
             query.shape[-1],
             [1, GBSA_COMPRESS_RATIO],
-            max_seqlen_q=effective_max_query_len,
-            max_seqlen_kv=int(logical_max_seqlen_kv),
+            max_seqlen_q=max_query_len,
+            max_seqlen_kv=row_block_table.shape[1] * GBSA_PAGE_SIZE,
             **common,
         )
     result, _ = generic_block_sparse_attention(
@@ -119,7 +154,7 @@ def qsa_gbsa_attention(
         sparse_count,
         [1, GBSA_COMPRESS_RATIO],
         metadata=metadata,
-        block_table=page_table,
+        block_table=row_block_table,
         softmax_scale=query.shape[-1] ** -0.5,
         **common,
     )

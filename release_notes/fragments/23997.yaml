@@ -1,0 +1,4 @@
+pr: 23997
+entries:
+  - category: performance
+    text: Optimized Qwen3.8-Flash-Next HiSparse decode KV packing for eager execution and full decode graphs. Fully resident eager batches can skip residency resolution, and eager single-token decode builds QSA indexer metadata with one Triton launch per cache group.

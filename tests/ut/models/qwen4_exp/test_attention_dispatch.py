@@ -222,7 +222,8 @@ def load_builder(*, full_graph=False):
         build_qsa_request_plan=plan,
     )
     exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["AscendQSAMetadataBuilder"](), plans
+    builder_cls = namespace["AscendQSAMetadataBuilder"]
+    return builder_cls.__new__(builder_cls), plans
 
 
 def test_metadata_builder_keeps_decode_capture_on_gbsa():
