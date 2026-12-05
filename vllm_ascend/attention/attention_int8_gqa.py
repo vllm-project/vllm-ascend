@@ -45,9 +45,6 @@ QFA_INT8_SCALE_LEVEL = 127.0
 QFA_MASK_NO_MASK = 0
 QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
-# The paged INT8 operator contract caps one quant_flash_attn call at this
-# many sequences; the scheduler limit must not exceed it.
-QFA_INT8_MAX_SEQS_PER_CALL = 256
 
 
 def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: int) -> tuple[int, int, int]:
@@ -224,12 +221,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             raise NotImplementedError(
                 "A3 QFA INT8 requires A2/A3 hardware: the quant_flash_attn INT8 "
                 "paged operator (quant_mode=12) has no kernel for this device."
-            )
-        if self.vllm_config.scheduler_config.max_num_seqs > QFA_INT8_MAX_SEQS_PER_CALL:
-            raise ValueError(
-                f"A3 QFA INT8 supports at most {QFA_INT8_MAX_SEQS_PER_CALL} sequences "
-                f"per operator call (the paged INT8 contract), but --max-num-seqs is "
-                f"{self.vllm_config.scheduler_config.max_num_seqs}."
             )
 
     def _capture_safe_constants(self, device):
