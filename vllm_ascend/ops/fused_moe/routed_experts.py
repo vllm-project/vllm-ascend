@@ -28,7 +28,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -560,12 +560,22 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
+    def can_use_mega_gate(self, backend, gate, hidden_states):
+        return (
+            not _EXTRA_CTX.in_profile_run
+            and not self.mix_placement
+            and isinstance(self.router, AscendFusedTopKRouter)
+            and backend.supports_mega_gate(self, gate, hidden_states)
+        )
+
     def forward_impl(
         self,
         *,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        mega_gate: torch.nn.Module | None = None,
+        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -605,6 +615,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             replace_allreduce=self.moe_config.is_sequence_parallel,
             quant_type=prepare_quant_type,
         )
+        if prequantized_mx is not None and prepare_output.hidden_states is not hidden_states:
+            # A changed token order or padded shape needs its own quantization.
+            prequantized_mx = None
         hidden_states = prepare_output.hidden_states
         router_logits = prepare_output.router_logits
         mc2_mask = prepare_output.mc2_mask
@@ -612,23 +625,37 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
+        if mega_gate is None:
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
+        else:
+            topk_weights = topk_ids = None
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
-            fused_experts_results: FusedExpertsResult = self.quant_method.apply(
-                layer=self,
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=None,
-                shared_experts_input=None,
-            )
+            if mega_gate is None:
+                fused_experts_results: FusedExpertsResult = self.quant_method.apply(
+                    layer=self,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=None,
+                    shared_experts_input=None,
+                )
+            else:
+                assert self.moe_config.deepgemm_mega_moe and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+                fused_experts_results = self._deepgemm_mega_moe.apply(
+                    self,
+                    hidden_states,
+                    None,
+                    None,
+                    gate=mega_gate,
+                    prequantized_mx=prequantized_mx,
+                )
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None

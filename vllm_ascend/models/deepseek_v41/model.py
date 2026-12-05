@@ -87,6 +87,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.fused_moe.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
@@ -342,6 +343,51 @@ class DeepseekV41MoE(nn.Module):
             is_sequence_parallel=self.is_sequence_parallel,
             n_shared_experts=config.n_shared_experts if self.is_fusion_moe_shared_experts_enabled else 0,
             hash_indices_table=self.gate.tid2eid,
+        )
+
+    def forward_after_mega_mhc(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        pre: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        projection: torch.Tensor,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+        gamma: torch.Tensor,
+        norm_eps: float,
+        hc_eps: float,
+        iterations: int,
+        *,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Use the model's mHC producer and consume its MXFP8 in one graph op."""
+        if self.tp_size != 1 or self.is_sequence_parallel:
+            return None
+        config = get_ascend_config()
+        if not config.enable_deepgemm_mhc_fp8_handoff or config.ascend_compilation_config.enable_super_kernel:
+            return None
+        runner = self.experts
+        routed = getattr(runner, "routed_experts", None)
+        backend = getattr(routed, "_deepgemm_mega_moe", None)
+        if backend is None or backend.mega_gate is None or routed.enable_npugraph_ex_static_kernel:
+            return None
+        return mega_mhc_moe(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            projection,
+            scale,
+            base,
+            gamma,
+            norm_eps,
+            hc_eps,
+            iterations,
+            runner.layer_name,
+            input_ids,
         )
 
     def forward(
