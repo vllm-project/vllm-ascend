@@ -168,6 +168,9 @@ class NPUModelRunner(GPUModelRunner):
     max_num_tokens: int
     tree_shape: TreeShape | None = None
     tree_commit: "TreeCommitCoordinator | None" = None
+    # This step's batch, kept reachable for postprocess_sampled: upstream
+    # sample_tokens clears execute_model_state before calling it.
+    _sample_input_batch: AscendInputBatch | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -251,7 +254,6 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         self.update_stream = None
-        self.tree_kv_compact = None
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             self.update_stream = torch.npu.Stream()
 
@@ -396,15 +398,12 @@ class NPUModelRunner(GPUModelRunner):
         if self.tree_shape is not None:
             from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
             from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
-            from vllm_ascend.worker.v2.spec_decode.tree.kv_compaction import TreeKVCacheCompactor
 
             assert isinstance(self.speculator, AscendDFlash2TreeSpeculator)
             assert isinstance(self.model_state, AscendTreeMambaHybridModelState)
             # Upstream load_model sizes the target from the draft depth.
             self.decode_query_len = self.tree_shape.target_verification_width
-            self.tree_kv_compact = TreeKVCacheCompactor(self)
             self.tree_commit = TreeCommitCoordinator(self, self.model_state)
-            self.speculator.tree_commit = self.tree_commit
             with self.jit_warmup_registry.activate():
                 fused_tree_spec_prep.register_warmup(
                     draft_tokens_stride=self.req_states.draft_tokens.stride(0),
@@ -434,7 +433,9 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
+        self._sample_input_batch = state.input_batch if state is not None else None
         output = super().sample_tokens(grammar_output)
+        self._sample_input_batch = None
         self._lmhead_pad_size = None
         if (
             self.tree_shape is not None
@@ -1618,18 +1619,7 @@ class NPUModelRunner(GPUModelRunner):
         if tree_commit is not None:
             sampler = self.rejection_sampler
             if sampler.acceptance is not None:
-                # Fused path: stage the commit inputs here; the [KV-compact,
-                # state-postprocess] kernels then replay inside the fused
-                # commit+prep graph at the next propose (same stream, same
-                # order relative to every consumer). Staging falls back to
-                # the eager commit whenever ineligible.
-                if not tree_commit.stage_merged(
-                    idx_mapping,
-                    sampler.acceptance,
-                    num_rejected,
-                    num_sampled,
-                ):
-                    tree_commit.commit(idx_mapping, sampler.acceptance, num_rejected=num_rejected)
+                tree_commit.commit(idx_mapping, sampler.acceptance, num_rejected=num_rejected)
                 sampler.acceptance = None
 
         if draft_tokens is None:
@@ -1650,12 +1640,6 @@ class NPUModelRunner(GPUModelRunner):
                 query_start_loc,
                 draft_tokens,  # type: ignore[call-arg]
             )
-
-        # post_update (inside super().postprocess_sampled) has now incremented
-        # num_computed; the deferred ⑥ must see this post-increment value, the
-        # same one the eager postprocess_state received.
-        if tree_commit is not None:
-            self.model_state.stage_pp_num_computed(self.req_states.num_computed_tokens.gpu)
 
         # Non-last PP stages receive rejections without owning a speculator.
         if self.speculator is not None or self.sync_spec_pp_cpu_counts:
