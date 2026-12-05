@@ -873,23 +873,23 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         return params_dict
 
     def process_weights_after_loading(self, layer):
-        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
-            self._process_modelslim_weights(layer)
-            return
-        if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
-            layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
-        else:
-            layer.weight_scale.data = layer.weight_scale.data.view(torch.int32) >> 23 & 0xFF
-            layer.weight_scale.data = layer.weight_scale.data.to(torch.uint8)
         if self.block_size % self.group_size != 0:
             raise ValueError(
                 "MXFP8 weight block size must be divisible by the "
                 f"runtime group size, got block_size={self.block_size}, "
                 f"group_size={self.group_size}"
             )
-        input_repeat = self.block_size // self.group_size
-        layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
-        layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+        if self.quant_method != ASCEND_QUANTIZATION_METHOD:
+            if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
+                layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
+            else:
+                layer.weight_scale.data = layer.weight_scale.data.view(torch.int32) >> 23 & 0xFF
+                layer.weight_scale.data = layer.weight_scale.data.to(torch.uint8)
+
+            input_repeat = self.block_size // self.group_size
+            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
+            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+
         n_dim, k_dim = layer.weight_scale.data.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
         layer.weight.data = layer.weight.data.transpose(0, 1)
@@ -913,27 +913,3 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
-
-    def _process_modelslim_weights(self, layer):
-        wo_a_3d = getattr(layer, "prefix", "").endswith("wo_a") and getattr(layer, "o_lora_rank", 0) > 0
-        if not wo_a_3d:
-            super().process_weights_after_loading(layer)
-            return
-        if getattr(layer, "_mxfp8_transformed", False):
-            return
-
-        n_dim, k_dim = layer.weight_scale.data.shape
-        if layer.weight_scale.data.shape[-1] % 2 != 0:
-            reshaped_scale = F.pad(layer.weight_scale.data, (0, 1), mode="constant", value=0)
-            reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
-        else:
-            reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-
-        n_local_groups = layer.weight.data.shape[0] // layer.o_lora_rank
-        layer.weight.data = (
-            layer.weight.data.reshape(n_local_groups, layer.o_lora_rank, -1).transpose(1, 2).contiguous()
-        )
-        layer.weight_scale.data = (
-            reshaped_scale.reshape(n_local_groups, layer.o_lora_rank, -1, 2).transpose(1, 2).contiguous()
-        )
-        layer._mxfp8_transformed = True

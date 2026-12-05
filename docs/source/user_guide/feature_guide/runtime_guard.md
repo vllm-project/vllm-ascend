@@ -39,7 +39,7 @@ Edit the live `runtime_config.json` (JSONC comments/trailing commas OK) and set:
 
 - `detector.<name>.enabled`: `true`
 - `detector.<name>.on_trigger`: `["report", "dump_kv"]`
-- `dump.auto_max_times`: e.g. `3` (required for auto dump quota)
+- `dump.auto_max_times`: e.g. `3` (required for auto dump quota; **per DP process**, allows exactly 3 kept dumps)
 - To include the request’s prompt and generated token IDs in `request_info.json`, set `report.save_sensitive_info` to `true`. Each rank’s layer files carry the same `req_id` and record the wave when KV was copied.
 - With `dump_kv.scope=all_requests`, each request’s JSON contains its own token counts and optional token IDs. For a peer request, `detail.trigger_req_id` identifies the request that raised the alert. A `token_repeat` report’s output ends at the sample that triggered it, even if later samples arrived while detection was queued.
 
@@ -87,7 +87,9 @@ runtime/
     kv_cache/<incident_type>/<req_id>/wave_*/request_info.json
 ```
 
-Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_trigger`, not whether D2H finished), `dump_arm_wave`, `dump_dir`, and optionally `request_finished_at_dump` (finish-wave arm — KV may be freed/reused). Same `(type, req_id)` is capped by `report.max_per_req` (default 1); reaching the cap stops detection for that request. Wave backoff (64, then doubles) spaces further writes when the cap is higher. Default `on_trigger` includes `report`.
+Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_trigger`, not whether D2H finished), `dump_count` (process-local units **after** `dump_kv` prepare), `dump_max_times`, optional `dump_skip_reason` (`quota_exceeded` / `cooldown_active` / other pre-arm skips — these do **not** create dump directories), `dump_arm_wave`, `dump_dir`, and optionally `request_finished_at_dump` (finish-wave arm — KV may be freed/reused). Same `(type, req_id)` is capped by `report.max_per_req` (default 1); reaching the cap stops detection for that request. Wave backoff (64, then doubles) spaces further writes when the cap is higher. Default `on_trigger` includes `report`.
+
+**Counting dumps on disk:** prefer directories that contain `request_info.json` or `*.pt`. Pre-arm rejects no longer mkdir under `{dump_root}/{type}/{req_id}/`. TP shard dirs (`dp*_tp*`) are coverage shards for one arm, not extra quota units. Process restart resets in-memory quota; a shared `/data` tree can accumulate across restarts.
 
 ## Detectors
 
@@ -153,7 +155,7 @@ Code-path analysis and live verification are tracked separately; Status below re
 | Spec / MTP / adaptive | Partial | `spec_acceptance` needs real draft lengths, not padded row width ([#22027](https://github.com/vllm-project/vllm-ascend/issues/22027)). |
 | Hybrid / multi KV group / draft KV | Partial | The dump includes draft layers registered by name on the runner, using each layer's own group's blocks. `request_info.json` records scheduler block IDs in `manager_block_ids_by_group`. Each layer shard lists the physical pages copied in `block_ids`. KV contents reflect `dump_copy_wave`. |
 | C8 (INT8 KV cache) / TQ4 (quantized sparse flash-attention KV) / kernel pages | Partial | Prefer forward-context tuple KV; expand manager→kernel ids when `blocks_per_kv_block > 1` ([#22025](https://github.com/vllm-project/vllm-ascend/issues/22025)). |
-| Prefix cache / APC | Caveat | Before D2H, each rank checks the saved block rows against the request’s current rows. Released or remapped rows produce `dump_skipped.json` with reason `request_blocks_unverified`. Once TP0 creates the shard directory, the automatic dump counts toward `dump.auto_max_times` even if it writes only the skip marker. Shared pages can still contain writes from another request. |
+| Prefix cache / APC | Caveat | Before D2H, each rank checks the saved block rows against the request’s current rows. Released or remapped rows produce `dump_skipped.json` with reason `request_blocks_unverified`. An automatic dump keeps its `dump.auto_max_times` unit only when the drain produces at least one KV snapshot; a drain that writes only the skip marker refunds the unit and clears the cooldown. Shared pages can still contain writes from another request. |
 | KV Pool / Offload / PD disagg | Caveat | Dump reads **device** `kv_caches` only; not a first-class offload/remote source. |
 | Grammar / structured output | Supported | `logits_finite` default async gate may observe post-grammar logits; use `item_sync: true` for sync kind. |
 
