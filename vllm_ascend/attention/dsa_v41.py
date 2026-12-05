@@ -172,17 +172,16 @@ def build_replay_swa_visible_lens(
     guarantees ``num_tokens`` is the sum of the query lengths, as
     :func:`build_dspark_swa_indices` does for the other user of this channel.
     """
-    query_lens = query_start_loc[1:] - query_start_loc[:-1]
-    req_ids = torch.repeat_interleave(
-        torch.arange(query_lens.shape[0], device=query_start_loc.device, dtype=torch.long),
-        query_lens,
-        output_size=num_tokens,
-    )
-    token_offsets = torch.arange(num_tokens, device=query_start_loc.device) - query_start_loc[req_ids]
-    positions = seq_lens[req_ids] - query_lens[req_ids] + token_offsets
-    lower = replay_start[: query_lens.shape[0]].to(positions.dtype)[req_ids]
-    start_positions = torch.maximum(positions - int(window_size) + 1, lower).clamp_min(0)
-    return (positions - start_positions + 1).to(torch.int32).unsqueeze(1)
+    query_ends = query_start_loc[1:]
+    query_lens = query_ends - query_start_loc[:-1]
+    num_reqs = query_lens.shape[0]
+    # For a flattened query row r, its KV position is seq_len - query_end + r.
+    # Fold the nonnegative replay floor into this per-request base before
+    # expanding it, so no per-token gathers of request metadata are needed.
+    visible_bases = seq_lens[:num_reqs].long() - query_ends - replay_start[:num_reqs].clamp_min(0) + 1
+    visible_lens = torch.repeat_interleave(visible_bases, query_lens, output_size=num_tokens)
+    visible_lens.add_(torch.arange(num_tokens, device=query_start_loc.device))
+    return visible_lens.clamp_max_(int(window_size)).to(torch.int32).unsqueeze(1)
 
 
 @dataclass
