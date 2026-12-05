@@ -11,6 +11,7 @@ from pathlib import Path
 from shlex import split
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pytest
 
@@ -216,7 +217,8 @@ def test_native_rebuild_replaces_package_only_after_success(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("missing", [None, "native extension", "JIT header"])
-def test_verify_artifacts_without_runtime(tmp_path, missing):
+@pytest.mark.parametrize("source", ["directory", "wheel"])
+def test_verify_artifacts_without_runtime(tmp_path, missing, source):
     for kind, filename in (
         ("native extension", f"_C{EXTENSION_SUFFIXES[0]}"),
         ("JIT header", "include/deep_gemm/mega_mhc.hpp"),
@@ -227,8 +229,20 @@ def test_verify_artifacts_without_runtime(tmp_path, missing):
             artifact.parent.mkdir(parents=True, exist_ok=True)
             artifact.touch()
 
+    if source == "wheel":
+        package_path = "vllm_ascend/third_party/deep_gemm"
+        artifact = tmp_path / "test.whl"
+        with ZipFile(artifact, "w") as wheel:
+            for file in tmp_path.rglob("*"):
+                if file.is_file() and file != artifact:
+                    wheel.write(file, f"{package_path}/{file.relative_to(tmp_path).as_posix()}")
+        mode = "--wheel"
+    else:
+        artifact = tmp_path
+        mode = "--artifacts-only"
+
     result = subprocess.run(
-        [sys.executable, "-I", "-S", str(ROOT / "tools/deepgemm/verify_install.py"), "--artifacts-only", str(tmp_path)],
+        [sys.executable, "-I", "-S", str(ROOT / "tools/deepgemm/verify_install.py"), mode, str(artifact)],
         capture_output=True,
         text=True,
     )
