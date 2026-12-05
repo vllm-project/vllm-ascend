@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
-    from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+    from vllm_ascend.worker.device_metadata import TargetDeviceMetadata, TargetDSAMetadata
     from vllm_ascend.worker.v2.kvpp import KVPPRuntime
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
@@ -87,6 +87,7 @@ class AscendModelState(DefaultModelState):
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
+    target_dsa_metadata: "TargetDSAMetadata | None" = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
     attn_metadata: dict[str, Any]
@@ -665,6 +666,8 @@ class AscendModelState(DefaultModelState):
         build_metadata: Callable[..., Any] = build_attn_metadata
         if self.device_metadata is not None:
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
+        elif self.target_dsa_metadata is not None:
+            build_metadata = partial(self.target_dsa_metadata.run_build, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
         self.attn_metadata = build_metadata(

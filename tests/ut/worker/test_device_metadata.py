@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -404,7 +405,8 @@ class Executor:
 
 class Builder:
     enabled = False
-    tasks = ()
+    tasks: tuple[DeviceMetadataTask, ...] = ()
+    prepare_device_metadata_replay: Callable[[], AbstractContextManager[None]]
 
     @contextmanager
     def defer_device_metadata(self, *, in_graph=False):
@@ -499,6 +501,71 @@ def test_executor_belongs_to_built_metadata(state):
         full_graph_mode=True,
     )
     assert result["cache"].device_metadata_executor is state.executor
+
+
+def test_dsa_full_graph_builds_at_first_use_per_forward(monkeypatch):
+    state = device_metadata.TargetDSAMetadata()
+    builder = Builder()
+    builder.prepare_device_metadata_replay = nullcontext
+    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    sas, qli = torch.empty(1), torch.empty(1)
+    calls = []
+
+    def build(**kwargs):
+        if builder.enabled:
+            builder.tasks = (
+                DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: calls.append("sas"), id(sas)),
+                DeviceMetadataTask(DeviceMetadataStage.INDEXER, lambda: calls.append("qli"), id(qli)),
+            )
+        return {key: SimpleNamespace(req_metadata=SimpleNamespace()) for key in ("first", "second")}
+
+    def prepare(**flags):
+        return state.run_build(build, attn_groups=groups, **flags)
+
+    with state.target_scope(replay=False):
+        assert not hasattr(prepare(full_graph_mode=False)["first"].req_metadata, "first_use_metadata")
+        resources = prepare(for_cudagraph_capture=True)
+    first, second = (resource.req_metadata for resource in resources.values())
+    assert first.first_use_metadata is second.first_use_metadata
+    assert not calls and not builder.tasks
+    context = SimpleNamespace(additional_kwargs={})
+    monkeypatch.setattr(device_metadata, "get_forward_context", lambda: context)
+    for _ in range(2):
+        context.additional_kwargs = {}
+        # Consume QLI before SAS and reuse it in a second layer.
+        device_metadata.prepare_dsa_metadata(second, DeviceMetadataStage.INDEXER, qli)
+        device_metadata.prepare_dsa_metadata(first, DeviceMetadataStage.INDEXER, qli)
+        device_metadata.prepare_dsa_metadata(first, DeviceMetadataStage.ATTENTION, sas)
+    assert calls == ["qli", "sas", "qli", "sas"]
+    # MTP draft prefill builds with the same groups outside the target scope.
+    draft = prepare(full_graph_mode=True, for_cudagraph_capture=True)
+    assert not hasattr(draft["first"].req_metadata, "first_use_metadata")
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+def test_dsa_full_graph_replay_only_refreshes_inputs(for_capture):
+    state = device_metadata.TargetDSAMetadata()
+    builder = Builder()
+    steps = []
+
+    @contextmanager
+    def refresh():
+        steps.append("refresh")
+        yield
+
+    builder.prepare_device_metadata_replay = refresh
+
+    def build(**kwargs):
+        assert not builder.enabled
+        steps.append("build")
+        return {"cache": SimpleNamespace(req_metadata=SimpleNamespace())}
+
+    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    with state.target_scope(replay=True):
+        metadata = state.run_build(build, attn_groups=groups, full_graph_mode=True, for_cudagraph_capture=for_capture)
+    assert not hasattr(metadata["cache"].req_metadata, "first_use_metadata")
+    assert steps == ["refresh", "build"]
+    assert not builder.tasks
 
 
 def test_wait_uses_forward_metadata_without_leaking_into_draft(monkeypatch):

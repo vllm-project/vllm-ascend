@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Callable, Hashable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -221,8 +221,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
+        dsa_metadata = getattr(model_state, "target_dsa_metadata", None)
+        target_scope = dsa_metadata.target_scope(replay=False) if dsa_metadata is not None else nullcontext()
         try:
-            with communicator_switch():
+            with communicator_switch(), target_scope:
                 return super().capture(
                     model,
                     model_state,

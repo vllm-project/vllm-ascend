@@ -52,7 +52,7 @@ from vllm_ascend.utils import (
     npu_stream_switch,
     vllm_version_is,
 )
-from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, prepare_dsa_metadata
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -243,7 +243,7 @@ class AscendIndexerOps:
         scale_cache: torch.Tensor,
         metadata: typing.Any,
     ) -> torch.Tensor:
-        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
+        prepare_dsa_metadata(metadata, DeviceMetadataStage.INDEXER, metadata.qli_metadata)
         topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
             query=query,
             key=key_cache,

@@ -14,11 +14,11 @@
 # limitations under the License.
 
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 import torch
 from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
@@ -186,6 +186,100 @@ def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
             executor = getattr(resource, "device_metadata_executor", None)
     if executor is not None:
         executor.wait(stage, group_id)
+
+
+class FirstUseMetadata:
+    """Capture each producer on its first consumer's stream in this forward."""
+
+    def __init__(self, tasks: Iterable[DeviceMetadataTask]):
+        self._builders = {task.group_id: task.run for task in tasks}
+
+    def prepare(self, output: torch.Tensor) -> None:
+        group_id = id(output)
+        # Warmup and capture can use the same prepared metadata. Scope reuse
+        # to the forward, so capture always records the producer itself.
+        computed = get_forward_context().additional_kwargs.setdefault("ascend_dsa_computed_metadata", set())
+        if group_id not in computed:
+            self._builders[group_id]()
+            computed.add(group_id)
+
+
+def prepare_dsa_metadata(request, stage: DeviceMetadataStage, output: torch.Tensor) -> None:
+    first_use = getattr(request, "first_use_metadata", None)
+    if first_use is None:
+        wait_for_device_metadata(stage, id(output))
+    else:
+        first_use.prepare(output)
+
+
+class TargetDSAMetadata:
+    """Manage first-use producers for V4 target graphs and MTP draft prefill."""
+
+    def __init__(self, *, draft_c0_layers: Iterable[str] = ()):
+        self._draft_c0_layers = tuple(draft_c0_layers)
+        self._draft_c0_plans: dict[tuple[int, int], tuple[FirstUseMetadata, list[str]]] = {}
+        self._phase: Literal["target_capture", "target_replay", "draft_capture"] | None = None
+
+    @contextmanager
+    def _graph_scope(self, phase: Literal["target_capture", "target_replay", "draft_capture"]):
+        previous, self._phase = self._phase, phase
+        try:
+            yield
+        finally:
+            self._phase = previous
+
+    def target_scope(self, *, replay: bool):
+        return self._graph_scope("target_replay" if replay else "target_capture")
+
+    def draft_prefill_capture(self):
+        return self._graph_scope("draft_capture") if self._draft_c0_layers else nullcontext()
+
+    def run_build(self, build_fn, **kwargs):
+        full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
+        if self._phase is None or not full_graph:
+            return build_fn(**kwargs)
+
+        providers = {
+            id(builder): builder
+            for groups in kwargs["attn_groups"]
+            for group in groups
+            for builder in (group.get_metadata_builder(0),)
+            if hasattr(builder, "prepare_device_metadata_replay")
+        }
+        with ExitStack() as stack:
+            for provider in providers.values():
+                if self._phase == "target_replay":
+                    stack.enter_context(provider.prepare_device_metadata_replay())
+                else:
+                    stack.enter_context(provider.defer_device_metadata(in_graph=True))
+            if self._phase == "target_replay":
+                metadata = build_fn(**kwargs)
+                # A FULL target can feed an eager draft. Give its layers the
+                # C0 producer bound to this padded shape's persistent inputs.
+                if self._draft_c0_layers:
+                    first_use, layers = self._draft_c0_plans.get((kwargs["num_reqs"], kwargs["num_tokens"]), (None, ()))
+                    for layer in layers:
+                        metadata[layer].req_metadata.first_use_metadata = first_use
+                return metadata
+            try:
+                metadata = build_fn(**kwargs)
+            finally:
+                tasks = [task for provider in providers.values() for task in provider.take_device_metadata_tasks()]
+        first_use = FirstUseMetadata(tasks)
+        for resource in metadata.values():
+            request = getattr(resource, "req_metadata", None)
+            if request is not None:
+                request.first_use_metadata = first_use
+        if self._phase == "target_capture" and self._draft_c0_layers:
+            layers = [
+                layer
+                for layer in self._draft_c0_layers
+                if getattr(getattr(metadata.get(layer), "req_metadata", None), "sas_metadata", None) is not None
+            ]
+            outputs = {id(metadata[layer].req_metadata.sas_metadata) for layer in layers}
+            shape = (kwargs["num_reqs"], kwargs["num_tokens"])
+            self._draft_c0_plans[shape] = FirstUseMetadata(task for task in tasks if task.group_id in outputs), layers
+        return metadata
 
 
 class TargetDeviceMetadata:
