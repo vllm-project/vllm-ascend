@@ -583,8 +583,7 @@
 #       Remove only this embedding provisioning when the minimum supported vLLM
 #       version provides it in DeepseekV2Model; keep the unrelated PP transport.
 #
-#   3. `vllm.model_executor.models.deepseek_v2.DeepseekV2DecoderLayer.forward`
-#      `vllm.model_executor.models.deepseek_v2.DeepseekV2Model.forward`
+#   3. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model.forward`
 #      `vllm.model_executor.models.deepseek_v2.DeepseekV2ForCausalLM.set_aux_hidden_state_layers`
 #    Why:
 #       Ascend needs residual-aware aux capture, TP/SP gathering, and shared
@@ -592,17 +591,19 @@
 #       inference (`shape[0] != positions.shape[0]`) also fails at `T == 1`.
 #    How:
 #       Track SP state explicitly across layers in `DeepseekV2Model.forward`
-#       and patch `DeepseekV2DecoderLayer.forward` with `input_is_sequence_parallel`
-#       (vLLM #50691) until upstream exposes it.
+#       and gather sharded states back to replicated layout before handing off
+#       to upstream `DeepseekV2DecoderLayer.forward` when `T == 1` makes the
+#       shape check ambiguous (avoiding a full decoder-layer monkey-patch).
 #       Reuse EagleModelMixin's aux-slot layout, packing, and collection. Keep
 #       the Ascend TopK transport separate from the upstream aux-slot relay.
 #       Shared AUX_HIDDEN_STATES transport remains available to other models.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/50691
 #    Future Plan:
-#       Drop the decoder-layer patch once vLLM #50691 lands; remove the model
-#       forward patch when upstream extension points cover Ascend capture,
-#       gathering, and TopK transport without copying the forward.
+#       Drop the `T == 1` pre-gather workaround once upstream replaces
+#       shape-based SP inference in `DeepseekV2DecoderLayer.forward`; remove
+#       the model forward patch when upstream extension points cover Ascend
+#       capture, gathering, and TopK transport without copying the forward.
 #
 #   4. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model`
 #    Why:

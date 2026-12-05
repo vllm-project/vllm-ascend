@@ -446,6 +446,8 @@ class _SimulatedTPCollective:
         self.rank_local = threading.local()
         self._buf: list[torch.Tensor | None] = [None] * tp_size
         self.all_gather_calls = [0] * tp_size
+        self.model_all_gather_calls = [0] * tp_size
+        self.layer_all_gather_calls = [0] * tp_size
 
     def _exchange(self, tensor: torch.Tensor) -> list[torch.Tensor]:
         rank = self.rank_local.rank
@@ -459,8 +461,13 @@ class _SimulatedTPCollective:
         vals = self._exchange(tensor)
         return sum(vals[1:], vals[0]).clone()
 
-    def all_gather(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        self.all_gather_calls[self.rank_local.rank] += 1
+    def all_gather(self, tensor: torch.Tensor, dim: int = -1, *, source: str | None = None) -> torch.Tensor:
+        rank = self.rank_local.rank
+        self.all_gather_calls[rank] += 1
+        if source == "model":
+            self.model_all_gather_calls[rank] += 1
+        elif source == "layer":
+            self.layer_all_gather_calls[rank] += 1
         return torch.cat(self._exchange(tensor), dim=dim).clone()
 
     def reduce_scatter(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -546,9 +553,14 @@ def _build_sp_test_model(
 
 
 def _patch_tp_collectives(monkeypatch, tp_sim: _SimulatedTPCollective):
-    for module in (patch_deepseek_v2, native_deepseek_v2):
+    for module, source in ((patch_deepseek_v2, "model"), (native_deepseek_v2, "layer")):
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: tp_sim.tp_size, raising=False)
-        monkeypatch.setattr(module, "tensor_model_parallel_all_gather", tp_sim.all_gather, raising=False)
+        monkeypatch.setattr(
+            module,
+            "tensor_model_parallel_all_gather",
+            lambda t, dim=-1, source=source: tp_sim.all_gather(t, dim=dim, source=source),
+            raising=False,
+        )
         monkeypatch.setattr(module, "tensor_model_parallel_reduce_scatter", tp_sim.reduce_scatter, raising=False)
         monkeypatch.setattr(module, "sequence_parallel_chunk", tp_sim.sequence_parallel_chunk, raising=False)
 
@@ -556,6 +568,9 @@ def _patch_tp_collectives(monkeypatch, tp_sim: _SimulatedTPCollective):
 @pytest.mark.parametrize("tp_size,num_tokens", [(2, 1), (2, 2), (2, 3), (4, 1), (4, 3)])
 def test_sequence_parallel_forward_matches_dense_reference(monkeypatch, tp_size, num_tokens):
     # Real DeepSeek-V3 / GLM-5.3 layout: leading Dense layer(s) followed by SP-MoE layers.
+    # Upstream DeepseekV2DecoderLayer.forward stays unpatched; _patched_forward only
+    # pre-gathers sharded inputs at T == 1 where shape-based inference is ambiguous.
+    assert DeepseekV2DecoderLayer.forward.__module__ == native_deepseek_v2.__name__
     layer_is_moe = (False, True, True, True)
     aux_layers = (0, 2, 4)
     expected_all_gathers = 5
@@ -584,10 +599,47 @@ def test_sequence_parallel_forward_matches_dense_reference(monkeypatch, tp_size,
     sp_results = run_all_ranks(sp_sim, enable_sp=True)
 
     assert sp_sim.all_gather_calls == [expected_all_gathers] * tp_size
+    if num_tokens == 1:
+        assert sp_sim.model_all_gather_calls == [5] * tp_size
+        assert sp_sim.layer_all_gather_calls == [0] * tp_size
+    else:
+        # T > 1: zero extra model-loop gathers before SP layers; upstream layer gathers directly.
+        assert sp_sim.model_all_gather_calls == [3] * tp_size
+        assert sp_sim.layer_all_gather_calls == [2] * tp_size
     for rank in range(tp_size):
+        assert sp_results[rank][0].is_contiguous()
         torch.testing.assert_close(sp_results[rank][0], ref_results[rank][0], atol=1e-5, rtol=1e-5)
         for sp_a, ref_a in zip(sp_results[rank][1], ref_results[rank][1]):
             torch.testing.assert_close(sp_a, ref_a, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_all_gather_hidden_states_and_residual_returns_contiguous_tensors(monkeypatch, num_tokens, with_residual):
+    hidden_size = 4
+    shard_rows = (num_tokens + 1) // 2
+    hidden = torch.arange(shard_rows * hidden_size, dtype=torch.float32).reshape(shard_rows, hidden_size)
+    residual = hidden + 100.0 if with_residual else None
+    monkeypatch.setattr(
+        patch_deepseek_v2,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim: torch.cat([x, x + 10.0], dim=dim),
+    )
+
+    out_hidden, out_residual = patch_deepseek_v2._all_gather_hidden_states_and_residual(
+        hidden, residual, num_tokens, hidden_size
+    )
+
+    expected_hidden = torch.cat([hidden, hidden + 10.0], dim=0)[:num_tokens]
+    assert out_hidden.is_contiguous()
+    torch.testing.assert_close(out_hidden, expected_hidden)
+    if with_residual:
+        assert residual is not None
+        expected_residual = torch.cat([residual, residual + 10.0], dim=0)[:num_tokens]
+        assert out_residual is not None and out_residual.is_contiguous()
+        torch.testing.assert_close(out_residual, expected_residual)
+    else:
+        assert out_residual is None
 
 
 @pytest.mark.parametrize("is_sp", [False, True])
@@ -674,8 +726,7 @@ def test_pp_boundary_gathers_sequence_parallel_states_before_send(monkeypatch, n
     class _SPLayer:
         use_sequence_parallel_moe = True
 
-        def __call__(self, positions, hidden_states, residual, scaling, *, input_is_sequence_parallel=False):
-            assert input_is_sequence_parallel is False
+        def __call__(self, positions, hidden_states, residual, scaling):
             shard = hidden_states[: (num_tokens + 1) // 2]
             return shard + 1.0, shard + 2.0
 
@@ -695,4 +746,8 @@ def test_pp_boundary_gathers_sequence_parallel_states_before_send(monkeypatch, n
     assert isinstance(out, IntermediateTensors)
     assert out["hidden_states"].shape == (num_tokens, 4)
     assert out["residual"].shape == (num_tokens, 4)
+    assert out["hidden_states"].is_contiguous()
+    assert out["residual"].is_contiguous()
+    torch.testing.assert_close(out["hidden_states"][0], torch.full((4,), 2.0))
+    torch.testing.assert_close(out["residual"][0], torch.full((4,), 3.0))
     gather.assert_called_once()

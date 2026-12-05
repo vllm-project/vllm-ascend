@@ -1,4 +1,3 @@
-import inspect
 from collections.abc import Iterable
 from itertools import islice
 
@@ -10,7 +9,6 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
-    tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -27,24 +25,16 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models import deepseek_v2 as deepseek_v2_module
 from vllm.model_executor.models.deepseek_v2 import (
-    DeepseekAttention,
-    DeepseekV2DecoderLayer,
     DeepseekV2ForCausalLM,
     DeepSeekV2FusedQkvAProjLinear,
     DeepseekV2MLAAttention,
-    DeepseekV2MLP,
     DeepseekV2Model,
     Indexer,
     _get_llama_4_scaling,
     yarn_get_mscale,
 )
 from vllm.model_executor.models.interfaces import EagleModelMixin
-from vllm.model_executor.models.utils import (
-    PPMissingLayer,
-    extract_layer_index,
-    sequence_parallel_chunk,
-    spec_decode_needs_target_embed,
-)
+from vllm.model_executor.models.utils import PPMissingLayer, extract_layer_index, spec_decode_needs_target_embed
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
@@ -391,89 +381,12 @@ def _all_gather_hidden_states_and_residual(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     if residual is None:
         hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
-        return hidden_states[:num_tokens], None
+        return hidden_states[:num_tokens].contiguous(), None
     combined_states = torch.cat([hidden_states, residual], dim=-1)
     combined_states = tensor_model_parallel_all_gather(combined_states, 0)
     combined_states = combined_states[:num_tokens]
     hidden_states, residual = combined_states.split([hidden_size, hidden_size], dim=-1)
-    return hidden_states, residual.contiguous()
-
-
-def _patched_decoder_layer_forward(
-    self,
-    positions: torch.Tensor,
-    hidden_states: torch.Tensor,
-    residual: torch.Tensor | None,
-    llama_4_scaling: torch.Tensor | None = None,
-    input_is_sequence_parallel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    full_num_tokens = positions.shape[0]
-    input_is_sequence_parallel = self.use_sequence_parallel_moe and residual is not None and input_is_sequence_parallel
-
-    # Self Attention
-    if residual is None:
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-    else:
-        hidden_states, residual = self.input_layernorm(hidden_states, residual)
-
-    if input_is_sequence_parallel:
-        hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
-        hidden_states = hidden_states[:full_num_tokens]
-
-    if self.use_mha:
-        hidden_states = self.self_attn(positions, hidden_states)
-    else:
-        hidden_states = self.self_attn(positions, hidden_states, llama_4_scaling)
-
-    if not isinstance(self.self_attn, DeepseekAttention) and hidden_states.dtype == torch.float16:
-        # Fix FP16 overflow
-        # We scale both hidden_states and residual before
-        # rmsnorm, and rmsnorm result would not affect by scale.
-        hidden_states *= 1.0 / self.routed_scaling_factor
-        if self.layer_idx == 0:
-            # The residual is shared by all layers, we only scale it on
-            # first layer.
-            residual *= 1.0 / self.routed_scaling_factor
-
-    if self.use_sequence_parallel_moe:
-        tp_world_size = get_tensor_model_parallel_world_size()
-        # small trick using minus, eg. -17 % 8 = 7
-        sp_pad = (-hidden_states.shape[0]) % tp_world_size
-        # pad if not divisible by world size
-        hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, sp_pad))
-        hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
-        if not input_is_sequence_parallel:
-            residual = sequence_parallel_chunk(residual)
-
-    # Fully Connected
-    hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-    if self.use_sequence_parallel_moe:
-        hidden_states = self.mlp(
-            hidden_states,
-            already_sequence_parallel=True,
-        )
-    else:
-        hidden_states = self.mlp(hidden_states)
-
-    if isinstance(self.mlp, DeepseekV2MLP) and hidden_states.dtype == torch.float16:
-        # Fix FP16 overflow
-        # Scaling the DeepseekV2MLP output, it is the input of
-        # input_layernorm of next decoder layer.
-        # The scaling of DeepseekV2MOE output would be done in the forward
-        # of DeepseekV2MOE
-        hidden_states *= 1.0 / self.routed_scaling_factor
-
-    return hidden_states, residual
-
-
-# Inferring sequence-parallel layout from `hidden_states.shape[0] != positions.shape[0]`
-# fails when `num_tokens == 1` (`cdiv(1, tp_size) == 1 == num_tokens`), causing ranks 1..TP-1
-# to skip pre-attention AllGather and process zero padding rows. Match the explicit
-# `input_is_sequence_parallel` contract from upstream vLLM #50691 so this patch becomes
-# a no-op once upstream lands it.
-if "input_is_sequence_parallel" not in inspect.signature(DeepseekV2DecoderLayer.forward).parameters:
-    DeepseekV2DecoderLayer.forward = _patched_decoder_layer_forward
+    return hidden_states.contiguous(), residual.contiguous()
 
 
 def _capture_aux_hidden_state(
@@ -548,24 +461,20 @@ def _patched_forward(
         start=self.start_layer,
     ):
         layer_uses_sp = bool(getattr(layer, "use_sequence_parallel_moe", False))
-        if hidden_states_are_sequence_parallel and not layer_uses_sp:
+        # Upstream DeepseekV2DecoderLayer.forward infers SP input from
+        # `hidden_states.shape[0] != positions.shape[0]`. When T == 1 and
+        # TP > 1, `cdiv(1, TP) == 1 == positions.shape[0]`, so it treats
+        # sharded states as replicated and skips pre-attention AllGather.
+        # Gather back to replicated layout before handing off when the
+        # single-token shape is ambiguous or before a non-SP layer.
+        if hidden_states_are_sequence_parallel and (not layer_uses_sp or hidden_states.shape[0] == positions.shape[0]):
             hidden_states, residual = _all_gather_hidden_states_and_residual(
                 hidden_states,
                 residual,
                 positions.shape[0],
                 self.hidden_size,
             )
-            hidden_states_are_sequence_parallel = False
-        if layer_uses_sp:
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                residual,
-                llama_4_scaling,
-                input_is_sequence_parallel=hidden_states_are_sequence_parallel,
-            )
-        else:
-            hidden_states, residual = layer(positions, hidden_states, residual, llama_4_scaling)
+        hidden_states, residual = layer(positions, hidden_states, residual, llama_4_scaling)
         hidden_states_are_sequence_parallel = layer_uses_sp
         # A boundary state belongs to the stage producing it, including end_layer.
         _capture_aux_hidden_state(
