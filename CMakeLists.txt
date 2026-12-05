@@ -101,6 +101,22 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(SOC_VERSION MATCHES "^ascend950")
+    # OpBuild can emit an explicit trailing hot reference or an inplace parameter.
+    # Use the declarations from the custom OPP built for this wheel.
+    set(fused_sfa_headers "${CMAKE_CURRENT_SOURCE_DIR}/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_api/include")
+    execute_process(
+        COMMAND "${PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fused_prefetch_sfa_abi.py" "${fused_sfa_headers}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/csrc/build_out" "${CMAKE_CURRENT_SOURCE_DIR}/csrc/build"
+        OUTPUT_VARIABLE fused_sfa_abi
+        ERROR_VARIABLE fused_sfa_error
+        RESULT_VARIABLE fused_sfa_result
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(NOT fused_sfa_result EQUAL 0)
+        message(FATAL_ERROR "FusedPrefetchSFA generated ACLNN declarations: ${fused_sfa_error}")
+    endif()
+    target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_FUSED_PREFETCH_SFA ${fused_sfa_abi})
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)

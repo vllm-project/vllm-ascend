@@ -45,6 +45,9 @@
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
+#ifdef VLLM_ASCEND_FUSED_PREFETCH_SFA
+#include "attention/fused_prefetch_sfa/fused_prefetch_sfa_torch_adpt.h"
+#endif
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/fused_lightning_indexer_manage/fused_lightning_indexer_manage_torch_adpt.h"
 #include "attention/fused_scatter_copy_sparse_flash_attention/fused_scatter_copy_sparse_flash_attention_torch_adpt.h"
@@ -3315,6 +3318,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
+#ifdef VLLM_ASCEND_FUSED_PREFETCH_SFA
+    ops.def(
+        "FusedPrefetchSFA(Tensor query, Tensor kv, Tensor sparse_indices, Tensor actual_seq_lengths_query, "
+        "Tensor actual_seq_lengths_kv, Tensor host, Tensor(a!) prefetch_hot, Tensor source, Tensor dest, "
+        "Tensor counts, float scale_value, int host_address, int hot_rows, int hot_block, "
+        "int hot_stride_bytes) -> Tensor");
+    ops.impl("FusedPrefetchSFA", torch::kPrivateUse1, &vllm_ascend::fused_prefetch_sfa);
+    ops.impl("FusedPrefetchSFA", torch::kMeta, &vllm_ascend::fused_prefetch_sfa_meta);
+#endif
 
     // Callers consume out and expert_token_nums directly. Register only the writes for AOTAutograd.
     ops.def(
