@@ -255,7 +255,11 @@ def test_eplb_counts_physical_expert_slots_per_forward(context):
     dependency.fp8_fp4_mega_moe.side_effect = accumulate
     result_module = SimpleNamespace(FusedExpertsResult=lambda **kwargs: SimpleNamespace(**kwargs))
     with (
-        patch.object(torch.ops._C_ascend, "dynamic_mx_quant_out", create=True),
+        patch.object(
+            backend.torch_npu,
+            "npu_dynamic_mx_quant",
+            return_value=(x.to(torch.float8_e4m3fn), torch.zeros((x.shape[0], 8), dtype=torch.uint8)),
+        ),
         patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
     ):
         for _ in range(2):
@@ -387,20 +391,16 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
     result_module = SimpleNamespace(FusedExpertsResult=lambda **kwargs: SimpleNamespace(**kwargs))
     dependency.fp8_fp4_mega_moe.side_effect = lambda out, *args, **kwargs: out.fill_(2)
 
-    def quant_out(value, out, scale):
-        assert out.data_ptr() == adapter.buffer.x.data_ptr()
-        assert scale.data_ptr() == adapter.buffer.x_sf.data_ptr()
-        out.copy_(quantized)
-        scale.view(torch.uint8).copy_(scales.reshape(scale.shape))
-
     with (
         patch.object(torch, "npu", SimpleNamespace(current_stream=lambda: stream), create=True),
-        patch.object(torch.ops._C_ascend, "dynamic_mx_quant_out", side_effect=quant_out, create=True),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", return_value=(quantized, scales)),
         patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
     ):
         result = adapter.apply(item, x, weights, indices)
     assert torch.equal(adapter.buffer.topk_weights[:2], weights * scaling_factor)
     assert torch.equal(adapter.buffer.topk_idx[:2], indices)
+    assert torch.equal(adapter.buffer.x[:2].view(torch.uint8), quantized.view(torch.uint8))
+    assert torch.equal(adapter.buffer.x_sf[:2].view(torch.uint8), scales)
     assert torch.equal(weights, torch.full((2, 6), 0.25))
     assert torch.equal(result.routed_out, torch.full_like(x, 2))
     kwargs = dependency.fp8_fp4_mega_moe.call_args.kwargs
@@ -419,13 +419,12 @@ def test_large_prefill_does_not_synchronize_host(context, tokens):
     dependency.fp8_fp4_mega_moe.reset_mock()
     stream = MagicMock()
 
-    def quant(x, out, scale):
-        out.copy_(x.to(torch.float8_e4m3fn))
-        scale.view(torch.uint8).fill_(127)
+    def quant(x, *, dst_type):
+        return x.to(dst_type), torch.full((x.shape[0], 8), 127, dtype=torch.uint8)
 
     with (
         patch.object(torch, "npu", SimpleNamespace(current_stream=lambda: stream), create=True),
-        patch.object(torch.ops._C_ascend, "dynamic_mx_quant_out", side_effect=quant, create=True),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=quant),
         patch.dict(
             sys.modules,
             {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},

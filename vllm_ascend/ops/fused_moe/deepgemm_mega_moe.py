@@ -15,6 +15,7 @@ from functools import cache
 from pathlib import Path
 
 import torch
+import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
@@ -241,10 +242,12 @@ class DeepGemmExperts:
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 
         count = x.shape[0]
-        # Pass raw scale bytes through the graph; the native binding reinterprets
-        # them as E8M0. No device cast or staging copy is needed.
-        scale = self.buffer.x_sf[:count].view(torch.uint8).view(count, self.hidden // 64, 2)
-        torch.ops._C_ascend.dynamic_mx_quant_out(x, self.buffer.x[:count], scale)
+        if count:
+            # CANN requires ND output descriptors. DeepGEMM's symmetric-memory
+            # views have external storage, so quantize into Torch-NPU allocations.
+            values, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
+            self.buffer.x[:count].view(torch.uint8).copy_(values.view(torch.uint8))
+            self.buffer.x_sf[:count].view(torch.uint8).copy_(scales.view(torch.uint8).reshape(count, -1))
         self.buffer.topk_idx[:count].copy_(topk_ids)
         # DeepInfer scales routed weights before SwiGLU/requantization. Shared
         # experts have their own kernel path and must not receive this factor.
