@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -22,6 +24,7 @@ from vllm_ascend.device.hardware_profile import (
     WeightLayoutPolicy,
     get_current_hardware_profile,
     get_hardware_profile,
+    supports_deepgemm_mega_mhc,
 )
 
 _STANDARD_CAPABILITIES = frozenset(
@@ -115,6 +118,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DSV41_PACKED_CACHE,
             HardwareCapability.ENGRAM_UNROTATED_GATE,
             HardwareCapability.ENGRAM_MXFP8,
+            HardwareCapability.DEEPGEMM_MEGA_MHC,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
             HardwareCapability.FLA_GDN_PREFILL,
@@ -361,3 +365,27 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     profile = get_hardware_profile(device_type)
     assert profile.flash_attn_npu_3_models == models
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "properties", "expected"),
+    [
+        (AscendDeviceType.A5, {"cube_core_num": 32}, True),
+        (AscendDeviceType.A5, {"cube_core_num": 24}, False),
+        (AscendDeviceType.A5, {"vector_core_num": 32}, False),
+        (AscendDeviceType.A3, {"cube_core_num": 32}, False),
+    ],
+)
+def test_deepgemm_mega_mhc_core_count(monkeypatch, device_type, properties, expected):
+    from vllm_ascend.device import hardware_profile
+
+    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    npu = Mock()
+    npu.current_device.return_value = 3
+    npu.get_device_properties.return_value = SimpleNamespace(**properties)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    assert supports_deepgemm_mega_mhc() is expected
+    if device_type == AscendDeviceType.A5:
+        npu.get_device_properties.assert_called_once_with(3)
+    else:
+        npu.current_device.assert_not_called()
