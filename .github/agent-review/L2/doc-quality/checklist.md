@@ -8,6 +8,11 @@
   consequence at the changed line. Map upstream F to `MUST-FIX`, S to
   `SHOULD-FIX`, and N or H to `NIT`.
 
+Model tutorial chapter templates and inference feature guide templates are
+checked by the `model-tutorial` and `feature-guide` domains. Do not repeat
+template, required-chapter or parameter-constraint findings from those domains
+here.
+
 For Chinese `.po` files, review changed entries that have a nonempty translation
 (`msgstr`). Read each multiline string in full and compare the translation with
 the English source (`msgid`). Check that it preserves the meaning, placeholders
