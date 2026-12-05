@@ -432,15 +432,10 @@ def _is_shared_expert_layer(prefix: str) -> bool:
     return "shared_experts" in prefix or "shared_expert" in prefix or "share_expert" in prefix
 
 
-def _dense_mlp_tp_enabled(prefix: str) -> bool:
-    # Fused shared experts read projection weights directly, bypassing dense MLP collectives.
-    return mlp_tp_enable() and not _is_shared_expert_layer(prefix) and not is_moe_layer(prefix)
-
-
 def _get_column_parallel_op(prefix, layer) -> MLPColumnParallelOp | DSV4OProjColumnParallelOp | None:
     if "wo_a" in prefix and oproj_tp_enable():
         return DSV4OProjColumnParallelOp(layer)
-    if "gate_up_proj" in prefix and _dense_mlp_tp_enabled(prefix):
+    if "gate_up_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
         return MLPColumnParallelOp(layer)
     return None
 
@@ -448,7 +443,7 @@ def _get_column_parallel_op(prefix, layer) -> MLPColumnParallelOp | DSV4OProjCol
 def _get_row_parallel_op(prefix, layer) -> MLPRowParallelOp | OProjRowParallelOp | DSV4OProjRowParallelOp | None:
     if "wo_b" in prefix and oproj_tp_enable():
         return DSV4OProjRowParallelOp(layer)
-    if "down_proj" in prefix and _dense_mlp_tp_enabled(prefix):
+    if "down_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
         return MLPRowParallelOp(layer)
     if "o_proj" in prefix and oproj_tp_enable():
         return OProjRowParallelOp(layer)
@@ -459,6 +454,8 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
     if direct == "column" and getattr(layer, "qrep_active", False) is True:
         dcp_group_op = DCPGroupColumnParallelOp(layer)
         return dcp_group_op, dcp_group_op.tp_rank, dcp_group_op.tp_size
+
+    custom_op: CustomLinearOp | None = None
     if _is_shared_expert_layer(prefix):
         if shared_expert_tp_enable():
             # Shared weights use their own size, outside dense-MLP selection.
@@ -470,20 +467,12 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         # must not force replication here.
         if shared_expert_dp_enabled():
             return None, 0, 1
+        # Otherwise the shared expert uses the standard TP group below.
     elif disable_tp:
         return None, 0, 1
-    custom_op: (
-        MLPColumnParallelOp
-        | DSV4OProjColumnParallelOp
-        | MLPRowParallelOp
-        | OProjRowParallelOp
-        | DSV4OProjRowParallelOp
-        | None
-    ) = None
-    if direct == "row":
+    elif direct == "row":
         custom_op = _get_row_parallel_op(prefix, layer)
-
-    if direct == "column":
+    elif direct == "column":
         custom_op = _get_column_parallel_op(prefix, layer)
 
     if custom_op is not None:

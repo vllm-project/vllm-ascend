@@ -307,27 +307,29 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
     def test_shared_expert_weights_use_standard_tp_with_dense_mlp_tp_enabled(self):
         config = MagicMock()
         config.model_config.hf_text_config = SimpleNamespace(n_routed_experts=256)
-        standard_tp = SimpleNamespace(rank_in_group=0, world_size=1)
         mlp_tp = SimpleNamespace(rank_in_group=0, world_size=8)
         with (
             patch("vllm.config.get_current_vllm_config", return_value=config),
             patch("vllm_ascend.ops.linear_op.mlp_tp_enable", return_value=True),
             patch("vllm_ascend.ops.linear_op.shared_expert_tp_enable", return_value=False),
             patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False),
-            patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=standard_tp),
             patch("vllm_ascend.ops.linear_op.get_mlp_tp_group", return_value=mlp_tp),
         ):
-            for prefix in ("model.layers.0.mlp.shared_experts", "mtp.0.mlp.shared_experts"):
-                with self.subTest(prefix=prefix):
-                    gate_up = AscendMergedColumnParallelLinear(
-                        input_size=16, output_sizes=[8, 8], prefix=f"{prefix}.gate_up_proj"
-                    )
-                    down = AscendRowParallelLinear(input_size=8, output_size=16, prefix=f"{prefix}.down_proj")
+            for rank, size in ((0, 1), (1, 2)):
+                self.mock_group.rank_in_group = rank
+                self.mock_group.world_size = size
+                for prefix in ("model.layers.0.mlp.shared_experts", "mtp.0.mlp.shared_experts"):
+                    with self.subTest(prefix=prefix, rank=rank, size=size):
+                        gate_up = AscendMergedColumnParallelLinear(
+                            input_size=16, output_sizes=[8, 8], prefix=f"{prefix}.gate_up_proj"
+                        )
+                        down = AscendRowParallelLinear(input_size=8, output_size=16, prefix=f"{prefix}.down_proj")
 
-                    self.assertIsNone(gate_up.custom_op)
-                    self.assertIsNone(down.custom_op)
-                    self.assertEqual(gate_up.weight.shape, (16, 16))
-                    self.assertEqual(down.weight.shape, (16, 8))
+                        for layer in (gate_up, down):
+                            self.assertIsNone(layer.custom_op)
+                            self.assertEqual((layer.tp_rank, layer.tp_size), (rank, size))
+                        self.assertEqual(gate_up.weight.shape, (16 // size, 16))
+                        self.assertEqual(down.weight.shape, (16, 8 // size))
 
     def test_shared_tp_loads_paired_gate_up_and_matching_down_shard(self):
         with (
@@ -551,7 +553,7 @@ class TestGetParallelOpShareExpert(unittest.TestCase):
     def _call(self, prefix: str):
         from vllm_ascend.ops.linear_op import get_parallel_op
 
-        return get_parallel_op(False, prefix, self.mock_layer, False)
+        return get_parallel_op(False, prefix, self.mock_layer, "column")
 
     def test_share_expert_disables_tp(self):
         """share_expert / shared_expert / shared_experts → (None, 0, 1)."""
@@ -576,12 +578,19 @@ class TestGetParallelOpShareExpert(unittest.TestCase):
         self.assertEqual(tp_size, 2)
 
     def test_shared_expert_keeps_tp_without_dp_or_sequence_parallel(self):
-        with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False):
-            custom_op, tp_rank, tp_size = self._call("model.layers.0.mlp.shared_experts.gate_up_proj")
+        from vllm_ascend.ops.linear_op import get_parallel_op
 
-        self.assertIsNone(custom_op)
-        self.assertEqual(tp_rank, 1)
-        self.assertEqual(tp_size, 2)
+        with (
+            patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False),
+            patch("vllm_ascend.ops.linear_op._get_column_parallel_op") as column_selector,
+            patch("vllm_ascend.ops.linear_op._get_row_parallel_op") as row_selector,
+        ):
+            for direct, proj in (("column", "gate_up_proj"), ("row", "down_proj")):
+                with self.subTest(direct=direct):
+                    prefix = f"model.layers.0.mlp.shared_experts.{proj}"
+                    self.assertEqual(get_parallel_op(False, prefix, self.mock_layer, direct), (None, 1, 2))
+            column_selector.assert_not_called()
+            row_selector.assert_not_called()
 
     def test_shared_expert_ignores_disable_tp_from_model(self):
         """Models pass disable_tp=is_sequence_parallel for shared experts; after
@@ -590,14 +599,14 @@ class TestGetParallelOpShareExpert(unittest.TestCase):
 
         prefix = "model.layers.0.mlp.shared_experts.gate_up_proj"
         with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False):
-            custom_op, tp_rank, tp_size = get_parallel_op(True, prefix, self.mock_layer, False)
+            custom_op, tp_rank, tp_size = get_parallel_op(True, prefix, self.mock_layer, "column")
 
         self.assertIsNone(custom_op)
         self.assertEqual(tp_rank, 1)
         self.assertEqual(tp_size, 2)
 
         with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=True):
-            custom_op, tp_rank, tp_size = get_parallel_op(True, prefix, self.mock_layer, False)
+            custom_op, tp_rank, tp_size = get_parallel_op(True, prefix, self.mock_layer, "column")
 
         self.assertIsNone(custom_op)
         self.assertEqual(tp_rank, 0)
