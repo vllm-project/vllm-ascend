@@ -1,0 +1,7 @@
+pr: 24619
+entries:
+  - category: performance
+    text: >-
+      Added experimental block verification for GLM-5.3-Flash MTP5 Decode on Atlas A3.
+      Set enable_kda_recoverssm_block_verify to true in the additional configuration
+      to try it with RecoverSSM and BF16 KDA state. The option defaults to false.

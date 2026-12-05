@@ -430,3 +430,34 @@ show how to allocate page views, call `kda_recoverssm_verify`, construct a commi
 context and commit accepted prefixes. Model activation and configuration are
 described in the model-specific feature guide. The operator test does not
 establish model dataset accuracy or serving performance.
+
+
+### Six-token block verification on Atlas A3
+
+This opt-in GLM path implements the same verify/commit contract as the
+recurrent kernel. Let $G_t$ be the elementwise product of decays through
+token $t$. The first stage computes normalized queries/keys and the
+two triangular coefficient matrices. Each temporary probe $G_t k_t$
+and $G_t q_t$ is stored as the sum of two BF16 values. The Cube projects
+both parts against the BF16 checkpoint with FP32 accumulation. The
+last stage sums the parts, solves the six-step triangular system, and
+writes outputs and the original correction and key/gate records.
+
+The wrapper honors the original token, page, and record strides.
+Short rows use their actual query offsets. Null-page rows write zero
+outputs and preserve their record buffers. The kernels do not write
+the recurrent checkpoint. The existing post-sampling commit consumes
+the same records and writes only the accepted prefix.
+
+The block path is limited to BF16 inputs/state, a bounded GLM gate in
+[-5, 0), head dimension 128, 8/16/32/64 local heads, and 128 or more
+request-head pairs. Model integration reserves fixed-size shared
+scratch for at most 40 requests before graph capture. Shape and dtype
+checks require no device-to-host synchronization. Cases outside the
+qualified shape use the recurrent implementation.
+
+Run `test_kda_recoverssm_block_verify_npu.py` in the single-card Triton
+nightly suite for accuracy and `python benchmarks/benchmark_kda_block_verify.py`
+for timing on Atlas A3. The chunked recurrence formulation is based on the
+public GLM RecoverSSM prototype in
+[vLLM #66551](https://github.com/vllm-project/vllm/pull/66551).
