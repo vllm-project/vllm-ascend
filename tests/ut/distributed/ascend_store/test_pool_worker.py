@@ -660,6 +660,41 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         worker.sync_save_events = [MagicMock() for _ in range(6)]
         return worker
 
+    def test_partial_gva_step_finishes_submitted_puts(self):
+        worker = self.make_worker()
+        metadata = AscendConnectorMetadata(set())
+        with patch.object(worker, "_drain_attention_transfers") as drain:
+            worker.current_layer = 0
+            worker.wait_for_save(metadata)
+            drain.assert_not_called()
+            worker.current_layer = 4
+            worker.wait_for_save(metadata)
+            drain.assert_called_once_with(drain_recv=False, full=True)
+            worker.current_layer = worker.num_layers
+            worker.wait_for_save(metadata)
+            drain.assert_called_once()
+
+    def test_first_gva_prefetch_carries_kv_initialization_event(self):
+        worker = self.make_worker()
+        worker.num_prefetch_layers = 0
+        worker.current_layer = 0
+        with patch.object(torch.npu, "Event") as event_factory:
+            worker.wait_for_layer_load()
+            event_factory.assert_not_called()
+            worker.layer_load_tasks[1] = [MagicMock()]
+            worker.layer_load_tasks[2] = [MagicMock()]
+            worker.next_layer_to_submit = 0
+            worker.wait_for_layer_load()
+            event = event_factory.return_value
+            event.record.assert_called_once_with()
+            event.synchronize.assert_not_called()
+            for layer in (1, 2):
+                worker.current_layer = layer
+                worker._submit_ready_layer_loads()
+        first, second = worker.kv_recv_thread.add_request.call_args_list
+        self.assertIs(first.args[0].compute_boundary, event)
+        self.assertIsNone(second.args[0].compute_boundary)
+
     def test_draft_layers_are_persistent_and_outside_target_reuse(self):
         worker = self.make_worker(reuse=True)
         self.assertEqual(worker.num_layers, 6)
@@ -3692,6 +3727,35 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         queried_keys = worker.m_store.batch_get_key_info.call_args.args[0]
         self.assertEqual(len(queried_keys), 1)
+
+    def test_queued_gva_put_keeps_its_addresses_across_steps(self):
+        database = SimpleNamespace(
+            group_block_len={0: [64]},
+            group_kv_caches_base_addr={0: [1024]},
+            group_block_stride={0: [64]},
+            group_layer_cache_entry_offsets={0: [0, 1]},
+        )
+        builder = LayerBatchBuilder(database, page_size_bytes=64, num_layers=1)
+
+        def prepare_put(block_id, gva):
+            request = ReqMeta(
+                req_id="r",
+                save_end_token=128,
+                target_token_len=128,
+                block_ids_by_group=[[block_id]],
+                block_hashes=[b"hash"],
+                block_ids_by_group_np=[np.array([block_id])],
+                block_gvas_by_group_np=[np.array([gva])],
+            )
+            task = LayerTransferTask(layer_id=0, block_ranges=[LayerBlockRange(request, 0, 1)])
+            return builder.build_shared(task, is_save=True)
+
+        pending = prepare_put(3, 4096)
+        following = prepare_put(7, 8192)
+        self.assertEqual(pending.block_ids_arr.tolist(), [3])
+        self.assertEqual(pending.block_gvas_arr.tolist(), [4096])
+        self.assertEqual(following.block_ids_arr.tolist(), [7])
+        self.assertEqual(following.block_gvas_arr.tolist(), [8192])
 
     def test_save_range_clamps_to_allocated_blocks(self):
         for offload in (False, True):

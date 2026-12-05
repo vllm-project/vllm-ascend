@@ -592,12 +592,16 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
                 is_last_chunks=[False],
             ),
         )
-        load_task = LayerLoadTask(wait_for_save_layers=(0,), transfer_tasks=[task], layer_id=1)
+        boundary = MagicMock()
+        boundary.synchronize.side_effect = lambda: call_order.append(("block_init", 0))
+        load_task = LayerLoadTask(
+            wait_for_save_layers=(0,), transfer_tasks=[task], layer_id=1, compute_boundary=boundary
+        )
         thread.request_queue.put(load_task)
 
         thread._handle_request(load_task)
 
-        self.assertEqual(call_order, [("save", 0), ("reuse", 0), ("reuse", 1), ("h2d", 1)])
+        self.assertEqual(call_order, [("block_init", 0), ("save", 0), ("reuse", 0), ("reuse", 1), ("h2d", 1)])
 
     def test_empty_load_waits_for_target_layer_reuse_before_finish(self):
         load_finished_observed: list[bool] = []

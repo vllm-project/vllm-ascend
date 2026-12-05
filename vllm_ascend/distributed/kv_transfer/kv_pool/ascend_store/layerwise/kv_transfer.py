@@ -264,7 +264,13 @@ class LayerBatchBuilder:
             if block_range.partial_block_index is not None:
                 total += 1
 
-        block_ids_arr, block_gvas_arr = self._ensure_buf(total)
+        if is_save:
+            # A queued put can outlive this model step. Its worker resolves the
+            # local blocks and destination GVAs after the next batch is built.
+            block_ids_arr = np.empty(total, dtype=np.int64)
+            block_gvas_arr = np.empty(total, dtype=np.int64)
+        else:
+            block_ids_arr, block_gvas_arr = self._ensure_buf(total)
         req_ids: list[str] = []
         is_last_chunks: list[bool | None] = []
         all_save_keys: list[str] = []
@@ -1026,6 +1032,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         transfer_tasks = data.transfer_tasks
         layer_id = data.layer_id
         load_gate = data.load_gate
+        if data.compute_boundary is not None:
+            data.compute_boundary.synchronize()
         if not self._wait_for_reuse_saves(data):
             return False
 
