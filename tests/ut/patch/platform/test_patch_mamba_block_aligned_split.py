@@ -14,11 +14,14 @@
 
 import inspect
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import vllm.v1.core.sched.scheduler as scheduler_module
 
 import vllm_ascend.patch.platform.patch_mamba_block_aligned_split as mod
+from vllm_ascend import hisparse
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.patch.platform.patch_mamba_block_aligned_split import (
     _mamba_block_aligned_split,
     _original_mamba_block_aligned_split,
@@ -78,6 +81,12 @@ def _request(
     )
 
 
+@pytest.fixture
+def legacy_scheduler(monkeypatch):
+    monkeypatch.setattr(mod, "vllm_version_is", lambda _: True)
+
+
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_pd_consumer_preserves_complete_speculative_window():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=True),
@@ -108,6 +117,7 @@ def test_non_pd_request_retains_upstream_mamba_boundary_split():
     assert result == 5
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_pd_consumer_preserves_window_after_external_cache_hit():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=True),
@@ -132,6 +142,51 @@ def test_kv_both_cold_prefill_retains_mamba_boundary_split():
 
     # Release drops one verifier block. Native lookup uses the hash boundary.
     assert result == (4224 if vllm_version_is("0.34.0") else 4608)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "main_kv_dtype", "expected_tokens"),
+    [("glm5_next_text", "fp8", 2304), ("other_model", "fp8", 2304), ("other_model", "bf16", 1152)],
+)
+def test_local_hisparse_preserves_last_pooled_checkpoint(monkeypatch, model_type, main_kv_dtype, expected_tokens):
+    scheduler = _scheduler(is_kv_consumer=True, is_kv_producer=True, uses_sparse_index_kpool=True)
+    config = scheduler.vllm_config
+    config.kv_transfer_config.kv_connector = "HiSparseConnector"
+    config.attention_config = SimpleNamespace(hisparse_config=object(), indexer_kv_dtype="fp8")
+    config.cache_config = SimpleNamespace(cache_dtype=main_kv_dtype)
+    config.parallel_config = SimpleNamespace(
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    text_config = config.model_config.hf_text_config
+    text_config.model_type = model_type
+    text_config.qk_rope_head_dim = 0
+    monkeypatch.setattr(
+        hisparse,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED),
+    )
+    scheduler.cache_config.block_size = scheduler.block_size = 1152
+    request = _request(num_computed_tokens=29952, num_prompt_tokens=32256, num_tokens=32256)
+    native_scheduler = not vllm_version_is("0.34.0")
+    if native_scheduler:
+        del scheduler.use_eagle, scheduler.use_eagle_block_drop
+    original = Mock(wraps=_original_mamba_block_aligned_split)
+    monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", original)
+
+    # For an aligned prompt, only qualified pooled KV retains the terminal page.
+    assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=2304) == expected_tokens
+    if native_scheduler and main_kv_dtype == "bf16":
+        original.assert_called_once_with(scheduler, request, 2304, 0, 0)
+    else:
+        original.assert_not_called()
+
+    if native_scheduler and main_kv_dtype == "fp8":
+        # A previous short chunk left the recurrent state inside the first page.
+        request = _request(num_computed_tokens=64, num_prompt_tokens=4096, num_tokens=4096)
+        assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=1300) == 1088
 
 
 def test_producer_splits_window_after_external_cache_hit():
@@ -168,6 +223,7 @@ def test_producer_finishes_after_materializing_resend_checkpoint():
     assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=384) == 384
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_sparse_index_kpool_prefill_uses_resolved_common_block_size():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=False, uses_sparse_index_kpool=True),
@@ -182,6 +238,7 @@ def test_sparse_index_kpool_prefill_uses_resolved_common_block_size():
     assert result == 128
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=False, uses_sparse_index_kpool=True),
@@ -193,9 +250,10 @@ def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
         num_new_tokens=100,
     )
 
-    assert result == (36 if vllm_version_is("0.34.0") else 100)
+    assert result == 36
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=False, uses_sparse_index_kpool=True),
@@ -210,6 +268,7 @@ def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():
     assert result == 64
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_sparse_index_kpool_pd_consumer_still_preserves_verifier_window():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=True, uses_sparse_index_kpool=True),
@@ -289,6 +348,7 @@ def test_standalone_clears_drop_knobs_around_upstream_call(monkeypatch):
     assert scheduler.use_eagle_block_drop is True
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_consumer_keeps_drop_knobs_around_upstream_call(monkeypatch):
     observed: dict[str, bool | None] = {}
     monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _fake_original_recording(observed))
@@ -310,6 +370,7 @@ def test_consumer_keeps_drop_knobs_around_upstream_call(monkeypatch):
     assert observed == {"use_eagle": True, "use_eagle_block_drop": True}
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_producer_restores_drop_knobs_on_exception(monkeypatch):
     def _boom(self, request, num_new_tokens, nlc=0, nec=0):
         raise RuntimeError("boom")
@@ -322,6 +383,7 @@ def test_producer_restores_drop_knobs_on_exception(monkeypatch):
     assert scheduler.use_eagle_block_drop is True
 
 
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_producer_handles_missing_drop_attributes(monkeypatch):
     monkeypatch.setattr(
         mod,
@@ -347,6 +409,7 @@ def test_producer_handles_missing_drop_attributes(monkeypatch):
     ],
 )
 @pytest.mark.parametrize("backend", ["mooncake", "memcache"])
+@pytest.mark.usefixtures("legacy_scheduler")
 def test_sparse_ascend_store_materializes_bulk_replay_checkpoint(start, prompt, width, expected, backend):
     scheduler = _scheduler(is_kv_consumer=True, is_kv_producer=True, uses_sparse_index_kpool=True)
     transfer = scheduler.vllm_config.kv_transfer_config

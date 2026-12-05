@@ -36,10 +36,10 @@ across requests.
 
 | Category | Constraint |
 | --- | --- |
-| Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
+| Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. Requires a vLLM build with the platform HiSparse backend interface. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
-| Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
+| Host storage | Use eager Host mirroring for the RoPE setup shown below. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
@@ -98,10 +98,41 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+#### GLM-5.3-Flash on 950DT
+
+Start from the [950DT single-node deployment](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-5-1-950dt).
+Keep Model Runner V2, FP8 main KV, the hybrid KV cache manager, and one rank
+for each of DP, PP, PCP and DCP. Use single-instance serving with the local
+HiSparse connector. The hybrid layout requires the verified
+vLLM main pin with Mamba cache fitting. Replace the recipe's indexer attention
+option and add the connector:
+
+```bash
+--attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":false}}' \
+--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
+```
+
+The example reserves 8 GiB of Host memory per tensor-parallel rank for target DSA pages.
+The KeyPool index and KDA state stay on device. Eligible resident MTP5 verification
+steps defer current-row Host copies. Batches requiring cold rows retain the ordinary copy path.
+
+#### GLM-5.3-Flash on A3
+
+Use the [A3 single-node recipe](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-5-1-a3)
+with Model Runner V2, INT8 main KV, the hybrid KV cache manager and one rank
+for each of DP, PP, PCP and DCP. Keep the recipe's MTP5 configuration. Enable
+HiSparse with BF16 pooled indexer keys and a local MemFabric Host pool.
+
+```bash
+--attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":false}}' \
+--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8,"transfer_backend":"memfabric"}}'
+```
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
 manages the Host Source, Resident, and Hot buffers.
+Use the local HiSparse connector for pooled Indexer or recurrent cache layouts.
 
 Use the vLLM Core revision pinned by the matching vLLM Ascend build with
 Ascend HiSparse support. Keep the attention options above and pass the following
@@ -167,8 +198,8 @@ A request served from the local prefix cache may leave both counters unchanged.
 | Parameter | Description |
 | --- | --- |
 | `hisparse_config` | Enables Core HiSparse for the supported sparse Attention backend. |
-| `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
-| `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
+| `eager_host_mirror` | Defaults to `true`. The GLM-5.3-Flash 950DT example sets `false` and defers copies on eligible resident MTP5 steps. |
+| `host_pool_gib` | Host pool size in GiB per worker. Size it for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |

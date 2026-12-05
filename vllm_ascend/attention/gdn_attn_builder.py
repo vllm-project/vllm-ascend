@@ -41,7 +41,7 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_final_chunk_indices,
     prepare_update_chunk_offsets,
 )
-from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
+from vllm_ascend.ops.triton.mamba.gdn_prepare import GroupedSpecGDN, prepare_gdn
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 _GDN_CHUNK_SIZE = 64
@@ -940,6 +940,19 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         padding = None if host_lengths is None else tuple(length == 0 for length in host_lengths[:graph_reqs].tolist())
         return (graph_reqs, actual_reqs, queries, drafts, padding, common.num_actual_tokens)
 
+    @staticmethod
+    def _attach_request_metadata(
+        metadata: GDNAttentionMetadata,
+        common: CommonAttentionMetadata,
+        spec_sequence_indices: torch.Tensor | None = None,
+        non_spec_sequence_indices: torch.Tensor | None = None,
+    ) -> None:
+        # Reused cache groups need the request lengths and any mixed-batch row map.
+        metadata.gdn_num_reqs = common.num_reqs
+        metadata.gdn_seq_lens = common.seq_lens
+        metadata.spec_sequence_indices = spec_sequence_indices
+        metadata.non_spec_sequence_indices = non_spec_sequence_indices
+
     def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
@@ -1068,19 +1081,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 m, num_accepted_tokens, spec_sequence_masks_cpu, num_spec_decodes, graph_request_count, batch
             )
             if fused is not None:
-                # This path returns before the request-level fields below are
-                # attached, but ``update_block_table`` still needs them when a
-                # later cache group reuses this metadata.
-                fused.gdn_num_reqs = m.num_reqs
-                fused.gdn_seq_lens = m.seq_lens
                 # Pure speculative rows already form a prefix. Only a mixed
                 # batch needs row indices to rebind the next group's table.
                 if spec_sequence_masks_cpu is not None and (num_prefills or num_decodes):
                     spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
                         spec_sequence_masks_cpu, num_spec_decodes
                     )
-                fused.spec_sequence_indices = spec_sequence_indices
-                fused.non_spec_sequence_indices = non_spec_sequence_indices
+                self._attach_request_metadata(fused, m, spec_sequence_indices, non_spec_sequence_indices)
                 return fused
 
         query_start_loc = m.query_start_loc
@@ -1336,10 +1343,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.
-        attn_metadata.gdn_num_reqs = m.num_reqs
-        attn_metadata.gdn_seq_lens = m.seq_lens
-        attn_metadata.spec_sequence_indices = spec_sequence_indices
-        attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
+        self._attach_request_metadata(attn_metadata, m, spec_sequence_indices, non_spec_sequence_indices)
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs
@@ -1652,6 +1656,8 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._conv_output_buffer: torch.Tensor | None = None
         self._fused_layout_cpu: torch.Tensor | None = None
         self._fused_layout: torch.Tensor | None = None
+        self._grouped_spec_gdn: GroupedSpecGDN | None = None
+        self._grouped_spec_views: tuple[int, int, tuple[torch.Tensor, ...], GDNAttentionMetadata] | None = None
 
     def _ensure_conv_output_buffer(self) -> None:
         if self._conv_output_buffer is not None:
@@ -1712,6 +1718,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_spec_decodes: int,
         graph_request_count: int,
         batch: tuple[int, int, int, int, int, torch.Tensor | None],
+        grouped_spec: GroupedSpecGDN | None = None,
     ) -> GDNAttentionMetadata | None:
         # Request validation and phase classification have already run in build.
         if (
@@ -1751,18 +1758,34 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         def buffer_view(buffer: torch.Tensor, rows: int) -> torch.Tensor:
             return buffer[:rows] if rows <= buffer.shape[0] else buffer.new_empty((rows, *buffer.shape[1:]))
 
-        spec_states = buffer_view(self.spec_state_indices_tensor, spec_rows)
-        non_spec_states = buffer_view(self.non_spec_state_indices_tensor, non_spec_rows)
-        spec_query = buffer_view(self.spec_query_start_loc, spec_rows + 1)
-        non_spec_query = buffer_view(self.non_spec_query_start_loc, non_spec_rows + 1)
-        assert self.spec_actual_seq_lengths is not None and self.non_spec_actual_seq_lengths is not None
-        spec_lengths = self.spec_actual_seq_lengths[: spec_rows + 1]
-        non_spec_lengths = self.non_spec_actual_seq_lengths[: non_spec_rows + 1]
-        accepted = buffer_view(self.num_accepted_tokens, spec_rows)
+        cached = self._grouped_spec_views if grouped_spec is not None else None
+        if cached is not None and (cached[0], cached[1]) != (m.num_reqs, m.num_actual_tokens):
+            cached = None
+        if cached is None:
+            spec_states = buffer_view(self.spec_state_indices_tensor, spec_rows)
+            non_spec_states = buffer_view(self.non_spec_state_indices_tensor, non_spec_rows)
+            spec_query = buffer_view(self.spec_query_start_loc, spec_rows + 1)
+            non_spec_query = buffer_view(self.non_spec_query_start_loc, non_spec_rows + 1)
+            assert self.spec_actual_seq_lengths is not None and self.non_spec_actual_seq_lengths is not None
+            spec_lengths = self.spec_actual_seq_lengths[: spec_rows + 1]
+            non_spec_lengths = self.non_spec_actual_seq_lengths[: non_spec_rows + 1]
+            accepted = buffer_view(self.num_accepted_tokens, spec_rows)
+            spec_tokens = buffer_view(self.spec_token_indx, num_spec_tokens)
+            non_spec_tokens = self.non_spec_token_indx[:0]
+        else:
+            (
+                spec_states,
+                non_spec_states,
+                spec_query,
+                non_spec_query,
+                spec_lengths,
+                non_spec_lengths,
+                accepted,
+                spec_tokens,
+                non_spec_tokens,
+            ) = cached[2]
         has_initial_state = m.seq_lens.new_empty(non_spec_rows, dtype=torch.bool) if num_prefills else None
         prefill_query = non_spec_query.new_empty(non_spec_rows - num_decodes + 1) if num_prefills else None
-        spec_tokens = buffer_view(self.spec_token_indx, num_spec_tokens)
-        non_spec_tokens = self.non_spec_token_indx[:0]
         layout = None
         if mixed_spec:
             # One compact transfer replaces the mask and two sequence-index copies.
@@ -1820,7 +1843,10 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             mixed_spec=mixed_spec,
             block_size=self.kv_cache_spec.block_size,
             pad_block_id=self._SPEC_GRAPH_PAD_SLOT_ID,
+            grouped_spec=grouped_spec,
         )
+        if cached is not None:
+            return cached[3]
         metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -1854,7 +1880,48 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._attach_non_spec_prefill_metadata(metadata, chunk, non_spec_states)
         self._attach_spec_decode_metadata(metadata, spec_lengths, self._spec_conv_indices)
         self._attach_non_spec_decode_metadata(metadata, non_spec_states, non_spec_lengths)
-        return self._finalize_metadata(metadata, fused=True)
+        metadata = self._finalize_metadata(metadata, fused=True)
+        if grouped_spec is not None:
+            # Pure Q6 geometry only. Replay still stages this step's table,
+            # sequence offsets, lengths and accepted counts above.
+            views = (
+                spec_states,
+                non_spec_states,
+                spec_query,
+                non_spec_query,
+                spec_lengths,
+                non_spec_lengths,
+                accepted,
+                spec_tokens,
+                non_spec_tokens,
+            )
+            self._grouped_spec_views = (m.num_reqs, m.num_actual_tokens, views, metadata)
+        return metadata
+
+    def begin_grouped_spec_gdn(self) -> GroupedSpecGDN:
+        if self._grouped_spec_gdn is None:
+            self._grouped_spec_gdn = GroupedSpecGDN()
+        self._grouped_spec_gdn.reset()
+        return self._grouped_spec_gdn
+
+    def build_grouped_spec_gdn(
+        self,
+        common: CommonAttentionMetadata,
+        accepted: torch.Tensor,
+        grouped_spec: GroupedSpecGDN,
+    ) -> GDNAttentionMetadata | None:
+        # The runner has verified homogeneous, unpadded speculative decode.
+        # Skip per-group request partitioning and keep each group's usual views.
+        self._ensure_conv_index_buffers()
+        self._ensure_conv_output_buffer()
+        batch = (0, 0, 0, 0, common.num_actual_tokens, None)
+        metadata = self._build_fused_metadata(
+            common, accepted, None, common.num_reqs, common.num_reqs, batch, grouped_spec
+        )
+        if metadata is not None:
+            self._attach_request_metadata(metadata, common)
+            metadata.pcp_context = getattr(common, "pcp_context", None)
+        return metadata
 
     def build(
         self,

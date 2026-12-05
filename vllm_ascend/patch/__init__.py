@@ -28,6 +28,11 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_flash_hisparse.py and the Flash HiSparse layer/worker adapters:
+#   Use the compact pool budget and bind layer views into the original arena.
+#   Retain terminal spill pages through all-rank ACK and Host publication.
+#   Core tracking: https://github.com/vllm-project/vllm/pull/69247
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
