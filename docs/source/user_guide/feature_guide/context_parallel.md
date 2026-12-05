@@ -129,6 +129,14 @@ For either method, remove `--enforce-eager` and add the following option to use 
 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
 ```
 
+##### Hidden-state extraction with GQA
+
+The experimental eager path supports unquantized BF16 Qwen3 models with
+`--prefill-context-parallel-size 2` and TP, PP, DP, and DCP set to 1.
+Use `--enforce-eager` and `--no-enable-prefix-caching` together with the
+built-in file connector and `extract_hidden_states` configuration in the
+[hidden-state extraction example](speculative_decoding.md#extracting-hidden-states).
+
 #### Constraints
 
 - In P/D disaggregation, enable PCP only on the prefill (`kv_producer`) engine; the decode (`kv_consumer`) engine must use `prefill_context_parallel_size=1`.

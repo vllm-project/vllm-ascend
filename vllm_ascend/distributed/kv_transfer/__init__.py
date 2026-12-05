@@ -78,6 +78,13 @@ def register_connector():
         "MultiConnector", "vllm_ascend.distributed.kv_transfer.ascend_multi_connector", "AscendMultiConnector"
     )
 
+    _register_with_class_name_alias(
+        "ExampleHiddenStatesConnector",
+        "vllm_ascend.distributed.kv_transfer.example_hidden_states_connector",
+        "AscendExampleHiddenStatesConnector",
+        override=True,
+    )
+
     if "HiSparseConnector" in KVConnectorFactory._registry:
         _register_with_class_name_alias(
             "HiSparseConnector", "vllm_ascend.hisparse.connector", "HiSparseConnector", override=True

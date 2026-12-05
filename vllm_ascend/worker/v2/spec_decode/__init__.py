@@ -33,7 +33,7 @@ _NGRAM_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.ngram.speculator.Ng
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
     _NGRAM_SPECULATOR_QUALNAME: _NGRAM_SPECULATOR_QUALNAME,
     "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator": (
-        "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"
+        "vllm_ascend.worker.v2.spec_decode.extract_hidden_states.AscendExtractHiddenStatesSpeculator"
     ),
     "vllm.v1.worker.gpu.spec_decode.dspark.speculator.DSparkSpeculator": (
         "vllm_ascend.worker.v2.spec_decode.dspark.speculator.AscendDSparkSpeculator"
