@@ -514,7 +514,6 @@ class RuntimeConfig:
         # Startup override: False → off; True → fixed HOT_RELOAD_INTERVAL_SECONDS.
         # Authoritative; JSON cannot re-enable after load.
         self._reload_interval = HOT_RELOAD_INTERVAL_SECONDS if bool(hot_reload) else 0.0
-        self._mtime: float | None = None
         # Bug #11 / S8: same-second edits need a content fingerprint. File size
         # alone is insufficient (e.g. window 10→33, true→false keep st_size).
         self._content_digest: str | None = None
@@ -649,11 +648,10 @@ class RuntimeConfig:
             try:
                 with self._lock_config():
                     self._write_data_unlocked(merged)
-                    mtime = self.config_path.stat().st_mtime
+                    digest = self._digest_path(self.config_path)
                 self._apply_loaded(
                     merged,
-                    file_mtime=mtime,
-                    content_digest=self._digest_path(self.config_path),
+                    content_digest=digest,
                     announce=False,
                 )
                 self._bootstrap_persisted = True
@@ -677,13 +675,7 @@ class RuntimeConfig:
             self._data = merged
             self._invalidate_hot_path_gates()
             if self.config_path.exists():
-                try:
-                    mtime = self.config_path.stat().st_mtime
-                    self._mtime = mtime
-                except OSError:
-                    self._mtime = None
-                # Seed revision so detector caches have a stable baseline; do
-                # not alias revision to mtime (same-second edits must still bump).
+                # Seed a stable baseline for detector caches.
                 self._version = 1.0
                 # Mark the pre-bootstrap file as already-reflected so reload()
                 # does not re-apply it before the writer overwrites it with the
@@ -691,7 +683,6 @@ class RuntimeConfig:
                 # via the first hot-reload, then gets persisted back out).
                 self._content_digest = self._digest_path(self.config_path)
             else:
-                self._mtime = None
                 self._version = 0.0
             if persist and not _is_json_writer():
                 logger.debug(
@@ -722,10 +713,7 @@ class RuntimeConfig:
         try:
             with self._lock_config():
                 self._write_data_unlocked(self._data)
-                mtime = self.config_path.stat().st_mtime
-            self._mtime = mtime
-            self._content_digest = None  # bootstrap; set on first reload/save
-            # Keep the in-memory apply revision; only refresh file mtime.
+            self._content_digest = None  # bootstrap; set on first reload
             if self._version <= 0.0:
                 self._version = 1.0
             self._bootstrap_persisted = True
@@ -1296,43 +1284,22 @@ class RuntimeConfig:
             return False
 
         try:
-            stat = self.config_path.stat()
-            mtime = stat.st_mtime
-        except OSError as exc:
-            logger.warning("[runtime_config] stat failed path=%s error=%s", self.config_path, exc)
-            return False
-
-        try:
             with self._lock_config():
                 raw = self.config_path.read_bytes()
-            digest = self._digest_bytes(raw)
+                digest = self._digest_bytes(raw)
+                # A restored file can have changed contents and an older mtime.
+                if not force and digest == self._content_digest:
+                    return False
+
+                loaded = loads_jsonc(raw.decode("utf-8"))
+                if not isinstance(loaded, dict):
+                    logger.error("[runtime_config] root must be object, got %s", type(loaded).__name__)
+                    return False
+                merged = _deep_merge(_DEFAULTS, loaded)
+                return self._apply_loaded(merged, content_digest=digest)
         except OSError as exc:
             logger.warning("[runtime_config] read failed path=%s error=%s", self.config_path, exc)
             return False
-
-        # Bug #11: NFS mtime is 1s-granular. Same-second edits that keep
-        # ``st_size`` unchanged (10→33, true→false, INFO→WARN) must still
-        # reload. Skip only when mtime is older, or mtime ties **and** the
-        # content digest matches the last applied payload.
-        if not force and self._mtime is not None:
-            if mtime < self._mtime:
-                return False
-            if digest == self._content_digest:
-                # Content unchanged (incl. touch / same-second no-op rewrite).
-                self._mtime = mtime
-                return False
-
-        try:
-            loaded = loads_jsonc(raw.decode("utf-8"))
-            if not isinstance(loaded, dict):
-                logger.error("[runtime_config] root must be object, got %s", type(loaded).__name__)
-                return False
-            merged = _deep_merge(_DEFAULTS, loaded)
-            return self._apply_loaded(
-                merged,
-                file_mtime=mtime,
-                content_digest=digest,
-            )
         except Exception as exc:
             logger.error("[runtime_config] reload failed path=%s error=%s", self.config_path, exc)
             return False
@@ -1342,23 +1309,19 @@ class RuntimeConfig:
         merged: dict[str, Any],
         *,
         version: float | None = None,
-        file_mtime: float | None = None,
         content_digest: str | None = None,
         announce: bool = True,
     ) -> bool:
         """Apply merged config; advance ``config_version`` on content change.
 
-        ``file_mtime`` updates the local poll stamp only. ``version`` adopts a
-        leader broadcast revision; otherwise a local content change bumps the
-        monotonic revision so same-mtime NFS edits still refresh detectors.
+        ``version`` adopts a leader broadcast revision. A local content change
+        bumps the monotonic revision so detectors refresh.
         """
         merged = _normalize_config_sections(merged)
         validate_runtime_config(merged)
         changes = _leaf_changes(self._data, merged)
         self._data = merged
         self._invalidate_hot_path_gates()
-        if file_mtime is not None:
-            self._mtime = file_mtime
         if version is not None:
             self._version = float(version)
         elif changes:
