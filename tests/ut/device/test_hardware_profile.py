@@ -312,6 +312,19 @@ def test_minimax_m3_gbsa_bf16_softmax_precision_policy(device_type, expected_pre
     assert get_hardware_profile(device_type).minimax_m3_gbsa_bf16_softmax_precision == expected_precision
 
 
+@pytest.mark.parametrize(
+    "device_type,expected_tile",
+    [
+        (AscendDeviceType.A2, 64),
+        (AscendDeviceType.A3, 32),
+        (AscendDeviceType.A5, 64),
+        (AscendDeviceType._310P, 64),
+    ],
+)
+def test_gdn_recoverssm_commit_value_tile_policy(device_type, expected_tile):
+    assert get_hardware_profile(device_type).gdn_recoverssm_commit_value_tile == expected_tile
+
+
 def test_current_hardware_profile_uses_device_config() -> None:
     expected_profile = get_hardware_profile(get_device_config()._device_type)
 
