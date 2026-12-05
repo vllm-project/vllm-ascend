@@ -301,7 +301,12 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             return
         self.prepare_batch_hashes(input_ids, lookback, starts, output)
 
-    def prepare_batch_hashes(self, input_ids, lookback, query_start_loc, output):
+    def prepare_batch_hashes(self, input_ids, lookback, query_start_loc, output, *, use_graph=False):
+        """Only opt into graph caching for executor-owned, address-stable output views.
+
+        Dynamic outputs must stay eager: each cached graph retains its output,
+        preventing allocator reuse and growing the address-keyed cache per call.
+        """
         if self.layout.lookup_table is None:
             raise ValueError("Missing checkpoint Engram token map")
         if lookback is None or lookback.shape[1] != self.lookback_depth:
@@ -314,7 +319,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             and len(query_start_loc) > 1
             and max(np.diff(query_start_loc), default=0) <= 6
         ):
-            if input_ids.device.type == "npu" and output.device.type == "npu":
+            if use_graph and input_ids.device.type == "npu" and output.device.type == "npu":
                 graphs = getattr(self, "_decode_hash_graphs", None)
                 if graphs is None:
                     self._decode_hash_graphs = graphs = {}
@@ -659,6 +664,8 @@ class FlashEmbedding(nn.Module):
         from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
         from vllm_ascend.ops.triton.engram_lookup import gather_flash_engram_rows
 
+        if self.int8:
+            return self._prefetch_int8(hashes)
         weight = self._host_buffers["weight"]
         scale = self._host_buffers.get("weight_scale_inv") if self.fp8 else None
         return gather_flash_engram_rows(
