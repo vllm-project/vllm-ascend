@@ -31,7 +31,7 @@ class TestMegaAotPatch(unittest.TestCase):
     def setUp(self):
         self.aot_getter = Mock(return_value=True)
         self.standalone_getter = Mock(return_value=True)
-        self.registry = {
+        self.registry: dict[str, Callable] = {
             MEGA_AOT_ENV: lambda: os.environ.get(MEGA_AOT_ENV, "1") == "1",
             "VLLM_USE_AOT_COMPILE": self.aot_getter,
             "VLLM_USE_STANDALONE_COMPILE": self.standalone_getter,
