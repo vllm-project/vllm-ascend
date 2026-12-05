@@ -1,0 +1,135 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+# Ascend-owned dense Qwen3-VL Instruct recipes (8B / 32B).
+# Migrated from the closed vllm-project/recipes#1150 content into
+# vllm-project/vllm-ascend recipes/ after the Ascend source split.
+# A5 / 950DT W8A8 variants removed for now (Eco-Tech mxfp8 404); keep A3 BF16.
+meta:
+  title: "Qwen3-VL-Dense (Ascend)"
+  slug: "qwen3-vl-dense"
+  provider: "Qwen"
+  description: "Qwen3-VL dense VLMs (8B/32B) on Ascend — A3 BF16 verified with vLLM Ascend 0.23.0."
+  date_added: "2026-10-19"
+  date_updated: "2026-12-04"
+  tasks:
+    - multimodal
+  performance_headline: "A3 BF16 image-text serving for Qwen3-VL 8B (TP1) and 32B (TP2)"
+  default_hardware: ascend_910c
+  hardware:
+    # Image-smoke only (no AISBench accuracy numbers yet); keep supported.
+    ascend_910c: supported
+
+model:
+  model_id: "Qwen/Qwen3-VL-8B-Instruct"
+  min_vllm_version: "0.23.0"
+  install:
+    docker:
+      command: "docker pull quay.io/ascend/vllm-ascend:v0.23.0-a3"
+      note: "A3 image for BF16 variants."
+    pip: false
+  architecture: dense
+  parameter_count: "8B"
+  active_parameters: "8B"
+  context_length: 256000
+  base_args:
+    - "--served-model-name"
+    - "qwen3vl"
+    - "--trust-remote-code"
+    - "--mm-processor-cache-gb"
+    - "0"
+    - "--dtype"
+    - "bfloat16"
+    - "--max-model-len"
+    - "8192"
+    - "--enforce-eager"
+  base_env:
+    HCCL_OP_EXPANSION_MODE: "AIV"
+    PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+    VLLM_USE_MODELSCOPE: "True"
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 20
+    description: "BF16 Qwen3-VL-8B-Instruct on one Ascend 910C die"
+    supported_hardware: [ascend_910c]
+    tp: 1
+    hardware_overrides:
+      ascend_910c:
+        docker_image: "quay.io/ascend/vllm-ascend:v0.23.0-a3"
+        docker_serve_command: "vllm serve"
+  vl_32b:
+    model_id: "Qwen/Qwen3-VL-32B-Instruct"
+    precision: bf16
+    vram_minimum_gb: 77
+    description: "BF16 Qwen3-VL-32B-Instruct TP=2 on Ascend 910C"
+    supported_hardware: [ascend_910c]
+    tp: 2
+    extra_args:
+      - "--max-model-len"
+      - "4096"
+    hardware_overrides:
+      ascend_910c:
+        docker_image: "quay.io/ascend/vllm-ascend:v0.23.0-a3"
+        docker_serve_command: "vllm serve"
+
+compatible_strategies:
+  - single_node_tp
+
+guide: |
+  ## Overview
+
+  Dense Qwen3-VL Instruct models (8B / 32B) for image-text chat on Ascend NPUs.
+  Verified image smoke returns content mentioning `TONGYI Qwen` on Atlas A3 BF16
+  (8B TP1 / 32B TP2). A5 / 950DT W8A8 paths are deferred until weights are fixed.
+
+  ## Launch (A3, 8B BF16)
+
+  ```bash
+  export HCCL_OP_EXPANSION_MODE=AIV
+  export ASCEND_RT_VISIBLE_DEVICES=0
+  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+  export VLLM_USE_MODELSCOPE=True
+
+  vllm serve Qwen/Qwen3-VL-8B-Instruct \
+    --host 0.0.0.0 --port 8000 \
+    --dtype bfloat16 \
+    --served-model-name qwen3vl \
+    --tensor-parallel-size 1 \
+    --trust-remote-code \
+    --max-model-len 8192 \
+    --enforce-eager \
+    --mm-processor-cache-gb 0
+  ```
+
+  ## Launch (A3, 32B BF16 TP=2)
+
+  ```bash
+  export HCCL_OP_EXPANSION_MODE=AIV
+  export ASCEND_RT_VISIBLE_DEVICES=0,1
+  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+  export VLLM_USE_MODELSCOPE=True
+
+  vllm serve Qwen/Qwen3-VL-32B-Instruct \
+    --host 0.0.0.0 --port 8000 \
+    --dtype bfloat16 \
+    --served-model-name qwen3vl \
+    --tensor-parallel-size 2 \
+    --trust-remote-code \
+    --max-model-len 4096 \
+    --enforce-eager \
+    --mm-processor-cache-gb 0
+  ```
+
+  ## Image smoke
+
+  ```bash
+  curl http://127.0.0.1:8000/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model":"qwen3vl","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://modelscope.oss-cn-beijing.aliyuncs.com/resource/qwen.png"}},{"type":"text","text":"What is the text in the illustration?"}]}],"temperature":0}'
+  ```
+
+  Expect content mentioning `TONGYI Qwen`.
+
+  ## References
+
+  - [Tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen-VL-Dense.html)
