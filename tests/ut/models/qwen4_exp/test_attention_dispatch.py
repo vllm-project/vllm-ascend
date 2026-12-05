@@ -193,11 +193,11 @@ def test_phase_metadata_required_to_cover_requests(implementation):
 
 def load_builder(*, full_graph=False):
     source = MODEL_DIR / "qsa.py"
-    builder = next(
+    definitions = [
         n
         for n in ast.parse(source.read_text(encoding="utf-8")).body
-        if isinstance(n, ast.ClassDef) and n.name == "AscendQSAMetadataBuilder"
-    )
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in ("AscendQSAMetadataBuilder", "_qsa_cp_layout")
+    ]
 
     class Base:
         def __init__(self, spec, names, config, device):
@@ -221,10 +221,11 @@ def load_builder(*, full_graph=False):
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
         CommonAttentionMetadata=object,
+        VllmConfig=object,
         torch=torch,
         build_qsa_request_plan=plan,
     )
-    exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source), "exec"), namespace)
     config = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1))
     return namespace["AscendQSAMetadataBuilder"](None, [], config, "cpu"), plans
 

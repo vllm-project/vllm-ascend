@@ -657,6 +657,18 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
 
 
+def _qsa_cp_layout(
+    vllm_config: VllmConfig, common: CommonAttentionMetadata
+) -> tuple[bool, "AscendPCPAttentionContext | None", bool]:
+    use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
+    context = getattr(common, "pcp_context", None)
+    if use_dcp and context is not None and not has_requests_to_run_as_prefill(context.global_batch):
+        # New decode rows are already replicated across the PCP axis.
+        context = None
+    full_pcp_graph = not use_dcp and context is not None and common.graph_pad_size >= 0
+    return use_dcp, context, full_pcp_graph
+
+
 @contextmanager
 def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
     """Expose the Qwen model state's replay mode during the parent metadata build."""
@@ -747,12 +759,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         for_capture: bool = False,
     ):
         full_graph_mode = _qsa_full_graph_replay.get()
-        pcp_context = getattr(common_attn_metadata, "pcp_context", None)
-        use_dcp = self.vllm_config.parallel_config.decode_context_parallel_size > 1
-        if use_dcp and pcp_context is not None and not has_requests_to_run_as_prefill(pcp_context.global_batch):
-            # New decode rows are already replicated across the PCP axis.
-            pcp_context = None
-        full_pcp_graph = not use_dcp and pcp_context is not None and common_attn_metadata.graph_pad_size >= 0
+        use_dcp, pcp_context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             common_attn_metadata = common_attn_metadata.replace(num_actual_tokens=common_attn_metadata.graph_pad_size)
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build or full_pcp_graph)
@@ -918,12 +925,8 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
         self.write_builder = QSAIndexerMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        context = common_attn_metadata.pcp_context
         parallel = self.vllm_config.parallel_config
-        use_dcp = parallel.decode_context_parallel_size > 1
-        if use_dcp and context is not None and not has_requests_to_run_as_prefill(context.global_batch):
-            context = None
-        full_pcp_graph = not use_dcp and context is not None and common_attn_metadata.graph_pad_size >= 0
+        use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             # Keep TopK and GBSA at the captured local extent. The upstream
             # metadata builder gives unmapped query rows a logical position of -1.
