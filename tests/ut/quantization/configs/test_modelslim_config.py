@@ -205,6 +205,7 @@ class TestAscendModelSlimConfig(TestBase):
         cases = (
             ("deepseek_v4", "W8A8_MXFP8", "ds_linear"),
             ("deepseek_v41", "W8A8_MXFP8", "ds_linear"),
+            ("deepseek_v41_text", "W8A8_MXFP8", "ds_linear"),
             ("qwen3", "W8A8_MXFP8", "linear"),
             ("deepseek_v4", "W8A8_DYNAMIC", "linear"),
             ("deepseek_v41", "W8A8_DYNAMIC", "linear"),

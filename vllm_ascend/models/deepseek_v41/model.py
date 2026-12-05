@@ -182,6 +182,24 @@ def _engram_enabled_for_runtime(config, vllm_config) -> bool:
     return engram_enabled(config) and vllm_config.engram_config is not None
 
 
+def _expand_engram_wkv_scale(name, param, loaded_weight):
+    """Expand ModelSlim's 32x32 Engram block scales to per-1x32 groups.
+
+    ModelSlim quantizes the Engram ``wkv`` projection with a 32x32 block grid,
+    while the Ascend MXFP8 matmul consumes one scale per 1x32 group. Repeating
+    each block row preserves the dequantized product and matches the parameter
+    layout created by the linear scheme.
+    """
+    if not name.endswith(".engram.wkv.weight_scale") or loaded_weight.shape == param.shape:
+        return loaded_weight
+    rows, cols = loaded_weight.shape
+    if cols != param.shape[1] or param.shape[0] % rows:
+        raise ValueError(
+            f"{name}: cannot expand Engram block scale {tuple(loaded_weight.shape)} to {tuple(param.shape)}"
+        )
+    return loaded_weight.repeat_interleave(param.shape[0] // rows, dim=0)
+
+
 class DeepseekV41MLP(nn.Module):
     def __init__(
         self,
@@ -727,7 +745,9 @@ class V41PPCacheHandler(PPDependencyTransport):
                 self.remote_caches[f"{source}_index"] = DeepseekV41CacheLayer(vllm_config, index_prefix, index_spec)
                 if uses_a5_packed_cache() and source == config.candidate_source_layer_id:
                     self.remote_caches[f"{source}_folded"] = DeepseekV41CacheLayer(
-                        vllm_config, index_prefix + "_folded", make_folded_index_cache_spec(block_size=block_size)
+                        vllm_config,
+                        index_prefix + "_folded",
+                        make_folded_index_cache_spec(block_size=block_size, compress_ratio=ratio),
                     )
         self.incoming_caches = tuple(spec for source in incoming.cache_sources for spec in cache_specs[source])
         self.outgoing_caches = tuple(spec for source in outgoing.cache_sources for spec in cache_specs[source])
@@ -2165,7 +2185,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.config = config
         self.quant_config = quant_config
         shared_config = get_ascend_config().shared_engram
-        self.filter_unused_checkpoint_weights = shared_config is not None and shared_config.backend in ("a2", "a5")
+        # A CPU-offloaded Engram table is streamed from its indexed shard by the
+        # module's own weight loader. Letting the generic iterator materialize
+        # the same tensor first would defeat the offload and exhaust memory
+        # before the table can be filled.
+        self.filter_unused_checkpoint_weights = (
+            shared_config is not None and shared_config.backend in ("a2", "a5")
+        ) or bool(getattr(vllm_config, "engram_config", None) is not None and vllm_config.engram_config.cpu_offload)
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
@@ -2601,6 +2627,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                             continue
 
                         param = params_dict[name]
+                        loaded_weight = _expand_engram_wkv_scale(name, param, loaded_weight)
                         weight_loader = getattr(param, "weight_loader", default_weight_loader)
                         weight_loader(param, loaded_weight)
             if not is_fusion_moe_shared_experts_layer:

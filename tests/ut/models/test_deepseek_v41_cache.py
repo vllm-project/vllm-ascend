@@ -39,6 +39,7 @@ from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     AscendDSAV41MetadataBuilder,
     DeepseekV41CacheLayer,
+    DeepseekV41FoldedIndexBackend,
     compressed_slot_mapping,
     pad_sparse_indices,
     scatter_cache_sk,
@@ -316,6 +317,24 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
         specs[n].unpadded_page_size_bytes for n in (long_name, index_name)
     )
     assert placements[name].block_stride == page_sizes[source_slot]
+
+
+@pytest.mark.parametrize(("compress_ratio", "num_states", "page_bytes"), [(1, 16, 8704), (2, 8, 4352)])
+def test_folded_index_page_follows_candidate_compress_ratio(compress_ratio, num_states, page_bytes):
+    spec = make_folded_index_cache_spec(block_size=128, compress_ratio=compress_ratio)
+    assert spec.tokens_per_state == 8 * compress_ratio
+    assert spec.num_states == num_states
+    assert spec.head_size == 544
+    assert spec.unpadded_page_size_bytes == page_bytes
+
+    vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    layer = DeepseekV41CacheLayer(vllm_config, f"folded_ratio_{compress_ratio}", spec)
+    assert layer.get_attn_backend() is DeepseekV41FoldedIndexBackend
+
+
+def test_folded_index_page_rejects_partial_group():
+    with pytest.raises(ValueError, match="full eight-row groups"):
+        make_folded_index_cache_spec(block_size=128, compress_ratio=3)
 
 
 @pytest.mark.parametrize("block_size", [32, 64, 128])

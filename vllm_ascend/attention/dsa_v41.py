@@ -907,7 +907,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # 8 * (128 / 2 FP4 bytes + 128 / 32 scale bytes) = 544 bytes.
             # Its scales are inline (scale_dim=0), like long KV, so identify
             # this layout first to avoid treating it as compressed long KV.
-            if kv_cache_spec.tokens_per_state == 8 and kv_cache_spec.head_size == 544:
+            if kv_cache_spec.head_size == 544:
                 self._cache_kind = "index_k_folded"
             else:
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
@@ -2015,7 +2015,7 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
             return DeepseekV41SWABackend
 
         if isinstance(spec, AscendMLAAttentionSpec):
-            if spec.tokens_per_state == 8 and spec.head_size == 544:
+            if spec.head_size == 544:
                 return DeepseekV41FoldedIndexBackend
             if spec.scale_dim:
                 return DeepseekV41IndexerBackend
