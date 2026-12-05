@@ -49,10 +49,7 @@ def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
-    runner._use_hy4_prefill_fusions = False
-    runner._hy4_prefill_logit_offsets = None
-    runner._hy4_prefill_local_positions = None
-    runner._hy4_prefill_no_padding = None
+    runner._hy4_prefill = None
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -1541,7 +1538,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.eplb == "eplb"
     assert runner.req_states == "req"
     assert runner.input_buffers == input_buffers
-    assert runner._use_hy4_prefill_fusions is hy4_prefill
+    assert (runner._hy4_prefill is not None) is hy4_prefill
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
@@ -2029,12 +2026,19 @@ def _run_prepare_inputs(
         return prepared, batch
 
 
-def test_prepare_inputs_common_path():
+@pytest.mark.parametrize("engram", [False, True])
+def test_prepare_inputs_common_path(engram):
     runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner()
+    if engram:
+        runner.model_state.prepare_attn_with_engram = Mock()
     batch_req_state.prefill_runs_as_decode_np = np.array([False, False])
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
+    if engram:
+        assert out.hy4_engram_req_states is runner.req_states
+    else:
+        assert not hasattr(out, "hy4_engram_req_states")
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 

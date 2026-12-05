@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash import attention, attention_decode, attention_ops
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
 from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
 from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
@@ -94,7 +94,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *args, device=None, **kwargs: arange(*args, device="cpu", **kwargs))
     monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
-    monkeypatch.setattr(attention_decode, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     calls = []
 
     def compact(query, packed, selected, sink, scale):
@@ -122,7 +122,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     cache = torch.zeros(1, 1000, dtype=torch.uint8)
     wv = torch.ones(heads, 512, 2, dtype=torch.bfloat16)
     out = torch.empty(3 * queries, heads * 2, dtype=torch.bfloat16)
-    layer._forward_decode_graph(meta, cache, 64, None, None, None, NativeQuery(), wv, out)
+    attention_backend._forward_decode_graph(layer, meta, cache, 64, None, None, None, NativeQuery(), wv, out)
 
     assert len(calls) == 1
     torch.testing.assert_close(layer.topk_snapshot, calls[0])
@@ -210,7 +210,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
         return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
 
     monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
-    got = layer._compact_c8_context(query, cache, table, block_size, ids)
+    got = attention_backend._compact_c8_context(layer, query, cache, table, block_size, ids)
     last = ids[..., -1].flatten()
     expected = torch.stack(
         (
@@ -227,7 +227,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 
 @pytest.mark.parametrize("batch", [1, 3, 8, 9, 16, 17, 32, 64, 128])
 def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch):
-    from vllm_ascend.models.hy_v4_flash import indexer
+    from vllm_ascend.models.hy_v4_flash import indexpool_ops
 
     queries = 6
     rows = torch.arange(batch * queries).view(-1, 1)
@@ -243,7 +243,7 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
         assert visible.shape == (size, queries)
         return q.view(size, queries, 1)
 
-    def compact(q, kv, page_table, block_size, selected):
+    def compact(layer, q, kv, page_table, block_size, selected):
         torch.testing.assert_close(selected.view(-1, 1), rows)
         return selected.view(-1, 1)
 
@@ -260,18 +260,16 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
         fuse_indexpool_select=True,
         incremental_index_pool=True,
         decode_index_pages=object(),
-        ops=attention_decode.triton_ops,
+        ops=attention_backend.triton_ops,
         _short_indexpool_capture=False,
-        _update_decode_pool=lambda *args: None,
-        _compact_c8_context=compact,
     )
-    monkeypatch.setattr(indexer, "select_pages", select)
-    monkeypatch.setattr(attention_decode, "_head_bmm", lambda context, weight: context)
+    monkeypatch.setattr(attention_backend, "_update_decode_pool", lambda *args: None)
+    monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
+    monkeypatch.setattr(indexpool_ops, "select_pages", select)
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
-    attention_decode.DecodeAttentionMixin._forward_decode_graph(
-        layer, meta, cache, 64, rows, rows, rows.T, query, None, out
-    )
+    attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
     assert request_tiles == [min(8, batch - start) for start in range(0, batch, 8)]
     assert torch.equal(out, rows)
 
@@ -300,17 +298,59 @@ def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
     assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))
 
 
-def test_packed_kv_views_validate_layer_coverage_and_keep_group_aliases():
-    from types import SimpleNamespace
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
+def test_packed_cache_uses_upstream_views_and_preserves_overlays(monkeypatch, dtype):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
 
-    from vllm_ascend.models.hy_v4_flash.config import hy4_packed_cache_regions
+    from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+    from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, validate_packed_cache_layout
+    from vllm_ascend.worker.v2 import attn_utils
 
-    specs = dict.fromkeys(("a", "b", "c"), SimpleNamespace(page_size_bytes=4))
-    first = SimpleNamespace(layers=["a", "b"], size=16, offset=0, layer_stride=8, block_stride=4)
-    second = SimpleNamespace(layers=["c"], size=16, offset=0, layer_stride=8, block_stride=4)
-    config = SimpleNamespace(kv_cache_tensors=[first, second], num_blocks=2)
-    assert hy4_packed_cache_regions(config, specs) == (16, {"a": (0, 8), "b": (8, 8), "c": (0, 8)})
-    for layers, message in [(["a"], "duplicate"), (["unknown"], "Unexpected"), ([], "cover every layer")]:
-        second.layers = layers
+    geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
+    full = MLAAttentionSpec(**geometry)
+    sliding = SlidingWindowMLASpec(**geometry, sliding_window=8)
+    specs = {"a": full, "b": full, "c": sliding}
+    groups = [
+        KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(full) for name in ("a", "b")}),
+        KVCacheGroup.from_layers({"c": SlidingWindowManager.layer_config(sliding, sliding_window=8)}),
+    ]
+    page = full.page_size_bytes
+    region = 2 * page
+    descriptors = [
+        KVCacheTensor(size=2 * region, layers=names, offset=0, layer_stride=region, block_stride=page)
+        for names in (["a", "b"], ["c"])
+    ]
+    config = KVCacheConfig(num_blocks=2, kv_cache_tensors=descriptors, kv_cache_groups=groups)
+    monkeypatch.setattr(
+        attn_utils,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(kv_transfer_config=None, model_config=SimpleNamespace()),
+    )
+    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
+    # Ascend's aligned allocator may return a slice at a nonzero storage offset.
+    storage = torch.zeros(2 * region + 16, dtype=torch.int8)
+    monkeypatch.setattr(
+        attn_utils, "_allocate_int8_cache_tensor", lambda size, alignment, device: storage[16 : 16 + size]
+    )
+    monkeypatch.setattr(
+        attn_utils,
+        "_resolve_cache_attention_groups",
+        lambda *args: ({}, {"alias": "a"}, [SimpleNamespace(kv_cache_spec=spec) for spec in (full, sliding)]),
+    )
+    views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [4, 4])
+    assert views["alias"] is views["a"]
+    for name, offset in (("a", 0), ("b", region), ("c", 0)):
+        view = views[name]
+        assert view.shape == (2, 1, 4, 8) and view.dtype == dtype and view.is_contiguous()
+        assert view.data_ptr() == storage.data_ptr() + 16 + offset
+    views["c"][1].fill_(2)
+    assert torch.all(views["a"][1] == 2) and not torch.any(views["b"])
+
+    for layers, message in [(["a"], "duplicate"), (["unknown"], "Unexpected"), (["c", "c"], "duplicate")]:
+        descriptors[1].layers = layers
         with pytest.raises(ValueError, match=message):
-            hy4_packed_cache_regions(config, specs)
+            validate_packed_cache_layout(config, specs)
+    descriptors.pop()
+    with pytest.raises(ValueError, match="cover every layer"):
+        validate_packed_cache_layout(config, specs)

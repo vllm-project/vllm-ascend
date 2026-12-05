@@ -325,16 +325,11 @@ class NPUModelRunner(GPUModelRunner):
 
         from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
 
-        self._use_hy4_prefill_fusions = uses_eager_prefill_fusions(vllm_config)
-        self._hy4_prefill_logit_offsets: torch.Tensor | None = None
-        self._hy4_prefill_local_positions: torch.Tensor | None = None
-        self._hy4_prefill_no_padding: torch.Tensor | None = None
-        if self._use_hy4_prefill_fusions:
-            # These views are read-only. Keep the no-padding mask separate
-            # from the input buffer that padded batches overwrite.
-            self._hy4_prefill_logit_offsets = torch.arange(self.max_num_reqs + 1, device=self.device, dtype=torch.int32)
-            self._hy4_prefill_local_positions = torch.zeros(self.max_num_reqs, device=self.device, dtype=torch.int32)
-            self._hy4_prefill_no_padding = torch.zeros_like(self.input_buffers.is_padding)
+        self._hy4_prefill = None
+        if uses_eager_prefill_fusions(vllm_config):
+            from vllm_ascend.models.hy_v4_flash.prefill import FlashPrefill
+
+            self._hy4_prefill = FlashPrefill(self.max_num_reqs, self.device, self.input_buffers.is_padding)
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
@@ -1019,9 +1014,9 @@ class NPUModelRunner(GPUModelRunner):
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
-        no_padding = self._hy4_prefill_no_padding
-        if no_padding is not None and num_tokens == num_tokens_after_padding <= no_padding.numel():
-            return no_padding[:num_tokens]
+        prefill = self._hy4_prefill
+        if prefill is not None and num_tokens == num_tokens_after_padding <= prefill.no_padding.numel():
+            return prefill.no_padding[:num_tokens]
         mask = self.input_buffers.is_padding[:num_tokens_after_padding]
         mask[:num_tokens].fill_(False)
         mask[num_tokens:].fill_(True)
@@ -1091,11 +1086,10 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
             expanded_idx_mapping = idx_mapping
-            logit_offsets = self._hy4_prefill_logit_offsets
-            local_positions = self._hy4_prefill_local_positions
-            if logit_offsets is not None and local_positions is not None and num_reqs <= local_positions.numel():
-                cu_num_logits = logit_offsets[: num_reqs + 1]
-                expanded_local_pos = local_positions[:num_reqs]
+            prefill = self._hy4_prefill
+            if prefill is not None and num_reqs <= prefill.local_positions.numel():
+                cu_num_logits = prefill.logit_offsets[: num_reqs + 1]
+                expanded_local_pos = prefill.local_positions[:num_reqs]
             else:
                 cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
                 expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
@@ -1203,21 +1197,13 @@ class NPUModelRunner(GPUModelRunner):
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
 
         hy4_inputs = None
-        if self._use_hy4_prefill_fusions:
-            from .hy4_prefill_inputs import try_prepare_hy4_prefill_batch
-
-            hy4_inputs = try_prepare_hy4_prefill_batch(
-                self.input_buffers,
-                self.req_states,
-                self.model_state,
-                self.block_tables,
+        if self._hy4_prefill is not None:
+            hy4_inputs = self._hy4_prefill.prepare_batch(
+                self,
                 batch_req_state,
                 batch_desc,
                 idx_mapping,
                 query_start_loc,
-                cudagraph_mode=self.compilation_config.cudagraph_mode,
-                pcp_manager=self.pcp_manager,
-                dcp_size=self.dcp_size,
                 draft_tokens=draft_tokens,
                 has_padding=num_reqs != num_reqs_padded or num_tokens != num_tokens_after_padding,
             )
@@ -1358,9 +1344,8 @@ class NPUModelRunner(GPUModelRunner):
         update_cos_sin(input_batch.positions)
 
         input_batch.hy4_skip_cpu_length_wait = skip_cpu_length_wait
-        # Pass the current batch's request state through the existing model-state
-        # hook; no companion vLLM change or previous-batch state is required.
-        input_batch.hy4_engram_req_states = self.req_states
+        if hasattr(self.model_state, "prepare_attn_with_engram"):
+            input_batch.hy4_engram_req_states = self.req_states
         input_batch.hy4_prefill = hy4_inputs
         return input_batch
 
@@ -1725,7 +1710,7 @@ class NPUModelRunner(GPUModelRunner):
             or self.dcp_size != 1
             or self.adaptive_verification is not None
             or self.ascend_config.sparse_kv_offload_config.enabled
-            or self._use_hy4_prefill_fusions
+            or self._hy4_prefill is not None
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_req_state.has_prefill
         ):

@@ -335,6 +335,35 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
 
 
 @pytest.mark.parametrize(
+    "model_type, role, tp_size, expected",
+    [
+        (None, None, 2, False),
+        ("other", "kv_producer", 2, False),
+        ("hy_v4_flash", "kv_consumer", 2, False),
+        ("hy_v4_flash", "kv_producer", 1, False),
+        ("hy_v4_flash", "kv_producer", 2, True),
+    ],
+)
+def test_hy4_vocab_indices_require_sharded_prefill(monkeypatch, model_type, role, tp_size, expected):
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    config = (
+        SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(model_type=model_type)),
+            kv_transfer_config=SimpleNamespace(kv_role=role),
+        )
+        if model_type is not None
+        else None
+    )
+    get_config = MagicMock(return_value=config)
+    monkeypatch.setattr(f"{module}.get_current_vllm_config_or_none", get_config)
+    monkeypatch.setattr(f"{module}.HAS_TRITON", True)
+    monkeypatch.setattr(f"{module}.is_950", lambda: True)
+    layer, _ = _exchange_embedding(monkeypatch, VocabParallelMode.STANDARD, tp_size=tp_size)
+    assert layer._use_hy4_vocab_indices is expected
+    assert get_config.call_count == int(tp_size > 1)
+
+
+@pytest.mark.parametrize(
     "mode,tp_size",
     [
         (VocabParallelMode.PCP_X_TP, 1),

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import contextmanager
+import os
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,28 +10,20 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-from vllm_ascend.models.hy_v4_flash import dfly_speculator
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
+from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
+from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
-
-@pytest.mark.parametrize("supported", [False, True])
-def test_query_preparation_selects_fusion_by_capability(monkeypatch, supported):
-    spec = object.__new__(dfly_speculator.FlashDFlySpeculator)
-    spec.device = SimpleNamespace(type="npu")
-    spec._prepare_query_reference = Mock()
-    prepare = Mock(return_value=supported)
-    monkeypatch.setattr(dfly_speculator, "try_prepare_query", prepare)
-    inputs = object()
-    spec._prepare_query(inputs, 2, 3)
-    prepare.assert_called_once_with(spec, inputs, 2, 3)
-    if supported:
-        spec._prepare_query_reference.assert_not_called()
-    else:
-        spec._prepare_query_reference.assert_called_once_with(inputs, 2, 3)
+requires_triton_interpreter = pytest.mark.skipif(
+    os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter"
+)
 
 
 def make_speculator(capacity=3):
-    spec = object.__new__(dfly_speculator.FlashDFlySpeculator)
+    spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
     parallel = SimpleNamespace(
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
@@ -64,6 +57,10 @@ def make_speculator(capacity=3):
         query_start_loc=torch.zeros(capacity + 1, dtype=torch.int32),
         seq_lens=torch.zeros(capacity, dtype=torch.int32),
     )
+    spec.max_model_len_gpu = torch.tensor(spec.max_model_len, dtype=torch.int32)
+    spec.idx_mapping = torch.zeros(capacity, dtype=torch.int32)
+    spec.temperature = torch.zeros(capacity)
+    spec.seeds = torch.zeros(capacity, dtype=torch.int64)
     spec.draft_tokens = torch.zeros(capacity, 5, dtype=torch.long)
     spec._draft_vllm_config = copy(spec.vllm_config)
     spec._draft_vllm_config.parallel_config = copy(parallel)
@@ -83,7 +80,7 @@ def make_speculator(capacity=3):
 
 def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
     spec = make_speculator()
-    monkeypatch.setattr(dfly_speculator, "CudaGraphManager", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is not None
@@ -110,7 +107,8 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
         spec.device = device
 
     monkeypatch.setattr(dfly_speculator.DraftModelSpeculator, "__init__", base_init)
-    spec = dfly_speculator.FlashDFlySpeculator(target.vllm_config, torch.device("cpu"))
+    monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
+    spec = dfly_speculator.AscendFlashDFlySpeculator(target.vllm_config, torch.device("cpu"))
     assert spec._draft_vllm_config.model_config is draft_model_config
     assert spec._draft_vllm_config.parallel_config is not target.speculative_config.draft_parallel_config
     assert spec._draft_vllm_config.parallel_config.is_moe_model is False
@@ -133,25 +131,23 @@ def test_parallel_draft_stays_eager(field, draft):
     spec = make_speculator()
     parallel = spec.speculative_config.draft_parallel_config if draft else spec.vllm_config.parallel_config
     setattr(parallel, field, 2)
-    assert not spec._dp_graph_is_local()
+    assert not spec._supports_dp_graph()
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is None
 
 
-@pytest.mark.parametrize("case", ["head", "embedding", "exchange", "reduce", "draft_linear"])
+@pytest.mark.parametrize("case", ["standard_head", "embedding", "reduce", "draft_linear"])
 def test_dp_axis_collectives_stay_eager(case):
     spec = make_speculator()
-    if case == "head":
+    if case == "standard_head":
         spec.target.lm_head.tp_size = 4
     elif case == "embedding":
         spec.target.model.embed_tokens.tp_size = 4
-    elif case == "exchange":
-        spec.target.model.embed_tokens.token_exchange_group = SimpleNamespace(world_size=4)
     elif case == "reduce":
         spec.target.model.embed_tokens.output_reduce_group = SimpleNamespace(world_size=4)
     else:
         spec.model.tp_size = 2
-    assert not spec._dp_graph_is_local()
+    assert not spec._supports_dp_graph()
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is None
 
@@ -184,7 +180,7 @@ def test_single_dp_replica_retains_existing_tp_graph_support(monkeypatch):
     spec.dp_size = spec.vllm_config.parallel_config.data_parallel_size = 1
     spec.vllm_config.parallel_config.tensor_parallel_size = 4
     spec.vllm_config.additional_config.clear()
-    monkeypatch.setattr(dfly_speculator, "CudaGraphManager", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is not None
@@ -201,9 +197,12 @@ def target_inputs(spec, batch):
         torch.arange(batch, dtype=torch.int32) % 6,
         torch.arange(spec.max_num_reqs * 2).view(-1, 2) + 1000,
         torch.arange(batch * 6 * spec.hidden_size).view(-1, spec.hidden_size).to(spec.dtype),
+        spec.temperature,
+        spec.seeds,
     )
 
 
+@requires_triton_interpreter
 def test_nonuniform_target_queries_use_accepted_rows_and_request_state_mapping():
     spec = make_speculator(8)
     inputs = dfly_speculator.DFlyProposeInputs(
@@ -214,6 +213,8 @@ def test_nonuniform_target_queries_use_accepted_rows_and_request_state_mapping()
         torch.tensor([1, 0, 0]),
         torch.arange(16).view(8, 2) + 1000,
         torch.arange(36).view(9, 4).to(torch.bfloat16),
+        spec.temperature,
+        spec.seeds,
     )
     spec._prepare_query(inputs, 3, 5)
     assert spec.source_rows[:5].tolist() == [2, 7, 8, 0, 0]
@@ -233,6 +234,7 @@ def test_nonuniform_target_queries_use_accepted_rows_and_request_state_mapping()
     assert metadata.block_table[3:].eq(0).all()
 
 
+@requires_triton_interpreter
 @pytest.mark.parametrize("batch,padded", [(1, 3), (9, 16), (17, 32), (33, 64)])
 @pytest.mark.parametrize("rope_dims", [0, 3])
 def test_preparation_matches_upstream_contract(batch, padded, rope_dims):
@@ -282,6 +284,7 @@ def test_preparation_matches_upstream_contract(batch, padded, rope_dims):
     assert spec.input_buffers.query_start_loc[: padded + 1].tolist() == list(range(0, padded * 6 + 1, 6))
 
 
+@requires_triton_interpreter
 def test_c8_metadata_buffers_survive_batch_shrink_and_keep_padding_invalid():
     spec = make_speculator(4)
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 24, 4)
@@ -310,7 +313,9 @@ def test_c8_metadata_buffers_survive_batch_shrink_and_keep_padding_invalid():
                 assert captured.indices[request, query].tolist() == expected
 
 
-def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
+@requires_triton_interpreter
+@pytest.mark.parametrize("sync_vocab", [False, True])
+def test_capture_prepares_metadata_outside_model_graph(monkeypatch, sync_vocab):
     spec = make_speculator()
     state = {"switched": False, "in_graph": False}
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 18, 3)
@@ -342,22 +347,32 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
         assert spec.input_buffers.is_padding[:count].all()
         calls.append("model")
 
-    def capture(factory, **kwargs):
+    def capture(manager, factory, *, progress_bar_desc, stream):
         assert state["switched"]
+        assert stream == ("vocab-capture-stream" if sync_vocab else None)
         forward = factory(desc, False)
         state["in_graph"] = True
         forward(CUDAGraphMode.FULL)
         state["in_graph"] = False
 
-    monkeypatch.setattr(dfly_speculator, "communicator_switch", switch)
+    monkeypatch.setattr(dfly_aclgraph, "communicator_switch", switch)
+    monkeypatch.setattr(dfly_aclgraph, "model_capture_wrapper", lambda *args: nullcontext())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "capture", capture)
+    monkeypatch.setattr(torch.npu, "Stream", lambda *, device: "vocab-capture-stream")
+    spec._requires_dp_vocab_sync = lambda: sync_vocab
     spec._prepare_query = checked_prepare
     spec._query_attention_state = checked_metadata
     spec._run_query_model = model
-    spec.cudagraph_manager = SimpleNamespace(needs_capture=lambda: True, capture=capture)
+    manager = object.__new__(dfly_aclgraph.DFlyAclGraphManager)
+    manager.speculator = spec
+    manager.device = spec.device
+    manager.needs_capture = lambda: True
+    spec.cudagraph_manager = manager
     spec.capture()
     assert calls == ["prepare", "metadata", "model"]
 
 
+@requires_triton_interpreter
 @pytest.mark.parametrize("fullgraph", [False, True])
 def test_propose_prepares_current_inputs_before_execution(monkeypatch, fullgraph):
     spec = make_speculator(4)
@@ -394,12 +409,13 @@ def test_propose_prepares_current_inputs_before_execution(monkeypatch, fullgraph
         inputs.num_rejected,
         inputs.last_sampled,
         None,
-        None,
-        None,
+        spec.temperature,
+        spec.seeds,
     )
     assert seen == [CUDAGraphMode.FULL if fullgraph else CUDAGraphMode.NONE]
 
 
+@requires_triton_interpreter
 def test_query_model_installs_and_clears_context_on_failure(monkeypatch):
     spec = make_speculator()
     desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 18, 3)
@@ -476,3 +492,92 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
     )
     assert observed == [torch.Size([3, 12])]
     assert result.eq(-1).all()
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
+def test_idle_vocab_replica_uses_the_same_draft_bucket_and_masks_output(mode):
+    spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
+    spec.num_query_per_req = 6
+    spec.query_capacity = 4
+    spec.max_num_tokens = 24
+    spec.draft_tokens = torch.zeros((4, 5), dtype=torch.int32)
+    spec._requires_dp_vocab_sync = Mock(return_value=True)
+    spec._prepare_query = Mock()
+    spec._query_attention_state = Mock(return_value={})
+    spec._run_query_model = Mock()
+    spec.cudagraph_manager = Mock()
+    desc = BatchExecutionDescriptor(mode, 24, 4)
+    spec.cudagraph_manager.dispatch.return_value = desc
+
+    result = spec.propose(
+        input_batch=SimpleNamespace(num_reqs=1),
+        attn_metadata={},
+        slot_mappings={},
+        last_hidden_states=None,
+        aux_hidden_states=None,
+        num_sampled=None,
+        num_rejected=None,
+        last_sampled=None,
+        next_prefill_tokens=None,
+        temperature=None,
+        seeds=None,
+        dp_sync_state=SimpleNamespace(num_reqs=4, skip_drafts=False),
+        dummy_run=True,
+        num_speculative_tokens=0,
+    )
+
+    spec.cudagraph_manager.dispatch.assert_called_once_with(4, 24, 6, 0)
+    spec._prepare_query.assert_called_once_with(None, 0, 4)
+    if mode == CUDAGraphMode.FULL:
+        spec.cudagraph_manager.run_fullgraph.assert_called_once_with(desc)
+        spec._run_query_model.assert_not_called()
+    else:
+        spec.cudagraph_manager.run_fullgraph.assert_not_called()
+        spec._run_query_model.assert_called_once_with(24, {}, CUDAGraphMode.NONE)
+    assert result.tolist() == [[-1] * 5]
+
+
+def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
+    spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
+    spec.num_query_per_req = 3
+    spec.num_speculative_steps = 2
+    spec.use_local_argmax_reduction = False
+    spec.acceptance_estimator = None
+    spec.draft_logits = None
+    spec._lmhead_pad_size = 3
+    spec._step_cols = torch.arange(2, dtype=torch.int32)
+    spec.anchors = torch.tensor([0, 1])
+    spec.idx_mapping = torch.arange(2)
+    spec.temperature = torch.zeros(2)
+    spec.seeds = torch.zeros(2, dtype=torch.int64)
+    spec.target = SimpleNamespace(embed_input_ids=lambda ids: ids.float().unsqueeze(1))
+    spec.model = Mock(side_effect=lambda embeddings, positions: embeddings)
+    spec.model.mtp_fusion = lambda embeddings, hidden: embeddings
+    spec.model.hidden_correction = lambda hidden, previous: hidden
+    spec.model.compute_logits = Mock(side_effect=lambda hidden: torch.cat((-hidden, hidden), dim=1))
+    monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: True)
+    monkeypatch.setattr(upstream_speculator, "greedy_argmax", lambda logits: logits.argmax(dim=-1))
+
+    ids = torch.tensor([[8, 6, 5], [2, 3, 4]])
+    result = torch.empty((2, 2), dtype=torch.int64)
+    spec._draft_tokens(ids, torch.arange(6), torch.zeros(2, 1), torch.tensor([True, False]), result)
+
+    assert result.tolist() == [[1, 1], [-1, -1]]
+    assert [call.args[0].shape for call in spec.model.compute_logits.call_args_list] == [(3, 1), (3, 1)]
+
+
+@pytest.mark.parametrize("shard", ["head", "embedding"])
+def test_dp_graph_allows_group_aligned_vocab_collectives(monkeypatch, shard):
+    spec = make_speculator()
+    if shard == "head":
+        spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
+    else:
+        spec.target.model.embed_tokens = SimpleNamespace(
+            tp_size=4,
+            token_exchange_group=SimpleNamespace(world_size=4),
+        )
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
+    assert spec._requires_dp_vocab_sync()
+    spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert spec.cudagraph_manager.pool == "private-pool"

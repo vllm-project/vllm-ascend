@@ -27,7 +27,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 
 if TYPE_CHECKING:
-    from .hy4_prefill_inputs import HY4PrefillInputs
+    from vllm_ascend.models.hy_v4_flash.prefill import HY4PrefillInputs
 
 
 class AscendInputBuffers(InputBuffers):

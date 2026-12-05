@@ -9,10 +9,11 @@ torch_npu = pytest.importorskip("torch_npu")
 pytest.importorskip("cann_ops_transformer")
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.models.hy_v4_flash import attention_backend
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
 from vllm_ascend.models.hy_v4_flash.attention_ops import gate_dynamic_mx_quant
 from vllm_ascend.models.hy_v4_flash.ihc import _parallel_precise_mean, fused_ihc_pre_tail
-from vllm_ascend.models.hy_v4_flash.indexer import copy_pool_keys, refresh_pages, select_pages, write_pages
+from vllm_ascend.models.hy_v4_flash.indexpool_ops import copy_pool_keys, refresh_pages, select_pages, write_pages
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
@@ -134,10 +135,10 @@ def test_tiled_c8_replay_matches_independent_requests(batch, heads, width):
     torch.nn.Module.__init__(layer)
     layer.learnable_sink_param = torch.randn(heads, device="npu")
     layer.scale = 576**-0.5
-    layer._compact_c8_context(query, cache, tables, block_size, ids)
+    attention_backend._compact_c8_context(layer, query, cache, tables, block_size, ids)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        got = layer._compact_c8_context(query, cache, tables, block_size, ids)
+        got = attention_backend._compact_c8_context(layer, query, cache, tables, block_size, ids)
     for shift in (0, 19):
         lengths = (torch.arange(batch * queries, device="npu") * 137 + shift) % (width + 1)
         ids.copy_(torch.arange(width, device="npu").expand_as(ids))

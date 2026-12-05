@@ -176,6 +176,7 @@ def test_ascend_routed_experts_replaces_only_unquantized_method_after_parent_ini
         routed_experts_module,
         "get_current_vllm_config",
         lambda: SimpleNamespace(
+            kv_transfer_config=None,
             model_config=SimpleNamespace(is_deepseek_mla=False),
         ),
     )

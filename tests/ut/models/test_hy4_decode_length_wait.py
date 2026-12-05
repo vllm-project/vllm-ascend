@@ -95,7 +95,7 @@ def setup():
     runner.dcp_size = 1
     runner.adaptive_verification = None
     runner.ascend_config = NS(sparse_kv_offload_config=NS(enabled=False))
-    runner._use_hy4_prefill_fusions = False
+    runner._hy4_prefill = None
     runner.model_state = state
     runner.cudagraph_manager = manager
     runner.req_states = NS(num_computed_tokens_np=np.array([131091, 131092]), req_id_to_index={"a": 1, "b": 0})
@@ -135,7 +135,7 @@ def test_custom_method_normalization_and_legacy_dfly():
         ("pcp_manager", object()),
         ("dcp_size", 2),
         ("adaptive_verification", object()),
-        ("_use_hy4_prefill_fusions", True),
+        ("_hy4_prefill", object()),
         ("speculator", None),
     ],
 )
