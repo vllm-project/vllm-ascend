@@ -1,6 +1,13 @@
 # ==========================================
 # ACTUAL TEST CASES
 # ==========================================
+recipe:
+  hf_id: Qwen/Qwen3.8-27B
+  hardware: ascend_910b
+  variant: ascend_w8a8
+  # SHA-256 of compact, sorted-key JSON containing only the renderer's argv and env.
+  launch_sha256: "697e91fb0fa076fa85de528b3b1dce0c4aa42046cb76411c56041136208e401d"
+
 _envs: &envs
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   OMP_NUM_THREADS: "1"
