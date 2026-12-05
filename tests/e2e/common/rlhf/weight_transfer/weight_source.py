@@ -6,8 +6,8 @@
 Two sources share this module, the seeding scheme and the tensor sampler:
 
 ``FixedRandomWeightSource``
-    Enumerates a Transformers meta model.  That works for every architecture
-    Transformers knows, which is what makes the matrix download-free.
+    Enumerates checkpoint shapes from a Transformers meta model or an explicit
+    shape adapter, so it needs configuration assets but no checkpoint weights.
 
 ``DeepseekV41WeightSource``
     Derives the geometry from the published checkpoint's safetensors headers,
@@ -267,14 +267,31 @@ class FixedRandomWeightSource(WeightSource):
         _apply_hf_overrides(config, case.hf_overrides)
         self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
-        with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
-
-        persistent_state_names = set(meta_model.state_dict())
-        self._buffer_values: dict[str, torch.Tensor] = {
-            self._apply_name_map(self._checkpoint_name(name, case), case): tensor
-            for name, tensor in self._fixed_buffer_values(meta_model).items()
-        }
+        if case.checkpoint_shape_builder is not None:
+            named_shapes = case.checkpoint_shape_builder(meta_config)
+            self._buffer_values: dict[str, torch.Tensor] = {}
+            buffers = []
+        else:
+            with torch.device("meta"):
+                meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
+            named_shapes = ((name, tuple(parameter.shape)) for name, parameter in meta_model.named_parameters())
+            persistent_state_names = set(meta_model.state_dict())
+            self._buffer_values = {
+                self._apply_name_map(self._checkpoint_name(name, case), case): tensor
+                for name, tensor in self._fixed_buffer_values(meta_model).items()
+            }
+            # Include persistent checkpoint state in BF16, while integer tables
+            # retain their dtype even when HF marks them non-persistent.
+            buffers = [
+                (
+                    self._apply_name_map(self._checkpoint_name(name, case), case),
+                    tuple(buffer.shape),
+                    torch.bfloat16 if buffer.dtype.is_floating_point else buffer.dtype,
+                )
+                for name, buffer in meta_model.named_buffers()
+                if name in persistent_state_names
+                or (not buffer.dtype.is_floating_point and not buffer.dtype.is_complex)
+            ]
 
         # Two distinct steps: ``_checkpoint_name`` applies the namespace prefix
         # to the raw meta-model name (once), then the checkpoint rename map runs
@@ -287,27 +304,16 @@ class FixedRandomWeightSource(WeightSource):
                 resize_expert_shape(expanded_name, expanded_shape, case.expert_intermediate_size),
                 torch.bfloat16,
             )
-            for name, parameter in meta_model.named_parameters()
+            for name, shape in named_shapes
             for expanded_name, expanded_shape in case.checkpoint_param_expander(
-                self._checkpoint_name(name, case), tuple(parameter.shape)
+                self._checkpoint_name(name, case), shape
             )
         ]
-        # Include persistent checkpoint state in BF16, while integer tables
-        # retain their dtype even when HF marks them non-persistent.
-        parameters += [
-            (
-                self._apply_name_map(self._checkpoint_name(name, case), case),
-                tuple(buffer.shape),
-                torch.bfloat16 if buffer.dtype.is_floating_point else buffer.dtype,
-            )
-            for name, buffer in meta_model.named_buffers()
-            if name in persistent_state_names or (not buffer.dtype.is_floating_point and not buffer.dtype.is_complex)
-        ]
+        parameters.extend(buffers)
         if case.extra_param_builder is not None:
             assert case.checkpoint_model_prefix is None, "Extra parameter names must already use checkpoint namespaces"
             parameters += case.extra_param_builder(meta_config)
         self._num_experts = int(getattr(meta_config, "n_routed_experts", 0) or 0)
-        del meta_model
 
         if case.checkpoint_parameter_adapter is not None:
             parameters = case.checkpoint_parameter_adapter(meta_config, parameters)

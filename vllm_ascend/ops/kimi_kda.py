@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
-from functools import wraps
 from os import getenv
 
 import torch
@@ -19,7 +18,6 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import replace_parameter
 from vllm.models.kimi_k3.nvidia.kda import (
     KimiK3DeltaAttention,
     _KimiGDNMergedColumnParallelLinear,
@@ -381,28 +379,17 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.o_norm.eps = config.rms_norm_eps
         # vLLM keeps the checkpoint-compatible FP32 [3C, 1, W] weight, while
         # fla_npu causal_conv1d consumes an activation-dtype [W, 3C]
-        # tensor. Materialize that kernel layout once after weight loading.
-        self.register_parameter(
+        # tensor. Reserve stable kernel storage without adding a checkpoint key.
+        self.register_buffer(
             _PACKED_CONV_WEIGHT_NAME,
-            nn.Parameter(
-                torch.empty(
-                    self.conv_size,
-                    3 * self.local_projection_size,
-                    dtype=self.model_config.dtype,
-                    device=self.conv1d.weight.device,
-                ),
-                requires_grad=False,
+            torch.empty(
+                self.conv_size,
+                3 * self.local_projection_size,
+                dtype=self.model_config.dtype,
+                device=self.conv1d.weight.device,
             ),
+            persistent=False,
         )
-        original_process_weights = self.conv1d.quant_method.process_weights_after_loading
-
-        @wraps(original_process_weights)
-        def process_weights_and_pack(*args, **kwargs):
-            result = original_process_weights(*args, **kwargs)
-            self._pack_conv_weights()
-            return result
-
-        self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -465,6 +452,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # A_log checkpoints may use [1, 1, H, 1] or [H].
         loaded_weight = loaded_weight.reshape(-1)
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+        # Rebuild the derived conv weight after reload since checkpoints omit it.
+        # Some vLLM versions call this hook without a dtype.
+        self._pack_conv_weights()
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:
@@ -754,23 +746,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             out=output,
         )
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def _pack_conv_weights(self) -> None:
         if self.conv1d.weight.is_meta:
             return
-        packed_param = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
-        packed_weight = (
-            self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
-            .transpose(0, 1)
-            .to(device=packed_param.device, dtype=packed_param.dtype)
-            .contiguous()
-        )
-        # replace_parameter preserves the parameter object on both supported versions.
-        replace_parameter(
-            self,
-            _PACKED_CONV_WEIGHT_NAME,
-            packed_weight,
-        )
+        # copy_ casts into the contiguous kernel layout at the captured address.
+        self.get_buffer(_PACKED_CONV_WEIGHT_NAME).copy_(self.conv1d.weight.squeeze(1).transpose(0, 1))
 
     def _run_recurrent(
         self,
@@ -905,7 +886,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
 
         conv_state, recurrent_state = self.kv_cache
-        conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
+        conv_weights_t = self.get_buffer(_PACKED_CONV_WEIGHT_NAME)
         spec_masks = attn_metadata.spec_sequence_masks
         spec_token_indices = attn_metadata.spec_token_indx
         non_spec_token_indices = attn_metadata.non_spec_token_indx
