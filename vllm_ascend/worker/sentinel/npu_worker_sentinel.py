@@ -153,21 +153,13 @@ class WorkerSentinel(GPUWorkerSentinel):
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
         return {"mask": get_ep_all2all_manager().query_active_mask().tolist()}
 
-    def _stop_device(self) -> None:
-        """Stop this worker device before querying and classifying UCE memory."""
+    def reset_device(self) -> None:
+        """Stop and restart the NPU, then rebuild the process groups."""
         NPUPlatform.set_device(self.device)
         torch_npu.npu.stop_device(self.device.index)
-
-    def _restart_device(self) -> None:
-        """Restart the device, reinitialize its process groups, and wait for completion."""
         torch_npu.npu.restart_device(self.device.index)
         torch_npu.distributed.reinit_process_group(None, False)
         torch.npu.synchronize()
-
-    def reset_device(self) -> None:
-        # Keep the supplied scale-down path unchanged.
-        self._stop_device()
-        self._restart_device()
 
     def _recovery_connector_workers(self):
         # The runner retains its connector even if a failed dummy batch disabled it.
@@ -206,9 +198,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         hbm_detected = False
         if is_retry:
             hbm_detected = self._prepare_retry(ft_request)
-            self._restart_device()
-        else:
-            self.reset_device()
+        self.reset_device()
         super().retry(ft_request)
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if is_retry:
@@ -239,7 +229,9 @@ class WorkerSentinel(GPUWorkerSentinel):
         rank_key = f"{dp_rank}/{self.worker.rank % local_size}"
         members = [f"{dp}/{rank}" for dp in range(dp_size) for rank in range(local_size)]
         try:
-            self._stop_device()
+            # Inspect UCE before reset_device() stops the device again and repairs it.
+            NPUPlatform.set_device(self.device)
+            torch_npu.npu.stop_device(self.device.index)
             self._release_kv_transfer_resources(timeout.total_seconds())
             self.prefix_reset_required |= classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
             report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
@@ -259,7 +251,7 @@ class WorkerSentinel(GPUWorkerSentinel):
                 decision in (b"normal", b"kv"),
             )
         if decision == b"non_kv":
-            self._restart_device()
+            self.reset_device()
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")

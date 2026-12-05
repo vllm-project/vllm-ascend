@@ -125,7 +125,6 @@ def retry_worker():
     sentinel._recovery_in_progress = sentinel.prefix_reset_required = False
     sentinel.worker_faulted = True
     sentinel._prepare_retry = Mock(side_effect=lambda _: events.append("prepare") or True)
-    sentinel._restart_device = Mock(side_effect=lambda: events.append("restart"))
     sentinel.reset_device = Mock(side_effect=lambda: events.append("reset"))
     sentinel._restore_kv_connector_after_retry = Mock(side_effect=lambda: events.append("transfers"))
     return sentinel, ns, events
@@ -145,18 +144,18 @@ def test_recovery_stage_order(retry_worker, mode):
     assert events == (
         ["reset", "groups"]
         if mode == "scale_down"
-        else ["prepare", "restart", "groups", "transfers"] + (["graphs"] if mode == "hbm" else [])
+        else ["prepare", "reset", "groups", "transfers"] + (["graphs"] if mode == "hbm" else [])
     )
     assert not sentinel.worker_faulted and not sentinel._recovery_in_progress
     assert sentinel.prefix_reset_required == (mode == "hbm")
 
 
-@pytest.mark.parametrize("stage", ["prepare", "restart", "groups", "transfers", "graphs"])
+@pytest.mark.parametrize("stage", ["prepare", "reset", "groups", "transfers", "graphs"])
 def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
     sentinel, ns, events = retry_worker
     method = {
         "prepare": sentinel._prepare_retry,
-        "restart": sentinel._restart_device,
+        "reset": sentinel.reset_device,
         "transfers": sentinel._restore_kv_connector_after_retry,
         "graphs": ns["recover_acl_graphs"],
         "groups": ns["GPUWorkerSentinel"].retry,
@@ -178,7 +177,9 @@ def test_retry_selects_graph_recovery(decision):
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py",
         ["WorkerSentinel"],
         GPUWorkerSentinel=object,
-        torch=NS(distributed=NS(TCPStore=Mock(), PrefixStore=Mock())),
+        torch=NS(distributed=NS(TCPStore=Mock(), PrefixStore=Mock()), npu=Mock()),
+        torch_npu=NS(npu=Mock(), distributed=Mock()),
+        NPUPlatform=Mock(),
         timedelta=timedelta,
         json=json,
         CUDAGraphMode=MODES,
@@ -196,9 +197,8 @@ def test_retry_selects_graph_recovery(decision):
     )
     sentinel.prefix_reset_required = False
     sentinel._release_kv_transfer_resources = Mock()
-    sentinel._stop_device = Mock()
     sentinel.worker.model_runner = NS(kv_caches=[])
-    sentinel.device = object()
+    sentinel.device = NS(index=0)
     hbm_detected = sentinel._prepare_retry(
         NS(
             request_id="round",
@@ -214,6 +214,14 @@ def test_retry_selects_graph_recovery(decision):
     )
     assert hbm_detected is (decision == b"kv")
     assert sentinel.prefix_reset_required is (decision == b"kv")
+    ns["torch_npu"].npu.stop_device.assert_called_once_with(0)
+    ns["torch_npu"].npu.restart_device.assert_not_called()
+    sentinel.reset_device()
+    assert ns["NPUPlatform"].set_device.call_count == 2
+    assert ns["torch_npu"].npu.stop_device.call_count == 2
+    ns["torch_npu"].npu.restart_device.assert_called_once_with(0)
+    ns["torch_npu"].distributed.reinit_process_group.assert_called_once_with(None, False)
+    ns["torch"].npu.synchronize.assert_called_once_with()
 
 
 def test_eager_hbm_retry_rebuilds_mc2(recovery):
