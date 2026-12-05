@@ -141,6 +141,30 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     return profile_tokens
 
 
+def is_minimax_m31_flash(model_config: Any) -> bool:
+    """Identify the Flash target from its architecture and all-sparse four-index-head layout."""
+    hf = getattr(model_config, "hf_config", None)
+    if not {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}.intersection(
+        getattr(hf, "architectures", None) or ()
+    ):
+        return False
+    text = model_config.hf_text_config
+    sparse = getattr(text, "sparse_attention_config", None) or {}
+    freq = sparse.get("sparse_attention_freq")
+    if freq is None:
+        freq = [kind == "minimax_m3_sparse" for kind in (getattr(text, "layer_types", None) or ())]
+    index_heads = sparse.get("sparse_num_index_heads", getattr(text, "index_n_heads", None))
+    return index_heads == 4 and bool(freq) and len(freq) == text.num_hidden_layers and all(freq)
+
+
+def get_minimax_indexer_cp_size(vllm_config: VllmConfig) -> int:
+    """TP width of Flash's index cache. Main attention keeps its own DCP setting."""
+    attention = getattr(vllm_config, "attention_config", None)
+    if getattr(attention, "indexer_decode_cp", False) and is_minimax_m31_flash(vllm_config.model_config):
+        return vllm_config.parallel_config.tensor_parallel_size
+    return 1
+
+
 def model_supports_dcp(model_config: Any) -> bool:
     """Whether the model enables MLA or uses Ascend SFA attention."""
     return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)

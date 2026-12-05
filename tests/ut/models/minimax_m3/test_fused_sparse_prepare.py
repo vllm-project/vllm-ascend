@@ -61,7 +61,8 @@ def test_fusion_guard(unsupported, use_dspark, cache_dtype):
         assert MiniMaxM3SparseAttention._can_fuse_sparse_prepare(layer, positions, hidden) == (unsupported is None)
 
 
-def test_fused_forward_skips_materialized_prepare_and_insert():
+@pytest.mark.parametrize("replicate_index_query", [False, True])
+def test_fused_forward_skips_materialized_prepare_and_insert(replicate_index_query):
     hidden = torch.randn(4, 128, dtype=torch.bfloat16)
     qkv = torch.randn(4, 1536, dtype=torch.bfloat16)
     positions = torch.arange(4)
@@ -69,6 +70,7 @@ def test_fused_forward_skips_materialized_prepare_and_insert():
         _can_fuse_sparse_prepare=Mock(return_value=True),
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=None,
+        replicate_index_query=replicate_index_query,
         _sparse_prepare=Mock(side_effect=AssertionError("separate prepare must not run")),
         q_size=1024,
         layer_name="layers.0.attn",
@@ -103,7 +105,8 @@ def test_fusion_token_limit(tokens, supported):
         )
 
 
-def test_separate_index_projection_uses_fusion_without_concatenation():
+@pytest.mark.parametrize("replicate_index_query", [False, True])
+def test_separate_index_projection_uses_fusion_without_concatenation(replicate_index_query):
     hidden = torch.randn(4, 128, dtype=torch.bfloat16)
     qkv = torch.randn(4, 1280, dtype=torch.bfloat16)
     index_qk = torch.randn(4, 256, dtype=torch.bfloat16)
@@ -112,17 +115,23 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
         _can_fuse_sparse_prepare=Mock(return_value=True),
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=Mock(return_value=(index_qk, None)),
+        replicate_index_query=replicate_index_query,
         q_size=1024,
         layer_name="layers.0.attn",
         o_proj=Mock(side_effect=lambda x: (x, None)),
     )
     with (
         patch.object(torch.ops.vllm, "minimax_m3_fused_sparse_forward") as fused,
+        patch.object(torch.ops.vllm, "minimax_m3_indexer_dcp_forward") as sharded,
         patch("torch.cat", side_effect=AssertionError("projections must not be concatenated")),
     ):
         output = MiniMaxM3SparseAttention.forward(layer, positions, hidden)
     layer.indexer_proj.assert_called_once_with(hidden)
-    fused.assert_called_once_with(qkv, positions, output, layer.layer_name, index_qk)
+    if replicate_index_query:
+        sharded.assert_called_once_with(hidden, positions, index_qk, output, layer.layer_name)
+        layer.qkv_proj.assert_not_called()
+    else:
+        fused.assert_called_once_with(qkv, positions, output, layer.layer_name, index_qk)
 
     guard_layer = make_layer()
     guard_layer.indexer_proj = layer.indexer_proj

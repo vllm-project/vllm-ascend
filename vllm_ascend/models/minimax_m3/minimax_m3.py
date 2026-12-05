@@ -119,7 +119,13 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _use_fused_qkv_indexer,
 )
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    attention_calculation_stream,
+    get_ascend_device_type,
+    get_minimax_indexer_cp_size,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -258,9 +264,15 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         assert self.total_idx_heads == self.total_num_kv_heads, (
             "MiniMax M3 sparse attention requires sparse_num_index_heads == num_key_value_heads"
         )
-        self.num_idx_heads = self.num_kv_heads
+        vllm_config = get_current_vllm_config()
+        self.replicate_index_query = get_minimax_indexer_cp_size(vllm_config) > 1
+        self.num_idx_heads = self.total_idx_heads if self.replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
-        self._use_fused_qkv_indexer = _use_fused_qkv_indexer(quant_config, prefix)
+        # DCP LoRA adapters target the separate main and indexer modules.
+        dcp_lora = self.replicate_index_query and getattr(vllm_config, "lora_config", None) is not None
+        self._use_fused_qkv_indexer = not dcp_lora and _use_fused_qkv_indexer(
+            quant_config, prefix, self.replicate_index_query
+        )
         _register_m3_sparse_packed_modules(quant_config, self._use_fused_qkv_indexer)
 
         if self._use_fused_qkv_indexer:
@@ -274,6 +286,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
+                replicate_index_query=self.replicate_index_query,
             )
             self.indexer_proj = None
         else:
@@ -293,6 +306,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.indexer_proj",
+                replicate_index_query=self.replicate_index_query,
             )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -317,7 +331,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
 
-        vllm_config = get_current_vllm_config()
         self.layer_name = f"{prefix}.attn"
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_layer_kv_cache_dtypes(
             cache_config,
@@ -392,21 +405,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         assert isinstance(main_meta, AscendMiniMaxM3SparseMetadata)
         assert isinstance(index_meta, AscendMiniMaxM3IndexerMetadata)
 
-        from vllm_ascend.device.device_op import DeviceOperator
-
-        key_cache, value_cache = self.kv_cache
         num_tokens = main_meta.num_actual_tokens
-        k_insert = key[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
-        v_insert = value[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
-        k_insert = _cast_for_cache(k_insert, key_cache)
-        v_insert = _cast_for_cache(v_insert, value_cache)
-        DeviceOperator.reshape_and_cache(
-            k_insert,
-            v_insert,
-            key_cache,
-            value_cache,
-            main_meta.slot_mapping[:num_tokens],
-        )
+        self._write_main_kv(key[:num_tokens], value[:num_tokens], main_meta.slot_mapping[:num_tokens])
 
         idx_cache = self.indexer.index_cache.kv_cache
         if isinstance(idx_cache, (tuple, list)):
@@ -415,6 +415,17 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             idx_cache,
             index_key[:num_tokens],
             index_meta.slot_mapping[:num_tokens],
+        )
+
+    def _write_main_kv(self, key: torch.Tensor, value: torch.Tensor, slots: torch.Tensor) -> None:
+        key_cache, value_cache = self.kv_cache
+        DeviceOperator.reshape_and_cache(
+            _cast_for_cache(key.view(-1, self.num_kv_heads, self.head_dim), key_cache),
+            _cast_for_cache(value.view(-1, self.num_kv_heads, self.head_dim), value_cache),
+            key_cache,
+            value_cache,
+            slots,
+            use_bnsd=key_cache.shape[1] == self.num_kv_heads and self.num_kv_heads > 1,
         )
 
     def _sparse_prepare(
@@ -440,6 +451,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 dim=-1,
             )
 
+        q, k, v = self._prepare_main_qkv(positions, main_qkv)
+        index_q, index_k = self._prepare_index_qk(positions, index_q, index_k)
+        return q, k, v, index_q, index_k
+
+    def _prepare_main_qkv(
+        self, positions: torch.Tensor, main_qkv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if (
             get_ascend_device_type() == AscendDeviceType.A5
             or main_qkv.device.type != "npu"
@@ -466,6 +484,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 positions=positions,
             )
 
+        return q, k, v
+
+    def _prepare_index_qk(
+        self, positions: torch.Tensor, index_q: torch.Tensor, index_k: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         index_q, index_k = self._index_qk_norm(index_q, index_k)
         if self.indexer.index_cache.dtype == torch.float8_e4m3fn:
             index_q, index_k = self.rotary_emb(
@@ -477,7 +500,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         else:
             index_q, index_k = self.rotary_emb(positions, index_q, index_k)
 
-        return q, k, v, index_q, index_k
+        return index_q, index_k
 
     def _run_sparse_attention(
         self,
@@ -529,6 +552,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         main_meta = metadata[self.layer_name]
         index_meta = metadata[self.indexer.index_cache.prefix]
         key_cache, value_cache = self.kv_cache
+        if self.num_kv_heads > 1 and key_cache.shape[1] == self.num_kv_heads:
+            # The fused writer takes token-major views and honors their strides.
+            key_cache, value_cache = key_cache.transpose(1, 2), value_cache.transpose(1, 2)
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]
@@ -555,16 +581,76 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
 
+    def _run_indexer_dcp_forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        index_qk: torch.Tensor,
+        attn_output: torch.Tensor,
+        metadata: dict | None,
+    ) -> None:
+        if not isinstance(metadata, dict):
+            # Include the main projection workspace in the runner's profiling pass.
+            self.qkv_proj(hidden_states)
+            attn_output.zero_()
+            return
+        index_cache = self.indexer.index_cache
+        index_meta = metadata[index_cache.prefix]
+        if index_meta.num_prefills or not index_meta.num_decodes:
+            qkv, _ = self.qkv_proj(hidden_states)
+            self._run_fused_sparse_attention(qkv, positions, attn_output, index_qk)
+            return
+
+        main_meta = metadata[self.layer_name]
+        index_q, index_k = self._prepare_index_qk(
+            positions, *index_qk.split([self.index_q_size, self.idx_head_dim], -1)
+        )
+        cache = index_cache.kv_cache
+        if isinstance(cache, (tuple, list)):
+            cache = cache[0]
+        index_tokens = index_meta.num_actual_tokens
+        _scatter_index_cache(cache, index_k[:index_tokens], index_meta.slot_mapping[:index_tokens])
+
+        # Fork after local scoring so the two GEMMs do not contend for Cube.
+        current = torch.npu.current_stream()
+        qkv_stream = attention_calculation_stream()
+        query = None
+
+        def prepare_main() -> None:
+            nonlocal query
+            qkv_stream.wait_stream(current)
+            hidden_states.record_stream(qkv_stream)
+            positions.record_stream(qkv_stream)
+            main_meta.slot_mapping.record_stream(qkv_stream)
+            with torch.npu.stream(qkv_stream):
+                qkv, _ = self.qkv_proj(hidden_states)
+                query, key, value = self._prepare_main_qkv(positions, qkv)
+                n = main_meta.num_actual_tokens
+                self._write_main_kv(key[:n], value[:n], main_meta.slot_mapping[:n])
+
+        topk_idx = self.indexer.impl(index_q, before_gather=prepare_main)
+        # Both the selected blocks and main KV must be ready for attention.
+        current.wait_stream(qkv_stream)
+        assert query is not None
+        query.record_stream(current)
+        self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         if self._can_fuse_sparse_prepare(positions, hidden_states):
-            qkv, _ = self.qkv_proj(hidden_states)
-            index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
             attn_out = hidden_states.new_empty((hidden_states.shape[0], self.q_size))
-            torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
+            if self.replicate_index_query and self.indexer_proj is not None:
+                index_qk, _ = self.indexer_proj(hidden_states)
+                torch.ops.vllm.minimax_m3_indexer_dcp_forward(
+                    hidden_states, positions, index_qk, attn_out, self.layer_name
+                )
+            else:
+                qkv, _ = self.qkv_proj(hidden_states)
+                index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
+                torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
             projected, _ = self.o_proj(attn_out)
             return projected
         q, k, v, index_q, index_k = self._sparse_prepare(positions, hidden_states)

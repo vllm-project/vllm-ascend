@@ -60,6 +60,7 @@ from vllm_ascend.utils import (
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
+    get_minimax_indexer_cp_size,
     is_moe_model,
     model_supports_dcp,
     model_uses_kpool_indexer,
@@ -2070,6 +2071,13 @@ def adjust_dcp_kv_cache_interleave_size(
 
 
 def _validate_initial_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
+    parallel = vllm_config.parallel_config
+    if get_minimax_indexer_cp_size(vllm_config) > 1:
+        block_size = vllm_config.cache_config.block_size
+        if parallel.cp_kv_cache_interleave_size == 1:
+            parallel.cp_kv_cache_interleave_size = block_size
+        if block_size != 128 or parallel.cp_kv_cache_interleave_size != block_size:
+            raise ValueError("MiniMax Indexer DCP requires --block-size 128 and --cp-kv-cache-interleave-size 128.")
     # KV cache grouping fills the omitted interleave from the final block size.
     skip_initial_validation = (
         vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
@@ -2553,6 +2561,13 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
+    parallel = vllm_config.parallel_config
+    if get_minimax_indexer_cp_size(vllm_config) > 1:
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer:
+            raise ValueError("Disable indexer_decode_cp on a dedicated MiniMax prefill producer.")
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("MiniMax indexer_decode_cp requires ordinary attention DCP=1 and PCP=1.")
     if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
         vllm_config.model_config
     ):

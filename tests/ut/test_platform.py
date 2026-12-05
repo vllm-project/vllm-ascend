@@ -391,6 +391,35 @@ def test_validate_target_dcp_config_accepts_supported_configs(use_mla, pcp_size,
     _validate_target_dcp_config(config)
 
 
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_minimax_flash_indexer_cp_preserves_gqa_topology(tp):
+    text = SimpleNamespace(
+        num_hidden_layers=2, sparse_attention_config={"sparse_num_index_heads": 4, "sparse_attention_freq": [1, 1]}
+    )
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=1, dcp_size=1)
+    config.model_config.hf_config.architectures = ["MiniMaxM3SparseForCausalLM"]
+    config.model_config.hf_text_config = text
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.attention_config = SimpleNamespace(indexer_decode_cp=True)
+    _validate_target_dcp_config(config)
+    _validate_initial_dcp_kv_interleave(config)
+    assert config.parallel_config.decode_context_parallel_size == 1
+    assert config.parallel_config.cp_kv_cache_interleave_size == 128
+    config.parallel_config.decode_context_parallel_size = tp
+    with pytest.raises(ValueError, match="DCP=1"):
+        _validate_target_dcp_config(config)
+    config.parallel_config.decode_context_parallel_size = 1
+    config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
+    with pytest.raises(ValueError, match="dedicated MiniMax prefill"):
+        _validate_target_dcp_config(config)
+    config.attention_config.indexer_decode_cp = False
+    _validate_target_dcp_config(config)
+    config.parallel_config.decode_context_parallel_size = tp
+    with pytest.raises(ValueError, match="DCP.*not supported for GQA"):
+        _validate_target_dcp_config(config)
+
+
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
     config = SimpleNamespace(
