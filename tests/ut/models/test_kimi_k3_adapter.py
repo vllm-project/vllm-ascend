@@ -612,7 +612,7 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_pro
     layer = kimi_k3.AscendKimiDecoderLayer.__new__(kimi_k3.AscendKimiDecoderLayer)
     nn.Module.__init__(layer)
     layer.use_sequence_parallel = True
-    layer.fuse_o_proj_mm_reduce_scatter = fused_o_proj
+    layer.o_proj_owns_sp_rs = fused_o_proj
     layer.prev_valid_blocks = 0
     layer.is_block_write_layer = block_boundary
     layer.block_write_idx = 0

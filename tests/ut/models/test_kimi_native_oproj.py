@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,6 +26,7 @@ def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_
     projection = SimpleNamespace(weight=weight)
     native = Mock(return_value=out)
     cann = Mock(return_value=out)
+    monkeypatch.setattr(kimi_k3, "_kimi_cann_prefill", cann)
     monkeypatch.setattr(torch.ops._C_ascend, "kimi_mm_reducescatter", native, raising=False)
     monkeypatch.setattr(kimi_k3, "is_forward_context_available", lambda: True)
     metadata = SimpleNamespace(num_prefills=prefills, num_decodes=decodes)
@@ -43,7 +45,7 @@ def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_
         out,
         localtp=localtp,
         use_native=True,
-        cann_prefill=None if localtp else cann,
+        cann_tp_size=None if localtp else 8,
     )
 
     if expected == "native":
@@ -53,7 +55,7 @@ def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_
     elif expected == "cann":
         assert result is out
         native.assert_not_called()
-        cann.assert_called_once_with(activation, out)
+        cann.assert_called_once_with(weight, "hccl-name", activation, out, 8)
     else:
         assert result is None
         native.assert_called_once_with(weight, "hccl-name")
@@ -103,9 +105,11 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp):
     )
     config = SimpleNamespace(lora_config=None, model_config=SimpleNamespace(enable_sleep_mode=False))
 
-    owns_sp_rs = kimi_k3.AscendKimiDecoderLayer._enable_o_proj_mm_reduce_scatter(decoder, config)
+    route = Mock(return_value=None)
+    monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
+    o_proj_owns_sp_rs = kimi_k3.AscendKimiDecoderLayer._configure_o_proj(decoder, config)
 
-    assert owns_sp_rs == (a5 and not localtp)
+    assert o_proj_owns_sp_rs == (a5 and not localtp)
     if not a5:
         assert projection.custom_op is original
         backend.get_hccl_comm_name.assert_not_called()
@@ -113,7 +117,11 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp):
         get_otp.assert_not_called()
     else:
         assert isinstance(projection.custom_op, kimi_k3._KimiLocalTPOProj if localtp else kimi_k3._KimiSPOProj)
-        assert projection.custom_op.hcom == "hccl"
+        x = torch.empty(16, 256)
+        assert projection.custom_op.project(x, None) is None
+        route.assert_called_once_with(
+            projection, "hccl", x, None, localtp=localtp, use_native=True, cann_tp_size=None if localtp else 8
+        )
         backend.get_hccl_comm_name.assert_called_once_with(2)
         (get_otp if localtp else get_tp).assert_called_once()
         (get_tp if localtp else get_otp).assert_not_called()
@@ -130,7 +138,6 @@ def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
 
     a2a = Mock(side_effect=exchange)
     monkeypatch.setattr(linear_op.dist, "all_to_all_single", a2a)
-    op = kimi_k3._KimiLocalTPOProj(projection, "hccl")
     x = torch.arange(2 * 8 * 1536, dtype=torch.float32).view(2, -1)
     expected = x.view(2, 8, 1536).transpose(0, 1).reshape(16, 1536)
 
@@ -139,8 +146,8 @@ def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
         assert out is None
         return pre_exchange.new_full((2, 7168), 3) if native else None
 
-    route = Mock(side_effect=lambda layer, hcom, x, out, **_: dispatch(x, out))
-    monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
+    route = Mock(side_effect=dispatch)
+    op = kimi_k3._KimiLocalTPOProj(projection, route)
     projection.quant_method.apply.return_value = torch.empty(16, 7168)
     group.reduce_scatter.return_value = torch.full((2, 7168), 3.0)
     output, bias = op.apply_impl(x)
@@ -154,28 +161,38 @@ def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
 
 
 @pytest.mark.parametrize("native", [True, False])
-def test_sp_writes_the_existing_token_shard(monkeypatch, native):
+@pytest.mark.parametrize("into", [True, False])
+def test_sp_returns_its_token_shard(monkeypatch, native, into):
     projection = layer()
     group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object())
     monkeypatch.setattr(linear_op, "get_tp_group", lambda: group)
-    op = kimi_k3._KimiSPOProj(projection, "hccl", use_native=True, use_prefill=False)
     x = torch.empty(16, 1536)
     out = torch.empty(2, 7168)
 
-    def dispatch(x, out):
-        if native:
-            out.fill_(7)
-            return out
-        return None
+    shard = torch.full_like(out, 7)
 
-    route = Mock(side_effect=lambda layer, hcom, x, out, **_: dispatch(x, out))
-    monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
+    def dispatch(x, output):
+        if not native:
+            return None
+        return shard if output is None else output.copy_(shard)
+
+    route = Mock(side_effect=dispatch)
+    op = kimi_k3._KimiSPOProj(projection, route)
     projection.quant_method.apply.return_value = torch.zeros(16, 7168)
-    rs = Mock(side_effect=lambda dst, src, group: dst.fill_(7))
-    monkeypatch.setattr(linear_op.dist, "reduce_scatter_tensor", rs)
-    assert op.apply_into(x, out) is out
-    assert rs.call_count == (0 if native else 1)
-    torch.testing.assert_close(out, torch.full_like(out, 7))
+    rs_into = Mock(side_effect=lambda dst, src, group: dst.copy_(shard))
+    rs_ret = Mock(return_value=shard)
+    monkeypatch.setattr(linear_op.dist, "reduce_scatter_tensor", rs_into)
+    monkeypatch.setattr(kimi_k3, "sp_reduce_scatter", rs_ret)
+    if into:
+        result = op.apply_into(x, out)
+        assert result is out
+    else:
+        result, bias = op.apply_impl(x)
+        assert bias is None
+    route.assert_called_once_with(x, out if into else None)
+    assert rs_into.call_count == int(into and not native)
+    assert rs_ret.call_count == int(not into and not native)
+    torch.testing.assert_close(result, shard)
 
 
 def test_sp_prefill_uses_cann_with_token_padding(monkeypatch):
@@ -183,7 +200,8 @@ def test_sp_prefill_uses_cann_with_token_padding(monkeypatch):
     projection.weight = torch.zeros(7168, 1536, dtype=torch.bfloat16)
     group = SimpleNamespace(world_size=8, rank_in_group=0)
     monkeypatch.setattr(linear_op, "get_tp_group", lambda: group)
-    op = kimi_k3._KimiSPOProj(projection, "hccl", use_native=True, use_prefill=True)
+    project = partial(kimi_k3._kimi_o_proj, projection, "hccl", localtp=False, use_native=True, cann_tp_size=8)
+    op = kimi_k3._KimiSPOProj(projection, project)
     x = torch.empty(10, 1536, dtype=torch.bfloat16)
     out = torch.empty(2, 7168)
     prefill = Mock(return_value=(out, None))
@@ -225,10 +243,6 @@ def test_kimi_sfa_localtp_writes_the_caller_output(monkeypatch, native):
     out = torch.zeros(2, 7168)
     partial = torch.zeros(32, 7168)
     group.reduce_scatter.return_value = torch.full((4, 7168), 3.0)
-    op = projection.custom_op = kimi_k3._KimiLocalTPOProj(projection, "hccl")
-    # The fallback still uses the same exchanged input.
-    op.quant_method = Mock()
-    op.quant_method.apply.return_value = partial
 
     def project(x, output):
         assert x.shape == (32, 1536)
@@ -239,8 +253,11 @@ def test_kimi_sfa_localtp_writes_the_caller_output(monkeypatch, native):
             return output
         return None
 
-    route = Mock(side_effect=lambda layer, hcom, x, out, **_: project(x, out))
-    monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
+    route = Mock(side_effect=project)
+    op = projection.custom_op = kimi_k3._KimiLocalTPOProj(projection, route)
+    # The fallback still uses the same exchanged input.
+    op.quant_method = Mock()
+    op.quant_method.apply.return_value = partial
     with torch.inference_mode():
         sfa_v1.AscendSFAImpl._project_finegrained_o(SimpleNamespace(o_proj=projection), torch.ones(2, 8 * 1536), out, 4)
     assert torch.all(out == 3)
@@ -255,7 +272,6 @@ def test_kimi_sfa_sp_uses_the_existing_output_shard(monkeypatch):
     projection = _sfa_layer()
     group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object())
     monkeypatch.setattr(linear_op, "get_tp_group", lambda: group)
-    projection.custom_op = kimi_k3._KimiSPOProj(projection, "hccl", use_native=True, use_prefill=False)
     out = torch.zeros(2, 7168)
 
     def project(x, output):
@@ -264,8 +280,8 @@ def test_kimi_sfa_sp_uses_the_existing_output_shard(monkeypatch):
         output.fill_(7)
         return output
 
-    route = Mock(side_effect=lambda layer, hcom, x, out, **_: project(x, out))
-    monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
+    route = Mock(side_effect=project)
+    projection.custom_op = kimi_k3._KimiSPOProj(projection, route)
     with torch.inference_mode():
         result = sfa_v1.AscendSFAImpl._project_o_proj_full(
             SimpleNamespace(o_proj=projection), torch.ones(16, 1536), out
