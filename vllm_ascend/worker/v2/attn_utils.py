@@ -1517,6 +1517,7 @@ def create_kv_cache_runtime_views(
     layout: Any = None,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
+    cross_group_layers = _get_cross_group_shared_slot_layers(kv_cache_config)
     placements = {
         name: (descriptor, layer_index)
         for descriptor in kv_cache_config.kv_cache_tensors
@@ -1527,6 +1528,10 @@ def create_kv_cache_runtime_views(
         spec = group.kv_cache_spec
         uses_contiguous = getattr(group.backend, "uses_contiguous_cache_components", False)
         for name in group.layer_names:
+            if uses_contiguous and name in cross_group_layers:
+                raise ValueError(
+                    f"Contiguous cache components for {name} cannot share a physical slot across KV cache groups."
+                )
             descriptor, layer_index = placements[name]
             num_blocks = kv_cache_config.num_blocks_of(descriptor)
             start = descriptor.offset + layer_index * descriptor.layer_stride
@@ -1635,15 +1640,56 @@ def unified_allocate_kv_cache(
     )
 
 
+def _get_cross_group_shared_slot_layers(kv_cache_config: KVCacheConfig) -> set[str]:
+    """Return layers placed in a zero-stride slot shared across multiple KV groups.
+
+    Different KV cache groups own disjoint block IDs simultaneously, so a
+    shared physical slot cannot split components into whole-slot planes
+    without writing into another group's block pages.
+    """
+    if len(kv_cache_config.kv_cache_groups) <= 1:
+        return set()
+    group_by_layer = {
+        layer_name: group_id
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        for layer_name in group.layer_names
+    }
+    shared_across_groups: set[str] = set()
+    for descriptor in kv_cache_config.kv_cache_tensors:
+        if descriptor.layer_stride != 0 or len(descriptor.layers) <= 1:
+            continue
+        group_ids = {group_by_layer[name] for name in descriptor.layers if name in group_by_layer}
+        if len(group_ids) > 1:
+            shared_across_groups.update(descriptor.layers)
+    return shared_across_groups
+
+
+def _has_cross_group_contiguous_slot_alias(
+    kv_cache_config: KVCacheConfig,
+    attn_groups: Sequence[AttentionGroup],
+) -> bool:
+    cross_group_layers = _get_cross_group_shared_slot_layers(kv_cache_config)
+    if not cross_group_layers:
+        return False
+    return any(
+        getattr(group.backend, "uses_contiguous_cache_components", False)
+        and any(name in cross_group_layers for name in group.layer_names)
+        for group in attn_groups
+    )
+
+
 def _uses_specialized_kv_allocator(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
     attn_groups: Sequence[AttentionGroup],
 ) -> bool:
-    """KVPP, multi-group layerwise reuse, and sparse KV offload own dedicated layouts."""
+    """KVPP, cross-group layerwise slot aliasing, and sparse offload own dedicated layouts."""
     return (
         KVPPConfig.from_vllm_config(vllm_config).size > 1
-        or (get_layerwise_reuse_layout(kv_cache_config) is not None and len(kv_cache_config.kv_cache_groups) > 1)
+        or (
+            get_layerwise_reuse_layout(kv_cache_config) is not None
+            and _has_cross_group_contiguous_slot_alias(kv_cache_config, attn_groups)
+        )
         or any(getattr(g.kv_cache_spec, "store_on_host", False) for g in attn_groups)
     )
 
@@ -1719,12 +1765,15 @@ def allocate_kv_cache_main(
 
     # Different KV groups can share a slot by using separate block pages.
     # Splitting the whole slot by component can put data in another group's page.
-    if len(kv_cache_config.kv_cache_groups) == 1 and get_layerwise_reuse_layout(kv_cache_config) is not None:
+    if get_layerwise_reuse_layout(kv_cache_config) is not None:
+        cross_group_layers = _get_cross_group_shared_slot_layers(kv_cache_config)
         for group in attn_groups:
             prepare_view = getattr(group.backend, "prepare_layerwise_cache_view", None)
             if prepare_view is None:
                 continue
             for layer_name in group.layer_names:
+                if layer_name in cross_group_layers:
+                    continue
                 raw_cache = raw_tensors[layer_name]
                 if isinstance(raw_cache, torch.Tensor):
                     raw_tensors[layer_name] = prepare_view(raw_cache, group.kv_cache_spec, attn_layers[layer_name])
