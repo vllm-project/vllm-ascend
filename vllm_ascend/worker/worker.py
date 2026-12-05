@@ -57,6 +57,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -124,6 +125,7 @@ from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    is_pd_decode_recompute_scheduler_enabled,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -1092,6 +1094,15 @@ class NPUWorker(GPUWorker):
             )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        attention_config = getattr(self.vllm_config, "attention_config", None)
+        backend = getattr(attention_config, "backend", None)
+        if backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 and is_pd_decode_recompute_scheduler_enabled(
+            self.vllm_config
+        ):
+            from vllm_ascend.attention.dsa_v41_flashmla import warmup_wo
+
+            warmup_wo(self.device)
+
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
         if not self.model_config.enforce_eager:

@@ -33,6 +33,7 @@ from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
@@ -112,13 +113,29 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     swa_cache_cls = DeepseekV41DSparkSWACache
 
     def __init__(self, *args, **kwargs):
+        vllm_config = kwargs["vllm_config"]
+        use_flashmla = (
+            getattr(getattr(vllm_config, "attention_config", None), "backend", None)
+            is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+        )
+        if use_flashmla:
+            from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl, validate_flashmla_config
+
+            validate_flashmla_config(vllm_config, kwargs["config"])
+            kwargs["use_flashmla"] = True
+            impl_cls = AscendDSAV41FlashMLAImpl
+        else:
+            impl_cls = get_v41_cp_classes()[1]
         super().__init__(*args, **kwargs)
+        self.is_native_flashmla_draft = use_flashmla
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.softmax_scale = self.scale
         self.shared_state = None
         prefix = kwargs["prefix"]
         # Returns (metadata_builder_cls, impl_cls); select the CP-aware implementation.
-        self.v41_impl = get_v41_cp_classes()[1](
+        if use_flashmla:
+            impl_cls.configure_output_projection(self.dsa_attn.dsa_attn.impl, vllm_config)
+        self.v41_impl = impl_cls(
             prefix=prefix,
             role=DeepseekV41LayerRole(
                 layer_idx=int(prefix.split(".")[-2]),
@@ -263,6 +280,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             return
         cache = attn.dsa_attn.swa_cache_layer
         values = shared_kv.squeeze(1)
+        if getattr(attn, "is_native_flashmla_draft", False):
+            from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
+
+            write(cache.kv_cache, slot_mapping, values)
+            return
         if attn.packed_cache_ops is not None:
             # A5's cache is physically packed and must be updated through the
             # device-routed writer.  The draft proposer already supplies linear

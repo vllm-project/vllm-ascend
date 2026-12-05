@@ -585,6 +585,9 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, cleanup_fails):
+    from vllm.config import AttentionConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
@@ -609,6 +612,7 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
 
     ns = dict(
         Base=object,
+        AttentionBackendEnum=AttentionBackendEnum,
         close_engram_on_init_failure=lifecycle_decorator(),
         get_ascend_config=lambda: types.SimpleNamespace(shared_engram=types.SimpleNamespace(backend="a3")),
         normalize_deepseek_v41_config=lambda config: config,
@@ -622,7 +626,11 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
     exec(compile(tree, str(path), "exec"), ns)
     ns["Model"].model_cls = staticmethod(lambda **kwargs: inner)
     config = types.SimpleNamespace(vocab_size=1, hidden_size=1)
-    vc = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_config=config), quant_config=None)
+    vc = types.SimpleNamespace(
+        attention_config=AttentionConfig(),
+        model_config=types.SimpleNamespace(hf_config=config),
+        quant_config=None,
+    )
     try:
         with pytest.raises(RuntimeError, match="head failed"):
             ns["Model"](vllm_config=vc)

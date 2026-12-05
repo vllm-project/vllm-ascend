@@ -38,6 +38,7 @@ from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -125,6 +126,7 @@ from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
     is_c8_mxfp_kv_quant,
     is_deepseek_v41,
+    is_pd_decode_recompute_scheduler_enabled,
     lmhead_tp_enable,
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
@@ -1012,6 +1014,31 @@ class NPUModelRunner(GPUModelRunner):
                     batch_state.num_tokens,
                     max_query_len,
                     batch_state.decode_graph_eligible,
+                )
+        if (
+            batch_state is not None
+            and batch_state.has_prefill
+            and getattr(getattr(self.vllm_config, "attention_config", None), "backend", None)
+            is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+            and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
+        ):
+            # The upstream tail mask requires a nonempty prefix. A one-token
+            # prompt's final token also runs as decode on the recompute worker.
+            new_tokens = batch_state.num_scheduled_tokens
+            if batch_state.num_draft_tokens_np is not None:
+                new_tokens = new_tokens - batch_state.num_draft_tokens_np
+            single_token_prompt = (
+                batch_state.is_prefilling_np
+                & (batch_state.prefill_len_np == 1)
+                & (batch_state.num_computed_prefill_tokens_np == 0)
+                & (new_tokens == 1)
+            )
+            tail_mask = batch_state.prefill_runs_as_decode_np
+            if single_token_prompt.any():
+                batch_state = batch_state._replace(
+                    prefill_runs_as_decode_np=(
+                        single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
+                    ),
                 )
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.

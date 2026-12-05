@@ -448,6 +448,24 @@ def test_gather_dummy_batch_bypasses_flashmla(uses_flashmla):
     prepare.assert_not_called()
 
 
+@pytest.mark.parametrize("recompute", [False, True])
+def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, recompute):
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
+    runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
+    state = _make_batch_state([0, 0, 8], [1, 2, 1], [1, 2, 9])
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.is_pd_decode_recompute_scheduler_enabled", lambda _: recompute
+    )
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
+        gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
+
+    np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [recompute, False, True])
+    np.testing.assert_array_equal(gathered.is_prefilling_np, [True, True, True])
+    assert not gathered.decode_graph_eligible
+
+
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     manager = SimpleNamespace(update_stream=None)

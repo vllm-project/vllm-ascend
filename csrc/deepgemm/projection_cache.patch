@@ -1,0 +1,143 @@
+diff --git a/csrc/apis/runtime.hpp b/csrc/apis/runtime.hpp
+index 1153d33..0239fd7 100644
+--- a/csrc/apis/runtime.hpp
++++ b/csrc/apis/runtime.hpp
+@@ -10,6 +10,9 @@ namespace deep_gemm::config {
+ namespace py = pybind11;
+
+ static void register_apis(py::module_& m) {
++    py::register_exception<deep_jit::CacheMiss>(m, "ProjectionCacheMiss");
++    m.def("set_projection_cache_only", [](bool enabled) { projection_cache_only = enabled; });
++
+     m.def("get_num_sms", []() -> int {
+         return runtime->get_num_sms();
+     });
+diff --git a/csrc/jit/jit.hpp b/csrc/jit/jit.hpp
+index 30c5dcd..465ad61 100644
+--- a/csrc/jit/jit.hpp
++++ b/csrc/jit/jit.hpp
+@@ -18,6 +18,7 @@ namespace deep_gemm {
+ using AscendJIT = deep_jit::Runtime<deep_jit::Ascend>;
+
+ inline deep_jit::LazyInit<AscendJIT> jit(nullptr);
++inline thread_local bool projection_cache_only = false;
+
+ class Runtime {
+     int num_sms = 0;
+diff --git a/csrc/jit_kernels/bf16_gemm.hpp b/csrc/jit_kernels/bf16_gemm.hpp
+index dde2a6a..079d235 100644
+--- a/csrc/jit_kernels/bf16_gemm.hpp
++++ b/csrc/jit_kernels/bf16_gemm.hpp
+@@ -65,7 +65,7 @@ static void __instantiate() {{
+         Runtime::get_mk_alignment_for_contiguous_layout(),
+         config.direct_store, config.resident_a, config.resident_b);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("bf16_gemm", code);
++        jit->compile_without_load("bf16_gemm", code, {}, projection_cache_only);
+         return;
+     }
+     const auto kernel = jit->compile("bf16_gemm", code);
+diff --git a/csrc/jit_kernels/fp8_gemm.hpp b/csrc/jit_kernels/fp8_gemm.hpp
+index 989bd56..48e0bba 100644
+--- a/csrc/jit_kernels/fp8_gemm.hpp
++++ b/csrc/jit_kernels/fp8_gemm.hpp
+@@ -65,7 +65,7 @@ static void __instantiate() {{
+         config.direct_store,
+         desc.gemm_type == GemmType::Normal && desc.m <= config.block_m);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("fp8_gemm", code);
++        jit->compile_without_load("fp8_gemm", code, {}, projection_cache_only);
+         return;
+     }
+     const auto kernel = jit->compile("fp8_gemm", code);
+diff --git a/csrc/jit_kernels/transform_sf.hpp b/csrc/jit_kernels/transform_sf.hpp
+index 801c646..ac3c0d9 100644
+--- a/csrc/jit_kernels/transform_sf.hpp
++++ b/csrc/jit_kernels/transform_sf.hpp
+@@ -90,7 +90,7 @@ static void __instantiate() {{
+         l2_ctrl_load,
+         l2_ctrl_store);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("transform_sf", code);
++        jit->compile_without_load("transform_sf", code, {}, projection_cache_only);
+         return sf_dims == 2 ? output.squeeze(0) : output;
+     }
+     const auto kernel = jit->compile("transform_sf", code);
+diff --git a/csrc/experimental/v41f_wv_o_proj.hpp b/csrc/experimental/v41f_wv_o_proj.hpp
+--- a/csrc/experimental/v41f_wv_o_proj.hpp
++++ b/csrc/experimental/v41f_wv_o_proj.hpp
+@@ -51,10 +51,10 @@
+ }}
+ )", block_m, m <= block_m);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("v41f_wv_o_proj", code);
++        jit->compile_without_load("v41f_wv_o_proj", code, {}, projection_cache_only);
+         return;
+     }
+-    const auto kernel = jit->compile("v41f_wv_o_proj", code);
++    const auto kernel = jit->compile("v41f_wv_o_proj", code, {}, /*cache_only=*/true);
+     const auto mid = torch::empty({m, kNumGroups, kWvOutputDim}, x.first.options());
+     const auto mid_sf = torch::empty({aligned(m, FRAC_MN), kMidSFK}, x.second.options());
+     launch_replicated(kernel, {.num_blocks = kNumAICores}, WvOProjArgs{
+diff --git a/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp b/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp
+--- a/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp
++++ b/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp
+@@ -2,6 +2,7 @@
+
+ #include <filesystem>
+ #include <memory>
++#include <stdexcept>
+ #include <string>
+ #include <utility>
+
+@@ -15,6 +16,10 @@
+ #include <deep_jit/utils/parser.hpp>
+
+ namespace deep_jit {
++
++struct CacheMiss : std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
+
+ template <typename Backend>
+ class Runtime {
+@@ -53,17 +58,19 @@
+         hash_base.update(this->backend.compiler_info.get_hash());
+     }
+
+-    std::shared_ptr<Kernel> compile(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
++    std::shared_ptr<Kernel> compile(const std::string& name, const std::string& source, const CompilerOptions& override_options = {},
++                                    bool cache_only = false) {
+         const auto options = default_compiler_options.override_with(override_options);
+         const auto key = cache_key(source, options);
+         return mem_cache.get_or_create(key, [&] {
+-            return Backend::load(compile(name, source, key, options), env);
++            return Backend::load(compile(name, source, key, options, cache_only), env);
+         });
+     }
+
+-    std::filesystem::path compile_without_load(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
++    std::filesystem::path compile_without_load(const std::string& name, const std::string& source,
++                                               const CompilerOptions& override_options = {}, bool cache_only = false) {
+         const auto options = default_compiler_options.override_with(override_options);
+-        return compile(name, source, cache_key(source, options), options);
++        return compile(name, source, cache_key(source, options), options, cache_only);
+     }
+
+     template <typename... Args>
+@@ -75,11 +82,14 @@
+     std::filesystem::path compile(const std::string& name,
+                                   const std::string& source,
+                                   const std::string& key,
+-                                  const CompilerOptions& options) const {
++                                  const CompilerOptions& options,
++                                  bool cache_only = false) const {
+         // Try disk cache firstly
+         auto entry = disk_cache.entry(name, key);
+         if (entry.hit)
+             return entry.path;
++        if (cache_only)
++            throw CacheMiss("Missing DeepGEMM kernel " + name + "." + key);
+
+         // Compile
+         backend.compile(source, entry.path, env, config, options);
