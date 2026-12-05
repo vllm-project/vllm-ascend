@@ -564,3 +564,7 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Experimental sparse prefill CATLASS
+
+enable_sparse_prefill_catlass is a boolean, default false. It selects the experimental HY4 Flash BF16 Q, 32-head, 576/512-dimensional C8 sparse prefill kernel for 64-token packed pages and at most 4096 pages per request. Requires ascend-catlass 2.3.0. Other shapes retain the existing CANN path. Model accuracy qualification is pending.

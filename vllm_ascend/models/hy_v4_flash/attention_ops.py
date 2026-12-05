@@ -10,6 +10,7 @@ from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
@@ -879,6 +880,24 @@ def attend_c8_v2(
         if packed_pages is None:
             packed_pages = _pack_c8_pages(cache, block_table, block_size, num_pages)
         packed = packed_pages.view(num_pages, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+    if (
+        get_ascend_config().enable_sparse_prefill_catlass
+        and dense_shape
+        and not compact_prefix
+        and block_size == 64
+        and query.shape[1:] == (32, 576)
+        and query.dtype == torch.bfloat16
+        and sink.dtype == torch.float32
+        and query.device.type == "npu"
+        and is_950()
+        and packed.is_contiguous()
+        and num_pages <= 4096
+        and selected.ndim == 2
+        and sink.shape == (32,)
+    ):
+        from .sparse_catlass import attend
+
+        return attend(query, packed, selected.to(torch.int32).unsqueeze(1), sink, scale, seq_len)
     context = []
     if compact_prefix:
         early_kv_len = seq_len - query.size(0) + compact_prefix
