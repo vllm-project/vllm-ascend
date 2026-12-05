@@ -621,6 +621,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits=router_logits,
                     input_ids=input_ids,
                 )
+            multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
+            if multistream_overlap:
+                torch.npu.super_kernel_scope_begin(None)
             shared_input_is_gathered = self._can_overlap_sp_shared_with(self.routed_input_transform)
             defer_shared_output_wait = self._can_overlap_sp_shared_with(self.routed_output_transform)
             prepared_shared_input = (
@@ -665,4 +668,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
                 )
+            if multistream_overlap:
+                torch.npu.super_kernel_scope_end(None)
             return shared_out, routed_out
