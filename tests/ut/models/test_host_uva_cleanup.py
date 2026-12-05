@@ -43,7 +43,7 @@ def shared_buffer_factory(monkeypatch):
     monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
 
-    def construct(buffer_name="shared", checkpoint_layer_id=None):
+    def construct(buffer_name="shared", checkpoint_layer_id=None, module=None):
         try:
             owner = npu.SharedUvaBuffer(
                 (8, 32),
@@ -51,7 +51,7 @@ def shared_buffer_factory(monkeypatch):
                 "cpu",
                 group,
                 buffer_name,
-                torch.nn.Module(),
+                module if module is not None else torch.nn.Module(),
                 checkpoint_layer_id=checkpoint_layer_id,
             )
         except npu.HostUvaBufferCleanupError as exc:
@@ -217,4 +217,43 @@ def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory):
     owner.close()
     owner.close()
     assert owner.shm is None and not owner.pointer.value
+    assert lib.aclrtHostUnregister.call_count == 2
+
+
+@pytest.mark.parametrize("collective", ["broadcast_object_list", "all_gather_object", "barrier"])
+def test_collective_failure_releases_shared_uva(shared_buffer_factory, monkeypatch, collective):
+    construct, lib, names, real_shm = shared_buffer_factory
+    failure = RuntimeError(f"{collective} failed")
+    monkeypatch.setattr(npu.dist, collective, Mock(side_effect=failure))
+    module = torch.nn.Module()
+
+    with pytest.raises(RuntimeError) as caught:
+        construct(module=module)
+
+    assert caught.value is failure
+    assert "shared_ptrs" not in dict(module.named_buffers())
+    if collective == "broadcast_object_list":
+        lib.aclrtHostRegisterV2.assert_not_called()
+        lib.aclrtHostUnregister.assert_not_called()
+    else:
+        lib.aclrtHostUnregister.assert_called_once_with(lib.aclrtHostRegisterV2.call_args.args[0])
+    with pytest.raises(FileNotFoundError):
+        real_shm(name=names[0])
+
+
+def test_collective_failure_with_failed_unregister_preserves_mapping(shared_buffer_factory, monkeypatch):
+    construct, lib, names, real_shm = shared_buffer_factory
+    lib.aclrtHostUnregister.side_effect = [1, 0]
+    monkeypatch.setattr(npu.dist, "barrier", Mock(side_effect=RuntimeError("barrier failed")))
+
+    with pytest.raises(npu.HostUvaBufferCleanupError, match="barrier failed.*cleanup failed") as caught:
+        construct()
+
+    owner = caught.value.host_buffer
+    assert owner.pointer.value and owner.shm is not None
+    with pytest.raises(FileNotFoundError):
+        real_shm(name=names[0])
+
+    owner.close()
+    assert owner.shm is None
     assert lib.aclrtHostUnregister.call_count == 2
