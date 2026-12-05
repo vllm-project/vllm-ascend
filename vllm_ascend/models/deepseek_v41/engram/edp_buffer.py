@@ -66,7 +66,7 @@ class EngramEpdBuffer:
             raise ValueError("EDP Engram tables must have a uniform head and row layout")
 
         try:
-            from deep_ep import EngramBuffer
+            from deep_ep import EngramBuffer  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError("high-EDP Engram row sharding requires DeepEP-Ascend with EngramBuffer support") from exc
 
@@ -180,7 +180,8 @@ class EngramEpdBuffer:
             fetched = hook()
             if packed_outputs is not None:
                 output = packed_outputs[slot]
-                stage_mxfp8_lookup(*fetched, layer_indices, output, output_tokens)
+                values, scales = fetched
+                stage_mxfp8_lookup(values, scales, layer_indices, output, output_tokens)
             elif isinstance(fetched, tuple):
                 values, scales = fetched
                 from .npu import dequantize_fetched_engram_mxfp8

@@ -1477,7 +1477,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 and all(self.layers[i].engram.supports_packed_lookup() for i in self.local_engram_layer_ids)
             )
             if self._engram_use_packed_wkv:
-                from tile_kernels.engram import fused_weight
+                from tile_kernels.engram import fused_weight  # type: ignore[import-not-found]
 
                 for layer_id in self.local_engram_layer_ids:
                     gate = self.layers[layer_id].engram
@@ -1584,7 +1584,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             return {}, torch.empty(0, dtype=torch.bool, device=positions.device)
         device = positions.device
         hash_state = self.engram_hash
-        row_sharded = self._engram_edp_buffer is not None
+        edp_buffer = self._engram_edp_buffer
+        row_sharded = edp_buffer is not None
         hashing = (
             not force_dummy
             and hash_state is not None
@@ -1711,12 +1712,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 # Hash slots remain global; the reader batches only this stage's tables.
                 slots = [config.engram_layer_ids.index(layer_id) for layer_id in layer_ids]
                 gathered = gathered[slots] if hashes_layer_first else gathered[:, slots]
-            if row_sharded:
+            if edp_buffer is not None:
                 indices = gathered if hashes_layer_first else gathered.permute(1, 0, 2).contiguous()
                 if self._engram_use_packed_wkv:
                     count = indices.shape[1] if output_tokens is None else output_tokens
                     if direct_packed and output_buffers is None and count == indices.shape[1]:
-                        fetched_packed = self._engram_edp_buffer.fetch(indices, direct_packed=True)
+                        fetched_packed = edp_buffer.fetch(indices, direct_packed=True)
                         lookups = dict(zip(layer_ids, fetched_packed, strict=True))
                         if ready_events is not None:
                             for i in layer_ids:
@@ -1727,14 +1728,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             i: allocate_mxfp8_lookup(count, table.n_hash_cols, table.dim, device)
                             for i, table in zip(layer_ids, tables, strict=True)
                         }
-                    self._engram_edp_buffer.fetch(
+                    edp_buffer.fetch(
                         indices, packed_outputs=[output_buffers[i] for i in layer_ids], output_tokens=count
                     )
                     if ready_events is not None:
                         for i in layer_ids:
                             ready_events[i].record(torch.npu.current_stream())
                     return output_buffers, mask if mask_output_buffer is None else mask_output_buffer
-                fetched_layers = self._engram_edp_buffer.fetch(indices)
+                fetched_layers = edp_buffer.fetch(indices)
                 for layer_id, values in zip(layer_ids, fetched_layers, strict=True):
                     values = values.flatten(1)
                     if output_buffers is None:

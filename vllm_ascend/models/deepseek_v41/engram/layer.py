@@ -21,7 +21,7 @@ from .common import engram_gate
 def hbm_engram_gate(
     hidden: torch.Tensor, kv: torch.Tensor, weight: torch.Tensor, blocked: torch.Tensor, eps: float
 ) -> torch.Tensor:
-    from tile_kernels.engram import engram_gate_fwd
+    from tile_kernels.engram import engram_gate_fwd  # type: ignore[import-not-found]
 
     heads, dim = hidden.shape[1:]
     return engram_gate_fwd(
