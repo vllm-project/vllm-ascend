@@ -15,12 +15,21 @@ from torch import nn
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLEFp8EmbeddingMethod,
     Qwen4ExpPLEUnquantizedEmbeddingMethod,
 )
 
 PLE_GROUP_SIZE = 32
 E8M0_BIAS = 127
 E8M0_NAN = 255
+
+
+class AscendPLEResidentFp8EmbeddingMethod(Qwen4ExpPLEFp8EmbeddingMethod):
+    """Gather E4M3 PLE rows through a byte view for CANN Embedding."""
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        codes = F.embedding(input_, layer.weight.view(torch.uint8))
+        return codes.view(layer.weight.dtype).float()
 
 
 class AscendPLEQuantizedEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
@@ -188,7 +197,10 @@ def patch_modelslim_ple() -> None:
         def from_quant_config(quant_config, prefix, embedding_dtype=None):
             if isinstance(quant_config, AscendModelSlimConfig):
                 return modelslim_ple_method(quant_config.quant_description, prefix, embedding_dtype)
-            return original(quant_config, prefix, embedding_dtype)
+            method = original(quant_config, prefix, embedding_dtype)
+            if type(method) is Qwen4ExpPLEFp8EmbeddingMethod:
+                return AscendPLEResidentFp8EmbeddingMethod()
+            return method
 
         Qwen4ExpPLEEmbeddingMethod.from_quant_config = staticmethod(from_quant_config)
 
