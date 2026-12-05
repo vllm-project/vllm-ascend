@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -66,6 +67,7 @@ def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
     builder.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
     )
+    builder._checkpoint_indices = torch.empty_like(builder._ones)
     builder.kv_cache_spec = SimpleNamespace(block_size=16)
     builder._get_context = Mock(return_value=object())
 
@@ -210,4 +212,45 @@ def test_context_factory_initializes_recoverssm_backend_once(monkeypatch):
     init_layers.assert_called_once_with(layers, builder.vllm_config)
     create.assert_called_once_with(layers, spec_query_len=4, max_num_reqs=8, bind_commit=bind_commit_fn)
     assert all(layer._gdn_recoverssm_verify is verify_fn for layer in layers)
+
+
+def test_a3_verify_step_meta_keeps_checkpoint_slots_per_cache_group(monkeypatch):
+    starts = torch.tensor([0, 4], dtype=torch.int32)
+    prepare = Mock(side_effect=lambda starts, slots, **kwargs: slots.clone())
+    fake_mod = SimpleNamespace(prepare_verify_step_meta=prepare)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.qwen.gdn_recoverssm._verify_bf16_model", fake_mod)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            current_stream=lambda device: SimpleNamespace(npu_stream=1),
+            is_current_stream_capturing=lambda: True,
+        ),
+        raising=False,
+    )
+
+    def metadata():
+        return AscendGDNRecoverSSMMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=1,
+            num_spec_decode_tokens=4,
+            num_actual_tokens=4,
+        )
+
+    def step_meta(group, slot):
+        return group.get_a3_verify_step_meta(
+            starts, torch.tensor([slot], dtype=torch.int32), pages=8, state_stride=524288, tokens=4
+        )
+
+    first_group, second_group = metadata(), metadata()
+    first = step_meta(first_group, 3)
+    second = step_meta(second_group, 4)
+    assert first.tolist() == [3]
+    assert second.tolist() == [4]
+    assert step_meta(first_group, 3) is first
+    assert prepare.call_count == 2
+
 

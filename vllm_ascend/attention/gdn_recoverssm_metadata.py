@@ -53,6 +53,45 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         compare=False,
     )
 
+    _a3_verify_step_meta: dict[tuple[int, bool, int, int, int], torch.Tensor] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def get_a3_verify_step_meta(
+        self,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        *,
+        pages: int,
+        state_stride: int,
+        tokens: int,
+        prepare_fn=None,
+    ) -> torch.Tensor:
+        if prepare_fn is None:
+            from vllm_ascend.ops.tilelang.qwen.gdn_recoverssm._verify_bf16_model import (
+                prepare_verify_step_meta as prepare_fn,
+            )
+
+        # Each attention metadata object owns one cache group's checkpoint
+        # slots. Layers in other groups can use different physical pages.
+        stream = int(torch.npu.current_stream(state_indices.device).npu_stream)
+        capturing = torch.npu.is_current_stream_capturing()
+        key = (stream, capturing, pages, state_stride, tokens)
+        step_meta = self._a3_verify_step_meta.get(key)
+        if step_meta is None:
+            step_meta = prepare_fn(
+                query_start_loc,
+                state_indices,
+                pages=pages,
+                state_stride=state_stride,
+                tokens=tokens,
+            )
+            self._a3_verify_step_meta[key] = step_meta
+        return step_meta
+
     def commit_recoverssm_state(
         self,
         num_accepted_tokens: torch.Tensor,
@@ -109,6 +148,11 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         )
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+        self._checkpoint_indices = torch.empty(
+            self._ones.shape,
+            dtype=self.spec_state_indices_tensor.dtype,
+            device=self._ones.device,
+        )
 
     def build(
         self,
@@ -152,7 +196,12 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             n = meta.num_spec_decodes
             assert meta.spec_state_indices_tensor is not None
             assert meta.spec_query_start_loc is not None
-            base["spec_state_indices_tensor"] = meta.spec_state_indices_tensor[:, :1]
+            # Materialize the checkpoint column once per group/step. A [:, 0]
+            # view of the original speculative table has a non-unit stride.
+            count = meta.spec_state_indices_tensor.shape[0]
+            checkpoint_indices = self._checkpoint_indices[:count]
+            checkpoint_indices.copy_(meta.spec_state_indices_tensor[:, 0])
+            base["spec_state_indices_tensor"] = checkpoint_indices.view(-1, 1)
             # The checkpoint already holds the accepted state. Size the
             # one-token counts to the potentially graph-padded indices.
             base["num_accepted_tokens"] = self._ones[: base["spec_state_indices_tensor"].shape[0]]
