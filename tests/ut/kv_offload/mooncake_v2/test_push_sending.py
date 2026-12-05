@@ -1359,6 +1359,143 @@ def test_qsa_compressed_push_request_accepts_prefill_only_pcp(
     assert req.end_token == 2048
 
 
+def test_qsa_compressed_push_splits_asymmetric_kernel_block_sizes() -> None:
+    layer_name = "model.layers.0.self_attn.indexer.compressed_key_cache"
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker.pcp_size = 1
+    worker.dcp_size = 1
+    worker.dcp_rank = 0
+    worker.tp_size = 4
+    worker.tp_rank = 0
+    worker._layer_indices = {layer_name: 0}
+    worker.layer_name_to_spec_index = {layer_name: 0}
+    worker.kv_cache_specs = [
+        Mock(spec=push_worker.MLAAttentionSpec, sliding_window=None, is_circular=False, dcp_sharded=False)
+    ]
+    # Prefill TP4 (256-token manager block -> 128-token kernel block, 32 keys/page)
+    worker.transfer_metadata = replace(
+        descriptor(layer_name),
+        block_size=256,
+        layer_block_sizes=[256],
+        kv_caches_base_addr=[[100_000]],
+        block_strides=[[8192]],
+        block_lens=[[8192]],
+        block_shapes=[[(32, 1, 128)]],
+        block_size_scales=[[2]],
+        dcp_sharded=[False],
+    )
+    # Decode TP2 (1024-token manager block -> 512-token kernel block, 128 keys/page)
+    remote = remote_metadata(pcp_size=1, tp_size=2, heads=1, layer_name=layer_name)
+    pp = remote.metadata_by_pp_rank[0]
+    pp = replace(
+        pp,
+        block_size=1024,
+        layer_block_sizes=[1024],
+        block_strides=[[32768]],
+        block_lens=[[32768]],
+        block_shapes=[[(128, 1, 128)]],
+        block_size_scales=[[2]],
+        dcp_sharded=[False],
+    )
+    remote = replace(remote, metadata_by_pp_rank={0: pp})
+
+    event = Event()
+    event.record()
+    message = destination_message()
+    message.update(block_ids=[[3]], num_computed_tokens=256, num_external_tokens=768)
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req("p-request", ([5, 9, 2, 6],), 1024, 0, 1024, target_params(message))
+    state = push_worker.SendReqInfo(
+        local_request_id="p-request",
+        metadata=meta.push_send_requests["p-request"],
+        available_layers={layer_name: (1024, event)},
+    )
+    destination = push_worker.RemoteReqInfo(
+        transfer_params=message,
+        metadata_future=SimpleNamespace(result=lambda: remote),
+    )
+
+    built = worker._build_layer_transfer_request("d-request", state, destination, layer_name)
+    assert built is not None
+    req, returned_event = built
+    assert returned_event is event
+    # Tokens [256, 1024) cover 6 sub-blocks of 128 tokens:
+    # local blocks [9, 2, 6] -> [18, 19, 4, 5, 12, 13]; remote block 3 -> [26..31].
+    assert req.local_block_ids == (18, 19, 4, 5, 12, 13)
+    assert req.remote_block_ids == (26, 27, 28, 29, 30, 31)
+    assert req.start_token == 256
+    assert req.end_token == 1024
+
+    batch = push_worker.LayerTransferBatch(
+        layer_name=layer_name,
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote,
+        requests=[req],
+        event=event,
+    )
+    remote_worker = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    src, dst, lengths = worker._build_attention_transfer_arrays(
+        batch, 0, 0, pp, remote_worker, worker.kv_cache_specs[0]
+    )
+    assert src.tolist() == [100_000 + b * 8192 for b in req.local_block_ids]
+    assert dst.tolist() == [10_000 + b * 8192 for b in req.remote_block_ids]
+    assert lengths.tolist() == [8192] * 6
+
+
+def test_push_rejects_asymmetric_kernel_block_split_for_padded_stride() -> None:
+    layer_name = "model.layers.0.self_attn.indexer.compressed_key_cache"
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker.pcp_size = 1
+    worker.dcp_size = 1
+    worker.dcp_rank = 0
+    worker._layer_indices = {layer_name: 0}
+    worker.layer_name_to_spec_index = {layer_name: 0}
+    worker.kv_cache_specs = [
+        Mock(spec=push_worker.MLAAttentionSpec, sliding_window=None, is_circular=False, dcp_sharded=False)
+    ]
+    worker.transfer_metadata = replace(
+        descriptor(layer_name),
+        block_size=256,
+        layer_block_sizes=[256],
+        block_strides=[[8192]],
+        block_lens=[[8192]],
+        block_shapes=[[(32, 1, 128)]],
+        block_size_scales=[[2]],
+        dcp_sharded=[False],
+    )
+    remote = remote_metadata(pcp_size=1, tp_size=2, heads=1, layer_name=layer_name)
+    pp = remote.metadata_by_pp_rank[0]
+    pp = replace(
+        pp,
+        block_size=1024,
+        layer_block_sizes=[1024],
+        block_strides=[[40960]],  # stride != len on the larger-page side must be rejected
+        block_lens=[[32768]],
+        block_shapes=[[(128, 1, 128)]],
+        block_size_scales=[[2]],
+        dcp_sharded=[False],
+    )
+    remote = replace(remote, metadata_by_pp_rank={0: pp})
+
+    event = Event()
+    message = destination_message()
+    message.update(block_ids=[[3]], num_computed_tokens=0, num_external_tokens=1024)
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req("p-request", ([5, 9, 2, 6],), 1024, 0, 1024, target_params(message))
+    state = push_worker.SendReqInfo(
+        local_request_id="p-request",
+        metadata=meta.push_send_requests["p-request"],
+        available_layers={layer_name: (1024, event)},
+    )
+    destination = push_worker.RemoteReqInfo(
+        transfer_params=message,
+        metadata_future=SimpleNamespace(result=lambda: remote),
+    )
+
+    with pytest.raises(ValueError, match="Push requires equal P/D kernel block sizes"):
+        worker._build_layer_transfer_request("d-request", state, destination, layer_name)
+
+
 @pytest.mark.parametrize("array_api", ["available", "missing", "not_callable"])
 @pytest.mark.parametrize("base_addr", [0x1000, 0xFF00000000200000])
 def test_write_arrays_api_and_legacy_fallback(worker, monkeypatch, array_api, base_addr):
