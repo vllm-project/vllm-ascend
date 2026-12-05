@@ -143,6 +143,7 @@ def test_kv_only_wake_keeps_ready_graphs_after_discard(monkeypatch, worker, call
 
     assert names(calls) == [
         "allocator.wake_up",
+        "model_runner.restore_c8_mxfp_v_scale_caches",
         "connector.restore_kv_caches",
         "global_te.reregister_buffer",
         "synchronize_device",
