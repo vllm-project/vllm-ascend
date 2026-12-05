@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import weakref
 from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2390,7 +2391,7 @@ def test_pcp_forward_updates_global_caches_before_local_attention(
             )
             assert events[0] == "hidden"
             if shard_o_proj and global_prefill:
-                assert events.index("cache") < events.index("weights")
+                assert events.index("hidden") < events.index("weights") < events.index("cache")
             if "projection" in events:
                 assert events.index("cache") < events.index("projection")
 
@@ -3200,3 +3201,45 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
         )
     assert builder._build_sas_metadata.call_args.kwargs["max_seqlen_q"] == expected
     assert builder._build_qli_metadata.call_args.kwargs["max_seqlen_q"] == expected
+
+
+@pytest.mark.parametrize("actual_tokens", [4, 3], ids=["unpadded-zero-copy", "padded-releases-source"])
+def test_dsa_forward_o_proj_input_reuse_and_release(actual_tokens: int):
+    impl = _make_impl()
+    impl.num_heads, impl.head_dim, impl.nope_head_dim, impl.enable_pcp_o_proj_weight_sharding = 1, 2, 1, False
+    meta = AscendDSAMetadata(
+        num_actual_tokens=actual_tokens,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=1,
+        req_metadata=_make_req_metadata(),
+    )
+    attn_ref: list[weakref.ReferenceType[torch.Tensor]] = []
+    seen: dict[str, bool] = {}
+
+    def fake_attn(*_args: Any, **_kwargs: Any) -> torch.Tensor:
+        out = torch.full((actual_tokens, 1, 2), 3.0)
+        attn_ref.append(weakref.ref(out))
+        return out
+
+    def fake_o_proj(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        ref = attn_ref[0]()
+        seen.update(
+            same=x is ref,
+            released=ref is None,
+            copied=bool(torch.equal(x[:actual_tokens], torch.full((actual_tokens, 1, 2), 3.0))),
+            tail_zero=bool(torch.count_nonzero(x[actual_tokens:]) == 0),
+        )
+        return out
+
+    with (
+        patch.object(torch.ops._C_ascend, "inplace_partial_rotary_mul", create=True),
+        patch.object(impl, "_get_o_proj_input_shape", return_value=(4, 1, 2)),
+        patch.object(impl, "_prepare_caches_and_query", return_value=(False, None)),
+        patch.object(impl, "_forward_attention", side_effect=fake_attn),
+        patch.object(impl, "_forward_o_proj", side_effect=fake_o_proj),
+        patch("vllm_ascend.attention.dsa_v1.wait_for_kv_layer_from_connector"),
+        patch("vllm_ascend.attention.dsa_v1.maybe_save_kv_layer_to_connector"),
+    ):
+        impl.forward("layer", torch.randn(4, 4), (), {"swa_cache": meta}, torch.empty(4, 2))
+    assert seen == {"same": actual_tokens == 4, "released": actual_tokens < 4, "copied": True, "tail_zero": True}

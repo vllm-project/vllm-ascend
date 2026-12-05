@@ -493,6 +493,53 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             pertoken_scale=pertoken_scale,
         )
 
+    def _pad_and_quantize_pcp_hidden_states(
+        self,
+        hidden_states: torch.Tensor,
+        quant_type: QuantType = QuantType.NONE,
+        *,
+        pad_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        self.num_tokens_pcp = hidden_states.shape[0]
+        if pad_size > 0:
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+
+        pertoken_scale = None
+        # Quantize each token on its owner before replicating it across
+        # PCP. Dispatch reuses the INT8 per-token or MXFP8 block scales.
+        # LoRA needs the original floating-point activations.
+        if self.lora_context is None and hidden_states.shape[0] > 0:
+            if quant_type == QuantType.W8A8:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+            elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
+                # Match both A5 dispatch paths: fused init_routing (quant_mode=3)
+                # and the explicit CEIL quantizer used for MiniMax.
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+                )
+        return hidden_states, pertoken_scale
+
+    def prepare_pcp_pre_routed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        quant_type: QuantType = QuantType.NONE,
+        *,
+        pad_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Pad/quantize local hidden states and all-gather pre-routed PCP tensors."""
+        hidden_states, pertoken_scale = self._pad_and_quantize_pcp_hidden_states(
+            hidden_states, quant_type, pad_size=pad_size
+        )
+        pcp_group = get_pcp_group()
+        hidden_states = pcp_group.all_gather(hidden_states, dim=0)
+        topk_weights = pcp_group.all_gather(topk_weights, dim=0)
+        topk_ids = pcp_group.all_gather(topk_ids, dim=0)
+        if pertoken_scale is not None:
+            pertoken_scale = pcp_group.all_gather(pertoken_scale, dim=0)
+        return hidden_states, topk_weights, topk_ids, pertoken_scale
+
     def _prepare_with_dp_group(
         self,
         hidden_states: torch.Tensor,
@@ -524,36 +571,17 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
         pertoken_scale = None
         if self.moe_config.pcp_size > 1:
-            max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
-
-            self.num_tokens_pcp = hidden_states.shape[0]
-            pad_size = max_tokens_across_pcp - self.num_tokens_pcp
+            pad_size = max(0, _EXTRA_CTX.max_tokens_across_pcp - hidden_states.shape[0])
+            hidden_states, pertoken_scale = self._pad_and_quantize_pcp_hidden_states(
+                hidden_states, quant_type, pad_size=pad_size
+            )
             if pad_size > 0:
-                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
-
-            # Quantize each token on its owner before replicating it across
-            # PCP. Dispatch reuses the INT8 per-token or MXFP8 block scales.
-            # LoRA needs the original floating-point activations.
-            if self.lora_context is None and hidden_states.shape[0] > 0:
-                if quant_type == QuantType.W8A8:
-                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-                elif quant_type == QuantType.W8A8MXFP:
-                    # Match both A5 dispatch paths: fused init_routing (quant_mode=3)
-                    # and the explicit CEIL quantizer used for MiniMax.
-                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                        hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
-                    )
-            hidden_states = get_pcp_group().all_gather(
-                hidden_states,
-                dim=0,
-            )
-            router_logits = get_pcp_group().all_gather(
-                router_logits,
-                dim=0,
-            )
+            pcp_group = get_pcp_group()
+            hidden_states = pcp_group.all_gather(hidden_states, dim=0)
+            router_logits = pcp_group.all_gather(router_logits, dim=0)
             if pertoken_scale is not None:
-                pertoken_scale = get_pcp_group().all_gather(pertoken_scale, dim=0)
+                pertoken_scale = pcp_group.all_gather(pertoken_scale, dim=0)
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,
