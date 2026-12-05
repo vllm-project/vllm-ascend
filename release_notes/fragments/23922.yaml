@@ -1,0 +1,4 @@
+pr: 23922
+entries:
+  - category: bugfix
+    text: Fixed draft startup with QuaRot targets that save tied embeddings without a separate language-model head.
