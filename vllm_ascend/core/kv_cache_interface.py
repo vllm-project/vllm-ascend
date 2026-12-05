@@ -375,7 +375,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     cache_sparse_li_c4: bool = False
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
-    # A logical Index K block spans this many TP-local storage pages.
+    # Each TP rank stores block_size / indexer_cp_size tokens per logical block.
     indexer_cp_size: int = 1
 
     block_table_block_size: int | None = None

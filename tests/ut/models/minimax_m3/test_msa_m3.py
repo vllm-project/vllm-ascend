@@ -326,6 +326,14 @@ def test_sparse_backend_get_name() -> None:
     assert AscendMiniMaxM3SparseBackend.is_sparse() is True
 
 
+def test_prefill_index_pages_accepts_empty_padded_batch():
+    pages, compact = msa_m3_module._prefill_index_pages(
+        torch.empty((0, 4), dtype=torch.int32), torch.empty(0, dtype=torch.int32), 4, 0, 1
+    )
+    assert pages.shape == (0,) and pages.dtype == torch.int64
+    assert compact.shape == (0, 0) and compact.dtype == torch.int32
+
+
 @pytest.mark.parametrize("stripe", [1, 2])
 @pytest.mark.parametrize("shards", [2, 4, 8])
 def test_prefill_rebuilds_shared_prefix_from_logical_stripes(shards, stripe):

@@ -120,7 +120,17 @@ def test_separate_index_projection_uses_fusion_without_concatenation(replicate_i
         layer_name="layers.0.attn",
         o_proj=Mock(side_effect=lambda x: (x, None)),
     )
+    new_empty = hidden.new_empty
+
+    def allocate_output(shape):
+        if not replicate_index_query:
+            # Preserve the default graph's tensor allocation order.
+            layer.qkv_proj.assert_called_once_with(hidden)
+            layer.indexer_proj.assert_called_once_with(hidden)
+        return new_empty(shape)
+
     with (
+        patch.object(hidden, "new_empty", side_effect=allocate_output),
         patch.object(torch.ops.vllm, "minimax_m3_fused_sparse_forward") as fused,
         patch.object(torch.ops.vllm, "minimax_m3_indexer_dcp_forward") as sharded,
         patch("torch.cat", side_effect=AssertionError("projections must not be concatenated")),

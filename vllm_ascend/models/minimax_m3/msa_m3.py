@@ -371,7 +371,7 @@ def _prefill_index_pages(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reconstruct logical-page order after gathering equal-sized rank-local page lists."""
     counts = (seq_lens_cpu + _MSA_INDEX_BLOCK_SIZE - 1) // _MSA_INDEX_BLOCK_SIZE
-    width = int(counts.max())
+    width = int(counts.max()) if counts.numel() else 0
     columns = torch.arange(width, device="cpu")
     owner = columns // stripe % shards
     local = columns // (shards * stripe) * stripe + columns % stripe
@@ -381,11 +381,11 @@ def _prefill_index_pages(
     rows = torch.arange(table.shape[0], device="cpu")[:, None]
     local_columns = torch.arange(local_width, device="cpu")
     global_columns = (local_columns // stripe * shards + rank) * stripe + local_columns % stripe
-    physical = table[:, :local_width].cpu()
-    pages = torch.where(global_columns < counts[:, None], physical, 0).clamp_min_(0)
+    valid = (global_columns < counts[:, None]).to(table.device, non_blocking=True)
+    pages = torch.where(valid, table[:, :local_width], 0).clamp_min_(0)
     gathered = (owner * table.shape[0] + rows) * local_width + local
     compact = torch.where(columns < counts[:, None], gathered, 0)
-    return pages.flatten().to(table.device, torch.int64), compact.to(table.device, table.dtype)
+    return pages.flatten().long(), compact.to(table.device, table.dtype, non_blocking=True)
 
 
 @dataclass

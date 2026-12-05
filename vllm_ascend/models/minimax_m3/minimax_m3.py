@@ -641,8 +641,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         if self._can_fuse_sparse_prepare(positions, hidden_states):
-            attn_out = hidden_states.new_empty((hidden_states.shape[0], self.q_size))
             if self.replicate_index_query and self.indexer_proj is not None:
+                attn_out = hidden_states.new_empty((hidden_states.shape[0], self.q_size))
                 index_qk, _ = self.indexer_proj(hidden_states)
                 torch.ops.vllm.minimax_m3_indexer_dcp_forward(
                     hidden_states, positions, index_qk, attn_out, self.layer_name
@@ -650,6 +650,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             else:
                 qkv, _ = self.qkv_proj(hidden_states)
                 index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
+                attn_out = hidden_states.new_empty((hidden_states.shape[0], self.q_size))
                 torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
             projected, _ = self.o_proj(attn_out)
             return projected
