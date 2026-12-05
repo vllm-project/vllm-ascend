@@ -46,6 +46,7 @@ from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
+from vllm_ascend.attention.sfa_kv_offload import AscendSFAOffloadMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.utils import model_supports_dcp, vllm_version_is
@@ -524,6 +525,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             attn_metadata = {
                 name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
             }
+            if cudagraph_runtime_mode != CUDAGraphMode.FULL:
+                for name, metadata in attn_metadata.items():
+                    if (
+                        isinstance(metadata, AscendSFAOffloadMetadata)
+                        and not metadata.fused_copy_sfa_enabled
+                        and metadata.num_prefills == 0
+                        and metadata.num_decodes > num_reqs
+                    ):
+                        # The drafter keeps padded model inputs but runs offload over real query rows.
+                        draft_metadata = copy(metadata)
+                        draft_metadata.num_decodes = num_reqs
+                        attn_metadata[name] = draft_metadata
 
         # Runtime dummy sampling must fit the outer DP bound; keep the padded
         # forward token count and capture descriptor's request count unchanged.

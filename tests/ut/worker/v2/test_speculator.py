@@ -23,6 +23,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAtt
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
+from vllm_ascend.attention.sfa_kv_offload import AscendSFAOffloadMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.utils import pad_num_tokens
@@ -282,6 +283,33 @@ def test_prefill_preserves_mla_query_lengths_from_caller(runtime_mode):
     assert forwarded is metadata
     assert metadata.decode.actual_seq_lengths_q == [2, 4, 6, 8]
     assert parent_prefill.call_args.args[3] is slot_mappings
+
+
+@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
+def test_draft_prefill_offload_excludes_padded_request_rows(runtime_mode):
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.draft_attn_layer_names = {"draft"}
+    speculator._lmhead_pad_size_context = MagicMock(side_effect=lambda **kwargs: nullcontext())
+    metadata = AscendSFAOffloadMetadata.__new__(AscendSFAOffloadMetadata)
+    metadata.fused_copy_sfa_enabled = False
+    metadata.num_prefills = 0
+    metadata.num_decodes = 4
+    metadata.num_decode_tokens = 18
+    metadata.num_input_tokens = 24
+    metadata.cum_query_lens = torch.tensor([6, 12, 18, 24])
+    target_metadata = {"draft": metadata}
+
+    with patch.object(TargetDependentARSpeculator, "_prefill") as parent_prefill:
+        speculator._prefill(3, 24, target_metadata, None, None, runtime_mode)
+
+    forwarded = parent_prefill.call_args.args[2]["draft"]
+    expected_decodes = 4 if runtime_mode == CUDAGraphMode.FULL else 3
+    assert forwarded.num_decodes == expected_decodes
+    assert forwarded.num_input_tokens == 24
+    assert target_metadata["draft"] is metadata
+    assert metadata.num_decodes == 4
+    if runtime_mode != CUDAGraphMode.FULL:
+        assert forwarded.cum_query_lens[forwarded.num_decodes - 1] == forwarded.num_decode_tokens
 
 
 @pytest.mark.parametrize("skip_sample", [False, True])
