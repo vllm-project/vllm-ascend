@@ -196,27 +196,32 @@ def _kimi_o_proj(
     *,
     localtp: bool,
 ) -> torch.Tensor | None:
+    op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
+    if op is None:
+        return None
+
     run_fused = False
     if is_forward_context_available():
         context = get_forward_context()
         if localtp:
             # OTP spans DP ranks. Its full-decode graph mode is synchronized.
-            mode = get_current_vllm_config().compilation_config.cudagraph_mode
-            run_fused = context.cudagraph_runtime_mode == CUDAGraphMode.FULL and mode in (
-                CUDAGraphMode.FULL_DECODE_ONLY,
-                CUDAGraphMode.FULL_AND_PIECEWISE,
+            run_fused = (
+                context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+                and get_current_vllm_config().compilation_config.cudagraph_mode
+                in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE)
             )
         else:
             metadata = context.attn_metadata
             entries = metadata.values() if isinstance(metadata, dict) else (metadata,)
-            counts = [entry for entry in entries if hasattr(entry, "num_prefills") and hasattr(entry, "num_decodes")]
-            has_prefills = any(entry.num_prefills for entry in counts)
-            has_decodes = any(entry.num_decodes for entry in counts)
+            has_prefills = has_decodes = False
+            for entry in entries:
+                if hasattr(entry, "num_prefills") and hasattr(entry, "num_decodes"):
+                    has_prefills = has_prefills or bool(entry.num_prefills)
+                    has_decodes = has_decodes or bool(entry.num_decodes)
+                    if has_prefills and has_decodes:
+                        break
             run_fused = has_prefills != has_decodes
 
-    op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
-    if op is None:
-        return None
     if run_fused:
         return op(layer.weight, hcom, input_, out)
     # Let eager warmup prepare the native context. C++ guards cold graph capture.
@@ -232,56 +237,37 @@ class _KimiOProj(OProjRowParallelOp):
         hcom: str,
         *,
         exchange_input: bool,
-        output_sp_shard: bool,
     ):
         super().__init__(layer)
         self._comm_group = group
         self.hcom = hcom
         self.requires_input_exchange = exchange_input
-        self.output_sp_shard = output_sp_shard
         self.update_attrs()
 
     @property
     def comm_group(self) -> GroupCoordinator:
         return self._comm_group
 
-    def _project(self, input_: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor | None:
-        return _kimi_o_proj(self.layer, self.hcom, input_, output, localtp=self.requires_input_exchange)
-
     def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
-        if self.requires_input_exchange:
-            # Once the input has been exchanged, finish here even on fallback.
-            self.apply_into(input_, output)
-            return True
-        return self._project(self.get_input_parallel(input_), output) is not None
+        # Finish the fallback here so the caller never retries this projection.
+        self.apply_impl(input_, output)
+        return True
 
-    def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
-        result = self._apply_with_fallback(input_, None)
-        if not self.output_sp_shard:
-            result = result.view(input_.shape[0], self.layer.output_size)
-        return result, None
-
-    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
-        return self._apply_with_fallback(input_, output)
-
-    def _apply_with_fallback(self, input_: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:
-        input_parallel = (
-            self._exchange_input(input_) if self.requires_input_exchange else self.get_input_parallel(input_)
-        )
-        result = self._project(input_parallel, output)
+    def apply_impl(self, input_: torch.Tensor, output: torch.Tensor | None = None) -> tuple[torch.Tensor, None]:
+        localtp = self.requires_input_exchange
+        input_parallel = self._exchange_input(input_) if localtp else self.get_input_parallel(input_)
+        result = _kimi_o_proj(self.layer, self.hcom, input_parallel, output, localtp=localtp)
         if result is not None:
-            return result
-        if not self.output_sp_shard:
-            return self._project_and_reduce(input_parallel, None, output)
+            return result, None
+        if localtp:
+            return self._project_and_reduce(input_parallel, None, output), None
 
         assert self.quant_method is not None
         partial = self.quant_method.apply(self.layer, input_parallel, None)
-        if output is None:
-            return sp_reduce_scatter(partial)
-        if partial.shape[0] % self.tp_size:
-            return output.copy_(sp_reduce_scatter(partial)[: output.shape[0]])
-        dist.reduce_scatter_tensor(output, partial, group=self.comm_group.device_group)
-        return output
+        result = sp_reduce_scatter(partial)
+        if output is not None:
+            result = output.copy_(result[: output.shape[0]])
+        return result, None
 
 
 def _use_attn_res_prefill_cache() -> bool:
@@ -1007,7 +993,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         backend = group.device_group._get_backend(torch.device("npu"))
         hcom = backend.get_hccl_comm_name(group.rank_in_group)
         o_proj_owns_sp_rs = not localtp
-        o_proj.custom_op = _KimiOProj(o_proj, group, hcom, exchange_input=localtp, output_sp_shard=o_proj_owns_sp_rs)
+        o_proj.custom_op = _KimiOProj(o_proj, group, hcom, exchange_input=localtp)
         if o_proj_owns_sp_rs and isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.

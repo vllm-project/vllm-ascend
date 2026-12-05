@@ -2524,6 +2524,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._decode_o_proj_out
             and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
             and isinstance(self.o_proj, AscendRowParallelLinear)
+            # _finalize_o_proj handles custom projections.
+            and self.o_proj.custom_op is None
             and self.o_proj.try_forward_into(attn_output, dst)
         ):
             self._finalize_o_proj(attn_output, dst)
