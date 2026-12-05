@@ -1702,3 +1702,87 @@ def test_bug4_block_ids_v2_gpu_row_when_no_host_np():
         req_states=SimpleNamespace(req_id_to_index={"r0": 0}),
     )
     assert block_ids_for_request(runner, "r0") == [7, 8]
+
+
+def test_token_repeat_step_over_credits_diluted_burst(tmp_path: Path):
+    """A burst diluted by trailing unique tokens still counts as one over step.
+
+    wenjinhust review on #24706: with an end-state-only verdict, a chunk of
+    ``[7]*6 + [8..13]`` ends under threshold and the step is treated as not
+    over threshold, resetting the counter and losing recall for burst+tail
+    repeats. A step is over threshold when ANY token in it pushes
+    ``repeat_sum`` over the threshold; the counter still advances one step
+    at a time, so a burst alone cannot satisfy ``consecutive_hits > 1``.
+    """
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c_step_over.json",
+        report_dir=tmp_path / "r_step_over",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    tr = cfg._data["detector"]["token_repeat"]
+    tr["enabled"] = True
+    tr["window"] = 8
+    tr["repeat_sum_threshold"] = 4
+    tr["min_tokens"] = 3
+    tr["consecutive_hits"] = 1
+
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    # Warmup: three unique tokens.
+    assert det.check_all([[10, 11, 12]], req_ids=["mix"]) == []
+
+    # Burst + long unique tail: repeat_sum peaks at 15 mid-chunk (score 5 on
+    # the 6th repeat), then the unique tail fully evicts the repeats and the
+    # chunk ENDS at repeat_sum=0 with last_score=0. Step-over semantics still
+    # credit this step and alert (consecutive_hits=1); the end-state-only
+    # verdict would have stayed silent here.
+    alerts = det.check_all(
+        [[7, 7, 7, 7, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]],
+        req_ids=["mix"],
+    )
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "mix"
+    state = det._states["mix"]
+    assert state.consecutive_hits == 1
+    assert alerts[0].detail["chunk_max_score"] == 5
+    assert alerts[0].detail["last_score"] == 0
+    assert alerts[0].detail["repeat_sum"] == 0
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_token_repeat_empty_chunk_leaves_no_orphan_state(tmp_path: Path):
+    """An empty chunk for a NEW request returns None without creating state."""
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c_orphan.json",
+        report_dir=tmp_path / "r_orphan",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    cfg._data["detector"]["token_repeat"]["enabled"] = True
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    assert det.check_one(0, "brand-new", []) is None
+    assert det.check_one(0, "brand-new", ()) is None
+    assert "brand-new" not in det._states
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
