@@ -24,8 +24,6 @@ hardware_opt_in_features:
   ascend_910b:
     - reasoning
     - tool_calling
-compatible_strategies:
-  - single_node_tep
 presets:
   ascend_910b_measured:
     label: "Measured config - single-node TP2 + EP (MTP, W4A8)"
