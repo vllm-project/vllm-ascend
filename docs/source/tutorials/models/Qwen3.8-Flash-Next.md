@@ -461,6 +461,44 @@ curl --fail "http://127.0.0.1:8088/v1/models"
 
 The response should list the configured model name. After startup, use [Section 6](#6-functional-verification) to verify generation.
 
+#### HiSparse
+
+For single-node serving with HiSparse on A3 or 950DT (A5), use a matching vLLM build with QSA HiSparse cache planning and the HiSparse custom operators for your device. Use BF16 KV cache.
+
+The example uses the 950DT deployment. On A3, use the A3 W4A8 checkpoint and device list from the single-node example above, set `--tensor-parallel-size 8`, and use port `8088`. Qwen HiSparse end-to-end validation on A3 is pending.
+
+```bash
+export VLLM_USE_MODELSCOPE=True
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+
+vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    --port 8087 \
+    --trust-remote-code \
+    --quantization ascend \
+    --tensor-parallel-size 4 \
+    --enable-expert-parallel \
+    --max-model-len 16384 \
+    --kv-cache-dtype bfloat16 \
+    --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+    --attention-config '{"hisparse_config":{}}' \
+    --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
+```
+
+To enable MTP with decode graphs, add `--speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}'`.
+
+For four-device PCP, replace the tensor-parallel and compilation options in the command above with:
+
+```bash
+    --tensor-parallel-size 2 \
+    --prefill-context-parallel-size 2 \
+    --enforce-eager
+```
+
+To use AscendStore with or without PCP, enable prefix caching and follow the [HiSparse pooling configuration](../../user_guide/feature_guide/hisparse.md#combining-hisparse-with-ascendstore).
+
+See the [HiSparse guide](../../user_guide/feature_guide/hisparse.md) to size the host KV pool.
+
 ### 5.2 Basic PD Separation Deployment
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Run P/D commands in separate terminals, then start the proxy after their APIs are ready.
