@@ -58,6 +58,7 @@ from ..base import (
 )
 from ..registry import register_scheme
 
+MXFP8_GROUP_SIZE = 32
 _MIN_AVG_ROWS_PER_EXPERT = 513
 
 
@@ -87,7 +88,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        self.group_size = quant_description.get("group_size", MXFP8_GROUP_SIZE)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -280,6 +281,34 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
         else:
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
+
+        layer._mxfp8_shared_nk_nz_layout = (
+            getattr(layer, "prefix", "").endswith(".shared_experts.gate_up_proj")
+            and self.group_size == MXFP8_GROUP_SIZE
+            and padded_weight.shape[1] >= padded_weight.shape[0]
+            and not getattr(layer, "_single_group_gmm_nz", False)
+            and not getattr(layer, "_fused_preprocess_managed", False)
+            and not getattr(layer, "skip_weight_nz_conversion", False)
+            and _should_trans_nz(padded_weight)
+        )
+        if layer._mxfp8_shared_nk_nz_layout:
+            # Cast physical [N, K] storage to NZ before exposing a [K, N]
+            # transpose view. Together with the matching scale view, this lets
+            # MXFP8 QMM select the Cube-only template instead of the AIV-assisted
+            # fallback when K >= N. Do not materialize either transpose.
+            nz_weight = maybe_trans_nz(padded_weight.contiguous(), **mxfp8_nz().cast_kwargs())
+            if not hasattr(layer, "_mxfp8_weight_buf"):
+                layer._mxfp8_weight_buf = nz_weight
+                layer._mxfp8_scale_buf = reshaped_scale.contiguous()
+            else:
+                # Copy NZ to NZ on reload; retain the buffers captured by graphs.
+                layer._mxfp8_weight_buf.copy_(nz_weight)
+                layer._mxfp8_scale_buf.copy_(reshaped_scale)
+            layer.weight.data = layer._mxfp8_weight_buf.transpose(0, 1)
+            layer.weight_scale.data = layer._mxfp8_scale_buf.transpose(0, 1)
+            layer._mxfp8_transformed = True
+            return
+
         target_scale = reshaped_scale.transpose(0, 1)
 
         transposed_weight = padded_weight.transpose(0, 1).contiguous()
@@ -347,7 +376,20 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         orig_shapes = layer._mxfp8_original_shapes
         orig_scale_shape = orig_shapes["weight_scale"]
 
-        if getattr(layer, "_mxfp8_gmm_nz_layout", False):
+        if getattr(layer, "_mxfp8_shared_nk_nz_layout", False):
+            # Convert the physical [N, K] buffer, not its logical [K, N] view.
+            restored_weight = torch_npu.npu_format_cast(layer._mxfp8_weight_buf, 2, **mxfp8_nz().cast_kwargs())
+            prefix_padding, _ = layer.mxfp8_tp_padding
+            layer.weight.data = restored_weight[
+                :, prefix_padding : prefix_padding + orig_shapes["weight"][1]
+            ].contiguous()
+            # Drop the optional scale-pair padding and detach loader storage
+            # from the buffers still referenced by captured graphs.
+            layer.weight_scale.data = layer._mxfp8_scale_buf.reshape(orig_scale_shape[0], -1)[
+                :, : orig_scale_shape[1]
+            ].clone()
+            layer._mxfp8_shared_nk_nz_layout = False
+        elif getattr(layer, "_mxfp8_gmm_nz_layout", False):
             restored_weight = torch_npu.npu_format_cast(layer.weight.data, 2, customize_dtype=torch.float8_e4m3fn)
             target_weight = restored_weight.squeeze(0).transpose(0, 1).contiguous()
             layer.weight.data = target_weight

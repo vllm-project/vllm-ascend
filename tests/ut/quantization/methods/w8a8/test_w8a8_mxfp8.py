@@ -161,6 +161,109 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
         mock_cast.assert_not_called()
 
+    def _shared_gate_up_layer(self, output_size=128, input_size=256):
+        layer = nn.Module()
+        layer.prefix = "model.layers.0.mlp.shared_experts.gate_up_proj"
+        layer.weight = nn.Parameter(torch.randn(output_size, input_size).to(torch.float8_e4m3fn), requires_grad=False)
+        layer.weight_scale = nn.Parameter(
+            torch.randint(0, 255, (output_size, (input_size + 31) // 32), dtype=torch.uint8), requires_grad=False
+        )
+        return layer
+
+    @patch("torch_npu.npu_quant_matmul", create=True)
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
+    def test_shared_gate_up_passes_transposed_nz_views_to_qmm(self, mock_cast, mock_qmm):
+        layer = self._shared_gate_up_layer()
+        original_weight = layer.weight.detach().clone()
+        original_scale = layer.weight_scale.detach().clone()
+
+        self.scheme.process_weights_after_loading(layer)
+        self.scheme.process_weights_after_loading(layer)  # Already processed: no second cast.
+
+        mock_cast.assert_called_once()
+        self.assertEqual(mock_cast.call_args.args[0].shape, (128, 256))
+        self.assertEqual(mock_cast.call_args.args[1], 29)
+        self.assertEqual(mock_cast.call_args.kwargs["customize_dtype"], torch.float8_e4m3fn)
+        self.assertEqual(layer.weight.stride(), (1, 256))
+        self.assertEqual(layer.weight_scale.stride(), (2, 8, 1))
+        self.assertFalse(layer.weight.is_contiguous())
+        self.assertFalse(layer.weight_scale.is_contiguous())
+        torch.testing.assert_close(layer.weight.float(), original_weight.T.float(), rtol=0, atol=0)
+        torch.testing.assert_close(layer.weight_scale, original_scale.reshape(128, 4, 2).transpose(0, 1))
+
+        prepared = PreparedLinearInput(
+            torch.empty(4, 256, dtype=torch.float8_e4m3fn), torch.empty(4, 4, 2, dtype=torch.uint8), torch.bfloat16
+        )
+        mock_qmm.return_value = torch.empty(4, 128, dtype=torch.bfloat16)
+        actual = self.scheme.apply(layer, prepared)
+        self.assertIs(actual, mock_qmm.return_value)
+        self.assertIs(mock_qmm.call_args.args[1], layer.weight)
+        self.assertIs(mock_qmm.call_args.args[2], layer.weight_scale)
+        mock_cast.assert_called_once()  # No runtime reformatting of the views.
+
+    def test_shared_gate_up_reload_preserves_graph_views_and_checkpoint_values(self):
+        # Exercise an odd scale count as well as an already paired one.
+        for input_size in (128, 160, 256):
+            with self.subTest(input_size=input_size):
+                layer = self._shared_gate_up_layer(input_size=input_size)
+                expected_weight = layer.weight.detach().clone()
+                expected_scale = layer.weight_scale.detach().clone()
+                self.scheme.process_weights_after_loading(layer)
+                captured_weight = layer.weight.detach()
+                captured_scale = layer.weight_scale.detach()
+                weight_ptr = captured_weight.data_ptr()
+                scale_ptr = captured_scale.data_ptr()
+
+                for _ in range(3):
+                    self.scheme.restore_weights_for_rl_loading(layer)
+                    torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
+                    torch.testing.assert_close(layer.weight_scale, expected_scale)
+                    self.assertTrue(layer.weight.is_contiguous())
+                    self.assertTrue(layer.weight_scale.is_contiguous())
+                    expected_weight = torch.randn_like(layer.weight.float()).to(torch.float8_e4m3fn)
+                    expected_scale = torch.randint(0, 255, layer.weight_scale.shape, dtype=torch.uint8)
+                    layer.weight.data.copy_(expected_weight)
+                    layer.weight_scale.data.copy_(expected_scale)
+                    self.scheme.process_weights_after_loading(layer)
+
+                    self.assertEqual(layer.weight.data_ptr(), weight_ptr)
+                    self.assertEqual(layer.weight_scale.data_ptr(), scale_ptr)
+                    self.assertEqual(layer.weight.stride(), captured_weight.stride())
+                    self.assertEqual(layer.weight_scale.stride(), captured_scale.stride())
+                    torch.testing.assert_close(captured_weight.float(), expected_weight.T.float(), rtol=0, atol=0)
+                    padded_scale = torch.nn.functional.pad(expected_scale, (0, expected_scale.shape[1] % 2))
+                    torch.testing.assert_close(captured_scale, padded_scale.reshape(128, -1, 2).transpose(0, 1))
+
+    def test_shared_gate_up_layout_respects_existing_fallbacks(self):
+        cases = (
+            {"prefix": "model.layers.0.mlp.shared_experts.down_proj"},
+            {"prefix": "model.layers.0.mlp.experts.gate_up_proj"},
+            {"prefix": "model.layers.0.self_attn.qkv_proj"},
+            {"input_size": 64},  # K < N.
+            {"group_size": 64},
+            {"skip_weight_nz_conversion": True},
+            {"_fused_preprocess_managed": True},
+            {"_single_group_gmm_nz": True},
+            {"use_nz": False},
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                layer = self._shared_gate_up_layer(input_size=case.get("input_size", 256))
+                for name, value in case.items():
+                    if name not in ("input_size", "group_size", "use_nz"):
+                        setattr(layer, name, value)
+                with (
+                    patch.object(self.scheme, "group_size", case.get("group_size", 32)),
+                    patch(
+                        "vllm_ascend.utils.get_ascend_config",
+                        return_value=SimpleNamespace(weight_nz_mode=int(case.get("use_nz", True))),
+                    ),
+                ):
+                    self.scheme.process_weights_after_loading(layer)
+                self.assertFalse(layer._mxfp8_shared_nk_nz_layout)
+                self.assertTrue(layer.weight.is_contiguous())
+                self.assertTrue(layer.weight_scale.is_contiguous())
+
     @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
     @patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
     def test_process_weights_preserves_unaligned_tp_group_phase(self, mock_cast, mock_should_trans_nz):
