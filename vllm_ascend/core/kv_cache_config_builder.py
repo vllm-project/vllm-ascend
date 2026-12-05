@@ -84,6 +84,7 @@ from vllm_ascend.models.kimi_k3.cache_config import (
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
+    paired_sfa_fixed_pool_bytes,
     paired_sfa_pool_bytes,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
@@ -115,6 +116,11 @@ if not vllm_version_is("0.34.0"):
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
+
+    def _get_fixed_pool_bytes(self, vllm_config, kv_cache_groups) -> int:
+        if vllm_config.model_config.hf_config.model_type == "kimi_k31":
+            return paired_sfa_fixed_pool_bytes(vllm_config, kv_cache_groups)
+        return 0
 
     def get_kv_cache_groups(
         self,

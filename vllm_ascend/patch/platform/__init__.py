@@ -118,3 +118,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+
+# The released planner needs fixed backing and request-owned synthetic fills.
+if vllm_version_is("0.34.0"):
+    import vllm_ascend.patch.platform.patch_decode_bench_connector  # noqa: F401,E402
+    import vllm_ascend.patch.platform.patch_independent_cache_planning  # noqa: F401,E402

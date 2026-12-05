@@ -119,6 +119,38 @@ def test_topk_exclusion_preserves_paged_components(monkeypatch, container, keep_
     assert len(zeroer._zeroers) == (2 if keep_device_kv else 1)
 
 
+def test_independent_pools_zero_only_their_global_id_ranges(monkeypatch):
+    class PagedZeroer:
+        def __init__(self, device, *, static_forward_context, num_blocks, **kwargs):
+            self.caches = [binding.kv_cache for binding in static_forward_context.values()]
+            assert all(cache.shape[0] == num_blocks for cache in self.caches)
+
+        def zero_block_ids(self, block_ids):
+            for cache in self.caches:
+                cache[block_ids] = 0
+
+        def warmup(self, num_kv_blocks):
+            pass
+
+    monkeypatch.setattr(v2_utils, "KVBlockZeroer", PagedZeroer)
+    main, draft = torch.ones(3, 1, 1, 4), torch.ones(10, 1, 1, 4)
+    first, second = _group(["main"]), _group(["draft"])
+    second.kv_cache_group_id = 4
+    zeroer = v2_utils.AscendV2KVBlockZeroer(
+        torch.device("cpu"),
+        [first, second],
+        [1] * 5,
+        {"main": SimpleNamespace(kv_cache=main), "draft": SimpleNamespace(kv_cache=draft)},
+        num_blocks=3,
+        independent_pool_ranges={4: (3, 10)},
+    )
+    zeroer.zero_block_ids([1, 4, 8])
+    assert torch.all(main[1] == 0)
+    assert torch.all(main[[0, 2]] == 1)
+    assert torch.all(draft[[4, 8]] == 0)
+    assert torch.all(draft[[0, 1, 2, 3, 5, 6, 7, 9]] == 1)
+
+
 def _group(names):
     @dataclass
     class Group:
