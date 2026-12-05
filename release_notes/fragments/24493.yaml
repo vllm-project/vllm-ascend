@@ -1,0 +1,7 @@
+pr: 24493
+entries:
+  - category: bugfix
+    text: >-
+      In MooncakeConnectorV2 layerwise push mode, a decode worker that stops
+      acknowledging KV completion no longer stalls prefill requests headed to
+      healthy decoders.
