@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Resolve optional TileLang RecoverSSM kernels and capability flags at layer init."""
 
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -111,17 +112,23 @@ def load_gdn_recoverssm_backend(contract: Any, *, fallback_to_triton: bool = Fal
     )
 
 
-def initialize_gdn_recoverssm_backend(layer: Any) -> None:
-    if not layer.use_gdn_recoverssm:
-        return
-    import os
+def initialize_gdn_recoverssm_layers(layers: Sequence[Any], vllm_config: Any = None) -> GDNRecoverSSMOps | None:
+    """Resolve RecoverSSM ops once and bind them onto all uninitialized GDN layers."""
+    pending = [
+        layer
+        for layer in layers
+        if getattr(layer, "use_gdn_recoverssm", False) and getattr(layer, "_gdn_recoverssm_ops", None) is None
+    ]
+    if not pending:
+        return getattr(layers[0], "_gdn_recoverssm_ops", None) if layers else None
 
     from vllm.logger import logger
 
     from vllm_ascend.models.qwen_gdn_recoverssm import resolve_recovery_contract
 
+    config = vllm_config if vllm_config is not None else getattr(pending[0], "vllm_config", None)
     strict = os.getenv("VLLM_ASCEND_GDN_RECOVERSSM_BACKEND", "auto").strip().lower() == "tilelang"
-    contract = resolve_recovery_contract(layer.vllm_config, strict=strict)
+    contract = resolve_recovery_contract(config, strict=strict)
     ops = load_gdn_recoverssm_backend(contract, fallback_to_triton=not strict)
     if contract is not None and ops.bind_commit is not None:
         logger.info_once(
@@ -134,10 +141,16 @@ def initialize_gdn_recoverssm_backend(layer: Any) -> None:
         )
     else:
         logger.info_once("GDN RecoverSSM using Triton backend")
-    layer._gdn_recoverssm_ops = ops
-    layer._gdn_recoverssm_verify = ops.verify
-    layer._gdn_recoverssm_bind_commit = ops.bind_commit
-    if ops.needs_exp_a_log:
-        from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
+    for layer in pending:
+        layer._gdn_recoverssm_ops = ops
+        layer._gdn_recoverssm_verify = ops.verify
+        layer._gdn_recoverssm_bind_commit = ops.bind_commit
+        if ops.needs_exp_a_log:
+            from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
 
-        _refresh_recurrent_gate_bias(layer)
+            _refresh_recurrent_gate_bias(layer)
+    return ops
+
+
+def initialize_gdn_recoverssm_backend(layer: Any) -> None:
+    initialize_gdn_recoverssm_layers((layer,), getattr(layer, "vllm_config", None))
