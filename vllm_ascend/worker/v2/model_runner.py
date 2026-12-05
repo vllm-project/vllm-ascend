@@ -156,6 +156,7 @@ from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
+    C8VScaleCacheEntry,
     communicator_switch,
     prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
@@ -201,6 +202,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
+        self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -704,8 +706,37 @@ class NPUModelRunner(GPUModelRunner):
                 value_scale_cache = layer.kv_cache[3]
                 assert value_scale_cache.shape[0] % num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-                self._c8_mxfp_v_scale_caches.append((layer.v_cache_scale, value_scale_cache, kernel_blocks_per_page))
+                # Keep a host copy so kv_cache wake-up does not read weights-pool
+                # memory that may still be unmapped or discarded (level-2 sleep).
+                self._c8_mxfp_v_scale_caches.append(
+                    C8VScaleCacheEntry(
+                        value_scale=layer.v_cache_scale,
+                        value_scale_cache=value_scale_cache,
+                        kernel_blocks_per_page=kernel_blocks_per_page,
+                        value_scale_cpu=layer.v_cache_scale.detach().to(device="cpu", copy=True),
+                    )
+                )
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+
+    def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
+        """Refresh host CPU copies of static V scales after weight reload/update.
+
+        Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
+        level-2 discarded page untouched by a partial update or a checkpoint
+        without v_cache_scale); sanitized E8M0 scales never contain 0.
+        """
+        for entry in self._c8_mxfp_v_scale_caches:
+            refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
+            if bool((refreshed != 0).all()):
+                entry.value_scale_cpu = refreshed
+
+    def restore_c8_mxfp_v_scale_caches(self) -> None:
+        """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
+        for entry in self._c8_mxfp_v_scale_caches:
+            fill_mxfp_v_scale_cache(
+                entry.value_scale_cpu.to(device=entry.value_scale_cache.device),
+                entry.value_scale_cache,
+            )
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
