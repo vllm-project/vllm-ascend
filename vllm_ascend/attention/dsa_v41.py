@@ -282,6 +282,31 @@ class DeepseekV41LayerMetadata:
         return self.swa.cos[layer_name][:num_tokens], self.swa.sin[layer_name][:num_tokens]
 
 
+@dataclass(frozen=True)
+class DeepseekV41ReplaySWAPlan:
+    """SWA row selection and cache order for a multi-request PCP replay step."""
+
+    send_width: int
+    local_rows: slice | torch.Tensor
+    gathered_rows: torch.Tensor
+    global_rows: torch.Tensor
+
+    def select_local(self, value: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.local_rows, slice):
+            return value[self.local_rows]
+        return value.index_select(0, self.local_rows)
+
+
+@dataclass(frozen=True)
+class DeepseekV41ReplayCacheSource:
+    """Full-layout input and metadata for the cut layer's cache writes."""
+
+    hidden_states: torch.Tensor
+    metadata_by_prefix: dict[str, AscendDSAV41Metadata]
+    swa_tail_rows: int = 0
+    swa_plan: DeepseekV41ReplaySWAPlan | None = None
+
+
 @dataclass
 class DeepseekV41PreparedIndexer:
     """Query-local projections and the event guarding auxiliary quantization."""
@@ -400,20 +425,22 @@ class AscendDSAV41Impl:
         )
 
     @staticmethod
-    def _write_swa_cache(attn, metadata, value):
+    def _write_swa_cache(attn, metadata, value, *, swa_tail_rows=0, swa_plan=None):
         if not value.shape[0]:
             return
         cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        start = metadata.num_actual_tokens - swa_tail_rows if swa_tail_rows else 0
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             backend.write_attention_cache(
                 cache,
-                metadata.flat_slot_mapping[: value.shape[0]],
+                metadata.flat_slot_mapping[start : start + value.shape[0]],
                 value,
                 kind="win",
             )
             return
-        scatter_cache_sk(cache, metadata.slot_mapping, value)
+        slots = metadata.slot_mapping[start:] if start else metadata.slot_mapping
+        scatter_cache_sk(cache, slots, value)
 
     @staticmethod
     def _write_swa_cache_on_main_stream(attn, metadata):
@@ -431,8 +458,16 @@ class AscendDSAV41Impl:
         cls._apply_rotary(attn, kv, cos, sin)
         return kv.squeeze(1)
 
+    def _project_and_write_swa(self, attn, hidden_states, metadata, cos, sin, *, swa_tail_rows=0, swa_plan=None):
+        # Empty PCP ranks still participate in the replicated-cache gather.
+        if hidden_states.shape[0]:
+            kv = self._project_kv(attn, hidden_states, cos, sin)
+        else:
+            kv = hidden_states.new_empty((0, attn.head_dim))
+        self._write_swa_cache(attn, metadata, kv, swa_tail_rows=swa_tail_rows, swa_plan=swa_plan)
+
     def _update_caches(self, attn, hidden_states, metadata):
-        if hidden_states.shape[0] == 0:
+        if not hidden_states.shape[0]:
             return
         cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
         kv = self._project_kv(attn, hidden_states, cos, sin)
@@ -440,23 +475,59 @@ class AscendDSAV41Impl:
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
-    def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
-        return self._preprocess(attn, hidden_states, metadata, metadata)
+    def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix, *, cache_source=None):
+        if cache_source is None:
+            return self._preprocess(attn, hidden_states, metadata, metadata)
+        write_metadata = self._get_layer_metadata(cache_source.metadata_by_prefix)
+        return self._preprocess(
+            attn, hidden_states, metadata, write_metadata, kv_inputs=(cache_source.hidden_states, write_metadata)
+        )
 
-    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
+    def _preprocess(
+        self, attn, hidden_states, local_metadata, global_metadata, *, kv_inputs=None, swa_tail_rows=0, swa_plan=None
+    ):
         """Prepare rank-local queries and replicated caches.
 
-        All projections use the same local hidden states and RoPE. Global
-        metadata addresses the gathered caches; without PCP both views coincide.
+        PCP cut-layer replay selects only the retained queries. Its KV input
+        and write controls still come from the original chunk.
         """
         hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
-        cos, sin = (
-            local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
-            if hidden_states.shape[0]
-            else (None, None)
-        )
+        rope_name = attn.rotary_emb.layername
+        cos, sin = local_metadata.rope(rope_name, hidden_states.shape[0]) if hidden_states.shape[0] else (None, None)
+        if kv_inputs is None:
+            kv_hidden_states, kv_metadata = hidden_states, local_metadata
+            kv_cos, kv_sin = cos, sin
+        else:
+            kv_hidden_states, kv_metadata = kv_inputs
+            kv_hidden_states = kv_hidden_states[: kv_metadata.swa.num_actual_tokens]
+            kv_cos, kv_sin = (
+                kv_metadata.rope(rope_name, kv_hidden_states.shape[0]) if kv_hidden_states.shape[0] else (None, None)
+            )
+        swa_hidden_states, swa_cos, swa_sin = kv_hidden_states, kv_cos, kv_sin
+        if swa_plan is not None:
+            swa_hidden_states = swa_plan.select_local(kv_hidden_states)
+            if swa_hidden_states.shape[0]:
+                swa_cos = swa_plan.select_local(kv_cos)
+                swa_sin = swa_plan.select_local(kv_sin)
+        elif swa_tail_rows:
+            # Only rank 0 retains queries and owns the SWA suffix. C1 still
+            # consumes every rank's original rows and RoPE tables.
+            if hidden_states.shape[0]:
+                swa_hidden_states = kv_hidden_states[-swa_tail_rows:]
+                swa_cos, swa_sin = kv_cos[-swa_tail_rows:], kv_sin[-swa_tail_rows:]
+            else:
+                swa_hidden_states = kv_hidden_states[:0]
         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+            q, qr = self._multistream_qkv(
+                attn,
+                hidden_states,
+                cos,
+                sin,
+                kv_metadata.swa,
+                kv_inputs=(swa_hidden_states, swa_cos, swa_sin) if kv_inputs is not None else None,
+                swa_tail_rows=swa_tail_rows,
+                swa_plan=swa_plan,
+            )
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
@@ -466,18 +537,34 @@ class AscendDSAV41Impl:
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                 else:
                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
-                kv = self._project_kv(attn, hidden_states, cos, sin)
             else:
                 q = qr = None
-                kv = hidden_states.new_empty((0, attn.head_dim))
-            # Empty PCP ranks still participate in the replicated-cache gather.
-            self._write_swa_cache(attn, local_metadata.swa, kv)
+            self._project_and_write_swa(
+                attn,
+                swa_hidden_states,
+                kv_metadata.swa,
+                swa_cos,
+                swa_sin,
+                swa_tail_rows=swa_tail_rows,
+                swa_plan=swa_plan,
+            )
         prepared_indexer = None
         if q is not None:
             self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
-        self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
+        if kv_inputs is not None:
+            # Launch compact query quantization before full-chunk compression.
+            self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+        self._prepare_compressed_cache(
+            attn,
+            kv_hidden_states,
+            kv_cos,
+            kv_sin,
+            kv_metadata,
+            global_metadata,
+            prepared_indexer if kv_inputs is None else None,
+        )
         return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
 
     def _prepare_compressed_cache(
@@ -554,7 +641,9 @@ class AscendDSAV41Impl:
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
-    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+    def _multistream_qkv(
+        self, attn, hidden_states, cos, sin, swa_metadata, *, kv_inputs=None, swa_tail_rows=0, swa_plan=None
+    ):
         """Overlap Q Vector work with KV Cube work, then reverse their roles.
 
         Reuse V1's stream and projection wrappers. V4.1 keeps floating-point
@@ -569,7 +658,12 @@ class AscendDSAV41Impl:
         # ModelSlim wraps different quantization schemes in the same adapter.
         q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
         kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
-        share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
+        kv_hidden_states, kv_cos, kv_sin = (hidden_states, cos, sin) if kv_inputs is None else kv_inputs
+        share_quant = (
+            kv_inputs is None
+            and type(q_scheme) is type(kv_scheme)
+            and wq_a._has_communication == wkv._has_communication
+        )
         # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
         q_quant, q_scale = wq_a.quantize(hidden_states)
         kv_quant_done = None
@@ -579,7 +673,7 @@ class AscendDSAV41Impl:
             q_quant_done = main_stream.record_event()
             with npu_stream_switch(aux_stream):
                 aux_stream.wait_event(q_quant_done)
-                kv_quant, kv_scale = wkv.quantize(hidden_states)
+                kv_quant, kv_scale = wkv.quantize(kv_hidden_states)
                 kv_quant_done = aux_stream.record_event()
         q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
 
@@ -602,13 +696,13 @@ class AscendDSAV41Impl:
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
             kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
+            self._apply_rotary(attn, kv, kv_cos, kv_sin)
             if not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1), swa_tail_rows=swa_tail_rows, swa_plan=swa_plan)
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main:
-            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1), swa_tail_rows=swa_tail_rows, swa_plan=swa_plan)
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
         return q, qr
@@ -810,7 +904,15 @@ class AscendDSAV41Impl:
         """V4.1 owns stable metadata buffers; no backend pointer patch is needed."""
         return None
 
-    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None):
+    def forward(
+        self,
+        attn,
+        positions,
+        hidden_states,
+        output: torch.Tensor | None = None,
+        *,
+        cache_source: DeepseekV41ReplayCacheSource | None = None,
+    ):
         # The custom-op caller provides a graph-stable output buffer.  Write
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
@@ -843,7 +945,7 @@ class AscendDSAV41Impl:
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
         q, prepared_indexer = self._prepare_inputs_and_caches(
-            attn, hidden_states, metadata, forward_context.attn_metadata
+            attn, hidden_states, metadata, forward_context.attn_metadata, cache_source=cache_source
         )
         num_tokens = metadata.swa.num_actual_tokens
         if num_tokens:

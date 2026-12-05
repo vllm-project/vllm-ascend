@@ -1,0 +1,7 @@
+pr: 23395
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 PCP prefill with `--swa-bounded-replay` now replays layer 20.
+      Eligible batches also write fewer sliding-window KV rows.
+    model: deepseek-v4.1
