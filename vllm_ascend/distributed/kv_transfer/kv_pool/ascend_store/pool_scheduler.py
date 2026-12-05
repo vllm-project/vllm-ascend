@@ -1,6 +1,9 @@
 import math
 from abc import ABC, abstractmethod
+from functools import wraps
+from inspect import Parameter, signature
 from typing import Any
+from weakref import WeakSet
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
@@ -905,9 +908,80 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
+        self._capacity_rejected_loads: WeakSet[Request] = WeakSet()
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids
         )
+
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        if self._kv_cache_manager is kv_cache_manager:
+            return
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.backend_name != "memcache" or self.kv_role != "kv_both" or self.load_async or not self.enable_lookup:
+            return
+
+        # Core has no connector callback for rejected slot allocations. Scope
+        # this adapter to the synchronous MemCache engine that owns the pool.
+        allocate_slots = kv_cache_manager.allocate_slots
+        positional_parameters = [
+            parameter.name
+            for parameter in signature(allocate_slots).parameters.values()
+            if parameter.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        external_tokens_arg_index = next(
+            (index - 2 for index, name in enumerate(positional_parameters) if name == "num_external_computed_tokens"),
+            None,
+        )
+        scheduled_reqs_arg_index = next(
+            (index - 2 for index, name in enumerate(positional_parameters) if name == "has_scheduled_reqs"),
+            None,
+        )
+
+        @wraps(allocate_slots)
+        def allocate_slots_with_fallback(
+            request: Request, num_new_tokens: int, *args: Any, **kwargs: Any
+        ) -> KVCacheBlocks | None:
+            blocks = allocate_slots(request, num_new_tokens, *args, **kwargs)
+            external_tokens = kwargs.get("num_external_computed_tokens")
+            if (
+                external_tokens is None
+                and external_tokens_arg_index is not None
+                and len(args) > external_tokens_arg_index
+            ):
+                external_tokens = args[external_tokens_arg_index]
+            if external_tokens is None:
+                external_tokens = 0
+
+            has_scheduled_reqs = kwargs.get("has_scheduled_reqs")
+            if (
+                has_scheduled_reqs is None
+                and scheduled_reqs_arg_index is not None
+                and len(args) > scheduled_reqs_arg_index
+            ):
+                has_scheduled_reqs = args[scheduled_reqs_arg_index]
+            if has_scheduled_reqs is None:
+                has_scheduled_reqs = False
+
+            if blocks is not None or external_tokens <= 0 or has_scheduled_reqs is not False:
+                return blocks
+
+            spec = self.load_specs.get(request.request_id)
+            if (
+                spec is not None
+                and not spec.can_load
+                and external_tokens == spec.kvpool_cached_tokens - spec.vllm_cached_tokens
+            ):
+                # No allocation or load was committed. The next scheduling
+                # attempt can use a regular local prefill chunk.
+                self.load_specs.pop(request.request_id)
+                self._capacity_rejected_loads.add(request)
+                logger.info(
+                    "MemCache KV load for request %s did not fit; retrying with local prefill",
+                    request.request_id,
+                )
+            return blocks
+
+        kv_cache_manager.allocate_slots = allocate_slots_with_fallback  # type: ignore[method-assign]
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
@@ -1072,7 +1146,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         # Core may reschedule the request with zero computed tokens after an
         # import failure. A key can still be visible to lookup while GET fails.
-        if request.request_id in self._failed_external_load_req_ids:
+        if request in self._capacity_rejected_loads or request.request_id in self._failed_external_load_req_ids:
             return None
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
