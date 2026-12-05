@@ -1,12 +1,15 @@
+import ctypes
 import gc
 import math
 from dataclasses import dataclass
+from functools import partial
 
 import pytest
 import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.hisparse.host_pool import _ACL_HAC_AIV, allocate_mapped_host
 from vllm_ascend.utils import enable_custom_op
 
 enable_custom_op()
@@ -27,6 +30,7 @@ SELECTION_PLAN_READY_MARKER = 0x5A50
 SELECTION_EXTERNAL_PLAN_READY_MARKER = 0x5A45
 DEFAULT_RTOL = 1e-2
 DEFAULT_ATOL = 1e-2
+_ACL_ERROR_RT_FEATURE_NOT_SUPPORT = 207000
 
 
 @dataclass
@@ -309,3 +313,157 @@ def test_fused_sparse_attention_overlap_internal_planner_miss_then_all_hit_preci
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.fixture(scope="module")
+def mapped_host_allocator():
+    """Prefer native mapping; require working MemFabric when it is unsupported."""
+    device = torch.npu.current_device()
+    acl = ctypes.CDLL("libascendcl.so")
+    query = acl.aclrtHostMemMapCapabilities
+    query.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    query.restype = ctypes.c_int
+    capability = ctypes.c_int()
+    status = query(device, _ACL_HAC_AIV, ctypes.byref(capability))
+    if status == _ACL_ERROR_RT_FEATURE_NOT_SUPPORT or (status == 0 and capability.value == 0):
+        # Select the existing backend explicitly for these tests. Allocation
+        # failures must propagate, including a missing/unusable MemFabric SDK.
+        return partial(allocate_mapped_host, memfabric=True)
+    if status != 0:
+        raise RuntimeError(f"AIV Host mapping capability query failed unexpectedly: status={status}")
+    return allocate_mapped_host
+
+
+@pytest.mark.parametrize("topk,bitmap,rows", [(640, False, 3), (648, True, 3), (2048, True, 3), (2048, True, 5)])
+def test_fused_c8_overlap_host_misses_and_hot_replay(mapped_host_allocator, topk, bitmap, rows):
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("requires A3 fused C8 attention")
+
+    generator = torch.Generator().manual_seed(318)
+    heads, cache_rows = 4, topk + 384
+    latent = torch.randint(-127, 128, (cache_rows, 512), generator=generator, dtype=torch.int8)
+    rope = torch.randn(cache_rows, 64, generator=generator, dtype=torch.bfloat16)
+    scales = torch.rand(cache_rows, 4, generator=generator) * 0.02 + 0.001
+    packed = torch.cat((latent, rope.view(torch.int8), scales.view(torch.int8)), dim=-1).unsqueeze(1)
+
+    query = torch.randn(rows, heads, 576, generator=generator, dtype=torch.bfloat16).npu()
+    # Production keys may start at a per-layer offset into Core's shared slab.
+    backing = torch.full((cache_rows + 2, 1, 656), -45, dtype=torch.int8, device="npu")
+    key = backing[1:-1]
+    key.copy_(packed)
+    query_ends = torch.tensor([rows], dtype=torch.int32, device="npu")
+    key_length = torch.tensor([cache_rows], dtype=torch.int32, device="npu")
+    scale = 576**-0.5
+    indices = torch.arange(128, 128 + topk, dtype=torch.int32).repeat(rows, 1, 1)
+    host_plan = torch.full_like(indices, -1)
+    # Mark adjacent groups across the AIV split and through a partial final group.
+    locations = [1, 31, 32, 160, 192, 224, 257, 511, 512, 583, topk - 9, topk - 2]
+    if topk == 2048:
+        locations.extend((1023, 1024))
+    miss_columns = torch.tensor(locations)
+    host_rows = torch.arange(5, 5 * (len(locations) + 1), 5)
+    destinations = indices[0, 0, miss_columns].long()
+    host_plan[0, 0, miss_columns] = host_rows.int()
+    host_plan[1:, 0, miss_columns] = -host_rows.int() - 2
+    # Negative-before-positive in one chunk tests writeback from a reused row.
+    # Offsets 36 and 90 read slot 0 from later merge chunks. The next HBM
+    # load at offset 96 overwrites slot 0. Offset 130 reloads the Host row
+    # after wraparound, and 131 reuses the newly loaded packed row.
+    local_repeats = [0, 36, 90, 130, 131]
+    indices[0, 0, local_repeats] = destinations[0].int()
+    host_plan[0, 0, local_repeats] = -host_rows[0].int() - 2
+    # The same miss appears in another AIV sub-block and a later S2 tile.
+    indices[0, 0, 260] = destinations[0].int()
+    host_plan[0, 0, 260] = -host_rows[0].int() - 2
+    indices[0, 0, 514] = destinations[1].int()
+    host_plan[0, 0, 514] = -host_rows[1].int() - 2
+    indices[1, 0, -1] = -1
+    if rows == 3:
+        # A padding query has no payload reads and no writeback.
+        indices[-1].fill_(-1)
+        host_plan[-1].fill_(-1)
+    indices = indices.npu()
+    if bitmap:
+        suffix = torch.zeros(rows, 1, 8, dtype=torch.int64)
+        for row in range(rows):
+            for col in (host_plan[row, 0] != -1).nonzero().flatten().tolist():
+                block = col // 32
+                suffix[row, 0, block // 32] |= 1 << (block % 32)
+        # A clear group inside a mixed AIV range also ignores its payload.
+        host_plan[0, 0, 100] = 0
+        host_plan[1, 0, 65] = -2
+        host_plan = torch.cat((host_plan, suffix.int()), dim=-1)
+    plan = host_plan.npu()
+    expected_key = packed.clone()
+    expected_key[destinations] = packed[host_rows]
+    expected_key = expected_key.npu()
+
+    def fused():
+        return torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+            query, key, indices, host_view, plan, query_ends, key_length, scale
+        )[0]
+
+    host = mapped_host_allocator(tuple(packed.shape), packed.dtype)
+    mapping = host._hisparse_registration
+    graph = None
+    try:
+        host.copy_(packed)
+        host_view = torch.ops._C_ascend.hisparse_mapped_host_view(host, mapping.address_of(host))
+        expected, _, _ = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+            query=query,
+            key=expected_key,
+            value=expected_key,
+            sparse_indices=indices,
+            scale_value=scale,
+            key_quant_mode=2,
+            value_quant_mode=2,
+            actual_seq_lengths_query=query_ends,
+            actual_seq_lengths_kv=key_length,
+            layout_query="TND",
+            layout_kv="TND",
+            sparse_mode=0,
+            attention_mode=2,
+            rope_head_dim=64,
+        )
+        actual = fused().cpu()
+        torch.testing.assert_close(key.cpu(), expected_key.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected.cpu(), atol=0.005, rtol=0.02)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            replayed = fused()
+
+        torch.npu.synchronize()
+        host.zero_()
+        # In bitmap mode the zero suffix is authoritative. Deliberately leave
+        # apparently live Host entries in the skipped payload.
+        plan.fill_(0 if bitmap else -1)
+        graph.replay()
+        torch.testing.assert_close(replayed.cpu(), expected.cpu(), atol=0.005, rtol=0.02)
+        torch.testing.assert_close(key.cpu(), expected_key.cpu(), rtol=0, atol=0)
+        if bitmap:
+            host.copy_(packed)
+            key.copy_(packed)
+            plan.copy_(host_plan)
+            graph.replay()
+            torch.testing.assert_close(replayed.cpu(), expected.cpu(), atol=0.005, rtol=0.02)
+            torch.testing.assert_close(key.cpu(), expected_key.cpu(), rtol=0, atol=0)
+        if rows == 5:
+            # Supply a repeat reader without a writer so an HBM read or a
+            # second Hot write cannot be hidden by another query's writeback.
+            host_index = 2
+            indices.fill_(-1)
+            indices[0, 0, 0] = cache_rows - 1
+            plan.fill_(-1)
+            plan[..., topk:].zero_()
+            plan[0, 0, 0] = -host_index - 2
+            plan[0, 0, topk] = 1
+            graph.replay()
+            expected_value = (latent[host_index].float() * scales[host_index].repeat_interleave(128)).bfloat16()
+            torch.testing.assert_close(replayed[0].cpu(), expected_value.expand(heads, -1), atol=0.005, rtol=0.02)
+            torch.testing.assert_close(key.cpu(), expected_key.cpu(), rtol=0, atol=0)
+        assert torch.all(backing[[0, -1]].cpu() == -45)
+    finally:
+        torch.npu.synchronize()
+        if graph is not None:
+            graph.reset()
+        mapping.close()

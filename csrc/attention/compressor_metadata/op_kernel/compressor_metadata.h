@@ -256,7 +256,10 @@ private:
         PipeMte2ToS();
 
         int32_t blockId = blockTableLocal.GetValue(0);
-        if (blockId < 0) {
+        // Block id 0 is the null block that the pool reserves for padding. A row whose
+        // block-table entry is 0 would otherwise resolve to a real slot inside that
+        // page, so treat it like a negative id and skip the write with the sentinel.
+        if (blockId <= 0) {
             WriteInvalidTile(outputRow, rows);
             return;
         }
