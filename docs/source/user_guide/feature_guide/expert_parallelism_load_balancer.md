@@ -37,9 +37,9 @@ also depends on the selected model runner and hardware generation.
 The model-level validation uses Qwen3-30B-A3B W8A8 with asynchronous EPLB. Validate accuracy and performance with the target model, topology, and
 traffic before production deployment.
 
-!!!IMPORTANT
+!!!NOTE
 
-    A2 does not support redundant experts. On A2, `num_redundant_experts` must be set to `0`. Examples in this page that use a non-zero `num_redundant_experts` apply only to hardware that supports redundant experts, such as A3 or 950PR&950DT Products.
+    Redundant experts are supported on all Ascend generations, including A2 (910B). On every generation `(num_experts + num_redundant_experts)` must be divisible by the expert-parallel size, so pick a redundancy that satisfies this for your model and EP size. Adding redundant experts increases the number of experts each rank holds, which can hurt throughput if the resulting per-rank count is not a power of two; benchmark before enabling it in production.
 
 #### Weight Formats
 
@@ -103,8 +103,8 @@ vllm-ascend uses the upstream `EPLBConfig` fields:
 | --- | --- | --- | --- | --- |
 | `window_size` | No | positive integer | `1000` | Number of recent steps used for expert-load recording. |
 | `step_interval` | No | positive integer | `3000` | Interval between expert rearrangements. If it exceeds `window_size`, only the last `window_size` steps of metrics are used. |
-| `num_redundant_experts` | No | non-negative integer | `0` | Number of redundant physical experts. Must be `0` on A2. `(num_experts + num_redundant_experts)` must be divisible by the expert-parallel size. |
-| `use_async` | No | `true` / `false` | `true` | Ascend always runs EPLB asynchronously. `false` is normalized to `true` with a warning. |
+| `num_redundant_experts` | No | non-negative integer | `0` | Number of redundant physical experts. Supported on all Ascend generations, including A2. `(num_experts + num_redundant_experts)` must be divisible by the expert-parallel size. |
+| `use_async` | No | `true` / `false` | `true` | Ascend MRv2 always runs asynchronously. `false` is normalized to `true` with a warning. |
 | `policy` | No | `stair`, `default` | `stair` on Ascend | Select `stair` for the Ascend policy or `default` for upstream-policy comparison experiments. |
 | `log_balancedness` | No | `true` / `false` | `false` | Log expert balancedness metrics. Incurs extra communication; recommended to leave disabled and only enable it temporarily when debugging. Do not set it in production configuration. |
 | `log_balancedness_interval` | No | positive integer | `1` | Interval between balancedness log entries. Only relevant when `log_balancedness` is explicitly enabled for debugging. |
