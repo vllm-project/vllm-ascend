@@ -1301,8 +1301,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         # Detect each table's checkpoint dtype independently of dense weights.
         # Host placement remains controlled by vLLM's EngramConfig.
         cpu_offload = engram_cpu_offload(vllm_config)
-        self.engram_dp_shared_memory = resolve_dp_shared_memory(
-            bool(vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory)
+        self.engram_dp_shared_memory = self.has_engram and resolve_dp_shared_memory(
+            bool(vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory),
+            pcp_size=vllm_config.parallel_config.prefill_context_parallel_size,
         )
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         shared_config = get_ascend_config().shared_engram

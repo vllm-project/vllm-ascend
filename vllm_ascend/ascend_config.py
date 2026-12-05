@@ -818,15 +818,6 @@ class AscendConfig:
                 raise ValueError("shared_engram requires Engram cpu_offload")
             if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
-        if (
-            engram_config is not None
-            and getattr(engram_config, "cpu_offload", False)
-            and not engram_config.dp_shared_memory
-            and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
-        ):
-            # DP-dummy ranks have no hash work in MRV2. Share host tables
-            # across DP and PCP peers to avoid per-step lookup collectives.
-            engram_config.dp_shared_memory = True
         if self.enable_force_eplb:
             logger.warning(
                 "enable_force_eplb is enabled: it forces a deterministic round-robin "
