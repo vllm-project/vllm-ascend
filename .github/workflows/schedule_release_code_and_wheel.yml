@@ -467,12 +467,70 @@ jobs:
           echo "Staged plain wheels for platform ${PLATFORM}:"
           ls "dist/platforms/${PLATFORM}/"
 
+      - name: Stage A5 wheel smoke inputs
+        if: >-
+          matrix.os == 'ubuntu-24.04-arm' && matrix.python-version == '3.12' &&
+          hashFiles('cmake/external_projects/deepgemm.cmake') != ''
+        run: |
+          mkdir -p dist/smoke
+          cp tools/deepgemm/verify_install.py dist/smoke/
+          grep -E '^torch(-npu)?==' requirements.txt > dist/smoke/requirements.txt
+
       - name: Archive wheel
         uses: actions/upload-artifact@v7
         with:
           name: vllm-ascend-a5-${{ matrix.os }}-py${{ matrix.python-version }}-wheel
           path: dist/
 
+  verify_a5_wheel:
+    name: Verify A5 release wheel and MegaMHC JIT
+    needs: build_and_release_wheel_a5
+    runs-on: linux-aarch64-a5-4
+    timeout-minutes: 30
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12
+    env:
+      TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+    steps:
+      - name: Download repaired ARM64 Python 3.12 wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: vllm-ascend-a5-ubuntu-24.04-arm-py3.12-wheel
+          path: ${{ runner.temp }}/a5-wheel
+
+      - name: Install the wheel and run cold MegaMHC
+        shell: bash
+        run: |
+          set -eo pipefail
+          artifact="$RUNNER_TEMP/a5-wheel"
+          if [[ ! -d "$artifact/smoke" ]]; then
+            echo "This release predates the bundled DeepGEMM."
+            exit 0
+          fi
+          shopt -s nullglob
+          wheels=("$artifact/platforms/950/"*.whl)
+          if (( ${#wheels[@]} != 1 )); then
+            echo "::error::Expected exactly one repaired plain A5 wheel; found ${#wheels[@]}."
+            exit 1
+          fi
+
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          source /usr/local/Ascend/nnal/atb/set_env.sh
+          npu-smi info
+          work_dir=$(mktemp -d "$RUNNER_TEMP/a5-wheel-smoke.XXXXXX")
+          cd "$work_dir"
+          python3 -m venv venv
+          python="$work_dir/venv/bin/python"
+          "$python" -m pip install --extra-index-url https://download.pytorch.org/whl/cpu/ \
+            --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+            --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+            -r "$artifact/smoke/requirements.txt" 'tilelang==0.1.15' 'apache-tvm-ffi==0.1.12'
+          "$python" -m pip install --no-deps "${wheels[0]}"
+
+          export DG_JIT_CACHE_DIR="$work_dir/jit" DJ_JIT_CACHE_DIR="$work_dir/jit"
+          mkdir "$DG_JIT_CACHE_DIR"
+          "$python" -I "$artifact/smoke/verify_install.py" --jit
+          test -n "$(find "$DG_JIT_CACHE_DIR" -type f -print -quit)"
 
   generate_and_upload_variant_index:
     name: generate and upload variant index
