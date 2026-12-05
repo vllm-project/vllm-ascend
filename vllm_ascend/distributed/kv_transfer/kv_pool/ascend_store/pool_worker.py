@@ -85,6 +85,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_block_hashes import partial_pool_lookahead
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
@@ -235,7 +236,7 @@ class BaseKVPoolWorker(ABC):
         if vllm_version_is("0.34.0"):
             use_eagle_fn = getattr(speculative_config, "use_eagle", None)
             self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
-        self.num_hash_lookahead_tokens = 0 if vllm_version_is("0.34.0") else vllm_config.num_hash_lookahead_tokens
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         self.grouped_block_size = infer_group_block_sizes(
@@ -256,6 +257,9 @@ class BaseKVPoolWorker(ABC):
         self.num_kv_cache_groups = len(self.grouped_block_size)
         self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
         self.group_uses_align_state = self._infer_group_uses_align_state()
+        self._pool_lookahead = partial_pool_lookahead(
+            vllm_config, self.enable_partial_hash_hits and self.use_hybrid and any(self.group_uses_align_state)
+        )
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
@@ -1237,12 +1241,15 @@ class BaseKVPoolWorker(ABC):
         kv_cache_group_ids: list[int],
         include_all_ranks: bool,
         hbm_hit_tokens: int = 0,
+        hash_lookahead: int = 0,
     ) -> StoreLookupResult | None:
         if self.cache_coordinator is None:
             return None
         if sorted(kv_cache_group_ids) != list(range(self.num_kv_cache_groups)):
             return None
         coordinator = self.cache_coordinator
+        if hash_lookahead and hash_lookahead != self._pool_lookahead:
+            return StoreLookupResult(0)
         if coordinator.enable_partial_hash_hits:
             # Query hash keys, then let Core's cache managers arbitrate a joint
             # recoverable boundary. IO later restores the containing pages.
@@ -1262,8 +1269,12 @@ class BaseKVPoolWorker(ABC):
             if not keys:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(self.hash_block_size, present)
-            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            pool = ExternalCachedBlockPool(
+                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+            )
+            hit = coordinator.find_partial_hit_tokens(
+                hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens, hash_lookahead=hash_lookahead
+            )
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
@@ -1319,6 +1330,7 @@ class BaseKVPoolWorker(ABC):
         kv_cache_group_ids: list[int] | None = None,
         use_layerwise: bool = False,
         hbm_hit_tokens: int = 0,
+        hash_lookahead: int = 0,
     ) -> StoreLookupResult:
         """
         Checks the existence of KV cache of the tokens from the cache engine.
@@ -1338,10 +1350,14 @@ class BaseKVPoolWorker(ABC):
                     kv_cache_group_ids,
                     include_all_ranks=True,
                     hbm_hit_tokens=hbm_hit_tokens,
+                    **({"hash_lookahead": hash_lookahead} if hash_lookahead else {}),
                 )
             )
             if coordinator_hit is not None:
                 return coordinator_hit
+            if hash_lookahead:
+                # An exact-key request requires the joint partial-hit plan.
+                return StoreLookupResult(0)
             for group_id in kv_cache_group_ids:
                 keys, starts, ends = self._build_lookup_keys(token_len, block_hashes, group_id)
 
@@ -1540,6 +1556,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,

@@ -1,0 +1,7 @@
+pr: 24534
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missed AscendStore prefix hits on vLLM v0.34.0 for hybrid Mamba
+      models using MTP or EAGLE. A cold worker can recover a stored checkpoint
+      when the draft model's required lookahead tokens match.

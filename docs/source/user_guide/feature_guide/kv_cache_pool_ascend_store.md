@@ -665,6 +665,10 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
+With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
+
+When running with vLLM v0.34.0, hybrid Mamba align checkpoints, and partial prefix hits, a cold bulk lookup can also recover a checkpoint when the HBM hash omits the MTP/EAGLE lookahead. A newly computed prompt stores its pages using the configured drafter's lookahead. Requests that reuse a plain-hash local prefix keep writing ordinary pages. The store can look up either set of pages, using at most two lookup calls per request. Both the attention pages and the recurrent state must be present at the recoverable boundary. After a downgrade, an older reader can still reuse ordinary entries and will refill pages it cannot match.
+
 ### Configuration Examples
 
 #### Environment Preparation

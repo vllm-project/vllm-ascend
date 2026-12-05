@@ -1,6 +1,7 @@
 import math
 from abc import ABC, abstractmethod
 from typing import Any
+from weakref import WeakKeyDictionary, WeakSet
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
@@ -8,6 +9,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -45,6 +47,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     normalize_block_ids_by_group,
     uses_hybrid_kv_cache,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_block_hashes import (
+    PoolBlockHashes,
+    partial_pool_lookahead,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -64,6 +70,8 @@ else:
 
 class BaseKVPoolScheduler(ABC):
     """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
+
+    _pool_hasher: PoolBlockHashes | None = None
 
     def __init__(
         self,
@@ -108,6 +116,7 @@ class BaseKVPoolScheduler(ABC):
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
         speculative_config = getattr(vllm_config, "speculative_config", None)
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.use_eagle = False
         self.use_eagle_block_drop = False
         if vllm_version_is("0.34.0"):
@@ -142,6 +151,14 @@ class BaseKVPoolScheduler(ABC):
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
+        pool_lookahead = partial_pool_lookahead(
+            vllm_config, self.enable_partial_hash_hits and bool(self.num_mamba_speculative_blocks_by_group)
+        )
+        if pool_lookahead:
+            self._pool_hasher = PoolBlockHashes(vllm_config, self.hash_block_size, pool_lookahead)
+            self._fresh_pool_writers: WeakSet[Request] = WeakSet()
+            self._async_pool_prefixes: WeakKeyDictionary[Request, int] = WeakKeyDictionary()
+            self._pending_pool_tails: dict[str, set[int]] = {}
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
@@ -232,11 +249,39 @@ class BaseKVPoolScheduler(ABC):
             use_eagle=self.use_eagle,
             retention_interval=self.retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
-            num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else self.vllm_config.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _floor_to_cache_transfer_granularity(self, token_len: int) -> int:
         return token_len // self.cache_transfer_granularity * self.cache_transfer_granularity
+
+    def _transfer_hashes(self, request: Request, load_spec: LoadSpec | None = None) -> tuple[list[BlockHash], int]:
+        if self._pool_hasher is not None:
+            use_pool_hashes = (
+                bool(load_spec.pool_hash_lookahead)
+                if load_spec is not None and load_spec.can_load
+                else request in self._fresh_pool_writers
+            )
+            if use_pool_hashes:
+                return self._pool_hasher(request), self._pool_hasher.lookahead
+        return request.block_hashes, 0
+
+    def _set_pool_writer(self, request: Request, computed_tokens: int, load_spec: LoadSpec | None) -> None:
+        if self._pool_hasher is not None:
+            self._pending_pool_tails.pop(request.request_id, None)
+            restored = self._async_pool_prefixes.pop(request, None)
+            # Core can round a partial HBM hit down to zero for lookup. Only
+            # the admitted prefix tells us whether the writer adopted old KV.
+            if computed_tokens in (0, restored) or (
+                load_spec is not None
+                and load_spec.can_load
+                and load_spec.pool_hash_lookahead == self._pool_hasher.lookahead
+                and load_spec.vllm_cached_tokens == 0
+                and load_spec.kvpool_cached_tokens == computed_tokens
+            ):
+                self._fresh_pool_writers.add(request)
+            else:
+                self._fresh_pool_writers.discard(request)
 
     def _infer_mamba_groups(self) -> dict[int, int]:
         """Validate Mamba cache modes and return hybrid group scratch counts."""
@@ -263,8 +308,6 @@ class BaseKVPoolScheduler(ABC):
         return num_mamba_speculative_blocks_by_group
 
     def _max_pool_prefix_tokens(self, num_prompt_tokens: int) -> int:
-        if vllm_version_is("0.34.0"):
-            return num_prompt_tokens
         # The lookup may read the final complete stored page and reuse a
         # partial prefix. Reserve the final logit token after the page is found.
         return max(0, num_prompt_tokens - self.vllm_config.num_hash_lookahead_tokens)
@@ -289,6 +332,8 @@ class BaseKVPoolScheduler(ABC):
         # A waiting request can be looked up again before it is admitted.
         # Never retain a load plan from an earlier hit across a miss/early return.
         self.load_specs.pop(request.request_id, None)
+        if self._pool_hasher is not None:
+            self._async_pool_prefixes.pop(request, None)
         if not self.enable_lookup:
             return 0, False
 
@@ -302,7 +347,7 @@ class BaseKVPoolScheduler(ABC):
         num_external_hit_tokens = lookup_result.hit_length
 
         store_skip_tokens = num_external_hit_tokens
-        if self.use_eagle and not self.enable_partial_hash_hits:
+        if self.use_eagle and not self.enable_partial_hash_hits and not self.num_hash_lookahead_tokens:
             # Keep the draft model's recomputation zone intact: the
             # generation-point hidden states must be freshly computed, and the
             # local prefix-cache path already drops its trailing block
@@ -353,6 +398,7 @@ class BaseKVPoolScheduler(ABC):
             can_load=process_hit_without_alloc,
             kvpool_store_skip_tokens=store_skip_tokens,
             tail_key_boundaries=lookup_result.tail_key_boundaries,
+            pool_hash_lookahead=lookup_result.pool_hash_lookahead,
         )
         logger.debug(
             "KV pool load spec created req=%s vllm_cached=%d kvpool_cached=%d "
@@ -459,18 +505,20 @@ class BaseKVPoolScheduler(ABC):
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
-        block_hashes,
+        request: Request,
         load_spec: LoadSpec | None,
         prompt_token_ids: list[int],
         skip_save: bool | None,
     ):
         last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids)
-        return ReqMeta.from_request_tracker(
+        hashes, lookahead = self._transfer_hashes(request, load_spec)
+        meta = ReqMeta.from_request_tracker(
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
             skip_save=skip_save,
-            block_hashes=block_hashes,
+            block_hashes=hashes,
+            pool_hash_lookahead=lookahead,
             is_last_chunk=request_tracker.token_len >= last_chunk_tokens_num,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
@@ -479,6 +527,11 @@ class BaseKVPoolScheduler(ABC):
             hash_block_size=self.hash_block_size,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
         )
+        event_lookahead = lookahead or self.num_hash_lookahead_tokens
+        if meta is not None and meta.token_ids is not None and event_lookahead:
+            start, end = meta.save_start_token, meta.save_end_token
+            meta.token_ids = request.all_token_ids[start : end + event_lookahead]
+        return meta
 
     def _process_new_request(
         self,
@@ -499,6 +552,7 @@ class BaseKVPoolScheduler(ABC):
                 f"Request {request.req_id} is not in _unfinished_requests, but it is scheduled as a new request"
             )
         request_real = request_tuple[0]
+        self._set_pool_writer(request_real, request.num_computed_tokens, load_spec)
         block_ids_by_group = normalize_block_ids_by_group(request.block_ids)
         previous_tracker = self._request_trackers.get(request.req_id)
         prefill_tokens = _new_req_prefill_tokens(request)
@@ -518,7 +572,7 @@ class BaseKVPoolScheduler(ABC):
         self._request_trackers[request.req_id] = request_tracker
         return self._build_req_meta(
             request_tracker,
-            request_real.block_hashes,
+            request_real,
             load_spec,
             prefill_tokens,
             force_skip_save,
@@ -542,6 +596,7 @@ class BaseKVPoolScheduler(ABC):
                 f"Request {req_id} is not in _unfinished_requests, but it is scheduled as a preempted cached request"
             )
         request_real = request_tuple[0]
+        self._set_pool_writer(request_real, request_real.num_computed_tokens, load_spec)
         num_tokens_to_compute = request_real.num_computed_tokens + scheduler_output.num_scheduled_tokens[req_id]
         previous_tracker = self._request_trackers.get(req_id)
         request_tracker = RequestTracker(
@@ -560,7 +615,7 @@ class BaseKVPoolScheduler(ABC):
         self._request_trackers[req_id] = request_tracker
         return self._build_req_meta(
             request_tracker,
-            request_real.block_hashes,
+            request_real,
             load_spec,
             list(request_real.all_token_ids),
             force_skip_save,
@@ -607,7 +662,7 @@ class BaseKVPoolScheduler(ABC):
         skip_save = force_skip_save and not (is_decoding and self.save_decode_cache)
         meta = self._build_req_meta(
             request_tracker,
-            request.block_hashes,
+            request,
             load_spec,
             request.prompt_token_ids,
             skip_save,
@@ -654,12 +709,17 @@ class BaseKVPoolScheduler(ABC):
             block_sizes=self.grouped_block_size,
         )
         self._request_trackers[request_id] = request_tracker
+        hashes, lookahead = self._transfer_hashes(request, load_spec)
+        if lookahead and load_spec.can_load and load_spec.vllm_cached_tokens == 0:
+            # Core admits this request in a later step after the receive.
+            self._async_pool_prefixes[request] = load_spec.kvpool_cached_tokens
         return ReqMeta.from_request_tracker(
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
             skip_save=None,
-            block_hashes=request.block_hashes,
+            block_hashes=hashes,
+            pool_hash_lookahead=lookahead,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
             kv_cache_group_families=self.kv_cache_group_families,
@@ -793,12 +853,14 @@ class BaseKVPoolScheduler(ABC):
             request = self._unfinished_requests.get(req_id)
             if tracker is None or request is None or not self.can_put:
                 continue
+            hashes, lookahead = self._transfer_hashes(request[0])
             accepted = [
                 BoundaryPut(group, block, boundary)
                 for group, block, boundary in entries
                 if group in coord.mamba_group_ids
                 and block > 0
                 and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
+                and (not lookahead or boundary <= len(hashes) * self.hash_block_size)
             ]
             if not accepted:
                 continue
@@ -808,7 +870,8 @@ class BaseKVPoolScheduler(ABC):
                     req_id=req_id,
                     token_len_chunk=0,
                     can_save=True,
-                    block_hashes=list(request[0].block_hashes),
+                    block_hashes=list(hashes),
+                    pool_hash_lookahead=lookahead,
                     num_prompt_tokens=tracker.num_prompt_tokens,
                     completed_token_len=tracker.token_len,
                 )
@@ -910,6 +973,10 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        if self._pool_hasher is not None:
+            for req_id in connector_output.failed_recving or ():
+                if req_id in self._unfinished_requests:
+                    self._async_pool_prefixes.pop(self._unfinished_requests[req_id][0], None)
         if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
             for request_id in self._async_loading_req_ids & connector_output.failed_recving:
                 request_and_blocks = self._unfinished_requests.get(request_id)
@@ -924,6 +991,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
         self._failed_external_load_req_ids.discard(request.request_id)
+        if self._pool_hasher is not None:
+            self._pending_pool_tails.pop(request.request_id, None)
         return super().request_finished_all_groups(request, block_ids)
 
     def has_pending_push_work(self) -> bool:
@@ -971,6 +1040,21 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         """
         coord = self.cache_coordinator
         assert coord is not None
+        if req_meta.pool_hash_lookahead:
+            # Use the checkpoint Core actually handed off. The HBM pool and
+            # the external store can have different lookahead/drop policies.
+            pending = self._pending_pool_tails.setdefault(req_meta.req_id, set())
+            pending.update(
+                put.num_tokens
+                for put in req_meta.boundary_puts or []
+                if put.group_id in coord.mamba_group_ids and put.num_tokens % coord.lcm_block_size
+            )
+            assert req_meta.completed_token_len is not None
+            ready = sorted(pos for pos in pending if pos + req_meta.pool_hash_lookahead <= req_meta.completed_token_len)
+            pending.difference_update(ready)
+            if not pending:
+                self._pending_pool_tails.pop(req_meta.req_id, None)
+            return [put for pos in ready for put in self._non_mamba_puts_at(req_meta, pos)]
         mamba_tails = [
             put.num_tokens
             for put in req_meta.boundary_puts or []
@@ -987,7 +1071,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # Core drops the Mamba checkpoint whenever EAGLE block drop is on,
         # whichever groups carry the eagle flag.
         if vllm_version_is("0.34.0"):
-            boundary = get_mamba_prefill_checkpoint_position(prompt_tokens, hash_block_size, coord.use_eagle)
+            boundary = get_mamba_prefill_checkpoint_position(
+                prompt_tokens, hash_block_size, coord.use_eagle, coord.num_hash_lookahead_tokens
+            )
         else:
             boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)
         # Any other sub-block Mamba hand-off is a shared-prefix junction. Its
@@ -996,6 +1082,14 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # store it.
         if not req_meta.publish_partial_tail and boundary not in mamba_tails:
             return []
+        return self._non_mamba_puts_at(req_meta, boundary)
+
+    def _non_mamba_puts_at(self, req_meta: ReqMeta, boundary: int) -> list[BoundaryPut]:
+        coord = self.cache_coordinator
+        assert coord is not None
+        completed = req_meta.completed_token_len
+        assert completed is not None
+        hash_block_size = coord.hash_block_size
         num_hashes = len(req_meta.block_hashes)
         if boundary == 0 or boundary // hash_block_size > num_hashes:
             return []
@@ -1006,7 +1100,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         for group_id in self.cacheable_group_ids:
             if group_id in coord.mamba_group_ids:
                 continue
-            proof_end = boundary + coord.eagle_proof_margin_by_group.get(group_id, 0)
+            margin = 0 if req_meta.pool_hash_lookahead else coord.eagle_proof_margin_by_group.get(group_id, 0)
+            proof_end = boundary + margin
             if proof_end > completed or proof_end // hash_block_size > num_hashes:
                 continue
             block_size = self.grouped_block_size[group_id]
@@ -1040,6 +1135,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         assert tracker.prefill_end_tokens is not None
         if boundary_tokens > tracker.prefill_end_tokens:
             return False
+        hashes, lookahead = self._transfer_hashes(request)
+        if lookahead and boundary_tokens > len(hashes) * self.hash_block_size:
+            return False
 
         coord = self.cache_coordinator
         assert coord is not None
@@ -1056,7 +1154,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             token_len_chunk=0,
             can_save=True,
             block_ids_by_group=[list(group) for group in block_ids],
-            block_hashes=list(request.block_hashes),
+            block_hashes=list(hashes),
+            pool_hash_lookahead=lookahead,
             num_prompt_tokens=request.num_prompt_tokens,
             completed_token_len=request.num_computed_tokens,
             boundary_puts=mamba_puts,
@@ -1075,25 +1174,36 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if request.request_id in self._failed_external_load_req_ids:
             return None
         num_prompt_tokens = len(request.prompt_token_ids)
-        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
-        if len(self.cacheable_group_ids) != len(self.original_block_size):
-            # Private compressor state is rebuilt from a whole token page.
-            token_len = self._floor_to_cache_transfer_granularity(min(prompt_token_len, max(num_prompt_tokens - 1, 0)))
-        elif self.enable_partial_hash_hits:
-            token_len = prompt_token_len
+        if self.enable_partial_hash_hits:
+            # The coordinator reserves lookahead from the original prompt length.
+            token_len = num_prompt_tokens
         else:
-            token_len = (
-                self._floor_to_cache_transfer_granularity(prompt_token_len)
-                if self._discard_partial_chunks
-                else prompt_token_len
-            )
+            token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
+            if len(self.cacheable_group_ids) != len(self.original_block_size):
+                # Private compressor state is rebuilt from a whole token page.
+                token_len = self._floor_to_cache_transfer_granularity(min(token_len, max(num_prompt_tokens - 1, 0)))
+            elif self._discard_partial_chunks or self.num_hash_lookahead_tokens:
+                token_len = self._floor_to_cache_transfer_granularity(token_len)
         if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
-        return self.client.lookup(
+        ordinary = self.client.lookup(
             token_len,
             request.block_hashes,
             self.kv_cache_group_ids,
             hbm_hit_tokens=num_computed_tokens,
         )
+        if self._pool_hasher is None:
+            return ordinary
+        max_exact = max(0, token_len - self._pool_hasher.lookahead) // self.hash_block_size * self.hash_block_size
+        if ordinary.hit_length >= max_exact or num_computed_tokens >= max_exact:
+            return ordinary
+        exact = self.client.lookup(
+            token_len,
+            self._pool_hasher(request),
+            self.kv_cache_group_ids,
+            hbm_hit_tokens=num_computed_tokens,
+            hash_lookahead=self._pool_hasher.lookahead,
+        )
+        return exact if exact.hit_length > ordinary.hit_length else ordinary

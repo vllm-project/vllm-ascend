@@ -3,19 +3,30 @@
 
 import ctypes
 import importlib
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from weakref import WeakSet
 
 import pytest
 import torch
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.kv_cache_utils import BlockHash, get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.request import Request
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient, LookupKeyServer
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_block_hashes import (
+    PoolBlockHashes,
+    partial_pool_lookahead,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 from vllm_ascend.utils import vllm_version_is
@@ -92,6 +103,41 @@ def test_partial_full_hit_falls_back_to_recoverable_hbm_boundary():
     assert coord.find_partial_hit_tokens(hashes, 28, pool, hbm_hit_tokens=16) == 16
 
 
+@pytest.mark.parametrize(("prompt_len", "expected_hit"), [(30, 28), (29, 16)])
+def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_hit):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=2,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(7)]
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    store = ByteStore()
+    for group in range(2):
+        store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[-1])] = b"checkpoint"
+    worker = bare_worker(coord, db, store)
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler._failed_external_load_req_ids = set()
+    scheduler.enable_partial_hash_hits = True
+    scheduler.num_hash_lookahead_tokens = 2
+    scheduler.cacheable_group_ids = scheduler.kv_cache_group_ids = [0, 1]
+    scheduler.original_block_size = [16, 16]
+    scheduler.cache_transfer_granularity = 16
+    scheduler.client = Mock(closed=False, lookup=worker.lookup_scheduler)
+    request = SimpleNamespace(request_id="replay", prompt_token_ids=list(range(prompt_len)), block_hashes=hashes)
+
+    # The checkpoint at 28 can be reused once the prompt has both proof tokens.
+    result = scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16)
+    assert result is not None and result.hit_length == expected_hit
+
+
 class ByteStore:
     requires_exists_before_put = True
 
@@ -107,16 +153,326 @@ class ByteStore:
         return [True] * len(keys)
 
 
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Core main supplies its own lookahead hashes")
+@pytest.mark.parametrize("lookahead", [1, 3])
+@pytest.mark.parametrize("hbm", [0, 16])
+def test_partial_hit_requires_the_drafters_input_tokens(monkeypatch, lookahead, hbm):
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"fixed seed", raising=False)
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
+        speculative_config=SimpleNamespace(needs_eagle_block_drop=lambda: True),
+        num_prefill_lookahead_tokens=lookahead,
+        num_hash_lookahead_tokens=0,
+    )
+    pool_hashes = PoolBlockHashes(config, 4, partial_pool_lookahead(config, True))
+    core_hasher = get_request_block_hasher(4, sha256)
+    tokens = list(range(32))
+
+    def request(ids):
+        return Request("test", ids, SamplingParams(max_tokens=1), None, block_hasher=core_hasher)
+
+    seed = request(tokens)
+    hashes = pool_hashes(seed)
+    assert hashes != seed.block_hashes[: len(hashes)]
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        [16, 16],
+        ["default", "default"],
+        True,
+        enable_partial_hash_hits=True,
+    )
+    # One full page and one interior checkpoint. Both physical groups must
+    # supply the exact-key data before the worker can recover the joint hit.
+    store = coordinator.ExternalCachedBlockPool(4, {(g, hashes[i]) for g in range(2) for i in (3, 5)})
+    for shared in range(24, 24 + lookahead + 1):
+        sibling = request(tokens[:shared] + [99] * (len(tokens) - shared))
+        assert sibling.block_hashes[5] == seed.block_hashes[5]
+        expected = 24 if shared == 24 + lookahead else 16
+        assert (
+            coord.find_partial_hit_tokens(
+                pool_hashes(sibling), len(tokens), store, hbm_hit_tokens=hbm, hash_lookahead=lookahead
+            )
+            == expected
+        )
+    assert coord.find_partial_hit_tokens(seed.block_hashes, len(tokens), store, hbm_hit_tokens=0) == 0
+    # A plain local hit up to 16 does not establish the external draft KV
+    # when the sibling changes inside that boundary's lookahead.
+    fork = request(tokens[:16] + [99] * 16)
+    assert (
+        coord.find_partial_hit_tokens(pool_hashes(fork), 32, store, hbm_hit_tokens=hbm, hash_lookahead=lookahead) <= hbm
+    )
+
+    # An appended committed token completes exactly one more hash. Earlier
+    # metadata retains the chain of Core hashes used for HBM and cache salts.
+    growing = request(tokens[: 24 + lookahead - 1])
+    before = pool_hashes(growing).copy()
+    growing.append_output_token_ids(tokens[24 + lookahead - 1])
+    assert pool_hashes(growing) == [*before, hashes[5]]
+    assert growing.block_hashes[5] == seed.block_hashes[5]
+
+
+def test_plain_hbm_writer_cannot_publish_an_exact_tail():
+    class Owner:
+        request_id = "req"
+        block_hashes = [b"plain"]
+
+    request = Owner()
+    sched = object.__new__(KVPoolScheduler)
+    sched._pool_hasher = Mock(lookahead=3, return_value=[b"exact"])
+    sched._fresh_pool_writers = WeakSet()
+    sched._async_pool_prefixes = {}
+    sched._pending_pool_tails = {}
+    sched._set_pool_writer(request, 0, None)
+    assert sched._transfer_hashes(request) == ([b"exact"], 3)
+    sched._set_pool_writer(request, 12, None)
+    assert sched._transfer_hashes(request) == ([b"plain"], 0)
+    load = metadata.LoadSpec(0, 12, can_load=True, pool_hash_lookahead=3)
+    assert sched._transfer_hashes(request, load) == ([b"exact"], 3)
+    sched._set_pool_writer(request, 12, load)
+    assert sched._transfer_hashes(request) == ([b"exact"], 3)
+    load.pool_hash_lookahead = 0
+    sched._set_pool_writer(request, 12, load)
+    assert sched._transfer_hashes(request) == ([b"plain"], 0)
+    sched._async_pool_prefixes[request] = 12
+    sched._set_pool_writer(request, 12, None)
+    assert sched._transfer_hashes(request) == ([b"exact"], 3)
+    sched._set_pool_writer(request, 12, None)
+    assert sched._transfer_hashes(request) == ([b"plain"], 0)
+
+
+def test_checkpoint_handoff_waits_for_completed_draft_input():
+    sched = object.__new__(KVPoolScheduler)
+    sched._pool_hasher = SimpleNamespace(lookahead=3)
+    sched._pending_pool_tails = {}
+    sched.cache_coordinator = SimpleNamespace(
+        mamba_group_ids={1}, hash_block_size=4, lcm_block_size=16, eagle_proof_margin_by_group={}
+    )
+    sched.grouped_block_size = [16, 16]
+    sched.cacheable_group_ids = [0, 1]
+    req = metadata.ReqMeta(
+        "r",
+        completed_token_len=24,
+        num_prompt_tokens=32,
+        pool_hash_lookahead=3,
+        boundary_puts=[metadata.BoundaryPut(1, 7, 24)],
+        block_ids_by_group=[[1, 2], [3, 4]],
+        block_hashes=[bytes([i]) for i in range(8)],
+    )
+    assert sched._partial_tail_non_mamba_puts(req) == []
+    req.boundary_puts = []
+    req.completed_token_len = 26
+    assert sched._partial_tail_non_mamba_puts(req) == []
+    req.completed_token_len = 27
+    assert sched._partial_tail_non_mamba_puts(req) == [metadata.BoundaryPut(0, 2, 24)]
+    assert sched._partial_tail_non_mamba_puts(req) == []
+
+
+def test_known_prompt_hash_does_not_advance_the_normal_save_past_computed_kv():
+    hashes = [bytes([i]) for i in range(8)]
+    tracker = metadata.RequestTracker("r", 16, allocated_block_ids=[1, 2], num_prompt_tokens=16)
+    meta = metadata.ReqMeta.from_request_tracker(
+        tracker,
+        16,
+        block_hashes=hashes,
+        hash_block_size=4,
+        enable_partial_hash_hits=True,
+        pool_hash_lookahead=3,
+    )
+    assert meta.can_save
+    assert meta.save_end_token == tracker.num_saved_tokens == 0
+    assert meta.block_hashes == hashes  # The independently handed-off Mamba state still has its key.
+
+
+def test_exact_get_and_unproved_local_writer_keep_separate_keys():
+    class Owner:
+        request_id = "r"
+        block_hashes = [b"plain"] * 4
+
+    request = Owner()
+    sched = object.__new__(KVPoolScheduler)
+    sched._pool_hasher = Mock(lookahead=1, return_value=[b"exact"] * 4)
+    sched._fresh_pool_writers = WeakSet()
+    sched.cache_coordinator = SimpleNamespace(mamba_group_ids={1})
+    sched.can_put = True
+    tracker = metadata.RequestTracker("r", 16, allocated_block_ids=[1, 2], num_prompt_tokens=16)
+    load = metadata.LoadSpec(4, 12, can_load=True, pool_hash_lookahead=1)
+    hashes, lookahead = sched._transfer_hashes(request, load)
+    get = metadata.ReqMeta.from_request_tracker(
+        tracker,
+        16,
+        load_spec=load,
+        block_hashes=hashes,
+        hash_block_size=4,
+        enable_partial_hash_hits=True,
+        pool_hash_lookahead=lookahead,
+    )
+    assert not get.can_save and get.block_hashes == [b"exact"] * 4
+    meta = metadata.AscendConnectorMetadata(preempted_req_ids=set())
+    meta.add_request(get)
+    sched._request_trackers = {"r": tracker}
+    sched._unfinished_requests = {"r": (request, ([], []))}
+    sched._handle_boundary_state_offloads({"r": [(1, 3, 12)]}, meta)
+    assert len(meta.requests) == 2
+    put = meta.requests[1]
+    assert put.can_save and put.pool_hash_lookahead == 0 and put.block_hashes == request.block_hashes
+
+
+def test_exact_lookup_requires_compatible_partial_coordinator():
+    worker = object.__new__(KVPoolWorker)
+    worker.cache_coordinator = None
+    worker.max_model_len = 32
+    worker._build_lookup_keys = Mock()
+    assert worker.lookup_scheduler(32, [BlockHash(b"hash")], [0], hash_lookahead=1).hit_length == 0
+    worker._build_lookup_keys.assert_not_called()
+
+
 def bare_worker(coord, db, store):
     worker = object.__new__(KVPoolWorker)
     worker.cache_coordinator, worker.token_database, worker.m_store = coord, db, store
     worker.num_kv_cache_groups, worker.hash_block_size = 2, 4
+    worker.max_model_len = 32
     worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key]
     return worker
 
 
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Core main always supplies the native lookahead hashes")
+def test_warm_extension_requires_all_external_pages_or_a_conservative_mixed_hit():
+    coord = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, [16, 16], ["default", "default"], use_eagle=True, enable_partial_hash_hits=True
+    )
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(8)]
+    store = ByteStore()
+    worker = bare_worker(coord, db, store)
+    worker._pool_lookahead = 1
+    worker._group_pp_ranks = None
+    worker.pp_size = worker.dcp_size = 1
+    worker.get_group_tp_size = lambda group: 2
+    del worker._expand_lookup_key_variants  # Use the real rank-key expansion.
+
+    def keys(group, end):
+        key = db._get_key_prefix(group) + hashes[end // 4 - 1].hex()
+        replicas = worker._expand_lookup_keys_by_rank([key], group)
+        assert len(set(replicas)) == 2
+        return replicas
+
+    def lookup():
+        return worker._lookup_with_coordinator(32, hashes, [0, 1], True, hbm_hit_tokens=16, hash_lookahead=1)
+
+    ancestor = keys(0, 16)
+    tail = keys(0, 24) + keys(1, 24)
+    store.values = dict.fromkeys(ancestor + tail)
+    result = lookup()
+    assert result.hit_length == 24
+    assert result.tail_key_boundaries == ((0, 24), (1, 24))
+    for missing in [ancestor[1], tail[-1]]:
+        store.values = dict.fromkeys(ancestor + tail)
+        del store.values[missing]
+        assert lookup().hit_length <= 16
+    store.values = dict.fromkeys(tail)
+    assert lookup().hit_length <= 16
+    # With the additional attention block verified, the original mixed path
+    # can still extend HBM even after the external ancestor was evicted.
+    store.values.update(dict.fromkeys(keys(0, 28)))
+    assert lookup().hit_length == 24
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Core main always supplies the native lookahead hashes")
+def test_cold_partial_lookup_selects_one_complete_hash_chain(request, monkeypatch):
+    size = 4
+    lookahead = 2
+    init_none_hash(sha256)
+    tokens = list(range(32))
+    prompt = Request(
+        "request", tokens, SamplingParams(max_tokens=1), None, block_hasher=get_request_block_hasher(size, sha256)
+    )
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler._failed_external_load_req_ids = set()
+    scheduler._pool_hasher = PoolBlockHashes(
+        SimpleNamespace(cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256")), size, lookahead
+    )
+    scheduler.enable_partial_hash_hits = True
+    scheduler.hash_block_size = size
+    scheduler.cacheable_group_ids = scheduler.kv_cache_group_ids = [0, 1]
+    scheduler.original_block_size = [16, 16]
+    scheduler.cache_transfer_granularity = 16
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        size,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+    )
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, gid) for gid in range(2)], [16, 16], None, hash_block_size=size
+    )
+    store = ByteStore()
+    worker = bare_worker(coord, db, store)
+    worker._pool_lookahead = lookahead
+    worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key + "/0", key + "/1"]
+    ipc = TemporaryDirectory()
+    request.addfinalizer(ipc.cleanup)
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", ipc.name)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
+    )
+    server = LookupKeyServer(worker, config)
+    request.addfinalizer(server.close)
+    scheduler.client = LookupKeyClient(config)
+    request.addfinalizer(scheduler.client.close)
+    exact = scheduler._pool_hasher(prompt)
+    # Previously stored pages prove 16 using the legacy next-block check.
+    for gid in range(2):
+        for length in (4, 8, 12, 16, 20):
+            key = db._get_key_prefix(gid) + metadata.block_hash_to_str(prompt.block_hashes[length // size - 1])
+            for rank in ("/0", "/1"):
+                store.values[key + rank] = b"legacy"
+    legacy = scheduler._lookup_external_hit_tokens(prompt, 0)
+    assert legacy.hit_length == 16 and legacy.pool_hash_lookahead == 0
+
+    # The exact producer published the first page and the checkpoint at 24.
+    for gid in range(2):
+        for length in (16, 24):
+            key = db._get_key_prefix(gid) + metadata.block_hash_to_str(exact[length // size - 1])
+            for rank in ("/0", "/1"):
+                store.values[key + rank] = b"qualified"
+    qualified = scheduler._lookup_external_hit_tokens(prompt, 0)
+    assert qualified.hit_length == 24 and qualified.pool_hash_lookahead == lookahead
+    assert qualified.tail_key_boundaries == ((0, 24), (1, 24))
+    assert scheduler._lookup_external_hit_tokens(prompt, 16) == qualified
+    # Move only the attention payload to a later hash in the same physical
+    # page. Each GET must use the selected group's proven key.
+    for rank in ("/0", "/1"):
+        prefix = db._get_key_prefix(0)
+        old = prefix + metadata.block_hash_to_str(exact[24 // size - 1]) + rank
+        new = prefix + metadata.block_hash_to_str(exact[28 // size - 1]) + rank
+        store.values[new] = store.values.pop(old)
+    mixed = scheduler._lookup_external_hit_tokens(prompt, 16)
+    assert mixed.hit_length == 24 and mixed.pool_hash_lookahead == lookahead
+    assert mixed.tail_key_boundaries == ((0, 28), (1, 24))
+    db.cache_coordinator = coord
+    for group, end in mixed.tail_key_boundaries:
+        [(start, stop, key, digest, block)] = db.process_token_key_strings_with_block_ids(
+            mixed.hit_length, exact, [10, 11], mask_num=16, kv_cache_group_id=group, tail_key_boundary=end
+        )
+        assert (start, stop, digest, block) == (16, 32, exact[end // size - 1], 11)
+        assert all(store.values[key + rank] == b"qualified" for rank in ("/0", "/1"))
+    # A missing recurrent state on one rank must fall back to the legacy hit.
+    missing_key = db._get_key_prefix(1) + metadata.block_hash_to_str(exact[24 // size - 1])
+    del store.values[missing_key + "/1"]
+    assert scheduler._lookup_external_hit_tokens(prompt, 0) == legacy
+
+
 @pytest.mark.parametrize("store_job_id", [None, 99])
 def test_boundary_save_lookup_and_physical_page_replay(store_job_id):
+    lookahead = 2
     coord = coordinator.AscendStoreCoordinator(
         groups(),
         16,
@@ -124,6 +480,7 @@ def test_boundary_save_lookup_and_physical_page_replay(store_job_id):
         group_block_sizes=[16, 16],
         group_cache_families=["default", "default"],
         enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=lookahead,
     )
     rng = torch.Generator().manual_seed(42)
     sources = [torch.randn(4, 16, 1, generator=rng), torch.randn(4, 2, generator=rng)]
@@ -138,7 +495,20 @@ def test_boundary_save_lookup_and_physical_page_replay(store_job_id):
     )
     store = ByteStore()
     send = KVCacheStoreSendingThread(store, db, [16, 16], tp_rank=0)
-    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(5)]
+    init_none_hash(sha256)
+    block_hasher = get_request_block_hasher(4, sha256, lookahead)
+
+    def hash_prompt(tokens):
+        return Request(
+            request_id="hash-test",
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=block_hasher,
+        ).block_hashes
+
+    tokens = list(range(16))
+    hashes = hash_prompt(tokens)
     req = metadata.ReqMeta(
         "seed",
         token_len_chunk=0,
@@ -162,11 +532,18 @@ def test_boundary_save_lookup_and_physical_page_replay(store_job_id):
     tracker.complete(completed, pool)
     pool.free_blocks.assert_called_once_with([3, 1])
     assert not tracker.has_pending_work()
-    result = bare_worker(coord, db, store)._lookup_with_coordinator(13, hashes, [0, 1], True)
+    worker = bare_worker(coord, db, store)
+    # Only the checkpoint at 8 has been published. Its hash covers the two
+    # drafter input tokens at offsets 8 and 9, even on a cold worker.
+    for fork, expected in ((8, 0), (9, 0), (10, 8)):
+        sibling = tokens.copy()
+        sibling[fork] += 100
+        assert worker.lookup(len(sibling), hash_prompt(sibling), [0, 1]) == expected
+    result = worker._lookup_with_coordinator(len(tokens), hashes, [0, 1], True)
     assert result.hit_length == 8
     assert result.tail_key_boundaries == ((0, 8), (1, 8))
     # The worker's token-count API remains an int, even in hash mode.
-    assert bare_worker(coord, db, store).lookup(13, hashes, [0, 1]) == 8
+    assert worker.lookup(len(tokens), hashes, [0, 1]) == 8
     # Attention is a whole physical page, and Mamba is an entire checkpoint,
     # even though the recoverable hash boundary is inside that page.
     output = 0
@@ -214,7 +591,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=7,
+        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 7,
         eagle_proof_margin_by_group={0: 4} if vllm_version_is("0.34.0") else {},
     )
     scheduler.grouped_block_size = [4, 16]
@@ -244,7 +621,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=5,
+        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 5,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -270,7 +647,7 @@ def finishing_tail():
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=vllm_version_is("0.34.0"),
+        use_eagle=False,
         num_hash_lookahead_tokens=5,
         eagle_proof_margin_by_group={},
     )
