@@ -57,7 +57,13 @@ from vllm_ascend.utils import vllm_version_is
     ("multistream_overlap", "static_kernel", "expected"),
     [(True, False, True), (False, False, False), (True, True, False)],
 )
-def test_latent_moe_uses_existing_shared_multistream_setting(monkeypatch, multistream_overlap, static_kernel, expected):
+@pytest.mark.parametrize(
+    "parallel_mode",
+    [SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL],
+)
+def test_latent_moe_uses_existing_shared_multistream_setting(
+    monkeypatch, multistream_overlap, static_kernel, expected, parallel_mode
+):
     class SplitProjection(nn.Module):
         def prepare_moe_overlap_input(self, hidden_states):
             return hidden_states
@@ -70,7 +76,7 @@ def test_latent_moe_uses_existing_shared_multistream_setting(monkeypatch, multis
     runner.routed_experts = SimpleNamespace(enable_npugraph_ex_static_kernel=static_kernel)
     runner.ascend_shared_experts = SimpleNamespace(
         multistream_overlap=multistream_overlap,
-        parallel_mode=lambda: SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+        parallel_mode=lambda: parallel_mode,
     )
     monkeypatch.setattr(
         fused_moe_module, "get_ascend_config", lambda: pytest.fail("The schedule should use existing runner state")
@@ -116,7 +122,8 @@ def test_latent_moe_topk_stream_waits_for_down_quant(monkeypatch, has_capture_ca
 
 
 @pytest.mark.parametrize("separate_communicators", [False, True])
-def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communicators):
+@pytest.mark.parametrize("local_tp", [False, True])
+def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communicators, local_tp):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
     order = MagicMock()
@@ -124,11 +131,15 @@ def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communic
     latent, shared = torch.empty(3, 4), torch.empty(24, 8)
     projection = SimpleNamespace(prepare_moe_overlap_input=order.quant, apply_projection=order.project)
     runner.routed_input_transform = projection
-    runner.ascend_shared_experts = SimpleNamespace(prepare_input_async=order.gather, forward=order.shared)
+    tp_group = SimpleNamespace(world_size=1 if local_tp else 8, device_group=object())
+    finegrained_tp_group = SimpleNamespace(world_size=8, device_group=object()) if local_tp else None
+    shared_tp_group = finegrained_tp_group or tp_group
+    runner.ascend_shared_experts = SimpleNamespace(
+        prepare_input_async=order.gather, forward=order.shared, finegrained_tp_group=finegrained_tp_group
+    )
     runner.routed_experts = SimpleNamespace(forward_impl=order.route)
-    tp_group = SimpleNamespace(world_size=8, device_group=object())
-    mc2_group = SimpleNamespace(device_group=object() if separate_communicators else tp_group.device_group)
-    runner.moe_config = SimpleNamespace(tp_group=tp_group, mc2_group=mc2_group)
+    mc2_group = SimpleNamespace(device_group=object() if separate_communicators else shared_tp_group.device_group)
+    runner.moe_config = SimpleNamespace(tp_group=tp_group, mc2_group=mc2_group, is_sequence_parallel=not local_tp)
     runner._maybe_pad_hidden_states = lambda _shared, routed: (routed, None, None)
     input_ready, ag_done, quant_done, topk_done, dispatch, final = (object() for _ in range(6))
     milestones = RoutedMoEMilestones(topk_done=topk_done, routed_dispatch_start=dispatch)
@@ -140,7 +151,9 @@ def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communic
     order.shared.return_value = x
     monkeypatch.setattr(torch.npu, "current_stream", lambda: order.main)
     monkeypatch.setattr(
-        fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.MC2, padded_num_tokens=24)
+        fused_moe_module,
+        "_EXTRA_CTX",
+        SimpleNamespace(moe_comm_type=MoECommType.MC2, padded_num_tokens=x.shape[0] * tp_group.world_size),
     )
 
     assert runner._try_forward_latent_moe_overlap(x, logits, None) == (x, latent)
@@ -165,14 +178,26 @@ def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communic
     assert milestones.routed_finalize_done is (None if separate_communicators else final)
 
 
-@pytest.mark.parametrize(("comm_type", "padded_rows"), [(MoECommType.ALLTOALL, 24), (MoECommType.MC2, 32)])
-def test_latent_moe_uses_standard_schedule_when_prepare_changes_rows(monkeypatch, comm_type, padded_rows):
+@pytest.mark.parametrize(
+    ("comm_type", "padded_rows", "tp_size", "is_sequence_parallel"),
+    [
+        (MoECommType.ALLTOALL, 24, 8, True),
+        (MoECommType.MC2, 32, 8, True),
+        (MoECommType.MC2, 4, 1, False),
+        (MoECommType.MC2, 24, 8, False),
+    ],
+)
+def test_latent_moe_uses_standard_schedule_when_prepare_changes_rows(
+    monkeypatch, comm_type, padded_rows, tp_size, is_sequence_parallel
+):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
     runner.routed_input_transform = MagicMock()
     runner.ascend_shared_experts = MagicMock()
     runner.routed_experts = SimpleNamespace()
-    runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8))
+    runner.moe_config = SimpleNamespace(
+        tp_group=SimpleNamespace(world_size=tp_size), is_sequence_parallel=is_sequence_parallel
+    )
     monkeypatch.setattr(
         fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm_type, padded_num_tokens=padded_rows)
     )
@@ -187,7 +212,7 @@ def test_latent_moe_fallback_does_not_submit_a_second_tp_gather(monkeypatch):
     runner.routed_input_transform = SimpleNamespace(prepare_moe_overlap_input=MagicMock(return_value=None))
     runner.ascend_shared_experts = MagicMock()
     runner.routed_experts = SimpleNamespace()
-    runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8))
+    runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8), is_sequence_parallel=True)
     main = MagicMock()
     monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
     monkeypatch.setattr(
@@ -202,12 +227,16 @@ def test_latent_moe_fallback_does_not_submit_a_second_tp_gather(monkeypatch):
 
 
 @pytest.mark.parametrize("early", [False, True])
-def test_latent_moe_shared_reduce_scatter_keeps_padding_and_result(monkeypatch, early):
+@pytest.mark.parametrize("local_tp", [False, True])
+def test_latent_moe_shared_reduce_scatter_keeps_padding_and_result(monkeypatch, early, local_tp):
     executor = AscendSharedExperts.__new__(AscendSharedExperts)
     executor.multistream_overlap = True
-    executor.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8))
-    executor.parallel_mode = lambda: SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
-    states = torch.arange(42, dtype=torch.float32).view(21, 2)
+    executor.moe_config = SimpleNamespace(
+        tp_group=SimpleNamespace(world_size=1 if local_tp else 8), is_sequence_parallel=not local_tp
+    )
+    executor.weights_replicated = False
+    num_rows = 24 if local_tp else 21
+    states = torch.arange(num_rows * 2, dtype=torch.float32).view(num_rows, 2)
     order = MagicMock()
     executor._finish_shared_mlp = order.down
     order.down.return_value = states
@@ -219,13 +248,18 @@ def test_latent_moe_shared_reduce_scatter_keeps_padding_and_result(monkeypatch, 
     def reduce_scatter(x, *, dim):
         order.reduce_scatter()
         assert dim == 0 and x.shape == (24, 2)
-        torch.testing.assert_close(x[:21], states)
-        assert x[21:].count_nonzero().item() == 0
-        return x[:3]
+        torch.testing.assert_close(x[:num_rows], states)
+        assert x[num_rows:].count_nonzero().item() == 0
+        return x[3:6]
 
     monkeypatch.setattr(shared_experts_module, "npu_stream_switch", lambda *_args, **_kwargs: nullcontext())
     monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: None)
-    monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
+    if local_tp:
+        executor.finegrained_tp_group = SimpleNamespace(world_size=8, reduce_scatter=reduce_scatter)
+        global_reduce_scatter = MagicMock(side_effect=AssertionError("Expected shared-expert local TP"))
+    else:
+        global_reduce_scatter = reduce_scatter
+    monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", global_reduce_scatter)
 
     result = executor.forward(
         PreparedSharedExpertInput(states, is_gathered=True),
@@ -235,7 +269,7 @@ def test_latent_moe_shared_reduce_scatter_keeps_padding_and_result(monkeypatch, 
         early_reduce_scatter=early,
     )
 
-    torch.testing.assert_close(result, states[:3])
+    torch.testing.assert_close(result, states[3:6])
     expected = [call.down(submitted, milestones)]
     if not early:
         expected.append(call.wait(finalize, "routed_finalize_done"))

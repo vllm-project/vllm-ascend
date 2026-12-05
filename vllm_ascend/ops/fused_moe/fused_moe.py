@@ -376,11 +376,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         projection = getattr(self, "routed_input_transform", None)
         if getattr(type(projection), "prepare_moe_overlap_input", None) is None:
             return False
-        shared = self.ascend_shared_experts
         return (
-            shared is not None
-            and shared.multistream_overlap
-            and shared.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+            self._can_overlap_sp_shared_with(projection)
             and not self.routed_experts.enable_npugraph_ex_static_kernel
             and self.routed_output_transform is not None
             and not self.is_internal_router
@@ -705,16 +702,20 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         projection = self.routed_input_transform
         shared_experts = self.ascend_shared_experts
         assert projection is not None and shared_experts is not None
-        # SP MC2 finalize is local. Its prepare leaves logits untouched when
-        # no additional per-rank token padding is needed.
+        tp_group = self.moe_config.tp_group
+        tp_size = tp_group.world_size
+        # Early TopK requires MC2 prepare to preserve the router-logit rows.
+        # SP inputs are already sharded. With shared-expert local TP, routed
+        # inputs keep global TP=1 and do not use the local TP group for padding.
         if (
             _EXTRA_CTX.moe_comm_type is not MoECommType.MC2
             or input_ids is not None
             or getattr(self.routed_experts, "_ascend_moe_lora_context", None) is not None
+            or (tp_size > 1 and not self.moe_config.is_sequence_parallel)
             or hidden_states.ndim != 2
             or not hidden_states.shape[0]
             or router_logits.shape[0] != hidden_states.shape[0]
-            or (_EXTRA_CTX.padded_num_tokens or 0) // self.moe_config.tp_group.world_size != hidden_states.shape[0]
+            or (_EXTRA_CTX.padded_num_tokens or 0) // tp_size != hidden_states.shape[0]
         ):
             return None
 
@@ -741,7 +742,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         assert milestones.topk_done is not None and milestones.routed_dispatch_start is not None
         milestones.shared_input_ready = milestones.topk_done
         milestones.router_output_ready = milestones.routed_dispatch_start
-        early_rs = self.moe_config.tp_group.device_group is not self.moe_config.mc2_group.device_group
+        shared_tp_group = shared_experts.finegrained_tp_group or tp_group
+        early_rs = shared_tp_group.device_group is not self.moe_config.mc2_group.device_group
         if not early_rs:
             milestones.routed_finalize_done = main.record_event()
         shared_out = shared_experts.forward(
