@@ -2,20 +2,20 @@
 
 ## Description
 
-- **Function**: Three Triton kernel types adapt GLM-5.3-Flash metadata, cache writes and token indices to CANN `KeyPool`/`PoolKeyIndexer`. The entry points are in `vllm_ascend/ops/triton/glm5_next_cann_keypool.py`.
+- **Function**: Provides metadata, cache updates and index packing for the GLM-5.3-Flash pooled indexer. `Glm5NextKPoolIndexerBackend` in [indexer_kpool.py](../../../attention/indexer_kpool.py) calls the wrappers. The fused update shares one key/gate projection between pooling and the rollback cache.
 - **Formula**: With pool size `P`, logical block size `L`, position `p` and raw slot `s`, a completed pool has `(p + 1) % P == 0` and compressed slot `(s // L) * (L // P) + (s % L) // P`. A negative slot remains invalid. The visible tail starts at `a = ((p + 1) // P) * P` and contains `[a, ..., p]`, appended after `min(a, topk)` history columns.
 - **FP8 extension**: With an FP8 cache, each pool stores E4M3FN (`float8_e4m3fn`) keys with `scale=max(abs(pooled))/448` (or 1 for a zero vector), and stores one FP32 descale per pool.
 - **INT8 extension**: The backend quantizes each completed pooled key with an FP16 per-vector scale. The cache-write kernel stores INT8 keys and scales in the same transferable page. INT8 selection calls CANN `PoolKeyIndexer` with `quant_mode=2`.
 - **Algorithm flow**:
     1. `_build_keypool_metadata_kernel` has two modes, exposed by `build_keypool_metadata` and `build_tail_inputs`. They build compressed request boundaries/slots and raw-tail read/write addresses once per metadata build. The resulting buffers are reused across layers. Completed pools retain their compact output row even when their cache slot is evicted.
-    2. After CANN `KeyPool` has consumed the old tail, `_write_keypool_caches_kernel` writes the raw FP32 tail and completed pooled keys in one launch. FP8 keys are quantized in the kernel; INT8 keys and FP16 scales are prepared by the backend. Non-MTP reads updated CANN state; MTP writes retained projected key/gate rows so rejected candidates can be overwritten after logical rollback.
+    2. For eligible BF16 decode on A2, A3, and A5 and FP8 decode on Ascend 950, the backend projects keys and gates together and calls `fused_keypool_and_write_caches`. Triton normalizes the new keys, pools them with the historical tail using APE-adjusted gate weights, and writes the pooled and raw tail caches. The CANN path calls `write_keypool_caches` after native KeyPool consumes the historical tail. Non-MTP reads the updated CANN state. MTP retains projected key/gate rows so rejected candidates can be overwritten after logical rollback.
     3. BF16 and FP8 use the shared `pool_key_indexer_nonempty` adapter to append one sentinel request and clamp empty pooled histories before CANN selection. The GLM backend quantizes FP8 queries after padding. INT8 calls the CANN operator directly and requires a build that supports empty completed-pool history.
     4. `_pack_indices_kernel` preserves the selected history, appends the causal tail and clears padded rows/alignment columns in one launch. It can write directly into the SFA output buffer.
-- **Supported modes**: Eager execution and fixed-shape NPU graph capture/replay.
+- **Supported modes**: Inference in eager execution or fixed-shape NPU graph capture and replay. The backend enables eligible BF16 fusion on A2, A3, and A5. FP8 fusion is available on Ascend 950. A3 INT8 cache writes use CANN.
 
 ## Parameters
 
-`R` is the padded request count, `T` the padded token count, `A` the actual token count, `D` the head dimension, `C` the tail ring capacity, `B` the compressed kernel block size and `W = retained_width or P`. Model values are `D=128`, `P=4` and `topk=2048`. All tensors are on the same NPU; scalar attributes are Python integers.
+`R` is the padded request count, `T` the padded token count, `A` the actual token count, `D` the head dimension, `C` the tail ring capacity, `B` the compressed kernel block size and `W = retained_width or P`. Model values are `D=128`, `P=4` and `topk=2048`. All tensors are on the same NPU. Shape and stride scalars are Python integers, and normalization epsilon is a Python float.
 
 ### build_keypool_metadata
 
@@ -64,6 +64,40 @@
 | `state` | Input | Updated CANN state, `[1+2R,P,2D]`; read only for non-MTP | FP32 | Contiguous ND |
 | Return value | Output | N/A; returns `None` and mutates `tail`/`cache` and, for quantized modes, `scale_cache` | N/A | N/A |
 
+### fused_keypool_and_write_caches
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `token_kv` | Input | Current projections `[T,2D]` with K followed by gate | BF16 in GLM-5.3-Flash | Contiguous ND |
+| `tail` | Input/output | Page-backed K/gate ring `[Ntail,C,2D]` | FP32 | Contiguous rows, optional page padding |
+| `cache` | Input/output | Completed keys in `[Ncache,B,1,D]` | BF16 or FP8 E4M3FN | Contiguous rows, optional page padding |
+| `scales` | Optional output | One descale per completed FP8 pool, with shape `[Ncache,B,1]`, `[Ncache,B,1,1]` or `[Ncache,B]`. Pass `None` for BF16. | FP32 or `None` | Contiguous rows, optional page padding |
+| `metadata` | Input | `query_start_loc[R+1]`, `start_pos[R]`, and `slot_mapping[T]` for compressed destinations | int32 boundaries and positions, int64 slots | ND, vector strides supported |
+| `tail_metadata` | Input | `cann_inputs` from `build_tail_inputs` | Object | N/A |
+| `weight`, `bias` | Input | LayerNorm affine vectors `[D]` | FP32 | Contiguous ND |
+| `ape` | Input | Gate position bias `[P,D]` | FP32 | Contiguous ND |
+| `eps` | Attribute | LayerNorm epsilon | float | Scalar |
+| `max_query` | Attribute | Graph-safe query bound per request | int | Scalar |
+| Return value | Output | `None`. Writes valid destinations in place. | N/A | N/A |
+
+For each completed pool, apply LayerNorm to current K rows and read the already normalized historical K rows from the tail. For each channel `d`, compute `a[i,d] = softmax_i(gate[i,d] + ape[i,d])` across the `P` rows. Round the weights to the projection dtype and store `sum_i(K[i,d] * a[i,d])`, rounded to that dtype before any FP8 quantization. Tail writes keep normalized K and the projected gate in FP32 storage. Ordinary decode writes current rows in the unfinished pool. Speculative decode writes the retained query rows. Invalid destinations and untouched rows keep their previous contents.
+
+#### JIT specialization
+
+The wrapper uses a two-dimensional grid over requests and work items within each request. Each item writes a tail row or a completed pool. The maximum pool count is `ceil(max_query / P)`, accounting for up to `P - 1` history rows before the query.
+
+| Inputs | JIT treatment | Reason |
+| --- | --- | --- |
+| Request count, maximum pool count | Grid only | Select the number of independent work items |
+| Token count, tail width, page extents and strides | Runtime, `do_not_specialize` | Bounds and addresses change with graph buckets and cache allocation |
+| `HEAD_DIM`, `POOL_RATIO`, `BLOCK_CHANNELS`, `BLOCK_POOL_ROWS` | Compile time | Row layout, masks and power-of-two reduction tiles |
+| `SPECULATIVE`, `FP8` | Compile time | Select branches with optional retained-index and scale pointers |
+| Tensor dtype or pointer alignment class | Triton default | Select the applicable pointer signature and alignment attributes |
+
+Changing tensor contents or grid extent alone can reuse the same kernel. Changing the projection or cache dtype, optional pointer mode, tile, pointer alignment class, backend target or compiler options can select another variant. Use the runtime wrapper to measure the variants that need warmup.
+
+The wrapper sets `enable_fp_fusion=False` to retain the LayerNorm and pooling rounding behavior. Explicit warmup registration is N/A for this implementation.
+
 ### pack_keypool_indices
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -79,10 +113,11 @@
 
 - Inference only. `P>1`, `D>0`, `L%P==0`, `0<=A<=source<=T`, and input storage must cover every actual token. FP8 cache writes require matching FP32 scale storage and supported Ascend 950 hardware. The FP8 LI path does not support `OffloadingConnector` or `PreemptOffloadConnector`, including through `MultiConnector`.
 - The indexer and FP32 tail share padded pages. FP8 reduces allocated cache memory only when the final shared page becomes smaller; a tail-dominated page can have the same physical size for BF16 and FP8 keys.
-- BF16 remains the default. INT8 requires Ascend A3, matching managed FP16 scale storage, and a CANN `PoolKeyIndexer` build that accepts an empty completed-pool history without a dummy request.
+- BF16 is the default and supports eligible fused decode on A2, A3, and A5. INT8 uses the native KeyPool path on Ascend A3 and requires matching managed FP16 scale storage and a CANN `PoolKeyIndexer` build that accepts an empty completed-pool history without a dummy request.
 - Queries are contiguous within each request and packed in request order. Normalize a negative query boundary to `A`, clamp boundaries to `A`, then require nondecreasing boundaries beginning at 0 and ending at `A`. Raw sequence lengths must cover the request's query length; actual positions are nonnegative and consistent with those lengths.
 - Tail blocks are request-local. Use `C=P` for non-MTP and `C=P+num_speculative_tokens` for speculative decoding; `0<retained_width<=C` when MTP is enabled. `page_rows>=C` and `page_rows*2D==tail.stride(0)` preserve shared page padding.
-- `tail` rows, `cache` tokens and vector columns must be contiguous. Only tail page, compressed block and pooled-vector row strides may include padding. `cache` has exactly one KV head. Metadata output buffers must not overlap unrelated tensors.
+- The fused backend accepts a graph-safe query bound of up to 16 rows per request, 80 requests and 1,280 padded projection rows. The metadata builder derives the bound from the ring capacity as `C - P + 1` and checks that the query fits. Historical read and current write slots must be disjoint. INT8, batch-invariant mode and weight offload use the CANN path.
+- Both cache writers require contiguous tail rows, pooled cache rows and vector columns, and scale rows within a page. Tail and compressed page strides may include padding. `cache` has exactly one KV head. Metadata output buffers must not overlap unrelated tensors.
 - INT8 `scale_cache` must have shape `cache.shape[:-1]`, and `pooled_scales` must have one value per pooled row. Both must be supplied together; the FP16 scales use the managed cache page stride, so a P/D cache transfer carries keys and scales together. The kernel copies already quantized values and does not compute scales.
 - Invalid tail/pooled destinations are skipped. Valid destinations must be unique within their respective write set; duplicate destinations can race. CANN state and projections must be ready before cache writes. Reads of historical tail rows must finish before any overwrite.
 - Packing requires `R>0` for a nonempty launch, `I>=topk`, output capacity at least `T`, and `O>=topk+P-1`. In-place packing also requires `I>=topk+P-1`. Do not use partially overlapping input/output views. Raw positions and cache addresses use int64; final SFA token indices must fit int32.
@@ -94,13 +129,31 @@
 ## Origin and Differences
 
 - **Origin**: Developed for the CANN GLM-5.3-Flash pooled-indexer integration, with the same logical slot and tail contract as the existing GLM KPool path.
-- **Differences**: Replaces separate boundary conversions, compact-slot construction, tail/cache scatter and output padding operations with fused adapters. The metadata kernel runs in two modes per metadata build. BF16 and FP8 use a trailing sentinel request; INT8 calls CANN directly. Key pooling and TopK scoring remain CANN operations. Tail state remains FP32; completed keys can be BF16, FP8 with FP32 descales, or INT8 with FP16 descales.
+- **Differences**: Fuses boundary conversion, compact-slot construction, cache writes and output packing. Eligible BF16 and FP8 decode batches also fuse pooling with the cache writes. TopK scoring uses CANN. Tail state uses FP32. Completed keys use BF16, FP8 with FP32 descales, or INT8 with FP16 descales.
 
 ## Example
 
 For `P=4`, `L=128`, `D=128`, a token at position 65539 completes a pool. Raw slot 135 maps to compressed slot 33. With `topk=2048`, position 65540 has a tail beginning at 65540, placed in column 2048; columns 2049 and 2050 are -1. This is logical token addressing, while compressed writes use physical cache slots.
 
 ## Test Cases
+
+The nightly fused test runs BF16 cases on A2, A3, and A5 and FP8 cases on Ascend 950. It uses the GLM D128/R4 layout at 256K context and covers ordinary decode, B2/Q5 and Q8 speculative decode, and the B80/Q16 dispatch boundary. The reference uses FP32 PyTorch LayerNorm and softmax with the native BF16 rounding points, followed by E4M3FN quantization for FP8. The test computes error in FP64 on CPU. Graph replay changes query lengths, positions and destinations inside the existing buffers, including fully padded replays. Additional cases verify cache dtype and scale pairing on CPU and check that a pooled or tail destination of `2**32 + 1` is skipped.
+
+Operator sweeps passed on Ascend 950 for BF16 and FP8 and on A3 for BF16 with fusion enabled in the test fixture. The A3 BF16 nightly cases and 64-bit destination regression passed on device. A2 on-device validation and full-model serving with the expanded dispatch are pending.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_fused_keypool.py
+```
+
+At least 99% of checked numerical values must satisfy `abs(actual - reference) <= atol + rtol * abs(reference)`. The worst error must also stay within the listed limit. Tail gate copies, skipped slots, page padding and eager-versus-replay outputs use exact comparisons.
+
+| Output | atol | rtol | Maximum absolute error |
+| --- | --- | --- | --- |
+| FP32 normalized tail K and FP8 descales | `2^-16` | `2^-10` | `0.01` |
+| BF16 pooled K | `2^-6` | `2^-6` | `1` |
+| Dequantized FP8 pooled K | `2^-6` | `0.125` | `2^-6 + 0.125 * max(abs(reference))` |
+
+The FP8 relative tolerance uses the E4M3FN spacing at one. The absolute floor uses the BF16 criterion for the pooled values entering quantization.
 
 The INT8 NPU tests compare complete managed pages byte-for-byte after valid, invalid and page-boundary writes, including untouched padding. They also compare CANN `PoolKeyIndexer` outputs from managed strided pages against contiguous key/scale tensors in eager and graph modes.
 
