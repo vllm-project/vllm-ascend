@@ -5,25 +5,43 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <cstdint>
+#include <limits>
 #include "../op_kernel/mega_post_sfa_gate.h"
 
 namespace {
 using at::Tensor;
 
+int64_t checkedOutputElements(int64_t tLocal, int64_t tpSize, int64_t chunkSize, int64_t gateCap, int64_t oCap) {
+  TORCH_CHECK(tLocal >= 0 && tpSize > 0 && chunkSize > 0 && gateCap >= tLocal && oCap >= tLocal,
+              "mega_post_sfa_gate invalid shape/capacity parameters");
+  constexpr int64_t kMaxKernelValue = std::numeric_limits<uint32_t>::max();
+  constexpr int64_t kTileElements = 2048;
+  constexpr int64_t kMaxBlocks = 64;
+  TORCH_CHECK(tpSize <= kMaxKernelValue && gateCap <= kMaxKernelValue &&
+                  chunkSize <= kMaxKernelValue - (kTileElements - 1),
+              "mega_post_sfa_gate shape exceeds kernel limits");
+  const int64_t tilesPerRow = (chunkSize + kTileElements - 1) / kTileElements;
+  // Each task counter advances by up to one full block count.
+  TORCH_CHECK(oCap <= (kMaxKernelValue - kMaxBlocks) / tilesPerRow / tpSize,
+              "mega_post_sfa_gate output shape exceeds kernel task limits");
+  return tpSize * oCap * chunkSize;
+}
+
 Tensor megaPostSfaGate(const Tensor& attnOut, const Tensor& gateRaw, int64_t tLocal, int64_t tpSize, int64_t chunkSize,
                        int64_t gateCap, int64_t oCap) {
   TORCH_CHECK(attnOut.scalar_type() == at::kBFloat16 && gateRaw.scalar_type() == at::kBFloat16,
               "mega_post_sfa_gate requires bfloat16 tensors");
-  TORCH_CHECK(tLocal >= 0 && tpSize > 0 && chunkSize > 0 && gateCap >= tLocal && oCap >= tLocal,
-              "mega_post_sfa_gate invalid shape/capacity parameters");
-  TORCH_CHECK(attnOut.numel() >= tLocal * tpSize * chunkSize && gateRaw.numel() >= tpSize * gateCap * chunkSize,
+  TORCH_CHECK(attnOut.device().type() == c10::DeviceType::PrivateUse1 && attnOut.device() == gateRaw.device(),
+              "mega_post_sfa_gate expects attention and gate on the same NPU device");
+  const int64_t outputElements = checkedOutputElements(tLocal, tpSize, chunkSize, gateCap, oCap);
+  TORCH_CHECK(tLocal <= attnOut.numel() / tpSize / chunkSize && gateCap <= gateRaw.numel() / tpSize / chunkSize,
               "mega_post_sfa_gate input buffers too small");
 
   c10_npu::NPUGuard guard(attnOut.device());
   Tensor attnContig = attnOut.contiguous();
   Tensor gateContig = gateRaw.contiguous();
-  Tensor sendBuf = at::empty({tpSize * oCap * chunkSize}, attnOut.options());
-  if (tpSize * oCap * chunkSize == 0) {
+  Tensor sendBuf = at::empty({outputElements}, attnOut.options());
+  if (outputElements == 0) {
     return sendBuf;
   }
 
@@ -54,7 +72,8 @@ TORCH_LIBRARY_IMPL(_C_ascend, PrivateUse1, m) { m.impl("mega_post_sfa_gate", &me
 
 TORCH_LIBRARY_IMPL(_C_ascend, Meta, m) {
   m.impl("mega_post_sfa_gate",
-         [](const Tensor& attnOut, const Tensor&, int64_t, int64_t tpSize, int64_t chunkSize, int64_t, int64_t oCap) {
-           return at::empty({tpSize * oCap * chunkSize}, attnOut.options());
+         [](const Tensor& attnOut, const Tensor&, int64_t tLocal, int64_t tpSize, int64_t chunkSize, int64_t gateCap,
+            int64_t oCap) {
+           return at::empty({checkedOutputElements(tLocal, tpSize, chunkSize, gateCap, oCap)}, attnOut.options());
          });
 }

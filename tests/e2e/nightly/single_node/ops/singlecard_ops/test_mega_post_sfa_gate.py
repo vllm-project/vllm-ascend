@@ -40,6 +40,19 @@ def test_mega_post_sfa_gate(tokens, gate_capacity, out_capacity, chunk):
     torch.testing.assert_close(actual[:, tokens:], torch.zeros_like(actual[:, tokens:]), rtol=0, atol=0)
 
 
+def test_mega_post_sfa_gate_rejects_mixed_devices():
+    attention = torch.ones((1, 128), dtype=torch.bfloat16, device="npu")
+    gate = torch.zeros((1, 1, 128), dtype=torch.bfloat16, device="cpu")
+    with pytest.raises(RuntimeError, match="same NPU device"):
+        torch.ops._C_ascend.mega_post_sfa_gate(attention, gate, 1, 1, 128, 1, 1)
+
+
+def test_mega_post_sfa_gate_meta_rejects_unsupported_kernel_shape():
+    empty = torch.empty(0, dtype=torch.bfloat16, device="meta")
+    with pytest.raises(RuntimeError, match="shape exceeds kernel limits"):
+        torch.ops._C_ascend.mega_post_sfa_gate(empty, empty, 0, 1, 2**32, 0, 0)
+
+
 @pytest.mark.parametrize("rows", [4, 8, 256])
 def test_sfa_rank_local_gate_preserves_all_attention_rows(rows):
     generator = torch.Generator().manual_seed(7)
