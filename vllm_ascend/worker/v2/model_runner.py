@@ -111,6 +111,7 @@ from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
+from vllm_ascend.models.minimax_m3_config import supports_minimax_dspark_device_lengths
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
     runtime_guard_step,
@@ -1490,16 +1491,7 @@ class NPUModelRunner(GPUModelRunner):
         ):
             return True
 
-        if (
-            spec is not None
-            and self.speculator is not None
-            and spec.method == "dspark"
-            and spec.draft_model_config is not None
-            and {"MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"}.intersection(
-                spec.draft_model_config.architectures or ()
-            )
-            and self.model_config.hf_text_config.model_type == "minimax_m3_text"
-        ):
+        if self.speculator is not None and supports_minimax_dspark_device_lengths(self.model_config, spec):
             # Flash's sparse target uses device lengths, but a mixed target
             # GQA backend still consumes the shared CPU length mirror.
             backends = [group.backend for groups in self.attn_groups for group in groups]
