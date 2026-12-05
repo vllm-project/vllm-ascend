@@ -185,7 +185,6 @@ def test_window_continuation_restores_live_pages_only():
     assert block_key_offload._load_entries(worker, request, 0, [], None) == [("committed-private-page", 1)]
 
 
-
 def test_window_continuation_derives_public_keys_from_hashes():
     worker = make_shared_window_worker(32, window=64)
     request = NS(
@@ -197,7 +196,8 @@ def test_window_continuation_derives_public_keys_from_hashes():
     )
 
     assert block_key_offload._load_entries(worker, request, 0, [b"first", b"second"], [True, True]) == [
-        (b"first".hex(), 0), (b"second".hex(), 1)
+        (b"first".hex(), 0),
+        (b"second".hex(), 1),
     ]
 
 
@@ -287,9 +287,7 @@ def test_pcp_replica_tracks_same_private_snapshot_without_puts(monkeypatch):
         put_slots = open_puts.call_args.args[1]
         assert len(put_slots) == (2 if owner else 0)
         pages = {0: "offload_v1:batch:0:64:0", 1: b"second".hex()}
-        assert worker._block_key_snapshots == {
-            "request": {0: {0: block_key_offload.BlockKeySnapshot(pages[0], 64)}}
-        }
+        assert worker._block_key_snapshots == {"request": {0: {0: block_key_offload.BlockKeySnapshot(pages[0], 64)}}}
         request.target_token_len = 96
         request.is_last_chunk = True
         request.can_save = False
