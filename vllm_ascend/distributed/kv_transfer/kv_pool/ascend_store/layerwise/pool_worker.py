@@ -1085,45 +1085,34 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return set(self._probe_pool_missing_keys(unique_keys, self.m_store.batch_is_exist, "Pool"))
 
     def _build_shared_save_data(self) -> None:
-        """Build shared block data once and attach to all layer save tasks.
-
-        For the layerwise send thread (KVCacheStoreLayerSendingThread):
-        pre-computes SharedBlockData via LayerBatchBuilder.build_shared().
-
-        In multi-group mode, shared data is built per-group because each
-        group has different block_ranges (different effective_block_size).
-        """
+        """Build and attach one shared save payload per group."""
         for tasks in self.layer_save_tasks:
             for task in tasks:
                 task.block_ranges = [br for br in task.block_ranges if br.request.can_save is not False]
-        if isinstance(self.kv_send_thread, KVCacheStoreLayerSendingThread):
-            all_save_keys: list[str] = []
-            for group_id in range(self.num_kv_cache_groups):
-                first_task = None
-                for layer_id in range(self.num_layers):
-                    for task in self.layer_save_tasks[layer_id]:
-                        if task.group_id == group_id:
-                            first_task = task
-                            break
-                    if first_task:
-                        break
-                if first_task is None:
-                    continue
-                shared = self.kv_send_thread.build_shared_data(first_task)
+        if not isinstance(self.kv_send_thread, KVCacheStoreLayerSendingThread):
+            return
+
+        shared_by_group: dict[int, SharedBlockData | None] = {}
+        last_task = None
+        for tasks in self.layer_save_tasks:
+            for task in tasks:
+                task.write_finish_keys.clear()
+                group_id = task.group_id
+                if group_id not in shared_by_group:
+                    shared_by_group[group_id] = self.kv_send_thread.build_shared_data(task)
+                shared = shared_by_group[group_id]
                 if shared is not None:
-                    all_save_keys.extend(shared.save_keys)
-                    for layer_id in range(self.num_layers):
-                        for task in self.layer_save_tasks[layer_id]:
-                            if task.group_id == group_id:
-                                task.shared_block_data = shared
-            last_task = None
-            for tasks in self.layer_save_tasks:
-                for task in tasks:
-                    task.write_finish_keys.clear()
-                    if task.shared_block_data is not None:
-                        last_task = task
-            if last_task is not None:
-                last_task.write_finish_keys.extend(dict.fromkeys(all_save_keys))
+                    task.shared_block_data = shared
+                if task.shared_block_data is not None:
+                    last_task = task
+        if last_task is not None:
+            save_keys = (
+                key
+                for group_id in sorted(shared_by_group)
+                if (shared := shared_by_group[group_id]) is not None
+                for key in shared.save_keys
+            )
+            last_task.write_finish_keys.extend(dict.fromkeys(save_keys))
 
     def _get_continuation_window_pages(
         self, request: ReqMeta, end: int
@@ -1433,7 +1422,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._layer_load_aborted.set()
                 raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
 
-    def _build_shared_load_data(self) -> None:
+    def _build_shared_load_data(self, *, reuse_gva_ranges: bool = False) -> None:
         """Share load metadata, preserving layer-specific selections for reuse."""
         if not isinstance(self.kv_recv_thread, KVCacheStoreLayerRecvingThread):
             return
@@ -1460,7 +1449,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return
         for group_id in range(self.num_kv_cache_groups):
             shared_by_ranges: dict[
-                tuple[bool, tuple[tuple[int, int, int, int | None], ...]], SharedBlockData | None
+                tuple[bool, bool | tuple[tuple[int, int, int, int | None], ...]], SharedBlockData | None
             ] = {}
             for layer_id in range(self.num_layers):
                 for task in self.layer_load_tasks[layer_id]:
@@ -1470,10 +1459,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     # layers must restore it, including any partial block.
                     # Request identity also matters: different requests can
                     # select the same logical range but different blocks/GVAs.
-                    ranges = tuple(
-                        (id(r.request), r.start_block, r.end_block, r.partial_block_index) for r in task.block_ranges
-                    )
-                    key = (task.use_key_major_ranges, ranges)
+                    selection: bool | tuple[tuple[int, int, int, int | None], ...]
+                    if reuse_gva_ranges:
+                        # Step preparation builds every GVA task in this group
+                        # from the same requests. Only buffer reuse changes its
+                        # ranges, even when each layer owns a separate list.
+                        selection = layer_id in self._reused_layers_by_group.get(group_id, ())
+                    else:
+                        selection = tuple(
+                            (id(r.request), r.start_block, r.end_block, r.partial_block_index)
+                            for r in task.block_ranges
+                        )
+                    key = (task.use_key_major_ranges, selection)
                     if key not in shared_by_ranges:
                         shared = self.kv_recv_thread.build_shared_data(task)
                         if shared is not None:
@@ -1585,7 +1582,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             last_loads = {task.group_id: task for tasks in self.layer_load_tasks for task in tasks}
             for task in last_loads.values():
                 task.final_group_layer = True
-        self._build_shared_load_data()
+        self._build_shared_load_data(reuse_gva_ranges=self.use_layerwise_transfer and not self.use_block_key_layerwise)
         if self.layerwise_offload:
             self._check_hybrid_load_errors()
 

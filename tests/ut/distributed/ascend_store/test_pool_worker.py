@@ -3602,6 +3602,38 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         first.shared_block_data.block_gvas_arr, [100] if case == "partial" else [100, 200]
                     )
 
+    def test_shared_gva_load_binds_distinct_layer_lists_once_per_reuse_policy(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+            KVCacheStoreLayerRecvingThread,
+        )
+
+        worker = self._make_worker()
+        worker.layerwise_offload = True
+        worker.num_layers = 4
+        worker.num_kv_cache_groups = 1
+        worker._reused_layers_by_group = {0: {2, 3}}
+        request = ReqMeta(req_id="r1", token_len_chunk=32)
+        tasks = [LayerTransferTask(layer, [LayerBlockRange(request, 1 if layer < 2 else 0, 2)]) for layer in range(4)]
+        worker.layer_load_tasks = [[task] for task in tasks]
+        receiver = object.__new__(KVCacheStoreLayerRecvingThread)
+
+        def build_shared(task):
+            blocks = np.arange(task.block_ranges[0].start_block, 2)
+            return SharedBlockData(blocks, blocks + 100, ["r1"], [True])
+
+        receiver.build_shared_data = MagicMock(side_effect=build_shared)
+        worker.kv_recv_thread = receiver
+
+        worker._build_shared_load_data(reuse_gva_ranges=True)
+
+        self.assertEqual(receiver.build_shared_data.call_count, 2)
+        self.assertIsNot(tasks[0].block_ranges, tasks[1].block_ranges)
+        self.assertIs(tasks[0].shared_block_data, tasks[1].shared_block_data)
+        self.assertIs(tasks[2].shared_block_data, tasks[3].shared_block_data)
+        self.assertIsNot(tasks[0].shared_block_data, tasks[2].shared_block_data)
+        np.testing.assert_array_equal(tasks[0].shared_block_data.block_gvas_arr, [101])
+        np.testing.assert_array_equal(tasks[2].shared_block_data.block_gvas_arr, [100, 101])
+
     def test_shared_load_data_without_reuse_keeps_single_build_per_group(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
             KVCacheStoreLayerRecvingThread,
