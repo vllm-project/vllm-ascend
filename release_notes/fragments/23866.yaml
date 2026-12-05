@@ -1,0 +1,7 @@
+pr: 23866
+entries:
+  - category: bugfix
+    text: >-
+      Fixed BF16 rounding differences that could change Qwen3.5-VL output
+      logprobs with `mm_device_do_normalize` enabled, even for images that
+      did not need resizing.
