@@ -21,6 +21,7 @@ import copy
 import gc
 import logging
 import subprocess
+import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
@@ -140,6 +141,8 @@ if TYPE_CHECKING:
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
 _NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
+# Leave headroom for subprocess cleanup inside the Core's 10-second health RPC.
+_HEALTH_CHECK_TIMEOUT_SECONDS = 9.0
 
 
 # Both supported versions resolve grouping through the platform's builder.
@@ -1501,7 +1504,8 @@ class NPUWorker(GPUWorker):
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)
-        card_id, reason = resolve_card_id_for_health(self.device.index)
+        deadline = time.monotonic() + _HEALTH_CHECK_TIMEOUT_SECONDS
+        card_id, reason = resolve_card_id_for_health(self.device.index, deadline)
         if card_id is None:
             logger.warning("Skipping NPU health query for rank %s: %s", self.local_rank, reason)
             return
@@ -1510,7 +1514,7 @@ class NPUWorker(GPUWorker):
                 ["npu-smi", "info", "-i", str(card_id), "-t", "health"],
                 capture_output=True,
                 text=True,
-                timeout=_NPU_SMI_TIMEOUT_SECONDS,
+                timeout=_remaining_seconds(deadline),
             )
 
             if result.returncode == 0:
@@ -1533,15 +1537,21 @@ class NPUWorker(GPUWorker):
         return
 
 
-def resolve_card_id_for_health(visible_device_id: int) -> tuple[int | None, str | None]:
+def _remaining_seconds(deadline: float | None) -> float:
+    """Seconds left before the health-check deadline, or the per-call default when no deadline is set."""
+    return _NPU_SMI_TIMEOUT_SECONDS if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def resolve_card_id_for_health(visible_device_id: int, deadline: float | None = None) -> tuple[int | None, str | None]:
     """Map the bound device's chip Phy-ID to the card ID used by npu-smi."""
+    timeout = _remaining_seconds(deadline)
     try:
         chip_phy_id = current_platform.visible_device_id_to_physical_device_id(visible_device_id)
         result = subprocess.run(
             ["npu-smi", "info", "-m"],
             capture_output=True,
             text=True,
-            timeout=_NPU_SMI_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
         if result.returncode != 0:
             return None, f"npu-smi mapping failed (return_code={result.returncode}): {result.stderr or result.stdout}"

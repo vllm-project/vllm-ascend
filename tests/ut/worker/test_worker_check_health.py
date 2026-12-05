@@ -14,12 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import itertools
 from subprocess import CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
 from unittest.mock import call, patch
 
 from tests.ut.base import TestBase
-from vllm_ascend.worker.worker import _NPU_SMI_TIMEOUT_SECONDS, NPUWorker, resolve_card_id_for_health
+from vllm_ascend.worker.worker import (
+    _HEALTH_CHECK_TIMEOUT_SECONDS,
+    _NPU_SMI_TIMEOUT_SECONDS,
+    NPUWorker,
+    resolve_card_id_for_health,
+)
 
 WORKER_MODULE = "vllm_ascend.worker.worker"
 NPU_SMI_MAP = """\
@@ -41,6 +47,8 @@ class TestNPUWorkerCheckHealth(TestBase):
         command_module = self.mock_worker_attribute("subprocess")
         command_module.TimeoutExpired = TimeoutExpired
         self.command = command_module.run
+        self.time_module = self.mock_worker_attribute("time")
+        self.time_module.monotonic.side_effect = itertools.count(100.0, 1.0)
         self.current_platform = self.mock_worker_attribute("current_platform")
         self.logger = self.mock_worker_attribute("logger")
         self.current_platform.visible_device_id_to_physical_device_id.return_value = 2
@@ -69,13 +77,13 @@ class TestNPUWorkerCheckHealth(TestBase):
                             ["npu-smi", "info", "-m"],
                             capture_output=True,
                             text=True,
-                            timeout=_NPU_SMI_TIMEOUT_SECONDS,
+                            timeout=_HEALTH_CHECK_TIMEOUT_SECONDS - 1.0,
                         ),
                         call(
                             ["npu-smi", "info", "-i", str(card_id), "-t", "health"],
                             capture_output=True,
                             text=True,
-                            timeout=_NPU_SMI_TIMEOUT_SECONDS,
+                            timeout=_HEALTH_CHECK_TIMEOUT_SECONDS - 2.0,
                         ),
                     ]
                 )
@@ -178,3 +186,26 @@ class TestNPUWorkerCheckHealth(TestBase):
         self.logger.error.assert_not_called()
         self.logger.warning.assert_not_called()
         self.assertEqual(self.logger.debug.call_args.args, ("check_health success for rank %s, NPU card %s.", 0, 1))
+
+    def test_shared_deadline_budget_stays_below_the_per_call_default(self):
+        self.command.side_effect = [self.mapping_result, self.healthy_result]
+        self.worker.check_health()
+        mapping_call, health_call = self.command.call_args_list[:2]
+        self.assertEqual(mapping_call.kwargs["timeout"], _HEALTH_CHECK_TIMEOUT_SECONDS - 1.0)
+        self.assertEqual(health_call.kwargs["timeout"], _HEALTH_CHECK_TIMEOUT_SECONDS - 2.0)
+        self.assertLess(health_call.kwargs["timeout"], _NPU_SMI_TIMEOUT_SECONDS)
+
+    def test_exhausted_deadline_skips_the_health_query_with_timeout_warning(self):
+        self.time_module.monotonic.side_effect = [0.0, 100.0]
+        self.command.side_effect = [TimeoutExpired(["npu-smi", "info", "-m"], 0.0)]
+        self.worker.check_health()
+        self.command.assert_called_once()
+        self.assertEqual(self.command.call_args.kwargs["timeout"], 0.0)
+        self.logger.warning.assert_called_once()
+        self.assertIn("timed out", self.logger.warning.call_args.args[2])
+        self.logger.error.assert_not_called()
+
+    def test_resolver_defaults_to_the_per_call_timeout_without_a_deadline(self):
+        self.command.return_value = CompletedProcess(["npu-smi"], 0, NPU_SMI_MAP, "")
+        self.assertEqual(resolve_card_id_for_health(0), (1, None))
+        self.assertEqual(self.command.call_args.kwargs["timeout"], _NPU_SMI_TIMEOUT_SECONDS)
