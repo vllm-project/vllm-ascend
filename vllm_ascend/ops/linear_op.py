@@ -455,7 +455,14 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         dcp_group_op = DCPGroupColumnParallelOp(layer)
         return dcp_group_op, dcp_group_op.tp_rank, dcp_group_op.tp_size
 
-    custom_op: CustomLinearOp | None = None
+    custom_op: (
+        MLPColumnParallelOp
+        | DSV4OProjColumnParallelOp
+        | MLPRowParallelOp
+        | OProjRowParallelOp
+        | DSV4OProjRowParallelOp
+        | None
+    ) = None
     if _is_shared_expert_layer(prefix):
         if shared_expert_tp_enable():
             # Shared weights use their own size, outside dense-MLP selection.
