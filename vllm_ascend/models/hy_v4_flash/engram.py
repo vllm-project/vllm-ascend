@@ -301,12 +301,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             return
         self.prepare_batch_hashes(input_ids, lookback, starts, output)
 
-    def prepare_batch_hashes(self, input_ids, lookback, query_start_loc, output, *, use_graph=False):
-        """Only opt into graph caching for executor-owned, address-stable output views.
-
-        Dynamic outputs must stay eager: each cached graph retains its output,
-        preventing allocator reuse and growing the address-keyed cache per call.
-        """
+    def prepare_batch_hashes(self, input_ids, lookback, query_start_loc, output):
         if self.layout.lookup_table is None:
             raise ValueError("Missing checkpoint Engram token map")
         if lookback is None or lookback.shape[1] != self.lookback_depth:
@@ -319,7 +314,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             and len(query_start_loc) > 1
             and max(np.diff(query_start_loc), default=0) <= 6
         ):
-            if use_graph and input_ids.device.type == "npu" and output.device.type == "npu":
+            if input_ids.device.type == "npu" and output.device.type == "npu":
                 graphs = getattr(self, "_decode_hash_graphs", None)
                 if graphs is None:
                     self._decode_hash_graphs = graphs = {}
@@ -580,7 +575,11 @@ class FlashEmbedding(nn.Module):
             leaf = "scale"
         else:
             expected = (self.num_embeddings, self.dim) if is_weight else (self.num_embeddings,)
-            dtypes = (torch.bfloat16, torch.float8_e4m3fn, torch.int8) if is_weight else (torch.bfloat16,)
+            dtypes = (
+                (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
+                if is_weight
+                else (torch.bfloat16,)
+            )
             storage_dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
             leaf = "weight" if is_weight else "weight_scale_inv"
         if tuple(value.shape) != expected or value.dtype not in dtypes:
@@ -628,28 +627,6 @@ class FlashEmbedding(nn.Module):
         return (codes * scales).flatten(-2)
 
     def _prefetch_int8(self, hashes):
-        if self.map_host_weight:
-            from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer, SharedUvaBuffer
-            from vllm_ascend.ops.triton.engram_lookup import try_gather_flash_engram_int8_rows
-
-            weight = self._host_buffers.get("weight")
-            scale = self._host_buffers.get("scale")
-            mapped_types = (HostUvaBuffer, SharedUvaBuffer)
-            if isinstance(weight, mapped_types) and isinstance(scale, mapped_types):
-                rows = try_gather_flash_engram_int8_rows(
-                    hashes,
-                    weight.ptrs,
-                    scale.ptrs,
-                    self.head_start,
-                    self.head_end,
-                    self.vocab_start,
-                    self.vocab_end,
-                    codes=weight.tensor,
-                    scales=scale.tensor,
-                )
-                if rows is not None:
-                    logger.info_once("HYV4 Flash Engram uses mapped NPU INT8 groupwise lookup.")
-                    return rows
         local_hashes = hashes[:, self.head_start : self.head_end]
         rows, flat_local = self.gather_rows(hashes)
         rows = self._dequant_int8(rows, flat_local)
@@ -658,12 +635,11 @@ class FlashEmbedding(nn.Module):
         return rows.to(hashes.device)
 
     def prefetch_rows(self, hashes):
-        if self.int8:
-            return self._prefetch_int8(hashes)
-
         from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
         from vllm_ascend.ops.triton.engram_lookup import gather_flash_engram_rows
 
+        if self.int8:
+            return self._prefetch_int8(hashes)
         weight = self._host_buffers["weight"]
         scale = self._host_buffers.get("weight_scale_inv") if self.fp8 else None
         return gather_flash_engram_rows(
