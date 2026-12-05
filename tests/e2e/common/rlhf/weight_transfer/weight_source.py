@@ -38,6 +38,7 @@ from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 from vllm.transformers_utils.config import AutoConfig
 
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
+from tests.e2e.common.rlhf.weight_transfer.kimi_k31 import checkpoint_shapes as kimi_k31_checkpoint_shapes
 
 # Non-weight repository assets copied alongside generated safetensors so the
 # reference startup server loads the same config, tokenizer and processor files.
@@ -267,14 +268,40 @@ class FixedRandomWeightSource(WeightSource):
         _apply_hf_overrides(config, case.hf_overrides)
         self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
+        self._buffer_values: dict[str, torch.Tensor] = {}
+        parameters = self._checkpoint_parameters(case, meta_config)
+        self._num_experts = int(getattr(meta_config, "n_routed_experts", 0) or 0)
+
+        if case.checkpoint_parameter_adapter is not None:
+            parameters = case.checkpoint_parameter_adapter(meta_config, parameters)
+
+        assert parameters, f"{case.id}: reduced model contains no parameters"
+        names = [name for name, _, _ in parameters]
+        assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
+        self._parameters = parameters
+        self._device = device
+        self.seed = seed
+        # Keep the two checkpoint namespaces separate. A draft session sends
+        # draft_source, never a target payload with a synthetic "draft." prefix.
+        self.draft_source: FixedRandomWeightSource | None = (
+            FixedRandomWeightSource(draft_case, device, seed=seed + 1 if draft_seed is None else draft_seed)
+            if draft_case is not None
+            else None
+        )
+
+    def _checkpoint_parameters(
+        self, case: WeightUpdateModelCase, meta_config: Any
+    ) -> list[tuple[str, tuple[int, ...], torch.dtype]]:
         with torch.device("meta"):
             meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
 
         persistent_state_names = set(meta_model.state_dict())
-        self._buffer_values: dict[str, torch.Tensor] = {
-            self._apply_name_map(self._checkpoint_name(name, case), case): tensor
-            for name, tensor in self._fixed_buffer_values(meta_model).items()
-        }
+        self._buffer_values.update(
+            {
+                self._apply_name_map(self._checkpoint_name(name, case), case): tensor
+                for name, tensor in self._fixed_buffer_values(meta_model).items()
+            }
+        )
 
         # Two distinct steps: ``_checkpoint_name`` applies the namespace prefix
         # to the raw meta-model name (once), then the checkpoint rename map runs
@@ -306,25 +333,7 @@ class FixedRandomWeightSource(WeightSource):
         if case.extra_param_builder is not None:
             assert case.checkpoint_model_prefix is None, "Extra parameter names must already use checkpoint namespaces"
             parameters += case.extra_param_builder(meta_config)
-        self._num_experts = int(getattr(meta_config, "n_routed_experts", 0) or 0)
-        del meta_model
-
-        if case.checkpoint_parameter_adapter is not None:
-            parameters = case.checkpoint_parameter_adapter(meta_config, parameters)
-
-        assert parameters, f"{case.id}: reduced meta model contains no parameters"
-        names = [name for name, _, _ in parameters]
-        assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
-        self._parameters = parameters
-        self._device = device
-        self.seed = seed
-        # Keep the two checkpoint namespaces separate. A draft session sends
-        # draft_source, never a target payload with a synthetic "draft." prefix.
-        self.draft_source: FixedRandomWeightSource | None = (
-            FixedRandomWeightSource(draft_case, device, seed=seed + 1 if draft_seed is None else draft_seed)
-            if draft_case is not None
-            else None
-        )
+        return parameters
 
     def _fixed_buffer_values(self, meta_model: torch.nn.Module) -> dict[str, torch.Tensor]:
         """Optional fixed CPU buffers, keyed by raw meta-model names."""
@@ -462,6 +471,33 @@ class Qwen38WeightSource(FixedRandomWeightSource):
                 for leaf, tensor in buffers.items():
                     values[f"{module_name}.{leaf}"] = tensor
         return values
+
+
+class KimiK31WeightSource(FixedRandomWeightSource):
+    def _checkpoint_parameters(
+        self, case: WeightUpdateModelCase, meta_config: Any
+    ) -> list[tuple[str, tuple[int, ...], torch.dtype]]:
+        return [(name, shape, torch.bfloat16) for name, shape in kimi_k31_checkpoint_shapes(meta_config)]
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        from huggingface_hub import hf_hub_download
+
+        super().write_checkpoint(directory)
+        # The native multimodal wrapper resolves the image processor against
+        # the local model directory even when the requests only contain text.
+        for filename in (
+            "configuration_kimi_k3.py",
+            "generation_config.json",
+            "preprocessor_config.json",
+            "kimi_k3_processor.py",
+            "kimi_k3_vision_processing.py",
+            "media_utils.py",
+            "tokenizer_config.json",
+            "tokenization_kimi.py",
+            "encoding_k3.py",
+            "tiktoken.model",
+        ):
+            shutil.copyfile(hf_hub_download(self._case.model, filename), Path(directory) / filename)
 
 
 # ---------------------------------------------------------------------------
