@@ -470,7 +470,7 @@ jobs:
       - name: Stage A5 wheel smoke inputs
         if: >-
           matrix.os == 'ubuntu-24.04-arm' && matrix.python-version == '3.12' &&
-          hashFiles('cmake/external_projects/deepgemm.cmake') != ''
+          hashFiles('cmake/deepgemm/build.cmake') != ''
         run: |
           mkdir -p dist/smoke
           cp tools/deepgemm/verify_install.py dist/smoke/

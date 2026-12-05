@@ -155,7 +155,7 @@ def test_sdk_toolchain_is_scoped_to_build_and_recordable(tmp_path, monkeypatch):
     monkeypatch.setattr(builder.Path, "is_file", lambda path: path == compiler)
     env = builder.native_build_env()
     assert env["CXX"] == str(compiler)
-    compat = ROOT / "cmake/external_projects/deepgemm/gemm_syrk_compat.h"
+    compat = ROOT / "cmake/deepgemm/gemm_syrk_compat.h"
     assert split(env["CFLAGS"]) == ["-g1", "-idirafter", "/usr/include", "-include", str(compat)]
     assert "-static-libstdc++" in env["LDFLAGS"]
     assert "DG_JIT_CACHE_DIR" not in env
@@ -170,7 +170,7 @@ def test_explicit_native_toolchain_is_preserved(monkeypatch):
     monkeypatch.setenv("LDFLAGS", "-Wl,--as-needed")
     env = builder.native_build_env()
     assert env["CXX"] == "/custom/bin/clang++"
-    compat = ROOT / "cmake/external_projects/deepgemm/gemm_syrk_compat.h"
+    compat = ROOT / "cmake/deepgemm/gemm_syrk_compat.h"
     assert split(env["CFLAGS"]) == ["-O2", "-include", str(compat)]
     assert env["LDFLAGS"] == "-Wl,--as-needed"
 

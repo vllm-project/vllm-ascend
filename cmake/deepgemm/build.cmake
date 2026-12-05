@@ -26,7 +26,7 @@ add_custom_command(
   OUTPUT "${_dg_build}/.built"
   COMMAND "${PYTHON_EXECUTABLE}" "${_dg_builder}" "${deepgemm_SOURCE_DIR}" "${_dg_build}"
   COMMAND "${CMAKE_COMMAND}" -E touch "${_dg_build}/.built"
-  DEPENDS "${_dg_builder}" "${CMAKE_CURRENT_LIST_DIR}/deepgemm/gemm_syrk_compat.h"
+  DEPENDS "${_dg_builder}" "${CMAKE_CURRENT_LIST_DIR}/gemm_syrk_compat.h"
           "${CMAKE_CURRENT_LIST_FILE}" "${deepgemm_SOURCE_DIR}/setup.py" ${_dg_inputs}
   COMMENT "Building DeepGEMM-Ascend with its native Torch extension"
   VERBATIM)
