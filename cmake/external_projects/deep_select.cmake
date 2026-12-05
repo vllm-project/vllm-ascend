@@ -20,7 +20,7 @@ endif()
 
 set(_ds_build "${CMAKE_CURRENT_BINARY_DIR}/deep_select_C")
 set(_ds_builder "${CMAKE_CURRENT_LIST_DIR}/../../tools/deep_select/build.py")
-set(_ds_patch "${CMAKE_CURRENT_LIST_DIR}/../../tools/deep_select/0001-portability.patch")
+set(_ds_patch "${CMAKE_CURRENT_LIST_DIR}/../../tools/deep_select/ascend-toolchain-compatibility.patch")
 file(GLOB_RECURSE _ds_inputs CONFIGURE_DEPENDS
   "${deep_select_SOURCE_DIR}/csrc/*" "${deep_select_SOURCE_DIR}/deep_select/*.py"
   "${deep_select_SOURCE_DIR}/tests/*")

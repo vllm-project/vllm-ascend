@@ -212,7 +212,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           # Match the cache producer's tracked csrc build inputs exactly.
-          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deep_select/build.py tools/deep_select/0001-portability.patch)
+          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deep_select/build.py tools/deep_select/ascend-toolchain-compatibility.patch)
           if [ -z "$CSRC_MANIFEST" ]; then
             echo "::error::No tracked csrc inputs found."
             exit 1

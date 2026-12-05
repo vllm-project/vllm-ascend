@@ -1,30 +1,25 @@
-diff --git a/setup.py b/setup.py
---- a/setup.py
-+++ b/setup.py
-@@ -1,4 +1,5 @@
- import os
-+import platform
- import subprocess
- from datetime import datetime
- from pathlib import Path
-@@ -246,7 +247,7 @@
-                     f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
-                     # `kernel_operator.h` lives here; kerutils' common.h detects it to flip
-                     # KERUTILS_IS_BUILD_ON_ASCEND on.
--                    "-isystem", str(Path(asc_home) / "aarch64-linux" / "asc" / "include"),
-+                    "-isystem", str(Path(asc_home) / f"{platform.machine()}-linux" / "asc" / "include"),
-                     "-isystem", str(torch_npu_root / "include"),
-                     "-isystem", str(torch_npu_root / "include/third_party/acl/inc"),
-                     # Disable argument preload at the beginning of kernels to avoid a hardware bug
-@@ -256,7 +257,7 @@
-             extra_link_args=[
-                 "-Wl,-Bsymbolic-functions",
-                 # Otherwise the linker complains about "undefined symbol: ReportAscendProf" in CANN 9.2.0
--                str(Path(asc_home) / "aarch64-linux" / "lib64" / "libascendc_runtime.a"),
-+                str(Path(asc_home) / f"{platform.machine()}-linux" / "lib64" / "libascendc_runtime.a"),
-             ],
-         )
-     ]
+diff --git a/csrc/ascend_kernels/bf16/kernel.asc b/csrc/ascend_kernels/bf16/kernel.asc
+--- a/csrc/ascend_kernels/bf16/kernel.asc
++++ b/csrc/ascend_kernels/bf16/kernel.asc
+@@ -1,3 +1,7 @@
++// bisheng 15's device frontend mis-parses libstdc++ 12+ pair concepts.
++#undef __cpp_concepts
++#undef __cpp_lib_concepts
++
+ #include "kernel_body.h"
+ 
+ namespace topk_select_ascend {
+diff --git a/csrc/ascend_kernels/fp32/kernel.asc b/csrc/ascend_kernels/fp32/kernel.asc
+--- a/csrc/ascend_kernels/fp32/kernel.asc
++++ b/csrc/ascend_kernels/fp32/kernel.asc
+@@ -1,3 +1,7 @@
++// bisheng 15's device frontend mis-parses libstdc++ 12+ pair concepts.
++#undef __cpp_concepts
++#undef __cpp_lib_concepts
++
+ #include "kernel_body.h"
+ 
+ namespace topk_select_ascend_fp32 {
 diff --git a/csrc/api.cpp b/csrc/api.cpp
 --- a/csrc/api.cpp
 +++ b/csrc/api.cpp
@@ -32,9 +27,9 @@ diff --git a/csrc/api.cpp b/csrc/api.cpp
  #include <cstdlib>
  #include <limits>
 +#include <sstream>
-
+ 
  #include <torch/extension.h>
-
+ 
 @@ -98,12 +99,13 @@
      auto check_dim0_stride = [&](const char tensor_name[], torch::Tensor &tensor, uint32_t alignment_requirement_bytes) {
          int64_t cur_stride = tensor.stride(0);

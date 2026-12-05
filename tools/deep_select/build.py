@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Build the bundled DeepSelect Ascend extension for CMake.
 
-DeepSelect ships its own setuptools build. To keep the user's source checkout
-clean and to make the x86_64/aarch64 CANN path layout portable, this script
-copies the source tree to the CMake build directory, applies the local patch
-there, and runs DeepSelect's ``setup.py build`` with the Ascend toolchain.
+DeepSelect ships its own setuptools build. The pinned revision needs two
+toolchain-compatibility adjustments: the host API uses C++20 ``std::format``
+and the AscendC entries hit a libstdc++ 12+ ``pair`` concepts limitation in
+bisheng 15. This script copies the source tree, applies the compatibility
+patch to the copy, and runs DeepSelect's ``setup.py build`` with the Ascend
+toolchain, keeping the user's source checkout clean.
 
 The checks below turn the common environment mistakes (missing CANN toolkit,
-``bisheng`` absent from PATH, a source revision whose patch no longer applies)
-into actionable errors before the upstream build starts.
+``bisheng``, missing build modules, or a source revision whose compatibility
+patch no longer applies) into actionable errors before the upstream build
+starts.
 """
 
 import importlib.util
@@ -19,7 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-_PATCH = Path(__file__).with_name("0001-portability.patch")
+_PATCH = Path(__file__).with_name("ascend-toolchain-compatibility.patch")
 _COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", "*.pyc")
 _DEFAULT_ASCEND_HOME = "/usr/local/Ascend/ascend-toolkit/latest"
 # Imported by DeepSelect's setup.py (directly or through tests.kernelkit).
@@ -46,20 +49,12 @@ def _copy_source(source: Path, destination: Path) -> None:
 
 
 def _apply_patch(source_copy: Path) -> None:
-    setup_py = source_copy / "setup.py"
-    api_cpp = source_copy / "csrc" / "api.cpp"
-    setup_text = setup_py.read_text(encoding="utf-8")
-    api_text = api_cpp.read_text(encoding="utf-8") if api_cpp.is_file() else ""
-    if "aarch64-linux" not in setup_text and "std::format" not in api_text:
-        print("DeepSelect source is already portable; skipping 0001-portability.patch.")
-        return
-
     if not _PATCH.is_file():
-        raise RuntimeError(f"DeepSelect portability patch not found: {_PATCH}")
+        raise RuntimeError(f"DeepSelect toolchain compatibility patch not found: {_PATCH}")
     git = shutil.which("git")
     if git is None:
         raise RuntimeError(
-            "`git` is required to apply tools/deep_select/0001-portability.patch; "
+            "`git` is required to apply tools/deep_select/ascend-toolchain-compatibility.patch; "
             "install git in the build environment."
         )
     # The CMake build tree may live inside the vllm-ascend checkout. Without a
@@ -72,9 +67,9 @@ def _apply_patch(source_copy: Path) -> None:
         subprocess.run([git, "apply", "--verbose", str(_PATCH)], cwd=source_copy, env=git_env, check=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(
-            "tools/deep_select/0001-portability.patch could not be applied to this "
-            "DeepSelect revision. The upstream source layout changed; rebase the patch "
-            "on the new revision (or keep the pinned revision)."
+            "tools/deep_select/ascend-toolchain-compatibility.patch could not be applied to this "
+            "DeepSelect revision. The upstream source changed; rebase the compatibility "
+            "patch on the pinned revision."
         ) from exc
 
 

@@ -20,6 +20,10 @@ explicitly.
 - `sorted=True` requires `return_value=True` and cannot be combined with
   `sorted_index=True`.
 - `topk` must be in `[1, min(4096, vocab_size)]`.
+- `end`, `output_idx` and `output_idx_offset` must be on the same NPU device
+  as the input. A supplied `output_idx` must also have a contiguous last
+  dimension and a row stride aligned to the output requirement returned by
+  `get_stride_requirement()`.
 - `abort_when_nan_found=False` fills a NaN row with `0x3F3F3F3F` sentinel
   indices; the default `True` aborts the kernel. Ties are not guaranteed to
   match `torch.topk` ordering.
@@ -40,17 +44,27 @@ values, indices = topk(bf16_logits, 64)          # bf16: indices int32
 The normal editable build fetches and builds DeepSelect automatically:
 
 ```bash
-COMPILE_CUSTOM_KERNELS=1 SOC_VERSION=ascend950 \
+COMPILE_CUSTOM_KERNELS=1 SOC_VERSION=ascend950dt_9582 \
   pip install -e . --no-build-isolation
 ```
 
+- `SOC_VERSION` must be a concrete CANN SoC (for example the value reported by
+  `npu-smi info -t board`). CANN's `host_config.cmake` rejects the `ascend950`
+  family alias; use the actual `ascend950dt_*`/`ascend950pr_*` target.
+- In containers where `nproc` is constrained by `OMP_NUM_THREADS=1`, set
+  `MAX_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL` explicitly instead of using
+  `$(nproc)`.
 - `DEEP_SELECT_SRC_DIR` (CMake variable or environment variable) builds from a
   local checkout instead of `FetchContent`.
-- `tools/deep_select/build.py` copies the source into the CMake build directory
-  and applies `0001-portability.patch` there, so the checkout stays clean. The
-  patch makes the CANN paths follow `platform.machine()` (x86_64 and aarch64)
-  and replaces `std::format` with `<sstream>` for toolchains whose libstdc++
-  predates C++20 `<format>` support.
+- `tools/deep_select/build.py` copies the source into the CMake build directory,
+  applies `ascend-toolchain-compatibility.patch` to the copy, and runs the upstream
+  `setup.py build` there, so the checkout stays clean. The pinned DeepSelect
+  revision targets aarch64 Ascend hosts.
+- `ascend-toolchain-compatibility.patch` avoids two toolchain limitations in the pinned
+  revision: the host `csrc/api.cpp` uses C++20 `std::format` (replaced with
+  `<sstream>`), and bisheng 15's AscendC frontend mis-parses the libstdc++ 12+
+  `pair` concepts (`__cpp_concepts` is undefined in the `.asc` entry points).
+  The patch is a candidate for the upstream DeepSelect repository.
 - `ASCEND_NPU_ARCH` defaults to `dav-3510` (Ascend 950) and can be overridden.
 - Build with `--no-build-isolation`: DeepSelect's `setup.py` imports `torch`,
   `torch_npu` and `tests.kernelkit` (triton) at build time. Use versions

@@ -100,6 +100,14 @@ def _resolve_indices_type(logits: torch.Tensor, indices_type: torch.dtype | None
     return None
 
 
+def _is_same_device(tensor: torch.Tensor, logits: torch.Tensor) -> bool:
+    """Whether an auxiliary tensor lives on the same device as ``logits``."""
+    return (
+        tensor.device.type == logits.device.type
+        and getattr(tensor.device, "index", None) == getattr(logits.device, "index", None)
+    )
+
+
 def _unsupported_reason(
     logits: torch.Tensor,
     topk: int,
@@ -158,6 +166,8 @@ def _unsupported_reason(
             return f"end must be int32, got {end.dtype}"
         if end.stride(0) != 1:
             return "end must be contiguous"
+        if not _is_same_device(end, logits):
+            return f"end must be on the same device as logits ({logits.device}), got {end.device}"
     if output_idx is not None:
         if not torch.is_tensor(output_idx):
             return "output_idx must be a torch.Tensor"
@@ -165,6 +175,8 @@ def _unsupported_reason(
             return f"output_idx must have shape ({rows}, {topk}), got {tuple(output_idx.shape)}"
         if output_idx.dtype != indices_type:
             return f"output_idx must have dtype {indices_type}, got {output_idx.dtype}"
+        if output_idx.stride(1) != 1:
+            return "output_idx must have a contiguous last dimension"
     if output_idx_offset is not None:
         if not torch.is_tensor(output_idx_offset):
             return "output_idx_offset must be a torch.Tensor"
@@ -174,11 +186,26 @@ def _unsupported_reason(
             return f"output_idx_offset must be int32, got {output_idx_offset.dtype}"
         if output_idx_offset.stride(0) != 1:
             return "output_idx_offset must be contiguous"
-    input_align, _ = get_stride_requirement()
+        if not _is_same_device(output_idx_offset, logits):
+            return (
+                f"output_idx_offset must be on the same device as logits "
+                f"({logits.device}), got {output_idx_offset.device}"
+            )
+    input_align, output_align = get_stride_requirement()
     if input_align <= 0:
         return f"invalid input stride requirement: {input_align}"
     if logits.stride(0) * logits.element_size() % input_align != 0:
         return f"row stride is not aligned to {input_align} bytes"
+    if output_idx is not None:
+        if output_align <= 0:
+            return f"invalid output stride requirement: {output_align}"
+        if output_idx.stride(0) * output_idx.element_size() % output_align != 0:
+            return f"output_idx row stride is not aligned to {output_align} bytes"
+        if not _is_same_device(output_idx, logits):
+            return (
+                f"output_idx must be on the same device as logits "
+                f"({logits.device}), got {output_idx.device}"
+            )
     return None
 
 
@@ -238,6 +265,9 @@ def topk(
     Constraints (see :func:`is_supported`):
         - input must be 2-D fp32/bf16 on NPU, contiguous last dimension, and
           row-stride aligned to the kernel requirement;
+        - ``end``, ``output_idx`` and ``output_idx_offset`` must be on the same
+          NPU device as ``logits``; ``output_idx`` must have a contiguous last
+          dimension and a row stride aligned to the output requirement;
         - ``1 <= topk <= min(4096, vocab_size)``;
         - bf16 input supports only ``indices_type=torch.int32``;
         - ``sorted=True`` is supported only for fp32, requires
