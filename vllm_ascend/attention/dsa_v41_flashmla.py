@@ -251,12 +251,11 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         swa = metadata.swa
         requests = swa.num_actual_reqs or swa.num_reqs
         rows = getattr(swa, "flashmla_decode_rows", None)
-        valid_rows = (
-            rows is not None
-            and rows[0].shape[0] >= q.shape[0]
-            and (long_cache is None or swa.flashmla_long_topk == selected.shape[-1])
-        )
-        if valid_rows:
+        if rows is not None and (
+            rows[0].shape[0] < q.shape[0] or (long_cache is not None and swa.flashmla_long_topk != selected.shape[-1])
+        ):
+            rows = None
+        if rows is not None:
             swa_slots = rows[0][: q.shape[0]]
             positions = rows[1][: q.shape[0]]
         else:
@@ -298,7 +297,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             indices_in_kvcache=swa_slots,
             extra_k_cache=long_cache,
             extra_indices_in_kvcache=long_slots,
-            **({"extra_topk_length": rows[3][: q.shape[0]]} if valid_rows and long_slots is not None else {}),
+            **({"extra_topk_length": rows[3][: q.shape[0]]} if rows is not None and long_slots is not None else {}),
         )
 
     def _prefill(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output):
