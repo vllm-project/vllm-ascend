@@ -218,6 +218,26 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             return pool.merge_native(routed, native)
         return self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
 
+    def route_dp_local(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        *,
+        input_ids: torch.Tensor | None,
+        dp_rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Route a padded DP shard without gathering its token IDs again."""
+        if input_ids is not None and (self.tid2eid is not None or self.bias_vl is not None):
+            num_tokens = router_logits.shape[0]
+            if self.routing_input_ids_buffer is not None:
+                start = dp_rank * num_tokens
+                input_ids = self.routing_input_ids_buffer.view(input_ids.dtype)[start : start + num_tokens]
+            elif num_tokens > input_ids.shape[0]:
+                input_ids = torch.nn.functional.pad(input_ids, (0, num_tokens - input_ids.shape[0]))
+        return self._compute_native_routing(
+            hidden_states, router_logits, None, input_ids=input_ids, prepare_input_ids=False
+        )
+
     def _compute_native_routing(
         self,
         hidden_states: torch.Tensor,
@@ -225,6 +245,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         indices_type: torch.dtype | None,
         *,
         input_ids: torch.Tensor | None = None,
+        prepare_input_ids: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         fused_supported = self.is_fused_supported(hidden_states)
         # TODO: Revisit this one-time cache if hidden_states.shape[-1] changes
@@ -247,7 +268,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
-                input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
+                if prepare_input_ids:
+                    input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
             else:
                 input_ids = None
