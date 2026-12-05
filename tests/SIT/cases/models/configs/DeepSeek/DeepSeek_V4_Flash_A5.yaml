@@ -23,8 +23,7 @@ _envs: &envs
   HCCL_BUFFSIZE: "1024"
   TASK_QUEUE_ENABLE: "1"
   ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
-  # Mooncake forwards this environment variable to HIXL on both P/D engines.
-  ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.link_priority":"PEER2PEER"}'
+  TEST_MF_TRANSPORT_FULL_MESH: "1"
   PREFILL_PORT: "DEFAULT_PORT"
   DECODE_PORT: "DEFAULT_PORT"
   PROXY_PORT: "DEFAULT_PORT"
@@ -37,6 +36,7 @@ test_cases:
   - name: "DeepSeek-V4-Flash-0731-A5-PD-single-node"
     model: "deepseek-ai/DeepSeek-V4-Flash-0731"
     service_mode: "pd"
+    prepare_hixl_comm_resources: true
     envs:
       <<: *envs
     pd_server_cmds:
