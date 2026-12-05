@@ -1,0 +1,4 @@
+pr: 23721
+entries:
+  - category: bugfix
+    text: Fixed a RecoverSSM buffer-shape failure during Kimi K3.1 inference with prefill context parallelism enabled. No configuration changes are required.

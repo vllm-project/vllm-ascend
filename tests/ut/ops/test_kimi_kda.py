@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch import nn
+from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
@@ -20,6 +21,7 @@ from vllm_ascend.ops.kimi_kda import (
     _KDAFusedBFGLinear,
     _prepare_beta,
 )
+from vllm_ascend.ops.triton.kda import recoverssm
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -136,6 +138,93 @@ def test_kda_output_norm_uses_checkpoint_epsilon():
         attention = AscendKimiK3DeltaAttention(config, vllm_config)
 
     assert attention.o_norm.eps == config.rms_norm_eps
+
+
+def _make_recoverssm_parent(attention, _config, vllm_config, _prefix):
+    """Model the upstream TP-only allocation before Ascend binds PCP heads."""
+    nn.Module.__init__(attention)
+    attention.model_config = vllm_config.model_config
+    attention.quant_config = None
+    attention.num_heads = 96
+    attention.head_dim = 128
+    attention.hidden_size = 8
+    attention.conv_size = 4
+    attention.spec_query_len = 4
+    attention.gate_lower_bound = -5.0
+    attention.projection_size = attention.num_heads * attention.head_dim
+    attention.local_num_heads = attention.num_heads // vllm_config.parallel_config.tensor_parallel_size
+    attention.local_projection_size = attention.local_num_heads * attention.head_dim
+    attention.o_norm = SimpleNamespace(eps=1e-5)
+    attention.conv1d = _make_recoverssm_linear()
+    attention.A_log = nn.Parameter(torch.empty(attention.local_num_heads))
+    attention.dt_bias = nn.Parameter(torch.empty(attention.local_projection_size))
+    attention.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
+    attention.recoverssm_records = None
+    if attention.use_recoverssm:
+        attention.recoverssm_records = KDARecoverSSMRecords.allocate(
+            vllm_config.scheduler_config.max_num_seqs,
+            attention.local_num_heads,
+            attention.spec_query_len,
+            attention.head_dim,
+            attention.model_config.dtype,
+            torch.device("cpu"),
+        )
+    attention.parent_records = attention.recoverssm_records
+
+
+def _make_recoverssm_linear(*_args, **_kwargs):
+    linear = nn.Module()
+    linear.weight = nn.Parameter(torch.empty(1, 1))
+    linear.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
+    return linear
+
+
+@pytest.mark.parametrize("tp_size,pcp_size", [(1, 1), (4, 1), (1, 16), (4, 4), (2, 2)])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_recoverssm_records_follow_final_head_partition(monkeypatch, tp_size, pcp_size, enabled, dtype):
+    # Keep distributed and projection construction on CPU; exercise the real
+    # Ascend constructor, record allocator and commit-context shape checks.
+    monkeypatch.setattr(projection_module.KimiK3DeltaAttention, "__init__", _make_recoverssm_parent)
+    monkeypatch.setattr(projection_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr(projection_module, "get_head_parallel_rank", lambda: 0)
+    monkeypatch.setattr(projection_module, "_make_decode_conv1d_weight_loader", lambda *_args: None)
+    for name in ("KimiKDAInputParallelLinear", "HeadParallelColumnLinear", "HeadParallelRowLinear"):
+        monkeypatch.setattr(projection_module, name, _make_recoverssm_linear)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=dtype),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size, prefill_context_parallel_size=pcp_size),
+        cache_config=SimpleNamespace(use_kda_recoverssm=enabled),
+        scheduler_config=SimpleNamespace(max_num_seqs=32),
+    )
+    attention = AscendKimiK3DeltaAttention(SimpleNamespace(rms_norm_eps=1e-6), vllm_config)
+    records = attention.recoverssm_records
+    if not enabled:
+        assert records is None
+        return
+    heads = 96 // (tp_size * pcp_size)
+    assert attention.local_num_heads == heads
+    assert (records is attention.parent_records) == (pcp_size == 1)
+    assert records.correction.shape == (32, heads, 4, 128)
+    assert records.key_gate.shape == (32, heads, 4, 256)
+    assert records.correction.dtype == torch.float32
+    assert records.key_gate.dtype == dtype
+    for buffer in (records.correction, records.key_gate):
+        assert buffer.device == attention.conv1d.weight.device
+        assert buffer.is_contiguous()
+
+    # Match the actual PCP-sharded checkpoint, then bind the same records used
+    # by verify. Before the fix this rejects the TP-only parent allocation.
+    attention.kv_cache = (
+        torch.empty(2, 3 * heads * 128, 6, dtype=dtype),
+        torch.empty(2, heads, 128, 128, dtype=torch.float32),
+    )
+    monkeypatch.setattr(recoverssm, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(recoverssm, "is_conv_state_dim_first", lambda: True)
+    context = recoverssm.KDARecoverSSMCommitContext.create([attention], spec_query_len=4, max_num_reqs=32)
+    assert context.is_bound_to([attention])
+    assert context.correction_caches[0] is records.correction
+    assert context.kg_caches[0] is records.key_gate
 
 
 def test_prepare_beta_slices_and_applies_sigmoid_in_fp32():
