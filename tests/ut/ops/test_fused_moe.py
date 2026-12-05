@@ -2608,6 +2608,7 @@ def test_forward_impl_gathers_sp_input_before_routed_collectives(monkeypatch):
         assert kwargs == {
             "defer_output_wait": False,
             "submitted_gate_up": submitted_gate_up,
+            "staged_submission": None,
         }
         return shared_out
 
@@ -3064,6 +3065,7 @@ def test_forward_impl_keeps_full_width_input_for_shared_experts(monkeypatch):
     assert runner.ascend_shared_experts.forward.call_args.kwargs == {
         "defer_output_wait": True,
         "submitted_gate_up": submitted_gate_up,
+        "staged_submission": None,
     }
     assert result[0] is shared_out
     assert result[1] is routed_out
