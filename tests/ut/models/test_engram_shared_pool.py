@@ -504,6 +504,7 @@ def test_merged_model_initializes_rotation_and_registers_replay():
     )
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
+        additional_config={},
         load_config=types.SimpleNamespace(load_format="real"),
         quant_config=object(),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
