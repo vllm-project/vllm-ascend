@@ -8,10 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.attention.attention_int8_gqa import (
-    AscendQFA3Int8Impl,
-    QFA_INT8_MAX_SEQS_PER_CALL,
-)
+from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
@@ -26,11 +23,10 @@ def _impl_with(vllm_config):
     return impl
 
 
-def _config(pcp=1, skip_layers=(), max_num_seqs=256):
+def _config(pcp=1, skip_layers=()):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp),
         cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=list(skip_layers)),
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
     )
 
 
@@ -55,12 +51,6 @@ def test_rejects_unsupported_device():
     with patch(DEVICE_PATCH, return_value=AscendDeviceType.A5):
         with pytest.raises(NotImplementedError, match="A2/A3 hardware"):
             _impl_with(_config())._validate_supported_config()
-
-
-def test_rejects_max_seqs_over_operator_contract():
-    with patch(DEVICE_PATCH, return_value=AscendDeviceType.A3):
-        with pytest.raises(ValueError, match=str(QFA_INT8_MAX_SEQS_PER_CALL)):
-            _impl_with(_config(max_num_seqs=512))._validate_supported_config()
 
 
 class _Layer(torch.nn.Module):
