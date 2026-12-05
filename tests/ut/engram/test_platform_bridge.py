@@ -12,6 +12,7 @@ import argparse
 import json
 import sys
 import types
+from typing import Any
 
 import pytest
 
@@ -132,8 +133,8 @@ def test_platform_parser_hook_installs_bridge(monkeypatch):
     pytest.importorskip("vllm")
     platform_module = pytest.importorskip("vllm_ascend.platform")
 
-    calls = []
-    fake_plan = types.ModuleType("vllm_ascend.engram.config")
+    calls: list[object] = []
+    fake_plan: Any = types.ModuleType("vllm_ascend.engram.config")
     fake_plan.install_engram_config_bridge = calls.append
     fake_package = types.ModuleType("vllm_ascend.engram")
     fake_package.__path__ = []
@@ -146,7 +147,7 @@ def test_platform_parser_hook_installs_bridge(monkeypatch):
     monkeypatch.setattr(platform_module, "_install_device_id_narrowing", lambda parser: None)
     monkeypatch.setattr(platform_module, "_config_deprecated_logging", lambda: None)
 
-    fake_core = types.ModuleType("vllm_ascend.core")
+    fake_core: Any = types.ModuleType("vllm_ascend.core")
     fake_core.kv_cache_dtype_handlers = types.ModuleType("vllm_ascend.core.kv_cache_dtype_handlers")
     monkeypatch.setitem(sys.modules, "vllm_ascend.core", fake_core)
 
