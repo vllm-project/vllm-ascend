@@ -54,7 +54,6 @@ def test_init_draft_prefill_graph():
     assert manager.speculator is None
 
 
-
 @pytest.mark.parametrize(
     ("decode_query_len", "mode", "expected"),
     [
@@ -83,7 +82,6 @@ def test_init_draft_decode_graph():
     ):
         manager = AutoRegressiveAclGraphManager(object(), torch.device("cpu"), CUDAGraphMode.FULL, **_query_shape(1))
     assert manager.is_draft_model_prefill is False
-
 
 
 @pytest.mark.parametrize(
