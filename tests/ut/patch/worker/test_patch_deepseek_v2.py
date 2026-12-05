@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV2Model
+import torch.nn.functional as F
+from vllm.model_executor.models import deepseek_v2 as native_deepseek_v2
+from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2ForCausalLM, DeepseekV2Model
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 
@@ -431,3 +435,319 @@ def test_make_empty_intermediate_tensors_aux_and_topk(monkeypatch, topk_mode):
     topk = get_pp_transport_tensors(result, PPTransportDataType.TOPK_INDICES)
     assert len(aux) == 2 and len(topk) == 1
     assert topk[0].data_ptr() == topk_buffer.data_ptr()
+
+
+class _SimulatedTPCollective:
+    """In-process multi-rank TP collective simulator for CPU SP regression tests."""
+
+    def __init__(self, tp_size: int):
+        self.tp_size = tp_size
+        self.barrier = threading.Barrier(tp_size, timeout=5.0)
+        self.rank_local = threading.local()
+        self._buf: list[torch.Tensor | None] = [None] * tp_size
+        self.all_gather_calls = [0] * tp_size
+        self.model_all_gather_calls = [0] * tp_size
+        self.layer_all_gather_calls = [0] * tp_size
+
+    def _exchange(self, tensor: torch.Tensor) -> list[torch.Tensor]:
+        rank = self.rank_local.rank
+        self._buf[rank] = tensor.clone()
+        self.barrier.wait()
+        vals = [t for t in self._buf if t is not None]
+        self.barrier.wait()
+        return vals
+
+    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+        vals = self._exchange(tensor)
+        return sum(vals[1:], vals[0]).clone()
+
+    def all_gather(self, tensor: torch.Tensor, dim: int = -1, *, source: str | None = None) -> torch.Tensor:
+        rank = self.rank_local.rank
+        self.all_gather_calls[rank] += 1
+        if source == "model":
+            self.model_all_gather_calls[rank] += 1
+        elif source == "layer":
+            self.layer_all_gather_calls[rank] += 1
+        return torch.cat(self._exchange(tensor), dim=dim).clone()
+
+    def reduce_scatter(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        vals = self._exchange(tensor)
+        total = sum(vals[1:], vals[0])
+        return torch.chunk(total, self.tp_size, dim=dim)[self.rank_local.rank].contiguous().clone()
+
+    def sequence_parallel_chunk(self, tensor: torch.Tensor) -> torch.Tensor:
+        pad = (-tensor.shape[0]) % self.tp_size
+        if pad > 0:
+            tensor = F.pad(tensor, (0, 0, 0, pad))
+        return torch.chunk(tensor, self.tp_size, dim=0)[self.rank_local.rank].contiguous()
+
+
+class _TestRMSNorm(torch.nn.Module):
+    def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
+        super().__init__()
+        self.register_buffer("weight", weight.clone())
+        self.eps = eps
+
+    def forward(self, hidden_states: torch.Tensor, residual: torch.Tensor | None = None):
+        if residual is not None:
+            hidden_states = residual = hidden_states + residual
+        out = hidden_states * torch.rsqrt(hidden_states.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight
+        return (out, residual) if residual is not None else out
+
+
+def _build_sp_test_model(
+    layer_is_moe: tuple[bool, ...],
+    *,
+    enable_sp: bool,
+    tp_rank: int,
+    tp_size: int,
+    tp_sim: _SimulatedTPCollective,
+    aux_layers: tuple[int, ...] = (),
+    hidden_size: int = 8,
+):
+    gen = torch.Generator().manual_seed(12345)
+    embed_w = torch.randn(32, hidden_size, generator=gen) * 0.5
+    norm_w = 1.0 + 0.1 * torch.randn(hidden_size, generator=gen)
+    shard = hidden_size // tp_size
+    s = slice(tp_rank * shard, (tp_rank + 1) * shard)
+
+    model = DeepseekV2Model.__new__(DeepseekV2Model)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=hidden_size, llama_4_scaling=None)
+    model.hidden_size = hidden_size
+    model.start_layer, model.end_layer = 0, len(layer_is_moe)
+    model.send_pp_topk_indices, model.topk_indices_buffer = False, None
+    model.aux_hidden_state_layers = aux_layers
+    model.embed_input_ids = lambda ids: F.embedding(ids, embed_w)
+    model.norm = _TestRMSNorm(norm_w)
+    model.layers = torch.nn.ModuleList()
+
+    for idx, is_moe in enumerate(layer_is_moe):
+        in_norm = 1.0 + 0.1 * torch.randn(hidden_size, generator=gen)
+        post_norm = 1.0 + 0.1 * torch.randn(hidden_size, generator=gen)
+        w_in = torch.randn(hidden_size, hidden_size, generator=gen) * 0.25
+        w_out = torch.randn(hidden_size, hidden_size, generator=gen) * 0.25
+        w_mlp_in = torch.randn(hidden_size, hidden_size, generator=gen) * 0.25
+        w_mlp_out = torch.randn(hidden_size, hidden_size, generator=gen) * 0.25
+
+        layer = DeepseekV2DecoderLayer.__new__(DeepseekV2DecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer.layer_idx, layer.hidden_size = idx, hidden_size
+        layer.use_mha, layer.routed_scaling_factor = False, 1.0
+        layer.use_sequence_parallel_moe = bool(enable_sp and is_moe)
+        layer.input_layernorm = _TestRMSNorm(in_norm)
+        layer.post_attention_layernorm = _TestRMSNorm(post_norm)
+
+        def attn(pos, h, _scaling=None, w1=w_in[:, s], w2=w_out[s, :], red=not layer.use_sequence_parallel_moe):
+            scale = (1.0 + 0.05 * pos.to(h.dtype)).unsqueeze(-1)
+            out = (F.silu(h @ w1) * scale) @ w2
+            return tp_sim.all_reduce(out) if red else out
+
+        layer.self_attn = attn
+        if is_moe:
+            layer.mlp = lambda h, already_sequence_parallel=False, w1=w_mlp_in, w2=w_mlp_out: F.silu(h @ w1) @ w2
+        else:
+            layer.mlp = lambda h, w1=w_mlp_in[:, s], w2=w_mlp_out[s, :]: tp_sim.all_reduce(F.silu(h @ w1) @ w2)
+        model.layers.append(layer)
+    return model
+
+
+def _patch_tp_collectives(monkeypatch, tp_sim: _SimulatedTPCollective):
+    for module, source in ((patch_deepseek_v2, "model"), (native_deepseek_v2, "layer")):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: tp_sim.tp_size, raising=False)
+        monkeypatch.setattr(
+            module,
+            "tensor_model_parallel_all_gather",
+            lambda t, dim=-1, source=source: tp_sim.all_gather(t, dim=dim, source=source),
+            raising=False,
+        )
+        monkeypatch.setattr(module, "tensor_model_parallel_reduce_scatter", tp_sim.reduce_scatter, raising=False)
+        monkeypatch.setattr(module, "sequence_parallel_chunk", tp_sim.sequence_parallel_chunk, raising=False)
+
+
+@pytest.mark.parametrize("tp_size,num_tokens", [(2, 1), (2, 2), (2, 3), (4, 1), (4, 3)])
+def test_sequence_parallel_forward_matches_dense_reference(monkeypatch, tp_size, num_tokens):
+    # Real DeepSeek-V3 / GLM-5.3 layout: leading Dense layer(s) followed by SP-MoE layers.
+    # Upstream DeepseekV2DecoderLayer.forward stays unpatched; _patched_forward only
+    # pre-gathers sharded inputs at T == 1 where shape-based inference is ambiguous.
+    assert DeepseekV2DecoderLayer.forward.__module__ == native_deepseek_v2.__name__
+    layer_is_moe = (False, True, True, True)
+    aux_layers = (0, 2, 4)
+    expected_all_gathers = 5
+    monkeypatch.setattr(
+        patch_deepseek_v2, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    )
+    input_ids = torch.arange(num_tokens, dtype=torch.long) + 3
+    positions = torch.arange(num_tokens, dtype=torch.long) + 7
+
+    def run_all_ranks(sim: _SimulatedTPCollective, *, enable_sp: bool):
+        _patch_tp_collectives(monkeypatch, sim)
+
+        def run_rank(rank: int):
+            sim.rank_local.rank = rank
+            model = _build_sp_test_model(
+                layer_is_moe, enable_sp=enable_sp, tp_rank=rank, tp_size=tp_size, tp_sim=sim, aux_layers=aux_layers
+            )
+            with torch.inference_mode():
+                return _patched_forward(model, input_ids, positions, None)
+
+        with ThreadPoolExecutor(max_workers=tp_size) as pool:
+            return list(pool.map(run_rank, range(tp_size)))
+
+    ref_results = run_all_ranks(_SimulatedTPCollective(tp_size), enable_sp=False)
+    sp_sim = _SimulatedTPCollective(tp_size)
+    sp_results = run_all_ranks(sp_sim, enable_sp=True)
+
+    assert sp_sim.all_gather_calls == [expected_all_gathers] * tp_size
+    if num_tokens == 1:
+        assert sp_sim.model_all_gather_calls == [5] * tp_size
+        assert sp_sim.layer_all_gather_calls == [0] * tp_size
+    else:
+        # T > 1: zero extra model-loop gathers before SP layers; upstream layer gathers directly.
+        assert sp_sim.model_all_gather_calls == [3] * tp_size
+        assert sp_sim.layer_all_gather_calls == [2] * tp_size
+    for rank in range(tp_size):
+        assert sp_results[rank][0].is_contiguous()
+        torch.testing.assert_close(sp_results[rank][0], ref_results[rank][0], atol=1e-5, rtol=1e-5)
+        for sp_a, ref_a in zip(sp_results[rank][1], ref_results[rank][1]):
+            torch.testing.assert_close(sp_a, ref_a, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_all_gather_hidden_states_and_residual_returns_contiguous_tensors(monkeypatch, num_tokens, with_residual):
+    hidden_size = 4
+    shard_rows = (num_tokens + 1) // 2
+    hidden = torch.arange(shard_rows * hidden_size, dtype=torch.float32).reshape(shard_rows, hidden_size)
+    residual = hidden + 100.0 if with_residual else None
+    monkeypatch.setattr(
+        patch_deepseek_v2,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim: torch.cat([x, x + 10.0], dim=dim),
+    )
+
+    out_hidden, out_residual = patch_deepseek_v2._all_gather_hidden_states_and_residual(
+        hidden, residual, num_tokens, hidden_size
+    )
+
+    expected_hidden = torch.cat([hidden, hidden + 10.0], dim=0)[:num_tokens]
+    assert out_hidden.is_contiguous()
+    torch.testing.assert_close(out_hidden, expected_hidden)
+    if with_residual:
+        assert residual is not None
+        expected_residual = torch.cat([residual, residual + 10.0], dim=0)[:num_tokens]
+        assert out_residual is not None and out_residual.is_contiguous()
+        torch.testing.assert_close(out_residual, expected_residual)
+    else:
+        assert out_residual is None
+
+
+@pytest.mark.parametrize("is_sp", [False, True])
+def test_aux_capture_explicit_sp_flag_handles_single_token(monkeypatch, is_sp):
+    gather = Mock(return_value=torch.tensor([[4.0, 6.0], [0.0, 0.0]]))
+    monkeypatch.setattr(patch_deepseek_v2, "tensor_model_parallel_all_gather", gather)
+    captured: list[torch.Tensor] = []
+    patch_deepseek_v2._capture_aux_hidden_state(
+        SimpleNamespace(aux_hidden_state_layers=(4,)),
+        captured,
+        4,
+        torch.tensor([[3.0, 4.0]]),
+        torch.tensor([[1.0, 2.0]]),
+        torch.tensor([10]),
+        is_sequence_parallel=is_sp,
+    )
+    torch.testing.assert_close(captured[0], torch.tensor([[4.0, 6.0]]))
+    assert gather.call_count == int(is_sp)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3])
+def test_forward_compilation_with_sequence_parallel_single_token(monkeypatch, num_tokens):
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: pp_group)
+
+    tp_sim = SimpleNamespace(all_reduce=lambda tensor: tensor)
+    gather_count = 0
+
+    def fake_all_gather(tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        nonlocal gather_count
+        gather_count += 1
+        return torch.cat([tensor, torch.zeros_like(tensor)], dim=dim)
+
+    for module in (patch_deepseek_v2, native_deepseek_v2):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+        monkeypatch.setattr(module, "tensor_model_parallel_all_gather", fake_all_gather, raising=False)
+        monkeypatch.setattr(
+            module,
+            "tensor_model_parallel_reduce_scatter",
+            lambda t, dim=0: torch.chunk(t, 2, dim=dim)[0].contiguous(),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            module,
+            "sequence_parallel_chunk",
+            lambda t: torch.chunk(F.pad(t, (0, 0, 0, (-t.shape[0]) % 2)), 2, dim=0)[0].contiguous(),
+            raising=False,
+        )
+
+    model = _build_sp_test_model(
+        (False, True, True), enable_sp=True, tp_rank=0, tp_size=1, tp_sim=tp_sim, aux_layers=(2,)
+    )
+    ids = torch.arange(num_tokens, dtype=torch.long)
+    compiled_codes = []
+    torch._dynamo.reset()
+    handle = torch._dynamo.convert_frame.register_bytecode_hook(
+        lambda old, new: compiled_codes.append(new) if old is _patched_forward.__code__ else None
+    )
+    try:
+        with torch.inference_mode():
+            gather_count = 0
+            expected = _patched_forward(model, ids, ids, None)
+            assert gather_count == 3
+            gather_count = 0
+            actual = torch.compile(_patched_forward, backend="eager", fullgraph=True)(model, ids, ids, None)
+            assert gather_count == 3
+        assert compiled_codes and all("update" not in code.co_names for code in compiled_codes)
+        torch.testing.assert_close(actual[0], expected[0])
+        torch.testing.assert_close(actual[1][0], expected[1][0])
+    finally:
+        handle.remove()
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3])
+def test_pp_boundary_gathers_sequence_parallel_states_before_send(monkeypatch, num_tokens):
+    monkeypatch.setattr(
+        patch_deepseek_v2, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=False)
+    )
+    gather = Mock(side_effect=lambda x, dim: torch.cat([x, torch.zeros_like(x)], dim=dim))
+    monkeypatch.setattr(patch_deepseek_v2, "tensor_model_parallel_all_gather", gather)
+
+    class _SPLayer:
+        use_sequence_parallel_moe = True
+
+        def __call__(self, positions, hidden_states, residual, scaling):
+            shard = hidden_states[: (num_tokens + 1) // 2]
+            return shard + 1.0, shard + 2.0
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(llama_4_scaling=None),
+        hidden_size=4,
+        layers=[_SPLayer()],
+        start_layer=0,
+        end_layer=1,
+        aux_hidden_state_layers=(),
+        send_pp_topk_indices=False,
+        topk_indices_buffer=None,
+        embed_input_ids=lambda ids: torch.ones((len(ids), 4)),
+        pack_local_aux_hidden_states=lambda states: {},
+    )
+    out = _patched_forward(model, torch.arange(num_tokens), torch.arange(num_tokens), None)
+    assert isinstance(out, IntermediateTensors)
+    assert out["hidden_states"].shape == (num_tokens, 4)
+    assert out["residual"].shape == (num_tokens, 4)
+    assert out["hidden_states"].is_contiguous()
+    assert out["residual"].is_contiguous()
+    torch.testing.assert_close(out["hidden_states"][0], torch.full((4,), 2.0))
+    torch.testing.assert_close(out["residual"][0], torch.full((4,), 3.0))
+    gather.assert_called_once()
