@@ -3,6 +3,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
+#include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -10,14 +11,15 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <iterator>
+#include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <tuple>
+#include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -34,9 +36,8 @@ constexpr uint64_t kUbMultiPortPathAttrVal = 3ULL;
 struct UbRsContext {
     int32_t device_id = 0;
     uint32_t rank = 0;
-    uint32_t world_size = 1;
     uint32_t core_pairs = 0;
-    uint64_t slot_data_bytes = UB_RS_DEFAULT_SLOT_BYTES;
+    uint64_t slot_data_bytes = 6ULL * 1024 * 1024;
     uint64_t sym_total_bytes = 0;
     uint64_t ready_flag_off = 0;
     uint64_t done_flag_off = 0;
@@ -49,9 +50,16 @@ struct UbRsContext {
     int32_t pid = 0;
     bool need_pid_whitelist = false;
     int32_t multi_port_ret = -1;
-    std::vector<std::vector<char>> imported_keys;
-    Tensor source_weight;
+    std::vector<std::array<char, kIpcKeyBytes>> imported_keys;
     Tensor full_weight;
+
+    void closeImports()
+    {
+        for (auto& key : imported_keys) {
+            aclrtIpcMemClose(key.data());
+        }
+        imported_keys.clear();
+    }
 
     ~UbRsContext()
     {
@@ -63,12 +71,7 @@ struct UbRsContext {
         if (previous_device != device_id && aclrtSetDevice(device_id) != ACL_SUCCESS) {
             return;
         }
-        for (auto& k : imported_keys) {
-            if (!k.empty()) {
-                aclrtIpcMemClose(k.data());
-            }
-        }
-        imported_keys.clear();
+        closeImports();
         if (local_sym != nullptr) {
             aclrtFree(local_sym);
             local_sym = nullptr;
@@ -83,183 +86,75 @@ struct UbRsContext {
     }
 };
 
-std::mutex g_ctx_mu;
-std::atomic<int64_t> g_next_ctx_id{1};
-std::unordered_map<int64_t, std::shared_ptr<UbRsContext>> g_ctx_map;
-
-std::shared_ptr<UbRsContext> getCtx(int64_t ctx_id)
+bool exportContext(UbRsContext& ctx, int rank)
 {
-    std::lock_guard<std::mutex> lock(g_ctx_mu);
-    auto it = g_ctx_map.find(ctx_id);
-    return (it != g_ctx_map.end()) ? it->second : nullptr;
-}
+    ctx.rank = static_cast<uint32_t>(rank);
+    ctx.ready_flag_off = UB_RS_NUM_SLOTS * ctx.slot_data_bytes;
+    ctx.done_flag_off = ctx.ready_flag_off + 4096ULL;
+    ctx.sym_total_bytes = ctx.ready_flag_off + UB_RS_FLAG_REGION_BYTES;
 
-int64_t ubRsCreateCtx(int64_t rank, int64_t world_size, int64_t slot_data_bytes)
-{
-    TORCH_CHECK(world_size == UB_RS_MAX_RANKS, "Expected eight ranks, got ", world_size);
-    TORCH_CHECK(rank >= 0 && rank < world_size, "ub_rs_create_ctx: invalid rank ", rank);
-    TORCH_CHECK(slot_data_bytes > 0 && slot_data_bytes <= static_cast<int64_t>(UB_RS_DEFAULT_SLOT_BYTES) &&
-                    slot_data_bytes % 4096 == 0,
-                "Expected a positive 4 KiB-aligned slot of at most 32 MiB");
-
-    auto ctx = std::make_shared<UbRsContext>();
-    ctx->rank = static_cast<uint32_t>(rank);
-    ctx->world_size = static_cast<uint32_t>(world_size);
-    ctx->slot_data_bytes = static_cast<uint64_t>(slot_data_bytes);
-    ctx->ready_flag_off = UB_RS_NUM_SLOTS * ctx->slot_data_bytes;
-    ctx->done_flag_off = ctx->ready_flag_off + 4096ULL;
-    ctx->sym_total_bytes = ctx->ready_flag_off + UB_RS_FLAG_REGION_BYTES;
-
-    aclError ret = aclrtGetDevice(&ctx->device_id);
+    aclError ret = aclrtGetDevice(&ctx.device_id);
     if (ret != ACL_SUCCESS) {
-        return -1001;
+        return false;
     }
-    ctx->core_pairs = kimi_mix_core_pairs();
-    TORCH_CHECK(ctx->core_pairs > 0, "Could not determine the AIC/AIV core counts");
-    ret = aclrtMalloc(&ctx->local_sym, ctx->sym_total_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
-    if (ret != ACL_SUCCESS || ctx->local_sym == nullptr) {
-        return -1002;
+    ctx.core_pairs = kimi_mix_core_pairs();
+    if (ctx.core_pairs == 0) {
+        return false;
+    }
+    ret = aclrtMalloc(&ctx.local_sym, ctx.sym_total_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    if (ret != ACL_SUCCESS || ctx.local_sym == nullptr) {
+        return false;
     }
     ret = aclrtMemset(
-        static_cast<uint8_t*>(ctx->local_sym) + ctx->ready_flag_off,
+        static_cast<uint8_t*>(ctx.local_sym) + ctx.ready_flag_off,
         UB_RS_FLAG_REGION_BYTES,
         0,
         UB_RS_FLAG_REGION_BYTES);
     if (ret != ACL_SUCCESS) {
-        return -1003;
+        return false;
     }
-    ret = aclrtMalloc(&ctx->meta_dev, sizeof(UbRsCommMeta), ACL_MEM_MALLOC_HUGE_FIRST);
-    if (ret != ACL_SUCCESS || ctx->meta_dev == nullptr) {
-        return -1004;
+    ret = aclrtMalloc(&ctx.meta_dev, sizeof(UbRsCommMeta), ACL_MEM_MALLOC_HUGE_FIRST);
+    if (ret != ACL_SUCCESS || ctx.meta_dev == nullptr) {
+        return false;
     }
 
-    std::memset(&ctx->meta_host, 0, sizeof(UbRsCommMeta));
-    ctx->meta_host.peerPtrs[ctx->rank] = reinterpret_cast<uint64_t>(ctx->local_sym);
-    ret = aclrtMemcpy(ctx->meta_dev, sizeof(UbRsCommMeta), &ctx->meta_host, sizeof(UbRsCommMeta),
+    std::memset(&ctx.meta_host, 0, sizeof(UbRsCommMeta));
+    ctx.meta_host.peerPtrs[ctx.rank] = reinterpret_cast<uint64_t>(ctx.local_sym);
+    ret = aclrtMemcpy(ctx.meta_dev, sizeof(UbRsCommMeta), &ctx.meta_host, sizeof(UbRsCommMeta),
                       ACL_MEMCPY_HOST_TO_DEVICE);
     if (ret != ACL_SUCCESS) {
-        return -1005;
+        return false;
     }
 
-    std::memset(ctx->export_key, 0, kIpcKeyBytes);
+    std::memset(ctx.export_key, 0, kIpcKeyBytes);
     ret = aclrtIpcMemGetExportKey(
-        ctx->local_sym,
-        ctx->sym_total_bytes,
-        ctx->export_key,
+        ctx.local_sym,
+        ctx.sym_total_bytes,
+        ctx.export_key,
         kIpcKeyBytes,
         ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION);
     if (ret != ACL_SUCCESS) {
-        ctx->need_pid_whitelist = true;
+        ctx.need_pid_whitelist = true;
         ret = aclrtIpcMemGetExportKey(
-            ctx->local_sym,
-            ctx->sym_total_bytes,
-            ctx->export_key,
+            ctx.local_sym,
+            ctx.sym_total_bytes,
+            ctx.export_key,
             kIpcKeyBytes,
             0ULL);
         if (ret != ACL_SUCCESS) {
-            return -1006;
-        }
-        ret = aclrtDeviceGetBareTgid(&ctx->pid);
-        if (ret != ACL_SUCCESS) {
-            return -1007;
+            return false;
         }
     }
+    if (aclrtDeviceGetBareTgid(&ctx.pid) != ACL_SUCCESS) {
+        return false;
+    }
 
-    ctx->multi_port_ret = static_cast<int32_t>(aclrtIpcMemSetAttr(
-        ctx->export_key,
+    ctx.multi_port_ret = static_cast<int32_t>(aclrtIpcMemSetAttr(
+        ctx.export_key,
         ACL_RT_IPC_MEM_ATTR_ACCESS_LINK,
         kUbMultiPortPathAttrVal));
 
-    const int64_t ctx_id = g_next_ctx_id.fetch_add(1, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(g_ctx_mu);
-        g_ctx_map.emplace(ctx_id, std::move(ctx));
-    }
-    return ctx_id;
-}
-
-std::tuple<Tensor, int64_t, int64_t, int64_t> ubRsGetExportInfo(int64_t ctx_id)
-{
-    auto ctx = getCtx(ctx_id);
-    TORCH_CHECK(ctx != nullptr, "ub_rs_get_export_info: invalid ctx_id ", ctx_id);
-    Tensor key_u8 = at::empty({static_cast<int64_t>(kIpcKeyBytes)}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
-    std::memcpy(key_u8.data_ptr<uint8_t>(), ctx->export_key, kIpcKeyBytes);
-    return std::make_tuple(
-        key_u8,
-        static_cast<int64_t>(ctx->pid),
-        static_cast<int64_t>(ctx->need_pid_whitelist ? 1 : 0),
-        static_cast<int64_t>(ctx->multi_port_ret));
-}
-
-int64_t ubRsSetImportPids(int64_t ctx_id, std::vector<int64_t> peer_pids)
-{
-    auto ctx = getCtx(ctx_id);
-    TORCH_CHECK(ctx != nullptr, "ub_rs_set_import_pids: invalid ctx_id ", ctx_id);
-    if (!ctx->need_pid_whitelist || peer_pids.empty()) {
-        return 0;
-    }
-    std::vector<int32_t> pids32;
-    pids32.reserve(peer_pids.size());
-    for (int64_t p : peer_pids) {
-        pids32.push_back(static_cast<int32_t>(p));
-    }
-    c10_npu::NPUGuard guard(c10::Device(c10::DeviceType::PrivateUse1, ctx->device_id));
-    aclError ret = aclrtIpcMemSetImportPid(ctx->export_key, pids32.data(), pids32.size());
-    return static_cast<int64_t>(ret);
-}
-
-int64_t ubRsImportPeer(int64_t ctx_id, int64_t peer_rank, const Tensor& key_u8)
-{
-    auto ctx = getCtx(ctx_id);
-    TORCH_CHECK(ctx != nullptr, "ub_rs_import_peer: invalid ctx_id ", ctx_id);
-    TORCH_CHECK(peer_rank >= 0 && peer_rank < static_cast<int64_t>(ctx->world_size),
-                "ub_rs_import_peer: invalid peer_rank ", peer_rank);
-    if (static_cast<uint32_t>(peer_rank) == ctx->rank) {
-        return 0;
-    }
-    Tensor key_c = key_u8.cpu().contiguous();
-    TORCH_CHECK(key_c.scalar_type() == at::kByte && key_c.numel() == static_cast<int64_t>(kIpcKeyBytes),
-                "ub_rs_import_peer: key_u8 must be uint8[256]");
-
-    std::vector<char> key_buf(kIpcKeyBytes, 0);
-    std::memcpy(key_buf.data(), key_c.data_ptr<uint8_t>(), kIpcKeyBytes);
-
-    c10_npu::NPUGuard guard(c10::Device(c10::DeviceType::PrivateUse1, ctx->device_id));
-    TORCH_CHECK(ctx->meta_host.peerPtrs[peer_rank] == 0, "The peer is already imported");
-    void* peer_ptr = nullptr;
-    aclError ret = aclrtIpcMemImportByKey(
-        &peer_ptr,
-        key_buf.data(),
-        ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS);
-    if (ret != ACL_SUCCESS || peer_ptr == nullptr) {
-        return (ret != ACL_SUCCESS) ? static_cast<int64_t>(ret) : -2001;
-    }
-
-    ctx->meta_host.peerPtrs[peer_rank] = reinterpret_cast<uint64_t>(peer_ptr);
-    ret = aclrtMemcpy(ctx->meta_dev, sizeof(UbRsCommMeta), &ctx->meta_host, sizeof(UbRsCommMeta),
-                      ACL_MEMCPY_HOST_TO_DEVICE);
-    if (ret != ACL_SUCCESS) {
-        ctx->meta_host.peerPtrs[peer_rank] = 0;
-        aclrtIpcMemClose(key_buf.data());
-        return static_cast<int64_t>(ret);
-    }
-    ctx->imported_keys.push_back(std::move(key_buf));
-    return ACL_SUCCESS;
-}
-
-// The caller must finish queued work on all ranks before releasing their IPC contexts.
-int64_t ubRsDestroyCtx(int64_t ctx_id)
-{
-    std::shared_ptr<UbRsContext> victim;
-    {
-        std::lock_guard<std::mutex> lock(g_ctx_mu);
-        auto it = g_ctx_map.find(ctx_id);
-        if (it != g_ctx_map.end()) {
-            victim = std::move(it->second);
-            g_ctx_map.erase(it);
-        }
-    }
-    return victim ? 0 : 1;
+    return ctx.multi_port_ret == ACL_SUCCESS;
 }
 
 constexpr int64_t kKimiLocalK = 1536;
@@ -308,35 +203,219 @@ Tensor formatCast(const Tensor& weight, int64_t format)
     return cast.call(weight, format, std::nullopt, std::nullopt);
 }
 
-void prepareWeight(const Tensor& weight, int64_t ctx_id)
+struct ContextKey {
+    std::string group;
+    const c10::TensorImpl* weight;
+
+    bool operator==(const ContextKey& other) const
+    {
+        return group == other.group && weight == other.weight;
+    }
+};
+
+struct ContextKeyHash {
+    size_t operator()(const ContextKey& key) const
+    {
+        return std::hash<std::string>{}(key.group) ^ (std::hash<const c10::TensorImpl*>{}(key.weight) << 1);
+    }
+};
+
+struct PreparedProjection {
+    explicit PreparedProjection(const Tensor& weight) : source_weight(weight) {}
+
+    Tensor source_weight;
+    std::mutex mutex;
+    bool prepared = false;
+    std::optional<uint32_t> weight_version;
+    std::shared_ptr<UbRsContext> context;
+};
+
+std::mutex g_projection_mutex;
+std::unordered_map<ContextKey, std::shared_ptr<PreparedProjection>, ContextKeyHash> g_projections;
+
+std::optional<uint32_t> weightVersion(const Tensor& weight)
 {
-    auto ctx = getCtx(ctx_id);
-    TORCH_CHECK(ctx != nullptr && !ctx->full_weight.defined(), "Invalid or already prepared Kimi projection context");
-    TORCH_CHECK(weight.get_device() == ctx->device_id && weight.scalar_type() == at::kBFloat16 &&
-                weight.sizes() == at::IntArrayRef({kKimiHidden, kKimiLocalK}),
-                "Expected the complete BF16 [7168, 1536] rank-local Kimi weight");
-    c10_npu::NPUGuard guard(weight.device());
-    auto kn = formatCast(weight, kNDFormat).t().contiguous();
-    ctx->full_weight = formatCast(kn, kNZFormat);
-    ctx->source_weight = weight;
+    if (weight.is_inference()) {
+        return std::nullopt;
+    }
+    return weight.unsafeGetTensorImpl()->version_counter().current_version();
 }
 
-
-// Callers prepare and import a context once, then serialize its launches in the
-// same order and with the same physical shape and route on every participating rank.
-Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& out, int64_t ctxId)
+template <typename T>
+std::array<T, UB_RS_MAX_RANKS> gather(c10d::ProcessGroup& group, const T& value)
 {
-    const auto ctx = getCtx(ctxId);
-    TORCH_CHECK(ctx != nullptr && ctx->full_weight.defined() && ctx->source_weight.is_same(weight),
-                "Expected a prepared Kimi projection context and its original weight");
-    TORCH_CHECK(ctx->multi_port_ret == ACL_SUCCESS &&
-                    std::all_of(std::begin(ctx->meta_host.peerPtrs), std::end(ctx->meta_host.peerPtrs),
-                                [](uint64_t ptr) { return ptr != 0; }),
-                "All eight Direct-UB peers must be initialized");
-    TORCH_CHECK(input.dim() == 2 && input.size(1) == kKimiLocalK && input.scalar_type() == at::kBFloat16 &&
-                    input.device() == ctx->full_weight.device() && input.is_contiguous() &&
-                    input.size(0) > 0 && input.size(0) <= kMaxRows && input.size(0) % UB_RS_MAX_RANKS == 0,
-                "Expected LocalTP8 BF16 input [M, 1536], with physical M in [8, 768] divisible by eight");
+    static_assert(std::is_trivially_copyable_v<T>);
+    auto buffer = at::empty({static_cast<int64_t>(sizeof(T))}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    std::memcpy(buffer.data_ptr(), &value, sizeof(T));
+    std::vector<Tensor> input{buffer};
+    std::vector<std::vector<Tensor>> output(1);
+    for (uint32_t rank = 0; rank < UB_RS_MAX_RANKS; ++rank) {
+        output[0].push_back(at::empty_like(buffer));
+    }
+    TORCH_CHECK(group.allgather(output, input)->wait(), "Kimi Direct-UB setup timed out");
+    std::array<T, UB_RS_MAX_RANKS> peers{};
+    for (uint32_t rank = 0; rank < UB_RS_MAX_RANKS; ++rank) {
+        std::memcpy(&peers[rank], output[0][rank].const_data_ptr(), sizeof(T));
+    }
+    return peers;
+}
+
+bool allReady(c10d::ProcessGroup& group, bool ready)
+{
+    const auto peers = gather(group, static_cast<uint8_t>(ready));
+    return std::all_of(peers.begin(), peers.end(), [](uint8_t peer) { return peer != 0; });
+}
+
+std::array<char, 36> eligibleNode(const Tensor& weight)
+{
+    std::array<char, 36> node{};
+    if (weight.device().type() != c10::DeviceType::PrivateUse1 || weight.scalar_type() != at::kBFloat16 ||
+        weight.sizes() != at::IntArrayRef({kKimiHidden, kKimiLocalK})) {
+        return node;
+    }
+    std::ifstream boot("/proc/sys/kernel/random/boot_id");
+    if (!boot.read(node.data(), node.size())) {
+        node.fill(0);
+    }
+    return node;
+}
+
+struct PeerExport {
+    std::array<char, kIpcKeyBytes> key{};
+    int32_t pid = 0;
+};
+
+bool connectPeers(UbRsContext& ctx, c10d::ProcessGroup& group)
+{
+    PeerExport local{};
+    if (exportContext(ctx, group.getRank())) {
+        std::copy_n(ctx.export_key, kIpcKeyBytes, local.key.begin());
+        local.pid = ctx.pid;
+    }
+    const auto peers = gather(group, local);
+    if (std::any_of(peers.begin(), peers.end(), [](const PeerExport& peer) { return peer.pid <= 0; })) {
+        return false;
+    }
+
+    bool ready = true;
+    if (ctx.need_pid_whitelist) {
+        std::array<int32_t, UB_RS_MAX_RANKS - 1> pids{};
+        size_t count = 0;
+        for (uint32_t peer = 0; peer < peers.size(); ++peer) {
+            if (peer != ctx.rank) {
+                pids[count++] = peers[peer].pid;
+            }
+        }
+        ready = aclrtIpcMemSetImportPid(ctx.export_key, pids.data(), pids.size()) == ACL_SUCCESS;
+    }
+    if (!allReady(group, ready)) {
+        return false;
+    }
+
+    ctx.imported_keys.reserve(UB_RS_MAX_RANKS - 1);
+    for (uint32_t peer = 0; peer < peers.size(); ++peer) {
+        if (peer == ctx.rank) {
+            continue;
+        }
+        auto key = peers[peer].key;
+        void* address = nullptr;
+        if (aclrtIpcMemImportByKey(&address, key.data(), ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS) != ACL_SUCCESS ||
+            address == nullptr) {
+            ready = false;
+            break;
+        }
+        ctx.imported_keys.push_back(key);
+        ctx.meta_host.peerPtrs[peer] = reinterpret_cast<uint64_t>(address);
+    }
+    if (ready) {
+        ready = aclrtMemcpy(ctx.meta_dev, sizeof(UbRsCommMeta), &ctx.meta_host, sizeof(UbRsCommMeta),
+                            ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS;
+    }
+    return allReady(group, ready);
+}
+
+std::shared_ptr<UbRsContext> prepareContext(const Tensor& weight, const std::string& group_name)
+{
+    auto group = c10d::resolve_process_group(group_name);
+    if (group->getSize() != UB_RS_MAX_RANKS || group->getBackendName() != "gloo") {
+        return nullptr;
+    }
+    const auto node = eligibleNode(weight);
+    const auto nodes = gather(*group, node);
+    if (node[0] == 0 || std::any_of(nodes.begin(), nodes.end(), [&](const auto& peer) { return peer != node; })) {
+        return nullptr;
+    }
+
+    c10_npu::NPUGuard guard(weight.device());
+    auto ctx = std::make_shared<UbRsContext>();
+    bool ready = connectPeers(*ctx, *group);
+    if (ready) {
+        try {
+            ctx->full_weight = formatCast(formatCast(weight, kNDFormat).t().contiguous(), kNZFormat);
+            const auto stream = c10_npu::getCurrentNPUStream();
+            ready = aclrtSynchronizeStream(stream.stream()) == ACL_SUCCESS;
+        } catch (const c10::Error& error) {
+            TORCH_WARN("Kimi O projection could not pack its weight: ", error.what_without_backtrace());
+            ready = false;
+        }
+        ready = allReady(*group, ready);
+    }
+    if (!ready) {
+        // Finish closing imports before any peer releases its export.
+        ctx->closeImports();
+        TORCH_CHECK(group->barrier()->wait(), "Kimi Direct-UB cleanup timed out");
+        return nullptr;
+    }
+    return ctx;
+}
+
+std::shared_ptr<UbRsContext> contextFor(const Tensor& weight, const std::string& group_name)
+{
+    ContextKey key{group_name, weight.unsafeGetTensorImpl()};
+    std::shared_ptr<PreparedProjection> projection;
+    {
+        std::lock_guard<std::mutex> lock(g_projection_mutex);
+        auto found = g_projections.find(key);
+        if (found != g_projections.end()) {
+            projection = found->second;
+        } else {
+            projection = std::make_shared<PreparedProjection>(weight);
+            g_projections.emplace(std::move(key), projection);
+        }
+    }
+    std::lock_guard<std::mutex> lock(projection->mutex);
+    if (!projection->prepared) {
+        if (weight.device().type() == c10::DeviceType::PrivateUse1) {
+            c10_npu::NPUGuard guard(weight.device());
+            aclmdlRICaptureStatus status{};
+            aclmdlRI graph{};
+            const auto stream = c10_npu::getCurrentNPUStream();
+            if (aclmdlRICaptureGetInfo(stream.stream(false), &status, &graph) != ACL_SUCCESS ||
+                status != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+                return nullptr;
+            }
+        }
+        projection->context = prepareContext(projection->source_weight, group_name);
+        projection->weight_version = weightVersion(projection->source_weight);
+        projection->prepared = true;
+    }
+    // Queued graphs retain the packed weight and IPC addresses until worker shutdown.
+    return projection->weight_version == weightVersion(weight) ? projection->context : nullptr;
+}
+
+std::optional<Tensor> kimiMMReduceScatter(const Tensor& weight, const std::string& group_name,
+                                         const std::optional<Tensor>& activation, std::optional<Tensor> output)
+{
+    auto ctx = contextFor(weight, group_name);
+    if (!ctx || !activation) {
+        return std::nullopt;
+    }
+    const auto& input = *activation;
+    if (input.dim() != 2 || input.size(1) != kKimiLocalK || input.scalar_type() != at::kBFloat16 ||
+        input.device() != ctx->full_weight.device() || !input.is_contiguous() || input.size(0) <= 0 ||
+        input.size(0) > kMaxRows || input.size(0) % UB_RS_MAX_RANKS != 0) {
+        return std::nullopt;
+    }
     const auto m = static_cast<uint32_t>(input.size(0));
     const auto plan = kDecodePlans[m / UB_RS_MAX_RANKS - 1];
     const bool fullWidth = plan.route == KimiMixRoute::FullDirectUb;
@@ -348,14 +427,15 @@ Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& ou
     const int64_t rows = m / UB_RS_MAX_RANKS;
     using GetFormat = int64_t(const Tensor&);
     static auto getFormat = c10::Dispatcher::singleton().findSchemaOrThrow("npu::get_npu_format", "").typed<GetFormat>();
-    TORCH_CHECK(out.dim() == 2 && out.size(0) <= rows && out.size(1) == kKimiHidden &&
-                    out.device() == input.device() &&
-                    out.scalar_type() == input.scalar_type() && out.is_contiguous() &&
-                    getFormat.call(input) == kNDFormat && getFormat.call(out) == kNDFormat &&
-                    reinterpret_cast<uintptr_t>(input.data_ptr()) % 32 == 0 &&
-                    reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 == 0 &&
-                    !out.is_alias_of(input) && !out.is_alias_of(weight),
-                "Expected separate aligned ND input and output");
+    if (getFormat.call(input) != kNDFormat || reinterpret_cast<uintptr_t>(input.data_ptr()) % 32 != 0) {
+        return std::nullopt;
+    }
+    auto out = output ? *output : at::empty({rows, kKimiHidden}, input.options());
+    if (out.dim() != 2 || out.size(0) > rows || out.size(1) != kKimiHidden || out.device() != input.device() ||
+        out.scalar_type() != input.scalar_type() || !out.is_contiguous() || getFormat.call(out) != kNDFormat ||
+        reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 != 0 || out.is_alias_of(input) || out.is_alias_of(weight)) {
+        return std::nullopt;
+    }
 
     c10_npu::NPUGuard guard(input.device());
     const auto stream = c10_npu::getCurrentNPUStream();
@@ -371,36 +451,22 @@ Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& ou
     return out;
 }
 
-Tensor kimiMMReduceScatterMeta(const Tensor&, const Tensor&, Tensor& out, int64_t)
+std::optional<Tensor> kimiMMReduceScatterMeta(const Tensor&, const std::string&,
+                                             const std::optional<Tensor>&, std::optional<Tensor>)
 {
-    return out;
+    // Setup and IPC eligibility require the real rank and device at runtime.
+    return std::nullopt;
 }
 
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend_kimi_mm_reducescatter, m)
 {
-    m.def("ub_rs_create_ctx(int rank, int world_size, int slot_data_bytes) -> int");
-    m.def("ub_rs_get_export_info(int ctx_id) -> (Tensor, int, int, int)");
-    m.def("ub_rs_set_import_pids(int ctx_id, int[] peer_pids) -> int");
-    m.def("ub_rs_import_peer(int ctx_id, int peer_rank, Tensor key_u8) -> int");
-    m.def("ub_rs_destroy_ctx(int ctx_id) -> int");
-    m.def("prepare_weight(Tensor weight, int ctx_id) -> ()");
-    m.def("kimi_mm_reducescatter(Tensor input, Tensor weight, Tensor(a!) out, int ctx_id) -> Tensor(a!)");
+    m.def("kimi_mm_reducescatter(Tensor weight, str group_name, Tensor? input=None, Tensor(a!)? out=None) -> Tensor(a!)?");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend_kimi_mm_reducescatter, CatchAll, m)
 {
-    m.impl("ub_rs_create_ctx", &ubRsCreateCtx);
-    m.impl("ub_rs_get_export_info", &ubRsGetExportInfo);
-    m.impl("ub_rs_set_import_pids", &ubRsSetImportPids);
-    m.impl("ub_rs_import_peer", &ubRsImportPeer);
-    m.impl("ub_rs_destroy_ctx", &ubRsDestroyCtx);
-}
-
-TORCH_LIBRARY_IMPL(_C_ascend_kimi_mm_reducescatter, PrivateUse1, m)
-{
-    m.impl("prepare_weight", &prepareWeight);
     m.impl("kimi_mm_reducescatter", &kimiMMReduceScatter);
 }
 

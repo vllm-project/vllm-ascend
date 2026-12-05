@@ -35,6 +35,7 @@ Row parallel op follows a similar approach - inherit from RowColumnParallelOp an
 get_row_parallel_op.
 """
 
+from collections.abc import Callable
 from functools import lru_cache
 
 import regex as re
@@ -198,24 +199,33 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
             return "Kimi O-projection MM ReduceScatter requires local K in [256, 65535)."
         return None
 
-    def __init__(self, layer):
+    def __init__(self, layer, *, enable_prefill_fusion: bool = True):
         super().__init__(layer)
-        if reason := self.unsupported_reason(layer):
+        if enable_prefill_fusion and (reason := self.unsupported_reason(layer)):
             raise ValueError(reason)
         self.update_attrs()
-        device_group = self.comm_group.device_group
-        backend = device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(self.tp_rank)
         self.world_size = self.tp_size
+        self.kimi_decode: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor | None] | None = None
+        self.hcom = None
+        if enable_prefill_fusion:
+            backend = self.comm_group.device_group._get_backend(torch.device("npu"))
+            self.hcom = backend.get_hccl_comm_name(self.tp_rank)
+
+    def try_kimi_decode_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
+        return self.kimi_decode is not None and self.kimi_decode(self.get_input_parallel(input_), output) is not None
 
     def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
         assert self.quant_method is not None
         input_parallel = self.get_input_parallel(input_)
+        if self.kimi_decode is not None:
+            decoded = self.kimi_decode(input_parallel, None)
+            if decoded is not None:
+                return decoded, None
         weight = self.layer.weight
         # Branch only on TP-consistent tensor metadata, before any collective.
         # The decoder skips its RS and MLA already owns a sharded output buffer,
         # so the unfused path must return the same token shard as fusion.
-        if not self._can_fuse(input_parallel, weight):
+        if self.hcom is None or not self._can_fuse(input_parallel, weight):
             output = self.quant_method.apply(self.layer, input_parallel, None)
             return sp_reduce_scatter(output), None
         input_parallel = input_parallel.contiguous()
@@ -237,11 +247,16 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
         return output, None
 
     def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
-        """Write the ordinary decode projection directly into its TP shard."""
+        """Write the decode projection into its TP shard."""
         assert self.quant_method is not None
         input_parallel = self.get_input_parallel(input_)
+        if self.kimi_decode is not None and self.kimi_decode(input_parallel, output) is not None:
+            return output
         parallel_output = self.quant_method.apply(self.layer, input_parallel, None)
-        dist.reduce_scatter_tensor(output, parallel_output, group=self.comm_group.device_group)
+        if self.hcom is None and parallel_output.shape[0] % self.tp_size:
+            output.copy_(sp_reduce_scatter(parallel_output))
+        else:
+            dist.reduce_scatter_tensor(output, parallel_output, group=self.comm_group.device_group)
         return output
 
     def _can_fuse(self, input_parallel: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -382,6 +397,7 @@ class DSV4OProjRowParallelOp(CustomRowParallelOp):
 class OProjRowParallelOp(CustomRowParallelOp):
     def __init__(self, layer):
         super().__init__(layer)
+        self.kimi_decode: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor | None] | None = None
 
     @property
     def comm_group(self):
@@ -419,10 +435,21 @@ class OProjRowParallelOp(CustomRowParallelOp):
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
         return recv_buf.view(total_batch_size, chunk_size)
 
-    def _project_and_reduce(self, input_parallel, bias):
+    def try_kimi_decode_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
+        if self.kimi_decode is None:
+            return False
+        self._project_and_reduce(self._exchange_input(input_), None, output)
+        return True
+
+    def _project_and_reduce(self, input_parallel, bias, output=None):
+        if self.kimi_decode is not None:
+            decoded = self.kimi_decode(input_parallel, output)
+            if decoded is not None:
+                return decoded
         assert self.quant_method is not None
         partial = self.quant_method.apply(self.layer, input_parallel, bias=bias)
-        return self.comm_group.reduce_scatter(partial, dim=0)
+        result = self.comm_group.reduce_scatter(partial, dim=0)
+        return result if output is None else output.copy_(result[: output.shape[0]])
 
     def update_attrs(self):
         super().update_attrs()

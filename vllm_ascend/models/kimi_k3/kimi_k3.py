@@ -11,6 +11,8 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
+from functools import cache, partial
+from pathlib import Path
 from typing import Any, ClassVar, Literal, TypeVar, cast
 
 import torch
@@ -34,6 +36,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -97,7 +100,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
-from vllm_ascend.models.kimi_k3.oproj import KimiDecodeLocalTPProjection, KimiDecodeOProj, KimiDecodeSPProjection
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
@@ -186,6 +188,55 @@ class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
         if self.in_proj_qkvgfab.quant_method is None:
             raise RuntimeError("KDA fused QKV quantization method is not initialized")
         return AscendKimiK3RoutedLinear.apply_projection(self.in_proj_qkvgfab, qkv_input)
+
+
+@cache
+def _kimi_mm_reducescatter():
+    ops = torch.ops._C_ascend_kimi_mm_reducescatter
+    if not hasattr(ops, "kimi_mm_reducescatter"):
+        library = Path(__file__).resolve().parents[2] / "libvllm_ascend_kimi_mm_reducescatter.so"
+        if library.is_file():
+            torch.ops.load_library(str(library))
+    return getattr(ops, "kimi_mm_reducescatter", None)
+
+
+def _kimi_decode_projection(layer, group, input_: torch.Tensor, out: torch.Tensor | None, *, localtp: bool):
+    op = _kimi_mm_reducescatter()
+    if op is None:
+        return None
+    decode = False
+    if is_forward_context_available():
+        context = get_forward_context()
+        if localtp:
+            # The OTP group spans DP ranks. Its graph mode is synchronized
+            # across the group, unlike a rank's local request metadata.
+            graph_mode = get_current_vllm_config().compilation_config.cudagraph_mode
+            decode = graph_mode in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE) and (
+                context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            )
+        else:
+            metadata = context.attn_metadata
+            entries = metadata.values() if isinstance(metadata, dict) else (metadata,)
+            counts = [entry for entry in entries if hasattr(entry, "num_prefills") and hasattr(entry, "num_decodes")]
+            decode = (
+                bool(counts)
+                and all(entry.num_prefills == 0 for entry in counts)
+                and any(entry.num_decodes > 0 for entry in counts)
+            )
+    if decode:
+        return op(layer.weight, group.cpu_group.group_name, input_, out)
+    return op(layer.weight, group.cpu_group.group_name)
+
+
+def _supports_kimi_native_decode(layer, vllm_config) -> bool:
+    return (
+        is_950()
+        and vllm_config.lora_config is None
+        and not vllm_config.model_config.enable_sleep_mode
+        and not get_ascend_config().rl_config.enabled
+        and layer.bias is None
+        and isinstance(layer.quant_method, UnquantizedLinearMethod)
+    )
 
 
 def _use_attn_res_prefill_cache() -> bool:
@@ -892,15 +943,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
         o_proj = self.self_attn.o_proj
         original_op = getattr(o_proj, "custom_op", None)
-        if (
-            is_950()
-            and vllm_config.lora_config is None
-            and not vllm_config.model_config.enable_sleep_mode
-            and not get_ascend_config().rl_config.enabled
-            and isinstance(original_op, OProjRowParallelOp)
-            and KimiDecodeOProj.supports(o_proj, original_op.comm_group)
-        ):
-            o_proj.custom_op = KimiDecodeLocalTPProjection(o_proj)
+        if isinstance(original_op, OProjRowParallelOp) and _supports_kimi_native_decode(o_proj, vllm_config):
+            original_op.kimi_decode = partial(_kimi_decode_projection, o_proj, original_op.comm_group, localtp=True)
 
     def _enable_o_proj_mm_reduce_scatter(self, vllm_config: VllmConfig) -> bool:
         if not self.use_sequence_parallel or not self.use_attn_residuals:
@@ -915,21 +959,16 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # PCP and LocalTP already own their projection and token reduction.
         if isinstance(o_proj, HeadParallelRowLinear) or isinstance(o_proj.custom_op, OProjRowParallelOp):
             return False
-        ascend_config = get_ascend_config()
-        prefill_op = None
-        if ascend_config.weight_nz_mode != 2 and KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is None:
-            prefill_op = KimiOProjMMReduceScatterOp(o_proj)
-        if (
-            is_950()
-            and not vllm_config.model_config.enable_sleep_mode
-            and not ascend_config.rl_config.enabled
-            and KimiDecodeOProj.supports(o_proj, get_tp_group())
-        ):
-            o_proj.custom_op = KimiDecodeSPProjection(o_proj, prefill_op)
-        elif prefill_op is not None:
-            o_proj.custom_op = prefill_op
-        else:
+        use_prefill = (
+            get_ascend_config().weight_nz_mode != 2 and KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is None
+        )
+        use_native = _supports_kimi_native_decode(o_proj, vllm_config) and o_proj.custom_op is None
+        if not use_prefill and not use_native:
             return False
+        projection = KimiOProjMMReduceScatterOp(o_proj, enable_prefill_fusion=use_prefill)
+        if use_native:
+            projection.kimi_decode = partial(_kimi_decode_projection, o_proj, get_tp_group(), localtp=False)
+        o_proj.custom_op = projection
         if isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.
