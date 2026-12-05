@@ -28,7 +28,7 @@ presets:
   ascend_910b_measured:
     label: "Measured config - single-node TP2 + EP (MTP, W4A8)"
     hardware: ascend_910b
-    strategy: single_node_tep
+    strategy: single_node_tp
     default: true
     variants: [ascend_w4a8]
     select:
@@ -42,7 +42,7 @@ presets:
   ascend_910b_bf16_measured:
     label: "Measured config - single-node TP2 + EP (MTP, BF16)"
     hardware: ascend_910b
-    strategy: single_node_tep
+    strategy: single_node_tp
     variants: [default]
     select:
       frontend: python
@@ -70,6 +70,7 @@ variants:
       - align
       - '--engram-config'
       - '{"cpu_offload":true,"dp_shared_memory":false}'
+      - '--enable-expert-parallel'
       - '--max-num-seqs'
       - '32'
       - '--max-model-len'
