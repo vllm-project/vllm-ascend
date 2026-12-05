@@ -12,6 +12,7 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.attention.mla_projection_cases import MLA_PROJECTION_LAYOUTS
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -1824,7 +1825,18 @@ class TestAscendMLAImpl(TestBase):
         kv_a_layernorm = MagicMock()
         kv_a_layernorm.weight = torch.randn(96)
         kv_a_layernorm.variance_epsilon = 1e-6
-        kwargs = {
+        self.impl_kwargs = {
+            "num_heads": num_heads,
+            "head_size": head_size,
+            "scale": scale,
+            "num_kv_heads": num_kv_heads,
+            "alibi_slopes": None,
+            "sliding_window": None,
+            "kv_cache_dtype": kv_cache_dtype,
+            "blocksparse_params": None,
+            "logits_soft_cap": None,
+            "attn_type": None,
+            "kv_sharing_target_layer_name": None,
             "kv_lora_rank": 32,
             "qk_nope_head_dim": 64,
             "qk_rope_head_dim": 32,
@@ -1842,21 +1854,7 @@ class TestAscendMLAImpl(TestBase):
             "g_proj": None,
             "use_mla_rope": True,
         }
-
-        self.impl = AscendMLAImpl(
-            num_heads=num_heads,
-            head_size=head_size,
-            scale=scale,
-            num_kv_heads=num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype=kv_cache_dtype,
-            blocksparse_params=None,
-            logits_soft_cap=None,
-            attn_type=None,
-            kv_sharing_target_layer_name=None,
-            **kwargs,
-        )
+        self.impl = self._rebuild_impl()
         self.impl.fa_quant_layer = False
 
     def test_init(self):
@@ -1871,7 +1869,8 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(self.impl.qk_rope_head_dim, 32)
         self.assertEqual(self.impl.qk_head_dim, 96)
         self.assertEqual(self.impl.v_head_dim, 128)
-        self.assertIsNotNone(self.impl.q_proj)
+        self.assertIs(self.impl.q_proj, self.impl_kwargs["q_b_proj"])
+        self.assertIsNone(self.impl.g_proj)
         self.assertIsNotNone(self.impl.kv_b_proj)
         self.assertIsNotNone(self.impl.o_proj)
         self.assertIsNotNone(self.impl.kv_a_proj_with_mqa)
@@ -1955,37 +1954,8 @@ class TestAscendMLAImpl(TestBase):
                 self.assertFalse(impl.is_draft_model)
                 self.assertTrue(impl.enable_mlapo)
 
-    def _rebuild_impl(self):
-        """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
-        return AscendMLAImpl(
-            num_heads=self.impl.num_heads,
-            head_size=self.impl.head_size,
-            scale=self.impl.scale,
-            num_kv_heads=self.impl.num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype=self.impl.kv_cache_dtype,
-            blocksparse_params=None,
-            logits_soft_cap=None,
-            attn_type=None,
-            kv_sharing_target_layer_name=None,
-            kv_lora_rank=self.impl.kv_lora_rank,
-            qk_nope_head_dim=self.impl.qk_nope_head_dim,
-            qk_rope_head_dim=self.impl.qk_rope_head_dim,
-            qk_head_dim=self.impl.qk_head_dim,
-            v_head_dim=self.impl.v_head_dim,
-            q_lora_rank=self.impl.q_lora_rank,
-            q_proj=self.impl.q_proj,
-            q_b_proj=self.impl.q_proj,
-            kv_b_proj=self.impl.kv_b_proj,
-            o_proj=self.impl.o_proj,
-            kv_a_proj_with_mqa=self.impl.kv_a_proj_with_mqa,
-            fused_qkv_a_proj=self.impl.fused_qkv_a_proj,
-            kv_a_layernorm=self.impl.kv_a_layernorm,
-            rotary_emb=self.impl.rotary_emb,
-            g_proj=None,
-            use_mla_rope=True,
-        )
+    def _rebuild_impl(self, **overrides):
+        return AscendMLAImpl(**(self.impl_kwargs | overrides))
 
     @patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=True)
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
@@ -3045,7 +3015,7 @@ class TestAscendMLAImpl(TestBase):
             side_effect=lambda *_args: record_event("fused_cache", (result, None))
         )
         self.impl._forward_decode = MagicMock(return_value=torch.ones(2, 2))
-        self.impl.o_proj = MagicMock(side_effect=lambda x, **_kwargs: (x,))
+        self.impl.o_proj = MagicMock(side_effect=lambda x: (x,))
         hidden, output = torch.zeros(2, 4), torch.empty(2, 2)
         metadata = SimpleNamespace(
             external_flashmla=None, num_actual_tokens=2, num_decodes=2, num_prefills=0, num_decode_tokens=2
@@ -3560,6 +3530,25 @@ class TestAscendMLAImpl(TestBase):
         fia_kwargs = mock_npu_fused_infer_attention_score_v2.call_args.kwargs
         self.assertEqual(fia_kwargs["query_quant_mode"], 3)
         torch.testing.assert_close(fia_kwargs["dequant_scale_query"].reshape(B, N), dequant_scale_q_nope)
+
+    @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
+    def test_projection_tracks_shared_slot(self, mock_config):
+        mock_config.return_value = self.impl.vllm_config
+        all_attributes = {attr for _, slots in MLA_PROJECTION_LAYOUTS for attr in slots}
+        for rank, slots in MLA_PROJECTION_LAYOUTS:
+            with self.subTest(q_lora_rank=rank):
+                originals = {key: torch.nn.Identity() for key in slots.values()}
+                projections = torch.nn.ModuleDict(originals)
+                impl = self._rebuild_impl(q_lora_rank=rank, projections=projections, **originals)
+
+                for attr, key in slots.items():
+                    with self.subTest(attribute=attr):
+                        self.assertIs(getattr(impl, attr), originals[key])
+                        replacement = torch.nn.Identity()
+                        projections[key] = replacement
+                        self.assertIs(getattr(impl, attr), replacement)
+                for attr in all_attributes - slots.keys():
+                    self.assertIsNone(getattr(impl, attr), attr)
 
 
 def test_mla_nope_decode_preserves_current_kv_contract():
