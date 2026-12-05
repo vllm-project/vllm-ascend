@@ -10,7 +10,7 @@ from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parall
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_decode_only, is_mega_moe_supported
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     MoECommPolicy,
@@ -97,6 +97,104 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _mega_moe_decode_token_bound(vllm_config: VllmConfig) -> int:
+    """Upper bound of the token count of a pure decode step, rank-invariant.
+
+    Decode emits at most ``1 + num_speculative_tokens`` queries per running
+    sequence, so ``max_num_seqs * (1 + num_speculative_tokens)`` bounds the
+    batch. The value depends only on compile-time config, which keeps every
+    EP/DP rank on the same side of the gate for the same batch.
+    """
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    num_speculative_tokens = 0
+    if speculative_config is not None:
+        num_speculative_tokens = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    return int(vllm_config.scheduler_config.max_num_seqs) * (1 + num_speculative_tokens)
+
+
+def _read_attn_batch_split(attn_metadata: Any) -> tuple[int, int | None] | None:
+    """Return (num_prefills, num_decodes) when the metadata exposes host counts."""
+    if attn_metadata is None:
+        return None
+    metadata_values = attn_metadata.values() if isinstance(attn_metadata, dict) else [attn_metadata]
+    for metadata in metadata_values:
+        num_prefills = getattr(metadata, "num_prefills", None)
+        num_decodes = getattr(metadata, "num_decodes", None)
+        # Accept only host scalars: converting a device tensor here would sync.
+        if isinstance(num_prefills, int) and not isinstance(num_prefills, bool):
+            if isinstance(num_decodes, int) and not isinstance(num_decodes, bool):
+                return num_prefills, num_decodes
+            return num_prefills, None
+    return None
+
+
+def detect_decode_batch(
+    attn_metadata: Any,
+    batch_descriptor: BatchDescriptor | None,
+    cudagraph_runtime_mode: CUDAGraphMode | None,
+) -> bool | None:
+    """Best-effort "is this a pure decode step" signal for the current batch.
+
+    Returns None when the step type cannot be determined from the available
+    inputs; callers then fall back to a token-count bound. Preference order:
+
+    1. attention metadata request split (num_prefills / num_decodes);
+    2. graph mode: FULL is the decode graph, PIECEWISE is prefill;
+    3. the runner's ``batch_descriptor.uniform_decode`` — last because
+       speculative decode with a variable accepted-token count reports False
+       even though the step is a decode step.
+    """
+    result: bool | None = None
+    split = _read_attn_batch_split(attn_metadata)
+    if split is not None:
+        num_prefills, num_decodes = split
+        if num_prefills > 0:
+            result = False
+        elif num_decodes is None or num_decodes > 0:
+            result = True
+    if result is None and cudagraph_runtime_mode is not None:
+        if cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            result = True
+        elif cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            result = False
+    if result is None and batch_descriptor is not None:
+        uniform_decode = getattr(batch_descriptor, "uniform_decode", None)
+        if uniform_decode is not None:
+            result = bool(uniform_decode)
+    return result
+
+
+def use_cann_megamoe_for_batch(
+    num_tokens: int | None,
+    vllm_config: VllmConfig,
+    is_decode_batch: bool | None = None,
+) -> bool:
+    """Whether MegaMoe runs for *this* batch.
+
+    ``use_cann_megamoe`` answers "were the weights prepared for MegaMoe", which
+    is decided once at load time. A2/A3 run the fused operator only on decode
+    steps and keep the non-fused MC2/ALLGATHER path for prefill, so both weight
+    layouts must exist (see the quant methods'
+    ``process_weights_after_loading``). A5 keeps the fused operator for every
+    batch because its MXFP weight layout is not retained.
+    """
+    if not use_cann_megamoe(vllm_config):
+        return False
+    if not is_mega_moe_decode_only():
+        return True
+    if is_decode_batch is None:
+        # No step-type signal at this call site: fall back to the config-derived
+        # decode-size bound. The forward path always passes an explicit value.
+        if num_tokens is None or int(num_tokens) <= 0:
+            return False
+        is_decode_batch = int(num_tokens) <= _mega_moe_decode_token_bound(vllm_config)
+    if not is_decode_batch:
+        logger.info_once("MegaMoe decode-only: prefill batches use the non-fused MC2/ALLGATHER path.")
+        return False
+    logger.info_once("MegaMoe decode-only: decode batches use the CANN MegaMoe operator.")
+    return True
+
+
 @contextmanager
 def set_ascend_forward_context(
     attn_metadata: Any,
@@ -148,11 +246,13 @@ def set_ascend_forward_context(
             draft_moe_quant_type = getattr(draft_model_config, "draft_moe_quant_type", QuantType.NONE)
         else:
             draft_moe_quant_type = QuantType.NONE
+        is_decode_batch = detect_decode_batch(attn_metadata, batch_descriptor, aclgraph_runtime_mode)
         moe_comm_type = select_moe_comm_method(
             max_num_tokens,
             vllm_config,
             is_draft_model=is_draft_model,
             draft_moe_quant_type=draft_moe_quant_type,
+            is_decode_batch=is_decode_batch,
         )
 
         forward_context.moe_comm_type = moe_comm_type
@@ -164,7 +264,7 @@ def set_ascend_forward_context(
             model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
         )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
-        forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
+        forward_context.use_mega_moe = use_cann_megamoe_for_batch(max_num_tokens, vllm_config, is_decode_batch)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
 
         tp_world_size = get_tensor_model_parallel_world_size()
@@ -325,13 +425,26 @@ def _select_capacity_and_expert_density_moe_comm_method(
     mc2_tokens_capacity: int,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    is_decode_batch: bool | None = None,
 ) -> MoECommType:
-    # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
-    # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
-    # dispatch_ffn_combine path.
-    if use_cann_megamoe(vllm_config):
+    # enable_fused_mc2 (1/2/3) opts into the fused path: w4a8/w8a8 weight prep
+    # builds the per-expert MegaMoe lists whenever use_cann_megamoe() holds.
+    # On A5 the standard weights are dropped, so the selector must not fall
+    # through to MC2/ALLGATHER — the non-fused MLP path reads layer.w13_weight
+    # and would crash. On A2/A3 decode-only both layouts are kept and this gate
+    # only decides which operator runs the batch. MegaMoe vs
+    # dispatch_ffn_combine is decided inside FusedMC2CommImpl by
+    # _EXTRA_CTX.use_mega_moe.
+    if use_cann_megamoe_for_batch(num_tokens, vllm_config, is_decode_batch):
         return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+    # Plain dispatch_ffn_combine (enable_fused_mc2=1 without MegaMoe weights).
+    # When MegaMoe weights were prepared but this batch is prefill, skip it:
+    # the fused op cannot read the retained per-expert MegaMoe layout.
+    if (
+        get_ascend_config().enable_fused_mc2 == 1
+        and not use_cann_megamoe(vllm_config)
+        and get_ep_group().world_size <= 32
+    ):
         return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
@@ -353,10 +466,18 @@ def _select_fused_or_capacity_moe_comm_method(
     mc2_tokens_capacity: int,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    is_decode_batch: bool | None = None,
 ) -> MoECommType:
-    if use_cann_megamoe(vllm_config):
+    if use_cann_megamoe_for_batch(num_tokens, vllm_config, is_decode_batch):
         return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+    # Plain dispatch_ffn_combine (enable_fused_mc2=1 without MegaMoe weights).
+    # When MegaMoe weights were prepared but this batch is prefill, skip it:
+    # the fused op cannot read the retained per-expert MegaMoe layout.
+    if (
+        get_ascend_config().enable_fused_mc2 == 1
+        and not use_cann_megamoe(vllm_config)
+        and get_ep_group().world_size <= 32
+    ):
         return MoECommType.FUSED_MC2
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
@@ -371,6 +492,7 @@ def _select_capacity_and_world_size_moe_comm_method(
     mc2_tokens_capacity: int,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    is_decode_batch: bool | None = None,
 ) -> MoECommType:
     if get_ascend_config().enable_fused_mc2 == 1:
         if is_mega_moe_supported():
@@ -380,7 +502,7 @@ def _select_capacity_and_world_size_moe_comm_method(
                 # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
                 # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
                 pass
-            else:
+            elif use_cann_megamoe_for_batch(num_tokens, vllm_config, is_decode_batch):
                 return MoECommType.FUSED_MC2
     num_experts_per_tok = getattr(
         vllm_config.model_config.hf_text_config,
@@ -412,6 +534,7 @@ def select_moe_comm_method(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    is_decode_batch: bool | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -422,6 +545,9 @@ def select_moe_comm_method(
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): The draft model's MoE quantization
             type, used on A5 to decide whether the draft can use mega moe.
+        is_decode_batch (bool | None): Whether this batch is a pure decode
+            step, from detect_decode_batch(). None falls back to a token-count
+            bound on decode-only hardware.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -448,6 +574,7 @@ def select_moe_comm_method(
             mc2_tokens_capacity,
             is_draft_model,
             draft_moe_quant_type,
+            is_decode_batch,
         )
     logger.debug(
         "MoE comm method selected: policy=%s, method=%s, num_tokens=%d, mc2_capacity=%s, "
