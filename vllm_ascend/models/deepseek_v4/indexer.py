@@ -35,11 +35,17 @@ from torch import nn
 # DeepseekV4Config is provided by Transformers on both supported versions.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend.attention.dsa_indexer_layout import (
+    INDEX_HEAD_DIM,
+    DSAIndexerLayout,
+    resolve_dsa_indexer_layout,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -52,6 +58,8 @@ from vllm_ascend.utils import (
     npu_stream_switch,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
+
+logger = init_logger(__name__)
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -95,38 +103,30 @@ def _is_mxfp8_dynamic(linear) -> bool:
     return isinstance(inner_method, AscendW8A8MXFP8DynamicLinearMethod)
 
 
-# The indexer K cache dtype each Ascend part implements. A5 quantizes to fp8
-# inside ``indexer_compress_epilog_v2``; A3's scatter
-# (``npu_scatter_nd_update_sk``) only takes int8 updates. Same shape as
-# ``DSA_INDEXER_KV_DTYPES`` in ``vllm/v1/attention/backends/mla/indexer.py``.
-_A5_INDEXER_KV_DTYPES = ("fp8",)
-_A3_INDEXER_KV_DTYPES = ("int8",)
+def resolve_indexer_layout(vllm_config: VllmConfig) -> DSAIndexerLayout:
+    """Resolve the indexer cache format this device implements.
+
+    ``indexer_kv_dtype="auto"`` keeps the historical default (fp8 on A5, int8
+    elsewhere). ``mxfp4`` is the opt-in A5 format, so no existing deployment
+    changes format when the option is absent.
+    """
+    supports_a5 = get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
+    return resolve_dsa_indexer_layout(vllm_config, supports_a5=supports_a5)
 
 
 def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
-    """Resolve the DeepSeek V4 indexer K cache dtype.
+    """Resolve the DeepSeek V4 indexer K cache storage dtype.
 
     The indexer K cache has no bf16 write path, so ``indexer_kv_dtype="auto"``
     resolves to the dtype this part implements and any other request is rejected
     up front, instead of failing later with a cryptic ACLNN dtype mismatch.
     """
-    if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
-        supported, default_kv_dtype, expected_dtype = _A5_INDEXER_KV_DTYPES, "fp8", torch.float8_e4m3fn
-    else:
-        supported, default_kv_dtype, expected_dtype = _A3_INDEXER_KV_DTYPES, "int8", torch.int8
-    indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(default_kv_dtype)
-    if indexer_kv_dtype not in supported:
-        raise ValueError(
-            f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the DeepSeek V4 "
-            f"indexer on this platform (expected one of {supported})."
-        )
-    # The compute dtype the indexer kernels expect. Do not derive it from
-    # upstream's ``STR_DTYPE_TO_TORCH_DTYPE``: that table maps ``"fp8"`` to the
-    # storage dtype ``torch.uint8``, not ``torch.float8_e4m3fn``.
-    return expected_dtype
+    return resolve_indexer_layout(vllm_config).data_dtype
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
+    layout: DSAIndexerLayout | None = None
+
     def __init__(
         self,
         head_dim: int,
@@ -134,26 +134,34 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         prefix: str,
         cache_config: CacheConfig,
         compress_ratio: int = 1,
+        layout: DSAIndexerLayout | None = None,
     ):
         super().__init__(head_dim, dtype, prefix, cache_config, compress_ratio)
+        self.layout = layout
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
-        num_states = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
+        layout = self.layout or resolve_indexer_layout(vllm_config)
+        block_sizes = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size]
+        num_states = block_sizes[0][0]
+        # A packed MXFP4 page (68 B per compressed row) no longer matches the
+        # page the indexer shares a KV cache group with. Pad it back to the C4
+        # state page size so the hybrid manager keeps one group; the rows stay
+        # compact, so reads keep their halved width.
+        padded_page = block_sizes[1][0] if layout.mxfp4 else None
         return AscendMLAAttentionSpec(
             block_size=num_states * self.compress_ratio,
             num_kv_heads=1,
-            head_size=self.head_dim,
-            dtype=self.dtype,
+            head_size=layout.data_head_size,
+            dtype=layout.data_dtype,
             model_version="deepseek_v4",
             cache_dtype_str=self.cache_config.cache_dtype,
-            scale_dim=1 if self.head_dim == 128 else 0,
-            scale_dtype=torch.float
-            if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
-            else torch.float16,
+            scale_dim=layout.scale_dim,
+            scale_dtype=layout.scale_dtype,
             tokens_per_state=self.compress_ratio,
+            page_size_padded=padded_page,
         )
 
     def forward(self): ...
@@ -186,30 +194,34 @@ class IndexerOverlapPlan:
 
 
 class AscendIndexerOps:
-    def __init__(self, index_topk: int) -> None:
+    def __init__(self, index_topk: int, layout: DSAIndexerLayout) -> None:
         from vllm_ascend.device.device_op import DeviceOperator
 
         self.device_operator = DeviceOperator
         self.index_topk = index_topk
+        self.layout = layout
 
     def unpack_dsa_indexer_kv_cache(self, kv_cache: tuple[torch.Tensor, ...]):
         return self.device_operator.unpack_dsa_indexer_kv_cache(kv_cache)
 
     def quantize_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.device_operator.indexer_quantize_query(query)
+        return self.device_operator.indexer_quantize_query(query, self.layout)
 
     def quantize_key_and_update_cache(
         self,
         key: torch.Tensor,
         key_cache: torch.Tensor,
+        scale_cache: torch.Tensor,
         full_cache: torch.Tensor | None,
         slot_mapping: torch.Tensor,
     ):
         return self.device_operator.indexer_quant_scatter_part1(
             key,
             key_cache,
+            scale_cache,
             full_cache,
             slot_mapping,
+            self.layout,
         )
 
     def update_scale_cache(
@@ -234,14 +246,28 @@ class AscendIndexerOps:
         metadata: typing.Any,
     ) -> torch.Tensor:
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
+        if self.layout.mxfp4:
+            # The packed-E2M1 contract (64-byte rows, uint8 K plane) is served by
+            # the packaged V2 operator: the in-tree wrapper validates a 128-wide
+            # q/key tensor that a packed FP4 tensor cannot express.
+            return self.device_operator.dsa_indexer_select_mxfp4(
+                query,
+                weights,
+                query_scale,
+                key_cache,
+                scale_cache,
+                metadata,
+                self.layout,
+                index_topk=self.index_topk,
+            )
         topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
-            query=query,
-            key=key_cache,
-            weights=self.device_operator.prepare_dsa_indexer_weights(weights),
-            query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(query_scale),
-            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
+            query=self.layout.data_view(query),
+            key=self.layout.data_view(key_cache),
+            weights=self.device_operator.prepare_dsa_indexer_weights(weights, self.layout),
+            query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(query_scale, self.layout),
+            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache, self.layout),
             topk=self.index_topk,
-            quant_mode=self.device_operator.get_dsa_indexer_quant_mode(),
+            quant_mode=self.layout.quant_mode,
             cu_seqlens_q=metadata.qli_cu_seqlens_q,
             seqused_k=metadata.qli_seqused_k,
             cmp_residual_k=metadata.qli_cmp_residual_k,
@@ -273,6 +299,7 @@ class AscendIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
+            self.layout,
         )
         return self.select_topk(
             query,
@@ -323,7 +350,15 @@ class DeepseekV4Indexer(nn.Module):
         self.topk_indices_buffer = topk_indices_buffer
         if self.skip_topk and self.topk_indices_buffer is None:
             raise ValueError("skip_topk requires topk_indices_buffer")
-        self.ops = AscendIndexerOps(index_topk=self.index_topk)
+        self.layout = resolve_indexer_layout(vllm_config)
+        if self.compress_ratio == 4:
+            logger.info_once("DeepSeek V4 indexer cache format: %s", self.layout.name)
+        if self.compress_ratio == 4 and self.head_dim != INDEX_HEAD_DIM:
+            raise ValueError(
+                f"DeepSeek V4 indexer requires head dim {INDEX_HEAD_DIM}, got {self.head_dim} "
+                f"(indexer_kv_dtype={self.layout.name!r})"
+            )
+        self.ops = AscendIndexerOps(index_topk=self.index_topk, layout=self.layout)
         self.weights_proj = ReplicatedLinear(
             config.hidden_size,
             self.n_heads,
@@ -332,16 +367,15 @@ class DeepseekV4Indexer(nn.Module):
             prefix=f"{prefix}.weights_proj",
             return_bias=False,
         )
-        k_dtype = get_indexer_k_dtype(vllm_config)
 
         if self.compress_ratio == 4:
-            # TODO(cmq): change the dtype of cache
             self.k_cache = AscendDeepseekV4IndexerCache(
-                head_dim=self.head_dim,
-                dtype=k_dtype,
+                head_dim=self.layout.data_head_size,
+                dtype=self.layout.data_dtype,
                 prefix=f"{prefix}.k_cache",
                 cache_config=cache_config,
                 compress_ratio=self.compress_ratio,
+                layout=self.layout,
             )
         self.compressor = None
         if self.compress_ratio > 1:
@@ -393,6 +427,7 @@ class DeepseekV4Indexer(nn.Module):
         _, key_scale = self.ops.quantize_key_and_update_cache(
             key,
             key_cache,
+            scale_cache,
             full_cache,
             slot_mapping,
         )
@@ -544,6 +579,7 @@ class DeepseekV4Indexer(nn.Module):
                 kv, kv_scale = self.ops.quantize_key_and_update_cache(
                     kv,
                     indexer_k_cache,
+                    indexer_scale_cache,
                     indexer_full_cache,
                     slot_mapping_indexer,
                 )
