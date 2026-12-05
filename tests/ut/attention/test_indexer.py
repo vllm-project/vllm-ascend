@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 import torch_npu
-from vllm.config import ParallelConfig
+from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
 from vllm.v1.kv_cache_interface import SparseCacheRole
@@ -26,6 +26,7 @@ from vllm_ascend.attention.indexer import (
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
+from vllm_ascend.ops.triton import sfa_indexer_layer_norm as indexer_layer_norm
 
 _KERNEL_BLOCK_SIZE = 128
 
@@ -917,3 +918,50 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+@pytest.mark.parametrize(
+    "mode,v1_capture,v2_capture,draft,expected",
+    [
+        (CUDAGraphMode.FULL, True, False, False, True),
+        (CUDAGraphMode.NONE, False, True, False, True),
+        (CUDAGraphMode.NONE, False, False, False, False),
+        (CUDAGraphMode.FULL, False, False, False, False),
+        (CUDAGraphMode.PIECEWISE, True, True, False, False),
+        (CUDAGraphMode.NONE, False, True, True, False),
+        (CUDAGraphMode.FULL, True, False, True, False),
+    ],
+)
+def test_indexer_layer_norm_graph_context(monkeypatch, mode, v1_capture, v2_capture, draft, expected):
+    ctx = SimpleNamespace(
+        cudagraph_runtime_mode=mode,
+        capturing=v1_capture,
+        is_draft_model=draft and v1_capture,
+        additional_kwargs={"capturing": v2_capture, "is_draft_model": draft and v2_capture},
+    )
+    monkeypatch.setattr(indexer_layer_norm, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(indexer_layer_norm, "get_forward_context", lambda: ctx)
+    assert indexer_layer_norm._capturing_target_decode() is expected
+
+
+@pytest.mark.parametrize("selected,preprojected", [(False, False), (True, False), (True, True)])
+def test_indexer_projects_only_the_key_slice(monkeypatch, selected, preprojected):
+    packed = torch.arange(2 * 160, dtype=torch.float32).reshape(2, 160)
+    projection = Mock(return_value=(packed, None))
+    norm = Mock(side_effect=lambda x: x + 1)
+    fast = Mock(side_effect=lambda x, module: x + 2)
+    monkeypatch.setattr(indexer_module, "strided_indexer_layer_norm", fast, raising=False)
+    backend = SimpleNamespace(
+        wk_weights_proj=projection, k_norm=norm, head_dim=128, qk_rope_head_dim=0, _use_strided_key_norm=selected
+    )
+    key, weights = AscendSFAIndexerBackend._project_k(
+        backend, packed, None, None, projected_kw=packed if preprojected else None
+    )
+    assert projection.call_count == int(not preprojected)
+    assert fast.call_count == int(selected)
+    assert norm.call_count == int(not selected)
+    view = (fast if selected else norm).call_args.args[0]
+    assert view.stride() == (160, 1) and view.data_ptr() == packed.data_ptr()
+    torch.testing.assert_close(key[:, 0], packed[:, :128] + (2 if selected else 1))
+    assert weights.data_ptr() == packed[:, 128:].data_ptr()
+    torch.testing.assert_close(weights, packed[:, 128:])
