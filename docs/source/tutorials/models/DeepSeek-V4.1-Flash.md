@@ -51,7 +51,7 @@ The following table summarizes the hardware-specific configurations.
 | --- | --- | --- | --- |
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Two nodes (W4A8): Prefill DP2/TP1/PCP4 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
 | A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
-| 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache pooling. |
+| 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache or [Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
 V2. The PD configuration uses Mooncake KV transfer, DP2/TP1/PCP4 on the
@@ -1757,7 +1757,7 @@ that includes that change to get the optimization with the same serving flags.
     INFO:     Application startup complete.
     ```
 
-### 5.3 1P1D Deployment with Memcache KV Cache Pool
+### 5.3 1P1D Deployment with a KV Cache Pool {: #53-1p1d-deployment-with-memcache-kv-cache-pool }
 
 Select the tab for the target hardware.
 
@@ -2948,6 +2948,117 @@ Select the tab for the target hardware.
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
 
+#### 5.3.4 Mooncake KV Cache Pool on 950DT {: #deepseek-v41-950dt-mooncake-pool }
+
+Start with the [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode)
+templates and launcher. This two-node example uses the original MXFP checkpoint,
+eight NPUs per node and block size 128. `MooncakeConnectorV2` transfers KV from
+Prefill to Decode. A second connector, `AscendStoreConnector`, lets Prefill
+save and load prefixes layer by layer in Mooncake Store.
+
+**Start one Mooncake master.** Install the Mooncake NPU client with the
+layerwise session and range APIs on both nodes (see the
+[Mooncake layerwise requirements](../../user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md#constraints-and-limitations)).
+On a host reachable from both containers, run:
+
+```shell
+mooncake_master --rpc_port=50088 --metrics_port=19003 --default_kv_lease_ttl=300000
+```
+
+The last flag gives KV objects a five-minute read lease (300,000 ms) across
+this master. Prefill opens the read session before it submits all the layer
+reads. On a cold worker, first-use operator compilation can delay a later read
+past a short lease. For example, a range read issued after 24 seconds returned
+`LEASE_EXPIRED` (`-707`) with a 10-second lease and succeeded with the
+five-minute lease. Choose a duration that covers the interval from session
+start to the last read. A longer lease can also delay eviction under memory
+pressure. Verify `default_kv_lease_ttl=300000` in the master startup log.
+
+**Configure the clients.** Save the following as `~/dsv41-pd/mooncake.json`
+in each container. Replace `<MASTER_IP>` with the master's reachable address.
+Size `global_segment_size` for the available host memory on each contributing
+rank. The example contributes 25 GB per contributing rank.
+
+```json
+{
+    "metadata_server": "P2PHANDSHAKE",
+    "protocol": "ascend",
+    "device_name": "",
+    "master_server_address": "<MASTER_IP>:50088",
+    "global_segment_size": "25GB"
+}
+```
+
+In **both** `run_dp_template.sh` files, add these lines before `vllm serve`:
+
+```shell
+export MOONCAKE_CONFIG_PATH="$HOME/dsv41-pd/mooncake.json"
+export PYTHONHASHSEED=0
+```
+
+**Configure the two roles.** In each 950DT template, replace the existing
+`--kv-transfer-config` value with the JSON for that role. For this pool
+verification run, set `--no-enable-prefix-caching` on both roles so repeated
+requests exercise the external pool. Keep `--swa-bounded-replay` on Prefill
+and `--no-swa-bounded-replay` on Decode.
+
+Prefill:
+
+```json
+{
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_producer",
+    "kv_load_failure_policy": "fail",
+    "kv_connector_extra_config": {
+        "connectors": [
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": 26010},
+            {"kv_connector": "AscendStoreConnector", "kv_role": "kv_producer",
+             "kv_connector_extra_config": {"backend": "mooncake", "lookup_rpc_port": "0", "use_layerwise": true}}
+        ]
+    }
+}
+```
+
+Decode:
+
+```json
+{
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_consumer",
+    "kv_load_failure_policy": "fail",
+    "kv_connector_extra_config": {
+        "connectors": [
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": 27010},
+            {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer",
+             "kv_connector_extra_config": {"backend": "mooncake", "lookup_rpc_port": "0", "use_layerwise": false}}
+        ]
+    }
+}
+```
+
+**Verify a pool hit.** Launch Decode, Prefill and the proxy using the 950DT
+commands in [Section 5.2](#52-1p1d-pd-disaggregated-deployment). After all
+backend endpoints pass `/health`, send two requests through the proxy with a
+shared prefix longer than one block and a different suffix:
+
+```shell
+export SERVICE_URL="http://<PROXY_IP>:1999"
+for suffix in first second; do
+    python3 - "$suffix" <<'PY' | curl -fsS "$SERVICE_URL/v1/chat/completions" -H 'Content-Type: application/json' --data-binary @-
+import json
+import sys
+
+prompt = "The calibration log shows a stable reading. " * 128 + sys.argv[1]
+print(json.dumps({"model": "dsv41", "messages": [{"role": "user", "content": prompt}], "max_tokens": 16}))
+PY
+done
+```
+
+Both requests should complete. For the second request, check the Prefill
+rank logs for positive `kvpool hit tokens` and `need to load` counts. Check
+all eight ranks because the proxy can route the requests to different ones.
+This distinguishes reuse from Mooncake Store from the ordinary P-to-D handoff.
+
 ### 5.4 Multi-Node Colocated Deployment
 
 === "A2 series"
@@ -3340,6 +3451,5 @@ For common environment, installation, and parameter issues, refer to the
   `FULL_DECODE_ONLY` ACL Graph with DSpark draft graph execution enabled.
 - Production performance qualification and task-level accuracy evaluation are
   not complete.
-- The 950DT pooling example uses Memcache for storage and
-  `MooncakeConnectorV2` for P-to-D KV transfer. Verify external pool
-  hits as described in [Section 5.3.1.4](#5314-start-the-proxy-and-verify-pooling).
+- On 950DT, verify external prefix hits on Prefill for the selected pool backend:
+  [Memcache](#5314-start-the-proxy-and-verify-pooling) or [Mooncake Store](#deepseek-v41-950dt-mooncake-pool).
