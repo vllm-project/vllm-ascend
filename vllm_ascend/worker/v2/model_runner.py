@@ -151,6 +151,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.worker.v2.sample.aclgraph import TargetSamplingAclGraphRunner
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -364,6 +365,7 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
+        self._target_sampling_graph_runner: TargetSamplingAclGraphRunner | None = None
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
@@ -592,6 +594,9 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
+        target_sampling_runner = getattr(self, "_target_sampling_graph_runner", None)
+        if target_sampling_runner is not None:
+            target_sampling_runner.destroy()
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
@@ -736,6 +741,9 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
+        target_sampling_graph_runner = getattr(self, "_target_sampling_graph_runner", None)
+        if target_sampling_graph_runner is not None:
+            target_sampling_graph_runner.destroy()
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
@@ -813,8 +821,70 @@ class NPUModelRunner(GPUModelRunner):
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
-            return super().capture_model(profile_only=profile_only)
+                cuda_graph_size = super().capture_model()
+            else:
+                cuda_graph_size = super().capture_model(profile_only=profile_only)
+            cuda_graph_size += self._capture_target_sampling_graphs(profile_only=profile_only)
+            return cuda_graph_size
+
+    def _capture_target_sampling_graphs(self, *, profile_only: bool = False) -> int:
+        """Capture opt-in target sampling and verification ACLGraphs into the shared graph pool."""
+        ascend_config = getattr(self, "ascend_config", None)
+        if (
+            ascend_config is None
+            or not ascend_config.ascend_compilation_config.enable_target_sampling_aclgraph
+            or self.model_config.enforce_eager
+            or not self.is_last_pp_rank
+            or self._is_diffusion_gemma
+            or (not vllm_version_is("0.34.0") and getattr(self, "masked_token_ids", None) is not None)
+            or self.cudagraph_manager is None
+            or not self.cudagraph_manager.needs_capture()
+        ):
+            return 0
+        if getattr(self, "_target_sampling_graph_runner", None) is None:
+            self._target_sampling_graph_runner = TargetSamplingAclGraphRunner(
+                self.vllm_config,
+                self.device,
+                max_num_reqs=self.max_num_reqs,
+                max_num_tokens=self.max_num_tokens,
+                vocab_size=self.vocab_size,
+                hidden_size=self.model_config.get_hidden_size(),
+                hidden_dtype=self.dtype,
+                decode_query_len=self.decode_query_len,
+                num_speculative_steps=self.num_speculative_steps,
+            )
+        target_runner = self._target_sampling_graph_runner
+        assert target_runner is not None
+        draft_logits = self.speculator.draft_logits if self.speculator is not None else None
+        capture_sizes = (
+            getattr(self.compilation_config, "decode_cudagraph_capture_request_sizes", None)
+            or self.compilation_config.cudagraph_capture_sizes
+        )
+        torch.accelerator.empty_cache()
+        start_free = torch.accelerator.get_memory_info()[0]
+        try:
+            captured = target_runner.capture(
+                model_state=self.model_state,
+                sampler=self.sampler,
+                rejection_sampler=self.rejection_sampler,
+                draft_logits=draft_logits,
+                capture_sizes=capture_sizes,
+                graph_pool=self.cudagraph_manager.pool,
+                capture_stream=self.cudagraph_manager.capture_stream,
+                batch_sharder=getattr(self, "batch_sharder", None),
+                pcp_manager=self.pcp_manager,
+                lora_config=self.lora_config,
+                profile_only=profile_only,
+            )
+            torch.accelerator.empty_cache()
+            if not captured:
+                return 0
+            end_free = torch.accelerator.get_memory_info()[0]
+            return max(0, start_free - end_free)
+        finally:
+            if profile_only:
+                target_runner.destroy()
+                torch.accelerator.empty_cache()
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -1334,10 +1404,41 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
-        and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        """Override GPUModelRunner.sample for opt-in ACLGraph sampling and lmhead TP.
+
+        When ``enable_target_sampling_aclgraph`` is enabled and the step uses
+        supported sampling/verification parameters, replay the captured
+        LM-head + sampling/verification graph; otherwise fall back cleanly to
+        the eager or lmhead-TP path.
+        """
         if not lmhead_tp_enable():
+            graph_runner = getattr(self, "_target_sampling_graph_runner", None)
+            masked_tokens = not vllm_version_is("0.34.0") and getattr(self, "masked_token_ids", None) is not None
+            if graph_runner is not None and not masked_tokens:
+                draft_logits = self.speculator.draft_logits if self.speculator is not None else None
+                if graph_runner.can_replay(
+                    hidden_states=hidden_states,
+                    input_batch=input_batch,
+                    grammar_output=grammar_output,
+                    sampler=self.sampler,
+                    rejection_sampler=self.rejection_sampler,
+                    draft_logits=draft_logits,
+                    batch_sharder=getattr(self, "batch_sharder", None),
+                    pcp_manager=self.pcp_manager,
+                    lora_config=self.lora_config,
+                    model_state=self.model_state,
+                ):
+                    pp_handler = getattr(self, "pp_handler", None)
+                    speculative = input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
+                    return graph_runner.replay(
+                        hidden_states=hidden_states,
+                        input_batch=input_batch,
+                        sampler=self.sampler,
+                        req_states=self.req_states,
+                        speculative=speculative,
+                        output_copy_stream=getattr(self, "output_copy_stream", None),
+                        pp_broadcast_stream=pp_handler.broadcast_stream if pp_handler is not None else None,
+                    )
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
