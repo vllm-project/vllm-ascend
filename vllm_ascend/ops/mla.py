@@ -264,7 +264,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             layer_quant_config=quant_config,
         )
 
-        # Fused preprocess (mlapo/prolog_v3) owns transpose+NZ for these
+        # Fused preprocessing owns transpose+NZ for these
         # layers, so quant methods must skip their own NZ conversion.
         # Mark before VLLM calls process_weights_after_loading on submodules.
         mark_fused_preprocess_weights(self.mla_attn.impl)
