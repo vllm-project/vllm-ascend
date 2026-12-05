@@ -5,6 +5,7 @@ from typing import Any
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
@@ -20,11 +21,51 @@ from vllm_ascend.ops.linear import (
     AscendReplicatedLinear,
     AscendRowParallelLinear,
     AscendUnquantizedLinearMethod,
+    _pack_transposed_nz_weight,
+    unquantized_gemm,
+    unquantized_gemm_fake,
 )
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("output_size,alignment", [(12, 16), (32, 1)])
+def test_transposed_nz_projection_preserves_values_padding_and_reload(output_size, alignment):
+    weight = torch.randn(output_size, 64, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        weight=torch.nn.Parameter(weight.clone(), requires_grad=False),
+        output_projection_alignment=alignment,
+    )
+    parameter = layer.weight
+    x = torch.randn(6, 64, dtype=torch.bfloat16)
+    with (
+        patch("torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor.clone()),
+        patch("vllm_ascend.ops.linear.maybe_trans_nz", side_effect=lambda tensor: tensor.clone()),
+    ):
+        _pack_transposed_nz_weight(layer)
+        pointer = layer._transposed_nz_weight_buf.data_ptr()
+        for reload_index in range(3):
+            assert layer.weight is parameter
+            assert layer.weight.shape == weight.shape
+            actual = unquantized_gemm(x, layer.weight)
+            torch.testing.assert_close(actual, torch.nn.functional.linear(x, weight))
+            metadata = unquantized_gemm_fake(x, layer.weight)
+            assert metadata.shape == actual.shape
+            assert metadata.stride() == actual.stride()
+            assert layer._transposed_nz_weight_buf.data_ptr() == pointer
+            if output_size < alignment:
+                torch.testing.assert_close(
+                    layer._transposed_nz_weight_buf[:, output_size:],
+                    torch.zeros(64, alignment - output_size, dtype=torch.bfloat16),
+                )
+            AscendUnquantizedLinearMethod.restore_weights_for_rl_loading(None, layer)
+            assert layer.weight.is_contiguous()
+            torch.testing.assert_close(layer.weight, weight)
+            weight = torch.randn_like(weight)
+            layer.weight.data.copy_(weight)
+            _pack_transposed_nz_weight(layer)
 
 
 class BaseLinearTest(unittest.TestCase):
