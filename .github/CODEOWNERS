@@ -294,7 +294,7 @@
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 
 # observability
-/vllm_ascend/observability @wenjinhust
+/vllm_ascend/observability @wenjinhust @djh95 @alex7092
 
 # profiler
 # /vllm_ascend/profiler
