@@ -117,5 +117,6 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # admission accounting.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_hybrid_prefix_cache  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

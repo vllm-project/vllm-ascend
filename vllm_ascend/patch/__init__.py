@@ -321,6 +321,17 @@
 #       Remove once upstream exposes the PD role to the coordinator or
 #       removes the EAGLE last-block drop for verified prompt blocks.
 #
+# ** File: platform/patch_hybrid_prefix_cache.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: KVCacheManager.get_computed_blocks_for_connector on vLLM 0.34.0.
+#   Why: A lagging sliding-window group can lack history before the KV transfer
+#   starts, causing a cache-block truncation assertion or an invalid local hit.
+#   How: Reconcile a divergent window hit with the existing common-prefix lookup.
+#   Preserve recurrent-state-only backfill and leave newer vLLM versions intact.
+#   Related PR: https://github.com/vllm-project/vllm/pull/69349
+#   Future plan: Remove after the upstream fix is available in every supported
+#   release; this compatibility wrapper does not replace the upstream PR.
+#
 # ** 11. File: platform/patch_mamba_block_aligned_split.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
