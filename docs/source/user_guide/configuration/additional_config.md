@@ -180,11 +180,11 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 
 **ascend_warmup_config**
 
-Both warmups run on a background thread during weight loading. The worker waits for them at the end of model loading, before memory profiling and KV cache allocation.
+When enabled, NZ warmup runs on a background thread during weight loading. The worker waits for it at the end of model loading, before memory profiling and KV cache allocation. Registered Triton kernels are warmed up separately during startup, before graph capture.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
-| `enable_early_kernel_warmup` | bool | `False` | Compile the rejection sampler, penalty, and RMS norm Triton warmup kernels while weights load, so the regular kernel warmup hits the Triton cache. |
+| `enable_early_kernel_warmup` | bool | `False` | Deprecated. Accepted for compatibility with existing configurations and has no effect. |
 | `enable_early_nz_warmup` | bool | `False` | Pay the one-time lazy initialization of the first NZ format cast while weights load. Independent of the quantization scheme. |
 
 **eplb_config**
