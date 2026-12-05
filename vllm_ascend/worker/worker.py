@@ -825,6 +825,11 @@ class NPUWorker(GPUWorker):
             # The memory_profiling context will also compute torch_peak_increase
             # on exit, but we override it below with this pre-graph value.
             profile_torch_peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
+            # Eager MoE subgraphs own private-pool blocks that cannot be lent
+            # to eager allocations. Budget that reserved slack before sizing KV.
+            slack = getattr(self.model_runner, "prefill_moe_graph_pool_slack", 0)
+            if isinstance(slack, int):
+                profile_torch_peak += slack
 
         # Override torch_peak_increase with the pre-graph-capture value to
         # avoid double-counting graph pool memory as activation memory.
