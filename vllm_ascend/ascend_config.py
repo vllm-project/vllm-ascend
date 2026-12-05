@@ -1307,6 +1307,11 @@ class AscendConfig:
 
         quant_type = getattr(hf_text_config, "moe_quantize", getattr(hf_text_config, "quantize", None))
         if quant_type is None:
+            if getattr(model_config, "quantization", "") is None and get_current_hardware_profile().supports(
+                HardwareCapability.CANN_MEGAMOE_MXFP
+            ):
+                logger.warning("The A5 MegaMoE kernel requires quantized MoE weights.")
+                return False
             return True
         quant_name = str(getattr(quant_type, "name", quant_type)).lower()
         supported_quant_names = {
