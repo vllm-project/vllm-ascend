@@ -389,10 +389,18 @@ class Executor:
 
     def __init__(self, **kwargs):
         self.calls = []
+        self._batch_descriptor = None
 
-    def submit(self, tasks):
+    @property
+    def uses_external_events(self) -> bool:
+        # Mirrors DeviceMetadataExecutor: descriptor-keyed submissions
+        # (non-breakable PIECEWISE) are the only external-event ones.
+        return self._batch_descriptor is not None
+
+    def submit(self, tasks, batch_descriptor=None):
         self.calls.append("submit")
         self.submission_in_flight = True
+        self._batch_descriptor = batch_descriptor
 
     def wait(self, stage, group_id):
         self.calls.append("wait")
@@ -400,6 +408,7 @@ class Executor:
     def release(self):
         self.calls.append("release")
         self.submission_in_flight = False
+        self._batch_descriptor = None
 
 
 class Builder:
@@ -537,3 +546,73 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     prepare(state, Builder(), full=True)
     state.finish()
     assert state.executor.calls == []
+
+
+def test_run_build_consumes_piecewise_defer_flag(state):
+    """The routed builder defers PIECEWISE producers (device_metadata set).
+
+    run_build must consume the vllm-ascend kwarg itself (attention builders
+    never see it) and keep the producers un-submitted until begin_forward,
+    which run_pw_graph calls with the forward's batch descriptor.
+    """
+    from vllm_ascend.worker.v2.model_states.default import _route_metadata_builder
+
+    builder = Builder()
+    seen = {}
+
+    def build_attn_metadata(**kwargs):
+        seen.update(kwargs)
+        builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
+        return {}
+
+    routed = _route_metadata_builder(state, build_attn_metadata)
+    routed(
+        attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
+        full_graph_mode=False,
+        defer_metadata_submission=True,
+    )
+    assert "defer_metadata_submission" not in seen
+    assert state.executor.calls == []  # deferred: nothing submitted at prepare time
+    # The next build fails fast instead of silently rebuilding live inputs.
+    with pytest.raises(RuntimeError, match="not retired"):
+        routed(
+            attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
+            full_graph_mode=False,
+            defer_metadata_submission=True,
+        )
+    # run_pw_graph retires the deferral; finish_execution releases it.
+    state.begin_forward()
+    state.finish()
+    assert state.executor.calls == ["submit", "wait", "release"]
+
+    # Without the flag the eager path keeps the prepare-time auto-submit.
+    routed(
+        attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
+        full_graph_mode=False,
+    )
+    assert state.executor.calls == ["submit", "wait", "release", "submit"]
+    state.finish()
+
+
+def test_generic_metadata_builder_swallows_the_defer_flag():
+    """The generic builder swallows the flag (device_metadata=None).
+
+    The flag stays absent for generic models, and a truthy flag fails loudly
+    instead of silently degrading: only the device-metadata protocol may
+    consume it.
+    """
+    from vllm_ascend.worker.v2.model_states.default import _route_metadata_builder
+
+    seen = {}
+
+    def build_attn_metadata(**kwargs):
+        seen.update(kwargs)
+        return {}
+
+    generic = _route_metadata_builder(None, build_attn_metadata)
+    generic(defer_metadata_submission=False, num_tokens=3)
+    assert seen == {"num_tokens": 3}
+
+    with pytest.raises(RuntimeError, match="device-metadata"):
+        generic(defer_metadata_submission=True)
+    assert seen == {"num_tokens": 3}
