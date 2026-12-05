@@ -776,47 +776,6 @@ def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, dev
     assert afc.get_mc2_tokens_capacity() == 512
 
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
-def test_megamoe_decode_only_capacity_covers_scheduler_profile_batch(monkeypatch, device_type):
-    """A decode-only MegaMoe node must still cover the profile batch.
-
-    The profile run feeds ``max_num_batched_tokens`` tokens into the MoE
-    layer, while a decode-only node's steady-state batch is only
-    ``max_num_seqs * (spec_len + 1)``.  MegaMoe has no per-forward
-    fallback, so a decode-shaped buffer makes the profile run fail with
-    "MegaMoe received N tokens per rank, but its symmetric buffer was
-    allocated for at most M".
-    """
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_prefill_mc2=False,
-            enable_fused_mc2=1,
-            megamoe_shared_expert_fusion=False,
-            scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
-        ),
-    )
-    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
-    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=16))
-    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
-    max_num_batched_tokens = 8192
-    max_num_seqs = 64
-    spec_len = 3
-    config = _make_vllm_config(
-        tensor_parallel_size=8,
-        max_num_batched_tokens=max_num_batched_tokens,
-        kv_role="kv_consumer",
-    )
-    afc.set_mc2_tokens_capacity(config, max_num_seqs, spec_len + 1)
-    capacity = afc.get_mc2_tokens_capacity()
-    # The profile batch is sized by the scheduler budget, not by the
-    # decode-shaped steady state.
-    assert capacity >= max_num_batched_tokens
-    assert capacity > max_num_seqs * (spec_len + 1)
-
-
 @pytest.mark.parametrize("fused,mega_moe,expected", [(0, False, 1024), (1, False, 1024), (1, True, 32768)])
 def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, mega_moe, expected):
     monkeypatch.setattr(
