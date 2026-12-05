@@ -86,9 +86,6 @@ def _plan_gdn_checkpoint(
         or not 0 < start < end == request.num_prompt_tokens == request.num_tokens
     ):
         return None
-    pages = checkpoint_pages(scheduler.kv_cache_manager)
-    if pages.take_native_retry(request.request_id):
-        return None
     hash_size = scheduler.hash_block_size
     alignment = scheduler.mamba_prefill_checkpoint_alignment
     position = get_mamba_prefill_checkpoint_position(
@@ -114,7 +111,7 @@ def _plan_gdn_checkpoint(
             ):
                 return None
             groups.append(MambaPrefillCheckpointGroup(group_id, spec.block_size))
-    if not groups or pages.pool.get_num_free_blocks() <= len(groups):
+    if not groups or scheduler.kv_cache_manager.block_pool.get_num_free_blocks() <= len(groups):
         return None
     return MambaPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
 

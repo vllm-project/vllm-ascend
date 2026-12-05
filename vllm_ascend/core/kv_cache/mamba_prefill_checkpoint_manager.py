@@ -51,16 +51,6 @@ class MambaPrefillCheckpointManager:
         self._next_reservation_id = 0
         # EngineCore retains each SchedulerOutput until update_from_output.
         self.step_reservations: dict[int, dict[int, str]] = {}
-        self._native_retries: set[str] = set()
-
-    def retry_native(self, request_id: str) -> None:
-        self._native_retries.add(request_id)
-
-    def take_native_retry(self, request_id: str) -> bool:
-        if request_id not in self._native_retries:
-            return False
-        self._native_retries.remove(request_id)
-        return True
 
     def reserve(self, plan: MambaPrefillCheckpointPlan) -> _Reservation | None:
         hash_size = self.pool.hash_block_size
@@ -105,7 +95,6 @@ class MambaPrefillCheckpointManager:
             self.finish(reservation_id)
 
     def cancel_request(self, request_id: str) -> None:
-        self._native_retries.discard(request_id)
         for reservation in self._pending.values():
             if reservation.plan.request_id == request_id:
                 reservation.cancelled = True

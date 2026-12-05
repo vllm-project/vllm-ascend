@@ -92,11 +92,9 @@ def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, 
     # Keep the upstream estimator, allocation, and running-state CoW intact.
     kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + plan.num_pages
     blocks = _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
-    pages = checkpoint_pages(self)
     if blocks is None:
-        pages.retry_native(plan.request_id)
         return None
-    reservation = pages.reserve(plan)
+    reservation = checkpoint_pages(self).reserve(plan)
     if reservation is None:
         raise RuntimeError("Admitted checkpoint pages unavailable")
     step.reservations.append(reservation)
