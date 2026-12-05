@@ -41,15 +41,36 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         runner_only_attn_layers: set[str] | None = None,
         cache_dtype: str | None = None,
         excluded_cache_components: set[tuple[str, int]] | None = None,
+        independent_pool_ranges: dict[int, tuple[int, int]] | None = None,
     ) -> None:
         # The upstream constructor changed between v0.28 and main. Set the two
         # fields consumed by this subclass directly, then delegate each logical
         # component to the version-specific upstream constructor below.
         self.device = device
         self._meta = None
+        self._pool_zeroers = []
         runner_only_attn_layers = runner_only_attn_layers or set()
         excluded_cache_components = excluded_cache_components or set()
         groups = list(attn_groups_iter)
+        if independent_pool_ranges:
+            groups_by_range = {}
+            for group in groups:
+                bounds = independent_pool_ranges.get(group.kv_cache_group_id, (0, num_blocks))
+                groups_by_range.setdefault(bounds, []).append(group)
+            self._zeroers = []
+            for (start, end), pool_groups in groups_by_range.items():
+                zeroer = AscendV2KVBlockZeroer(
+                    device,
+                    pool_groups,
+                    kernel_block_sizes,
+                    static_forward_context,
+                    num_blocks=end,
+                    runner_only_attn_layers=runner_only_attn_layers,
+                    cache_dtype=cache_dtype,
+                    excluded_cache_components=excluded_cache_components,
+                )
+                self._pool_zeroers.append((start, end, zeroer))
+            return
         # The 4th component of an mxfp8 tuple is the static checkpoint V
         # scale: clearing a recycled block must preserve it.
         layer_caches: dict[str, Any] = {}
@@ -105,10 +126,15 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
             )
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
+        for start, end, zeroer in self._pool_zeroers:
+            owned = [block_id for block_id in block_ids if start <= block_id < end]
+            zeroer.zero_block_ids(owned)
         for zeroer in self._zeroers:
             zeroer.zero_block_ids(block_ids)
 
     def warmup(self, num_kv_blocks: int) -> None:
+        for _, end, zeroer in self._pool_zeroers:
+            zeroer.warmup(min(num_kv_blocks, end))
         for zeroer in self._zeroers:
             zeroer.warmup(num_kv_blocks)
 

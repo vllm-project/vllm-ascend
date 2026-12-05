@@ -120,6 +120,15 @@ class PreemptOffloadWorker:
                     mamba_layers[layer_name] = layer_spec
 
         unique_gpu_caches: dict[str, torch.Tensor] = {}
+        addressable_blocks = (
+            {
+                name: self.kv_cache_config.num_blocks_of(descriptor)
+                for descriptor in self.kv_cache_config.kv_cache_tensors
+                for name in descriptor.layers
+            }
+            if getattr(self.kv_cache_config, "independent_pool_ranges", {})
+            else {}
+        )
         cache_name_by_ptr: dict[int, str] = {}
         mamba_cache_name_by_view: dict[tuple[int, torch.Size, tuple[int, ...], torch.dtype, bool], str] = {}
         cache_name_max_size: dict[int, int] = {}
@@ -131,7 +140,11 @@ class PreemptOffloadWorker:
                     continue
                 mamba_spec = mamba_layers.get(layer_name)
                 ptr = single_tensor.data_ptr()
-                layer_tensor_scale = single_tensor.shape[0] // self.num_gpu_blocks
+                logical_blocks = addressable_blocks.get(layer_name, self.num_gpu_blocks)
+                assert single_tensor.shape[0] % logical_blocks == 0, (
+                    f"{layer_name}: {single_tensor.shape[0]} kernel rows for {logical_blocks} addressable blocks"
+                )
+                layer_tensor_scale = single_tensor.shape[0] // logical_blocks
                 # One tensor row is a kernel block; scale counts rows per logical block.
                 layer_tensor_size = single_tensor.element_size() * single_tensor[0].numel() * layer_tensor_scale
                 if mamba_spec is not None:

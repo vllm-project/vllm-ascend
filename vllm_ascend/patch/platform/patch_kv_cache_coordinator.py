@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import replace
 from math import lcm
@@ -12,6 +12,7 @@ import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.core.independent_block_pools import IndependentDeviceBlockPools, OffsetBlockPool
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
@@ -31,7 +32,7 @@ if vllm_version_is("0.34.0"):
         KVCacheBlock,
     )
 
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager, MambaManager
 
 if vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import get_manager_for_kv_cache_spec
@@ -170,6 +171,19 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        self.primary_block_pool = self.block_pool
+        self.independent_group_pools = {
+            group_id: OffsetBlockPool(
+                start,
+                end,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            for group_id, (start, end) in getattr(kv_cache_config, "independent_pool_ranges", {}).items()
+        }
 
         # KV cache group indices that get the EAGLE last-block drop.
         self.eagle_group_ids: set[int] = {  # type: ignore[no-redef]
@@ -194,7 +208,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         self.single_type_managers = tuple(
             get_manager_for_kv_cache_spec(
                 kv_cache_spec=_manager_spec(kv_cache_group.kv_cache_spec),
-                block_pool=self.block_pool,
+                block_pool=self.independent_group_pools.get(i, self.primary_block_pool),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=(
@@ -207,6 +221,8 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        if self.independent_group_pools:
+            self.block_pool = IndependentDeviceBlockPools(self.primary_block_pool, self.independent_group_pools)
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
         # different KV cache groups have different block sizes, the actual block size
@@ -277,6 +293,66 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 if isinstance(manager, MambaManager):
                     manager.drop_eagle_checkpoint_block = True
 
+    def _block_pool_for_group(self, group_id: int):
+        return getattr(self, "independent_group_pools", {}).get(group_id, self.block_pool)
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        if not self.independent_group_pools:
+            return super().get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+            )
+        if self.retention_interval != 0:
+            prefill_end = 0
+        needs = {}
+        for group_id, manager in enumerate(self.single_type_managers):
+            if isinstance(manager, CrossAttentionManager):
+                count = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_encoder_tokens,
+                    [],
+                    0,
+                    0,
+                    num_encoder_tokens,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            else:
+                count = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[group_id],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                )
+            pool = manager.block_pool
+            needs[pool] = needs.get(pool, 0) + count
+        if any(count > pool.get_num_free_blocks() for pool, count in needs.items()):
+            # Match Core's non-admissible-request sentinel. Primary free space
+            # cannot compensate for an exhausted independent window allocator.
+            return self.primary_block_pool.num_gpu_blocks + 1
+        return needs.get(self.primary_block_pool, 0)
+
     @property
     def _cache_hit_alignment_tokens(self) -> int:
         tail_alignment = getattr(self, "tail_pool_alignment", 1)
@@ -317,7 +393,9 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
 
             # Try to find an existing group with the same spec
             for idx, group in enumerate(self.attention_groups):
-                if group.spec == spec:
+                if group.spec == spec and self._block_pool_for_group(group.group_ids[0]) is self._block_pool_for_group(
+                    i
+                ):
                     assert manager_cls is group.manager_cls, "Expected same manager class for identical KV cache specs."
                     group.group_ids.append(i)
                     if use_eagle and not group.use_eagle:
@@ -451,7 +529,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                     block_hashes=_get_block_hashes(spec),
                     max_length=_max_length,
                     kv_cache_group_ids=group_ids,
-                    block_pool=self.block_pool,
+                    block_pool=self._block_pool_for_group(first_group_id),
                     kv_cache_spec=spec,
                     drop_eagle_block=drop_eagle_block,
                     alignment_tokens=self._cache_hit_alignment_tokens,
@@ -513,7 +591,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 block_hashes=block_hashes,
                 max_length=max_cache_hit_length,
                 kv_cache_group_ids=group_ids,
-                block_pool=self.block_pool,
+                block_pool=self._block_pool_for_group(group_ids[0]),
                 kv_cache_spec=spec,
                 drop_eagle_block=use_eagle and not self.skips_eagle_block_drop,
                 alignment_tokens=self._cache_hit_alignment_tokens,

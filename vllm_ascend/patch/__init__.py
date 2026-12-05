@@ -1445,3 +1445,24 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+
+# ** Files: platform/patch_independent_cache_planning.py,
+#           platform/patch_decode_bench_connector.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Targets: vLLM 0.34 KV-cache planning, DecodeBench scheduler/worker and
+# KVCacheManager.get_computed_blocks_for_connector.
+# Why: fixed Kimi draft pools need a separate backing budget and tensor
+# capacities; synthetic loads must not overwrite another request or resume
+# from a recurrent checkpoint belonging to a different token boundary.
+# How: checked startup planner rewrite, Ascend-owned metadata subclasses and
+# request-page-aware DecodeBench subclasses. Prefix adaptation is restricted
+# to Kimi paired configs using DecodeBench, including MultiConnector.
+# Lifetime: engine-owned allocators and worker-owned metadata; installation
+# changes process-local entry points once and does not add a mutable registry.
+# Related PR: this change packages the deployed Ascend fixes; no upstream PR
+# currently provides the complete v0.34 paired-layout/DecodeBench contract.
+# General pool work is tracked separately in vllm-ascend PR #19096; GQA layout
+# and backend selection are handled separately in PR #23177.
+# Future plan: upstream native fixed-pool budgeting/capacity and request-owned
+# synthetic restoration, then remove the version-scoped bridges when every
+# supported vLLM release exposes those extension points.

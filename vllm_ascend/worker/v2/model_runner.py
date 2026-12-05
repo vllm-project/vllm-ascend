@@ -512,6 +512,7 @@ class NPUModelRunner(GPUModelRunner):
             num_blocks=self.kv_cache_config.num_blocks,
             cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
+            independent_pool_ranges=getattr(self.kv_cache_config, "independent_pool_ranges", {}),
         )
         if is_c8_mxfp_kv_quant(self.vllm_config):
             # The zeroer skips the static V scales (4th tuple component); the

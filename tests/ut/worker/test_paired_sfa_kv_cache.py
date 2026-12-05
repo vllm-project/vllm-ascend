@@ -12,9 +12,10 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayout, KVCacheTensor, MambaSpec, compute_layout_strides
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 NUM_BLOCKS = 4
@@ -187,6 +188,50 @@ def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeyp
     assert k_cache.shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 512)
     assert v_cache.shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 64)
     assert k_cache.dtype == v_cache.dtype == spec.dtype
+
+
+@pytest.mark.parametrize("primary_blocks", [4, 12])
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Released cache bridge")
+def test_independent_gqa_window_materializes_every_addressable_page(monkeypatch, vllm_config, primary_blocks):
+    _, specs = make_paired_cache(vllm_config, torch.float32, with_draft=False)
+    vllm_config.max_in_flight_tokens = 128
+    vllm_config.scheduler_config.max_num_seqs = 12
+    name = "draft_model.layers.0.attn"
+    draft = SlidingWindowSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.bfloat16,
+        sliding_window=2048,
+        extra_retained_tokens=3,
+        is_draft=True,
+        dcp_sharded=False,
+    )
+    specs[name] = draft
+    groups = paired_sfa_cache_groups(vllm_config, specs)
+    plan = paired_sfa_cache_config(vllm_config, groups, num_blocks=primary_blocks)
+    raw = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
+    group_id = len(groups) - 1
+    start, end = plan.independent_pool_ranges[group_id]
+    assert start == primary_blocks
+    assert raw[name].numel() == end * draft.page_size_bytes
+    backend = SimpleNamespace(
+        get_kv_cache_shape=lambda blocks, block, heads, size, *args: (2, blocks, block, heads, size)
+    )
+    reshaped = attn_utils._reshape_kv_cache_v2(
+        attn_groups=[AttentionGroup(backend, [name], draft, group_id)],
+        kv_cache_raw_tensors=raw,
+        cache_dtype="int8",
+        kernel_block_sizes=[128] * len(groups),
+        shared_kv_cache_layers={},
+        kv_cache_config=plan,
+    )
+    key, value = reshaped[name]
+    assert key.shape == value.shape == (end, 128, 1, 4)
+    before = raw["model.layers.3.attn"].clone()
+    key[end - 1].fill_(1)
+    value[end - 1].fill_(2)
+    torch.testing.assert_close(raw["model.layers.3.attn"], before)
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
