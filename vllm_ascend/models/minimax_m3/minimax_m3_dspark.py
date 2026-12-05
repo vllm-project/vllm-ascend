@@ -26,7 +26,7 @@ from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkModel
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
-from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
+from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP, MiniMaxM3SparseForCausalLM
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 
 PREFIX = "language_model.model.dspark."
@@ -225,6 +225,7 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
 
 
 class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
+    mx_quant_scale_policy = MiniMaxM3SparseForCausalLM.mx_quant_scale_policy
     model_cls = MiniMaxFlashDSparkModel
 
     def __init__(self, *, vllm_config, prefix=""):

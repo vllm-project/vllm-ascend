@@ -15,7 +15,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,6 +24,14 @@ from vllm import envs
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.quantization.mx_scale_policy import (
+    DEFAULT_MX_QUANT_SCALE_POLICY,
+    DynamicMXQuantScaleAlg,
+    MXQuantScalePolicy,
+    extract_mx_quant_scale_policy,
+    get_active_init_mx_quant_scale_policy,
+    resolve_model_mx_quant_scale_policy,
+)
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     enable_sfa,
@@ -46,21 +53,82 @@ def is_fused_moe_layer(layer: torch.nn.Module) -> bool:
     return isinstance(layer, (MoERunner, RoutedExperts))
 
 
-class DynamicMXQuantScaleAlg(IntEnum):
-    MAX_EXPONENT = 0
-    CEIL = 1
+_FP8_DYNAMIC_MX_QUANT_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+)
 
 
-def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
-    """Select the MX scale algorithm used by DynamicMxQuantV3.
+def get_mx_quant_scale_policy(vllm_config=None) -> MXQuantScalePolicy:
+    """Return the active MX quantization scale policy for ``vllm_config``.
+
+    Resolution order (returns ``DEFAULT_MX_QUANT_SCALE_POLICY`` immediately
+    when ``vllm_config.quant_config`` is ``None``):
+    1. Explicit ``quant_config.mx_quant_scale_policy`` override.
+    2. Model-owned policy scoped to the active ``initialize_model`` call
+       (isolating target and draft models that share a ``quant_config``).
+    3. Model-owned policy resolved from ``vllm_config.model_config``'s model
+       class.
+    4. ``DEFAULT_MX_QUANT_SCALE_POLICY``.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+
+    quant_config = getattr(vllm_config, "quant_config", None)
+    if quant_config is None:
+        return DEFAULT_MX_QUANT_SCALE_POLICY
+
+    quant_policy = extract_mx_quant_scale_policy(quant_config)
+    if quant_policy is not None:
+        return quant_policy
+
+    active_policy = get_active_init_mx_quant_scale_policy()
+    if active_policy is not None:
+        return active_policy
+
+    model_policy = resolve_model_mx_quant_scale_policy(getattr(vllm_config, "model_config", None))
+    if model_policy is not None:
+        return model_policy
+
+    return DEFAULT_MX_QUANT_SCALE_POLICY
+
+
+def _enforce_and_map_scale_alg(
+    scale_alg: DynamicMXQuantScaleAlg | int,
+    *,
+    require_fp8_dst: bool = False,
+    dst_type: torch.dtype | int = torch.float8_e4m3fn,
+) -> int:
+    if require_fp8_dst and dst_type not in _FP8_DYNAMIC_MX_QUANT_DTYPES:
+        return int(DynamicMXQuantScaleAlg.MAX_EXPONENT)
+
+    if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
+        return int(DynamicMXQuantScaleAlg.MAX_EXPONENT)
+
+    return int(DynamicMXQuantScaleAlg(scale_alg))
+
+
+def get_dynamic_mx_quant_scale_alg(
+    vllm_config=None,
+    *,
+    dst_type: torch.dtype | int = torch.float8_e4m3fn,
+) -> int:
+    """Select the MX scale algorithm used by DynamicMxQuantV3 for FP8 targets.
 
     ``scale_alg=0`` derives a shared exponent directly from the block's
-    maximum absolute value. ``scale_alg=1`` first maps that maximum to the
-    destination FP8 range, then rounds the E8M0 scale exponent up to avoid
-    quantization overflow. MiniMax M3 checkpoints require the latter.
+    maximum absolute value, which clamps values in ``[448 * 2^k, 512 * 2^k)``
+    to the FP8 E4M3 finite ceiling. ``scale_alg=1`` first maps that maximum to
+    the destination FP8 range, then rounds the E8M0 scale exponent up to avoid
+    quantization overflow. Non-FP8 destination formats (such as FP4 E2M1, which
+    only accepts ``scale_alg`` in ``{0, 2}``) always keep ``0``.
     """
+    if dst_type not in _FP8_DYNAMIC_MX_QUANT_DTYPES:
+        return int(DynamicMXQuantScaleAlg.MAX_EXPONENT)
+
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
-        return DynamicMXQuantScaleAlg.MAX_EXPONENT
+        return int(DynamicMXQuantScaleAlg.MAX_EXPONENT)
 
     if vllm_config is None:
         from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -68,24 +136,21 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
         if is_forward_context_available():
             scale_alg = get_forward_context().additional_kwargs.get("dynamic_mx_quant_scale_alg")
             if scale_alg is not None:
-                return scale_alg
+                return int(DynamicMXQuantScaleAlg(scale_alg))
 
-        from vllm.config import get_current_vllm_config
+    return _enforce_and_map_scale_alg(
+        get_mx_quant_scale_policy(vllm_config).fp8_scale_alg,
+        require_fp8_dst=True,
+        dst_type=dst_type,
+    )
 
-        vllm_config = get_current_vllm_config()
 
-    model_config = vllm_config.model_config
-    architectures = getattr(model_config, "architectures", None) or ()
-    if isinstance(architectures, str):
-        architectures = (architectures,)
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    model_type = getattr(hf_text_config, "model_type", None)
-    if (
-        any(isinstance(architecture, str) and architecture.startswith("MiniMaxM3") for architecture in architectures)
-        or model_type == "minimax_m3"
-    ):
-        return DynamicMXQuantScaleAlg.CEIL
-    return DynamicMXQuantScaleAlg.MAX_EXPONENT
+def get_mc2_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
+    """Select the MX scale policy for MC2 expert-parallel dispatch/combine."""
+    return _enforce_and_map_scale_alg(
+        get_mx_quant_scale_policy(vllm_config).mc2_scale_alg,
+        require_fp8_dst=False,
+    )
 
 
 def get_model_file(
