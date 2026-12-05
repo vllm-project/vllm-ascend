@@ -217,6 +217,7 @@ nav:
     - getting_started/installation.md
     - Model Tutorials:
         - tutorials/models/index.md
+        - tutorials/models/Amazon-Ergo.md
         - tutorials/models/Qwen3-Dense.md
         - tutorials/models/Qwen-VL-Dense.md
         - tutorials/models/Qwen3-30B-A3B.md
