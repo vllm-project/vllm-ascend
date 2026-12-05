@@ -85,10 +85,12 @@ API. Both paths measured E2E parity on A5 in our runs.
 - The 2k TTFT tail is a cross-rank EP scheduling wave: concurrent p90 1221.7 ms
   vs sequential one-rank-at-a-time p90 369.3 ms.
 
-The lookup win is real and latent. It matters in lookup-exposed scenarios:
-8k, cold start, and lookup-bound workloads. Capturing the lookup into a graph
-is a separate question; component graph replay reduces host submit but can add
-wall overhead, and model-level benefit is unproven.
+The lookup win is real at the component level. It has not produced an E2E
+throughput win in the measured 2k, c1, or overlap-off cases. It remains
+relevant where lookup sits on the critical path: 8k serviceability, cold start,
+and lookup-bound workloads. Capturing the lookup into a graph is a separate
+question; component graph replay reduces host submit but can add wall overhead,
+and model-level benefit is unproven.
 
 ## Open questions
 
