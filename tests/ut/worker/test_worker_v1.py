@@ -1846,7 +1846,13 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = [4, 8]
 
             # Test compile_or_warm_up_model
-            worker.compile_or_warm_up_model()
+            worker.local_rank = 0
+            with (
+                patch("vllm_ascend.worker.worker.current_platform.device_id_to_physical_device_id", return_value=0),
+                patch("vllm_ascend.worker.worker.bind_cpus") as bind_cpus,
+            ):
+                worker.compile_or_warm_up_model()
+            bind_cpus.assert_not_called()
 
             # Verify _dummy_run call count and order (by size descending)
             expected_calls = [

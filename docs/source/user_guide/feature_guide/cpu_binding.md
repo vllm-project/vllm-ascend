@@ -6,6 +6,74 @@ ARM-based Ascend servers.**
 **You usually do not need to configure it manually.** Set `enable_cpu_binding`
 only when you want to disable it or make the default explicit.
 
+!!! warning "Native CPU binding on A3/A5 is deprecated"
+    On Ascend A3 and A5, native CPU binding will be removed in a future release.
+    It still runs in this release and emits a one-time startup warning when enabled.
+    A2 and 310P retain native CPU binding. Track migration progress or share feedback
+    in [RFC #23266](https://github.com/vllm-project/vllm-ascend/issues/23266).
+
+## Try MindStudio Boost on A3/A5
+
+The following example applies msboost to a running single-node vLLM service with
+two tensor-parallel workers (TP=2, DP=1). Use two terminals.
+
+1. In the inference environment, start the service with native CPU binding disabled.
+
+    ```bash
+    vllm serve Qwen/Qwen2.5-7B-Instruct --tensor-parallel-size 2 \
+      --additional-config '{"enable_cpu_binding": false}'
+    ```
+
+2. In the second terminal, use a Linux environment that can see the target
+   EngineCore and Worker PIDs and their CPU and NPU topology. The official
+   guide requires root privileges to apply affinity. A container's PID namespace
+   and cpuset limit which processes and CPUs it can manage. Load CANN and check
+   that the Python interpreter can import the scheduler. Adjust the CANN path
+   for your installation. If the import fails, follow the
+   [msboost installation guide](https://gitcode.com/Ascend/msboost/blob/master/docs/zh/install_guide/mindstudio_boost_install_guide.md).
+
+    ```bash
+    source /usr/local/Ascend/cann/set_env.sh
+    python3 -c 'import affinity_sched'
+    ```
+
+3. Once the service is ready, start from the vllm-ascend checkout and run the
+   [Python example](https://github.com/vllm-project/vllm-ascend/blob/main/examples/affinity_vllm.py)
+   with `--dry-run` to preview the plan. Use a fresh working directory for this
+   instance. Verify the matched PIDs, CPU masks and background tasks before
+   applying the plan, especially if several services share a host.
+
+    ```bash
+    example="$PWD/examples/affinity_vllm.py"
+    workdir=$(mktemp -d)
+    cd "$workdir"
+    python3 "$example" --tp-size 2 --dp-size 1 --dry-run
+    ```
+
+4. Apply the reviewed plan, then print the resulting affinity. The scheduler
+   saves its backup in the current directory and can also adjust background
+   affinity, IRQ balancing and kernel NUMA balancing. Read its output for failed
+   or skipped operations. Verify a reported thread ID independently with
+   `taskset -pc <tid>`.
+
+    ```bash
+    python3 "$example" --tp-size 2 --dp-size 1 --run
+    python3 "$example" --tp-size 2 --dp-size 1 --print
+    ```
+
+5. To restore the saved affinity, run the following command from the same
+   directory while the original processes are still running.
+
+    ```bash
+    python3 "$example" --tp-size 2 --dp-size 1 --restore
+    ```
+
+The bundled script comes from the [msboost vLLM example](https://gitcode.com/Ascend/msboost/blob/1ab5c20aab6caf64209e86cabc9c2c01cf9947b9/affinity-sched/examples/affinity_vllm.py).
+For other deployments, pass the TP and DP sizes used by the service and add
+`--enable_ep` when expert parallelism is enabled. The optional `--npu-affinity` mode is specific to A5. See the
+[msboost user guide](https://gitcode.com/Ascend/msboost/blob/master/docs/zh/user_guide/mindstudio_boost_user_guide.md)
+for process grouping and multi-node parameters.
+
 ## Benefits of CPU Binding
 
 CPU Binding improves **host-side scheduling** for multi-socket ARM servers with
