@@ -46,7 +46,7 @@ def native_build_env():
     env.pop("DG_SKIP_BUILD", None)
     # Supply the old SYRK call shape on SDKs that added a precision argument.
     # This include applies only to this extension's native build.
-    compat_header = Path(__file__).resolve().parents[2] / "csrc" / "deepgemm" / "gemm_syrk_compat.h"
+    compat_header = Path(__file__).resolve().parents[2] / "cmake/external_projects/deepgemm/gemm_syrk_compat.h"
     env["CFLAGS"] = f'{env.get("CFLAGS", "")} -include "{compat_header}"'.strip()
     return env
 
