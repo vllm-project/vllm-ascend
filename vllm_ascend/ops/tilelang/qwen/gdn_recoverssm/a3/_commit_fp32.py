@@ -129,7 +129,7 @@ def build(
                         start = s * state_stride + hv_offset
                         T.copy(state[start : start + tile * dim], h)
                         if packed:
-                            T._src_code(fetch_records)
+                            T._src_code(fetch_records, key.access_ptr("w"), replay.access_ptr("r"))
                         need = (b > 0) & ((b != f) | (length != n))
                         if align:
                             if need & ((length <= 0) | (length > T.min(n, steps))):
@@ -151,7 +151,9 @@ def build(
                                 # T.tile.mul leaves count-mask mode enabled.
                                 # Repeated raw intrinsics need normal mode.
                                 T._src_code("AscendC::SetMaskNorm(); AscendC::ResetMask();")
-                                T._src_code(scale_columns)
+                                T._src_code(
+                                    scale_columns, outer.access_ptr("w"), key.access_ptr("rw"), cort.access_ptr("r")
+                                )
                             else:
                                 T.tile.broadcast(outer, cort)
                                 T.tile.broadcast(keys, key)
@@ -179,6 +181,8 @@ def build(
         platform="A3",
         pass_configs={
             tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: True,
-            tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True,
+            # Raw AscendC references named UB buffers; expose their lifetimes above
+            # and prevent the optional planner from renaming raw-code bindings.
+            tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: False,
         },
     )
