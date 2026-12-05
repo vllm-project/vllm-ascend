@@ -238,6 +238,7 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+        pcp_output_layer_name=prefix,
     )
 
 
@@ -536,15 +537,21 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
     ):
+        pcp_group = getattr(self.out_proj, "pcp_group", None)
+        if pcp_group is not None:
+            hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
+        out = self._forward_projections(hidden_states)
+        if output is not None:
+            output[: out.shape[0]] = out
+        return out
+
+    def _forward_projections(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """
         Forward pass with three parts:
         1. Input projection
         2. Core attention (custom op)
         3. Output projection
         """
-        pcp_group = getattr(self.out_proj, "pcp_group", None)
-        if pcp_group is not None:
-            hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
         if hasattr(self, "in_proj_qkv"):
@@ -626,10 +633,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
-        if pcp_group is not None:
-            out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
-        if output is not None:
-            output[: out.shape[0]] = out
         return out
 
     def _forward_core(
