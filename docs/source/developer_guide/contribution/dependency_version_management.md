@@ -11,7 +11,7 @@ stack.
 |---|---|---|---|
 | torch | 2.10.0 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | PyTorch CPU index <https://download.pytorch.org/whl/cpu/> (images), PyPI <https://pypi.org/simple/> (CI) |
 | torch-npu | 2.10.0.post7 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (stable) <https://repo.huaweicloud.com/ascend/repos/pypi> |
-| triton-ascend | 3.6.0.post2 | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (stable) <https://repo.huaweicloud.com/ascend/repos/pypi> |
+| triton-ascend | 3.6.0+dev20261202 | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261201 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | mindie-motor-coord | 3.3.0.dev20261201 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | flash-linear-attention-npu (FLA) | 26.11.0.dev20261126 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`.github/workflows/_selected_tests.yaml`<br>`_selected_tests_upstream.yaml`<br>`schedule_e2e_upstream_test.yaml`<br>main2main —<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly>; the nightly build is published as `26.11.0.dev20261126+<commit>` for both x86_64 and aarch64; pin with `==26.11.0.dev20261126` (PEP 440 ignores the local version; `===` would require the full `+<commit>` string), and pip selects the matching wheel |
@@ -35,7 +35,7 @@ file. The `-` lines use the example versions from the table; replace
 ```diff
 -torch==2.10.0
 -torch-npu==2.10.0.post7
--triton-ascend===3.6.0.post2
+-triton-ascend===3.6.0+dev20261202
 -memfabric-hybrid===1.5.0.dev20261201
 -memcache-hybrid===1.5.0.dev20261201
 +torch==<new-version>
@@ -52,7 +52,7 @@ file. The `-` lines use the example versions from the table; replace
 -    "torch==2.10.0",
 -    "memfabric-hybrid===1.5.0.dev20261201",
 -    "memcache-hybrid===1.5.0.dev20261201",
--    "triton-ascend===3.6.0.post2"
+-    "triton-ascend===3.6.0+dev20261202"
 +    "torch-npu==<new-version>",
 +    "torch==<new-version>",
 +    "memfabric-hybrid===<new-version>",
@@ -117,7 +117,7 @@ file. The `-` lines use the example versions from the table; replace
 
 ```diff
 -uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
--uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+-uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261202'
 -uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}===26.10.0+feature"
 -uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
 +uv pip install 'mooncake-transfer-engine-npu===<new-version>'
@@ -135,7 +135,7 @@ file. The `-` lines use the example versions from the table; replace
 
 ```diff
 -uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
--uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+-uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261202'
 -uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
 +uv pip install 'mooncake-transfer-engine-npu===<new-version>'
 +uv pip install --force-reinstall --no-deps 'triton-ascend===<new-version>'
