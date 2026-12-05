@@ -35,6 +35,8 @@ def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k,
     if ties:
         scores.fill_(1)
     ids[:, 0] = -1
+    if rows > 1:
+        ids[1::3, 1] = -1
     scores[..., :5] = torch.tensor([torch.nan, torch.inf, -torch.inf, 0.0, -0.0], dtype=dtype)
     if dtype == torch.float32:
         scores[..., 5:7] = torch.tensor([1.0, torch.nextafter(torch.tensor(1.0), torch.tensor(2.0))])
@@ -94,6 +96,8 @@ def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k,
             ids.fill_(-1)
         else:
             ids.copy_(ids.flip(-1))
+            if rows > 1:
+                ids[0, 1] = -1
             scores[0].fill_(100)
         device_ids.copy_(ids)
         device_scores.copy_(scores)
@@ -189,3 +193,84 @@ def test_bf16_candidates_pack_and_global_topk_match_reference():
     result = merge_packed_candidates(torch.cat(packed, dim=0), rows, world, topk)
     expected = merge_topk_candidates(torch.cat(ids, dim=-1), torch.cat(values, dim=-1), topk)
     torch.testing.assert_close(result.cpu(), expected)
+
+
+@pytest.mark.parametrize("world", [8, 16])
+def test_owner_prefix_replay_uses_peer_activated_after_capture(world):
+    torch.npu.set_device(0)
+    topk, interleave, owner, peer = 2048, 768, world - 1, 1
+    shape = (world, 1, 1, topk)
+    ids = torch.full(shape, -1, dtype=torch.int32)
+    scores = torch.full(shape, -torch.inf, dtype=torch.float32)
+    candidate_ids = torch.arange(topk, dtype=torch.int32)
+    ids[owner, 0, 0].copy_(candidate_ids)
+    scores[owner].fill_(1.0)
+    device_ids = ids.npu()
+    device_scores = scores.npu()
+    out = torch.empty((1, 1, topk), dtype=torch.int32, device="npu")
+
+    def run():
+        packed = torch.cat(
+            [
+                pack_local_candidates(
+                    device_ids[rank],
+                    device_scores[rank],
+                    world,
+                    rank,
+                    interleave,
+                    sort_candidates=True,
+                    fuse_sort=True,
+                )
+                for rank in range(world)
+            ],
+            dim=0,
+        )
+        return merge_packed_candidates(
+            packed,
+            1,
+            world,
+            topk,
+            local_rank=owner,
+            interleave=interleave,
+            out=out,
+            presorted=True,
+            owner_sharded=True,
+        )
+
+    def check(expected_count):
+        mapped = torch.cat([local_to_global(ids[rank], world, rank, interleave) for rank in range(world)], dim=-1)
+        reference = merge_topk_candidates(
+            mapped,
+            torch.cat(list(scores), dim=-1),
+            topk,
+            local_rank=owner,
+            world_size=world,
+            interleave=interleave,
+        )
+        actual = out.cpu()
+        assert (reference >= 0).sum().item() == expected_count
+        assert torch.equal(actual, reference)
+
+    for _ in range(3):
+        run()
+    check(topk)
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            run()
+
+        ids[peer, 0, 0].copy_(candidate_ids)
+        scores[peer].fill_(2.0)
+        device_ids.copy_(ids)
+        device_scores.copy_(scores)
+        graph.replay()
+        check(0)
+
+        ids[peer].fill_(-1)
+        scores[peer].fill_(-torch.inf)
+        device_ids.copy_(ids)
+        device_scores.copy_(scores)
+        graph.replay()
+        check(topk)
+    finally:
+        graph.reset()
