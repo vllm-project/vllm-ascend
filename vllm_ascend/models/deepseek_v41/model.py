@@ -2172,6 +2172,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
         quant_config = vllm_config.quant_config
         self.config = config
+        self.use_flashmla = vllm_config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
         self.quant_config = quant_config
         shared_config = get_ascend_config().shared_engram
         self.filter_unused_checkpoint_weights = shared_config is not None and shared_config.backend in ("a2", "a5")
@@ -2615,6 +2616,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
+        if self.use_flashmla:
+            from vllm_ascend.models.deepseek_v41.input_projections import prepare_flashmla_input_projections
+
+            prepare_flashmla_input_projections(self.model.layers)
         return loaded_params
 
     @property

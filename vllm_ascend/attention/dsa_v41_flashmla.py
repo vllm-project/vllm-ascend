@@ -146,6 +146,28 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         self.flashmla = flashmla
         self.kv_ops = cache
 
+    def _fused_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+        from vllm_ascend.models.deepseek_v41.input_projections import QKV_MAX_ROWS, project_decode_qkv
+
+        if (
+            0 < hidden_states.shape[0] <= QKV_MAX_ROWS
+            and hidden_states.dtype == torch.bfloat16
+            and getattr(attn, "decode_qkv_weight", None) is not None
+            and swa_metadata.num_prefills == 0
+            and swa_metadata.num_decodes >= swa_metadata.num_actual_reqs
+        ):
+            return project_decode_qkv(self, attn, hidden_states, cos, sin, swa_metadata)
+        return None
+
+    def _can_project_c2(self, compressor, hidden_states):
+        from vllm_ascend.models.deepseek_v41.input_projections import C2_MAX_ROWS
+
+        return (
+            compressor.c2_projection_weight is not None
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= C2_MAX_ROWS
+        )
+
     @staticmethod
     def validate_output_projection(projector):
         if (

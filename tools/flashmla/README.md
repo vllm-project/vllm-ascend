@@ -23,6 +23,34 @@ The A5 environment pins PyTorch and uses the TileKernels wheel's Python helpers
 with that pin. Select the backend with `--attention-backend FLASHMLA_MEGA_ATTN_DSV41`.
 Use that setting on both prefill and decode when transferring KV between instances.
 
+## Precompiling projection kernels for releases
+
+On an Ascend 950 builder with the same CANN compiler and device configuration as
+the serving pods, source CANN and install the DeepGEMM build prerequisites with
+`bash tools/deepgemm/install_build_deps.sh` and
+`python -m pip install -r tools/deepgemm/requirements-build.txt`. Install the
+`flashmla` extra dependencies and run:
+
+```bash
+python setup.py build_ext --precompile-flashmla-projections bdist_wheel
+python tools/flashmla/verify_install.py --wheel dist/<wheel>.whl --require-projection-cache
+```
+
+The build compiles C2 BF16 score/KV for token rows 1–8192 and the FP8 Q-A/SWA KV
+GEMM for the padded Decode rows 32–1024 in steps of 32. It verifies the cache in a
+fresh process before packaging. A wheel built without an attached NPU can be
+installed into the intended release image and populated on the deployment-class
+builder by running `tools/deepgemm/precompile_flashmla.py /path/to/vllm_ascend`.
+Precompilation covers the two DeepGEMM projections. TileLang and Triton kernels
+retain their own compilation paths.
+
+At startup the FlashMLA backend checks the cache with compilation disabled.
+Each projection falls back to the standard path if its cache is incomplete or
+its runtime compiler/device configuration differs. Decode uses the fused
+Q-A/SWA KV projection, while C2 uses the fused score/KV projection in both
+Prefill and Decode. Inputs beyond the corresponding ranges use the standard
+projection.
+
 Run `python tools/flashmla/verify_install.py --wheel path/to/a5.whl` to check a
 wheel's files or `python tools/flashmla/verify_install.py` to check the installed
 files and registered operators.

@@ -18,12 +18,20 @@ REQUIRED_FILES = (
 )
 
 
-def verify_wheel(wheel: Path) -> None:
+def verify_wheel(wheel: Path, require_projection_cache: bool = False) -> None:
     with ZipFile(wheel) as archive:
         members = set(archive.namelist())
         missing = [name for name in REQUIRED_FILES if f"vllm_ascend/{name}" not in members]
         if missing:
             raise RuntimeError(f"FlashMLA artifacts missing from {wheel}: {', '.join(missing)}")
+        root = "vllm_ascend/third_party"
+        if not any(name.startswith(f"{root}/deep_gemm/_C") and name.endswith(".so") for name in members):
+            raise RuntimeError(f"Bundled DeepGEMM extension missing from {wheel}")
+        if require_projection_cache:
+            for kernel in ("bf16_gemm", "fp8_gemm"):
+                prefix = f"{root}/flashmla_projection_cache/cache/{kernel}."
+                if not any(name.startswith(prefix) and name.endswith("/.committed") for name in members):
+                    raise RuntimeError(f"FlashMLA projection cache for {kernel} missing from {wheel}")
     print(f"Verified FlashMLA artifacts in {wheel}")
 
 
@@ -46,8 +54,11 @@ def verify_install() -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path, help="Check a wheel without loading NPU libraries")
+    parser.add_argument("--require-projection-cache", action="store_true", help="Require precompiled GEMM wheel data")
     options = parser.parse_args()
     if options.wheel:
-        verify_wheel(options.wheel)
+        verify_wheel(options.wheel, options.require_projection_cache)
     else:
+        if options.require_projection_cache:
+            parser.error("--require-projection-cache requires --wheel")
         verify_install()

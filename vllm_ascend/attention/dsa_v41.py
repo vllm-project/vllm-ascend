@@ -446,6 +446,12 @@ class AscendDSAV41Impl:
     def _rotate_query(self, attn, query, cos, sin):
         self._apply_rotary(attn, query, cos, sin)
 
+    def _fused_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+        return None
+
+    def _can_project_c2(self, compressor, hidden_states):
+        return False
+
     def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
         """Prepare rank-local queries and replicated caches.
 
@@ -458,7 +464,10 @@ class AscendDSAV41Impl:
             if hidden_states.shape[0]
             else (None, None)
         )
-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+        fused_qkv = self._fused_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+        if fused_qkv is not None:
+            q, qr = fused_qkv
+        elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
             q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
         else:
             if hidden_states.shape[0]:
@@ -636,12 +645,15 @@ class AscendDSAV41Impl:
             state_metadata = compressor_metadata.state
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
-            hidden_states_fp32 = hidden_states.float()
-            # Finish the input cast before query quantization starts on the
-            # auxiliary stream, so the WKV matmul can overlap that quantization.
-            self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            kv = compressor.wkv(hidden_states_fp32)
-            score = compressor.wgate(hidden_states_fp32)
+            if self._can_project_c2(compressor, hidden_states):
+                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                kv, score = compressor.project_c2(hidden_states)
+            else:
+                hidden_states_fp32 = hidden_states.float()
+                # Finish the cast before staging the independent indexer projection.
+                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
             latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin

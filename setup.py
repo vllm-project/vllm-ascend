@@ -204,6 +204,15 @@ class build_and_install_aclnn(Command):
 
 
 class cmake_build_ext(build_ext):
+    user_options = build_ext.user_options + [
+        ("precompile-flashmla-projections", None, "bundle projection kernels using an attached Ascend 950"),
+    ]
+    boolean_options = build_ext.boolean_options + ["precompile-flashmla-projections"]
+
+    def initialize_options(self):
+        super().initialize_options()
+        self.precompile_flashmla_projections = False
+
     # A dict of extension directories that have been configured.
     did_config: dict[str, bool] = {}
 
@@ -379,8 +388,8 @@ class cmake_build_ext(build_ext):
             import shutil
 
             for root, dirs, files in os.walk(self.build_temp):
-                if root == self.build_temp and "flashmla_C" in dirs:
-                    dirs.remove("flashmla_C")  # CMake installs FlashMLA straight into the package.
+                if root == self.build_temp:
+                    dirs[:] = [name for name in dirs if name not in ("flashmla_C", "deepgemm_C")]
                 for file in files:
                     if file.endswith(".so"):
                         src_path = os.path.join(root, file)
@@ -399,6 +408,15 @@ class cmake_build_ext(build_ext):
             shutil.copytree(src_cann_ops_custom, dst_cann_ops_custom)
             print(f"Copy: {src_cann_ops_custom} -> {dst_cann_ops_custom}")
 
+        if self.precompile_flashmla_projections:
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    get_path("tools", "deepgemm", "precompile_flashmla.py"),
+                    os.path.abspath(os.path.join(self.build_lib, "vllm_ascend")),
+                ]
+            )
+
     def copy_extensions_to_source(self):
         super().copy_extensions_to_source()
         if (
@@ -412,8 +430,14 @@ class cmake_build_ext(build_ext):
             shutil.copy2(os.path.join(src, "_flashmla_C.so"), dest)
             leaf_dir = os.path.join("include", "flashmla_kv")
             shutil.copytree(os.path.join(src, leaf_dir), os.path.join(dest, leaf_dir), dirs_exist_ok=True)
+            for directory in ("deep_gemm", "flashmla_projection_cache"):
+                bundled = os.path.join("third_party", directory)
+                if os.path.isdir(os.path.join(src, bundled)):
+                    shutil.copytree(os.path.join(src, bundled), os.path.join(dest, bundled), dirs_exist_ok=True)
 
     def run(self):
+        if self.precompile_flashmla_projections and not build_deepgemm:
+            raise ValueError("FlashMLA projection precompilation requires an Ascend 950 native build")
         if envs.COMPILE_CUSTOM_KERNELS:
             # First, ensure ACLNN custom-ops is built and installed.
             self.run_command("build_aclnn")
@@ -437,6 +461,14 @@ except LookupError:
     VERSION = "0.0.0"
 
 ext_modules = []
+build_deepgemm = (
+    envs.COMPILE_CUSTOM_KERNELS
+    and hardware.device_type_from_soc_version(envs.SOC_VERSION) == hardware.AscendDeviceType.A5
+)
+native_build_requires = []
+if build_deepgemm:
+    with open(os.path.join(ROOT_DIR, "tools", "deepgemm", "requirements-build.txt"), encoding="utf-8") as requirements:
+        native_build_requires = requirements.read().splitlines()
 if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules = [CMakeExtension(name="vllm_ascend.vllm_ascend_C")]
 
@@ -511,12 +543,13 @@ setup(
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: Scientific/Engineering :: Information Analysis",
     ],
-    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
+    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc", "vllm_ascend.third_party.deep_gemm*")),
     package_data={
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
     python_requires=">=3.10",
     install_requires=get_requirements(),
+    setup_requires=native_build_requires,
     ext_modules=ext_modules,
     cmdclass=cmdclass,
     extras_require={"flashmla": ["tilelang==0.1.15", "apache-tvm-ffi==0.1.12"]},

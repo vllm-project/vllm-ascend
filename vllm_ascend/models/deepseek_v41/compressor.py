@@ -21,6 +21,7 @@ class DeepseekV41Compressor(nn.Module):
         super().__init__()
         self.ratio = ratio
         self.width = config.head_dim
+        self.register_buffer("c2_projection_weight", None, persistent=False)
         dim = config.hidden_size
         self.wkv = nn.Linear(dim, self.width, bias=False, dtype=torch.float32 if ratio == 2 else torch.bfloat16)
         self.norm = RMSNorm(self.width, eps=config.rms_norm_eps, dtype=torch.bfloat16)
@@ -55,6 +56,21 @@ class DeepseekV41Compressor(nn.Module):
         from vllm_ascend.ops.triton.compressor.compressor_triton import _cube_core_num
 
         self._ring_num_cores = _cube_core_num()
+
+    def refresh_c2_projection_weight(self):
+        with torch.no_grad():
+            if self.c2_projection_weight is None:
+                self.c2_projection_weight = self.wkv.weight.new_empty(
+                    (2 * self.width, self.wkv.in_features), dtype=torch.bfloat16
+                )
+            self.c2_projection_weight[: self.width].copy_(self.wgate.weight)
+            self.c2_projection_weight[self.width :].copy_(self.wkv.weight)
+
+    def project_c2(self, hidden_states):
+        from vllm_ascend.models.deepseek_v41.input_projections import c2_project
+
+        score, kv = c2_project(hidden_states, self.c2_projection_weight).split(self.width, dim=-1)
+        return kv, score
 
     def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected

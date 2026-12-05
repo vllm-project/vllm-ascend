@@ -273,4 +273,5 @@ endif()
 
 if(SOC_VERSION MATCHES "ascend950")
   include(cmake/external_projects/flashmla.cmake)
+  include(cmake/external_projects/deepgemm.cmake)
 endif()
