@@ -1294,9 +1294,12 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
 # Why: upstream has no device callback for capture warmup or segment optimization.
-# How: wrap the existing warmup input factory and optimize completed graph segments.
+# How: wrap the warmup input factory to batch operator dumps before capture
+# when supported, agree on capture plans
+# using the world CPU group, and optimize completed graph segments.
 # Related PR: none; the device extension points are still a local design proposal.
-# Future Plan: remove when upstream exposes device warmup and segment-finalization hooks.
+# Future Plan: remove when upstream exposes a device hook before capture of
+# multiple descriptors and a segment-finalization hook.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
