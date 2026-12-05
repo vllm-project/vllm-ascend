@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 def native_build_env():
@@ -41,6 +43,7 @@ def native_build_env():
     for key in tuple(env):
         if key.startswith("DG_JIT_"):
             del env[key]
+    env.pop("DG_SKIP_BUILD", None)
     # Supply the old SYRK call shape on SDKs that added a precision argument.
     # This include applies only to this extension's native build.
     compat_header = Path(__file__).resolve().parents[2] / "csrc" / "deepgemm" / "gemm_syrk_compat.h"
@@ -49,19 +52,32 @@ def native_build_env():
 
 
 def build(source, build_dir):
-    subprocess.run(
-        [sys.executable, "setup.py", "build", "--build-base", str(build_dir), "--build-lib", str(build_dir / "python")],
-        cwd=source,
-        env=native_build_env(),
-        check=True,
-    )
-    package = build_dir / "python/deep_gemm"
-    shutil.copy2(source / "LICENSE", package / "LICENSE")
-    licenses = package / "licenses"
-    licenses.mkdir(exist_ok=True)
-    for name in ("deep-jit", "magic_enum"):
-        for license_file in (source / "third-party" / name).glob("LICENSE*"):
-            shutil.copy2(license_file, licenses / f"{name}-{license_file.name}")
+    # CMake owns the incremental check. Start with fresh objects and package
+    # files whenever it invokes this builder.
+    build_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=build_dir) as temp_dir:
+        staging = Path(temp_dir) / "python"
+        subprocess.run(
+            [sys.executable, "setup.py", "build", "--build-base", temp_dir, "--build-lib", str(staging)],
+            cwd=source,
+            env=native_build_env(),
+            check=True,
+        )
+        package = staging / "deep_gemm"
+        if not any((package / f"_C{suffix}").is_file() for suffix in EXTENSION_SUFFIXES):
+            raise RuntimeError(f"DeepGEMM build did not produce its native extension in {package}")
+
+        shutil.copy2(source / "LICENSE", package / "LICENSE")
+        licenses = package / "licenses"
+        licenses.mkdir(exist_ok=True)
+        for name in ("deep-jit", "magic_enum"):
+            for license_file in (source / "third-party" / name).glob("LICENSE*"):
+                shutil.copy2(license_file, licenses / f"{name}-{license_file.name}")
+
+        destination = build_dir / "python"
+        if destination.exists():
+            shutil.rmtree(destination)
+        staging.rename(destination)
 
 
 if __name__ == "__main__":

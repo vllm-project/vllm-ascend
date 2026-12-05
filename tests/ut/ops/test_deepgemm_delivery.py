@@ -173,3 +173,41 @@ def test_explicit_native_toolchain_is_preserved(monkeypatch):
     compat = ROOT / "csrc/deepgemm/gemm_syrk_compat.h"
     assert split(env["CFLAGS"]) == ["-O2", "-include", str(compat)]
     assert env["LDFLAGS"] == "-Wl,--as-needed"
+
+
+def test_native_rebuild_replaces_package_only_after_success(tmp_path, monkeypatch):
+    builder = load_file("test_builder", ROOT / "tools/deepgemm/build.py")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "LICENSE").write_text("test license")
+    build_dir = tmp_path / "build"
+    installed = build_dir / "python" / "deep_gemm"
+    installed.mkdir(parents=True)
+    extension = f"_C{builder.EXTENSION_SUFFIXES[0]}"
+    (installed / extension).write_text("old extension")
+    (installed / "old_header.hpp").touch()
+    monkeypatch.setenv("DG_SKIP_BUILD", "1")
+
+    def fake_build(args, *, cwd, env, check):
+        assert cwd == source and check
+        assert "DG_SKIP_BUILD" not in env
+        package = Path(args[args.index("--build-lib") + 1]) / "deep_gemm"
+        assert not package.exists()
+        package.mkdir(parents=True)
+        return package
+
+    with (
+        patch.object(builder.subprocess, "run", side_effect=fake_build),
+        pytest.raises(RuntimeError, match="did not produce its native extension"),
+    ):
+        builder.build(source, build_dir)
+    assert (installed / extension).read_text() == "old extension"
+
+    def build_extension(*args, **kwargs):
+        (fake_build(*args, **kwargs) / extension).write_text("new extension")
+
+    with patch.object(builder.subprocess, "run", side_effect=build_extension):
+        builder.build(source, build_dir)
+    assert (installed / extension).read_text() == "new extension"
+    assert (installed / "LICENSE").is_file()
+    assert not (installed / "old_header.hpp").exists()
