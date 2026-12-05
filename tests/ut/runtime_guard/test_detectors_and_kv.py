@@ -210,6 +210,18 @@ def test_token_repeat_consecutive_hits_counts_steps_not_tokens(tmp_path: Path):
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
 
+    # Empty chunk is a no-op: no incident, and the live streak must be
+    # neither incremented (phantom step) nor reset.
+    assert det.check_all([[10, 11, 12]], req_ids=["emp"]) == []
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["emp"]) == []
+    assert det._states["emp"].consecutive_hits == 1
+    assert det.check_one(0, "emp", []) is None
+    assert det.check_one(0, "emp", ()) is None
+    assert det._states["emp"].consecutive_hits == 1
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
     # Reset semantics: under-threshold steps in between clear the counter.
     assert det.check_all([[10, 11, 12]], req_ids=["rst"]) == []
     # Burst ends over → hits = 1, no alert yet.

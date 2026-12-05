@@ -266,6 +266,11 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self._states[req_id] = state
 
         ids_list = _ids_already_ints(token_ids)
+        if not ids_list:
+            # Empty chunk: no new evidence, must not count as a step —
+            # neither increment a live streak nor reset it. check_all
+            # already skips empty deltas; this guards direct callers.
+            return None
         window = self._window
         thresh = self._repeat_sum_threshold
         ignore = self._ignore_token_ids
