@@ -1402,14 +1402,14 @@ class NPUModelRunner(GPUModelRunner):
             sampler_output = self.sampler(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
+            assert self.rejection_sampler is not None
+            assert self.speculator is not None
             guard = getattr(self, "runtime_guard", None)
             if guard is not None and not guard.is_fully_off():
                 guard.check_before_verify_draft(
                     draft_logits=self.speculator.draft_logits,
                     input_batch=input_batch,
                 )
-            assert self.rejection_sampler is not None
-            assert self.speculator is not None
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,

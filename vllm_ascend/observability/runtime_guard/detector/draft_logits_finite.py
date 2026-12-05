@@ -111,7 +111,7 @@ def _finite_kind_from_row(logits: torch.Tensor | None, row: int) -> str:
     if logits is None:
         return "non_finite"
     try:
-        row_t = logits[row]
+        row_t = logits[row].cpu()  # one D2H; the three checks run on host
         if bool(torch.isnan(row_t).any().item()):
             return "nan"
         if bool(torch.isposinf(row_t).any().item()):
@@ -289,15 +289,11 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
 
     def _build_alerts(self, pending: _PendingDraftGate, skip: set[str]) -> list[Incident]:
         """Attribute bad draft rows to requests via the cumulative boundaries."""
+        # One D2H: nonzero search and the row list both run on the host copy.
         try:
-            bad_rows = (~pending.row_finite).nonzero(as_tuple=False).flatten().tolist()
-        except Exception as exc:
-            logger.warning("[runtime_guard: draft_logits_finite] bad-row resolve failed: %s", exc)
-            return []
-
-        # Blocking copy is fine here: this only runs on a hit.
-        try:
-            row_finite = pending.row_finite.cpu().tolist()
+            row_finite_cpu = pending.row_finite.cpu()
+            bad_rows = (~row_finite_cpu).nonzero(as_tuple=False).flatten().tolist()
+            row_finite = row_finite_cpu.tolist()
         except Exception as exc:
             logger.warning("[runtime_guard: draft_logits_finite] row resolve failed: %s", exc)
             return []
