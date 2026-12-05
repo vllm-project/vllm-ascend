@@ -429,8 +429,8 @@
 #       separate hook that can be overridden per-model-type.
 #
 #   2. Qwen4Exp QSA uses DCP across PCP ranks with identical TP KV heads.
-#      Validate a copy at DCP=1 for that topology until supported vLLM
-#      versions include https://github.com/vllm-project/vllm/pull/49564.
+#      Validate a copy at DCP=1 for that topology until the main2main pin
+#      includes https://github.com/vllm-project/vllm/pull/70610.
 #
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -53,7 +53,7 @@ def _patch_model_config_validation() -> None:
         ):
             # PCP ranks share the TP KV heads. Only upstream's TP-head check
             # needs a different view; the worker still receives the real DCP.
-            # TODO: Remove when supported vLLM versions include vllm-project/vllm#49564.
+            # TODO: Remove this QSA workaround once the main2main pin includes vllm-project/vllm#70610.
             parallel_config = copy.copy(parallel_config)
             parallel_config.decode_context_parallel_size = 1
         hf_config = getattr(self, "hf_config", None)
