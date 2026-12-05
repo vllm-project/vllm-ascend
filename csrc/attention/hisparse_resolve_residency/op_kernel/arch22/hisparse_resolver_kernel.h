@@ -13,6 +13,8 @@
 #include "kernel_operator.h"
 #include <cstdint>
 
+#include "../resolver_scratch.h"
+
 struct HiSparseArch22Descriptor {
     uint64_t pointers[19];
     uint64_t geometry[25];
@@ -20,11 +22,11 @@ struct HiSparseArch22Descriptor {
 
 namespace {
 using namespace AscendC;
-constexpr int32_t kHit = int32_t(0x80000000U);
-constexpr int32_t kMiss = 0x40000000;
-constexpr int32_t kSlotMask = 0xFFFF;
-constexpr int32_t kTile = 256;
-constexpr int32_t kMaxResidentColumns = 1024;
+using namespace vllm_ascend::hisparse;
+constexpr int32_t kMissKey = int32_t(0x80000000U);
+constexpr int32_t kHostMask = 0x7FFFFFFF;
+constexpr int32_t kTile = kResolverArch22Tile;
+constexpr int32_t kMaxResidentColumns = kResolverArch22MaxResidentColumns;
 constexpr uint64_t kResidentNullBlockFp32Limit = 1ULL << 24;
 
 
@@ -64,13 +66,15 @@ public:
         topk = d.geometry[1];
         hot = d.geometry[2];
         hashSize = d.geometry[22];
-        pipe.InitBuffer(keysBuffer, hashSize * sizeof(int32_t));
-        pipe.InitBuffer(valuesBuffer, hashSize * sizeof(int32_t));
-        pipe.InitBuffer(tagsBuffer, hot * sizeof(int32_t));
-        pipe.InitBuffer(orderBuffer, hot * sizeof(int32_t));
+        const uint64_t orderBytes = resolver_arch22_order_bytes(hot);
+        orderWords = orderBytes / sizeof(int32_t);
+        pipe.InitBuffer(keysBuffer, resolver_arch22_align(hashSize * sizeof(int32_t)));
+        pipe.InitBuffer(valuesBuffer, resolver_arch22_align(hashSize * sizeof(int16_t)));
+        pipe.InitBuffer(tagsBuffer, resolver_arch22_align(hot * sizeof(int32_t)));
+        pipe.InitBuffer(orderBuffer, orderBytes);
         pipe.InitBuffer(ioBuffer, 2 * kTile * sizeof(int32_t));
         keys = keysBuffer.Get<int32_t>();
-        values = valuesBuffer.Get<int32_t>();
+        values = valuesBuffer.Get<int16_t>();
         tags = tagsBuffer.Get<int32_t>();
         order = orderBuffer.Get<int32_t>();
         io = ioBuffer.Get<int32_t>();
@@ -133,20 +137,23 @@ public:
         if (host < 0 || host >= d.geometry[3]) host = -1;
     }
 
-    __aicore__ inline int32_t Lookup(int32_t host, bool insert = false, int32_t position = 0)
+    __aicore__ inline int32_t Lookup(int32_t host, bool insert = false)
     {
         const int32_t size = hashSize;
         uint32_t mixed = uint32_t(host) * 2654435761U;
         int32_t h = uint64_t(mixed) * uint32_t(size) >> 32;
         for (int32_t probe = 0; probe < size; ++probe) {
             int32_t key = keys.GetValue(h);
-            if (key == host) return h;
+            // Legal host ids stop below INT32_MAX, so a miss-marked key
+            // cannot collide with the empty entry (-1).
             if (key == -1) {
                 if (!insert) return -1;
                 keys.SetValue(h, host);
-                values.SetValue(h, position);
+                values.SetValue(h, int16_t(-1));
+                ++misses;
                 return h;
             }
+            if ((key & kHostMask) == host) return h;
             if (++h == size) h = 0;
         }
         return -1;
@@ -190,14 +197,17 @@ public:
         DataCopyPad(keys, source[int64_t(request) * d.geometry[9]],
                     DataCopyExtParams{1, uint32_t(cols * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        DataCopyPad(values, resident[int64_t(state) * d.geometry[13]],
+        // The resident proof runs before the union. Its attention mapping,
+        // cold flags and device mapping each own at most 1024 entries of tags.
+        auto residentValues = tags[2 * kMaxResidentColumns];
+        DataCopyPad(residentValues, resident[int64_t(state) * d.geometry[13]],
                     DataCopyExtParams{1, uint32_t(cols * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
         bool hasCold = false;
         auto coldPages = tags[kMaxResidentColumns].ReinterpretCast<float>();
         for (int32_t col = 0; col < cols; ++col) {
-            int32_t hostPage = keys.GetValue(col), devicePage = values.GetValue(col);
+            int32_t hostPage = keys.GetValue(col), devicePage = residentValues.GetValue(col);
             int64_t host = int64_t(hostPage) * 128;
             if (hostPage <= 0 || host >= int64_t(d.geometry[3])) host = -128;
             else if (host + 127 >= int64_t(d.geometry[3])) return false;
@@ -214,7 +224,7 @@ public:
                 else if (mapped + 127 >= int64_t(d.geometry[23])) return false;
             }
             keys.SetValue(col, int32_t(host));
-            values.SetValue(col, int32_t(device));
+            residentValues.SetValue(col, int32_t(device));
             tags.SetValue(col, int32_t(mapped));
         }
         auto token = order;
@@ -313,7 +323,7 @@ public:
                 PipeBarrier<PIPE_V>();
                 for (int32_t kind = 0; kind < 3; ++kind) {
                     if (kind == 2 && !d.pointers[9]) continue;
-                    auto table = kind == 0 ? keys : (kind == 1 ? values : tags);
+                    auto table = kind == 0 ? keys : (kind == 1 ? residentValues : tags);
                     Gather(result, table, column.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
                     PipeBarrier<PIPE_V>();
                     Add(result, result, offset, n);
@@ -389,18 +399,9 @@ public:
         return true;
     }
 
-    // order[] is shared by four passes, and the order below is the contract that
-    // keeps them from clobbering each other:
-    //  1. union scratch   [0, kPageBase + 2 * windowColumns)   (this pass)
-    //  2. int16 perm      [0, (hot + 1) / 2)
-    //  3. miss-scan tiles [24 * kTile, 27 * kTile)             (vecScan only)
-    //  4. emit tiles      [emitBase, emitBase + 2 * kTile + 8) (inline emit)
-    // A later pass may overwrite an earlier one, never the reverse, and every
-    // guard that sizes a region is derived from this layout: moving a pass or
-    // resizing a region means recomputing all four ranges.
-    // windowColumns follows Hot, so region 1 ends wherever the scratch happens to
-    // run out and can reach the end of order[], covering region 3 as well; that
-    // is only safe because the scan runs after the union.
+    // Before the cold union finishes, tags holds translation scratch rather
+    // than Hot tags. This preserves the full vector window while order uses
+    // a packed LRU permutation plus the later emit scratch.
     static constexpr int32_t kVecBase = 0;                       // 14 tiles
     static constexpr int32_t kMaskBase = 14 * kTile;             // 4 bit masks
     static constexpr int32_t kPageBase = 16 * kTile;             // two page rows
@@ -413,8 +414,8 @@ public:
         GlobalTensor<int32_t> source, resident;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
         resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
-        auto srcPages = order[kPageBase];
-        auto resPages = order[kPageBase + windowColumns];
+        auto srcPages = tags[kPageBase];
+        auto resPages = tags[kPageBase + windowColumns];
         DataCopyPad(srcPages, source[int64_t(request) * d.geometry[9] + windowOffset],
                     DataCopyExtParams{1, uint32_t(validColumns * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
@@ -430,16 +431,16 @@ public:
     __aicore__ inline void LoadTile(int32_t row, int32_t base, int32_t n)
     {
         const int32_t cols = d.geometry[8];
-        auto token = order[kVecBase + 0 * kTile];
-        auto safe = order[kVecBase + 1 * kTile];
-        auto column = order[kVecBase + 2 * kTile];
-        auto offset = order[kVecBase + 3 * kTile];
-        auto floats = order[kVecBase + 6 * kTile].ReinterpretCast<float>();
-        auto lower = order[kVecBase + 7 * kTile];
-        auto upper = order[kVecBase + 8 * kTile];
-        auto zeros = order[kVecBase + 9 * kTile];
-        auto vMask = order[kMaskBase].ReinterpretCast<uint8_t>();
-        auto vHostMask = order[kMaskBase + 3 * kTile / 4].ReinterpretCast<uint8_t>();
+        auto token = tags[kVecBase + 0 * kTile];
+        auto safe = tags[kVecBase + 1 * kTile];
+        auto column = tags[kVecBase + 2 * kTile];
+        auto offset = tags[kVecBase + 3 * kTile];
+        auto floats = tags[kVecBase + 6 * kTile].ReinterpretCast<float>();
+        auto lower = tags[kVecBase + 7 * kTile];
+        auto upper = tags[kVecBase + 8 * kTile];
+        auto zeros = tags[kVecBase + 9 * kTile];
+        auto vMask = tags[kMaskBase].ReinterpretCast<uint8_t>();
+        auto vHostMask = tags[kMaskBase + 3 * kTile / 4].ReinterpretCast<uint8_t>();
         GlobalTensor<int32_t> logical;
         logical.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[0]));
         DataCopyPad(token, logical[int64_t(row) * d.geometry[4] + base],
@@ -491,24 +492,24 @@ public:
                                                LocalTensor<int32_t> resPages,
                                                LocalTensor<int32_t> &hostV, LocalTensor<int32_t> &devV)
     {
-        auto column = order[kVecBase + 2 * kTile];
-        auto offset = order[kVecBase + 3 * kTile];
-        auto colByte = order[kVecBase + 12 * kTile];
+        auto column = tags[kVecBase + 2 * kTile];
+        auto offset = tags[kVecBase + 3 * kTile];
+        auto colByte = tags[kVecBase + 12 * kTile];
         // safe is dead after LoadTile derived column/offset, so the window pass
         // reuses it as the window offset tile.
-        auto safe = order[kVecBase + 1 * kTile];
+        auto safe = tags[kVecBase + 1 * kTile];
         // A single window writes straight into the caller's tiles, so the only
         // thing a window pass needs is a place to stage its own gather.
-        LocalTensor<int32_t> hostW = accumulate ? order[kVecBase + 10 * kTile] : hostV;
-        LocalTensor<int32_t> devW = accumulate ? order[kVecBase + 11 * kTile] : devV;
-        auto floats = order[kVecBase + 6 * kTile].ReinterpretCast<float>();
-        auto lower = order[kVecBase + 7 * kTile];
-        auto upper = order[kVecBase + 8 * kTile];
-        auto zeros = order[kVecBase + 9 * kTile];
-        auto vMask = order[kMaskBase].ReinterpretCast<uint8_t>();
-        auto vWin = order[kMaskBase + kTile / 4].ReinterpretCast<uint8_t>();
-        auto vPageMask = order[kMaskBase + 2 * kTile / 4].ReinterpretCast<uint8_t>();
-        auto vHostMask = order[kMaskBase + 3 * kTile / 4].ReinterpretCast<uint8_t>();
+        LocalTensor<int32_t> hostW = accumulate ? tags[kVecBase + 10 * kTile] : hostV;
+        LocalTensor<int32_t> devW = accumulate ? tags[kVecBase + 11 * kTile] : devV;
+        auto floats = tags[kVecBase + 6 * kTile].ReinterpretCast<float>();
+        auto lower = tags[kVecBase + 7 * kTile];
+        auto upper = tags[kVecBase + 8 * kTile];
+        auto zeros = tags[kVecBase + 9 * kTile];
+        auto vMask = tags[kMaskBase].ReinterpretCast<uint8_t>();
+        auto vWin = tags[kMaskBase + kTile / 4].ReinterpretCast<uint8_t>();
+        auto vPageMask = tags[kMaskBase + 2 * kTile / 4].ReinterpretCast<uint8_t>();
+        auto vHostMask = tags[kMaskBase + 3 * kTile / 4].ReinterpretCast<uint8_t>();
         if (accumulate) {
             // Window membership is decided against the absolute page index, so
             // every comparison is against a non-negative bound.
@@ -601,18 +602,15 @@ public:
     __aicore__ inline void UnionTile(int32_t row, int32_t base, int32_t n, bool handoff,
                                      int32_t windowColumns, int32_t windows, bool pagesLoaded)
     {
-        auto host = order[kVecBase + 4 * kTile];
-        auto device = order[kVecBase + 5 * kTile];
-        auto floats = order[kVecBase + 6 * kTile].ReinterpretCast<float>();
-        auto lower = order[kVecBase + 7 * kTile];
-        // The compaction below runs after the window loop, so it reuses the
-        // window tiles (10, 11) and the spare tile (12, 13).
-        auto pos = order[kVecBase + 10 * kTile];
-        auto stage = order[kVecBase + 11 * kTile];
-        auto keptPos = order[kVecBase + 12 * kTile];
-        auto keptHost = order[kVecBase + 13 * kTile];
-        auto vMask = order[kMaskBase].ReinterpretCast<uint8_t>();
-        auto vPageMask = order[kMaskBase + 2 * kTile / 4].ReinterpretCast<uint8_t>();
+        auto host = tags[kVecBase + 4 * kTile];
+        auto device = tags[kVecBase + 5 * kTile];
+        auto floats = tags[kVecBase + 6 * kTile].ReinterpretCast<float>();
+        auto lower = tags[kVecBase + 7 * kTile];
+        // Compaction runs after the page-window loop and reuses its tiles.
+        auto stage = tags[kVecBase + 11 * kTile];
+        auto keptHost = tags[kVecBase + 13 * kTile];
+        auto vMask = tags[kMaskBase].ReinterpretCast<uint8_t>();
+        auto vPageMask = tags[kMaskBase + 2 * kTile / 4].ReinterpretCast<uint8_t>();
         LoadTile(row, base, n);
         if (windows > 1) {
             Duplicate(host, int32_t(-1), n);
@@ -630,7 +628,7 @@ public:
                 LoadUnionPages(windowOffset, windowColumns, validColumns);
             }
             TranslateTileWindow(n, windowOffset, validColumns, windows > 1,
-                                order[kPageBase], order[kPageBase + windowColumns], host, device);
+                                tags[kPageBase], tags[kPageBase + windowColumns], host, device);
         }
         if (handoff) {
             // host/device come from the vector pipe, so order them before MTE3.
@@ -658,31 +656,21 @@ public:
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_S>();
         Store(d.pointers[8], int64_t(row) * topk + base, stage, n);
-        // Compact the cold positions/hosts and record every first reference.
-        CreateVecIndex(pos, int32_t(int64_t(row - first) * topk + base), uint32_t(n));
-        PipeBarrier<PIPE_V>();
-        Sync<HardEvent::V_S>();
+        // Count unique cold hosts on insert. Emit visits the same row and
+        // column order, so assigning a slot on first use needs no ordinal.
         GatherMaskParams params;
         params.repeatTimes = 1;
         params.src0BlockStride = 1;
         params.src0RepeatStride = 8;
         params.src1RepeatStride = 8;
-        uint64_t posCount = 0;
         uint64_t hostCount = 0;
-        GatherMask(keptPos.ReinterpretCast<uint32_t>(), pos.ReinterpretCast<uint32_t>(),
-                   vMask.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, posCount);
-        PipeBarrier<PIPE_V>();
         GatherMask(keptHost.ReinterpretCast<uint32_t>(), host.ReinterpretCast<uint32_t>(),
                    vMask.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, hostCount);
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_S>();
-        if (posCount != hostCount) {
-            error = -1;
-            return;
-        }
         for (int32_t i = 0; i < int32_t(hostCount); ++i) {
             ++references;
-            if (Lookup(int32_t(keptHost.GetValue(i)), true, int32_t(keptPos.GetValue(i))) < 0) error = -1;
+            if (Lookup(int32_t(keptHost.GetValue(i)), true) < 0) error = -1;
         }
     }
 
@@ -747,15 +735,11 @@ public:
         const uint64_t attentionOut = d.pointers[9];
         auto devV = order[emitBase + 0 * kTile];
         auto stageV = order[emitBase + 1 * kTile];
-        auto high = order[emitBase + 2 * kTile];
+        auto scratch = order[emitBase + 2 * kTile];
         auto minusOne = order[emitBase + 3 * kTile];
-        auto result = order[emitBase + 4 * kTile];
-        auto scratch = order[emitBase + 5 * kTile];
-        auto coldPos = order[emitBase + 6 * kTile];
-        auto coldHost = order[emitBase + 7 * kTile];
-        auto rowOut = order[emitBase + 8 * kTile];
+        auto coldPos = order[emitBase + 4 * kTile];
+        auto coldHost = order[emitBase + 5 * kTile];
         auto vMask = order[maskBase].ReinterpretCast<uint8_t>();
-        auto vPageMask = order[maskBase + kTile / 4].ReinterpretCast<uint8_t>();
         auto perm = order.ReinterpretCast<int16_t>();
         GlobalTensor<int32_t> stageG, devG;
         stageG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(stagingBase));
@@ -809,20 +793,20 @@ public:
                     error = -1;
                     return;
                 }
-                const int64_t rowBase = int64_t(row - first) * topk;
                 for (int32_t i = 0; i < int32_t(coldCount); ++i) {
                     const int32_t local = coldPos.GetValue(i);
                     const int32_t host = coldHost.GetValue(i);
                     const int32_t h = Lookup(host);
                     if (h < 0) continue;
                     const int32_t value = values.GetValue(h);
-                    if (value != int32_t(rowBase + base + local)) {
-                        devV.SetValue(local, Physical(value & kSlotMask));
+                    if (value >= 0) {
+                        devV.SetValue(local, Physical(value));
                         continue;
                     }
                     const int32_t slot = perm.GetValue(hot - 1 - rank);
                     const int32_t physical = Physical(slot);
-                    values.SetValue(h, kMiss | slot);
+                    values.SetValue(h, int16_t(slot));
+                    keys.SetValue(h, host | kMissKey);
                     tags.SetValue(slot, host);
                     io.SetValue(buffered, host);
                     io.SetValue(kTile + buffered, physical);
@@ -834,7 +818,11 @@ public:
                     }
                     devV.SetValue(local, physical);
                 }
+                // The staged hosts and compacted positions are dead after
+                // the scalar patch. Reuse their tiles for attention mapping.
                 Sync<HardEvent::S_V>();
+                auto high = stageV;
+                auto result = coldPos;
                 Cast(scratch.ReinterpretCast<float>(), devV, RoundMode::CAST_NONE, extent);
                 PipeBarrier<PIPE_V>();
                 CompareScalar(vMask, scratch.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, extent);
@@ -857,6 +845,8 @@ public:
                 Store(deviceOut, stageAt, devV, extent);
                 Store(attentionOut, int64_t(row) * attentionStride + base, result, extent);
             }
+            // All tile stores completed before reusing scratch for scalars.
+            auto rowOut = scratch;
             rowOut.SetValue(0, count);
             Store(d.pointers[11], int64_t(row) * d.geometry[20], rowOut, 1);
             int32_t swaps = misses - (row - first) * topk;
@@ -924,8 +914,8 @@ public:
         // host id for the later passes. A resident token stores -1 and never
         // enters the union.
         const uint64_t stagingBase = d.pointers[8];
-        // The scratch (14 tiles, 3 masks, two page rows) is carved out of
-        // order[], so a Hot row that cannot hold it keeps the scalar path instead
+        // Union scratch (14 tiles, masks, two page rows) is carved out of
+        // tags before loading Hot, so a small row keeps the scalar path instead
         // of writing past the buffer. The page rows sit above the tiles and that
         // free space decides the window width; both are copied with one
         // DataCopyPad each, so the second one has to start on a 32-byte boundary
@@ -962,38 +952,34 @@ public:
         // The device ids are staged at the Attention row pitch, so a padded row
         // keeps them inside its own row, while the host ids stay dense because
         // resolved is allocated rows x top-k.
-        // The scalar union stages in order[0 .. kTile] and order[kTile .. 2 * kTile],
-        // so handoff also needs Hot to hold both tiles.
+        // The scalar union also stages in the first two tiles of tags.
         const bool handoff = !d.pointers[15] && d.pointers[9] && d.pointers[10] &&
             d.geometry[23] == 0 && d.geometry[16] == 128 &&
             d.geometry[18] >= topk && d.geometry[19] <= int64_t(INT32_MAX) &&
             hot >= 2 * kTile;
         if (vecUnion && windows == 1) LoadUnionPages(0, windowColumns, int32_t(d.geometry[8]));
-        int32_t position = 0;
         for (int32_t row = first; row < end; ++row) {
             for (int32_t base = 0; base < topk; base += kTile) {
                 const int32_t n = topk - base < kTile ? topk - base : kTile;
                 if (vecUnion) {
                     UnionTile(row, base, n, handoff, windowColumns, windows, windows == 1);
-                    position += n;
                     continue;
                 }
-                auto hostS = order[0];
-                auto devS = order[kTile];
+                auto hostS = tags[0];
+                auto devS = tags[kTile];
                 for (int32_t i = 0; i < n; ++i) {
                     int32_t host, device;
                     Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + base + i), host, device);
                     const bool cold = device < 0 && host >= 0;
                     if (cold) {
                         ++references;
-                        if (Lookup(host, true, position) < 0) error = -1;
+                        if (Lookup(host, true) < 0) error = -1;
                     }
                     io.SetValue(i, cold ? host : -1);
                     if (handoff) {
                         hostS.SetValue(i, host);
                         devS.SetValue(i, device);
                     }
-                    ++position;
                 }
                 Store(stagingBase, int64_t(row) * topk + base, io, n);
                 if (handoff) {
@@ -1017,9 +1003,7 @@ public:
         // invariant). One pass over the LRU list therefore both marks the
         // smallest hit slot per union entry and builds the reversed
         // evictable/hit partition, halving the hash probes per slot.
-        // The permutation only holds slot ids (< hot), so it lives in the low
-        // half of order[] as int16 and leaves the upper half for the vector
-        // miss scan below.
+        // Slot ids fit int16. Emit reuses only the space above the permutation.
         auto perm = order.ReinterpretCast<int16_t>();
         int32_t hits = 0, evictable = 0;
         const uint64_t lruBase = d.pointers[7];
@@ -1032,55 +1016,12 @@ public:
                 int32_t h = Lookup(host);
                 if (h >= 0) {
                     hit = true;
-                    int32_t value = kHit | slot;
-                    if (values.GetValue(h) > value) values.SetValue(h, value);
+                    const int32_t value = values.GetValue(h);
+                    if (value < 0) --misses;
+                    if (value < 0 || slot < value) values.SetValue(h, int16_t(slot));
                 }
             }
             perm.SetValue(hit ? hits++ : hot - 1 - evictable++, int16_t(slot));
-        }
-        // Count distinct misses with vector compares; only the tail below a
-        // full kTile repeat stays scalar. The scratch sits above the int16
-        // permutation, which is the only live part of order[] here.
-        // perm is int16 over the bottom of order[], i.e. (hot + 1) / 2 int32
-        // words, and the scan scratch starts at 24 * kTile: a Hot row beyond
-        // 48 * kTile would have the scan overwrite the permutation.
-        const bool vecScan = hot >= 27 * kTile && (hot + 1) / 2 <= 24 * kTile;
-        const int32_t scanned = vecScan ? hashSize / kTile * kTile : 0;
-        if (scanned > 0) {
-            // Lookup and the LRU walk write the hash entries on the scalar pipe.
-            Sync<HardEvent::S_V>();
-            auto scanFloats = order[24 * kTile].ReinterpretCast<float>();
-            auto scanKeys = order[25 * kTile];
-            auto scanMask = order[26 * kTile].ReinterpretCast<uint8_t>();
-            auto scanValueMask = order[26 * kTile + kTile / 4].ReinterpretCast<uint8_t>();
-            for (int32_t base = 0; base < scanned; base += kTile) {
-                Cast(scanFloats, keys[base], RoundMode::CAST_NONE, kTile);
-                PipeBarrier<PIPE_V>();
-                CompareScalar(scanMask, scanFloats, 0.0f, CMPMODE::GE, kTile);
-                PipeBarrier<PIPE_V>();
-                Cast(scanFloats, values[base], RoundMode::CAST_NONE, kTile);
-                PipeBarrier<PIPE_V>();
-                CompareScalar(scanValueMask, scanFloats, 0.0f, CMPMODE::GE, kTile);
-                PipeBarrier<PIPE_V>();
-                And(scanMask.ReinterpretCast<uint16_t>(), scanMask.ReinterpretCast<uint16_t>(),
-                    scanValueMask.ReinterpretCast<uint16_t>(), kTile / 16);
-                PipeBarrier<PIPE_V>();
-                Sync<HardEvent::V_S>();
-                GatherMaskParams params;
-                params.repeatTimes = 1;
-                params.src0BlockStride = 1;
-                params.src0RepeatStride = 8;
-                params.src1RepeatStride = 8;
-                uint64_t kept = 0;
-                GatherMask(scanKeys, keys[base], scanMask.ReinterpretCast<uint32_t>(), true,
-                           uint32_t(kTile), params, kept);
-                PipeBarrier<PIPE_V>();
-                Sync<HardEvent::V_S>();
-                misses += int32_t(kept);
-            }
-        }
-        for (int32_t h = scanned; h < hashSize; ++h) {
-            if (keys.GetValue(h) >= 0 && values.GetValue(h) >= 0) ++misses;
         }
         if (hits + misses > d.geometry[21] || hits + misses > hot) error = hits + misses;
         if (error) { Publish(true); return; }
@@ -1098,24 +1039,21 @@ public:
         const int64_t attentionCapacity = d.geometry[23];
         const int32_t permWords = (hot + 1) / 2;
         const int32_t emitBase = (permWords + 7) / 8 * 8;
-        const bool emitFits = emitBase + 2 * kTile + 8 <= hot &&
-            (emitBase + 2 * kTile + 8 <= 24 * kTile || emitBase >= 27 * kTile);
+        const bool emitFits = emitBase + 2 * kTile + 8 <= orderWords;
         const bool emitInline = !d.pointers[15] && emitFits;
-        // Vectorized emit fed by the union pass' handoff: 8 tiles plus the
-        // per-row scalar slot, then the masks. It scales with Hot the same way
-        // the permutation does. The scalar union also hands off, so the partial
+        // Vectorized emit reuses six tiles and one mask above the permutation.
+        // The scalar union also hands off, so the partial
         // tile guard has to be repeated here: a tail below a full 64-lane repeat
         // keeps mask bits from the previous CompareScalar and the GatherMask
         // below would compress them into cold slots.
-        const int32_t vecEmitMask = emitBase + 9 * kTile;
+        const int32_t vecEmitMask = emitBase + kResolverArch22EmitTiles * kTile;
         const bool vecEmitGM = handoff && topk >= 64 && topk % 64 == 0 &&
-            hot >= vecEmitMask + 3 * (kTile / 4);
+            orderWords >= vecEmitMask + kTile / 32;
         auto outTile = order[emitBase];
         auto hostTile = order[emitBase + kTile];
         auto rowOut = order[emitBase + 2 * kTile];
         int32_t rank = 0, buffered = 0;
         const int64_t swapBase = int64_t(first) * topk;
-        position = 0;
         if (vecEmitGM) {
             EmitHandoff(emitBase, vecEmitMask);
         } else {
@@ -1133,10 +1071,11 @@ public:
                             int32_t h = Lookup(host);
                             if (h >= 0) {
                                 const int32_t value = values.GetValue(h);
-                                if (value == position) {
+                                if (value < 0) {
                                     int32_t slot = perm.GetValue(hot - 1 - rank);
                                     const int32_t physical = Physical(slot);
-                                    values.SetValue(h, kMiss | slot);
+                                    values.SetValue(h, int16_t(slot));
+                                    keys.SetValue(h, host | kMissKey);
                                     tags.SetValue(slot, host);
                                     io.SetValue(buffered, host);
                                     io.SetValue(kTile + buffered, physical);
@@ -1148,7 +1087,7 @@ public:
                                     }
                                     device = physical;
                                 } else {
-                                    device = Physical(value & kSlotMask);
+                                    device = Physical(value);
                                 }
                             }
                         } else if (emitInline) {
@@ -1161,7 +1100,6 @@ public:
                             hostTile.SetValue(i, host);
                             count += device >= 0;
                         }
-                        ++position;
                     }
                     if (!emitInline) continue;
                     Store(d.pointers[8], int64_t(row) * topk + base, outTile, extent);
@@ -1262,7 +1200,7 @@ public:
                     io.SetValue(kTile + i, host);
                     if (valid && !error && device < 0 && host >= 0) {
                         int32_t h = Lookup(host);
-                        device = h >= 0 ? Physical(values.GetValue(h) & kSlotMask) : -1;
+                        device = h >= 0 ? Physical(values.GetValue(h)) : -1;
                     }
                     if (error) device = -1;
                     io.SetValue(i, device);
@@ -1294,7 +1232,7 @@ public:
                     for (int32_t i = 0; i < extent; ++i) {
                         int32_t host = io.GetValue(kTile + i);
                         int32_t h = valid && !error && host >= 0 ? Lookup(host) : -1;
-                        bool miss = h >= 0 && (values.GetValue(h) & kMiss) && values.GetValue(h) >= 0;
+                        bool miss = h >= 0 && keys.GetValue(h) < 0;
                         // Repeated references must not submit duplicate copies.
                         if (miss) {
                             for (int32_t earlier = first; earlier <= row && miss; ++earlier) {
@@ -1337,13 +1275,14 @@ public:
 
 private:
     const HiSparseArch22Descriptor &d;
-    int32_t rows, topk, hot, hashSize;
+    int32_t rows, topk, hot, hashSize, orderWords;
     int32_t first = 0, end = 0, request = -1, state = -1;
     int32_t references = 0, misses = 0, error = 0;
     // Last valid page/block-table entries cached by Translate/Physical.
     int32_t reqCol = -1, reqPage = 0, stCol = -1, stPage = 0, blkCol = -1, blkPage = 0;
     TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, tagsBuffer, orderBuffer, ioBuffer;
-    LocalTensor<int32_t> keys, values, tags, order, io;
+    LocalTensor<int32_t> keys, tags, order, io;
+    LocalTensor<int16_t> values;
 };
 
 }  // namespace

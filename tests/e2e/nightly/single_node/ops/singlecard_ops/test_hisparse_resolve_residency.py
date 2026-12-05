@@ -165,8 +165,10 @@ def run_resolver(
     attention_block_stride=0,
     attention_output=False,
     resident_null_block=0,
+    valid_rows=None,
 ):
     device = torch.device("npu", torch.npu.current_device())
+    num_valid_rows = None if valid_rows is None else torch.tensor([valid_rows], dtype=torch.int32, device=device)
     tensors = [t.npu() for t in (logical_cpu, hot_table_cpu, requests_cpu, states_cpu, source_cpu, resident_cpu)]
     logical, hot_table, requests, states, source, resident = tensors
     dgi = dgi_cpu.npu()
@@ -194,7 +196,7 @@ def run_resolver(
         states,
         source,
         resident,
-        None,
+        num_valid_rows,
         dgi,
         lru,
         output,
@@ -328,6 +330,74 @@ def test_hisparse_resolve_residency_matches_torch_reference_all_resident(attenti
             torch.testing.assert_close(a.cpu(), e, msg=name)
     else:
         assert_matches_reference(actual, expected)
+
+
+@pytest.mark.usefixtures("resolver")
+@pytest.mark.skipif(
+    DEVICE_TYPE not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="The Flash MTP5 resolver test targets Ascend A3/A5",
+)
+@pytest.mark.e2e_coverage(
+    arch="",
+    feature="",
+    parallel="",
+    deploy="",
+    hardware="A3,A5",
+    quantization="",
+    graph_mode="eager",
+)
+@pytest.mark.parametrize("mode", ["resident", "mixed", "full_cold", "full_cold_compact"])
+def test_flash_resident_rows_and_cold_fallback(mode):
+    block, topk, hot_size, stride = 128, 2176, 15232, 1152
+    rows, valid_rows = 7, 6
+    union_rows = valid_rows * topk
+    torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union_rows)
+    full_cold = mode.startswith("full_cold")
+    compact = mode != "full_cold"
+    columns = rows * topk // block if full_cold else 32
+    logical = torch.arange(rows * topk, dtype=torch.int32).view(rows, topk) % (columns * block)
+    if not full_cold:
+        logical[:, 1::31] = -1
+    requests = torch.zeros(rows, dtype=torch.int32)
+    states = torch.zeros(1, dtype=torch.int32)
+    source = torch.arange(1, columns + 1, dtype=torch.int32)[None]
+    resident = torch.zeros_like(source) if full_cold else source.clone()
+    if mode == "mixed":
+        resident[0, 1] = 0
+    hot_table = torch.arange(columns + 1, columns + 1 + hot_size // block, dtype=torch.int32)[None]
+    tags = torch.full((1, hot_size), -1, dtype=torch.int32)
+    lru = torch.arange(hot_size, dtype=torch.int16)[None]
+    live_requests = requests.clone()
+    live_requests[valid_rows:] = -1
+    expected = reference(logical, live_requests, states, source, resident, hot_table, tags, lru, block)
+    actual, attention = run_resolver(
+        logical,
+        hot_table,
+        requests,
+        states,
+        source,
+        resident,
+        tags,
+        lru,
+        block=block,
+        union_rows=union_rows,
+        host_rows=(columns + 1) * block,
+        attention_capacity=(columns + 1 + hot_size // block) * stride if compact else 0,
+        attention_block_stride=stride,
+        attention_output=True,
+        valid_rows=valid_rows,
+    )
+    assert_matches_reference(actual, expected)
+    physical = expected[0]
+    mapped = torch.where(physical >= 0, physical // block * stride + physical % block, -1)
+    if compact:
+        for row in mapped:
+            active = row[row >= 0]
+            row.fill_(-1)
+            row[: active.numel()] = active
+    torch.testing.assert_close(attention.cpu(), mapped)
+    expected_misses = {"resident": 0, "mixed": block, "full_cold": union_rows, "full_cold_compact": union_rows}
+    assert actual[-1][1].item() == expected_misses[mode]
 
 
 @_a5_only
