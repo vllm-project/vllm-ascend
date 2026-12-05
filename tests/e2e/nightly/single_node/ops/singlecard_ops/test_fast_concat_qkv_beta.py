@@ -39,6 +39,13 @@ def test_fast_concat_qkv_beta_rejects_unsupported_width():
         torch.ops._C_ascend.fast_concat_qkv_beta(qkv, beta)
 
 
+def test_fast_concat_qkv_beta_rejects_mixed_devices():
+    qkv = torch.zeros((1, 16), dtype=torch.bfloat16, device="npu")
+    beta = torch.zeros((1, 12), dtype=torch.bfloat16, device="cpu")
+    with pytest.raises(RuntimeError, match="same NPU device"):
+        torch.ops._C_ascend.fast_concat_qkv_beta(qkv, beta)
+
+
 @pytest.mark.parametrize("rows,qkv_width,beta_width", [(449, 7152, 528), (513, 16, 7664)])
 def test_fast_concat_qkv_beta_packs_wide_shapes_with_native_op(monkeypatch, rows, qkv_width, beta_width):
     qkv = torch.ones((rows, qkv_width), dtype=torch.bfloat16, device="npu")

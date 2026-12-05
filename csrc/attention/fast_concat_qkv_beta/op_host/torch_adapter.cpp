@@ -6,6 +6,7 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include "../op_kernel/fast_concat_qkv_beta.h"
 
 namespace {
@@ -15,9 +16,13 @@ Tensor fastConcatQkvBeta(const Tensor& qkv, const Tensor& beta) {
               "fast_concat_qkv_beta expects matching 2D tensors");
   TORCH_CHECK(qkv.scalar_type() == at::kBFloat16 && beta.scalar_type() == at::kBFloat16,
               "fast_concat_qkv_beta expects bfloat16 tensors");
+  TORCH_CHECK(qkv.device().type() == c10::DeviceType::PrivateUse1 && qkv.device() == beta.device(),
+              "fast_concat_qkv_beta expects qkv and beta on the same NPU device");
   const int64_t numRows = qkv.size(0);
   const int64_t qkvWidth = qkv.size(1);
   const int64_t betaWidth = beta.size(1);
+  // Leave room for the 64-block partition's round-up in device int32 arithmetic.
+  TORCH_CHECK(numRows <= std::numeric_limits<int32_t>::max() - 64, "fast_concat_qkv_beta too many rows");
   TORCH_CHECK(
       qkvWidth > 0 && (qkvWidth % 16 == 0) && betaWidth >= 12 && (betaWidth % 2 == 0) && (qkvWidth + betaWidth) <= 7680,
       "fast_concat_qkv_beta unsupported width");
