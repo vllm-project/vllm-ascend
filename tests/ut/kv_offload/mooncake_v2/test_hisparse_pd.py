@@ -302,12 +302,19 @@ def test_hisparse_pull_from_dcp_producer(cached_tokens, num_main_layers):
         ]
         for rank, buffers in enumerate(remote_buffers)
     }
+    indexer_start, indexer_end = local_ranges[-1]
+    main_read_sessions: set[str] = set()
+    indexer_bytes_by_session: dict[str, int] = {}
 
     def read(session, local_ptrs, remote_ptrs, lengths):
         peer_ranges = remote_ranges[session]
         for dst, src, length in zip(local_ptrs, remote_ptrs, lengths, strict=True):
             assert any(start <= dst < dst + length <= end for start, end in local_ranges)
             assert any(start <= src < src + length <= end for start, end in peer_ranges)
+            if indexer_start <= dst < indexer_end:
+                indexer_bytes_by_session[session] = indexer_bytes_by_session.get(session, 0) + length
+            else:
+                main_read_sessions.add(session)
             ctypes.memmove(dst, src, length)
         return 0
 
@@ -323,6 +330,10 @@ def test_hisparse_pull_from_dcp_producer(cached_tokens, num_main_layers):
         ]
         assert destination == bytes(host_page_bytes * (1 + first_uncached)) + b"".join(expected_pages[first_uncached:])
     expected_indexer = [bytes((marker,)) * indexer_page_bytes for marker in [31, 32, 33]]
+    # Identical Indexer replicas would hide duplicate READs in the final bytes.
+    assert main_read_sessions == set(remote_ranges)
+    assert len(indexer_bytes_by_session) == 1
+    assert sum(indexer_bytes_by_session.values()) == (len(expected_indexer) - first_uncached) * indexer_page_bytes
     assert indexer == bytes(indexer_page_bytes * (4 + first_uncached)) + b"".join(expected_indexer[first_uncached:])
 
 
