@@ -913,10 +913,6 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
-        if layer.prefix.endswith((".wo_a", ".wo_b")) and layer.weight.device.type == "npu":
-            from vllm_ascend.attention.deepgemm_wo_projection import prepare_wo_weight
-
-            prepare_wo_weight(layer)
 
     def _process_modelslim_weights(self, layer):
         wo_a_3d = getattr(layer, "prefix", "").endswith("wo_a") and getattr(layer, "o_lora_rank", 0) > 0

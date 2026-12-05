@@ -53,7 +53,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41SWAAttention,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.utils import normalize_deepseek_v41_config, use_deepgemm_output_projection
+from vllm_ascend.utils import normalize_deepseek_v41_config, use_deepgemm_lmhead
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -417,7 +417,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
-        self.lm_head.use_deepgemm = use_deepgemm_output_projection(vllm_config)
+        self.lm_head.use_deepgemm = use_deepgemm_lmhead(vllm_config)
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType

@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -59,7 +59,6 @@ from vllm_ascend.utils import (
     get_potential_max_tokens,
     npu_stream_switch,
     oproj_tp_enable,
-    use_deepgemm_output_projection,
 )
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
@@ -366,9 +365,7 @@ class AscendDSAV41Impl:
     """
 
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
-        config = get_ascend_config()
-        self.multistream_dsv4_dsa_overlap = config.multistream_dsv4_dsa_overlap
-        self.use_deepgemm_wo_projection = use_deepgemm_output_projection(get_current_vllm_config_or_none())
+        self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -549,22 +546,12 @@ class AscendDSAV41Impl:
             prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             prepared.quantize_done = aux_stream.record_event()
 
-    def _try_project_output(self, projector, values, output, *, packed_scale=None) -> bool:
-        if not self.use_deepgemm_wo_projection:
-            return False
-        from vllm_ascend.attention.deepgemm_wo_projection import try_project_wo
-
-        return try_project_wo(projector, values, output, packed_scale=packed_scale)
-
     def _project_output(self, attn, output, hidden_states, *, projected):
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
             padded = output.new_zeros((hidden_states.shape[0], output.shape[1], output.shape[2]))
             padded[: output.shape[0]] = output
-        projector = attn.dsa_attn.dsa_attn.impl
-        if self._try_project_output(projector, padded, projected):
-            return projected
-        projector._forward_o_proj(padded, projected)
+        attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
     def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):

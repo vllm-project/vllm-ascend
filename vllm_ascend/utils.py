@@ -201,7 +201,7 @@ def dsv4_skips_indexer_topk(config: Any, layer_idx: int, pp_start_layer: int | N
     return skip_topk
 
 
-def use_deepgemm_output_projection(vllm_config: VllmConfig | None) -> bool:
+def use_deepgemm_lmhead(vllm_config: VllmConfig | None) -> bool:
     if (
         vllm_config is None
         or getattr(getattr(vllm_config, "kernel_config", None), "linear_backend", "auto") != "deep_gemm"
