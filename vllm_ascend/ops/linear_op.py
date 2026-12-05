@@ -454,6 +454,15 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
     if direct == "column" and getattr(layer, "qrep_active", False) is True:
         dcp_group_op = DCPGroupColumnParallelOp(layer)
         return dcp_group_op, dcp_group_op.tp_rank, dcp_group_op.tp_size
+
+    custom_op: (
+        MLPColumnParallelOp
+        | DSV4OProjColumnParallelOp
+        | MLPRowParallelOp
+        | OProjRowParallelOp
+        | DSV4OProjRowParallelOp
+        | None
+    ) = None
     if _is_shared_expert_layer(prefix):
         if shared_expert_tp_enable():
             # Shared weights use their own size, outside dense-MLP selection.
@@ -465,20 +474,12 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         # must not force replication here.
         if shared_expert_dp_enabled():
             return None, 0, 1
+        # Otherwise the shared expert uses the standard TP group below.
     elif disable_tp:
         return None, 0, 1
-    custom_op: (
-        MLPColumnParallelOp
-        | DSV4OProjColumnParallelOp
-        | MLPRowParallelOp
-        | OProjRowParallelOp
-        | DSV4OProjRowParallelOp
-        | None
-    ) = None
-    if direct == "row":
+    elif direct == "row":
         custom_op = _get_row_parallel_op(prefix, layer)
-
-    if direct == "column":
+    elif direct == "column":
         custom_op = _get_column_parallel_op(prefix, layer)
 
     if custom_op is not None:
